@@ -596,9 +596,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
             }
             "event" if fields.len() == 13 => {
                 if store.events.len() >= MAX_EVENTS {
-                    return Err(at(fmt_err(format!(
-                        "too many events (limit {MAX_EVENTS})"
-                    ))));
+                    return Err(at(fmt_err(format!("too many events (limit {MAX_EVENTS})"))));
                 }
                 let id = unescape(fields[1]).map_err(&at)?;
                 if id.is_empty() || !event_ids.insert(id.clone()) {

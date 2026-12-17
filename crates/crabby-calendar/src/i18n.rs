@@ -317,7 +317,8 @@ const EN: LocaleNames = LocaleNames {
     today: "Today",
     new_event: "New event",
     calendars: "Calendars",
-    search: "Search events",    cancel: "Cancel",
+    search: "Search events",
+    cancel: "Cancel",
     save: "Save",
     close: "Close",
     edit: "Edit",
@@ -336,7 +337,8 @@ const EN: LocaleNames = LocaleNames {
     delete_calendar: "Delete calendar",
     delete_calendar_q: "Delete calendar?",
     confirm_delete_calendar: "Confirm delete calendar and its events",
-    delete_calendar_hint: "This deletes the calendar and all its events. Activate again to confirm.",
+    delete_calendar_hint:
+        "This deletes the calendar and all its events. Activate again to confirm.",
     calendar_dialog_hint: "Name, colour and the reminder new events start with.",
     edit_event: "Edit event",
     event_tab: "Event",
@@ -492,8 +494,10 @@ const EN: LocaleNames = LocaleNames {
     monthly: "Monthly",
     yearly: "Yearly",
     custom_rule: "Custom rule",
-    reminders_page_hint: "Reminders for this event. Relative fires each occurrence; absolute fires once.",
-    editing_series_hint: "Editing the series. A custom recurrence rule is kept unless you change Repeats.",
+    reminders_page_hint:
+        "Reminders for this event. Relative fires each occurrence; absolute fires once.",
+    editing_series_hint:
+        "Editing the series. A custom recurrence rule is kept unless you change Repeats.",
     click_row_hint: "Click a row to change it. Type in title, location, notes or attendees.",
     custom_recurrence_hint: "Custom recurrence preserved. Cycle Repeats to replace it.",
     one_time_hint: "One-time event. Reminders are on the Reminders page.",
@@ -571,7 +575,8 @@ const EN: LocaleNames = LocaleNames {
     loaded_events_template: "Loaded {} events from {}",
     new_store_template: "New calendar store at {} - click {} to start",
     imported_store_template: "Imported into store: {} added, {} updated{}",
-    imported_memory_template: "Imported {} events from {} (in memory only - add --store to keep them)",
+    imported_memory_template:
+        "Imported {} events from {} (in memory only - add --store to keep them)",
     demo_data_note: "(demo data)",
     reminders_next_7_heading: "Reminders (next 7 days):",
     local_copy_template: "{} (local copy)",
@@ -609,7 +614,8 @@ const ES: LocaleNames = LocaleNames {
     today: "Hoy",
     new_event: "Nuevo evento",
     calendars: "Calendarios",
-    search: "Buscar eventos",    cancel: "Cancelar",
+    search: "Buscar eventos",
+    cancel: "Cancelar",
     save: "Guardar",
     close: "Cerrar",
     edit: "Editar",
@@ -628,7 +634,8 @@ const ES: LocaleNames = LocaleNames {
     delete_calendar: "Eliminar calendario",
     delete_calendar_q: "¿Eliminar calendario?",
     confirm_delete_calendar: "Confirmar eliminar el calendario y sus eventos",
-    delete_calendar_hint: "Esto elimina el calendario y todos sus eventos. Activa de nuevo para confirmar.",
+    delete_calendar_hint:
+        "Esto elimina el calendario y todos sus eventos. Activa de nuevo para confirmar.",
     calendar_dialog_hint: "Nombre, color y el recordatorio inicial de los eventos nuevos.",
     edit_event: "Editar evento",
     event_tab: "Evento",
@@ -784,10 +791,14 @@ const ES: LocaleNames = LocaleNames {
     monthly: "Mensual",
     yearly: "Anual",
     custom_rule: "Regla personalizada",
-    reminders_page_hint: "Recordatorios de este evento. El relativo suena en cada ocurrencia; el absoluto, una vez.",
-    editing_series_hint: "Editando la serie. Una regla personalizada se conserva salvo que cambies Se repite.",
-    click_row_hint: "Haz clic en una fila para cambiarla. Escribe en título, ubicación, notas o asistentes.",
-    custom_recurrence_hint: "Repetición personalizada conservada. Cambia Se repite para reemplazarla.",
+    reminders_page_hint:
+        "Recordatorios de este evento. El relativo suena en cada ocurrencia; el absoluto, una vez.",
+    editing_series_hint:
+        "Editando la serie. Una regla personalizada se conserva salvo que cambies Se repite.",
+    click_row_hint:
+        "Haz clic en una fila para cambiarla. Escribe en título, ubicación, notas o asistentes.",
+    custom_recurrence_hint:
+        "Repetición personalizada conservada. Cambia Se repite para reemplazarla.",
     one_time_hint: "Evento único. Los recordatorios están en la página Recordatorios.",
     repeats_hint_template: "Se repite: {}. Los recordatorios están en la página Recordatorios.",
     activate_to_change_template: "{}. Activar para cambiar",
@@ -807,7 +818,8 @@ const ES: LocaleNames = LocaleNames {
     colour_label: "Color",
     default_reminder_label: "Recordatorio predeterminado",
     caldav_sync_title: "Sincronización CalDAV",
-    caldav_https_hint: "Solo HTTPS. La contraseña se guarda solo en esta sesión, nunca se almacena.",
+    caldav_https_hint:
+        "Solo HTTPS. La contraseña se guarda solo en esta sesión, nunca se almacena.",
     server_label: "Servidor",
     username_label: "Usuario",
     password_label: "Contraseña",
@@ -821,7 +833,8 @@ const ES: LocaleNames = LocaleNames {
     keep_mine: "Conservar el mío",
     keep_server: "Conservar el del servidor",
     keep_both: "Conservar ambos",
-    discovery_hint: "El descubrimiento elige el primer calendario del servidor (preferencia por nombre).",
+    discovery_hint:
+        "El descubrimiento elige el primer calendario del servidor (preferencia por nombre).",
     conflicts_hint: "Los conflictos nunca se sobrescriben en silencio; tú eliges aquí.",
     password_entered_template: "Contraseña, {} caracteres introducidos, solo para esta sesión",
     calendar_needs_name: "El calendario necesita un nombre",
@@ -839,8 +852,10 @@ const ES: LocaleNames = LocaleNames {
     caldav_sync_failed_template: "La sincronización CalDAV falló: {}",
     caldav_worker_stopped: "El proceso de sincronización CalDAV se detuvo inesperadamente",
     conflict_keep_local_status: "Conflicto: se conserva tu copia - sincroniza para subirla",
-    conflict_keep_remote_status: "Conflicto: se conserva la copia del servidor - sincroniza para bajarla",
-    conflict_keep_both_status: "Conflicto: se conservan ambas - sincroniza para subir la copia local",
+    conflict_keep_remote_status:
+        "Conflicto: se conserva la copia del servidor - sincroniza para bajarla",
+    conflict_keep_both_status:
+        "Conflicto: se conservan ambas - sincroniza para subir la copia local",
     reminder_snoozed_template: "Recordatorio pospuesto hasta {} UTC",
     reminder_already_dismissed: "Recordatorio ya descartado",
     reminder_dismissed_template: "Recordatorio descartado: {}",
@@ -863,7 +878,8 @@ const ES: LocaleNames = LocaleNames {
     loaded_events_template: "{} eventos cargados desde {}",
     new_store_template: "Nuevo almacén de calendarios en {} - haz clic en {} para empezar",
     imported_store_template: "Importado al almacén: {} añadidos, {} actualizados{}",
-    imported_memory_template: "{} eventos importados desde {} (solo en memoria - añade --store para conservarlos)",
+    imported_memory_template:
+        "{} eventos importados desde {} (solo en memoria - añade --store para conservarlos)",
     demo_data_note: "(datos de demostración)",
     reminders_next_7_heading: "Recordatorios (próximos 7 días):",
     local_copy_template: "{} (copia local)",
@@ -1550,7 +1566,10 @@ mod tests {
 
     #[test]
     fn try_from_tag_is_strict_for_cli_locale() {
-        assert_eq!(LocaleNames::try_from_tag("fr-FR.UTF-8").map(|l| l.tag), Some("fr"));
+        assert_eq!(
+            LocaleNames::try_from_tag("fr-FR.UTF-8").map(|l| l.tag),
+            Some("fr")
+        );
         assert_eq!(LocaleNames::try_from_tag("en").map(|l| l.tag), Some("en"));
         assert_eq!(LocaleNames::try_from_tag("ja-JP"), None);
         assert_eq!(LocaleNames::try_from_tag(""), None);
@@ -1880,8 +1899,17 @@ mod tests {
             }
             // Agenda is the same word in all four locales; the
             // other view labels must be translated.
-            for view in [ViewKind::Month, ViewKind::Week, ViewKind::Day, ViewKind::Year] {
-                assert_ne!(locale.view_label(view), en.view_label(view), "{tag} view label");
+            for view in [
+                ViewKind::Month,
+                ViewKind::Week,
+                ViewKind::Day,
+                ViewKind::Year,
+            ] {
+                assert_ne!(
+                    locale.view_label(view),
+                    en.view_label(view),
+                    "{tag} view label"
+                );
             }
         }
     }
@@ -1890,11 +1918,22 @@ mod tests {
     fn templates_keep_placeholders_and_fill_in_order() {
         for tag in ["en", "es", "fr", "de"] {
             let locale = LocaleNames::for_tag(tag);
-            assert_eq!(locale.calendar_row_template.matches("{}").count(), 3, "{tag}");
-            assert_eq!(locale.upcoming_reminder_template.matches("{}").count(), 5, "{tag}");
+            assert_eq!(
+                locale.calendar_row_template.matches("{}").count(),
+                3,
+                "{tag}"
+            );
+            assert_eq!(
+                locale.upcoming_reminder_template.matches("{}").count(),
+                5,
+                "{tag}"
+            );
             assert!(locale.saved_calendar_template.contains("{}"), "{tag}");
             let filled = locale.fill(locale.more_events_on_template, &["3", "2026-12-17"]);
-            assert!(filled.contains('3') && filled.contains("2026-12-17"), "{tag}: {filled}");
+            assert!(
+                filled.contains('3') && filled.contains("2026-12-17"),
+                "{tag}: {filled}"
+            );
             assert!(!filled.contains("{}"), "{tag}: {filled}");
         }
     }

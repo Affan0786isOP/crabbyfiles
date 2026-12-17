@@ -957,7 +957,10 @@ impl AgentApi {
         if name.chars().count() > MAX_CALENDAR_NAME_CHARS {
             return Err(refuse(
                 self,
-                format!("refused overlong calendar name ({} chars)", name.chars().count()),
+                format!(
+                    "refused overlong calendar name ({} chars)",
+                    name.chars().count()
+                ),
                 format!("calendar name too long (max {MAX_CALENDAR_NAME_CHARS} characters)"),
             ));
         }
@@ -996,9 +999,7 @@ impl AgentApi {
         };
         let default_reminder_minutes = match default_reminder_minutes {
             None => Some(DEFAULT_CALENDAR_REMINDER_MINUTES),
-            Some(minutes) if (0..=MAX_DEFAULT_REMINDER_MINUTES).contains(&minutes) => {
-                Some(minutes)
-            }
+            Some(minutes) if (0..=MAX_DEFAULT_REMINDER_MINUTES).contains(&minutes) => Some(minutes),
             Some(minutes) => {
                 return Err(refuse(
                     self,
@@ -1461,12 +1462,15 @@ mod tests {
         // Validation refusals store nothing.
         for bad_name in ["", "   ", "work", "WORK", " Work "] {
             assert!(
-                api.create_calendar(bad_name, None, None, true, now).is_err(),
+                api.create_calendar(bad_name, None, None, true, now)
+                    .is_err(),
                 "{bad_name:?}"
             );
         }
         let overlong = "x".repeat(MAX_CALENDAR_NAME_CHARS + 1);
-        assert!(api.create_calendar(&overlong, None, None, true, now).is_err());
+        assert!(api
+            .create_calendar(&overlong, None, None, true, now)
+            .is_err());
         for bad_color in ["red", "2563EB", "#12345", "#1234567", "#GGGGGG", ""] {
             assert!(
                 api.create_calendar("Projects", Some(bad_color), None, true, now)
@@ -1492,7 +1496,9 @@ mod tests {
         assert_eq!(api.store.calendars.len(), 5);
         assert_eq!(api.store.calendar(&created.id).unwrap(), &created);
         // Defaults fill colour and reminder; ids never collide.
-        let second = api.create_calendar("Travel", None, None, true, now).unwrap();
+        let second = api
+            .create_calendar("Travel", None, None, true, now)
+            .unwrap();
         assert_eq!(second.color_hex, DEFAULT_CALENDAR_COLOR_HEX);
         assert_eq!(
             second.default_reminder_minutes,
@@ -1500,7 +1506,9 @@ mod tests {
         );
         assert_ne!(second.id, created.id);
         // The new name is now taken, case-insensitively.
-        assert!(api.create_calendar("projects", None, None, true, now).is_err());
+        assert!(api
+            .create_calendar("projects", None, None, true, now)
+            .is_err());
         assert!(api
             .audit()
             .iter()
@@ -1624,9 +1632,7 @@ mod tests {
             .upcoming_reminders(at(2026, 12, 16, 0, 0), Some(500), now)
             .unwrap();
         assert_eq!(capped.len(), MAX_UPCOMING_REMINDERS);
-        assert!(capped
-            .windows(2)
-            .all(|w| w[0].trigger <= w[1].trigger));
+        assert!(capped.windows(2).all(|w| w[0].trigger <= w[1].trigger));
         let empty = api
             .upcoming_reminders(at(2026, 12, 16, 0, 0), Some(0), now)
             .unwrap();

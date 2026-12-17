@@ -1789,10 +1789,7 @@ impl SemanticApp for CalendarApp {
                 verb(
                     "upcoming_reminders",
                     false,
-                    &[
-                        ("from_unix", "integer", false),
-                        ("limit", "integer", false),
-                    ],
+                    &[("from_unix", "integer", false), ("limit", "integer", false)],
                 ),
                 verb("get_event", false, &[("id", "string", true)]),
                 verb(
@@ -2014,10 +2011,7 @@ impl SemanticApp for CalendarApp {
                         Json::obj(vec![
                             ("event_id", Json::s(&r.event_id)),
                             ("calendar_id", Json::s(&r.calendar_id)),
-                            (
-                                "title",
-                                r.title.as_ref().map(Json::s).unwrap_or(Json::Null),
-                            ),
+                            ("title", r.title.as_ref().map(Json::s).unwrap_or(Json::Null)),
                             ("trigger", dt_json(r.trigger)),
                             (
                                 "trigger_unix",

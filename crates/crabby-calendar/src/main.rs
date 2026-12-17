@@ -835,7 +835,9 @@ impl App {
                 self.focus.day,
                 self.focus.year
             ),
-            ViewKind::Agenda => self.locale.fill(self.locale.from_template, &[&self.focus.pretty()]),
+            ViewKind::Agenda => self
+                .locale
+                .fill(self.locale.from_template, &[&self.focus.pretty()]),
         }
     }
 
@@ -900,9 +902,9 @@ impl App {
         }
         match &self.meta.caldav {
             None => self.locale.local_only.into(),
-            Some(c) if !c.last_error.is_empty() => {
-                self.locale.fill(self.locale.caldav_error_template, &[&c.last_error])
-            }
+            Some(c) if !c.last_error.is_empty() => self
+                .locale
+                .fill(self.locale.caldav_error_template, &[&c.last_error]),
             Some(c) => match c.last_sync_unix {
                 Some(t) => self.locale.fill(
                     self.locale.caldav_synced_template,
@@ -1088,7 +1090,9 @@ impl App {
                     cal.default_reminder_minutes = reminder;
                     cal.visible = visible;
                 }
-                self.status = self.locale.fill(self.locale.saved_calendar_template, &[&name]);
+                self.status = self
+                    .locale
+                    .fill(self.locale.saved_calendar_template, &[&name]);
             }
             None => {
                 let base: String = name
@@ -1108,7 +1112,9 @@ impl App {
                 cal.default_reminder_minutes = reminder;
                 cal.visible = visible;
                 self.store.add_calendar(cal);
-                self.status = self.locale.fill(self.locale.added_calendar_template, &[&name]);
+                self.status = self
+                    .locale
+                    .fill(self.locale.added_calendar_template, &[&name]);
             }
         }
         self.dialog = None;
@@ -1180,7 +1186,9 @@ impl App {
             return false;
         }
         if let Err(e) = ServerUrl::parse(&server_url) {
-            self.status = self.locale.fill(self.locale.caldav_server_url_template, &[&e.to_string()]);
+            self.status = self
+                .locale
+                .fill(self.locale.caldav_server_url_template, &[&e.to_string()]);
             return false;
         }
         let local_calendar_id = self
@@ -1291,7 +1299,9 @@ impl App {
                 self.caldav_session = session;
                 self.status = match result {
                     Ok(summary) => summary,
-                    Err(e) => self.locale.fill(self.locale.caldav_sync_failed_template, &[&e]),
+                    Err(e) => self
+                        .locale
+                        .fill(self.locale.caldav_sync_failed_template, &[&e]),
                 };
                 self.persist();
                 true
@@ -1320,7 +1330,9 @@ impl App {
                 copy.id = new_uid.clone();
                 copy.uid = new_uid.clone();
                 copy.recurrence_id = None;
-                copy.title = self.locale.fill(self.locale.local_copy_template, &[&copy.title.clone()]);
+                copy.title = self
+                    .locale
+                    .fill(self.locale.local_copy_template, &[&copy.title.clone()]);
                 self.store.add_event(copy);
             }
         }
@@ -1357,12 +1369,8 @@ impl App {
         }
         self.status = match choice {
             ConflictChoice::KeepLocal => self.locale.conflict_keep_local_status.into(),
-            ConflictChoice::KeepRemote => {
-                self.locale.conflict_keep_remote_status.into()
-            }
-            ConflictChoice::KeepBoth => {
-                self.locale.conflict_keep_both_status.into()
-            }
+            ConflictChoice::KeepRemote => self.locale.conflict_keep_remote_status.into(),
+            ConflictChoice::KeepBoth => self.locale.conflict_keep_both_status.into(),
         };
         self.persist();
     }
@@ -1406,12 +1414,16 @@ impl App {
                 now_utc(),
             );
             self.status = match until {
-                Some(until) => self.locale.fill(self.locale.reminder_snoozed_template, &[&until.time.hhmm()]),
+                Some(until) => self
+                    .locale
+                    .fill(self.locale.reminder_snoozed_template, &[&until.time.hhmm()]),
                 None => self.locale.reminder_already_dismissed.into(),
             };
         } else {
             self.reminder_engine.dismiss(&key);
-            self.status = self.locale.fill(self.locale.reminder_dismissed_template, &[&due.title]);
+            self.status = self
+                .locale
+                .fill(self.locale.reminder_dismissed_template, &[&due.title]);
         }
         self.persist();
     }
@@ -1427,7 +1439,10 @@ impl App {
         }
         if let Some(path) = &self.store_path {
             if let Err(e) = save_store_with_meta(&self.store, &self.meta, path) {
-                self.status = self.locale.fill(self.locale.could_not_save_template, &[&path.display().to_string(), &e.to_string()]);
+                self.status = self.locale.fill(
+                    self.locale.could_not_save_template,
+                    &[&path.display().to_string(), &e.to_string()],
+                );
             }
         }
     }
@@ -1597,10 +1612,12 @@ impl App {
             if editing_id.is_some() {
                 self.locale.fill(self.locale.saved_template, &[&title])
             } else {
-                self.locale.fill(self.locale.added_on_template, &[&title, &date.pretty()])
+                self.locale
+                    .fill(self.locale.added_on_template, &[&title, &date.pretty()])
             }
         } else {
-            self.locale.fill(self.locale.saved_warnings_template, &[&problems.join(", ")])
+            self.locale
+                .fill(self.locale.saved_warnings_template, &[&problems.join(", ")])
         };
         self.persist();
     }
@@ -1615,7 +1632,12 @@ impl App {
                 self.dialog = None;
                 self.persist();
             }
-            Err(e) => self.status = self.locale.fill(self.locale.could_not_cancel_occurrence_template, &[&e.to_string()]),
+            Err(e) => {
+                self.status = self.locale.fill(
+                    self.locale.could_not_cancel_occurrence_template,
+                    &[&e.to_string()],
+                )
+            }
         }
     }
 
@@ -1634,7 +1656,11 @@ impl App {
                 self.persist();
                 self.open_edit_event(&detached.event_id);
             }
-            Err(e) => self.status = self.locale.fill(self.locale.could_not_detach_template, &[&e.to_string()]),
+            Err(e) => {
+                self.status = self
+                    .locale
+                    .fill(self.locale.could_not_detach_template, &[&e.to_string()])
+            }
         }
     }
 
@@ -1646,11 +1672,18 @@ impl App {
         };
         match restore_occurrence(&mut self.store, event_id, last) {
             Ok(()) => {
-                self.status = self.locale.fill(self.locale.restored_occurrence_template, &[&last.date.pretty()]);
+                self.status = self.locale.fill(
+                    self.locale.restored_occurrence_template,
+                    &[&last.date.pretty()],
+                );
                 self.dialog = None;
                 self.persist();
             }
-            Err(e) => self.status = self.locale.fill(self.locale.could_not_restore_template, &[&e.to_string()]),
+            Err(e) => {
+                self.status = self
+                    .locale
+                    .fill(self.locale.could_not_restore_template, &[&e.to_string()])
+            }
         }
     }
 
@@ -2151,7 +2184,11 @@ impl App {
                         self.status = format!(
                             "{} {}",
                             cal.name,
-                            if cal.visible { self.locale.shown_label.to_lowercase() } else { self.locale.hidden_label.to_lowercase() }
+                            if cal.visible {
+                                self.locale.shown_label.to_lowercase()
+                            } else {
+                                self.locale.hidden_label.to_lowercase()
+                            }
                         );
                         self.persist();
                     }
@@ -2166,7 +2203,9 @@ impl App {
                         if let Some(start) = next {
                             self.focus = start.date;
                             self.view = ViewKind::Day;
-                            self.status = self.locale.fill(self.locale.jumped_to_template, &[&start.date.pretty()]);
+                            self.status = self
+                                .locale
+                                .fill(self.locale.jumped_to_template, &[&start.date.pretty()]);
                         }
                         self.query.clear();
                         self.editing = true;
@@ -2215,7 +2254,10 @@ impl App {
                 } else {
                     Weekday::Mon
                 };
-                self.status = self.locale.fill(self.locale.week_starts_template, &[self.locale.weekday_long(self.meta.week_start)]);
+                self.status = self.locale.fill(
+                    self.locale.week_starts_template,
+                    &[self.locale.weekday_long(self.meta.week_start)],
+                );
                 self.persist();
             }
             "sync-configure" if self.dialog.is_none() => {
@@ -3288,9 +3330,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.hits.push_semantic(
             l.prev_btn,
             "prev-period",
-            HitMeta::button(app.locale.fill(app.locale.previous_period_template, &[period]))
-                .shortcut("PageUp")
-                .disabled(blocked),
+            HitMeta::button(
+                app.locale
+                    .fill(app.locale.previous_period_template, &[period]),
+            )
+            .shortcut("PageUp")
+            .disabled(blocked),
         );
         app.hits.push_semantic(
             l.next_btn,
@@ -3318,10 +3363,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 )
                 .role(ui::Role::RadioButton)
                 .group(app.locale.view_group)
-                    .access_key(*key)
-                    .checked(i == view_idx)
-                    .selected(i == view_idx)
-                    .disabled(blocked),
+                .access_key(*key)
+                .checked(i == view_idx)
+                .selected(i == view_idx)
+                .disabled(blocked),
             );
         }
         app.hits.push_semantic(
@@ -3399,7 +3444,8 @@ fn draw_reminder_banner(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         app.locale.fill(
             app.locale.starts_template,
             &[
-                app.locale.weekday_short(due.occurrence_start.date.weekday()),
+                app.locale
+                    .weekday_short(due.occurrence_start.date.weekday()),
                 &due.occurrence_start.time.hhmm(),
             ],
         ),
@@ -3420,7 +3466,13 @@ fn draw_reminder_banner(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             String::new()
         },
         if app.due_reminders.len() > 1 {
-            format!("  ·  {}", app.locale.fill(app.locale.more_template, &[&(app.due_reminders.len() - 1).to_string()]))
+            format!(
+                "  ·  {}",
+                app.locale.fill(
+                    app.locale.more_template,
+                    &[&(app.due_reminders.len() - 1).to_string()]
+                )
+            )
         } else {
             String::new()
         }
@@ -3436,20 +3488,30 @@ fn draw_reminder_banner(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     app.hits.push_semantic(
         card,
         "reminder:bg",
-        HitMeta::button(app.locale.fill(app.locale.reminder_banner_template, &[&due.title, &when]))
-            .role(ui::Role::Dialog)
-            .disabled(true),
+        HitMeta::button(
+            app.locale
+                .fill(app.locale.reminder_banner_template, &[&due.title, &when]),
+        )
+        .role(ui::Role::Dialog)
+        .disabled(true),
     );
     app.hits.push_semantic(
         snooze,
         "reminder-snooze",
-        HitMeta::button(app.locale.fill(app.locale.snooze_reminder_template, &[&due.title]))
-            .disabled(app.is_syncing()),
+        HitMeta::button(
+            app.locale
+                .fill(app.locale.snooze_reminder_template, &[&due.title]),
+        )
+        .disabled(app.is_syncing()),
     );
     app.hits.push_semantic(
         dismiss,
         "reminder-dismiss",
-        HitMeta::button(app.locale.fill(app.locale.dismiss_reminder_template, &[&due.title])).disabled(app.is_syncing()),
+        HitMeta::button(
+            app.locale
+                .fill(app.locale.dismiss_reminder_template, &[&due.title]),
+        )
+        .disabled(app.is_syncing()),
     );
     button(app, text, p, snooze, app.locale.snooze_10, false);
     button(app, text, p, dismiss, app.locale.dismiss, true);
@@ -3657,19 +3719,21 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             app.hits.push_semantic(
                 r,
                 format!("calendar:{i}"),
-                HitMeta::button(app.locale.fill(
-                    app.locale.calendar_row_template,
-                    &[
-                        &cal.name,
-                        &count.to_string(),
-                        &if cal.visible {
-                            app.locale.shown_label
-                        } else {
-                            app.locale.hidden_label
-                        }
-                        .to_lowercase(),
-                    ],
-                ))
+                HitMeta::button(
+                    app.locale.fill(
+                        app.locale.calendar_row_template,
+                        &[
+                            &cal.name,
+                            &count.to_string(),
+                            &if cal.visible {
+                                app.locale.shown_label
+                            } else {
+                                app.locale.hidden_label
+                            }
+                            .to_lowercase(),
+                        ],
+                    ),
+                )
                 .role(ui::Role::CheckBox)
                 .group(app.locale.calendars)
                 .checked(cal.visible)
@@ -3678,9 +3742,12 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             app.hits.push_semantic(
                 Rect::new(r.right() - 28.0, r.y(), 28.0, r.height()),
                 format!("calendar-edit:{i}"),
-                HitMeta::button(app.locale.fill(app.locale.edit_calendar_template, &[&cal.name]))
-                    .group(app.locale.calendar_edit_group)
-                    .disabled(blocked),
+                HitMeta::button(
+                    app.locale
+                        .fill(app.locale.edit_calendar_template, &[&cal.name]),
+                )
+                .group(app.locale.calendar_edit_group)
+                .disabled(blocked),
             );
         }
     }
@@ -3754,7 +3821,13 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                 if r.repeat_count == 0 {
                     app.locale.once_word.to_string()
                 } else {
-                    app.locale.fill(app.locale.firing_template, &[&(r.repeat_index + 1).to_string(), &(r.repeat_count + 1).to_string()])
+                    app.locale.fill(
+                        app.locale.firing_template,
+                        &[
+                            &(r.repeat_index + 1).to_string(),
+                            &(r.repeat_count + 1).to_string(),
+                        ],
+                    )
                 }
             } else if r.repeat_count == 0 {
                 r.label().to_lowercase()
@@ -3814,7 +3887,14 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             },
         );
         p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(36));
-        text.draw(p, &app.locale.sync_heading.to_uppercase(), card.x() + 14.0, card.y() + 22.0, 11.0, faint);
+        text.draw(
+            p,
+            &app.locale.sync_heading.to_uppercase(),
+            card.x() + 14.0,
+            card.y() + 22.0,
+            11.0,
+            faint,
+        );
         text.draw(
             p,
             &text.fit(&app.sync_label(), 12.0, card.width() - 28.0),
@@ -3840,7 +3920,10 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         p.border(toggle, 8.0, 1.0, Color::WHITE.with_alpha(36));
         text.draw_center(
             p,
-            &app.locale.fill(app.locale.week_template, &[app.locale.weekday_short(app.week_start())]),
+            &app.locale.fill(
+                app.locale.week_template,
+                &[app.locale.weekday_short(app.week_start())],
+            ),
             toggle.center().x,
             toggle.center().y + 4.5,
             11.5,
@@ -3851,8 +3934,11 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             app.hits.push_semantic(
                 card,
                 "sync-configure",
-                HitMeta::button(app.locale.fill(app.locale.configure_caldav_template, &[&app.sync_label()]))
-                    .disabled(blocked),
+                HitMeta::button(
+                    app.locale
+                        .fill(app.locale.configure_caldav_template, &[&app.sync_label()]),
+                )
+                .disabled(blocked),
             );
             app.hits.push_semantic(
                 toggle,
@@ -4096,7 +4182,8 @@ fn draw_month(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             if more > 0 {
                 text.draw(
                     p,
-                    &app.locale.fill(app.locale.more_template, &[&more.to_string()]),
+                    &app.locale
+                        .fill(app.locale.more_template, &[&more.to_string()]),
                     r.x() + 8.0,
                     r.y() + 30.0 + shown.len() as f32 * 21.0 + 13.0,
                     11.0,
@@ -4111,9 +4198,12 @@ fn draw_month(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                             18.0,
                         ),
                         format!("more-events:{}", cell.date.iso()),
-                        HitMeta::button(app.locale.fill(app.locale.more_events_on_template, &[&more.to_string(), &cell.date.pretty()]))
-                            .role(ui::Role::Label)
-                            .disabled(true),
+                        HitMeta::button(app.locale.fill(
+                            app.locale.more_events_on_template,
+                            &[&more.to_string(), &cell.date.pretty()],
+                        ))
+                        .role(ui::Role::Label)
+                        .disabled(true),
                     );
                 }
             }
@@ -4294,7 +4384,11 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
                     app.locale,
                 ))
                 .role(ui::Role::ListItem)
-                .group(if days.len() > 1 { app.locale.week_days } else { app.locale.view_label(ViewKind::Day) })
+                .group(if days.len() > 1 {
+                    app.locale.week_days
+                } else {
+                    app.locale.view_label(ViewKind::Day)
+                })
                 .selected(day.date == app.focus)
                 .disabled(blocked),
             );
@@ -4479,7 +4573,14 @@ fn draw_day(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         l.main.width() * 0.38 - 30.0,
         l.main.height() - 32.0,
     );
-    text.draw(p, &app.locale.schedule_heading.to_uppercase(), side.x(), side.y() + 14.0, 11.5, t.text_faint);
+    text.draw(
+        p,
+        &app.locale.schedule_heading.to_uppercase(),
+        side.x(),
+        side.y() + 14.0,
+        11.5,
+        t.text_faint,
+    );
     let mut y = side.y() + 30.0;
     let mut rows: Vec<&Occurrence> = dv.all_day.iter().collect();
     rows.extend(dv.blocks.iter().map(|b| &b.occurrence));
@@ -4506,7 +4607,8 @@ fn draw_day(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw(
             p,
-            &app.locale.fill(app.locale.use_new_event_template, &[app.locale.new_event]),
+            &app.locale
+                .fill(app.locale.use_new_event_template, &[app.locale.new_event]),
             side.x(),
             y + 38.0,
             12.5,
@@ -4724,9 +4826,12 @@ fn draw_search_results(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) 
     app.hits.push_semantic(
         r,
         "search-results:bg",
-        HitMeta::button(app.locale.fill(app.locale.search_results_for_template, &[&app.query]))
-            .role(ui::Role::List)
-            .disabled(true),
+        HitMeta::button(
+            app.locale
+                .fill(app.locale.search_results_for_template, &[&app.query]),
+        )
+        .role(ui::Role::List)
+        .disabled(true),
     );
     if hits.is_empty() {
         text.draw(
@@ -4948,7 +5053,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         "form:attendees",
                         true,
                     ),
-                    (app.locale.date_label.into(), form.date.pretty(), "form:date-next", false),
+                    (
+                        app.locale.date_label.into(),
+                        form.date.pretty(),
+                        "form:date-next",
+                        false,
+                    ),
                     (
                         app.locale.starts_label.into(),
                         if form.all_day {
@@ -4993,7 +5103,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         "form:all-day",
                         false,
                     ),
-                    (app.locale.calendar_label.into(), cal_name, "form:calendar", false),
+                    (
+                        app.locale.calendar_label.into(),
+                        cal_name,
+                        "form:calendar",
+                        false,
+                    ),
                     (
                         app.locale.timezone_label.into(),
                         form.event_timezone.label(),
@@ -5034,7 +5149,9 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                             RecurrenceChoice::None | RecurrenceChoice::Custom => "—".into(),
                             _ => match form.recurrence_count {
                                 None => app.locale.never_word.into(),
-                                Some(n) => app.locale.fill(app.locale.after_times_template, &[&n.to_string()]),
+                                Some(n) => app
+                                    .locale
+                                    .fill(app.locale.after_times_template, &[&n.to_string()]),
                             },
                         },
                         "form:recurrence-end",
@@ -5069,7 +5186,9 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         } else {
                             match form.repeat_count.trim().parse::<u32>() {
                                 Ok(1) => app.locale.more_time_one.into(),
-                                Ok(n) => app.locale.fill(app.locale.more_times_template, &[&n.to_string()]),
+                                Ok(n) => app
+                                    .locale
+                                    .fill(app.locale.more_times_template, &[&n.to_string()]),
                                 Err(_) => form.repeat_count.clone(),
                             }
                         },
@@ -5084,7 +5203,10 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                                 format!("— {}", form.repeat_interval_unit.label(app.locale, 2))
                             } else {
                                 let n: i64 = amount.parse().unwrap_or(2);
-                                format!("{amount} {}", form.repeat_interval_unit.label(app.locale, n))
+                                format!(
+                                    "{amount} {}",
+                                    form.repeat_interval_unit.label(app.locale, n)
+                                )
                             }
                         },
                         "form:repeat-interval",
@@ -5111,7 +5233,9 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         } else {
                             match form.abs_repeat_count.trim().parse::<u32>() {
                                 Ok(1) => app.locale.more_time_one.into(),
-                                Ok(n) => app.locale.fill(app.locale.more_times_template, &[&n.to_string()]),
+                                Ok(n) => app
+                                    .locale
+                                    .fill(app.locale.more_times_template, &[&n.to_string()]),
                                 Err(_) => form.abs_repeat_count.clone(),
                             }
                         },
@@ -5126,7 +5250,10 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                                 format!("— {}", form.abs_repeat_interval_unit.label(app.locale, 2))
                             } else {
                                 let n: i64 = amount.parse().unwrap_or(2);
-                                format!("{amount} {}", form.abs_repeat_interval_unit.label(app.locale, n))
+                                format!(
+                                    "{amount} {}",
+                                    form.abs_repeat_interval_unit.label(app.locale, n)
+                                )
                             }
                         },
                         "form:abs-repeat-interval",
@@ -5206,9 +5333,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         .group(app.locale.event_fields)
                         .disabled(blocked)
                 } else {
-                    HitMeta::button(app.locale.fill(app.locale.activate_to_change_template, &[&row_label]))
-                        .group(app.locale.event_fields)
-                        .disabled(blocked)
+                    HitMeta::button(
+                        app.locale
+                            .fill(app.locale.activate_to_change_template, &[&row_label]),
+                    )
+                    .group(app.locale.event_fields)
+                    .disabled(blocked)
                 };
                 app.hits.push_semantic(fr, *id, meta);
                 // Stepper sub-hits: date prev, repeat count -/+,
@@ -5217,9 +5347,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     app.hits.push_semantic(
                         Rect::new(fr.right() - 54.0, fr.y(), 24.0, fr.height()),
                         "form:date-prev",
-                        HitMeta::button(app.locale.fill(app.locale.previous_day_template, &[label, value]))
-                            .group(app.locale.event_fields)
-                            .disabled(blocked),
+                        HitMeta::button(
+                            app.locale
+                                .fill(app.locale.previous_day_template, &[label, value]),
+                        )
+                        .group(app.locale.event_fields)
+                        .disabled(blocked),
                     );
                 }
                 if *id == "form:repeat-count" || *id == "form:abs-repeat-count" {
@@ -5231,16 +5364,22 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     app.hits.push_semantic(
                         Rect::new(fr.right() - 54.0, fr.y(), 24.0, fr.height()),
                         dec,
-                        HitMeta::button(app.locale.fill(app.locale.decrease_template, &[label, value]))
-                            .group(app.locale.event_fields)
-                            .disabled(blocked),
+                        HitMeta::button(
+                            app.locale
+                                .fill(app.locale.decrease_template, &[label, value]),
+                        )
+                        .group(app.locale.event_fields)
+                        .disabled(blocked),
                     );
                     app.hits.push_semantic(
                         Rect::new(fr.right() - 30.0, fr.y(), 30.0, fr.height()),
                         inc,
-                        HitMeta::button(app.locale.fill(app.locale.increase_template, &[label, value]))
-                            .group(app.locale.event_fields)
-                            .disabled(blocked),
+                        HitMeta::button(
+                            app.locale
+                                .fill(app.locale.increase_template, &[label, value]),
+                        )
+                        .group(app.locale.event_fields)
+                        .disabled(blocked),
                     );
                     chevron(p, fr.right() - 42.0, fr.center().y, -1.0, t.text_faint);
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
@@ -5254,9 +5393,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     app.hits.push_semantic(
                         Rect::new(fr.right() - 30.0, fr.y(), 30.0, fr.height()),
                         unit,
-                        HitMeta::button(app.locale.fill(app.locale.change_unit_template, &[label, value]))
-                            .group(app.locale.event_fields)
-                            .disabled(blocked),
+                        HitMeta::button(
+                            app.locale
+                                .fill(app.locale.change_unit_template, &[label, value]),
+                        )
+                        .group(app.locale.event_fields)
+                        .disabled(blocked),
                     );
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
                 }
@@ -5366,7 +5508,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .unwrap_or_default();
             let end = occurrence_start.add_seconds(event.duration_seconds());
             let when = if event.all_day {
-                format!("{} · {}", occurrence_start.date.pretty(), app.locale.all_day)
+                format!(
+                    "{} · {}",
+                    occurrence_start.date.pretty(),
+                    app.locale.all_day
+                )
             } else {
                 format!(
                     "{} · {} – {}",
@@ -5398,13 +5544,19 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 ));
             }
             if !event.attendees.is_empty() {
-                rows.push((app.locale.attendees_label.into(), event.attendees.join(", ")));
+                rows.push((
+                    app.locale.attendees_label.into(),
+                    event.attendees.join(", "),
+                ));
             }
             if !event.organizer.is_empty() {
                 rows.push((app.locale.organizer_label.into(), event.organizer.clone()));
             }
             if !event.categories.is_empty() {
-                rows.push((app.locale.categories_label.into(), event.categories.join(", ")));
+                rows.push((
+                    app.locale.categories_label.into(),
+                    event.categories.join(", "),
+                ));
             }
             if !event.url.is_empty() {
                 rows.push(("URL".into(), event.url.clone()));
@@ -5421,7 +5573,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if let Some(rid) = event.recurrence_id {
                 rows.push((
                     app.locale.override_of_label.into(),
-                    app.locale.fill(app.locale.occurrence_template, &[&rid.date.pretty()]),
+                    app.locale
+                        .fill(app.locale.occurrence_template, &[&rid.date.pretty()]),
                 ));
             }
             if !event.description.is_empty() {
@@ -5458,9 +5611,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .role(ui::Role::Label)
                 .disabled(true),
             );
-            for (rect, action, label) in
-                detail_button_rects(r, event.recurrence.is_some(), !event.exdates.is_empty(), app.locale)
-            {
+            for (rect, action, label) in detail_button_rects(
+                r,
+                event.recurrence.is_some(),
+                !event.exdates.is_empty(),
+                app.locale,
+            ) {
                 let mut meta = HitMeta::button(label.clone())
                     .group(app.locale.event_actions)
                     .disabled(blocked);
@@ -5587,9 +5743,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         .group(app.locale.calendar_fields)
                         .disabled(blocked)
                 } else {
-                    HitMeta::button(app.locale.fill(app.locale.activate_to_change_template, &[&row_label]))
-                        .group(app.locale.calendar_fields)
-                        .disabled(blocked)
+                    HitMeta::button(
+                        app.locale
+                            .fill(app.locale.activate_to_change_template, &[&row_label]),
+                    )
+                    .group(app.locale.calendar_fields)
+                    .disabled(blocked)
                 };
                 app.hits.push_semantic(fr, *id, meta);
             }
@@ -5644,7 +5803,14 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             button(app, text, p, primary, app.locale.save, true);
         }
         Some(Dialog::CalDav(form)) => {
-            text.draw(p, app.locale.caldav_sync_title, r.x() + 28.0, r.y() + 44.0, 20.0, t.text);
+            text.draw(
+                p,
+                app.locale.caldav_sync_title,
+                r.x() + 28.0,
+                r.y() + 44.0,
+                20.0,
+                t.text,
+            );
             text.draw(
                 p,
                 app.locale.caldav_https_hint,
@@ -5666,7 +5832,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     form.server_url.clone(),
                     "https://dav.example.com/",
                 ),
-                (app.locale.username_label, form.username.clone(), "you@example.com"),
+                (
+                    app.locale.username_label,
+                    form.username.clone(),
+                    "you@example.com",
+                ),
                 (
                     app.locale.password_label,
                     "\u{2022}".repeat(form.password.chars().count()),
@@ -5709,7 +5879,10 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             let state_line = if app.is_syncing() {
                 app.locale.syncing_ellipsis.to_string()
             } else if app.incremental_sync() {
-                app.locale.fill(app.locale.incremental_sync_on_template, &[&app.sync_label()])
+                app.locale.fill(
+                    app.locale.incremental_sync_on_template,
+                    &[&app.sync_label()],
+                )
             } else {
                 app.sync_label()
             };
@@ -5725,7 +5898,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 text.draw(
                     p,
                     &text.fit(
-                        &app.locale.fill(app.locale.conflict_template, &[&conflict.uid]),
+                        &app.locale
+                            .fill(app.locale.conflict_template, &[&conflict.uid]),
                         12.5,
                         r.width() - 56.0,
                     ),
@@ -5734,11 +5908,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     12.5,
                     t.danger,
                 );
-                for (rect, label) in
-                    conflict_btns
-                        .iter()
-                        .zip([app.locale.keep_mine, app.locale.keep_server, app.locale.keep_both])
-                {
+                for (rect, label) in conflict_btns.iter().zip([
+                    app.locale.keep_mine,
+                    app.locale.keep_server,
+                    app.locale.keep_both,
+                ]) {
                     button(app, text, p, *rect, label, false);
                 }
             } else {
@@ -5798,19 +5972,33 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 app.hits.push_semantic(
                     fields[3],
                     "caldav:local-calendar",
-                    HitMeta::button(app.locale.fill(app.locale.activate_to_change_template, &[&format!("{}: {}", app.locale.local_calendar_label, rows[3].1)]))
-                        .group(app.locale.caldav_fields)
-                        .disabled(blocked),
+                    HitMeta::button(app.locale.fill(
+                        app.locale.activate_to_change_template,
+                        &[&format!(
+                            "{}: {}",
+                            app.locale.local_calendar_label, rows[3].1
+                        )],
+                    ))
+                    .group(app.locale.caldav_fields)
+                    .disabled(blocked),
                 );
                 if app.caldav_session.conflicts.first().is_some() {
                     for (rect, id, label) in [
-                        (conflict_btns[0], "caldav:conflict-keep-local", app.locale.keep_mine),
+                        (
+                            conflict_btns[0],
+                            "caldav:conflict-keep-local",
+                            app.locale.keep_mine,
+                        ),
                         (
                             conflict_btns[1],
                             "caldav:conflict-keep-remote",
                             app.locale.keep_server,
                         ),
-                        (conflict_btns[2], "caldav:conflict-keep-both", app.locale.keep_both),
+                        (
+                            conflict_btns[2],
+                            "caldav:conflict-keep-both",
+                            app.locale.keep_both,
+                        ),
                     ] {
                         app.hits.push_semantic(
                             rect,
@@ -6018,9 +6206,10 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
             "--version" | "-V" => out.version = true,
             "--locale" => {
                 let v = value("--locale", inline)?;
-                out.locale = Some(LocaleNames::try_from_tag(&v).ok_or_else(|| {
-                    format!("unsupported --locale {v:?} (en|es|fr|de)")
-                })?);
+                out.locale = Some(
+                    LocaleNames::try_from_tag(&v)
+                        .ok_or_else(|| format!("unsupported --locale {v:?} (en|es|fr|de)"))?,
+                );
             }
             "--once" => out.once = true,
             "--theme" => {
@@ -6091,7 +6280,10 @@ fn build_app(args: &Args) -> Result<App, String> {
                 store,
                 meta,
                 false,
-                locale.fill(locale.loaded_events_template, &[&n.to_string(), &path.display().to_string()]),
+                locale.fill(
+                    locale.loaded_events_template,
+                    &[&n.to_string(), &path.display().to_string()],
+                ),
             )
         } else {
             let mut store = CalendarStore::new();
@@ -6152,10 +6344,7 @@ fn build_app(args: &Args) -> Result<App, String> {
             for event in imp.events {
                 store.add_event(event);
             }
-            status = locale.fill(
-                locale.imported_memory_template,
-                &[&n.to_string(), &name],
-            );
+            status = locale.fill(locale.imported_memory_template, &[&n.to_string(), &name]);
         }
     }
 
@@ -6403,7 +6592,11 @@ fn print_once(app: &App) {
     println!(
         "Crabby Calendar — {}{}",
         app.period_title(),
-        if app.demo { format!(" {}", app.locale.demo_data_note) } else { String::new() }
+        if app.demo {
+            format!(" {}", app.locale.demo_data_note)
+        } else {
+            String::new()
+        }
     );
     for day in agenda_view(&app.store, app.focus, 14, app.today) {
         println!(
