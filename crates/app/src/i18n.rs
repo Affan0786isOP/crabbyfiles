@@ -1650,10 +1650,10 @@ const STRINGS: &[(&str, [&str; 7])] = &[
         "dialog.trash_restore",
         [
             "You can restore them from the trash later.",
-            "Puedes restaurarlos desde la papelera.",
-            "Vous pourrez les restaurer depuis la corbeille.",
+            "Puedes restaurarlos desde la papelera más tarde.",
+            "Vous pourrez les restaurer plus tard depuis la corbeille.",
             "Du kannst sie später wiederherstellen.",
-            "Их можно восстановить из корзины.",
+            "Их можно позже восстановить из корзины.",
             "後でゴミ箱から復元できます。",
             "يمكنك استعادتها من المهملات لاحقًا.",
         ],
@@ -2220,5 +2220,44 @@ mod tests {
             LANGUAGES.len(),
             FULL_LANGUAGES.len() + EXTRA_LANGUAGES.len()
         );
+        // Partial plurals: keys must be real plural keys, and each
+        // language must carry exactly the categories
+        // foundation::i18n::plural_category can return for it
+        // (hi/pt one/other, zh/ko other, it one/many/other), each
+        // template non-empty with {count}. Nothing checked
+        // EXTRA_PLURALS before; a missing reachable category would
+        // silently fall back at runtime.
+        use PluralCategory::*;
+        let expected: [&[PluralCategory]; 5] = [
+            &[One, Other],
+            &[One, Other],
+            &[Other],
+            &[Other],
+            &[One, Many, Other],
+        ];
+        let mut seen_plurals = std::collections::HashSet::new();
+        for (key, per_lang) in crate::i18n_extra::EXTRA_PLURALS {
+            assert!(seen_plurals.insert(*key), "duplicate extra plural {key}");
+            assert!(
+                PLURALS.iter().any(|(k, _)| *k == *key),
+                "extra plural {key} not in full PLURALS"
+            );
+            assert_eq!(per_lang.len(), EXTRA_LANGUAGES.len(), "{key} languages");
+            for (i, forms) in per_lang.iter().enumerate() {
+                let cats: Vec<PluralCategory> = forms.iter().map(|(cat, _)| *cat).collect();
+                assert_eq!(
+                    cats, expected[i],
+                    "{key} {} plural categories",
+                    EXTRA_LANGUAGES[i].0
+                );
+                for (_, template) in *forms {
+                    assert!(
+                        !template.trim().is_empty() && template.contains("{count}"),
+                        "{key} {} plural template {template:?}",
+                        EXTRA_LANGUAGES[i].0
+                    );
+                }
+            }
+        }
     }
 }
