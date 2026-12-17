@@ -92,14 +92,9 @@ pub(crate) fn trailer_value(data: &[u8], key: &str) -> Option<String> {
 }
 
 pub(crate) fn parse_ref(s: &str) -> Option<u32> {
-    let mut it = s.split_whitespace();
-    let num: u32 = it.next()?.parse().ok()?;
-    let _gen: u32 = it.next()?.parse().ok()?;
-    if it.next()? == "R" {
-        Some(num)
-    } else {
-        None
-    }
+    // Shared with scan: producers may write `47 0 R/Resources`
+    // with no whitespace after the `R` keyword.
+    crate::scan::parse_ref(s)
 }
 
 pub(crate) fn dict_ref(dict: &str, key: &str) -> Option<u32> {
