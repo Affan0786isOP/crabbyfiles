@@ -45,11 +45,17 @@
 //!   intensity stereo and TNS ([`aac_spectral`] + normative
 //!   [`aac_tables`], ffmpeg AAC-LC fixtures matching
 //!   reference PCM), and AAC-LC mono/stereo ADTS streams
-//!   play; other AAC profiles/layouts and MP4/M4A AAC stay
-//!   indexed-only; HE-AAC SBR extension payloads are
-//!   stage-1 parsed ([`aac_sbr`]: header/grid/dtdf) and
-//!   flagged unapplied, envelope/QMF reconstruction and PS
-//!   not implemented. ALAC-in-MP4/M4A
+//!   and MP4/M4A AAC tracks play ([`mp4::index_aac_frames`]
+//!   + [`mp4::Mp4AacDecoder`], ffmpeg M4A fixtures matching
+//!   reference PCM); other AAC profiles/layouts (HE-AAC,
+//!   multichannel, Main/SSR/LTP) stay indexed-only; HE-AAC
+//!   SBR extension payloads are parsed and envelope-decoded
+//!   ([`aac_sbr`]: header/grid/dtdf, band tables,
+//!   envelope/noise Huffman data, QMF analysis/synthesis,
+//!   patch map, limiter table, dequantization and envelope
+//!   gains) and flagged unapplied; HF whitening/smoothing/
+//!   noise application, decoder wiring and PS not
+//!   implemented. ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
 //!   tables (exact coded samples/seek cues) and
@@ -127,8 +133,13 @@ pub use aac::{
     AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
 };
 pub use aac_sbr::{
-    parse_sbr_extension_data, SbrChannelGrid, SbrExtension, SbrFrameClass, SbrHeader, EXT_SBR_DATA,
-    EXT_SBR_DATA_CRC,
+    apply_sbr_patches, compute_sbr_envelope_gains, decode_sbr_extension_data,
+    dequantize_sbr_coupled_envelope, dequantize_sbr_coupled_noise, dequantize_sbr_envelope,
+    dequantize_sbr_noise, derive_sbr_band_tables, derive_sbr_limiter_bands, derive_sbr_patches,
+    parse_sbr_extension_data, sbr_qmf_prototype, SbrBandTables, SbrChannelData, SbrChannelGrid,
+    SbrDecoded, SbrEnvelopeGains, SbrExtension, SbrFrameClass, SbrHeader, SbrPatch, SbrPrevChannel,
+    SbrQmfAnalysis, SbrQmfSample, SbrQmfSynthesis, EXT_SBR_DATA, EXT_SBR_DATA_CRC,
+    SBR_SAMPLE_RATES,
 };
 pub use aac_spectral::{
     aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
@@ -153,9 +164,10 @@ pub use celt::{
 pub use celt_synth::CeltDecoder;
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use h264::{
-    parse_annex_b_access_units, parse_avcc, parse_cavlc_i_slice, parse_nal_header, parse_pps,
-    parse_slice_header, parse_sps, split_annex_b, split_length_prefixed, AccessUnitInfo,
-    AvccConfig, CavlcBlock, CavlcISlice, IntraMbKind, MacroblockInfo, NalHeader, NalType, Pps,
+    parse_annex_b_access_units, parse_avcc, parse_cavlc_i_slice, parse_cavlc_slice,
+    parse_nal_header, parse_pps, parse_slice_header, parse_sps, split_annex_b,
+    split_length_prefixed, AccessUnitInfo, AvccConfig, CavlcBlock, CavlcISlice, CavlcSlice,
+    InterMbKind, IntraMbKind, MacroblockInfo, MacroblockKind, MbPartition, NalHeader, NalType, Pps,
     SliceHeader, SliceType, Sps, VuiParams,
 };
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
@@ -168,10 +180,11 @@ pub use matroska::{
 pub use mp4::{
     codec_label as mp4_codec_label,
     embedded_subtitle_codec_supported as mp4_embedded_subtitle_codec_supported,
-    extract_subtitle_cues as extract_mp4_subtitle_cues, index_alac_frames, looks_like_isobmff,
-    parse_mp4, probe_mp4_path, AlacCue, AlacFrameEntry, AlacFrameIndex, EsdsInfo, Mp4Chapter,
-    Mp4Cover, Mp4Error, Mp4Info, Mp4Metadata, Mp4SkippedSubtitleTrack, Mp4SubtitleCue,
-    Mp4SubtitleCues, Mp4SubtitleExtraction, Mp4Track, TrackKind as Mp4TrackKind,
+    extract_subtitle_cues as extract_mp4_subtitle_cues, index_aac_frames, index_alac_frames,
+    looks_like_isobmff, parse_mp4, probe_mp4_path, AacCue, AacFrameEntry, AacFrameIndex, AlacCue,
+    AlacFrameEntry, AlacFrameIndex, EsdsInfo, Mp4AacDecoder, Mp4Chapter, Mp4Cover, Mp4Error,
+    Mp4Info, Mp4Metadata, Mp4SkippedSubtitleTrack, Mp4SubtitleCue, Mp4SubtitleCues,
+    Mp4SubtitleExtraction, Mp4Track, TrackKind as Mp4TrackKind,
 };
 pub use ogg::{
     demux_ogg, opus_packet_samples, parse_ogg, parse_opus_toc, probe_ogg_head, OggCodec,

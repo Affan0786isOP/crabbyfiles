@@ -6,7 +6,11 @@
 //! Honest limits: everything here is numeric, not symbolic.
 //! Roots are sign changes refined by bisection, so a root that
 //! only touches zero (e.g. `x^2` at 0) is reported as an
-//! extremum, not a root. A vertical asymptote also changes
+//! extremum, not a root. Intersections additionally report
+//! tangential touches (local minima of the difference that
+//! refine to zero), so two curves that kiss without crossing
+//! are listed; a near-miss whose gap stays above the numeric
+//! tolerance is not. A vertical asymptote also changes
 //! sign; candidate roots whose refined value is not near zero
 //! are rejected, but a very steep genuine root can look the
 //! same. Integrals are adaptive Simpson estimates and can be
@@ -531,97 +535,95 @@ fn bisect_diff(a: &str, b: &str, mut lo: f64, mut hi: f64, dlo: f64, dhi: f64) -
     }
 }
 
-/// Refine a tangential-touch candidate: minimize `|f - g|`
-/// over `[lo, hi]` by golden-section search. `None` if the
-/// difference is undefined anywhere sampled (a pole or domain
-/// edge inside the bracket is not a touch we can locate).
-fn minimize_abs_diff(a: &str, b: &str, mut lo: f64, mut hi: f64) -> Option<(f64, f64)> {
-    let inv_phi = (5.0_f64.sqrt() - 1.0) / 2.0;
-    let mut c = hi - inv_phi * (hi - lo);
-    let mut d = lo + inv_phi * (hi - lo);
-    let mut fc = diff(a, b, c)?.abs();
-    let mut fd = diff(a, b, d)?.abs();
-    for _ in 0..120 {
-        if hi - lo < 1e-13 * (1.0 + lo.abs().max(hi.abs())) {
-            break;
-        }
-        if fc <= fd {
-            hi = d;
-            d = c;
-            fd = fc;
-            c = hi - inv_phi * (hi - lo);
-            fc = diff(a, b, c)?.abs();
-        } else {
-            lo = c;
-            c = d;
-            fc = fd;
-            d = lo + inv_phi * (hi - lo);
-            fd = diff(a, b, d)?.abs();
-        }
-    }
-    let x = 0.5 * (lo + hi);
-    Some((x, diff(a, b, x)?))
-}
-
-/// Tangential touch near grid point `k`: the difference keeps
-/// one sign across the neighbouring cells (so the sign-change
-/// scan cannot see it) but `|f - g|` has a local minimum
-/// there. Refine that minimum and accept it only when it is
-/// genuinely at zero: refined `|f - g|` must be at most 1e-9
-/// absolute *and* at most 1e-7 of the neighbouring grid
-/// magnitude. The absolute bound rejects near misses such as
-/// `x^2 + 1e-6` vs `0` (minimum 1e-6); the relative bound
-/// rejects scaled near misses such as `(x^2 + 1) / 1e12`.
-/// The continuity guard then rejects jumps/asymptotes whose
-/// difference does not collapse either side of the point.
-/// Honest limit: a touch whose difference cannot be computed
-/// below 1e-9 (e.g. catastrophic cancellation at huge
-/// offsets) is not reported rather than guessed.
-fn tangential_touch(
+/// Refine a candidate tangential touch: ternary search for
+/// the minimum of `|a - b|` on `[lo, hi]` (the two grid cells
+/// around a local minimum of the sampled difference). Returns
+/// the touch point only when the refined gap collapses to
+/// ~0 relative to the value there and the continuity guard
+/// passes, so a near-miss (curves that approach but never
+/// meet) and a pole/domain edge are rejected, not reported.
+/// Undefined samples inside the bracket reject the candidate.
+fn refine_tangent(
     a: &str,
     b: &str,
-    ds: &[Option<f64>],
-    k: usize,
-    lo: f64,
-    hi: f64,
-    grid: usize,
+    bracket_lo: f64,
+    bracket_hi: f64,
+    scale: f64,
+    sign: f64,
 ) -> Option<f64> {
-    let (dm, d0, dp) = (ds[k - 1]?, ds[k]?, ds[k + 1]?);
-    if d0 == 0.0 {
-        return None; // exact grid point: handled by the caller
+    let (mut lo, mut hi) = (bracket_lo, bracket_hi);
+    for _ in 0..70 {
+        let m1 = lo + (hi - lo) / 3.0;
+        let m2 = hi - (hi - lo) / 3.0;
+        let v1 = diff(a, b, m1)?.abs();
+        let v2 = diff(a, b, m2)?.abs();
+        if v1 < v2 {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
     }
-    // One sign across the bracket: a sign change is the
-    // bisection scan's job, and dedupe would drop a repeat.
-    if (dm < 0.0) != (d0 < 0.0) || (dp < 0.0) != (d0 < 0.0) {
-        return None;
+    let mut x = 0.5 * (lo + hi);
+    // A smooth touch is a double root: |difference| is flat
+    // there, so ternary search alone locates x only to about
+    // sqrt(eps) (~1e-8). The derivative of the difference
+    // crosses zero linearly at the touch, so bisect on its
+    // sign over the original bracket when the endpoint signs
+    // bracket a minimum (difference above zero) or maximum
+    // (below zero). Falls back to the ternary point when the
+    // derivative does not bracket (kinks the central
+    // difference cannot sign, domain edges, noise).
+    let deriv = |x: f64| -> Option<f64> {
+        let h = 1e-6 * (1.0 + x.abs());
+        Some((diff(a, b, x + h)? - diff(a, b, x - h)?) / (2.0 * h))
+    };
+    if let (Some(dlo), Some(dhi)) = (deriv(bracket_lo), deriv(bracket_hi)) {
+        if dlo * sign < 0.0 && dhi * sign > 0.0 {
+            let (mut lo, mut hi) = (bracket_lo, bracket_hi);
+            for _ in 0..70 {
+                let mid = 0.5 * (lo + hi);
+                match deriv(mid) {
+                    Some(dm) if dm * sign < 0.0 => lo = mid,
+                    Some(_) => hi = mid,
+                    None => break,
+                }
+            }
+            let cand = 0.5 * (lo + hi);
+            // Keep whichever point actually closes the gap
+            // further; derivative bisection can wander on a
+            // noisy difference.
+            if let (Some(g_cand), Some(g_x)) = (diff(a, b, cand), diff(a, b, x)) {
+                if g_cand.abs() <= g_x.abs() {
+                    x = cand;
+                }
+            }
+        }
     }
-    let scale = dm.abs().max(dp.abs());
-    // Local minimum of |difference|, strictly below at least
-    // one neighbour (flat/parallel stretches are not touches)
-    // and well below the larger neighbour, so ordinary
-    // wiggles far from zero are not refined at all.
-    if d0.abs() > dm.abs() || d0.abs() > dp.abs() || d0.abs() > 0.75 * scale {
-        return None;
+    let gap = diff(a, b, x)?.abs();
+    let y = f(a, x)?;
+    // Absolute bound rejects near misses (x^2+1e-6); relative
+    // bound rejects scaled near misses ((x^2+1)/1e12, whose
+    // whole difference is ~1e-12) that an absolute-only or
+    // y-scaled tolerance would report as a touch.
+    if gap <= 1e-9
+        && gap <= 1e-7 * scale
+        && gap <= 1e-9 * (1.0 + y.abs())
+        && collapsed(a, b, x, scale)
+    {
+        Some(x)
+    } else {
+        None
     }
-    if d0.abs() >= dm.abs() && d0.abs() >= dp.abs() {
-        return None;
-    }
-    let x_at = |i: usize| lo + (hi - lo) * i as f64 / grid as f64;
-    let (x, dmin) = minimize_abs_diff(a, b, x_at(k - 1), x_at(k + 1))?;
-    if dmin.abs() > 1e-9 || dmin.abs() > 1e-7 * scale {
-        return None;
-    }
-    collapsed(a, b, x, scale).then_some(x)
 }
 
 /// Intersections of every pair of visible, non-empty functions
 /// in `[lo, hi]`, sorted by x. Numeric only: sign changes of
 /// the difference on a 1000-cell grid, refined by bisection
 /// (x tolerance ~1e-11 relative), plus tangential touches
-/// (same-sign local minima of `|f - g|`, golden-section
+/// (same-sign local minima of `|f - g|`, ternary/derivative
 /// refined, accepted only at `|f - g| <= 1e-9` and
 /// `<= 1e-7` of the neighbouring magnitude; see
-/// `tangential_touch`). Honest limits: coincident functions
+/// `refine_tangent`). Honest limits: coincident functions
 /// (difference ~0 across the grid) are not listed as
 /// infinitely many points, crossings/touches narrower than a
 /// grid cell can be missed, a touch at a range endpoint is
@@ -701,11 +703,6 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
                         push(x, &mut out);
                     }
                 }
-                if k >= 1 && k < GRID {
-                    if let Some(x) = tangential_touch(a, b, &ds, k, lo, hi, GRID) {
-                        push(x, &mut out);
-                    }
-                }
                 if k == GRID {
                     break;
                 }
@@ -716,6 +713,38 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
                             push(root, &mut out);
                         }
                     }
+                }
+            }
+            // Tangential touches: interior grid points where
+            // |difference| is a same-sign local minimum (the
+            // curves approach, kiss and separate without a
+            // sign change). Refined and gap-checked, so
+            // near-misses stay unreported. A plateau of equal
+            // minima (touch midway between two samples)
+            // qualifies at both samples and dedups in `push`;
+            // a flat constant difference never qualifies.
+            for k in 1..GRID {
+                let (Some(dm), Some(d0), Some(dp)) = (ds[k - 1], ds[k], ds[k + 1]) else {
+                    continue;
+                };
+                if d0 == 0.0 || (dm < 0.0) != (d0 < 0.0) || (dp < 0.0) != (d0 < 0.0) {
+                    continue;
+                }
+                let (am, a0, ap) = (dm.abs(), d0.abs(), dp.abs());
+                if a0 > am || a0 > ap || (a0 == am && a0 == ap) {
+                    continue;
+                }
+                let step = (hi - lo) / GRID as f64;
+                let x = lo + step * k as f64;
+                if let Some(touch) = refine_tangent(
+                    a,
+                    b,
+                    x - step,
+                    x + step,
+                    am.max(ap),
+                    if d0 < 0.0 { -1.0 } else { 1.0 },
+                ) {
+                    push(touch, &mut out);
                 }
             }
         }
@@ -925,6 +954,56 @@ mod tests {
         assert!(find_intersections(&funcs(&["1/x^2", "0"]), -2.0, 2.0).is_empty());
         // Jump over the line without equalling it.
         assert!(find_intersections(&funcs(&["floor(x)", "0.5"]), -2.713, 3.287).is_empty());
+    }
+
+    #[test]
+    fn tangential_touches_are_found_without_a_grid_point() {
+        // (x-1.373)^2+1 kisses y=1 at x=1.373; on [-5,5] the
+        // 1000-cell grid steps by 0.01, so no grid point lands
+        // on the touch and there is no sign change. Previously
+        // missed entirely.
+        let pts = find_intersections(&funcs(&["(x-1.373)^2+1", "1"]), -5.0, 5.0);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, 1.373, 1e-9);
+        close(pts[0].y, 1.0, 1e-9);
+        // Touch from below: -(x+2.313)^2 meets y=0.
+        let pts = find_intersections(&funcs(&["-(x+2.313)^2", "0"]), -5.0, 5.0);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, -2.313, 1e-9);
+        close(pts[0].y, 0.0, 1e-9);
+        // Cusp touch: abs(x-0.731) meets y=0 (V, not smooth).
+        let pts = find_intersections(&funcs(&["abs(x-0.731)", "0"]), -3.0, 3.0);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, 0.731, 1e-9);
+        // sin(x) kisses y=1 at pi/2 without crossing.
+        let pts = find_intersections(&funcs(&["sin(x)", "1"]), 0.0, 6.3);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, std::f64::consts::FRAC_PI_2, 1e-9);
+        close(pts[0].y, 1.0, 1e-9);
+        // Steep scaled touch still collapses to zero gap.
+        let pts = find_intersections(&funcs(&["1000*(x-1.373)^2+2", "2"]), -5.0, 5.0);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, 1.373, 1e-7);
+        // Touch midway between two grid samples (plateau of
+        // equal minima) is reported once, not twice.
+        let pts = find_intersections(&funcs(&["(x-1.375)^2+1", "1"]), -5.0, 5.0);
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, 1.375, 1e-9);
+    }
+
+    #[test]
+    fn near_misses_are_not_tangential_intersections() {
+        // Real gaps, however small on screen, are not touches:
+        // the refined minimum gap stays well above tolerance.
+        assert!(find_intersections(&funcs(&["(x-1.373)^2+1.01", "1"]), -5.0, 5.0).is_empty());
+        assert!(find_intersections(&funcs(&["(x-1.373)^2+1.0001", "1"]), -5.0, 5.0).is_empty());
+        assert!(find_intersections(&funcs(&["x^2+1", "0"]), -5.0, 5.0).is_empty());
+        assert!(find_intersections(&funcs(&["sin(x)", "1.001"]), 0.0, 6.3).is_empty());
+        // Curves that approach an asymptote of the other
+        // without meeting: 1/x vs a large constant has a
+        // genuine crossing, but exp-style approach does not
+        // fake a touch. 2^-x approaches 0, never meets it.
+        assert!(find_intersections(&funcs(&["2^(-x)", "0"]), -2.0, 10.0).is_empty());
     }
 
     #[test]

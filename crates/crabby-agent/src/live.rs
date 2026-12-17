@@ -216,15 +216,18 @@ pub fn register_live_suite(
         ClockApp::new(alarms, Vec::new(), 0).with_store(paths.clock.clone()),
     ));
 
-    // Clipboard store v2 recovers per line; only a bad header
-    // (or an oversized store) is fatal. Mirror the GUI there:
-    // start with an empty session history and disable saving
-    // so the unreadable file is left untouched for manual
-    // rescue, instead of refusing to start the whole host
-    // (load_or_fresh) or overwriting it on the first mutation.
-    let (history, clipboard_store) = if paths.clipboard.exists() {
-        match crabby_clipboard::load_history_with_report(&paths.clipboard) {
-            Ok(loaded) => {
+    // Clipboard goes through the same session loader as
+    // the GUI (load_history_for_session): per-line recovery,
+    // last-good backup recovery when the primary is missing
+    // or fatally corrupt, and saving disabled with the
+    // files left untouched when something exists but
+    // neither copy can be read. Gating the load on the
+    // primary existing (the old code) skipped backup
+    // recovery for a missing primary and let the first
+    // mutation overwrite the backup with an empty history.
+    let (history, clipboard_store) =
+        match crabby_clipboard::load_history_for_session(&paths.clipboard) {
+            crabby_clipboard::SessionLoad::Loaded(loaded) => {
                 let dropped = if loaded.dropped_anything() {
                     format!(
                         " ({} unreadable line(s), {} sensitive, {} duplicate entr(ies) dropped)",
@@ -233,17 +236,35 @@ pub fn register_live_suite(
                 } else {
                     String::new()
                 };
+                let source = if loaded.recovered_from_backup {
+                    format!(
+                        "recovered from last-good backup {} (primary unreadable: {})",
+                        crabby_clipboard::backup_path(&paths.clipboard).display(),
+                        loaded.primary_error.as_deref().unwrap_or("unknown error")
+                    )
+                } else {
+                    format!("from {}", paths.clipboard.display())
+                };
                 report.loaded.push((
                     "clipboard".into(),
                     format!(
-                        "{} entr(ies) from {}{dropped}",
-                        loaded.history.entries.len(),
-                        paths.clipboard.display()
+                        "{} entr(ies) {source}{dropped}",
+                        loaded.history.entries.len()
                     ),
                 ));
                 (loaded.history, Some(paths.clipboard.clone()))
             }
-            Err(e) => {
+            crabby_clipboard::SessionLoad::Fresh => {
+                report.loaded.push((
+                    "clipboard".into(),
+                    format!("0 entr(ies) from {}", paths.clipboard.display()),
+                ));
+                (
+                    crabby_clipboard::History::new(200),
+                    Some(paths.clipboard.clone()),
+                )
+            }
+            crabby_clipboard::SessionLoad::Unreadable(e) => {
                 report.loaded.push((
                     "clipboard".into(),
                     format!(
@@ -254,17 +275,7 @@ pub fn register_live_suite(
                 ));
                 (crabby_clipboard::History::new(200), None)
             }
-        }
-    } else {
-        report.loaded.push((
-            "clipboard".into(),
-            format!("0 entr(ies) from {}", paths.clipboard.display()),
-        ));
-        (
-            crabby_clipboard::History::new(200),
-            Some(paths.clipboard.clone()),
-        )
-    };
+        };
     let shared_clipboard = std::sync::Arc::new(std::sync::Mutex::new(history));
     let clipboard_app = ClipboardApp::new(crabby_clipboard::History::new(200), false)
         .with_shared(shared_clipboard.clone());
@@ -896,6 +907,64 @@ mod tests {
             std::fs::read_to_string(dir.join("notes.crabby")).unwrap(),
             "not a notes store"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_clipboard_recovers_from_backup_and_never_clobbers_unreadable() {
+        // Missing primary + good backup: the host must
+        // recover the history (it used to start empty with
+        // saving on, so the first mutation overwrote the
+        // backup). Corrupt backup + missing primary: the
+        // host starts empty with saving off and a mutation
+        // leaves the backup untouched.
+        let dir = temp_dir("clipboard-backup");
+        let store = dir.join("clipboard-history.txt");
+        let mut history = crabby_clipboard::History::new(200);
+        history.add(
+            "recovered clipboard entry",
+            crabby_clipboard::Source::Manual,
+            1_700_000_000,
+        );
+        crabby_clipboard::save_history(&history, &store).unwrap();
+        std::fs::remove_file(&store).unwrap();
+
+        let opts = live_options(&dir);
+        let mut registry = opts.build_registry().unwrap();
+        registry.set_prompt(Box::new(|_| true));
+        let entries = call(&mut registry, "clipboard.list", Json::obj(vec![]));
+        assert!(
+            entries
+                .to_string_compact()
+                .contains("recovered clipboard entry"),
+            "{entries:?}"
+        );
+        // A mutation now heals the primary from the
+        // recovered history instead of replacing it.
+        call(
+            &mut registry,
+            "clipboard.add",
+            Json::obj(vec![("text", Json::s("after recovery"))]),
+        );
+        let healed = std::fs::read_to_string(&store).unwrap();
+        assert!(healed.contains("recovered clipboard entry"), "{healed}");
+        assert!(healed.contains("after recovery"), "{healed}");
+        drop(registry);
+
+        // Corrupt backup only: saving off, mutation must
+        // not touch the backup or create a primary.
+        std::fs::remove_file(&store).unwrap();
+        let backup = crabby_clipboard::backup_path(&store);
+        std::fs::write(&backup, "backup junk\n").unwrap();
+        let mut registry = opts.build_registry().unwrap();
+        registry.set_prompt(Box::new(|_| true));
+        call(
+            &mut registry,
+            "clipboard.add",
+            Json::obj(vec![("text", Json::s("session only entry"))]),
+        );
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "backup junk\n");
+        assert!(!store.exists(), "saving off: no primary created");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
