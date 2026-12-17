@@ -119,9 +119,10 @@ pub mod video;
 pub mod vorbis;
 
 pub use aac::{
-    audio_object_type_label, channel_config_channels, channel_config_label, looks_like_adts,
-    parse_adts_header, parse_audio_specific_config, AacDecoder, AacProfile, AdtsCue,
-    AdtsFrameEntry, AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
+    adts_crc16, adts_raw_block_offsets, audio_object_type_label, channel_config_channels,
+    channel_config_label, looks_like_adts, parse_adts_header, parse_audio_specific_config,
+    verify_adts_frame_crc, AacDecoder, AacProfile, AdtsCrcStatus, AdtsCue, AdtsFrameEntry,
+    AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
 };
 pub use aac_sbr::{
     parse_sbr_extension_data, SbrChannelGrid, SbrExtension, SbrFrameClass, SbrHeader, EXT_SBR_DATA,
@@ -132,6 +133,8 @@ pub use aac_spectral::{
     aac_tns_reflection_coefficients, decode_raw_data_block, decode_raw_data_block_with_state,
     decode_spectral_tuple, AacChannel, AacIcsInfo, AacRawDataBlock, AacTnsFilter, AacTools,
     AacToolsState, AacUnappliedTools,
+    decode_raw_data_block, decode_spectral_tuple, AacChannel, AacElementKind, AacElementSpan,
+    AacIcsInfo, AacRawDataBlock, AacTnsFilter, AacUnappliedTools,
 };
 pub use aac_synth::{
     aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,

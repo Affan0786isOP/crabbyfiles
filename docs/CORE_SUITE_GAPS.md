@@ -1241,6 +1241,31 @@ nothing here claims real-Windows/Mac proof.
   `apps/backup/backup-a11y-focus-*.png` (Backup 18 to 21,
   gallery 1090 to 1093 on this branch).
 
+## Closed 2026-12-17 (worker: AAC hardening)
+
+- Media: ADTS CRC-16 verification (`verify_adts_frame_crc`)
+  over the spec's protected bits — header + first 192 bits
+  of each SCE/CPE/LFE, first 128 bits of a CPE's second ICS
+  (double-protection overlap included), all of any DSE,
+  zero-padding for short elements; protected multi-block
+  frames get header-CRC-over-position-table plus per-block
+  CRCs, and `header_length` now accounts for the position
+  table (it previously assumed 9 bytes for every protected
+  frame). Element spans are recorded by `aac_spectral` to
+  locate the protected regions. Derived CRC fixtures
+  (mono/stereo single-block, mono multi-block; CRCs computed
+  by an independent Python implementation from the ffmpeg
+  fixtures — no VM encoder writes ADTS CRCs, and ffmpeg's
+  parser cannot skip the multi-block position table) plus
+  truncation/mutation no-panic sweeps over ADTS index, CRC
+  verifier, spectral decoder and AudioSpecificConfig.
+  Limits: blocks with coupling/program-config elements
+  report Unsupported (no verdict), and corruption that
+  breaks the syntax itself reports Malformed rather than
+  Mismatch, because protected regions are located by
+  parsing. Indexing counts CRC-protected frames but does
+  not verify them. No UI change, no screenshots.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1278,8 +1303,9 @@ nothing here claims real-Windows/Mac proof.
    stored/header decryption landed round 6 / PR #36).
 1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
    intensity-stereo application + playback wiring (ADTS
-   index, config parsing, dequantizer, IMDCT/filterbank and
-   Huffman spectral/scalefactor decoding landed rounds 4-5;
+   index, config parsing, dequantizer, IMDCT/filterbank,
+   Huffman spectral/scalefactor decoding and ADTS CRC
+   verification landed rounds 4-5 + hardening;
    still indexed-only until those tools are applied),
    video frame decoding (H.264 stage-1+2 landed: Annex
    B/AVCC NAL splitting, avcC, SPS/PPS, slice headers, and
