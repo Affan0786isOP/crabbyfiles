@@ -31,10 +31,12 @@
 //! Honest limits, labeled in the page banner via
 //! [`ScriptReport`]: this is not a spec-complete engine. No
 //! generators, proxies, symbols, BigInt, private
-//! `#fields`, lookahead/named regex groups, live module bindings,
-//! import maps, or JIT. `await` pumps microtasks/timers until the
-//! promise settles; a promise that never settles in that drain is
-//! a labeled error, not a suspended continuation.
+//! `#fields`, regex lookahead (named groups, `\k<name>` and
+//! lookbehind are supported; see [`crate::regex`]), live
+//! module bindings, import maps, or JIT. `await` pumps
+//! microtasks/timers until the promise settles; a promise that
+//! never settles in that drain is a labeled error, not a
+//! suspended continuation.
 //! `let`/`const` are function-scoped like `var` (no TDZ/block
 //! scope). Scripts run after the full document is parsed, not
 //! incrementally during parsing, so a head script can see body
@@ -4253,6 +4255,31 @@ fn char_slice(text: &str, start: usize, end: usize) -> String {
     text.chars().skip(start).take(end - start).collect()
 }
 
+/// The `groups` object for a match: `undefined` when the
+/// pattern has no named groups, else one property per named
+/// group (string value, or `undefined` when it did not
+/// participate), in definition order.
+fn groups_object(text: &str, found: &crate::regex::Match) -> Value {
+    if found.named_groups.is_empty() {
+        return Value::Undefined;
+    }
+    Value::obj(
+        found
+            .named_groups
+            .iter()
+            .map(|(name, range)| {
+                (
+                    name.clone(),
+                    match range {
+                        Some((start, end)) => Value::Str(char_slice(text, *start, *end)),
+                        None => Value::Undefined,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
 fn match_object(text: &str, found: &crate::regex::Match) -> Value {
     let mut pairs: Vec<(String, Value)> = vec![(
         "0".into(),
@@ -4270,7 +4297,7 @@ fn match_object(text: &str, found: &crate::regex::Match) -> Value {
     pairs.push(("length".into(), Value::Num((found.groups.len() + 1) as f64)));
     pairs.push(("index".into(), Value::Num(found.start as f64)));
     pairs.push(("input".into(), Value::Str(text.to_string())));
-    pairs.push(("groups".into(), Value::Undefined));
+    pairs.push(("groups".into(), groups_object(text, found)));
     Value::obj(pairs)
 }
 
@@ -4344,8 +4371,11 @@ fn regexp_all_matches(
     Ok(out)
 }
 
-/// Expand `$&`, `$$`, `` $` ``, `$'`, `$1`..`$99` in a
-/// replacement string (named groups are not in the subset).
+/// Expand `$&`, `$$`, `` $` ``, `$'`, `$1`..`$99` and
+/// `$<name>` in a replacement string. `$<name>` is literal
+/// when the pattern has no named groups or has no closing
+/// `>`; with named groups, an unknown or non-participating
+/// name expands to the empty string (JS GetSubstitution).
 fn expand_replacement(template: &str, text: &str, found: &crate::regex::Match) -> String {
     let chars: Vec<char> = template.chars().collect();
     let mut out = String::new();
@@ -4372,6 +4402,28 @@ fn expand_replacement(template: &str, text: &str, found: &crate::regex::Match) -
             '\'' => {
                 out.push_str(&char_slice(text, found.end, text.chars().count()));
                 i += 2;
+            }
+            '<' => {
+                let closing = if found.named_groups.is_empty() {
+                    None
+                } else {
+                    chars[i + 2..].iter().position(|c| *c == '>')
+                };
+                match closing {
+                    Some(offset) => {
+                        let name: String = chars[i + 2..i + 2 + offset].iter().collect();
+                        if let Some((_, Some((start, end)))) =
+                            found.named_groups.iter().find(|(n, _)| *n == name)
+                        {
+                            out.push_str(&char_slice(text, *start, *end));
+                        }
+                        i += 2 + offset + 1;
+                    }
+                    None => {
+                        out.push('$');
+                        i += 1;
+                    }
+                }
             }
             digit @ '1'..='9' => {
                 let mut group = digit as usize - '0' as usize;
@@ -5994,6 +6046,12 @@ fn string_prop(s: String, name: &str) -> Value {
                             }
                             call_args.push(Value::Num(found.start as f64));
                             call_args.push(Value::Str(s.clone()));
+                            // JS appends the groups object as the
+                            // last argument only when the pattern
+                            // has named groups.
+                            if !found.named_groups.is_empty() {
+                                call_args.push(groups_object(&s, found));
+                            }
                             let returned =
                                 interp.call_value(&replacement, Value::Undefined, &call_args)?;
                             Ok(returned.to_js_string())
@@ -6043,6 +6101,7 @@ fn string_prop(s: String, name: &str) -> Value {
                         start,
                         end: start + needle.chars().count(),
                         groups: Vec::new(),
+                        named_groups: Vec::new(),
                     };
                     out.push_str(&rest[..byte_at]);
                     out.push_str(&apply_replacement(interp, &found)?);
@@ -7478,6 +7537,50 @@ mod tests {
         assert!(
             text.contains(
                 "bob example 5 a,b,c, 16/12/2026 HELLO WORLD 10+20+30 1 22 6 1 true 3 ([\\w.]+)@([\\w]+)\\.com true a|b|c"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn regex_named_groups_lookbehind_and_replace() {
+        let (doc, report) = run(&page(
+            r#"
+            const m = "2026-12-16".match(/(?<year>\d+)-(?<month>\d+)-(?<day>\d+)/);
+            const execed = /(?<word>\w+) \k<word>/.exec("hey hey you");
+            const swapped = "2026-12".replace(/(?<y>\d+)-(?<m>\d+)/, "$<m>/$<y> $2/$1");
+            const unknown = "abc".replace(/(?<x>b)/, "[$<y>]");
+            const literal = "abc".replace(/b/, "$<y>");
+            const fnGroups = "2026-12".replace(
+              /(?<y>\d+)-(?<m>\d+)/,
+              (whole, y, mo, offset, input, groups) => groups.m + "/" + groups.y
+            );
+            const all = [..."a1 b2".matchAll(/(?<letter>[a-z])(?<digit>\d)/g)];
+            const price = "price $42 and 7".match(/(?<=\$)\d+/)[0];
+            const notDigit = "a1".match(/(?<!\d)\d/)[0];
+            const unmatched = "b".match(/(?<x>a)|b/);
+            const plain = "b".match(/b/);
+            let dupError = "";
+            try { new RegExp("(?<a>x)(?<a>y)"); } catch (e) { dupError = e.name; }
+            let badRef = "";
+            try { new RegExp("(?<a>x)\\k<b>"); } catch (e) { badRef = e.name; }
+            const out = [
+              m.groups.year, m.groups.month, m.groups.day, m[1],
+              execed.groups.word, swapped, unknown, literal, fnGroups,
+              all[0].groups.letter + all[0].groups.digit,
+              all[1].groups.letter + all[1].groups.digit,
+              price, notDigit,
+              String(unmatched.groups.x), String(plain.groups),
+              dupError, badRef
+            ].join(" ");
+            document.getElementById("h").textContent = out;
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "2026 12 16 2026 hey 12/2026 12/2026 a[]c a$<y>c 12/2026 a1 b2 42 1 undefined undefined SyntaxError SyntaxError"
             ),
             "{text}"
         );
