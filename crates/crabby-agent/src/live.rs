@@ -440,11 +440,14 @@ pub fn register_live_suite(
         None
     };
     let backup_loaded = backup_jobs.is_some();
-    registry.register(Box::new(BackupApp::new(
-        backup_jobs.unwrap_or_default(),
-        p1.allow_overwrite,
-        p1.allow_backup_prune,
-    )));
+    registry.register(Box::new(
+        BackupApp::new(
+            backup_jobs.unwrap_or_default(),
+            p1.allow_overwrite,
+            p1.allow_backup_prune,
+        )
+        .with_manage_jobs(p1.allow_backup_manage_jobs),
+    ));
     registry.register(Box::new(StoreApp::new(
         p1.store_pinned_key,
         &p1.store_channel,

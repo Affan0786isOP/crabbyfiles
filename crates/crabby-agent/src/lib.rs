@@ -179,6 +179,7 @@ impl HostOptions {
                 "--allow-archive-content" => opts.p1.allow_archive_content = true,
                 "--allow-overwrite" => opts.p1.allow_overwrite = true,
                 "--allow-backup-prune" => opts.p1.allow_backup_prune = true,
+                "--allow-backup-manage-jobs" => opts.p1.allow_backup_manage_jobs = true,
                 "--allow-media-scan" => opts.p1.allow_media_scan = true,
                 "--archive-root" => opts.p1.archive_root = Some(value(&opts)?.into()),
                 "--store-channel" => opts.p1.store_channel = value(&opts)?,
@@ -405,6 +406,7 @@ pub fn usage() -> &'static str {
      \x20 --allow-archive-content  enable archive entry reads (audited)\n\
      \x20 --allow-overwrite    enable archive/backup overwrite verbs\n\
      \x20 --allow-backup-prune enable backup retention pruning\n\
+     \x20 --allow-backup-manage-jobs enable backup job create/update/delete\n\
      \x20 --allow-media-scan   enable media filesystem scan\n\
      \x20 --archive-root DIR   confine archive extract/create (default: export root)\n\
      \x20 --store-key-hex HEX  pin store Ed25519 signing key (64 hex chars; none = no installs)\n\

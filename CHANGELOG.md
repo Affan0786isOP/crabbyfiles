@@ -15,7 +15,8 @@ version (currently 0.2.0, pre-release; packaging prep on
   undo/redo/draw/fill/resize with facade `host_undo` undo
   tokens), the Office facade registered for the first time
   (11 verbs, sensitive reads, confirmation-gated writes),
-  and `files.redo` exposed: 339 to 386 registry actions.
+  `files.redo` exposed, and Backup job management wired
+  behind a host opt-in: 339 to 391 registry actions.
   Calculator/Clock/Paint/Clipboard descriptors are derived
   from facade catalogs so they cannot drift silently again.
 

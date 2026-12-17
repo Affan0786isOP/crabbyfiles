@@ -231,9 +231,8 @@ impl SemanticApp for OfficeApp {
             })?),
             "writer_append_paragraph" => {
                 let text = arg_str(args, "text")?.to_string();
-                let summary = self.execute(OfficeAction::WriterAppendParagraph {
-                    text: text.clone(),
-                })?;
+                let summary =
+                    self.execute(OfficeAction::WriterAppendParagraph { text: text.clone() })?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("result", Json::s(summary))]),
                     Some(UndoToken {
@@ -259,9 +258,7 @@ impl SemanticApp for OfficeApp {
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("result", Json::s(summary))]),
                     None,
-                    Some(
-                        "not undoable via the bus; use document undo in the GUI".into(),
-                    ),
+                    Some("not undoable via the bus; use document undo in the GUI".into()),
                 ))
             }
             "sheets_set_cell" => {
@@ -434,11 +431,7 @@ mod tests {
     #[test]
     fn descriptors_cover_every_office_action() {
         let app = OfficeApp::empty();
-        let names: Vec<String> = app
-            .descriptors()
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
+        let names: Vec<String> = app.descriptors().into_iter().map(|d| d.name).collect();
         // One per OfficeAction variant (writer/sheets/slides).
         assert_eq!(
             names,

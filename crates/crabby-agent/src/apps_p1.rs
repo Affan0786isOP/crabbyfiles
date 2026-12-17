@@ -31,7 +31,7 @@
 //! facade until the host opts in via [`P1Options`]: browser
 //! history, mail bodies + queueing, calendar details, note
 //! bodies, PDF text, archive entry contents + overwrite,
-//! backup overwrite + prune, media filesystem scan. Archive
+//! backup overwrite + prune + job management, media scan. Archive
 //! extract/create destinations are confined to a host-chosen
 //! root (none = refused); store installs need a host-pinned key.
 //!
@@ -61,6 +61,9 @@ pub struct P1Options {
     pub allow_archive_content: bool,
     pub allow_overwrite: bool,
     pub allow_backup_prune: bool,
+    /// Backup job create/update/enable/delete (facade
+    /// `can_manage_jobs`); default off like prune/overwrite.
+    pub allow_backup_manage_jobs: bool,
     pub allow_media_scan: bool,
     /// Confines archive extract/create; `None` refuses both.
     pub archive_root: Option<PathBuf>,
@@ -4101,8 +4104,8 @@ impl BackupApp {
                     can_control: true,
                     can_overwrite: allow_overwrite,
                     can_prune: allow_prune,
-                    // Job management is not wired on the bus yet:
-                    // deny by default until a verb maps onto it.
+                    // Job management needs the host opt-in
+                    // (`with_manage_jobs`); deny by default.
                     can_manage_jobs: false,
                     require_confirmation: true,
                 },
@@ -4124,6 +4127,143 @@ impl BackupApp {
             })
             .collect()
     }
+
+    /// Host opt-in for job create/update/enable/delete.
+    pub fn with_manage_jobs(mut self, allow: bool) -> BackupApp {
+        self.api.permissions.can_manage_jobs = allow;
+        self
+    }
+}
+
+/// Parse a job draft from bus arguments. Schedule is a string
+/// (`manual|hourly|daily|weekly`) plus optional hour/minute/
+/// weekday; retention and excludes are optional and default
+/// like the GUI editor. The facade validates the draft.
+fn job_draft(args: &Json) -> Result<crabby_backup::JobDraft, BusError> {
+    let sources = match args.get("sources").and_then(Json::as_arr) {
+        Some(items) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "sources must be an array of path strings".into(),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        None => {
+            return Err(BusError::InvalidInput {
+                reason: "missing array argument \"sources\"".into(),
+            })
+        }
+    };
+    let hour = opt_u64(args, "hour").unwrap_or(2);
+    let minute = opt_u64(args, "minute").unwrap_or(0);
+    let schedule = match opt_str(args, "schedule").unwrap_or("daily") {
+        "manual" => crabby_backup::Schedule::Manual,
+        "hourly" => crabby_backup::Schedule::Hourly,
+        "daily" => crabby_backup::Schedule::Daily {
+            hour: u8::try_from(hour).map_err(|_| BusError::InvalidInput {
+                reason: "hour must be 0..=23".into(),
+            })?,
+            minute: u8::try_from(minute).map_err(|_| BusError::InvalidInput {
+                reason: "minute must be 0..=59".into(),
+            })?,
+        },
+        "weekly" => crabby_backup::Schedule::Weekly {
+            weekday: u8::try_from(opt_u64(args, "weekday").unwrap_or(0)).map_err(|_| {
+                BusError::InvalidInput {
+                    reason: "weekday must be 0..=6 (Sun..Sat)".into(),
+                }
+            })?,
+            hour: u8::try_from(hour).map_err(|_| BusError::InvalidInput {
+                reason: "hour must be 0..=23".into(),
+            })?,
+            minute: u8::try_from(minute).map_err(|_| BusError::InvalidInput {
+                reason: "minute must be 0..=59".into(),
+            })?,
+        },
+        other => {
+            return Err(BusError::InvalidInput {
+                reason: format!("schedule must be manual|hourly|daily|weekly, got {other:?}"),
+            })
+        }
+    };
+    let excludes = match args.get("excludes").and_then(Json::as_arr) {
+        Some(items) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "excludes must be an array of strings".into(),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        None => vec!["*.tmp".into(), ".DS_Store".into()],
+    };
+    Ok(crabby_backup::JobDraft {
+        editing_id: None,
+        name: arg_str(args, "name")?.to_string(),
+        sources,
+        destination: PathBuf::from(arg_str(args, "destination")?),
+        schedule,
+        retention: crabby_backup::Retention {
+            keep_last: opt_u64(args, "keep_last").unwrap_or(7) as usize,
+            keep_days: match args.get("keep_days") {
+                None => Some(30),
+                Some(Json::Null) => None,
+                Some(v) => v.as_u64(),
+            },
+        },
+        enabled: opt_bool(args, "enabled", true),
+        excludes,
+    })
+}
+
+/// Serialize a draft back into `job_draft` argument shape,
+/// for undo tokens.
+fn draft_json(draft: &crabby_backup::JobDraft) -> Json {
+    let (schedule, hour, minute, weekday) = match draft.schedule {
+        crabby_backup::Schedule::Manual => ("manual", 2, 0, 0),
+        crabby_backup::Schedule::Hourly => ("hourly", 2, 0, 0),
+        crabby_backup::Schedule::Daily { hour, minute } => ("daily", hour as u64, minute as u64, 0),
+        crabby_backup::Schedule::Weekly {
+            weekday,
+            hour,
+            minute,
+        } => ("weekly", hour as u64, minute as u64, weekday as u64),
+    };
+    Json::obj(vec![
+        ("name", Json::s(&draft.name)),
+        ("sources", paths_json(&draft.sources)),
+        ("destination", Json::s(draft.destination.to_string_lossy())),
+        ("schedule", Json::s(schedule)),
+        ("hour", Json::Num(hour as f64)),
+        ("minute", Json::Num(minute as f64)),
+        ("weekday", Json::Num(weekday as f64)),
+        ("keep_last", Json::Num(draft.retention.keep_last as f64)),
+        (
+            "keep_days",
+            draft
+                .retention
+                .keep_days
+                .map(|d| Json::Num(d as f64))
+                .unwrap_or(Json::Null),
+        ),
+        ("enabled", Json::Bool(draft.enabled)),
+        ("excludes", strs_json(&draft.excludes)),
+    ])
+}
+
+fn job_json(job: &crabby_backup::BackupJob) -> Json {
+    Json::obj(vec![
+        ("id", Json::s(&job.id)),
+        ("name", Json::s(&job.name)),
+        ("sources", paths_json(&job.sources)),
+        ("destination", Json::s(job.destination.to_string_lossy())),
+        ("enabled", Json::Bool(job.enabled)),
+    ])
 }
 
 impl SemanticApp for BackupApp {
@@ -4153,6 +4293,44 @@ impl SemanticApp for BackupApp {
                 destructive("run_backup", &[("job_id", "string", true)]),
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
+                destructive(
+                    "create_job",
+                    &[
+                        ("name", "string", true),
+                        ("sources", "array", true),
+                        ("destination", "string", true),
+                        ("schedule", "string", false),
+                        ("hour", "integer", false),
+                        ("minute", "integer", false),
+                        ("weekday", "integer", false),
+                        ("keep_last", "integer", false),
+                        ("keep_days", "integer", false),
+                        ("enabled", "boolean", false),
+                        ("excludes", "array", false),
+                    ],
+                ),
+                destructive(
+                    "update_job",
+                    &[
+                        ("job_id", "string", true),
+                        ("name", "string", true),
+                        ("sources", "array", true),
+                        ("destination", "string", true),
+                        ("schedule", "string", false),
+                        ("hour", "integer", false),
+                        ("minute", "integer", false),
+                        ("weekday", "integer", false),
+                        ("keep_last", "integer", false),
+                        ("keep_days", "integer", false),
+                        ("enabled", "boolean", false),
+                        ("excludes", "array", false),
+                    ],
+                ),
+                destructive(
+                    "set_job_enabled",
+                    &[("job_id", "string", true), ("enabled", "boolean", true)],
+                ),
+                destructive("delete_job", &[("job_id", "string", true)]),
                 destructive("apply_retention", &[("job_id", "string", true)]),
             ],
             vec![
@@ -4396,6 +4574,106 @@ impl SemanticApp for BackupApp {
                     "restored files are not undoable via the bus",
                 )
             }
+            "create_job" => {
+                let job = self
+                    .api
+                    .create_job(&job_draft(args)?, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    job_json(&job),
+                    format!("Delete backup job {}", job.id),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_job")),
+                        ("job_id", Json::s(&job.id)),
+                    ]),
+                )
+            }
+            "update_job" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                // Capture the previous draft for undo.
+                let before = self
+                    .api
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == job_id)
+                    .map(|j| crabby_backup::JobDraft::from_job(j));
+                let job = self
+                    .api
+                    .update_job(&job_id, &job_draft(args)?, confirmed, now)
+                    .map_err(classify)?;
+                match before {
+                    Some(draft) => ok_undoable(
+                        job_json(&job),
+                        format!("Restore backup job {job_id} previous settings"),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_job")),
+                            ("job_id", Json::s(&job_id)),
+                            ("draft", draft_json(&draft)),
+                        ]),
+                    ),
+                    None => ok_mutated(job_json(&job), "no previous job captured"),
+                }
+            }
+            "set_job_enabled" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let enabled = args.get("enabled").and_then(Json::as_bool).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "missing boolean argument \"enabled\"".into(),
+                    }
+                })?;
+                let before = self
+                    .api
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == job_id)
+                    .map(|j| j.enabled);
+                let job = self
+                    .api
+                    .set_job_enabled(&job_id, enabled, confirmed, now)
+                    .map_err(classify)?;
+                match before {
+                    Some(old) => ok_undoable(
+                        job_json(&job),
+                        format!("Set backup job {job_id} enabled={old}"),
+                        Json::obj(vec![
+                            ("op", Json::s("set_job_enabled")),
+                            ("job_id", Json::s(&job_id)),
+                            ("enabled", Json::Bool(old)),
+                        ]),
+                    ),
+                    None => ok_mutated(job_json(&job), "no previous state captured"),
+                }
+            }
+            "delete_job" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let before = self
+                    .api
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == job_id)
+                    .map(|j| crabby_backup::JobDraft::from_job(j));
+                let job = self
+                    .api
+                    .delete_job(&job_id, confirmed, now)
+                    .map_err(classify)?;
+                // Snapshots stay on disk; undo re-creates the
+                // job (same name slug, so it reattaches when
+                // the id was the slug) from the captured draft.
+                match before {
+                    Some(draft) => ok_undoable(
+                        job_json(&job),
+                        format!("Re-create backup job {job_id}"),
+                        Json::obj(vec![
+                            ("op", Json::s("recreate_job")),
+                            ("draft", draft_json(&draft)),
+                        ]),
+                    ),
+                    None => ok_mutated(
+                        job_json(&job),
+                        "snapshots stay on disk; re-create the job to reattach",
+                    ),
+                }
+            }
             "apply_retention" => {
                 let pruned = self
                     .api
@@ -4447,6 +4725,37 @@ impl SemanticApp for BackupApp {
                     })?;
                 }
                 Ok(Json::obj(vec![("deleted_snapshot", Json::s(snapshot_id))]))
+            }
+            Some("delete_job") => {
+                let job_id = arg_str(&token.payload, "job_id")?;
+                let job = self.api.delete_job(job_id, true, _now).map_err(classify)?;
+                Ok(job_json(&job))
+            }
+            Some("recreate_job") => {
+                let draft_args = token.payload.get("draft").cloned().unwrap_or(Json::Null);
+                let job = self
+                    .api
+                    .create_job(&job_draft(&draft_args)?, true, _now)
+                    .map_err(classify)?;
+                Ok(job_json(&job))
+            }
+            Some("restore_job") => {
+                let job_id = arg_str(&token.payload, "job_id")?.to_string();
+                let draft_args = token.payload.get("draft").cloned().unwrap_or(Json::Null);
+                let job = self
+                    .api
+                    .update_job(&job_id, &job_draft(&draft_args)?, true, _now)
+                    .map_err(classify)?;
+                Ok(job_json(&job))
+            }
+            Some("set_job_enabled") => {
+                let job_id = arg_str(&token.payload, "job_id")?;
+                let enabled = opt_bool(&token.payload, "enabled", true);
+                let job = self
+                    .api
+                    .set_job_enabled(job_id, enabled, true, _now)
+                    .map_err(classify)?;
+                Ok(job_json(&job))
             }
             _ => Err(BusError::Failed {
                 reason: "unknown backup undo token".into(),
@@ -4761,11 +5070,10 @@ pub fn register_p1(registry: &mut crate::bus::Registry, opts: &P1Options) {
         opts.allow_archive_content,
         opts.allow_overwrite,
     )));
-    registry.register(Box::new(BackupApp::new(
-        Vec::new(),
-        opts.allow_overwrite,
-        opts.allow_backup_prune,
-    )));
+    registry.register(Box::new(
+        BackupApp::new(Vec::new(), opts.allow_overwrite, opts.allow_backup_prune)
+            .with_manage_jobs(opts.allow_backup_manage_jobs),
+    ));
     registry.register(Box::new(StoreApp::new(
         opts.store_pinned_key,
         &opts.store_channel,

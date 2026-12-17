@@ -57,24 +57,6 @@ fn desc(
     }
 }
 
-/// Sensitive variant: excluded from `readonly`, audit detail
-/// redacted. Clipboard contents are personal data even when an
-/// entry is not flagged sensitive (the flag only controls the
-/// facade's own masking); listing/reading them must not be a
-/// `readonly` capability while the shell clipboard verbs are
-/// sensitive.
-fn desc_sensitive(
-    app: &str,
-    name: &str,
-    description: &str,
-    input_schema: Json,
-) -> ActionDescriptor {
-    ActionDescriptor {
-        sensitive: true,
-        ..desc(app, name, description, false, false, input_schema)
-    }
-}
-
 /// One row of a facade-catalog adapter table: mutation flag +
 /// input schema. Confirmation comes from the facade catalog.
 struct FacadeVerb {
@@ -553,7 +535,10 @@ impl SemanticApp for CalculatorApp {
                 fv(
                     "evaluate",
                     false,
-                    &[("expression", "string", true), ("angle_mode", "string", false)],
+                    &[
+                        ("expression", "string", true),
+                        ("angle_mode", "string", false),
+                    ],
                 ),
                 fv(
                     "convert",
@@ -971,7 +956,9 @@ fn alarm_json(a: &crabby_clock::Alarm) -> Json {
         ("enabled", Json::Bool(a.enabled)),
         (
             "snooze_until_unix",
-            a.snooze_until_unix.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null),
+            a.snooze_until_unix
+                .map(|v| Json::Num(v as f64))
+                .unwrap_or(Json::Null),
         ),
     ])
 }
@@ -1011,7 +998,10 @@ fn focus_json(f: &crabby_clock::FocusSession, now: i64, offset_min: i32) -> Json
             Json::Num(f.remaining_ms(now.saturating_mul(1000)) as f64),
         ),
         ("focus_minutes", Json::Num(f.focus_minutes as f64)),
-        ("short_break_minutes", Json::Num(f.short_break_minutes as f64)),
+        (
+            "short_break_minutes",
+            Json::Num(f.short_break_minutes as f64),
+        ),
         ("long_break_minutes", Json::Num(f.long_break_minutes as f64)),
         ("cycles_before_long", Json::Num(f.cycles_before_long as f64)),
         ("completed_in_set", Json::Num(f.completed_in_set as f64)),
@@ -1172,12 +1162,11 @@ impl SemanticApp for ClockApp {
             // session state unless the host assigns its own
             // persisted focus/stopwatch (with_focus/with_stopwatch).
             &|name| match name {
-                "list_timers" | "next_timer" | "focus_state" | "stopwatch_state"
-                | "add_timer" | "start_timer" | "pause_timer" | "reset_timer"
-                | "delete_timer" | "extend_timer" | "set_timer_cycles" | "start_focus"
-                | "pause_focus" | "reset_focus" | "skip_focus" | "configure_focus"
-                | "start_stopwatch" | "pause_stopwatch" | "lap_stopwatch"
-                | "reset_stopwatch" => {
+                "list_timers" | "next_timer" | "focus_state" | "stopwatch_state" | "add_timer"
+                | "start_timer" | "pause_timer" | "reset_timer" | "delete_timer"
+                | "extend_timer" | "set_timer_cycles" | "start_focus" | "pause_focus"
+                | "reset_focus" | "skip_focus" | "configure_focus" | "start_stopwatch"
+                | "pause_stopwatch" | "lap_stopwatch" | "reset_stopwatch" => {
                     Some("(adapter session state; the live store persists alarms only)")
                 }
                 _ => None,
@@ -1201,10 +1190,7 @@ impl SemanticApp for ClockApp {
         let inverse_id = |op: &str, id: u64, description: String| {
             Some(UndoToken {
                 description,
-                payload: Json::obj(vec![
-                    ("op", Json::s(op)),
-                    ("id", Json::Num(id as f64)),
-                ]),
+                payload: Json::obj(vec![("op", Json::s(op)), ("id", Json::Num(id as f64))]),
             })
         };
         match action {
@@ -1265,7 +1251,11 @@ impl SemanticApp for ClockApp {
             }
             "focus_state" => {
                 let focus = self.api.focus_state().map_err(classify)?;
-                Ok(CallOutcome::read(focus_json(focus, now, self.api.offset_min)))
+                Ok(CallOutcome::read(focus_json(
+                    focus,
+                    now,
+                    self.api.offset_min,
+                )))
             }
             "stopwatch_state" => {
                 let sw = self.api.stopwatch_state().map_err(classify)?;
@@ -1278,10 +1268,7 @@ impl SemanticApp for ClockApp {
                         ("id", Json::Num(id as f64)),
                         ("ends_at_unix", Json::Num(ends_at as f64)),
                     ]),
-                    None => Json::obj(vec![
-                        ("id", Json::Null),
-                        ("ends_at_unix", Json::Null),
-                    ]),
+                    None => Json::obj(vec![("id", Json::Null), ("ends_at_unix", Json::Null)]),
                 }))
             }
             "search_world_cities" => {
@@ -1361,12 +1348,7 @@ impl SemanticApp for ClockApp {
             }
             "update_alarm" => {
                 let id = arg_u64(args, "id")?;
-                let before = self
-                    .api
-                    .alarms
-                    .iter()
-                    .find(|a| a.id == id)
-                    .map(alarm_json);
+                let before = self.api.alarms.iter().find(|a| a.id == id).map(alarm_json);
                 // Absent days keeps the alarm's current repeat
                 // days (the facade takes the full set).
                 let days = match arg_days(args)? {
@@ -1453,18 +1435,13 @@ impl SemanticApp for ClockApp {
                 // exactly (the facade takes relative minutes).
                 let (undo, note) = match before {
                     Some(None) => (
-                        inverse_id(
-                            "clear_snooze",
-                            id,
-                            format!("Clear snooze on alarm {id}"),
-                        ),
+                        inverse_id("clear_snooze", id, format!("Clear snooze on alarm {id}")),
                         None,
                     ),
                     _ => (
                         None,
                         Some(
-                            "previous snooze instant is not restorable via the facade"
-                                .to_string(),
+                            "previous snooze instant is not restorable via the facade".to_string(),
                         ),
                     ),
                 };
@@ -1501,9 +1478,7 @@ impl SemanticApp for ClockApp {
                             ("alarm", snap),
                         ]),
                     }),
-                    had_snooze.then(|| {
-                        "undo recreates the alarm without its snooze".to_string()
-                    }),
+                    had_snooze.then(|| "undo recreates the alarm without its snooze".to_string()),
                 ))
             }
             "add_timer" => {
@@ -1698,15 +1673,9 @@ impl SemanticApp for ClockApp {
                     _ => (None, Some("reset is not undoable".into())),
                 };
                 let lap = match action {
-                    "start_stopwatch" => {
-                        self.api.start_stopwatch(confirmed, now).map(|_| None)
-                    }
-                    "pause_stopwatch" => {
-                        self.api.pause_stopwatch(confirmed, now).map(|_| None)
-                    }
-                    "lap_stopwatch" => {
-                        self.api.lap_stopwatch(confirmed, now).map(Some)
-                    }
+                    "start_stopwatch" => self.api.start_stopwatch(confirmed, now).map(|_| None),
+                    "pause_stopwatch" => self.api.pause_stopwatch(confirmed, now).map(|_| None),
+                    "lap_stopwatch" => self.api.lap_stopwatch(confirmed, now).map(Some),
                     _ => self.api.reset_stopwatch(confirmed, now).map(|_| None),
                 }
                 .map_err(classify)?;
@@ -1756,10 +1725,7 @@ impl SemanticApp for ClockApp {
                         now,
                     )
                     .map_err(classify)?;
-                let cycles = snap
-                    .get("cycles_total")
-                    .and_then(Json::as_u64)
-                    .unwrap_or(1);
+                let cycles = snap.get("cycles_total").and_then(Json::as_u64).unwrap_or(1);
                 if cycles > 1 {
                     self.api
                         .set_timer_cycles(id, cycles as u32, true, now)
@@ -2194,7 +2160,11 @@ impl SemanticApp for PaintApp {
             catalog,
             &[
                 fv("info", false, &[]),
-                fv("pick", false, &[("x", "integer", true), ("y", "integer", true)]),
+                fv(
+                    "pick",
+                    false,
+                    &[("x", "integer", true), ("y", "integer", true)],
+                ),
                 fv("export", true, &[("path", "string", true)]),
                 fv("clear", true, &[("color", "integer", true)]),
                 fv("undo", true, &[]),
@@ -2246,7 +2216,8 @@ impl SemanticApp for PaintApp {
                 fv("apply_filter", true, &[("name", "string", true)]),
             ],
             &[],
-            &|name| match name {
+            &|name| {
+                match name {
                 "export" => Some(
                     "(inside the host-granted export root only; never overwrites)",
                 ),
@@ -2260,6 +2231,7 @@ impl SemanticApp for PaintApp {
                     "(invert|grayscale|sepia|blur|sharpen|flip-horizontal|flip-vertical|rotate-90|rotate-90-ccw)",
                 ),
                 _ => None,
+            }
             },
         )
     }
@@ -2457,10 +2429,9 @@ impl SemanticApp for PaintApp {
             }
             "flood_fill" => {
                 let tolerance = opt_u64(args, "tolerance").unwrap_or(0);
-                let tolerance =
-                    u8::try_from(tolerance).map_err(|_| BusError::InvalidInput {
-                        reason: "tolerance must be 0..=255".into(),
-                    })?;
+                let tolerance = u8::try_from(tolerance).map_err(|_| BusError::InvalidInput {
+                    reason: "tolerance must be 0..=255".into(),
+                })?;
                 let changed = self
                     .api
                     .flood_fill(
@@ -2481,16 +2452,14 @@ impl SemanticApp for PaintApp {
                         description: "Restore canvas before flood_fill".into(),
                         payload: Json::obj(vec![("op", Json::s("canvas_undo"))]),
                     }),
-                    (changed == 0)
-                        .then(|| "fill changed no pixels; nothing to undo".to_string()),
+                    (changed == 0).then(|| "fill changed no pixels; nothing to undo".to_string()),
                 ))
             }
             "resize" => {
-                let width = u32::try_from(arg_u64(args, "width")?).map_err(|_| {
-                    BusError::InvalidInput {
+                let width =
+                    u32::try_from(arg_u64(args, "width")?).map_err(|_| BusError::InvalidInput {
                         reason: "width out of range".into(),
-                    }
-                })?;
+                    })?;
                 let height = u32::try_from(arg_u64(args, "height")?).map_err(|_| {
                     BusError::InvalidInput {
                         reason: "height out of range".into(),
@@ -2674,7 +2643,12 @@ mod tests {
         assert_eq!(names(descriptors.clone()), catalog);
         // Sensitive reads stay sensitive (not readonly).
         for d in &descriptors {
-            assert_eq!(d.sensitive, matches!(d.name.as_str(), "list" | "get"), "{}", d.id);
+            assert_eq!(
+                d.sensitive,
+                matches!(d.name.as_str(), "list" | "get"),
+                "{}",
+                d.id
+            );
         }
     }
 
