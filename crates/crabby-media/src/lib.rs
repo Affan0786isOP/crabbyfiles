@@ -12,7 +12,7 @@
 //! - [`player`]: queue, shuffle (deterministic), repeat, seek,
 //!   history-aware previous, volume/mute, end-of-track rules.
 //! - [`subtitles`]: sidecar discovery, SRT/WebVTT/ASS cue parsing,
-//!   embedded Matroska text-subtitle cue extraction,
+//!   embedded Matroska and MP4/M4A text-subtitle cue extraction,
 //!   language/forced/HI flags, track selection.
 //! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`] / [`vorbis`] /
 //!   [`opus`]: pure-Rust decoding. WAV/PCM (incl. IMA/MS
@@ -103,8 +103,12 @@ pub use matroska::{
     SkippedSubtitleTrack, TrackKind as MatroskaTrackKind,
 };
 pub use mp4::{
-    codec_label as mp4_codec_label, looks_like_isobmff, parse_mp4, probe_mp4_path, EsdsInfo,
-    Mp4Chapter, Mp4Cover, Mp4Error, Mp4Info, Mp4Metadata, Mp4Track, TrackKind as Mp4TrackKind,
+    codec_label as mp4_codec_label,
+    embedded_subtitle_codec_supported as mp4_embedded_subtitle_codec_supported,
+    extract_subtitle_cues as extract_mp4_subtitle_cues, looks_like_isobmff, parse_mp4,
+    probe_mp4_path, EsdsInfo, Mp4Chapter, Mp4Cover, Mp4Error, Mp4Info, Mp4Metadata,
+    Mp4SkippedSubtitleTrack, Mp4SubtitleCue, Mp4SubtitleCues, Mp4SubtitleExtraction, Mp4Track,
+    TrackKind as Mp4TrackKind,
 };
 pub use ogg::{
     demux_ogg, opus_packet_samples, parse_ogg, parse_opus_toc, probe_ogg_head, OggCodec,

@@ -17,8 +17,10 @@
 //! that video decoding is not implemented yet. MP4/M4A files
 //! probe the same way (brands, tracks with esds-resolved
 //! codecs, ilst metadata, chapters, faststart layout) in
-//! the library, the video panel and `--probe`; AAC/ALAC and
-//! inter-frame video decoding stay named stubs.
+//! the library, the video panel and `--probe`, and their
+//! embedded text-subtitle cues (`tx3g`/`text`/`wvtt`/`stpp`)
+//! extract from the sample tables into the same cue overlay;
+//! AAC/ALAC and inter-frame video decoding stay named stubs.
 //! The transport label always says which path is active. With no
 //! folder arguments the catalog is built-in demo data (stub
 //! output) and the title bar labels it "Demo data".
@@ -2710,6 +2712,49 @@ fn probe(
             if let Ok(info) = crabby_media::probe_mp4_path(path) {
                 for line in info.summary_lines() {
                     println!("{}: {line}", path.display());
+                }
+                // Embedded text-subtitle cues extract from the
+                // sample tables even though A/V does not decode.
+                if info.subtitle_tracks().next().is_some() {
+                    match std::fs::read(path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|data| {
+                            crabby_media::extract_mp4_subtitle_cues(&data)
+                                .map_err(|e| e.to_string())
+                        }) {
+                        Ok(extraction) => {
+                            for track in &extraction.tracks {
+                                println!(
+                                    "{}: embedded subtitles track {} ({}): {} cue(s)",
+                                    path.display(),
+                                    track.track_id,
+                                    track.sample_entry,
+                                    track.cues.len()
+                                );
+                            }
+                            for skipped in &extraction.skipped_tracks {
+                                println!(
+                                    "{}: embedded subtitles track {} ({}): not extracted ({})",
+                                    path.display(),
+                                    skipped.track_id,
+                                    skipped.sample_entry,
+                                    skipped.reason
+                                );
+                            }
+                            if extraction.truncated {
+                                println!(
+                                    "{}: embedded subtitle extraction truncated (sample bytes past end of file)",
+                                    path.display()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            println!(
+                                "{}: embedded subtitle extraction failed: {e}",
+                                path.display()
+                            );
+                        }
+                    }
                 }
             }
         }

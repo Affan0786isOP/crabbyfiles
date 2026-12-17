@@ -227,14 +227,38 @@ nothing here claims real-Windows/Mac proof.
   detection, seek-walk path probe for moov-at-end, corrupt
   boxes refused by name, fuzz-tested no-panic). Wired into
   library/track/video probing; AAC/ALAC/video decoding stays
-  an honest named stub, MP4 subtitle cues not extracted.
-  Cross-checked against ffmpeg/ffprobe files on the VM.
+  an honest named stub. Cross-checked against ffmpeg/ffprobe
+  files on the VM.
+- Media: MP4/M4A embedded subtitle cue extraction from the
+  sample tables (`stts`/`ctts` timing, `stsz`/`stz2` sizes,
+  `stsc` chunk mapping, `stco`/`co64` offsets, `elst` edit
+  mapping incl. empty edits/clipping/repeats/rate scaling).
+  `tx3g` (mov_text; length prefix + `styl`-style modifier
+  atoms stripped, UTF-8/UTF-16-BOM), QuickTime `text`,
+  `wvtt` (`vttc`/`payl`, `vtte` gaps) and `stpp` (TTML `<p>`
+  text, `begin`/`end`/`dur` as sample offsets, entities/
+  `<br/>` handled) extract into the same cue sheet/overlay
+  surface as Matroska cues; subtitle menu labels and
+  `--probe` report extracted vs not-extracted honestly.
+  Corrupt sample tables are refused by name (count
+  mismatches, missing/duplicate tables, bad `stsc` runs),
+  samples past EOF are dropped + flagged truncated, and
+  extraction is fuzz-tested no-panic. Cross-checked against
+  an ffmpeg-generated mov_text MP4 pinned as a fixture
+  (exact cue times/text vs ffprobe + SRT round-trip).
+  Limits: fragmented MP4 (`moof`) subtitle samples and
+  `clcp` CEA-608/708 captions are named skips, generic
+  `sbtl`/`subt` entries are not guessed, tx3g/TTML styling
+  is stripped not rendered, TTML ancestor timing is not
+  applied, and legacy MacRoman QuickTime text is dropped.
 
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC/ALAC (MP4/M4A),
-   video frame decoding, WASAPI/CoreAudio output backends.
-   Largest honest-stub surface in the suite.
+   video frame decoding, WASAPI/CoreAudio output backends;
+   plus fragmented-MP4 subtitle samples and CEA-608/708
+   (`clcp`) caption decoding. Largest honest-stub surface
+   in the suite.
 2. Archive: compressed RAR extraction, an LZMA encoder
    so 7z output can use the format's native coder, third-party
    7z interop verification (including a real 7-Zip/py7zr-written

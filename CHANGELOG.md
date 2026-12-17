@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Media MP4 subtitle cues, 2026-12-16)
+- **Media**: MP4/M4A embedded subtitle cue extraction from
+  the sample tables (`stts`/`ctts`/`stsz`/`stz2`/`stsc`/
+  `stco`/`co64`, `elst` edit mapping). `tx3g` (mov_text,
+  modifier atoms stripped), QuickTime `text`, `wvtt` and
+  `stpp` (TTML) cues feed the same cue sheet/overlay as
+  Matroska cues; menu labels and `--probe` distinguish
+  extracted from not-extracted tracks. Corrupt sample
+  tables are refused by name, truncated sample bytes are
+  dropped and flagged, and extraction is fuzz-tested
+  no-panic. Fragmented-MP4 subtitle samples, `clcp`
+  CEA-608/708 captions and generic `sbtl`/`subt` entries
+  remain named skips; styling is stripped, not rendered.
+- **Evidence**: pinned ffmpeg-generated mov_text fixture
+  (cue times/text exact vs ffprobe and ffmpeg's SRT
+  round-trip) plus spec-built synthetic tables for
+  co64/stz2/ctts/elst/wvtt/stpp and corrupt-table refusal.
+  Remaining ranked gaps in `docs/CORE_SUITE_GAPS.md`.
+
 ### Added / Fixed (Archive WinZip AES decryption, 2026-12-16)
 - **Archive**: WinZip AES decryption end to end (AE-1/AE-2,
   AES-128/192/256, stored/deflate) through the same app

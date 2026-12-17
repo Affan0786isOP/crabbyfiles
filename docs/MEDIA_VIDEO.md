@@ -60,7 +60,10 @@ engine plays the sound while the UI shows frames:
   in MP4 are named (with probed rate/channels), not decoded.
   Audio-only M4A probes as indexed-only audio with its real
   codec/rate/channels/duration; embedded MP4 text tracks are
-  listed in the subtitle menu with cues not extracted.
+  listed in the subtitle menu and `tx3g`/`text`/`wvtt`/`stpp`
+  cues extract from the sample tables into the cue overlay
+  (fragmented-MP4 samples and `clcp` captions are labeled
+  not extracted).
 
 ## Audio codec gaps closed in the same branch
 
