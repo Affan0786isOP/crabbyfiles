@@ -704,8 +704,35 @@ impl App {
         });
     }
 
+    /// Re-anchor the held selection after `pane`'s scrollback
+    /// dropped `trimmed` oldest lines; clear it when nothing
+    /// of it survives (selection.rs `shift_for_trim`).
+    fn apply_selection_trim(&mut self, pane: PaneId, trimmed: usize) {
+        if trimmed == 0 {
+            return;
+        }
+        if let Some(sel) = &mut self.selection {
+            if sel.pane == pane && !sel.shift_for_trim(trimmed) {
+                self.selection = None;
+            }
+        }
+    }
+
     fn poll_all(&mut self, primary: (usize, usize), secondary: Option<(usize, usize)>) -> bool {
         let mut dirty = false;
+        // Absolute-line holders (the selection) re-anchor by
+        // the dropped-lines delta across this poll; capture the
+        // totals for the two panes a selection can belong to.
+        let primary_dropped = self
+            .tabs
+            .active()
+            .map(|tab| tab.dropped_scrollback_lines())
+            .unwrap_or(0);
+        let secondary_dropped = self
+            .split
+            .as_ref()
+            .map(|(_, session)| session.dropped_scrollback_lines())
+            .unwrap_or(0);
         if self.find_open && self.find_tab != self.tabs.active_index() {
             self.find_tab = self.tabs.active_index();
             self.refresh_find(false);
@@ -727,6 +754,20 @@ impl App {
         if let (Some((_, session)), Some((c, r))) = (&mut self.split, secondary) {
             dirty |= session.poll(c, r);
         }
+        let primary_trimmed = self
+            .tabs
+            .active()
+            .map(|tab| tab.dropped_scrollback_lines())
+            .unwrap_or(0)
+            .saturating_sub(primary_dropped);
+        self.apply_selection_trim(PaneId::Primary, primary_trimmed);
+        let secondary_trimmed = self
+            .split
+            .as_ref()
+            .map(|(_, session)| session.dropped_scrollback_lines())
+            .unwrap_or(0)
+            .saturating_sub(secondary_dropped);
+        self.apply_selection_trim(PaneId::Secondary, secondary_trimmed);
         if self.last_blink.elapsed() > Duration::from_millis(530) {
             self.last_blink = Instant::now();
             self.blink_on = !self.blink_on;
