@@ -738,7 +738,10 @@ pub fn save_full(
             format!("cannot rename to {}: {e}", path.display())
         });
     }
-    Err(format!("cannot create a unique temp file beside {}: {last_err}", path.display()))
+    Err(format!(
+        "cannot create a unique temp file beside {}: {last_err}",
+        path.display()
+    ))
 }
 
 pub fn load_into(calc: &mut Calculator, path: &Path) -> Result<(), String> {
@@ -761,11 +764,11 @@ pub fn load_full_into(
     ui: &mut UiState,
     path: &Path,
 ) -> Result<(), String> {
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    // Refuse non-regular files (FIFO/device/dir): opening a
-    // FIFO store would block the GUI on read.
-    match file.metadata() {
+    // Refuse non-regular files (FIFO/device/dir) BEFORE
+    // opening: opening a FIFO for read blocks until a writer
+    // appears, which would hang the GUI. fs::metadata follows
+    // symlinks, so a symlinked regular store still loads.
+    match std::fs::metadata(path) {
         Ok(m) if m.is_file() => {}
         Ok(_) => {
             return Err(format!(
@@ -775,6 +778,8 @@ pub fn load_full_into(
         }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     }
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     // Read at most one byte past the cap: an oversized (or
     // still-growing) file is refused without ever being held
     // in memory whole.
@@ -1109,7 +1114,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn save_never_follows_planted_temp_symlink_and_load_refuses_fifo() {
-        let dir = std::env::temp_dir().join(format!("crabby-calc-persist-link-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("crabby-calc-persist-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim.txt");
@@ -1124,7 +1130,11 @@ mod tests {
         assert!(!back.history.is_empty());
         // FIFO store: refused, not blocked on.
         let fifo = dir.join("fifo.store");
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
         let err = load_into(&mut Calculator::new(), &fifo).unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);

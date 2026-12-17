@@ -4585,7 +4585,10 @@ mod hardening_tests {
         assert!(parse(vec!["--theme"]).is_err());
         // Explicit locale: supported tags resolve, unsupported
         // tags are an error (exit 2 in main), never silent English.
-        assert_eq!(parse(vec!["--locale", "fr_FR.UTF-8"]).unwrap().lang, Some(Lang::Fr));
+        assert_eq!(
+            parse(vec!["--locale", "fr_FR.UTF-8"]).unwrap().lang,
+            Some(Lang::Fr)
+        );
         assert_eq!(parse(vec!["--lang=de"]).unwrap().lang, Some(Lang::De));
         assert!(parse(vec!["--locale", "ja"]).is_err());
         assert!(parse(vec!["--locale"]).is_err());

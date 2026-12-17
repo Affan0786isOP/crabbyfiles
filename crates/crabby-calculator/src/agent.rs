@@ -451,7 +451,13 @@ impl AgentApi {
             can_control: self.permissions.can_control,
             require_confirmation: self.permissions.require_confirmation,
         };
-        self.log(now, "health", "health summary read".into(), true, "no state changed");
+        self.log(
+            now,
+            "health",
+            "health summary read".into(),
+            true,
+            "no state changed",
+        );
         Ok(health)
     }
 
@@ -884,7 +890,14 @@ mod tests {
         let mut api = AgentApi::new(Calculator::new(), AgentPermissions::default());
         // Huge factorial/power/gamma/combinatorics must be honest
         // overflow/domain errors, never a hang or infinity result.
-        for expr in ["999!", "10^10^10", "gamma(1e9)", "ncr(1e9,5e8)", "170!", "171!"] {
+        for expr in [
+            "999!",
+            "10^10^10",
+            "gamma(1e9)",
+            "ncr(1e9,5e8)",
+            "170!",
+            "171!",
+        ] {
             let r = api.evaluate(expr, AngleMode::Deg, 1);
             if expr == "170!" {
                 assert!(r.unwrap().is_finite());
@@ -982,7 +995,19 @@ mod tests {
         // reported as merely needing confirmation.
         let api = AgentApi::new(Calculator::new(), AgentPermissions::default());
         let actions = api.actions();
-        for name in ["evaluate", "convert", "history", "memory", "health", "convert_typed", "stats", "graph_roots", "graph_integrate", "date_diff", "programmer"] {
+        for name in [
+            "evaluate",
+            "convert",
+            "history",
+            "memory",
+            "health",
+            "convert_typed",
+            "stats",
+            "graph_roots",
+            "graph_integrate",
+            "date_diff",
+            "programmer",
+        ] {
             assert!(
                 actions.iter().find(|a| a.name == name).unwrap().allowed,
                 "{name}"
