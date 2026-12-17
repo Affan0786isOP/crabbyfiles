@@ -21,7 +21,15 @@ binary_name = "crabby-office"
 [associations]
 status = "proposed-owner-confirm"  # not yet registered with any OS
 extensions = ["docx", "xlsx", "pptx", "odt", "ods", "odp", "csv"]
-mime_types = ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"]
+mime_types = [
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.oasis.opendocument.text",
+  "application/vnd.oasis.opendocument.spreadsheet",
+  "application/vnd.oasis.opendocument.presentation",
+  "text/csv",
+]
 default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]

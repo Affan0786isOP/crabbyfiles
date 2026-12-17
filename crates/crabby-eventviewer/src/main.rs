@@ -1675,6 +1675,52 @@ fn print_sources() {
     );
 }
 
+/// Write a CLI `--out` export: create-new, owner-only, never
+/// clobber — the same rule the GUI export follows, because log
+/// exports can hold secrets and a pre-planted symlink at the
+/// output path must not redirect them over another file.
+/// Refusing an existing path is deliberate; pick a new name or
+/// remove the old file first.
+fn write_export_no_clobber(path: &str, text: &str) -> Result<(), String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("{path} already exists; refusing to overwrite it (choose a new --out path)")
+        } else {
+            format!("cannot write {path}: {e}")
+        }
+    })?;
+    // Mode at creation is umask-masked; pin owner-only exactly.
+    // Any failure after creation removes the partial file, so a
+    // failed export never leaves a truncated log behind (and a
+    // retry to the same path is not blocked by our own debris).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(format!("cannot write {path}: {e}"));
+        }
+    }
+    use std::io::Write;
+    if let Err(e) = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("cannot write {path}: {e}"));
+    }
+    Ok(())
+}
+
 fn print_once(args: &Args) {
     // Drive the semantic agent API, as an agent would.
     let mut sources = discover_sources();
@@ -1711,8 +1757,8 @@ fn print_once(args: &Args) {
     match api.export(args.export.unwrap_or(ExportFormat::Text), &filter) {
         Ok(text) => {
             if let Some(path) = &args.out {
-                if let Err(e) = std::fs::write(path, &text) {
-                    eprintln!("crabby-eventviewer: cannot write {path}: {e}");
+                if let Err(e) = write_export_no_clobber(path, &text) {
+                    eprintln!("crabby-eventviewer: {e}");
                     std::process::exit(1);
                 }
                 eprintln!("wrote {} bytes to {path}", text.len());
@@ -1942,5 +1988,51 @@ fn main() {
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod export_out_tests {
+    use super::write_export_no_clobber;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("crabby-ev-out-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cli_out_refuses_existing_file_and_symlink() {
+        let dir = temp_dir("refuse");
+        let path = dir.join("export.csv");
+        write_export_no_clobber(path.to_str().unwrap(), "a,b\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a,b\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "owner-only export");
+        }
+        // Existing file: refused, byte-identical afterwards.
+        let err = write_export_no_clobber(path.to_str().unwrap(), "evil\n").unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a,b\n");
+        // Planted symlink: refused, target untouched.
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, "keep me\n").unwrap();
+            let link = dir.join("link.csv");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(write_export_no_clobber(link.to_str().unwrap(), "evil\n").is_err());
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
+            // Dangling symlink is refused too, never created through.
+            let dangling = dir.join("dangling.csv");
+            std::os::unix::fs::symlink(dir.join("nope.txt"), &dangling).unwrap();
+            assert!(write_export_no_clobber(dangling.to_str().unwrap(), "x\n").is_err());
+            assert!(!dir.join("nope.txt").exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -42,6 +42,52 @@ use crate::model::{Note, Store};
 pub const TOMBSTONE_RETENTION_DAYS: i64 = 90;
 const MANIFEST_HEADER: &str = "crabby-notes-sync-manifest\tv1";
 
+// Hostile-manifest / hostile-remote caps (generous for real
+// vaults). A remote manifest or note past a cap is a named
+// error / skipped action, never a partial silent apply.
+const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MANIFEST_RECORDS: usize = 200_000;
+const MAX_CLOCK_ENTRIES: usize = 1_024;
+const MAX_ATTACHMENT_HASHES: usize = 1_000;
+const MAX_SYNC_ID_BYTES: usize = 256;
+const MAX_DEVICE_ID_BYTES: usize = 256;
+const MAX_REMOTE_TITLE_BYTES: usize = 4_096; // = persist short-field cap, so an applied note always reloads
+const MAX_REMOTE_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REMOTE_TAGS: usize = 256;
+const MAX_REMOTE_TAG_BYTES: usize = 4_096;
+const MAX_REMOTE_NOTEBOOK_BYTES: usize = 4_096;
+const MAX_REMOTE_ATTACHMENTS: usize = 1_000;
+const MAX_REMOTE_ATTACHMENT_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Sync ids are used as map keys today and as file/object names
+/// by folder transports, so the grammar is the sanitised form
+/// `mint_sync_id` produces (plus `-conflict-<id>` copies):
+/// ASCII alphanumerics, `-`, `_`, starting alphanumeric. This
+/// rejects `../` traversal ids outright.
+pub(crate) fn valid_sync_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SYNC_ID_BYTES
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Device ids inside clocks/manifests may contain structural
+/// characters (escaped on the wire), but not controls, and are
+/// length-capped.
+pub(crate) fn valid_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_DEVICE_ID_BYTES
+        && !id
+            .chars()
+            .any(|c| ((c as u32) < 0x20 && c != '\t') || c as u32 == 0x7f)
+}
+
+fn valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncError(pub String);
 impl fmt::Display for SyncError {
@@ -152,7 +198,13 @@ pub fn mint_sync_id(device_id: &str, local_id: u64) -> String {
             }
         })
         .collect();
-    format!("{}-{local_id}", clean.trim_matches('-'))
+    let clean = clean.trim_matches('-');
+    let clean = if clean.is_empty() { "device" } else { clean };
+    // Keep the minted id inside valid_sync_id's grammar/length
+    // even for a hostile/overlong device id.
+    let budget = MAX_SYNC_ID_BYTES.saturating_sub(1 + local_id.to_string().len());
+    let clean: String = clean.chars().take(budget).collect();
+    format!("{}-{local_id}", clean.trim_end_matches('-'))
 }
 
 /// Build a manifest from the store. `known_ids` maps local note id
@@ -185,7 +237,8 @@ pub fn build_manifest(
             .map(|r| r.content_hash != hash || r.deleted)
             .unwrap_or(true);
         if changed {
-            *clock.entry(device_id.to_string()).or_insert(0) += 1;
+            let counter = clock.entry(device_id.to_string()).or_insert(0);
+            *counter = counter.saturating_add(1);
         }
         records.insert(
             sync_id.clone(),
@@ -195,11 +248,19 @@ pub fn build_manifest(
                 updated_at: note.updated_at,
                 deleted: false,
                 clock,
-                attachment_hashes: note
-                    .attachments
-                    .iter()
-                    .filter_map(|a| a.sha256_hex.clone())
-                    .collect(),
+                attachment_hashes: {
+                    // A note may legitimately carry two copies of
+                    // the same file; the manifest lists each blob
+                    // hash once (parse rejects duplicates).
+                    let mut hashes: Vec<String> = note
+                        .attachments
+                        .iter()
+                        .filter_map(|a| a.sha256_hex.clone())
+                        .collect();
+                    hashes.sort();
+                    hashes.dedup();
+                    hashes
+                },
             },
         );
     }
@@ -211,12 +272,13 @@ pub fn build_manifest(
             }
             if rec.deleted {
                 // Retain until the retention window passes.
-                if now - rec.updated_at <= TOMBSTONE_RETENTION_DAYS * 86_400 {
+                if now.saturating_sub(rec.updated_at) <= TOMBSTONE_RETENTION_DAYS * 86_400 {
                     records.insert(id.clone(), rec.clone());
                 }
             } else {
                 let mut clock = rec.clock.clone();
-                *clock.entry(device_id.to_string()).or_insert(0) += 1;
+                let counter = clock.entry(device_id.to_string()).or_insert(0);
+                *counter = counter.saturating_add(1);
                 records.insert(
                     id.clone(),
                     SyncRecord {
@@ -316,11 +378,17 @@ pub fn serialize_manifest(m: &SyncManifest) -> String {
 }
 
 pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
+    if text.len() > MAX_MANIFEST_BYTES {
+        return Err(SyncError(format!(
+            "manifest exceeds {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
     let mut lines = text.lines();
     if lines.next() != Some(MANIFEST_HEADER) {
         return Err(SyncError("unknown manifest header/version".into()));
     }
     let mut manifest = SyncManifest::default();
+    let mut seen_device = false;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -328,19 +396,43 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.first().copied() {
             Some("device") if fields.len() == 3 => {
-                manifest.device_id = unescape(fields[1])?;
+                if seen_device {
+                    return Err(SyncError("duplicate device record".into()));
+                }
+                seen_device = true;
+                let device_id = unescape(fields[1])?;
+                if !valid_device_id(&device_id) {
+                    return Err(SyncError("bad device id".into()));
+                }
+                manifest.device_id = device_id;
                 manifest.generated_at = fields[2]
                     .parse()
                     .map_err(|_| SyncError("bad generated_at".into()))?;
             }
             Some("record") if fields.len() == 7 => {
+                if !seen_device {
+                    return Err(SyncError("record before device record".into()));
+                }
+                if manifest.records.len() >= MAX_MANIFEST_RECORDS {
+                    return Err(SyncError(format!(
+                        "more than {MAX_MANIFEST_RECORDS} manifest records"
+                    )));
+                }
                 let sync_id = unescape(fields[1])?;
-                if fields[2].len() != 64 || !fields[2].chars().all(|c| c.is_ascii_hexdigit()) {
+                if !valid_sync_id(&sync_id) {
+                    return Err(SyncError(format!("bad sync_id {sync_id:?}")));
+                }
+                if !valid_sha256_hex(fields[2]) {
                     return Err(SyncError(format!("bad content hash for {sync_id}")));
                 }
                 let mut clock = VectorClock::new();
                 if !fields[5].is_empty() {
                     for part in split_unescaped_commas(fields[5]) {
+                        if clock.len() >= MAX_CLOCK_ENTRIES {
+                            return Err(SyncError(format!(
+                                "more than {MAX_CLOCK_ENTRIES} clock entries for {sync_id}"
+                            )));
+                        }
                         // Last unescaped '=' separates device from count.
                         let bytes = part.as_bytes();
                         let mut eq = None;
@@ -357,9 +449,13 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                         }
                         let eq = eq.ok_or_else(|| SyncError("bad vector clock".into()))?;
                         let (d, n) = (&part[..eq], &part[eq + 1..]);
+                        let device = unescape(d)?;
+                        if !valid_device_id(&device) {
+                            return Err(SyncError(format!("bad clock device for {sync_id}")));
+                        }
                         if clock
                             .insert(
-                                unescape(d)?,
+                                device,
                                 n.parse()
                                     .map_err(|_| SyncError("bad vector clock".into()))?,
                             )
@@ -374,11 +470,21 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                 } else {
                     fields[6].split(',').map(str::to_string).collect()
                 };
-                if attachment_hashes
-                    .iter()
-                    .any(|h| h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()))
-                {
+                if attachment_hashes.len() > MAX_ATTACHMENT_HASHES {
+                    return Err(SyncError(format!(
+                        "more than {MAX_ATTACHMENT_HASHES} attachment hashes for {sync_id}"
+                    )));
+                }
+                if attachment_hashes.iter().any(|h| !valid_sha256_hex(h)) {
                     return Err(SyncError(format!("bad attachment hash for {sync_id}")));
+                }
+                let mut deduped = attachment_hashes.clone();
+                deduped.sort();
+                deduped.dedup();
+                if deduped.len() != attachment_hashes.len() {
+                    return Err(SyncError(format!(
+                        "duplicate attachment hash for {sync_id}"
+                    )));
                 }
                 let record = SyncRecord {
                     sync_id: sync_id.clone(),
@@ -400,6 +506,9 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
             }
             _ => return Err(SyncError(format!("malformed manifest line: {line:?}"))),
         }
+    }
+    if !seen_device {
+        return Err(SyncError("missing device record".into()));
     }
     Ok(manifest)
 }
@@ -572,6 +681,101 @@ fn notebook_by_name(store: &mut Store, name: Option<&String>) -> Option<u64> {
     })
 }
 
+/// Validate a fetched remote note before it touches the local
+/// store. Remote content is untrusted input: field sizes and
+/// tag/attachment counts are checked, and a bad note is a
+/// skipped action with a reason. Individual unsafe attachment
+/// records (traversal path, bad hash/mime/name, oversized) are
+/// stripped rather than skipping the whole note — the note
+/// still pulls (transport reports the file missing), and no
+/// record that persist would reject on reload enters the store.
+fn validate_remote_note(
+    remote: &Note,
+    notebook_name: Option<&String>,
+) -> std::result::Result<Note, String> {
+    if remote.title.len() > MAX_REMOTE_TITLE_BYTES {
+        return Err("remote title too large".into());
+    }
+    if remote.body.len() > MAX_REMOTE_BODY_BYTES {
+        return Err("remote body too large".into());
+    }
+    if remote.tags.len() > MAX_REMOTE_TAGS
+        || remote.tags.iter().any(|t| t.len() > MAX_REMOTE_TAG_BYTES)
+    {
+        return Err("remote tags too large".into());
+    }
+    if notebook_name.is_some_and(|n| n.len() > MAX_REMOTE_NOTEBOOK_BYTES) {
+        return Err("remote notebook name too large".into());
+    }
+    if remote.attachments.len() > MAX_REMOTE_ATTACHMENTS {
+        return Err("too many remote attachments".into());
+    }
+    let mut sanitized = remote.clone();
+    sanitized.attachments.retain(|att| {
+        att.size_bytes <= MAX_REMOTE_ATTACHMENT_SIZE
+            && att.sha256_hex.as_deref().is_none_or(valid_sha256_hex)
+            && att.mime.len() <= 128
+            && att
+                .mime
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+-/".contains(&c))
+            && att
+                .mime
+                .split_once('/')
+                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
+            && !att.file_name.is_empty()
+            && att.file_name.len() <= MAX_REMOTE_TAG_BYTES
+            && att.file_name != "."
+            && att.file_name != ".."
+            && !att
+                .file_name
+                .chars()
+                .any(|c| c == '/' || c == '\\' || (c as u32) < 0x20 || c as u32 == 0x7f)
+            && !att.relative_path.is_empty()
+            && att.relative_path.len() <= MAX_REMOTE_TAG_BYTES
+            && !att.relative_path.starts_with('/')
+            && !att.relative_path.starts_with('\\')
+            && !(att.relative_path.len() >= 2
+                && att.relative_path.as_bytes()[1] == b':'
+                && att.relative_path.as_bytes()[0].is_ascii_alphabetic())
+            && !att
+                .relative_path
+                .chars()
+                .any(|c| (c as u32) < 0x20 || c as u32 == 0x7f)
+            && att
+                .relative_path
+                .split(['/', '\\'])
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+    });
+    Ok(sanitized)
+}
+
+/// Replace a note's attachments with the remote records,
+/// allocating fresh local ids (remote attachment ids are
+/// device-local and would collide with local ids, corrupting
+/// the store's unique-id invariant).
+fn apply_remote_attachments(store: &mut Store, note_id: u64, remote: &Note) {
+    if let Some(note) = store.notes.iter_mut().find(|n| n.id == note_id) {
+        note.attachments.clear();
+    }
+    for att in &remote.attachments {
+        if let Some(att_id) = store.add_attachment(
+            note_id,
+            &att.file_name,
+            att.size_bytes,
+            att.sha256_hex.clone(),
+            &att.relative_path,
+            remote.updated_at,
+        ) {
+            if let Some(note) = store.notes.iter_mut().find(|n| n.id == note_id) {
+                if let Some(rec) = note.attachments.iter_mut().find(|a| a.id == att_id) {
+                    rec.mime = att.mime.clone();
+                }
+            }
+        }
+    }
+}
+
 fn insert_remote(
     store: &mut Store,
     remote: &Note,
@@ -588,11 +792,11 @@ fn insert_remote(
     if remote.archived {
         store.set_archived(id, true, now);
     }
+    apply_remote_attachments(store, id, remote);
     if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
         note.created_at = remote.created_at;
         note.updated_at = remote.updated_at;
         note.trashed = remote.trashed;
-        note.attachments = remote.attachments.clone();
     }
     id
 }
@@ -637,6 +841,14 @@ pub fn apply_merge_plan(
                         .push((sync_id.clone(), "remote blob not supplied".into()));
                     continue;
                 };
+                let remote = match validate_remote_note(remote, remote_notebooks.get(sync_id)) {
+                    Ok(note) => note,
+                    Err(reason) => {
+                        report.skipped.push((sync_id.clone(), reason));
+                        continue;
+                    }
+                };
+                let remote = &remote;
                 match local_of(known_ids, sync_id, store) {
                     Some(local_id) => {
                         store.snapshot_revision(local_id, now);
@@ -650,7 +862,10 @@ pub fn apply_merge_plan(
                             note.archived = remote.archived;
                             note.trashed = remote.trashed;
                             note.updated_at = remote.updated_at;
-                            note.attachments = remote.attachments.clone();
+                        }
+                        apply_remote_attachments(store, local_id, remote);
+                        if let Some(note) = store.notes.iter_mut().find(|n| n.id == local_id) {
+                            note.updated_at = remote.updated_at;
                         }
                     }
                     None => {
@@ -685,6 +900,32 @@ pub fn apply_merge_plan(
                         .push((sync_id.clone(), "remote blob not supplied".into()));
                     continue;
                 };
+                let remote = match validate_remote_note(remote, remote_notebooks.get(sync_id)) {
+                    Ok(note) => note,
+                    Err(reason) => {
+                        report.skipped.push((sync_id.clone(), reason));
+                        continue;
+                    }
+                };
+                let remote = &remote;
+                // Idempotent re-apply: the same Conflict plan
+                // applied twice must not insert a second copy.
+                // An existing conflict copy for this sync_id with
+                // the same name and body is that copy.
+                let prefix = format!("{sync_id}-conflict-");
+                let existing = known_ids
+                    .iter()
+                    .filter(|(_, v)| v.starts_with(&prefix))
+                    .map(|(k, _)| *k)
+                    .find(|id| {
+                        store.note(*id).is_some_and(|n| {
+                            n.title == *conflict_copy_name && n.body == remote.body
+                        })
+                    });
+                if let Some(existing_id) = existing {
+                    report.conflicts.push((sync_id.clone(), existing_id));
+                    continue;
+                }
                 let id = insert_remote(
                     store,
                     remote,
@@ -898,5 +1139,181 @@ mod tests {
         assert_eq!(report2.pulled, vec!["a".to_string()]);
         assert_eq!(store.note(local).unwrap().body, "remote edit");
         assert!(!store.revisions_for(local).is_empty());
+    }
+    #[test]
+    fn manifest_rejects_traversal_ids_and_device_anomalies() {
+        let store = demo_store(1_700_000_000);
+        let m = build_manifest(&store, "laptop", &BTreeMap::new(), None, 1_700_000_100);
+        let text = serialize_manifest(&m);
+        // Traversal / unsafe sync ids never enter the model.
+        for bad in [
+            "../escape",
+            "..\\escape",
+            "/abs",
+            ".hidden",
+            "a/b",
+            "a b",
+            "",
+        ] {
+            let mutated = text.replacen(
+                &format!("record\t{}", m.records.keys().next().unwrap()),
+                &format!("record\t{bad}"),
+                1,
+            );
+            assert!(
+                parse_manifest(&mutated).is_err(),
+                "accepted sync_id {bad:?}"
+            );
+        }
+        // Missing device record, duplicate device record, and a
+        // record before the device record are all errors.
+        let no_device: String = text
+            .lines()
+            .filter(|l| !l.starts_with("device\t"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(parse_manifest(&no_device).is_err());
+        let dup_device = text.replacen(
+            "device\tlaptop\t1700000100\n",
+            "device\tlaptop\t1700000100\ndevice\tphone\t1700000100\n",
+            1,
+        );
+        assert!(parse_manifest(&dup_device).is_err());
+        // Duplicate attachment hashes are rejected.
+        let mut m2 = manifest("laptop", &[("a", "aa", false)]);
+        m2.records.get_mut("a").unwrap().attachment_hashes = vec!["b".repeat(64), "b".repeat(64)];
+        assert!(parse_manifest(&serialize_manifest(&m2)).is_err());
+    }
+
+    #[test]
+    fn manifest_roundtrips_duplicate_attachment_content_and_minted_ids() {
+        // Two copies of the same file: build_manifest dedupes the
+        // hash list so parse_manifest accepts its own output.
+        let mut store = Store::new();
+        let id = store.create_note("N", "body", None, 100);
+        let hash = "b".repeat(64);
+        store.add_attachment(id, "a.png", 3, Some(hash.clone()), "attachments/a.png", 100);
+        store.add_attachment(id, "b.png", 3, Some(hash), "attachments/b.png", 100);
+        let m = build_manifest(&store, "laptop", &BTreeMap::new(), None, 200);
+        let parsed = parse_manifest(&serialize_manifest(&m)).unwrap();
+        assert_eq!(
+            parsed
+                .records
+                .values()
+                .next()
+                .unwrap()
+                .attachment_hashes
+                .len(),
+            1
+        );
+        // Minted ids always satisfy the grammar, even for symbol-
+        // only or overlong device ids.
+        for device in ["!!!", "", &"x".repeat(500), "-a-"] {
+            let minted = mint_sync_id(device, 42);
+            assert!(valid_sync_id(&minted), "minted {minted:?} for {device:?}");
+        }
+    }
+
+    #[test]
+    fn clock_increment_and_tombstone_retention_saturate() {
+        let mut store = Store::new();
+        let id = store.create_note("N", "body", None, 100);
+        let known: BTreeMap<u64, String> = [(id, "laptop-1".into())].into();
+        let mut previous = build_manifest(&store, "laptop", &known, None, 100);
+        previous
+            .records
+            .get_mut("laptop-1")
+            .unwrap()
+            .clock
+            .insert("laptop".into(), u64::MAX);
+        previous.records.get_mut("laptop-1").unwrap().content_hash = "0".repeat(64);
+        // Changed note with a maxed clock: saturates, never panics.
+        let rebuilt = build_manifest(&store, "laptop", &known, Some(&previous), 200);
+        assert_eq!(rebuilt.records["laptop-1"].clock["laptop"], u64::MAX);
+        // Tombstone with extreme timestamps: retention arithmetic
+        // saturates instead of overflowing.
+        let empty = Store::new();
+        let mut prev_tomb = previous.clone();
+        prev_tomb.records.get_mut("laptop-1").unwrap().deleted = true;
+        prev_tomb.records.get_mut("laptop-1").unwrap().updated_at = i64::MIN;
+        let kept = build_manifest(
+            &empty,
+            "laptop",
+            &BTreeMap::new(),
+            Some(&prev_tomb),
+            i64::MAX,
+        );
+        assert!(kept.records.is_empty(), "ancient tombstone expired");
+    }
+
+    #[test]
+    fn apply_conflict_is_idempotent_and_remote_is_validated() {
+        let mut store = Store::new();
+        let local = store.create_note("Trip", "local", None, 100);
+        let mut known: BTreeMap<u64, String> = [(local, "a".into())].into();
+        let mut remote_store = Store::new();
+        let r = remote_store.create_note("Trip", "remote", None, 200);
+        // Remote attachment id deliberately collides with a local
+        // id; apply must reassign, keeping store ids unique.
+        remote_store.add_attachment(r, "x.png", 3, None, "attachments/x.png", 200);
+        if let Some(n) = remote_store.notes.iter_mut().find(|n| n.id == r) {
+            n.attachments[0].id = local;
+        }
+        let remote_notes: BTreeMap<String, Note> =
+            [("a".into(), remote_store.note(r).unwrap().clone())].into();
+        let plan = vec![MergeAction::Conflict {
+            sync_id: "a".into(),
+            conflict_copy_name: "Trip (conflict from phone 2026-12-17)".into(),
+        }];
+        let first = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan,
+            &remote_notes,
+            &BTreeMap::new(),
+            300,
+        );
+        let count_after_first = store.notes.len();
+        let second = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan,
+            &remote_notes,
+            &BTreeMap::new(),
+            400,
+        );
+        assert_eq!(store.notes.len(), count_after_first, "no duplicate copy");
+        assert_eq!(first.conflicts, second.conflicts);
+        // Attachment ids unique across the whole store.
+        let mut ids: Vec<u64> = store
+            .notes
+            .iter()
+            .flat_map(|n| n.attachments.iter().map(|a| a.id))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let total: usize = store.notes.iter().map(|n| n.attachments.len()).sum();
+        assert_eq!(ids.len(), total);
+        assert!(!ids.contains(&local));
+
+        // Unsafe remote attachment path: note pulls with the
+        // unsafe record stripped (never registered, store stays
+        // reloadable); oversized body still skips whole-note.
+        let mut evil_store = Store::new();
+        let e = evil_store.create_note("Trip", "evil", None, 200);
+        evil_store.add_attachment(e, "x.png", 3, None, "../escape.png", 200);
+        let evil: BTreeMap<String, Note> =
+            [("a".into(), evil_store.note(e).unwrap().clone())].into();
+        let report = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &[MergeAction::Pull("a".into())],
+            &evil,
+            &BTreeMap::new(),
+            500,
+        );
+        assert_eq!(report.pulled.len(), 1);
+        assert_eq!(store.note(local).unwrap().body, "evil");
+        assert!(store.note(local).unwrap().attachments.is_empty());
     }
 }

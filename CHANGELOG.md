@@ -7,6 +7,61 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Tasks / export hardening (2026-12-17)
+- **Startup scans bounded**: XDG/LaunchAgent/Windows folder
+  scans cap entries per folder (1024) and items examined,
+  read `.desktop` files (256 KiB) and plists (1 MiB) with
+  bounded regular-file reads, and report truncation in the
+  scan note. Toggle writes use a unique `create_new` temp
+  (planted temp/destination symlinks never followed),
+  fsync + rename, preserved-or-`0600` permissions, and
+  canonical-parent checks so entries outside the expected
+  startup folders are refused.
+- **Task Manager prefs**: atomic save; an oversized,
+  unreadable or non-UTF-8 prefs file loads as defaults but
+  is never overwritten by them.
+- **Event Viewer CLI `--out`** now matches the GUI export:
+  create-new, owner-only (`0600` on Unix), refuses an
+  existing path or symlink instead of clobbering it.
+- **CSV formula guard** aligned across Event Viewer, Device
+  Manager and Services with Task Manager: whitespace-prefixed
+  formulas (`" =cmd"`, tab/CR) are neutralised and
+  leading/trailing whitespace / embedded CR are quoted.
+
+### Notes hardening (2026-12-17)
+- **Store**: atomic private save (unique `create_new` temp,
+  0600, fsync + rename + parent fsync; planted temp/destination
+  symlinks never followed), bounded load (128 MiB, regular
+  files only), record/field caps, duplicate `next-id`/`body`/
+  `revision-meta` rejection, attachment path/hash/mime/size
+  validation, linear-time record indexing.
+- **Import/export**: import folder entry/file/per-file/total
+  caps enforced before any note is inserted, symlinked
+  markdown refused, attachment count/per-file/total caps;
+  export markdown is `create_new` 0600 with slug suffixing past
+  existing files/symlinks, attachment copy is symlink-safe on
+  both sides, capped, and never overwrites.
+- **Sync**: manifest byte/record/clock/hash caps, sync-id
+  grammar (traversal ids rejected), exactly one device record
+  before records, duplicate attachment-hash rejection,
+  saturating vector-clock/retention arithmetic, remote-note
+  validation before apply, fresh local attachment ids on
+  pull/conflict, idempotent conflict re-apply. Re-verified
+  against the landed #254 folder transport at merge.
+
+### Office Leap-1 finalization (chief, 2026-12-17)
+- Manifest MIME associations completed (docx/xlsx/pptx/odt/ods/
+  odp/csv) and `apps/office/generated/` listing/website JSON
+  generated (manifest check 19/0). Office agent facade wired
+  into the crabby-agent bus: 11 `office.*` verbs over in-process
+  models, writes confirmation-gated, no file/network/shell
+  action (catalog 381 to 392 after merging main). `crabby-office --version` added;
+  crate README added. i18n depth: 69 ribbon chrome labels
+  (tabs/groups/buttons/badges, incl. a11y labels) plus
+  Open/Find/Replace/unsaved prompt statuses in en/es/de/fr;
+  long action-result statuses remain English (honest limit).
+  French locale Light/Dark/Glass screenshot trio added.
+
 ### Store Leap-1 finalization (chief, 2026-12-17)
 - **Store**: manifest completed (hand-written long description
   — first in the suite, validator-enforced — honest no-claim
@@ -60,6 +115,34 @@ version (currently 0.2.0, pre-release; packaging prep on
   (`--locale`); AVIF/HEIC explicit open is a named refusal;
   `apps/viewer/app.toml` finalized (associations, honest
   limits, hand-written long description in crate README).
+
+### Security persistence + quarantine hardening (2026-12-17)
+- **Atomic private writes**: vault and durable state
+  (privacy/policy/quarantine/audit) now stage through a unique
+  `create_new` temp file, `0600` at creation on unix, fsync,
+  rename, parent-directory fsync. A symlink planted at the old
+  predictable temp name is never followed. All four state files
+  are staged before any is renamed, so a staging failure
+  changes nothing (rename phase is still sequential; no
+  multi-file transaction is claimed).
+- **Bounded, strict state loads**: per-file caps (privacy/policy
+  64 KiB, quarantine 4 MiB, audit 16 MiB); symlink/non-regular/
+  oversized/non-UTF8 state files and corrupt privacy files
+  (malformed, unknown toggle, bad value, locked-toggle flip)
+  are load errors — the app runs session-only and overwrites
+  nothing instead of silently resetting evidence.
+- **Quarantine trust boundaries**: guard judges paths lexically
+  normalized, canonicalized, and via canonical parent
+  (relative traversal, symlinks into system dirs, `/usr`
+  itself, case variants, `C:\Windows` all refused); symlink
+  and non-regular sources refused; stored names are unique
+  full-hash names reserved with `create_new`, never
+  overwriting an existing held file; restore/delete/verify
+  validate the stored path (quarantine-shaped name, inside the
+  known quarantine directory) so a tampered registry cannot
+  delete or restore arbitrary files; restore is no-clobber
+  including dangling-symlink destinations and refuses system
+  destinations. Registry parse caps entries/fields/ids.
 
 ### Tasks Leap-1 finalization (2026-12-17)
 - **Task Manager i18n depth**: actions, confirmations, column

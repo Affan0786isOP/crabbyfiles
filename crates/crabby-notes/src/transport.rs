@@ -30,14 +30,15 @@
 //! from the surviving manifest and conflict-copies divergence
 //! instead of losing it).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::model::{Attachment, Note, Store};
 use crate::persist::{place_attachment_dest, read_attachment_source, safe_attachment_rel};
 use crate::sync::{
     apply_merge_plan, build_manifest, mint_sync_id, note_content_hash, parse_manifest, plan_merge,
-    serialize_manifest, ApplyReport, MergeAction, SyncError, SyncManifest,
+    serialize_manifest, valid_device_id, valid_sync_id, ApplyReport, MergeAction, SyncError,
+    SyncManifest,
 };
 
 type Result<T> = std::result::Result<T, SyncError>;
@@ -141,6 +142,7 @@ pub fn parse_state(text: &str) -> Result<SyncState> {
         return Err(err("bad sync-state header"));
     }
     let mut state = SyncState::default();
+    let mut seen_sync_ids: HashSet<String> = HashSet::new();
     let mut base_text: Option<String> = None;
     for line in lines {
         if let Some(buf) = &mut base_text {
@@ -155,15 +157,41 @@ pub fn parse_state(text: &str) -> Result<SyncState> {
         }
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
-            ["device", id] => state.device_id = unesc(id)?,
+            ["device", id] => {
+                if !state.device_id.is_empty() {
+                    return Err(err("duplicate device record in sync state"));
+                }
+                let id = unesc(id)?;
+                if !valid_device_id(&id) {
+                    return Err(err("bad device id in sync state"));
+                }
+                state.device_id = id;
+            }
             ["known", local, sync_id] => {
                 if state.known_ids.len() >= MAX_KNOWN_IDS {
                     return Err(err("too many known ids in sync state"));
                 }
                 let local: u64 = local.parse().map_err(|_| err("bad known local id"))?;
-                state.known_ids.insert(local, unesc(sync_id)?);
+                let sync_id = unesc(sync_id)?;
+                if !valid_sync_id(&sync_id) {
+                    return Err(err("bad known sync id in sync state"));
+                }
+                // Two locals sharing one sync id would silently
+                // collapse to a single manifest record in
+                // build_manifest, dropping a note from sync.
+                if !seen_sync_ids.insert(sync_id.clone()) {
+                    return Err(err("duplicate known sync id in sync state"));
+                }
+                if state.known_ids.insert(local, sync_id).is_some() {
+                    return Err(err("duplicate known local id in sync state"));
+                }
             }
-            ["base-begin"] => base_text = Some(String::new()),
+            ["base-begin"] => {
+                if state.base.is_some() {
+                    return Err(err("duplicate base manifest in sync state"));
+                }
+                base_text = Some(String::new());
+            }
             _ => return Err(err(format!("malformed sync-state line: {line:?}"))),
         }
     }
@@ -658,6 +686,35 @@ mod tests {
         state.base = None;
         assert_eq!(parse_state(&serialize_state(&state)).unwrap(), state);
         assert!(parse_state("nope\n").is_err());
+    }
+
+    #[test]
+    fn parse_state_rejects_tampered_ids() {
+        let ok = "crabby-notes-sync-state\tv1\ndevice\tlap\\ttop\nknown\t7\tlap-7\n";
+        assert!(parse_state(ok).is_ok());
+        for bad in [
+            // duplicate device record
+            "crabby-notes-sync-state\tv1\ndevice\ta\ndevice\tb\n",
+            // empty / control-char / oversized device id
+            "crabby-notes-sync-state\tv1\ndevice\t\n",
+            "crabby-notes-sync-state\tv1\ndevice\ta\\nb\n",
+            // traversal / grammar-invalid / empty known sync id
+            "crabby-notes-sync-state\tv1\ndevice\ta\nknown\t1\t../evil\n",
+            "crabby-notes-sync-state\tv1\ndevice\ta\nknown\t1\t-has space\n",
+            "crabby-notes-sync-state\tv1\ndevice\ta\nknown\t1\t\n",
+            // duplicate known local id, and two locals sharing a sync id
+            "crabby-notes-sync-state\tv1\ndevice\ta\nknown\t1\tx-1\nknown\t1\tx-2\n",
+            "crabby-notes-sync-state\tv1\ndevice\ta\nknown\t1\tx-1\nknown\t2\tx-1\n",
+        ] {
+            assert!(parse_state(bad).is_err(), "accepted {bad:?}");
+        }
+        let long_device = format!("crabby-notes-sync-state\tv1\ndevice\t{}\n", "d".repeat(257));
+        assert!(parse_state(&long_device).is_err());
+        let long_sync = format!(
+            "crabby-notes-sync-state\tv1\ndevice\ta\nknown\t1\t{}\n",
+            "s".repeat(257)
+        );
+        assert!(parse_state(&long_sync).is_err());
     }
 
     #[test]
