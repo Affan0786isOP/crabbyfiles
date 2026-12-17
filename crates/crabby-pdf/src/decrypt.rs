@@ -14,10 +14,13 @@
 //! - Empty user password (the common owner-restricted file:
 //!   permissions set, no open password), a supplied user
 //!   password, or the owner password. [`Document`] tries the
-//!   empty password automatically; a password prompt UI is a
-//!   later slice, so a non-empty user password currently
-//!   surfaces as a clear "password-protected" open error
-//!   unless the caller uses `open_bytes_with_password`.
+//!   empty password automatically; a non-empty user password
+//!   surfaces as `OpenError::PasswordRequired`, which the GUI
+//!   turns into the masked modal prompt in
+//!   [`crate::password_prompt`] (retry on a wrong password,
+//!   cancel leaves the current document untouched), retrying
+//!   through `open_bytes_with_password` /
+//!   `open_path_with_password`.
 //! - Strings and streams in plain indirect objects and in
 //!   FlateDecode object streams behind xref tables or xref
 //!   streams (incremental-update `/Prev` chains and hybrid

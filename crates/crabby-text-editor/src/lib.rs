@@ -25,6 +25,7 @@ pub mod folding;
 pub mod multicursor;
 pub mod outline;
 pub mod session;
+pub mod snippet_regex;
 pub mod snippets;
 
 pub use agent::{

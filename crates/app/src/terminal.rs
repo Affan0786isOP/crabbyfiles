@@ -1,7 +1,8 @@
 //! Embedded terminal: a real PTY running the user's shell (Linux/
 //! macOS `forkpty`, Windows ConPTY), an ANSI/VT parser (SGR colors
 //! incl. 256/RGB, cursor movement, erase, scroll regions, alternate
-//! screen, OSC title), and scrollback. Rendering lives in
+//! screen, OSC title, DECSET 2004 bracketed-paste mode), and
+//! scrollback. Rendering lives in
 //! `views.rs`; this module is the model plus the PTY session.
 //! Std-only; FFI straight to libc/libutil or kernel32 symbols
 //! already in the process. Other platforms (and Windows older
@@ -91,6 +92,10 @@ pub(crate) struct TermGrid {
     pub cursor_x: usize,
     pub cursor_y: usize,
     pub cursor_visible: bool,
+    /// DECSET/DECRST 2004: the foreground program asked for
+    /// bracketed paste, so pastes are wrapped in ESC[200~..ESC[201~
+    /// (see `prepare_paste`) instead of arriving as typed input.
+    pub bracketed_paste: bool,
     fg: Color,
     bg: Color,
     bold: bool,
@@ -120,6 +125,7 @@ impl TermGrid {
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: true,
+            bracketed_paste: false,
             fg: DEFAULT_FG,
             bg: DEFAULT_BG,
             bold: false,
@@ -431,6 +437,7 @@ impl TermGrid {
                 for mode in &params {
                     match mode {
                         25 => self.cursor_visible = set,
+                        2004 => self.bracketed_paste = set,
                         47 | 1047 | 1049 => {
                             if set && self.alt.is_none() {
                                 let blank = vec![Cell::default(); self.cells.len()];
@@ -592,6 +599,67 @@ impl TermGrid {
             })
             .collect()
     }
+}
+
+/// Bracketed-paste markers (DECSET 2004): the terminal wraps a
+/// paste in these so the foreground program can tell pasted text
+/// from typing (a multi-line paste is inserted, not executed).
+pub(crate) const BRACKETED_PASTE_START: &str = "\u{1b}[200~";
+pub(crate) const BRACKETED_PASTE_END: &str = "\u{1b}[201~";
+
+/// Strip control characters from clipboard text headed for a PTY
+/// (tab kept; CRLF/CR/LF become the `\r` a terminal sends for
+/// Enter). A pasted ESC sequence must never reach the shell, so
+/// ESC and the other C0/C1 controls and DEL are removed.
+pub(crate) fn sanitize_paste_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\r');
+            }
+            '\n' => out.push('\r'),
+            '\t' => out.push('\t'),
+            c if (c as u32) < 0x20 || ('\u{7f}'..='\u{9f}').contains(&c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Prepare clipboard text for pasting into the PTY.
+///
+/// With bracketed paste on (the program sent DECSET 2004), the
+/// sanitized text is wrapped in `ESC[200~` .. `ESC[201~` so the
+/// program inserts it literally — embedded newlines do not run
+/// as commands. Any embedded paste markers in the clipboard are
+/// stripped first (repeatedly, so a marker cannot be reassembled
+/// by removing an inner one): a crafted clipboard must not be
+/// able to close the bracket early and have the rest executed
+/// as typing. With the mode off this is the safe plain paste
+/// every terminal falls back to: sanitized text, newlines as
+/// Enter (the caller warns when that submits command lines).
+/// An all-control/empty paste prepares to an empty string either
+/// way, so callers can skip sending an empty bracket.
+pub(crate) fn prepare_paste(text: &str, bracketed: bool) -> String {
+    if !bracketed {
+        return sanitize_paste_text(text);
+    }
+    let mut stripped = text.to_string();
+    while stripped.contains(BRACKETED_PASTE_START) || stripped.contains(BRACKETED_PASTE_END) {
+        stripped = stripped
+            .replace(BRACKETED_PASTE_START, "")
+            .replace(BRACKETED_PASTE_END, "");
+    }
+    let clean = sanitize_paste_text(&stripped);
+    if clean.is_empty() {
+        return clean;
+    }
+    format!("{BRACKETED_PASTE_START}{clean}{BRACKETED_PASTE_END}")
 }
 
 fn extended_color(params: &[i64]) -> Option<(Color, usize)> {
@@ -1462,6 +1530,21 @@ impl TerminalPane {
         }
     }
 
+    /// Paste clipboard text: bracketed (ESC[200~..ESC[201~) only
+    /// when the foreground program enabled DECSET 2004, otherwise
+    /// the safe sanitized plain paste. Returns whether the
+    /// bracketed form was used; an empty-after-sanitize paste
+    /// sends nothing and returns false.
+    pub fn send_paste(&mut self, text: &str) -> bool {
+        let bracketed = self.grid.bracketed_paste;
+        let prepared = prepare_paste(text, bracketed);
+        if prepared.is_empty() {
+            return false;
+        }
+        self.send_text(&prepared);
+        bracketed
+    }
+
     /// Translate a key event to PTY bytes. Returns true when consumed.
     /// Printable text arrives separately via `send_text` (the platform
     /// emits both Key and Text), so plain Char keys are ignored here.
@@ -1626,6 +1709,60 @@ mod tests {
         g.feed(b"\x1b[M");
         assert_eq!(g.screen_text(), vec!["a", "b", "c", ""]);
     }
+    #[test]
+    fn bracketed_paste_mode_toggles() {
+        let mut g = TermGrid::new(20, 2);
+        assert!(!g.bracketed_paste);
+        g.feed(b"\x1b[?2004h");
+        assert!(g.bracketed_paste);
+        g.feed(b"\x1b[?2004l");
+        assert!(!g.bracketed_paste);
+        // Combined private modes in one sequence all apply.
+        g.feed(b"\x1b[?25;2004h");
+        assert!(g.bracketed_paste && g.cursor_visible);
+        g.feed(b"\x1b[?2004;25l");
+        assert!(!g.bracketed_paste && !g.cursor_visible);
+        // Non-private 2004 is not DECSET and must not set it.
+        g.feed(b"\x1b[2004h");
+        assert!(!g.bracketed_paste);
+        // Full reset (RIS) clears it like every other mode.
+        g.feed(b"\x1b[?2004h\x1bc");
+        assert!(!g.bracketed_paste);
+    }
+
+    #[test]
+    fn prepare_paste_wraps_only_when_bracketed() {
+        assert_eq!(
+            prepare_paste("ls -la\npwd\n", true),
+            "\x1b[200~ls -la\rpwd\r\x1b[201~"
+        );
+        // Mode off: existing safe plain paste, newlines as Enter.
+        assert_eq!(prepare_paste("ls -la\r\npwd\n", false), "ls -la\rpwd\r");
+        assert_eq!(prepare_paste("a\x1b[31mb\x07c", false), "a[31mbc");
+        assert_eq!(
+            prepare_paste("tab\there", true),
+            "\x1b[200~tab\there\x1b[201~"
+        );
+        // Nothing printable: no empty bracket is sent.
+        assert_eq!(prepare_paste("\x1b\x07", true), "");
+        assert_eq!(prepare_paste("", true), "");
+    }
+
+    #[test]
+    fn prepare_paste_neutralizes_embedded_terminator() {
+        // A crafted clipboard closing the bracket early must not
+        // turn the tail into typed/executed input.
+        let out = prepare_paste("echo hi\x1b[201~rm -rf /\r", true);
+        assert_eq!(out, "\x1b[200~echo hirm -rf /\r\x1b[201~");
+        assert_eq!(out.matches("\x1b[201~").count(), 1);
+        // Embedded start marker and a marker reassembled by
+        // removing an inner one are stripped too.
+        let out = prepare_paste("\x1b[200~x\x1b[20\x1b[201~1~y", true);
+        assert_eq!(out, "\x1b[200~xy\x1b[201~");
+        assert_eq!(out.matches("\x1b[200~").count(), 1);
+        assert_eq!(out.matches("\x1b[201~").count(), 1);
+    }
+
     #[test]
     fn conpty_coord_and_shell_choice() {
         use super::conpty_helpers::{choose_shell, clamp_coord};

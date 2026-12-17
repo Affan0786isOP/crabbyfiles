@@ -17,8 +17,16 @@ temp directories:
   source or vice versa.
 - **Snapshot manifest** — plain-text `manifest.txt` per snapshot:
   every file's relative path, size, mtime and SHA-256 (foundation's
-  audited pure-Rust `crypto::Sha256`). Readable and diffable in any
-  editor; unsafe paths (`..`, absolute) are rejected on parse.
+  audited pure-Rust `crypto::Sha256`), plus an `empty-dir` record
+  for each directory holding no backed-up file in its subtree
+  (truly empty, nested empties each listed, an empty source root,
+  or a directory whose only content was excluded/skipped).
+  Readable and diffable in any editor; unsafe paths (`..`,
+  absolute), duplicates and empty-dir records contradicting the
+  file list are rejected on parse. Manifests written before
+  `empty-dir` records existed have none and parse byte-identically
+  (same canonical text, so the parent-digest chain is undisturbed);
+  the next backup of such a job starts recording empty dirs.
 - **Incremental backup** — scan + hash, diff against the previous
   snapshot (added / changed / deleted / unchanged), copy only
   added+changed, hard-link unchanged files from the previous snapshot
@@ -26,12 +34,20 @@ temp directories:
   folder and renamed into place, so an interrupted run never looks
   complete. Symlinks are skipped and counted, never followed.
 - **Verify** — re-hash every file in a snapshot; reports missing and
-  corrupt files by name.
+  corrupt files by name, recorded empty directories missing from
+  `files/`, and unlisted files/directories present there.
 - **Restore, plan-first** — `plan_restore` classifies every file
-  (copy / overwrite / skip / keep-both-rename / fail) before anything
-  is written; identical target files always skip. `execute_restore`
-  refuses a plan containing conflicts under the fail policy and never
-  deletes anything.
+  (copy / overwrite / skip / keep-both-rename / fail) and every
+  recorded empty directory (create / already present / blocked)
+  before anything is written; identical target files always skip.
+  `execute_restore` refuses a plan containing conflicts under the
+  fail policy and never deletes anything. A file or symlink
+  blocking an empty directory's path (or an ancestor) blocks the
+  whole restore under every policy, Overwrite included: making
+  room would mean deleting or following it. Selective restore can
+  pick empty directories by exact path or prefix, alone or with
+  files; compare reports empty-dir additions/removals (a directory
+  that gains files leaves the empty set).
 - **Encrypted exports** (`src/encryption.rs`) — seal any file (e.g. a
   snapshot archive) as `.crabenc`: PBKDF2-HMAC-SHA256 (600k iterations)
   + HKDF, chunked ChaCha20-Poly1305 AEAD with authenticated header,
@@ -71,8 +87,9 @@ temp directories:
   failed / verified / restored / pruned).
 - **Retention pruning** — pure decision function plus an apply step
   that only removes manifest-bearing snapshot folders directly under
-  the job's `snapshots/` directory, never the newest, and never runs
-  implicitly during a backup.
+  the job's `snapshots/` directory (empty directories inside go
+  with the snapshot), never the newest, and never runs implicitly
+  during a backup.
 
 Snapshot layout:
 
@@ -98,6 +115,12 @@ crabby-backup --add-job Documents --source ~/Documents --destination /media/back
 crabby-backup --daemon-once ~/.config/crabby/backup-jobs.txt  # host scheduler tick
 ```
 
+The job list shows three jobs at a time and pages/scrolls past
+them: Previous/Next buttons with a `4-6 of 7`-style range label
+and scrollbar, mouse wheel over the list, Up/Down, PageUp/PageDown
+and Home/End. Selection, detail, history and the action buttons
+always act on the selected job, on whichever page it sits.
+
 Without a jobs file the window shows clearly labeled **demo jobs**
 (Documents / Photos / Projects); "Run demo backup" performs a real
 incremental backup of sample files under the system temp folder
@@ -108,6 +131,7 @@ line and demo mode is labeled; it is never silently ignored.
 ```sh
 cargo run -p crabby-backup -- --theme light
 cargo run -p crabby-backup -- --render out.png
+# screenshot QA past page one: CRABBY_BACKUP_RENDER_JOB=4 (index)
 cargo run -p crabby-backup -- --once
 cargo test -p crabby-backup
 ```
@@ -118,8 +142,7 @@ cargo test -p crabby-backup
   (shell service, cron, Task Scheduler) must call
   `--daemon-once` periodically. Schedule times are UTC.
 - No in-window job editor or folder picker yet: jobs are created
-  with `--add-job` or by editing the jobs file. The window shows
-  the first three jobs (no paging yet).
+  with `--add-job` or by editing the jobs file.
 - No compression, deduplication beyond hard-links, network
   destinations, or progress/cancel UI. Backups run synchronously
   on the UI thread.
@@ -127,7 +150,10 @@ cargo test -p crabby-backup
   folders are plain, encryption is the `.crabenc` export layer.
 - Hard-links need snapshots on one filesystem; cross-device
   destinations fall back to copying unchanged files (reported).
-- Empty directories are not recorded in the manifest.
+- Empty-directory records carry no timestamps/permissions: restore
+  recreates the directory structure, not directory metadata.
+  A directory whose contents were all excluded or skipped
+  symlinks is recorded and restored as empty.
 - Screenshot PNGs use stored (uncompressed) zlib blocks: correct
   but ~2.6 MB at 1180x760 before palette quantization.
 

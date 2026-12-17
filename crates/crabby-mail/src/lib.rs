@@ -35,13 +35,15 @@
 
 pub mod protocol;
 pub use protocol::{
-    apply_mailbox_events, drain_queue, format_imap_internal_date, imap_label, parse_imap_label,
-    parse_uid_set, parse_untagged_event, send_message, send_message_auth, send_queued,
-    send_queued_auth, sync_account, sync_account_auth, sync_with_client_auth, AppendResult,
-    AuthCredential, ConnectionState, DrainReport, EventApplyReport, IdleEvent, ImapClient,
-    ImapSearch, MailError, MailResult, MailboxEvent, OutgoingMessage, QueueState, QueuedMessage,
-    RemoteFolder, RemoteMessage, Secret, SelectInfo, SmtpClient, SmtpReceipt, SyncReport,
-    Transport, IDLE_REISSUE_SECS,
+    apply_mailbox_events, attachment_refetch_blocker, drain_queue, format_imap_internal_date,
+    imap_label, parse_imap_label, parse_uid_set, parse_untagged_event,
+    refetch_attachment_with_client, remote_attachment_ref, send_message, send_message_auth,
+    send_queued, send_queued_auth, sync_account, sync_account_auth, sync_with_client_auth,
+    AppendResult, AttachmentRefetch, AuthCredential, ConnectionState, DrainReport,
+    EventApplyReport, IdleEvent, ImapClient, ImapSearch, MailError, MailResult, MailboxEvent,
+    OutgoingMessage, QueueState, QueuedMessage, RemoteAttachmentRef, RemoteFolder, RemoteMessage,
+    Secret, SelectInfo, SmtpClient, SmtpReceipt, SyncReport, Transport, IDLE_REISSUE_SECS,
+    MAX_REFETCH_ATTACHMENT_BYTES,
 };
 
 pub mod keychain;
@@ -58,13 +60,14 @@ pub use keychain::{
     SystemSecretStore, KEYCHAIN_SERVICE,
 };
 pub use wiring::{
-    account_is_configured, append_sent_with_client, apply_oauth_account, attempt_pending_appends,
-    complete_oauth_sign_in, enqueue_pending_appends, idle_round, is_valid_host, message_id_of_raw,
-    perform_cycle_auth_with_clients, perform_cycle_with_clients, perform_live_cycle,
-    perform_live_cycle_auth, run_idle_session, upload_drafts_with_client, AccountSetupForm,
-    CredentialSourceKind, CycleOutcome, IdleAction, IdleSessionOutcome, IdleState, IdleWatch,
-    QueueStatus, SessionVault, SyncPhase, SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV,
-    POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
+    account_is_configured, append_sent_with_client, apply_oauth_account,
+    attachment_refetch_error_label, attempt_pending_appends, complete_oauth_sign_in,
+    enqueue_pending_appends, idle_round, is_valid_host, message_id_of_raw,
+    perform_cycle_auth_with_clients, perform_cycle_with_clients, perform_live_attachment_refetch,
+    perform_live_cycle, perform_live_cycle_auth, run_idle_session, upload_drafts_with_client,
+    AccountSetupForm, CredentialSourceKind, CycleOutcome, IdleAction, IdleSessionOutcome,
+    IdleState, IdleWatch, QueueStatus, SessionVault, SyncPhase, SyncSession,
+    IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
 };
 
 pub mod agent;
@@ -486,8 +489,10 @@ pub struct Flags {
 }
 
 /// Largest attachment body kept in the local store. Bigger
-/// attachments keep their metadata only and the UI says so
-/// instead of pretending the file can be saved.
+/// attachments keep their metadata only locally; when the
+/// message came from IMAP they can be re-fetched on demand as a
+/// single MIME part (see `protocol::refetch_attachment_with_client`)
+/// and saved without ever entering the local store.
 pub const MAX_STORED_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,6 +503,38 @@ pub struct Attachment {
     /// Decoded body when it fit the local-store cap; empty for
     /// metadata-only attachments (demo data, oversized parts).
     pub data: Vec<u8>,
+    /// IMAP MIME section of this part (`2`, `2.1`, or `TEXT` for
+    /// a single-part message), recorded at import so a
+    /// metadata-only body can later be re-fetched with
+    /// `BODY.PEEK[<section>]` alone. `None` for local/demo
+    /// attachments and for mail imported before sections were
+    /// recorded (those are discovered by one full-message fetch
+    /// at re-fetch time, then backfilled here).
+    pub mime_section: Option<String>,
+    /// Normalized `Content-Transfer-Encoding` of the part
+    /// (`base64`, `quoted-printable`, `7bit`, ...), needed to
+    /// decode a re-fetched section body, which arrives without
+    /// its part headers. `None` when unknown/local.
+    pub transfer_encoding: Option<String>,
+}
+
+/// True for a section string safe to interpolate into
+/// `BODY.PEEK[<section>]`: `TEXT`, or dot-separated non-zero
+/// part numbers (`2`, `2.1.3`). Anything else (brackets,
+/// whitespace, controls, empty components) is rejected, so a
+/// hostile store file cannot inject IMAP syntax.
+pub fn valid_mime_section(section: &str) -> bool {
+    if section == "TEXT" {
+        return true;
+    }
+    !section.is_empty()
+        && section.len() <= 32
+        && section.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 6
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.bytes().next() != Some(b'0')
+        })
 }
 
 impl Attachment {
@@ -507,6 +544,8 @@ impl Attachment {
             content_type: content_type.to_string(),
             size_bytes,
             data: Vec::new(),
+            mime_section: None,
+            transfer_encoding: None,
         }
     }
 
@@ -522,7 +561,26 @@ impl Attachment {
             content_type: content_type.to_string(),
             size_bytes,
             data,
+            mime_section: None,
+            transfer_encoding: None,
         }
+    }
+
+    /// Record where this part lives on the IMAP server so its
+    /// body can be re-fetched on demand when it is not stored
+    /// locally. Invalid sections are dropped, never stored.
+    pub fn with_remote_part(
+        mut self,
+        section: &str,
+        transfer_encoding: Option<&str>,
+    ) -> Attachment {
+        if valid_mime_section(section) {
+            self.mime_section = Some(section.to_string());
+        }
+        self.transfer_encoding = transfer_encoding
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty() && e.len() <= 32 && e.bytes().all(|b| b.is_ascii_graphic()));
+        self
     }
 
     pub fn has_data(&self) -> bool {
@@ -1785,6 +1843,37 @@ fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
     }
 }
 
+/// Strict transfer decoding for a re-fetched IMAP section body:
+/// unlike import (where a malformed part must not lose the whole
+/// message), a failed decode here is an error the caller
+/// surfaces instead of saving encoded garbage as the file.
+/// `8bit`/`binary` bodies pass through byte-exact.
+pub fn decode_transfer_bytes(body: &[u8], encoding: Option<&str>) -> Result<Vec<u8>, String> {
+    match encoding
+        .unwrap_or("7bit")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "base64" => base64_decode(&String::from_utf8_lossy(body))
+            .ok_or_else(|| "server returned invalid base64 for this part".to_string()),
+        "quoted-printable" => Ok(decode_quoted_printable(
+            &String::from_utf8_lossy(body),
+            false,
+        )),
+        "7bit" | "8bit" | "binary" | "" => Ok(body.to_vec()),
+        other => Err(format!(
+            "unsupported Content-Transfer-Encoding {other:?} for this part"
+        )),
+    }
+}
+
+/// `section` is this part's IMAP section (`""` for a multipart
+/// root, whose children are `1`, `2`, ...; `2` for a nested
+/// multipart, whose children are `2.1`, ...; `TEXT` for a
+/// single-part message). Recorded on attachments so an
+/// oversized, metadata-only body can be re-fetched alone with
+/// `BODY.PEEK[<section>]`.
 fn collect_parts(
     headers: &[Header],
     body: &str,
@@ -1792,6 +1881,7 @@ fn collect_parts(
     html: &mut Option<String>,
     attachments: &mut Vec<Attachment>,
     depth: usize,
+    section: &str,
 ) {
     let (ctype, params) =
         parse_content_type(get_header(headers, "content-type").unwrap_or("text/plain"));
@@ -1807,8 +1897,15 @@ fn collect_parts(
     if ctype.starts_with("multipart/") && depth < 8 {
         if let Some(boundary) = param(&params, "boundary") {
             let marker = format!("--{boundary}");
+            // Part numbers count every part, empty ones included,
+            // and stop at the closing delimiter (epilogue is not
+            // a part) — matching the server's section numbering.
+            let mut index = 0usize;
             for chunk in body.split(&marker).skip(1) {
-                let chunk = chunk.strip_prefix("--").unwrap_or(chunk);
+                if chunk.starts_with("--") {
+                    break;
+                }
+                index += 1;
                 let chunk = chunk
                     .strip_prefix("\r\n")
                     .or_else(|| chunk.strip_prefix('\n'))
@@ -1816,8 +1913,13 @@ fn collect_parts(
                 if chunk.trim().is_empty() {
                     continue;
                 }
+                let child = if section.is_empty() {
+                    index.to_string()
+                } else {
+                    format!("{section}.{index}")
+                };
                 let (ph, pbody) = parse_headers(chunk);
-                collect_parts(&ph, pbody, text, html, attachments, depth + 1);
+                collect_parts(&ph, pbody, text, html, attachments, depth + 1, &child);
             }
             return;
         }
@@ -1831,11 +1933,15 @@ fn collect_parts(
         || filename.is_some();
     if is_attachment {
         let bytes = decode_transfer(body, encoding);
-        attachments.push(Attachment::with_data(
-            &filename.unwrap_or_else(|| "attachment".into()),
-            &ctype,
-            bytes,
-        ));
+        let part_section = if section.is_empty() { "TEXT" } else { section };
+        attachments.push(
+            Attachment::with_data(
+                &filename.unwrap_or_else(|| "attachment".into()),
+                &ctype,
+                bytes,
+            )
+            .with_remote_part(part_section, encoding),
+        );
         return;
     }
     let charset = param(&params, "charset").unwrap_or("utf-8");
@@ -1873,7 +1979,15 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
     let mut text = None;
     let mut html = None;
     let mut attachments = Vec::new();
-    collect_parts(&headers, body, &mut text, &mut html, &mut attachments, 0);
+    collect_parts(
+        &headers,
+        body,
+        &mut text,
+        &mut html,
+        &mut attachments,
+        0,
+        "",
+    );
     ParsedMessage {
         from: decoded("from").and_then(|v| Address::parse(&v)),
         to: decoded("to")
@@ -2903,6 +3017,60 @@ fn addrs_from_json(j: Option<&Json>) -> Vec<Address> {
         .unwrap_or_default()
 }
 
+fn attachment_json(a: &Attachment) -> Json {
+    Json::Obj(vec![
+        ("filename".into(), Json::Str(a.filename.clone())),
+        ("content_type".into(), Json::Str(a.content_type.clone())),
+        ("size_bytes".into(), Json::Num(a.size_bytes as f64)),
+        ("data_b64".into(), Json::Str(base64_encode(&a.data))),
+        (
+            "mime_section".into(),
+            a.mime_section.clone().map(Json::Str).unwrap_or(Json::Null),
+        ),
+        (
+            "transfer_encoding".into(),
+            a.transfer_encoding
+                .clone()
+                .map(Json::Str)
+                .unwrap_or(Json::Null),
+        ),
+    ])
+}
+
+fn attachment_from_json(a: &Json) -> Attachment {
+    // Sections/encodings from a store file are re-validated:
+    // a hostile or corrupted store must not be able to inject
+    // IMAP syntax through a later BODY.PEEK[<section>].
+    let section = a.get("mime_section").and_then(Json::as_str);
+    let encoding = a.get("transfer_encoding").and_then(Json::as_str);
+    let mut att = Attachment {
+        filename: a.str_or("filename", "attachment"),
+        content_type: a.str_or("content_type", "application/octet-stream"),
+        size_bytes: a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
+        data: a
+            .get("data_b64")
+            .and_then(Json::as_str)
+            .and_then(base64_decode)
+            .unwrap_or_default(),
+        mime_section: None,
+        transfer_encoding: None,
+    };
+    if let Some(section) = section {
+        att = att.with_remote_part(section, encoding);
+    }
+    att
+}
+
+fn attachments_json(list: &[Attachment]) -> Json {
+    Json::Arr(list.iter().map(attachment_json).collect())
+}
+
+fn attachments_from_json(j: Option<&Json>) -> Vec<Attachment> {
+    j.and_then(Json::as_arr)
+        .map(|arr| arr.iter().map(attachment_from_json).collect())
+        .unwrap_or_default()
+}
+
 fn strings_json(list: &[String]) -> Json {
     Json::Arr(list.iter().cloned().map(Json::Str).collect())
 }
@@ -3098,34 +3266,7 @@ impl MailStore {
                                         ("deleted".into(), Json::Bool(m.flags.deleted)),
                                     ]),
                                 ),
-                                (
-                                    "attachments".into(),
-                                    Json::Arr(
-                                        m.attachments
-                                            .iter()
-                                            .map(|a| {
-                                                Json::Obj(vec![
-                                                    (
-                                                        "filename".into(),
-                                                        Json::Str(a.filename.clone()),
-                                                    ),
-                                                    (
-                                                        "content_type".into(),
-                                                        Json::Str(a.content_type.clone()),
-                                                    ),
-                                                    (
-                                                        "size_bytes".into(),
-                                                        Json::Num(a.size_bytes as f64),
-                                                    ),
-                                                    (
-                                                        "data_b64".into(),
-                                                        Json::Str(base64_encode(&a.data)),
-                                                    ),
-                                                ])
-                                            })
-                                            .collect(),
-                                    ),
-                                ),
+                                ("attachments".into(), attachments_json(&m.attachments)),
                                 ("labels".into(), strings_json(&m.labels)),
                             ])
                         })
@@ -3151,34 +3292,7 @@ impl MailStore {
                                     d.in_reply_to.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
                                 ("attachment_names".into(), strings_json(&d.attachment_names)),
-                                (
-                                    "attachments".into(),
-                                    Json::Arr(
-                                        d.attachments
-                                            .iter()
-                                            .map(|a| {
-                                                Json::Obj(vec![
-                                                    (
-                                                        "filename".into(),
-                                                        Json::Str(a.filename.clone()),
-                                                    ),
-                                                    (
-                                                        "content_type".into(),
-                                                        Json::Str(a.content_type.clone()),
-                                                    ),
-                                                    (
-                                                        "size_bytes".into(),
-                                                        Json::Num(a.size_bytes as f64),
-                                                    ),
-                                                    (
-                                                        "data_b64".into(),
-                                                        Json::Str(base64_encode(&a.data)),
-                                                    ),
-                                                ])
-                                            })
-                                            .collect(),
-                                    ),
-                                ),
+                                ("attachments".into(), attachments_json(&d.attachments)),
                                 ("created_unix".into(), Json::Num(d.created_unix as f64)),
                                 ("updated_unix".into(), Json::Num(d.updated_unix as f64)),
                                 ("revision".into(), Json::Num(d.revision as f64)),
@@ -3427,24 +3541,7 @@ impl MailStore {
                     draft: flag("draft"),
                     deleted: flag("deleted"),
                 },
-                attachments: m
-                    .get("attachments")
-                    .and_then(Json::as_arr)
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|a| Attachment {
-                                filename: a.str_or("filename", "attachment"),
-                                content_type: a.str_or("content_type", "application/octet-stream"),
-                                size_bytes: a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
-                                data: a
-                                    .get("data_b64")
-                                    .and_then(Json::as_str)
-                                    .and_then(base64_decode)
-                                    .unwrap_or_default(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                attachments: attachments_from_json(m.get("attachments")),
                 labels: strings_from_json(m.get("labels")),
             });
         }
@@ -3462,24 +3559,7 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .map(str::to_string),
                 attachment_names: strings_from_json(d.get("attachment_names")),
-                attachments: d
-                    .get("attachments")
-                    .and_then(Json::as_arr)
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|a| Attachment {
-                                filename: a.str_or("filename", "attachment"),
-                                content_type: a.str_or("content_type", "application/octet-stream"),
-                                size_bytes: a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
-                                data: a
-                                    .get("data_b64")
-                                    .and_then(Json::as_str)
-                                    .and_then(base64_decode)
-                                    .unwrap_or_default(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                attachments: attachments_from_json(d.get("attachments")),
                 created_unix: d.get("created_unix").and_then(Json::as_i64).unwrap_or(0),
                 updated_unix: d.get("updated_unix").and_then(Json::as_i64).unwrap_or(0),
                 revision: d.get("revision").and_then(Json::as_u64).unwrap_or(0),
@@ -3687,6 +3767,10 @@ pub enum ViewChoice {
     Compose,
     Account,
     Smart,
+    /// Reading pane on an oversized, metadata-only attachment
+    /// that can be re-fetched from the server (render/demo
+    /// surface for the fetch-on-click card).
+    Attachment,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3735,13 +3819,18 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--view" => {
                 let v = it
                     .next()
-                    .ok_or("--view needs inbox|compose|account|smart")?;
+                    .ok_or("--view needs inbox|compose|account|smart|attachment")?;
                 a.view = match v.as_str() {
                     "inbox" => ViewChoice::Inbox,
                     "compose" => ViewChoice::Compose,
                     "account" => ViewChoice::Account,
                     "smart" => ViewChoice::Smart,
-                    _ => return Err(format!("unknown view {v:?} (inbox|compose|account|smart)")),
+                    "attachment" => ViewChoice::Attachment,
+                    _ => {
+                        return Err(format!(
+                            "unknown view {v:?} (inbox|compose|account|smart|attachment)"
+                        ))
+                    }
                 };
             }
             other if other.starts_with("--theme=") => {
@@ -3758,7 +3847,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "compose" => ViewChoice::Compose,
                     "account" => ViewChoice::Account,
                     "smart" => ViewChoice::Smart,
-                    _ => return Err(format!("unknown view {v:?} (inbox|compose|account|smart)")),
+                    "attachment" => ViewChoice::Attachment,
+                    _ => {
+                        return Err(format!(
+                            "unknown view {v:?} (inbox|compose|account|smart|attachment)"
+                        ))
+                    }
                 };
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
@@ -3770,7 +3864,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
 pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
-Usage: crabby-mail [--theme light|dark|glass] [--view inbox|compose|account|smart]
+Usage: crabby-mail [--theme light|dark|glass]
+                   [--view inbox|compose|account|smart|attachment]
                    [--render out.png] [--once]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -3804,7 +3899,8 @@ templates; Ctrl+U toggles read/unread; sidebar rules toggle on
 click and apply to newly imported mail. Queueing holds mail
 for a 10-second undo-send window. Attachment cards save to
 ~/Downloads (CRABBY_MAIL_DOWNLOAD_DIR overrides); bodies over
-10 MiB stay metadata-only and are labelled as such.
+10 MiB stay metadata-only locally and are re-fetched from the
+server as a single MIME part (BODY.PEEK) when clicked.
 ";
 
 // ---------- PNG writer (fixed-Huffman DEFLATE, no dependencies) ----------
@@ -4686,6 +4782,110 @@ mod tests {
             guess_content_type("x.unknownext"),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn mime_attachment_sections_recorded_for_refetch() {
+        // multipart/mixed: part 1 is multipart/alternative
+        // (1.1 text, 1.2 html), part 2 the attachment. Section
+        // numbers must match the server's BODY.PEEK numbering.
+        let raw = "From: a@example.com\n\
+            To: b@example.com\n\
+            Subject: sections\n\
+            MIME-Version: 1.0\n\
+            Content-Type: multipart/mixed; boundary=\"OUTER\"\n\
+            \n\
+            --OUTER\n\
+            Content-Type: multipart/alternative; boundary=\"INNER\"\n\
+            \n\
+            --INNER\n\
+            Content-Type: text/plain\n\
+            \n\
+            hello\n\
+            --INNER\n\
+            Content-Type: text/html\n\
+            \n\
+            <p>hello</p>\n\
+            --INNER--\n\
+            --OUTER\n\
+            Content-Type: application/pdf; name=\"big.pdf\"\n\
+            Content-Disposition: attachment; filename=\"big.pdf\"\n\
+            Content-Transfer-Encoding: base64\n\
+            \n\
+            aGVsbG8=\n\
+            --OUTER--\n\
+            epilogue is not a part\n";
+        let parsed = parse_mime_message(raw);
+        assert_eq!(parsed.attachments.len(), 1);
+        let att = &parsed.attachments[0];
+        assert_eq!(att.mime_section.as_deref(), Some("2"));
+        assert_eq!(att.transfer_encoding.as_deref(), Some("base64"));
+        assert_eq!(att.data, b"hello".to_vec());
+
+        // Single-part attachment message: section TEXT.
+        let raw = "From: a@example.com\n\
+            Content-Type: application/pdf; name=\"one.pdf\"\n\
+            Content-Disposition: attachment; filename=\"one.pdf\"\n\
+            Content-Transfer-Encoding: quoted-printable\n\
+            \n\
+            a=62c\n";
+        let parsed = parse_mime_message(raw);
+        assert_eq!(parsed.attachments[0].mime_section.as_deref(), Some("TEXT"));
+        assert_eq!(
+            parsed.attachments[0].transfer_encoding.as_deref(),
+            Some("quoted-printable")
+        );
+    }
+
+    #[test]
+    fn mime_section_validation_rejects_injection() {
+        for ok in ["1", "2", "2.1", "10.20.3", "TEXT"] {
+            assert!(valid_mime_section(ok), "{ok}");
+        }
+        for bad in [
+            "", "0", "01", "2.", ".2", "2..1", "2] ", "2\r\nX", "HEADER", "text", "2.1]",
+        ] {
+            assert!(!valid_mime_section(bad), "{bad:?}");
+        }
+        // A hostile store file cannot smuggle a section through.
+        let att = Attachment::metadata("x.pdf", "application/pdf", 5)
+            .with_remote_part("2]\r\nBAD", Some("base64"));
+        assert_eq!(att.mime_section, None);
+    }
+
+    #[test]
+    fn attachment_remote_part_survives_store_round_trip() {
+        let mut store = demo_mailbox(1_797_422_400);
+        let id = store.messages[0].id.clone();
+        store.messages[0].attachments =
+            vec![
+                Attachment::metadata("big.pdf", "application/pdf", 14 * 1024 * 1024)
+                    .with_remote_part("2.1", Some("Base64")),
+            ];
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        let att = &back.message(&id).unwrap().attachments[0];
+        assert_eq!(att.mime_section.as_deref(), Some("2.1"));
+        assert_eq!(att.transfer_encoding.as_deref(), Some("base64"));
+        assert!(!att.has_data(), "oversized body stays metadata only");
+    }
+
+    #[test]
+    fn decode_transfer_bytes_is_strict() {
+        assert_eq!(
+            decode_transfer_bytes(b"aGVsbG8=", Some("base64")).unwrap(),
+            b"hello".to_vec()
+        );
+        assert!(decode_transfer_bytes(b"!!!not-base64!!!", Some("base64")).is_err());
+        assert_eq!(
+            decode_transfer_bytes(b"a=62c", Some("quoted-printable")).unwrap(),
+            b"abc".to_vec()
+        );
+        // Binary passes through byte-exact, invalid UTF-8 included.
+        assert_eq!(
+            decode_transfer_bytes(&[0xff, 0x00, 0xfe], Some("binary")).unwrap(),
+            vec![0xff, 0x00, 0xfe]
+        );
+        assert!(decode_transfer_bytes(b"x", Some("x-uuencode")).is_err());
     }
 
     #[test]

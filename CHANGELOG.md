@@ -7,6 +7,64 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (core-suite integration round 2, 2026-12-16)
+- Merged 15 core-suite branches into main: Backup empty-dir
+  records + job-list paging; Browser regex named groups /
+  `\k<name>` / lookbehind and CSS `contain`; Calculator
+  multi-function graphing with intersections; Mail on-demand
+  single-part re-fetch for oversized attachments; Store GUI
+  rollback confirmation + data-risk flow; Terminal
+  bracketed paste (DECSET 2004) + persisted font zoom; Image
+  Viewer own baseline JPEG export encoder; Text Editor
+  snippet regex transforms; Archive RAR4 stored-entry
+  extraction with CRC verification; Media ADTS AAC frame
+  index (indexed-only decoder, honest) and CEA-708 caption
+  decoding from `c708` tracks; Explorer typed drag-out
+  support/outcome + Wayland drag-source model; PDF masked
+  password prompt UI (detailed entry below); Task Manager
+  honest network/disk I/O counters. Screenshot gallery
+  recounted at 1042 PNGs (1015 + 27 new Light/Dark/Glass
+  shots, Calculator graphing recaptured in place), index
+  regenerated against disk, no exact duplicates. Fixed the
+  pre-existing clippy `never_loop` error in
+  `crates/core/src/sftp.rs`. Detail and remaining limits in
+  `docs/CORE_SUITE_GAPS.md`. No new dependencies; evidence
+  is VM/headless/CI only.
+
+### Added / Fixed (PDF password prompt, 2026-12-16)
+- **PDF**: GUI password prompt end to end for encrypted PDFs
+  with a non-empty user password (previously a clear open
+  error; only the `open_bytes_with_password` model API could
+  unlock them). Opening such a file by path, drag-and-drop,
+  recent-files, or the command line now raises a masked
+  modal prompt (bullets only, opaque in Light/Dark/Glass,
+  lock tile, attempt chip) wired through the existing
+  `open_bytes_with_password` API plus a new
+  `Document::open_path_with_password` (bounded re-read per
+  attempt, so a file removed/replaced while prompting fails
+  honestly). A wrong or empty password keeps the prompt open
+  with an error banner and attempt count and an empty field;
+  Cancel/Esc leaves the current document untouched and says
+  so; non-password failures (unsupported handler, corrupt,
+  missing file) close the prompt with the real reason and
+  never prompt for a password that cannot help. The prompt
+  is modal for clicks, keys (Ctrl shortcuts included), text,
+  wheel, and drops, so a typed password cannot leak into
+  search/notes/forms behind it. The password is used for
+  that one open only: scrubbed after the call, never
+  retained/logged/persisted (recents keep path/title/page
+  only, `Debug` is redacted), so reopening the same file
+  prompts again. Typed text submits as UTF-8 bytes (spec
+  encoding for R5/R6; legacy R2-R4 non-ASCII PDFDocEncoding
+  passwords may differ). A locked sample
+  (`CRABBY_PDF_SAMPLE=locked`, `CRABBY_PDF_DIALOG=password` /
+  `password-error`) exercises the real prompt headless;
+  Light/Dark/Glass shots in
+  `screenshots/apps/pdf/pdf-password-{light,dark,glass}.png`
+  and `pdf-password-error-{light,dark,glass}.png`. No new
+  dependencies. Evidence is VM/headless only; no
+  real-Windows/Mac proof.
+
 ### Added / Fixed (Archive LZMA encoder + 7z LZMA coder, 2026-12-16)
 - **Archive**: pure-Rust LZMA1 encoder in core (`encode_lzma` /
   `encode_lzma_alone`, no new dependencies): range coder with the

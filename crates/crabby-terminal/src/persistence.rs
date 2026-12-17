@@ -7,6 +7,7 @@
 //! ```text
 //! crabby-terminal-session 1
 //! active <index>
+//! font-size <points>
 //! tab <profile> <cwd> <title>
 //! split <right|down> <ratio-milli> <primary|secondary> <profile> <cwd>
 //! ```
@@ -21,6 +22,23 @@ use std::path::PathBuf;
 
 use crate::panes::{PaneFocus, SplitLayout, SplitOrientation};
 use crate::profiles::ProfileKind;
+
+/// Font-zoom bounds (points), shared by the Ctrl+=/-/0 keys and
+/// session restore so a hand-edited session file cannot put the
+/// grid at an unusable size.
+pub const MIN_FONT_SIZE: f32 = 9.0;
+pub const MAX_FONT_SIZE: f32 = 28.0;
+
+/// Clamp a font size to the zoom bounds; non-finite values
+/// (a corrupt/hand-edited session line) fall back to the
+/// default size instead of propagating NaN into layout math.
+pub fn clamp_font_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+    } else {
+        crate::FONT_SIZE
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabState {
@@ -42,6 +60,10 @@ pub struct SessionState {
     pub tabs: Vec<TabState>,
     pub active: usize,
     pub split: Option<SplitState>,
+    /// Terminal font size in points (Ctrl+=/-/0 zoom), restored
+    /// on start. Files saved before this field existed parse to
+    /// the default size.
+    pub font_size: f32,
 }
 
 impl SessionState {
@@ -50,12 +72,17 @@ impl SessionState {
             tabs,
             active,
             split: None,
+            font_size: crate::FONT_SIZE,
         }
     }
 
     pub fn serialize(&self) -> String {
         let mut out = String::from("crabby-terminal-session 1\n");
         out.push_str(&format!("active {}\n", self.active));
+        out.push_str(&format!(
+            "font-size {}\n",
+            format_points(clamp_font_size(self.font_size))
+        ));
         for tab in &self.tabs {
             out.push_str(&format!(
                 "tab\t{}\t{}\t{}\n",
@@ -102,6 +129,7 @@ impl SessionState {
             tabs: Vec::new(),
             active: 0,
             split: None,
+            font_size: crate::FONT_SIZE,
         };
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
@@ -113,6 +141,14 @@ impl SessionState {
             }
             if let Some(rest) = line.strip_prefix("active ") {
                 state.active = rest.trim().parse().unwrap_or(0);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("font-size ") {
+                // Malformed value keeps the default; a parsed one
+                // is clamped to the zoom bounds (NaN/inf included).
+                if let Ok(size) = rest.trim().parse::<f32>() {
+                    state.font_size = clamp_font_size(size);
+                }
                 continue;
             }
             match fields.as_slice() {
@@ -186,6 +222,39 @@ impl SessionState {
     }
 }
 
+/// Default session-file location (per-OS config dir, same
+/// pattern as crabby-text-editor). The GUI honours
+/// `CRABBY_TERMINAL_SESSION=<path>` over this, and
+/// `CRABBY_TERMINAL_SESSION=off` disables persistence entirely.
+pub fn default_session_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("crabby-terminal/session.txt"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("CrabbyTerminal/session.txt"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h).join("Library/Application Support/CrabbyTerminal/session.txt")
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".config/crabby-terminal/session.txt"))
+    }
+}
+
+/// Points without a trailing `.0` for whole sizes (13, 14.5).
+fn format_points(size: f32) -> String {
+    let s = format!("{size:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 fn profile_key(kind: ProfileKind) -> &'static str {
     match kind {
         ProfileKind::PowerShell => "powershell",
@@ -245,6 +314,7 @@ mod tests {
                 },
             ],
             active: 1,
+            font_size: 16.0,
             split: Some(SplitState {
                 layout,
                 secondary: TabState {
@@ -263,6 +333,7 @@ mod tests {
         let back = SessionState::parse(&text).unwrap();
         assert_eq!(back.tabs.len(), 2);
         assert_eq!(back.active, 1);
+        assert_eq!(back.font_size, 16.0);
         assert_eq!(back.tabs[0], state.tabs[0]);
         assert_eq!(back.tabs[1].cwd, PathBuf::from("/home/roshan/my dir"));
         let split = back.split.unwrap();
@@ -293,6 +364,42 @@ mod tests {
         let s = SessionState::parse("crabby-terminal-session 1\nactive 9\ntab\tbash\t/tmp\t\n")
             .unwrap();
         assert_eq!(s.active, 0);
+    }
+
+    #[test]
+    fn font_size_round_trip_clamp_and_legacy_default() {
+        // Round-trip, including a fractional size.
+        let mut state = sample();
+        state.font_size = 14.5;
+        let back = SessionState::parse(&state.serialize()).unwrap();
+        assert_eq!(back.font_size, 14.5);
+        // Legacy file without the line: default size.
+        let legacy =
+            SessionState::parse("crabby-terminal-session 1\nactive 0\ntab\tbash\t/tmp\t\n")
+                .unwrap();
+        assert_eq!(legacy.font_size, crate::FONT_SIZE);
+        // Out-of-range and non-finite values are clamped/defaulted
+        // on parse, and clamp_font_size agrees for the zoom keys.
+        for (line, want) in [
+            ("font-size 100", MAX_FONT_SIZE),
+            ("font-size 2", MIN_FONT_SIZE),
+            ("font-size NaN", crate::FONT_SIZE),
+            ("font-size inf", crate::FONT_SIZE),
+            ("font-size banana", crate::FONT_SIZE),
+        ] {
+            let text = format!("crabby-terminal-session 1\nactive 0\n{line}\ntab\tbash\t/tmp\t\n");
+            assert_eq!(
+                SessionState::parse(&text).unwrap().font_size,
+                want,
+                "{line}"
+            );
+        }
+        assert_eq!(clamp_font_size(9.0), 9.0);
+        assert_eq!(clamp_font_size(28.0), 28.0);
+        assert_eq!(clamp_font_size(f32::NAN), crate::FONT_SIZE);
+        // Serializing an out-of-range in-memory size clamps too.
+        state.font_size = 99.0;
+        assert!(state.serialize().contains("font-size 28\n"));
     }
 
     #[test]

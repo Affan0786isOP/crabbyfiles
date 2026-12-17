@@ -41,9 +41,9 @@ use std::fmt;
 
 use crate::keychain::{oauth_refresh_key, password_key, SecretStore, KEYCHAIN_SERVICE};
 use crate::protocol::{
-    send_queued_auth, send_queued_with_client, sync_account_auth, sync_with_client_auth,
-    AuthCredential, DrainReport, ImapClient, ImapSearch, MailError, QueueState, Secret, SmtpClient,
-    SyncReport, Transport,
+    refetch_attachment_with_client, scrub, send_queued_auth, send_queued_with_client,
+    sync_account_auth, sync_with_client_auth, AttachmentRefetch, AuthCredential, DrainReport,
+    ImapClient, ImapSearch, MailError, QueueState, Secret, SmtpClient, SyncReport, Transport,
 };
 use crate::{
     is_valid_email, Account, FolderKind, MailStore, PendingAppend, ServerConfig, SyncState, TlsMode,
@@ -1608,6 +1608,78 @@ fn append_and_drafts_live(
     Ok((filed, uploaded, warning))
 }
 
+/// Honest one-line status for a failed attachment re-fetch:
+/// offline is named as offline (retry when back), everything
+/// else keeps the scrubbed server/protocol reason. The
+/// attachment stays metadata-only either way; nothing is
+/// presented as saved.
+pub fn attachment_refetch_error_label(err: &MailError) -> String {
+    match err {
+        MailError::Io(_) => {
+            format!("offline / network error ({err}) - attachment not fetched, click it to retry")
+        }
+        MailError::NotConfigured(m) => {
+            format!("not configured: {m} - attachment not fetched")
+        }
+        _ => format!("{err} - attachment not fetched"),
+    }
+}
+
+/// Production on-demand attachment re-fetch used by the GUI
+/// worker thread: refresh OAuth if needed, connect IMAP (TLS
+/// per config, never plaintext), authenticate, fetch the single
+/// MIME part, log out. The store is borrowed mutably so a
+/// discovered MIME section (legacy imports) and a small fetched
+/// body persist; oversized bytes are returned transiently for
+/// the caller to save to disk. Errors are secret-scrubbed.
+pub fn perform_live_attachment_refetch(
+    store: &mut MailStore,
+    account_id: &str,
+    message_id: &str,
+    attachment_index: usize,
+    vault: &mut SessionVault,
+    now_unix: i64,
+) -> Result<AttachmentRefetch, String> {
+    let account = store
+        .account(account_id)
+        .cloned()
+        .ok_or_else(|| format!("unknown account {account_id}"))?;
+    let config = account.imap.clone().ok_or_else(|| {
+        "no IMAP server configured for this account - open Account to set one up".to_string()
+    })?;
+    let keychain = crate::SystemSecretStore::new();
+    vault
+        .ensure_fresh(
+            &crate::oauth::HttpsTokenEndpoint,
+            Some(&keychain),
+            &account.email,
+            now_unix,
+        )
+        .map_err(|e| format!("{e} - attachment not fetched"))?;
+    let auth = vault.auth_credential().ok_or_else(|| {
+        "no credential available for this session - open Account and enter it, \
+         sign in, or set CRABBY_MAIL_PASSWORD, then click the attachment again"
+            .to_string()
+    })?;
+    let result = (|| -> Result<AttachmentRefetch, MailError> {
+        let mut client = ImapClient::connect(&config)?;
+        auth.authenticate_imap(&mut client, &config.username)?;
+        let fetched = refetch_attachment_with_client(
+            store,
+            account_id,
+            message_id,
+            attachment_index,
+            &mut client,
+        );
+        let _ = client.logout();
+        fetched
+    })();
+    result.map_err(|e| {
+        let label = attachment_refetch_error_label(&e);
+        scrub(&label, Some(auth.secret()))
+    })
+}
+
 /// Write an OAuth-signed-in account into the store: provider
 /// server presets, XOAUTH2 auth method, configured-not-connected
 /// state. A demo account is left untouched (fresh account
@@ -1969,6 +2041,19 @@ mod tests {
             errors: Vec::new(),
             notice: String::new(),
         }
+    }
+
+    #[test]
+    fn attachment_refetch_error_label_names_offline() {
+        let offline = attachment_refetch_error_label(&MailError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        )));
+        assert!(offline.contains("offline"), "{offline}");
+        assert!(offline.contains("not fetched"), "{offline}");
+        let refused = attachment_refetch_error_label(&MailError::Server("NO no such part".into()));
+        assert!(refused.contains("no such part"), "{refused}");
+        assert!(refused.contains("not fetched"), "{refused}");
     }
 
     #[test]

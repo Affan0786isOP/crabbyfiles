@@ -22,11 +22,11 @@
 //! Embedded subtitle cues are extracted by
 //! [`extract_subtitle_cues`] from the sample tables and
 //! from fragmented-MP4 `moof`/`traf` samples alike
-//! (`tx3g`/`text`/`wvtt`/`stpp` text, plus CEA-608 closed
+//! (`tx3g`/`text`/`wvtt`/`stpp` text, CEA-608 closed
 //! captions from `c608`/`clcp` tracks via
-//! [`crate::cea608`]); other entries (`c708` CEA-708,
-//! generic `sbtl`/`subt`, ...) are named skips, not silent
-//! gaps.
+//! [`crate::cea608`], and CEA-708 captions from `c708`
+//! tracks via [`crate::cea708`]); other entries (generic
+//! `sbtl`/`subt`, ...) are named skips, not silent gaps.
 //!
 //! What is not: no enclosed audio/video codec is decoded
 //! here. AAC/ALAC (and H.264/HEVC video) stay honest stubs
@@ -2496,13 +2496,16 @@ fn parse_chpl(body: &[u8], info: &mut Mp4Info) -> Result<()> {
 /// text with tags removed and entities decoded (see
 /// [`extract_subtitle_cues`] for the TTML limits); for
 /// `c608`/`clcp` the CEA-608 caption text as displayed
-/// (rows joined by `\n`, attributes dropped). Display
+/// (rows joined by `\n`, attributes dropped), and for
+/// `c708` the CEA-708 caption text as displayed (visible
+/// windows in anchor order, attributes dropped). Display
 /// cleaning lives in [`crate::subtitles::CueSheet::from_mp4`].
 /// `end_secs` is the presentation end (sample start plus
 /// its delta, mapped through composition offsets and the
-/// edit list; for CEA-608, when the caption was erased or
-/// replaced); it is `None` only when the container states
-/// no end (zero/undeclared delta, caption still displayed
+/// edit list; for CEA-608/708, when the caption was erased,
+/// hidden or replaced); it is `None` only when the
+/// container states no end (zero/undeclared delta, caption
+/// still displayed
 /// at stream end).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mp4SubtitleCue {
@@ -2575,21 +2578,19 @@ impl Mp4SubtitleExtraction {
 /// (WebVTT-in-MP4), `stpp` (TTML-in-MP4), and CEA-608
 /// closed captions (`c608`, the QuickTime caption-track
 /// entry under a `clcp` handler, and `clcp` itself as some
-/// muxers write it as the entry). `c708` CEA-708 captions
-/// are recognised as subtitle tracks but not decoded.
+/// muxers write it as the entry), and CEA-708 closed
+/// captions (`c708`, whose samples carry `ccdp` Caption
+/// Distribution Packets).
 pub fn embedded_subtitle_codec_supported(sample_entry: &str) -> bool {
     matches!(
         sample_entry,
-        "tx3g" | "text" | "wvtt" | "stpp" | "c608" | "clcp"
+        "tx3g" | "text" | "wvtt" | "stpp" | "c608" | "clcp" | "c708"
     )
 }
 
 fn skipped_reason(sample_entry: &str) -> String {
     match sample_entry {
         "" => "subtitle track declares no sample entry".to_string(),
-        "c708" => "c708 CEA-708 closed captions (ccdp Caption Distribution \
-                   Packets) are not decoded yet"
-            .to_string(),
         "sbtl" | "subt" => format!(
             "generic '{sample_entry}' subtitle sample entry; the payload \
              format is not identified by the entry alone, cues not extracted"
@@ -2680,9 +2681,14 @@ struct PendingTrack<'a> {
 /// (CC3) when a sample carries no `cdat`, in pop-on,
 /// roll-up and paint-on modes with plain-text cues (see
 /// [`crate::cea608`]); the second data channel, XDS and
-/// text mode are skipped with a warning, and CEA-708
-/// (`c708`) is a named skip. Fragment samples whose
-/// duration no `trun`/`tfhd`/`trex` declares get an
+/// text mode are skipped with a warning. CEA-708 (`c708`)
+/// decoding covers DTVCC service blocks, windows and pen
+/// basics in plain text (see [`crate::cea708`]); the
+/// CEA-608 compatibility triplets inside a `ccdp` packet,
+/// services other than the selected one, and unimplemented
+/// extension commands are skipped with a warning.
+/// Fragment samples whose duration no `trun`/`tfhd`/`trex`
+/// declares get an
 /// unknown cue end and do not advance the decode clock.
 pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
     let info = parse_mp4(data)?;
@@ -3427,7 +3433,20 @@ fn cues_from_samples(
         Ok(())
     };
     let mut cea608: Option<crate::cea608::Cea608Decoder> = None;
+    let mut cea708: Option<crate::cea708::Cea708Decoder> = None;
     for sample in samples.iter() {
+        if sample.entry == "c708" {
+            let decoder = cea708.get_or_insert_with(crate::cea708::Cea708Decoder::new);
+            feed_c708_sample(
+                sample.payload,
+                sample.composition_ticks as f64 / track.timescale as f64,
+                sample.delta_ticks as f64 / track.timescale as f64,
+                decoder,
+                track.id,
+                extraction,
+            );
+            continue;
+        }
         if sample.entry == "c608" || sample.entry == "clcp" {
             let decoder = cea608.get_or_insert_with(crate::cea608::Cea608Decoder::new);
             feed_clcp_sample(
@@ -3499,40 +3518,68 @@ fn cues_from_samples(
                 ),
             );
         }
-        for (start_secs, end_secs, text) in decoder.finish() {
-            // Map the media-time caption through the edit
-            // list (empty edits shift it, clipping trims it,
-            // a repeated segment repeats it).
-            let start_ticks = (start_secs * track.timescale as f64).round() as i64;
-            let delta_ticks = end_secs
-                .map(|end| {
-                    ((end - start_secs) * track.timescale as f64)
-                        .round()
-                        .clamp(0.0, u32::MAX as f64) as u32
-                })
-                .unwrap_or(0);
-            let intervals = map_through_edits(
-                edits,
-                info.movie_timescale,
-                track.timescale,
-                start_ticks,
-                delta_ticks,
-                track.id,
+        push_caption_cues(
+            decoder.finish(),
+            info,
+            track,
+            edits,
+            extraction,
+            &mut cues,
+            &mut text_bytes,
+        )?;
+    }
+    if let Some(decoder) = cea708 {
+        if decoder.skipped_608 > 0 {
+            push_warning(
                 &mut extraction.warnings,
-            )?;
-            for (interval_start, interval_end) in intervals {
-                check_text_cap(&mut text_bytes, text.len())?;
-                cues.push(Mp4SubtitleCue {
-                    start_secs: interval_start,
-                    end_secs: if end_secs.is_some() {
-                        interval_end
-                    } else {
-                        None
-                    },
-                    text: text.clone(),
-                });
-            }
+                format!(
+                    "track {}: {} CEA-608 compatibility triplet(s) inside c708 \
+                     packets skipped; only the CEA-708 services are decoded",
+                    track.id, decoder.skipped_608
+                ),
+            );
         }
+        if decoder.unimplemented > 0 {
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: {} CEA-708 extension/reserved command(s) or \
+                     character(s) skipped without rendering",
+                    track.id, decoder.unimplemented
+                ),
+            );
+        }
+        if decoder.malformed > 0 {
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: {} malformed CEA-708 packet(s)/block(s) dropped",
+                    track.id, decoder.malformed
+                ),
+            );
+        }
+        let result = decoder.finish();
+        if !result.other_services.is_empty() {
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: CEA-708 service(s) {:?} also carry captions; \
+                     only service {} is decoded into this cue sheet",
+                    track.id,
+                    result.other_services,
+                    result.service.unwrap_or(0)
+                ),
+            );
+        }
+        push_caption_cues(
+            result.cues,
+            info,
+            track,
+            edits,
+            extraction,
+            &mut cues,
+            &mut text_bytes,
+        )?;
     }
     cues.sort_by(|a, b| {
         a.start_secs
@@ -3610,6 +3657,126 @@ fn feed_clcp_sample(
             start_secs
         };
         decoder.feed_pair(pair[0], pair[1], time);
+    }
+}
+
+/// Map media-time caption cues (CEA-608 or CEA-708) through
+/// the edit list into the track's cue list: empty edits
+/// shift a caption, clipping trims it, and a repeated
+/// segment repeats it. An unknown caption end stays
+/// unknown rather than adopting the interval end.
+#[allow(clippy::too_many_arguments)]
+fn push_caption_cues(
+    caption_cues: Vec<(f64, Option<f64>, String)>,
+    info: &Mp4Info,
+    track: &Mp4Track,
+    edits: &[EditSegment],
+    extraction: &mut Mp4SubtitleExtraction,
+    cues: &mut Vec<Mp4SubtitleCue>,
+    text_bytes: &mut usize,
+) -> Result<()> {
+    for (start_secs, end_secs, text) in caption_cues {
+        let start_ticks = (start_secs * track.timescale as f64).round() as i64;
+        let delta_ticks = end_secs
+            .map(|end| {
+                ((end - start_secs) * track.timescale as f64)
+                    .round()
+                    .clamp(0.0, u32::MAX as f64) as u32
+            })
+            .unwrap_or(0);
+        let intervals = map_through_edits(
+            edits,
+            info.movie_timescale,
+            track.timescale,
+            start_ticks,
+            delta_ticks,
+            track.id,
+            &mut extraction.warnings,
+        )?;
+        for (interval_start, interval_end) in intervals {
+            *text_bytes += text.len();
+            if *text_bytes > MAX_SUBTITLE_TEXT_BYTES {
+                return invalid(format!(
+                    "subtitle track {}: cue text exceeds the \
+                     {MAX_SUBTITLE_TEXT_BYTES}-byte cap",
+                    track.id
+                ));
+            }
+            cues.push(Mp4SubtitleCue {
+                start_secs: interval_start,
+                end_secs: if end_secs.is_some() {
+                    interval_end
+                } else {
+                    None
+                },
+                text: text.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Feed one `c708` sample to the CEA-708 decoder. The
+/// sample is normally a sequence of atoms carrying one
+/// `ccdp` atom per picture, whose payload is a SMPTE 334-2
+/// Caption Distribution Packet; multiple `ccdp` atoms
+/// spread evenly across the sample interval. A bare sample
+/// payload that is itself a CDP, an A/53 `cc_data`
+/// structure, or raw `cc_data` triplets is also accepted
+/// (see [`crate::cea708::Cea708Decoder::feed_ccdp_payload`]
+/// for the validation). A sample with no caption data, or
+/// whose payload does not validate, is dropped and counted.
+fn feed_c708_sample(
+    payload: &[u8],
+    start_secs: f64,
+    duration_secs: f64,
+    decoder: &mut crate::cea708::Cea708Decoder,
+    track_id: u32,
+    extraction: &mut Mp4SubtitleExtraction,
+) {
+    let mut ccdp_atoms: Vec<&[u8]> = Vec::new();
+    let atom_walk = for_each_child(payload, "c708 sample", &mut |typ, body| {
+        if typ == b"ccdp" {
+            ccdp_atoms.push(body);
+        }
+        Ok(())
+    });
+    if atom_walk.is_ok() && !ccdp_atoms.is_empty() {
+        let count = ccdp_atoms.len();
+        for (i, atom) in ccdp_atoms.into_iter().enumerate() {
+            let (atom_start, atom_duration) = if count > 1 && duration_secs > 0.0 {
+                (
+                    start_secs + duration_secs * i as f64 / count as f64,
+                    duration_secs / count as f64,
+                )
+            } else {
+                (start_secs, duration_secs)
+            };
+            if let Err(reason) = decoder.feed_ccdp_payload(atom, atom_start, atom_duration) {
+                extraction.dropped_cues += 1;
+                push_warning(
+                    &mut extraction.warnings,
+                    format!("track {track_id}: c708 ccdp atom dropped: {reason}"),
+                );
+            }
+        }
+        return;
+    }
+    // No ccdp atom: the whole payload may be bare caption
+    // data. Only a payload that validates as such is fed;
+    // an atom sequence without caption atoms is a drop.
+    if decoder
+        .feed_ccdp_payload(payload, start_secs, duration_secs)
+        .is_err()
+    {
+        extraction.dropped_cues += 1;
+        push_warning(
+            &mut extraction.warnings,
+            format!(
+                "track {track_id}: c708 sample has no ccdp caption atom \
+                 and is not bare caption data; dropped"
+            ),
+        );
     }
 }
 
@@ -5129,6 +5296,14 @@ pub(crate) mod test_fixtures {
         bx(b"cdat", &body)
     }
 
+    /// `c708` sample: one `ccdp` atom carrying a SMPTE
+    /// 334-2 Caption Distribution Packet whose triplets
+    /// carry one DTVCC packet for service 1.
+    pub(crate) fn c708_sample(sequence: u8, stream: &[u8]) -> Vec<u8> {
+        use crate::cea708::test_fixtures::{cdp, stream_triplets};
+        bx(b"ccdp", &cdp(&stream_triplets(sequence, 1, stream)))
+    }
+
     /// Subtitle track with an empty sample table, as in a
     /// fragmented file's init segment.
     pub(crate) fn subtitle_trak_empty(
@@ -6128,11 +6303,7 @@ mod tests {
 
     #[test]
     fn unsupported_duplicate_and_zero_timescale_skip() {
-        for (entry, needle) in [
-            (b"c708" as &[u8; 4], "CEA-708"),
-            (b"sbtl", "generic"),
-            (b"subt", "generic"),
-        ] {
+        for (entry, needle) in [(b"sbtl" as &[u8; 4], "generic"), (b"subt", "generic")] {
             let data = subtitle_mp4(entry, b"sbtl", 1000, &[(1000, tx3g_sample("X"))]);
             let extraction = extract_subtitle_cues(&data).unwrap();
             assert!(extraction.tracks.is_empty(), "{entry:?}");
@@ -6493,6 +6664,107 @@ mod tests {
         );
         let extraction = extract_subtitle_cues(&data).unwrap();
         assert_eq!(cue_texts(&extraction), vec![(4.5, Some(5.5), "Frag")]);
+    }
+
+    #[test]
+    fn c708_pop_on_extracts_from_sample_table() {
+        // Handler clcp, entry c708: one ccdp CDP per sample.
+        // The caption loads hidden in the first sample,
+        // displays in the second (t=2) and hides in the
+        // third (t=5).
+        use crate::cea708::test_fixtures::define_window0;
+        let mut load = define_window0(2, 32);
+        load.extend([0x88, 0x01]); // CLW
+        load.extend_from_slice(b"Hello 708");
+        let data = subtitle_mp4(
+            b"c708",
+            b"clcp",
+            1000,
+            &[
+                (2000, c708_sample(0, &load)),
+                (3000, c708_sample(1, &[0x89, 0x01])), // DSW
+                (2000, c708_sample(2, &[0x8A, 0x01])), // HDW
+            ],
+        );
+        let info = parse_mp4(&data).unwrap();
+        let subs: Vec<_> = info.subtitle_tracks().collect();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].codec_label, "CEA-708 closed captions");
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert!(extraction.skipped_tracks.is_empty(), "{extraction:?}");
+        assert_eq!(cue_texts(&extraction), vec![(2.0, Some(5.0), "Hello 708")]);
+    }
+
+    #[test]
+    fn c708_bare_payloads_and_malformed_samples() {
+        use crate::cea708::test_fixtures::{a53, cdp, define_window0, stream_triplets};
+        // A bare CDP sample (no ccdp atom), a bare A/53
+        // cc_data sample displaying it, then a sample with
+        // no caption data and a corrupt CDP: both dropped
+        // and counted, the caption stays open-ended.
+        let mut load = define_window0(1, 32);
+        load.extend_from_slice(b"Bare");
+        let bare_cdp = cdp(&stream_triplets(0, 1, &load));
+        let bare_a53 = a53(&stream_triplets(1, 1, &[0x89, 0x01]));
+        let no_caption = bx(b"zzzz", &[1, 2, 3]);
+        let mut corrupt = cdp(&stream_triplets(2, 1, &[0x8A, 0x01]));
+        corrupt[9] ^= 0xFF; // break the checksum
+        let data = subtitle_mp4(
+            b"c708",
+            b"clcp",
+            1000,
+            &[
+                (1000, bare_cdp),
+                (1000, bare_a53),
+                (1000, no_caption),
+                (1000, bx(b"ccdp", &corrupt)),
+            ],
+        );
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(cue_texts(&extraction), vec![(1.0, None, "Bare")]);
+        assert_eq!(extraction.dropped_cues, 2);
+        assert!(
+            extraction.warnings.iter().any(|w| w.contains("ccdp")),
+            "{:?}",
+            extraction.warnings
+        );
+    }
+
+    #[test]
+    fn c708_fragmented_with_edit_shift() {
+        // Fragmented c708 track with a 0.5 s empty edit:
+        // the media-time caption (DSW 4 s, HDW 5 s in one
+        // sample's two ccdp atoms) shifts to 4.5-5.5 s.
+        use crate::cea708::test_fixtures::define_window0;
+        let mut load = define_window0(1, 32);
+        load.extend_from_slice(b"Frag708");
+        load.extend([0x89, 0x01]);
+        let sample = [c708_sample(0, &load), c708_sample(1, &[0x8A, 0x01])].concat();
+        // Two ccdp atoms spread across the 2 s sample from
+        // media t=3: DSW at 3, HDW at 4; the empty edit
+        // shifts both by 0.5 s. The tfdt starts at 3 s.
+        let segment = moof_mdat(&sample, |data_offset| {
+            vec![traf(vec![
+                tfhd(1, None, None, Some(2000), Some(sample.len() as u32), true),
+                tfdt(3000, 0),
+                trun(0, Some(data_offset as i32), &[(None, None, None)]),
+            ])]
+        });
+        let data = fragmented_file(
+            vec![
+                subtitle_trak_empty_extra(
+                    1,
+                    b"c708",
+                    b"clcp",
+                    1000,
+                    vec![bx(b"edts", &elst(&[(500, -1, 0), (10_000, 0, 1)]))],
+                ),
+                mvex(vec![trex(1, 1, 0, 0)]),
+            ],
+            vec![segment],
+        );
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(cue_texts(&extraction), vec![(3.5, Some(4.5), "Frag708")]);
     }
 
     #[test]

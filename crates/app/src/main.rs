@@ -4687,7 +4687,9 @@ fn main() {
                 }
                 Some(Event::PasteText(s)) => {
                     if app.terminal.open && app.terminal.focused {
-                        app.terminal.send_text(&s);
+                        // Bracketed when the shell enabled DECSET
+                        // 2004, else sanitized plain paste.
+                        app.terminal.send_paste(&s);
                     } else if app.paste_as_file_pending {
                         app.paste_as_file_pending = false;
                         if !app.paste_text_as_file(&s) {
@@ -4741,8 +4743,16 @@ fn main() {
         }
         if let Some(paths) = app.pending_external_drag.take() {
             app.drag = None;
-            if !window.start_file_drag(&paths) {
-                app.tab().status = i18n::t("main.drag_unsupported");
+            // Only a missing protocol is "unsupported"; a rejected
+            // attempt (button released, grab refused...) is not.
+            match window.start_file_drag(&paths) {
+                platform::dnd::DragStartOutcome::Started { .. } => {}
+                platform::dnd::DragStartOutcome::Unsupported { .. } => {
+                    app.tab().status = i18n::t("main.drag_unsupported");
+                }
+                platform::dnd::DragStartOutcome::Rejected { .. } => {
+                    app.tab().status = i18n::t("main.drag_rejected");
+                }
             }
             dirty = true;
         }

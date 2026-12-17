@@ -56,9 +56,10 @@ use std::time::Duration;
 use foundation::tls_client::{RootStore, TlsConnectConfig, TlsStream};
 
 use crate::{
-    apply_rules, base64_encode, civil_from_days, is_valid_email, parse_mime_message, Address,
-    Attachment, ComposeDraft, Flags, FolderKind, MailStore, ParsedMessage, ServerConfig, SyncState,
-    TlsMode,
+    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, is_valid_email,
+    parse_mime_message, valid_mime_section, Address, Attachment, ComposeDraft, Flags, FolderKind,
+    MailStore, Message, ParsedMessage, ServerConfig, SyncState, TlsMode,
+    MAX_STORED_ATTACHMENT_BYTES,
 };
 
 pub const MAX_LINE: usize = 64 * 1024;
@@ -166,7 +167,7 @@ impl fmt::Debug for AuthCredential {
 
 /// Scrub a secret (and its base64 form) out of server-supplied
 /// text before that text can reach an error or the UI.
-fn scrub(text: &str, secret: Option<&Secret>) -> String {
+pub(crate) fn scrub(text: &str, secret: Option<&Secret>) -> String {
     let mut out = text.to_string();
     if let Some(s) = secret {
         if !s.0.is_empty() {
@@ -1167,6 +1168,98 @@ impl<T: Transport> ImapClient<T> {
         } else {
             Some(msgs.remove(0))
         })
+    }
+
+    /// One MIME part body for a UID (`UID FETCH <uid>
+    /// (UID BODY.PEEK[<section>]<offset.length>)`), returned as
+    /// the still transfer-encoded literal bytes. Partial fetches
+    /// keep every literal bounded (a hostile or huge part cannot
+    /// force one giant allocation) and the assembled encoded
+    /// body is capped by `max_encoded`; `BODY.PEEK` so fetching
+    /// never marks mail read. `Ok(None)` means the server
+    /// reported no such part (`NIL` / no FETCH record).
+    pub fn fetch_body_section(
+        &mut self,
+        uid: u64,
+        section: &str,
+        max_encoded: usize,
+    ) -> MailResult<Option<Vec<u8>>> {
+        self.fetch_body_section_chunked(uid, section, max_encoded, REFETCH_CHUNK_BYTES)
+    }
+
+    fn fetch_body_section_chunked(
+        &mut self,
+        uid: u64,
+        section: &str,
+        max_encoded: usize,
+        chunk_len: usize,
+    ) -> MailResult<Option<Vec<u8>>> {
+        if !valid_mime_section(section) {
+            return invalid(format!("bad MIME section {section:?}"));
+        }
+        if chunk_len == 0 {
+            return invalid("partial fetch chunk length is 0");
+        }
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let offset = out.len();
+            let lines = self.command(
+                &format!("UID FETCH {uid} (UID BODY.PEEK[{section}]<{offset}.{chunk_len}>)"),
+                None,
+            )?;
+            let mut chunk: Option<Vec<u8>> = None;
+            for line in lines {
+                let upper = line.text.to_ascii_uppercase();
+                if !upper.contains(" FETCH ") && !upper.contains(" FETCH(") {
+                    continue;
+                }
+                // The record must be for the UID we asked for;
+                // a different message's part is never accepted.
+                if let Some(msg) = parse_fetch_line(ImapLine {
+                    text: line.text.clone(),
+                    literals: Vec::new(),
+                }) {
+                    if let Some(got_uid) = msg.uid {
+                        if got_uid != uid {
+                            return proto(format!(
+                                "server returned UID {got_uid} for a fetch of UID {uid}"
+                            ));
+                        }
+                    }
+                }
+                if upper.contains(&format!("BODY[{section}]"))
+                    || upper.contains(&format!("BODY.PEEK[{section}]"))
+                {
+                    if upper.contains(" NIL") && line.literals.is_empty() {
+                        chunk = None;
+                    } else {
+                        chunk = line.literals.into_iter().next();
+                    }
+                }
+            }
+            let Some(bytes) = chunk else {
+                // NIL / no record: at offset 0 there is no such
+                // part; later it is just end-of-part.
+                return Ok(if out.is_empty() { None } else { Some(out) });
+            };
+            if bytes.len() > chunk_len {
+                return proto(format!(
+                    "server returned {} bytes for a {chunk_len}-byte partial fetch",
+                    bytes.len()
+                ));
+            }
+            if out.len() + bytes.len() > max_encoded {
+                return proto(format!(
+                    "attachment part exceeds the {} MiB re-fetch cap",
+                    MAX_REFETCH_ATTACHMENT_BYTES / (1024 * 1024)
+                ));
+            }
+            let short = bytes.len() < chunk_len;
+            out.extend_from_slice(&bytes);
+            if short {
+                return Ok(Some(out));
+            }
+        }
     }
 
     /// Add/remove flags on one UID (`UID STORE`). `\Recent` is
@@ -3344,6 +3437,312 @@ fn sync_one_folder<T: Transport>(
     Ok(())
 }
 
+// ---------------------------------------------------------------- attachment re-fetch
+
+/// Largest decoded attachment body fetched on demand. Bodies
+/// over the 10 MiB local-store cap are fetched transiently and
+/// saved straight to disk, never stored; this cap (checked
+/// against the declared size before any fetch, and again on
+/// the decoded bytes) keeps a hostile or accidental giant part
+/// from exhausting memory. Larger parts are refused honestly
+/// instead of being silently truncated.
+pub const MAX_REFETCH_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+/// Encoded-side cap: base64 inflates by 4/3 plus CRLF, so this
+/// admits any part whose decoded size is within the cap above.
+const MAX_REFETCH_ENCODED_BYTES: usize = 96 * 1024 * 1024;
+/// Partial-fetch chunk (`BODY.PEEK[section]<offset.length>`).
+const REFETCH_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Where a local message lives on the server, recovered from
+/// its `imap:` sync label plus the persisted folder-sync state
+/// (exact remote folder name; labels only keep it lowercased
+/// outside the Inbox).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteAttachmentRef {
+    pub remote_folder: String,
+    pub uid: u64,
+    pub uid_validity: Option<u64>,
+}
+
+/// Recover the server identity of `msg`, or `None` for local /
+/// demo mail that was never imported from IMAP.
+pub fn remote_attachment_ref(store: &MailStore, msg: &Message) -> Option<RemoteAttachmentRef> {
+    // Candidate remote folders: every folder this account has
+    // synced (exact names), plus INBOX for legacy labels written
+    // before folder-sync state existed.
+    let mut candidates: Vec<RemoteFolder> = store
+        .folder_sync
+        .iter()
+        .filter(|f| f.account_id == msg.account_id)
+        .map(|f| RemoteFolder {
+            kind: if f.remote_folder.eq_ignore_ascii_case("INBOX") {
+                FolderKind::Inbox
+            } else {
+                FolderKind::Custom
+            },
+            name: f.remote_folder.clone(),
+            delimiter: None,
+            attributes: Vec::new(),
+        })
+        .collect();
+    candidates.push(RemoteFolder {
+        name: "INBOX".to_string(),
+        delimiter: None,
+        attributes: Vec::new(),
+        kind: FolderKind::Inbox,
+    });
+    // The message's current local folder, in case it was filed
+    // locally after import and its label names that folder.
+    if let Some(folder) = store.folder(&msg.folder_id) {
+        candidates.push(RemoteFolder {
+            name: folder.name.clone(),
+            delimiter: None,
+            attributes: Vec::new(),
+            kind: folder.kind,
+        });
+    }
+    for label in &msg.labels {
+        for remote in &candidates {
+            if let Some((validity, uid)) = parse_imap_label(label, remote) {
+                return Some(RemoteAttachmentRef {
+                    remote_folder: remote.name.clone(),
+                    uid,
+                    uid_validity: validity.parse::<u64>().ok(),
+                });
+            }
+        }
+        // Legacy non-Inbox label with no folder-sync state left:
+        // `imap:<folder>:<validity>:<uid>` still names the folder
+        // (lowercased; SELECT is attempted with it as-is and a
+        // server NO is surfaced honestly).
+        if let Some(rest) = label.strip_prefix("imap:") {
+            let parts: Vec<&str> = rest.rsplitn(3, ':').collect();
+            if parts.len() == 3 {
+                if let (Ok(uid), validity) = (parts[0].parse::<u64>(), parts[1]) {
+                    if !parts[2].is_empty()
+                        && (validity.is_empty() || validity.chars().all(|c| c.is_ascii_digit()))
+                    {
+                        return Some(RemoteAttachmentRef {
+                            remote_folder: parts[2].to_string(),
+                            uid,
+                            uid_validity: validity.parse::<u64>().ok(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Why this metadata-only attachment cannot be re-fetched, or
+/// `None` when clicking it should fetch. Pure/local checks
+/// only; network, auth and server failures surface at fetch
+/// time. A missing MIME section is not a blocker for server
+/// mail: it is discovered at fetch time (legacy imports).
+pub fn attachment_refetch_blocker(
+    store: &MailStore,
+    msg: &Message,
+    att: &Attachment,
+) -> Option<String> {
+    if att.has_data() {
+        return Some("attachment bytes are already stored locally".into());
+    }
+    if att.size_bytes > MAX_REFETCH_ATTACHMENT_BYTES as u64 {
+        return Some(format!(
+            "{} is {} - over the {} MiB on-demand fetch cap, so it stays metadata only",
+            att.filename,
+            att.size_label(),
+            MAX_REFETCH_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
+    }
+    if remote_attachment_ref(store, msg).is_none() {
+        return Some(format!(
+            "{} is metadata only ({} not stored locally) and no server copy is \
+             recorded for this message, so there is nothing to fetch from",
+            att.filename,
+            att.size_label()
+        ));
+    }
+    None
+}
+
+/// A metadata-only attachment body fetched on demand. The bytes
+/// are transient: the caller saves them to disk; they are only
+/// written back into the local store when they fit the store
+/// cap (oversized parts stay metadata-only locally).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentRefetch {
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+    pub mime_section: String,
+    pub remote_folder: String,
+    pub uid: u64,
+}
+
+/// Re-fetch one metadata-only attachment as a single MIME part
+/// over an already-authenticated IMAP client: EXAMINE the
+/// message's remote folder (read-only; `BODY.PEEK` also never
+/// marks mail read), verify UIDVALIDITY still matches the sync
+/// label (a changed validity means the UID may name a different
+/// message, so the fetch is refused), then
+/// `UID FETCH <uid> (UID BODY.PEEK[<section>]<...>)` in partial
+/// chunks and transfer-decode strictly. Mail imported before
+/// sections were recorded is discovered with one full-message
+/// fetch first, and the section/encoding are backfilled into
+/// the store either way. Declared/decoded size caps are
+/// enforced before and after the fetch; a size mismatch with
+/// the stored metadata is an error, not a silent save.
+pub fn refetch_attachment_with_client<T: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    message_id: &str,
+    attachment_index: usize,
+    client: &mut ImapClient<T>,
+) -> MailResult<AttachmentRefetch> {
+    refetch_attachment_chunked(
+        store,
+        account_id,
+        message_id,
+        attachment_index,
+        client,
+        REFETCH_CHUNK_BYTES,
+    )
+}
+
+fn refetch_attachment_chunked<T: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    message_id: &str,
+    attachment_index: usize,
+    client: &mut ImapClient<T>,
+    chunk_len: usize,
+) -> MailResult<AttachmentRefetch> {
+    let msg = store
+        .message(message_id)
+        .filter(|m| m.account_id == account_id)
+        .cloned()
+        .ok_or_else(|| MailError::InvalidInput(format!("unknown message {message_id}")))?;
+    let att = msg
+        .attachments
+        .get(attachment_index)
+        .cloned()
+        .ok_or_else(|| {
+            MailError::InvalidInput(format!("message has no attachment #{attachment_index}"))
+        })?;
+    if let Some(blocker) = attachment_refetch_blocker(store, &msg, &att) {
+        return invalid(blocker);
+    }
+    let remote = remote_attachment_ref(store, &msg)
+        .expect("blocker check above proved a remote reference exists");
+    let info = client.examine(&remote.remote_folder)?;
+    if let (Some(expected), Some(actual)) = (remote.uid_validity, info.uid_validity) {
+        if expected != actual {
+            return proto(format!(
+                "UIDVALIDITY of {} changed ({expected} -> {actual}) since this message \
+                 was synced; sync again before fetching attachments so the UID cannot \
+                 name a different message",
+                remote.remote_folder
+            ));
+        }
+    }
+
+    // Section + encoding: recorded at import, or discovered
+    // from one full-message fetch for legacy imports.
+    let (section, encoding) = match (&att.mime_section, &att.transfer_encoding) {
+        (Some(section), encoding) if valid_mime_section(section) => {
+            (section.clone(), encoding.clone())
+        }
+        _ => {
+            let full = client.fetch_message(remote.uid)?.ok_or_else(|| {
+                MailError::Protocol(format!(
+                    "message UID {} no longer exists in {}",
+                    remote.uid, remote.remote_folder
+                ))
+            })?;
+            let discovered = full
+                .parsed
+                .attachments
+                .iter()
+                .find(|a| {
+                    a.filename == att.filename
+                        && (att.size_bytes == 0 || a.size_bytes == att.size_bytes)
+                })
+                .or_else(|| full.parsed.attachments.get(attachment_index))
+                .cloned()
+                .ok_or_else(|| {
+                    MailError::Protocol(
+                        "the server copy of this message has no matching attachment part".into(),
+                    )
+                })?;
+            let section = discovered.mime_section.clone().ok_or_else(|| {
+                MailError::Protocol(
+                    "could not determine the attachment's MIME section on the server".into(),
+                )
+            })?;
+            // Backfill so the next fetch goes straight to the part.
+            if let Some(stored) = store
+                .message_mut(message_id)
+                .and_then(|m| m.attachments.get_mut(attachment_index))
+            {
+                *stored = stored
+                    .clone()
+                    .with_remote_part(&section, discovered.transfer_encoding.as_deref());
+            }
+            (section, discovered.transfer_encoding)
+        }
+    };
+
+    let encoded = client
+        .fetch_body_section_chunked(remote.uid, &section, MAX_REFETCH_ENCODED_BYTES, chunk_len)?
+        .ok_or_else(|| {
+            MailError::Protocol(format!(
+                "server reported no part {section} for UID {} in {} (message may have \
+                 been moved or expunged; sync again)",
+                remote.uid, remote.remote_folder
+            ))
+        })?;
+    let data = decode_transfer_bytes(&encoded, encoding.as_deref()).map_err(MailError::Protocol)?;
+    if data.len() > MAX_REFETCH_ATTACHMENT_BYTES {
+        return proto(format!(
+            "fetched attachment is {} bytes, over the {} MiB re-fetch cap; not saved",
+            data.len(),
+            MAX_REFETCH_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
+    }
+    if att.size_bytes > 0 && data.len() as u64 != att.size_bytes {
+        return proto(format!(
+            "fetched attachment is {} bytes but the stored metadata says {}; \
+             refusing to save a part that does not match (sync again)",
+            data.len(),
+            att.size_bytes
+        ));
+    }
+    // Keep small bodies locally so the next click is instant;
+    // oversized bodies stay metadata-only by design.
+    if data.len() <= MAX_STORED_ATTACHMENT_BYTES {
+        if let Some(stored) = store
+            .message_mut(message_id)
+            .and_then(|m| m.attachments.get_mut(attachment_index))
+        {
+            stored.data = data.clone();
+            stored.size_bytes = data.len() as u64;
+            *stored = stored
+                .clone()
+                .with_remote_part(&section, encoding.as_deref());
+        }
+    }
+    Ok(AttachmentRefetch {
+        filename: att.filename,
+        content_type: att.content_type,
+        data,
+        mime_section: section,
+        remote_folder: remote.remote_folder,
+        uid: remote.uid,
+    })
+}
+
 /// Production IMAP sync: connect (TLS per config), sync, log out.
 /// The secret is supplied by the caller from the session/env
 /// credential source at connect time and is never stored.
@@ -5074,6 +5473,276 @@ mod tests {
             !sent.contains("fake-access-token"),
             "token only base64 on the wire"
         );
+    }
+
+    /// Store with one IMAP-imported Inbox message (UID 42,
+    /// UIDVALIDITY 777) carrying `att` as its only attachment.
+    fn refetch_store(att: Attachment) -> (MailStore, String, String) {
+        let mut store = MailStore::new();
+        let acc = store.add_account("Demo", "demo@crabby.local");
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let mut msg = crate::parse_mime_message(
+            "From: Maya <maya@example.com>\r\nSubject: Big file\r\n\r\nsee attached\r\n",
+        )
+        .into_message(&acc, &inbox, 1_700_000_000);
+        msg.labels.push("imap:777:42".into());
+        msg.attachments = vec![att];
+        let id = store.add_message(msg);
+        (store, acc, id)
+    }
+
+    /// Scripted IMAP server for attachment re-fetch: LOGIN,
+    /// EXAMINE (with `validity`), optional full-message fetch
+    /// (`full_msg`), and partial `BODY.PEEK[<section>]` fetches
+    /// serving slices of `encoded_part`. `fetch_mode` is "ok",
+    /// "nil" (no such part) or "no" (server refusal).
+    fn refetch_handler(
+        validity: u64,
+        encoded_part: String,
+        full_msg: Option<String>,
+        fetch_mode: &'static str,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1] mock ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 UIDPLUS\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" EXAMINE") || upper.contains(" SELECT") {
+                    send(w, "* 2 EXISTS\r\n");
+                    send(w, &format!("* OK [UIDVALIDITY {validity}] validity\r\n"));
+                    send(w, &format!("{tag} OK [READ-ONLY] examined\r\n"));
+                } else if upper.contains("UID FETCH") && upper.contains("BODY.PEEK[]") {
+                    let full = full_msg.clone().unwrap_or_default();
+                    send(
+                        w,
+                        &format!("* 2 FETCH (UID 42 BODY[] {{{}}}\r\n", full.len()),
+                    );
+                    send(w, &full);
+                    send(w, ")\r\n");
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains("UID FETCH") && upper.contains("BODY.PEEK[") {
+                    if fetch_mode == "no" {
+                        send(w, &format!("{tag} NO no such part\r\n"));
+                        continue;
+                    }
+                    // Section between BODY.PEEK[ and ].
+                    let section = upper
+                        .split("BODY.PEEK[")
+                        .nth(1)
+                        .and_then(|rest| rest.split(']').next())
+                        .unwrap_or("")
+                        .to_string();
+                    if fetch_mode == "nil" {
+                        send(w, &format!("* 2 FETCH (UID 42 BODY[{section}] NIL)\r\n"));
+                        send(w, &format!("{tag} OK fetch done\r\n"));
+                        continue;
+                    }
+                    // Partial range <offset.length> after the section.
+                    let (offset, len) = upper
+                        .rsplit('<')
+                        .next()
+                        .and_then(|rest| rest.strip_suffix(">)"))
+                        .and_then(|range| range.split_once('.'))
+                        .and_then(|(o, l)| {
+                            Some((o.parse::<usize>().ok()?, l.parse::<usize>().ok()?))
+                        })
+                        .unwrap_or((0, encoded_part.len()));
+                    let slice = encoded_part
+                        .get(offset..(offset + len).min(encoded_part.len()))
+                        .unwrap_or("");
+                    send(
+                        w,
+                        &format!(
+                            "* 2 FETCH (UID 42 BODY[{section}]<{offset}> {{{}}}\r\n",
+                            slice.len()
+                        ),
+                    );
+                    send(w, slice);
+                    send(w, ")\r\n");
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    fn refetch_login(port: u16) -> ImapClient<MockTransport> {
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("demo@crabby.local", &Secret::new("fake-password-123"))
+            .unwrap();
+        client
+    }
+
+    #[test]
+    fn refetch_attachment_fetches_single_part_in_chunks() {
+        let payload: Vec<u8> = (0u8..=255).cycle().take(100).collect();
+        let encoded = crate::base64_encode(&payload);
+        let att = Attachment::metadata("big.bin", "application/octet-stream", payload.len() as u64)
+            .with_remote_part("2", Some("base64"));
+        let (mut store, acc, id) = refetch_store(att);
+        let (port, transcript, server) = mock_server(refetch_handler(777, encoded, None, "ok"));
+        let mut client = refetch_login(port);
+        // 16-byte chunks force the partial-fetch loop.
+        let fetched =
+            refetch_attachment_chunked(&mut store, &acc, &id, 0, &mut client, 16).unwrap();
+        assert_eq!(fetched.data, payload);
+        assert_eq!(fetched.mime_section, "2");
+        assert_eq!(fetched.uid, 42);
+        // Small enough to keep locally after the fetch.
+        assert_eq!(store.message(&id).unwrap().attachments[0].data, payload);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("EXAMINE \"INBOX\""), "{sent}");
+        assert!(
+            sent.contains("UID FETCH 42 (UID BODY.PEEK[2]<0.16>)"),
+            "{sent}"
+        );
+        assert!(sent.contains("BODY.PEEK[2]<16.16>"), "{sent}");
+        assert!(!sent.contains("BODY.PEEK[]"), "single part only: {sent}");
+    }
+
+    #[test]
+    fn refetch_attachment_discovers_section_for_legacy_import() {
+        let payload = b"legacy attachment bytes".to_vec();
+        let encoded = crate::base64_encode(&payload);
+        let full = format!(
+            "From: Maya <maya@example.com>\r\n\
+             Subject: Big file\r\n\
+             Content-Type: multipart/mixed; boundary=\"B\"\r\n\
+             \r\n\
+             --B\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             see attached\r\n\
+             --B\r\n\
+             Content-Type: application/octet-stream; name=\"big.bin\"\r\n\
+             Content-Disposition: attachment; filename=\"big.bin\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {encoded}\r\n\
+             --B--\r\n"
+        );
+        // No section recorded (imported before sections existed).
+        let att = Attachment::metadata("big.bin", "application/octet-stream", payload.len() as u64);
+        let (mut store, acc, id) = refetch_store(att);
+        let (port, transcript, server) =
+            mock_server(refetch_handler(777, encoded, Some(full), "ok"));
+        let mut client = refetch_login(port);
+        let fetched =
+            refetch_attachment_with_client(&mut store, &acc, &id, 0, &mut client).unwrap();
+        assert_eq!(fetched.data, payload);
+        assert_eq!(fetched.mime_section, "2");
+        // Backfilled for the next fetch.
+        assert_eq!(
+            store.message(&id).unwrap().attachments[0]
+                .mime_section
+                .as_deref(),
+            Some("2")
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("BODY.PEEK[]"), "discovery fetch: {sent}");
+        assert!(sent.contains("BODY.PEEK[2]"), "then single part: {sent}");
+    }
+
+    #[test]
+    fn refetch_attachment_refuses_on_uidvalidity_change_and_missing_part() {
+        let att = Attachment::metadata("big.bin", "application/octet-stream", 5)
+            .with_remote_part("2", Some("base64"));
+        let (mut store, acc, id) = refetch_store(att.clone());
+        let (port, transcript, server) =
+            mock_server(refetch_handler(888, "aGVsbG8=".into(), None, "ok"));
+        let mut client = refetch_login(port);
+        let err =
+            refetch_attachment_with_client(&mut store, &acc, &id, 0, &mut client).unwrap_err();
+        assert!(err.to_string().contains("UIDVALIDITY"), "{err}");
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("UID FETCH"), "no fetch on stale UID: {sent}");
+
+        // Server says the part is gone (NIL): honest error, and
+        // the attachment stays metadata-only.
+        let (mut store, acc, id) = refetch_store(att);
+        let (port, _t, server) = mock_server(refetch_handler(777, String::new(), None, "nil"));
+        let mut client = refetch_login(port);
+        let err =
+            refetch_attachment_with_client(&mut store, &acc, &id, 0, &mut client).unwrap_err();
+        assert!(err.to_string().contains("no part 2"), "{err}");
+        assert!(!store.message(&id).unwrap().attachments[0].has_data());
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn refetch_attachment_caps_and_blockers() {
+        // Over the re-fetch cap: refused before any fetch.
+        let att = Attachment::metadata(
+            "huge.bin",
+            "application/octet-stream",
+            (MAX_REFETCH_ATTACHMENT_BYTES + 1) as u64,
+        )
+        .with_remote_part("2", Some("base64"));
+        let (mut store, acc, id) = refetch_store(att);
+        let msg = store.message(&id).unwrap().clone();
+        let blocker = attachment_refetch_blocker(&store, &msg, &msg.attachments[0]).unwrap();
+        assert!(blocker.contains("64 MiB"), "{blocker}");
+        let (port, transcript, server) =
+            mock_server(refetch_handler(777, "aGVsbG8=".into(), None, "ok"));
+        let mut client = refetch_login(port);
+        let err =
+            refetch_attachment_with_client(&mut store, &acc, &id, 0, &mut client).unwrap_err();
+        assert!(err.to_string().contains("64 MiB"), "{err}");
+        client.logout().unwrap();
+        server.join().unwrap();
+        assert!(
+            !transcript.lock().unwrap().join("\n").contains("FETCH"),
+            "cap check precedes the network fetch"
+        );
+
+        // Local/demo mail has no server copy to fetch from.
+        let (mut store, _acc, id) =
+            refetch_store(Attachment::metadata("demo.pdf", "application/pdf", 100));
+        store.message_mut(&id).unwrap().labels.clear();
+        let msg = store.message(&id).unwrap().clone();
+        let blocker = attachment_refetch_blocker(&store, &msg, &msg.attachments[0]).unwrap();
+        assert!(blocker.contains("no server copy"), "{blocker}");
+        assert!(remote_attachment_ref(&store, &msg).is_none());
+
+        // Declared size does not match the fetched part: refuse
+        // to save, stay metadata-only.
+        let att = Attachment::metadata("big.bin", "application/octet-stream", 6)
+            .with_remote_part("2", Some("base64"));
+        let (mut store, acc, id) = refetch_store(att);
+        let (port, _t, server) = mock_server(refetch_handler(777, "aGVsbG8=".into(), None, "ok"));
+        let mut client = refetch_login(port);
+        let err =
+            refetch_attachment_with_client(&mut store, &acc, &id, 0, &mut client).unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert!(!store.message(&id).unwrap().attachments[0].has_data());
+        client.logout().unwrap();
+        server.join().unwrap();
     }
 
     #[test]

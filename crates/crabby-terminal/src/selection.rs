@@ -164,33 +164,28 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~' | ':')
 }
 
-/// Prepare clipboard text for pasting into the PTY.
-///
-/// Bracketed paste is not tracked by the grid yet, so pasting is
-/// done the safe plain way every terminal falls back to: control
-/// characters other than tab/newline are stripped (a pasted ESC
-/// sequence must never reach the shell), CRLF/CR become the `\r`
-/// a terminal sends for Enter, and a trailing newline is kept —
-/// the caller warns in the status bar when a paste contains
-/// newlines, since each one executes a command line.
+/// Prepare clipboard text for pasting into the PTY, plain form:
+/// control characters other than tab/newline are stripped (a
+/// pasted ESC sequence must never reach the shell), CRLF/CR
+/// become the `\r` a terminal sends for Enter, and a trailing
+/// newline is kept — the caller warns in the status bar when a
+/// paste contains newlines, since each one executes a command
+/// line. Implementation is shared with the CrabbyFiles embedded
+/// terminal via the included VT model (`crate::core`).
 pub fn sanitize_paste(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                out.push('\r');
-            }
-            '\n' => out.push('\r'),
-            '\t' => out.push('\t'),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {}
-            c => out.push(c),
-        }
-    }
-    out
+    crate::core::sanitize_paste_text(text)
+}
+
+/// Prepare clipboard text for the focused pane. When the
+/// foreground program enabled bracketed paste (DECSET 2004,
+/// tracked by the VT grid), the sanitized text is wrapped in
+/// `ESC[200~` .. `ESC[201~` so it is inserted literally —
+/// multi-line pastes do not run — and any embedded paste
+/// terminator in the clipboard is stripped so it cannot close
+/// the bracket early. With the mode off this is exactly
+/// [`sanitize_paste`]'s safe plain paste.
+pub fn prepare_paste(text: &str, bracketed: bool) -> String {
+    crate::core::prepare_paste(text, bracketed)
 }
 
 /// True when pasting this text would submit at least one command
@@ -269,6 +264,16 @@ mod tests {
         assert_eq!(sanitize_paste("ls -la\r\npwd\n"), "ls -la\rpwd\r");
         assert_eq!(sanitize_paste("a\x1b[31mb\x07c"), "a[31mbc");
         assert_eq!(sanitize_paste("tab\there"), "tab\there");
+        // Bracketed form wraps; plain form is the safe fallback.
+        assert_eq!(
+            prepare_paste("one\ntwo", true),
+            "\x1b[200~one\rtwo\x1b[201~"
+        );
+        assert_eq!(prepare_paste("one\ntwo", false), "one\rtwo");
+        // Embedded terminator cannot close the bracket early.
+        let out = prepare_paste("x\x1b[201~evil\r", true);
+        assert_eq!(out, "\x1b[200~xevil\r\x1b[201~");
+        assert_eq!(out.matches("\x1b[201~").count(), 1);
         assert!(paste_submits("one\ntwo"));
         assert!(!paste_submits("one\n"));
         assert!(!paste_submits("one"));

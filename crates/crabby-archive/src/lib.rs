@@ -996,10 +996,11 @@ fn build_entries(
                 };
                 let mut detail = format!(
                     "RAR {}, {} host",
-                    if e.algorithm_version == 0 {
-                        "5.0"
-                    } else {
-                        "7.0"
+                    match e.algorithm_version {
+                        0 => "5.0".to_string(),
+                        1 => "7.0".to_string(),
+                        // RAR4 unpack version (15/20/26/29).
+                        v => format!("4.x (unpack v{v})"),
                     },
                     if e.host_os == 1 { "Unix" } else { "Windows" }
                 );

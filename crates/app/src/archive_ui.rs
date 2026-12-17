@@ -11,8 +11,8 @@
 //! synchronously on the UI thread, so very large archives will pause
 //! the window. Extraction overwrites same-named files without
 //! prompting (like `unzip -o`); symlink/device entries are shown but
-//! never created on disk. RAR5 archives browse and extract stored
-//! entries; compressed/encrypted RAR entries and RAR4 report an
+//! never created on disk. RAR5 and RAR4 archives browse and extract
+//! stored entries; compressed/encrypted RAR entries report an
 //! honest unsupported error (the RAR algorithm is unpublished).
 
 use crate::*;

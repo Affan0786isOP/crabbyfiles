@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--view inbox|compose|account|smart]
+//!   crabby-mail [--theme light|dark|glass] [--view inbox|compose|account|smart|attachment]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -230,6 +230,11 @@ type OAuthResult = Result<
     String,
 >;
 
+/// Result of a background attachment re-fetch: updated store,
+/// the vault (returned so refreshed OAuth tokens survive), and
+/// the fetched bytes or the honest failure.
+type RefetchResult = (MailStore, SessionVault, Result<AttachmentRefetch, String>);
+
 struct App {
     theme: Theme,
     store: MailStore,
@@ -259,6 +264,11 @@ struct App {
     sync_rx: Option<Receiver<(MailStore, CycleOutcome, SessionVault)>>,
     /// Background OAuth sign-in result.
     oauth_rx: Option<Receiver<OAuthResult>>,
+    /// Background attachment re-fetch: updated store + vault +
+    /// fetched bytes (or the honest failure). Mutating input is
+    /// paused while it runs, like a sync cycle, so the store
+    /// swap cannot discard edits.
+    refetch_rx: Option<Receiver<RefetchResult>>,
     oauth_cancel: Option<Arc<AtomicBool>>,
     /// IDLE watcher notices: "watching" | "resync" |
     /// "unsupported" | "backoff".
@@ -332,6 +342,7 @@ impl App {
             vault,
             sync_rx: None,
             oauth_rx: None,
+            refetch_rx: None,
             oauth_cancel: None,
             idle_rx: None,
             idle_stop: None,
@@ -342,7 +353,7 @@ impl App {
     }
 
     fn is_syncing(&self) -> bool {
-        self.session.phase == SyncPhase::Connecting
+        self.session.phase == SyncPhase::Connecting || self.refetch_rx.is_some()
     }
 
     fn refresh_session(&mut self) {
@@ -475,7 +486,11 @@ impl App {
 
     fn start_sync_inner(&mut self, requeue_failed: bool) -> bool {
         if self.is_syncing() {
-            self.status = "Sync already running...".into();
+            self.status = if self.refetch_rx.is_some() {
+                "Fetching attachment from the server - sync waits until it finishes...".into()
+            } else {
+                "Sync already running...".into()
+            };
             return false;
         }
         if requeue_failed {
@@ -1076,21 +1091,9 @@ impl App {
         self.open_compose(draft, 4);
     }
 
-    fn save_attachment(&mut self, index: usize) {
-        let Some(msg) = self.selected_message().cloned() else {
-            return;
-        };
-        let Some(att) = msg.attachments.get(index) else {
-            return;
-        };
-        if !att.has_data() {
-            self.status = format!(
-                "{} is metadata only ({} not stored locally) - re-sync cannot fetch it yet",
-                att.filename,
-                att.size_label()
-            );
-            return;
-        }
+    /// Write attachment bytes into the downloads folder with a
+    /// sanitized, de-duplicated filename.
+    fn write_attachment_file(filename: &str, data: &[u8]) -> Result<std::path::PathBuf, String> {
         let dir = std::env::var("CRABBY_MAIL_DOWNLOAD_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| {
@@ -1098,7 +1101,7 @@ impl App {
                     .map(|h| std::path::PathBuf::from(h).join("Downloads"))
                     .unwrap_or_else(|_| std::path::PathBuf::from("."))
             });
-        let name = sanitize_attachment_filename(&att.filename);
+        let name = sanitize_attachment_filename(filename);
         let (stem, ext) = match name.rsplit_once('.') {
             Some((a, b)) if !a.is_empty() => (a.to_string(), format!(".{b}")),
             _ => (name.clone(), String::new()),
@@ -1109,9 +1112,139 @@ impl App {
             path = dir.join(format!("{stem} ({n}){ext}"));
             n += 1;
         }
-        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &att.data)) {
-            Ok(()) => self.status = format!("Saved attachment to {}", path.display()),
-            Err(e) => self.status = format!("Could not save attachment: {e}"),
+        std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&path, data))
+            .map(|()| path)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Click on an attachment card: save stored bytes at once,
+    /// or — for a metadata-only body (over the 10 MiB local
+    /// cap) — fetch that single MIME part from the server on a
+    /// background thread and save it when it lands. Every
+    /// non-fetchable state says exactly why; failures keep the
+    /// attachment metadata-only and invite a retry click.
+    fn save_attachment(&mut self, index: usize) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let Some(att) = msg.attachments.get(index).cloned() else {
+            return;
+        };
+        if att.has_data() {
+            match Self::write_attachment_file(&att.filename, &att.data) {
+                Ok(path) => self.status = format!("Saved attachment to {}", path.display()),
+                Err(e) => self.status = format!("Could not save attachment: {e}"),
+            }
+            return;
+        }
+        if self.refetch_rx.is_some() {
+            self.status = "Attachment fetch already running...".into();
+            return;
+        }
+        if let Some(blocker) = attachment_refetch_blocker(&self.store, &msg, &att) {
+            self.status = blocker;
+            return;
+        }
+        if !account_is_configured(self.account()) {
+            self.status = format!(
+                "{} is metadata only ({} not stored locally) - configure the account                  first, then click it to fetch it from the server",
+                att.filename,
+                att.size_label()
+            );
+            self.open_setup();
+            return;
+        }
+        if !self.vault.has_credential() {
+            self.status = format!(
+                "{} is metadata only ({} not stored locally) - sign in first, then                  click it to fetch it from the server",
+                att.filename,
+                att.size_label()
+            );
+            self.open_setup();
+            return;
+        }
+        if !self.persist {
+            self.status = "Screenshot demo values - no real account is contacted.".into();
+            return;
+        }
+        self.status = format!(
+            "Fetching {} ({}) from the server - single part, BODY.PEEK...",
+            att.filename,
+            att.size_label()
+        );
+        let account_id = self.account_id.clone();
+        let message_id = msg.id.clone();
+        let mut store = self.store.clone();
+        // The vault travels to the worker (OAuth refresh happens
+        // there) and comes back with the outcome, like sync.
+        let mut vault = std::mem::replace(&mut self.vault, SessionVault::empty());
+        let (tx, rx) = channel();
+        self.refetch_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = perform_live_attachment_refetch(
+                &mut store,
+                &account_id,
+                &message_id,
+                index,
+                &mut vault,
+                now_unix(),
+            );
+            let _ = tx.send((store, vault, result));
+        });
+    }
+
+    /// Collect a finished attachment re-fetch, if any: swap the
+    /// store back (a discovered MIME section / small body may
+    /// have been recorded), then save the fetched bytes.
+    fn poll_refetch(&mut self) -> bool {
+        let Some(rx) = &self.refetch_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((store, vault, result)) => {
+                self.refetch_rx = None;
+                self.store = store;
+                self.vault = vault;
+                self.save();
+                match result {
+                    Ok(fetched) => {
+                        match Self::write_attachment_file(&fetched.filename, &fetched.data) {
+                            Ok(path) => {
+                                self.status = format!(
+                                    "Fetched {} from {} and saved to {}{}",
+                                    fetched.filename,
+                                    fetched.remote_folder,
+                                    path.display(),
+                                    if fetched.data.len() > MAX_STORED_ATTACHMENT_BYTES {
+                                        " (over 10 MiB, so it stays metadata only locally)"
+                                    } else {
+                                        ""
+                                    }
+                                )
+                            }
+                            Err(e) => {
+                                self.status = format!(
+                                    "Fetched {} from the server but could not save it: {e}",
+                                    fetched.filename
+                                )
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.status = format!("Could not fetch attachment: {e}");
+                    }
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.refetch_rx = None;
+                self.status =
+                    "Attachment fetch worker stopped unexpectedly; attachment stays metadata only."
+                        .into();
+                true
+            }
         }
     }
 
@@ -2772,9 +2905,10 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         12.5,
         t.text_muted,
     );
-    // Labels.
+    // Labels (internal `imap:` sync labels are bookkeeping,
+    // never shown as user labels).
     let mut lx = x + 52.0 + text.width(&text.fit(&to_label, 12.5, 300.0), 12.5) + 14.0;
-    for label in &msg.labels {
+    for label in msg.labels.iter().filter(|l| !l.starts_with("imap:")) {
         let w = pill(
             text,
             p,
@@ -2959,6 +3093,10 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
                     att.size_label(),
                     if att.has_data() {
                         "click to save"
+                    } else if attachment_refetch_blocker(&app.store, &msg, att).is_none() {
+                        "click to fetch from server"
+                    } else if att.size_bytes > MAX_REFETCH_ATTACHMENT_BYTES as u64 {
+                        "metadata only - too large to fetch"
                     } else {
                         "metadata only"
                     }
@@ -3952,7 +4090,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
-        app.status = "Syncing (IMAP + Outbox)...".into();
+        app.status = if app.refetch_rx.is_some() {
+            "Fetching attachment from the server...".into()
+        } else {
+            "Syncing (IMAP + Outbox)...".into()
+        };
         return;
     }
 
@@ -4366,6 +4508,26 @@ fn main() {
             app.smart_open = true;
             app.status = "Smart folders and snooze - local only, demo mailbox.".into();
         }
+        if args.view == ViewChoice::Attachment {
+            // Render-only: the selected demo message carries an
+            // oversized, metadata-only attachment with a recorded
+            // server part, so the fetch-on-click card is visible.
+            // No account is configured and nothing is contacted.
+            if let Some(id) = app.selected.clone() {
+                if let Some(msg) = app.store.message_mut(&id) {
+                    msg.labels.push("imap:777:42".into());
+                    msg.attachments = vec![Attachment::metadata(
+                        "spacing-spec-full.pdf",
+                        "application/pdf",
+                        14 * 1024 * 1024 + 512 * 1024,
+                    )
+                    .with_remote_part("2", Some("base64"))];
+                }
+            }
+            app.status =
+                "Oversized attachment is metadata only locally - click to fetch it from the server (screenshot demo, nothing is contacted)."
+                    .into();
+        }
         if args.view == ViewChoice::Compose {
             let mut draft = ComposeDraft::new("demo-compose", &app.account_id, now_unix());
             draft.to = vec!["maya@example.com".into()];
@@ -4430,6 +4592,7 @@ fn main() {
     let (mut w, mut h) = window.size();
     loop {
         let mut dirty = app.poll_sync()
+            || app.poll_refetch()
             || app.poll_idle()
             || app.poll_oauth()
             || app.poll_productivity()

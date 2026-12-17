@@ -12,10 +12,11 @@
 //! - [`player`]: queue, shuffle (deterministic), repeat, seek,
 //!   history-aware previous, volume/mute, end-of-track rules.
 //! - [`subtitles`]: sidecar discovery, SRT/WebVTT/ASS cue parsing,
-//!   embedded Matroska and MP4/M4A text-subtitle cue extraction,
+//!   embedded Matroska and MP4/M4A text-subtitle and
+//!   CEA-608/708 caption cue extraction,
 //!   language/forced/HI flags, track selection.
 //! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`] / [`vorbis`] /
-//!   [`opus`]: pure-Rust decoding. WAV/PCM (incl. IMA/MS
+//!   [`opus`] / [`aac`]: pure-Rust decoding. WAV/PCM (incl. IMA/MS
 //!   ADPCM), AIFF/AIFC, FLAC, Ogg FLAC (RFC 5334 packets
 //!   reassembled into the FLAC decoder), and Ogg Vorbis
 //!   floor-0/1 (setup/floor/residue/IMDCT in
@@ -29,6 +30,11 @@
 //!   producing real PCM (design: `docs/OPUS_CELT_DESIGN.md`),
 //!   but not yet bit-exact at high rates / 20 ms frames.
 //!   Neither makes Opus decodable yet (`decodable()` false).
+//!   Raw ADTS AAC ([`aac`]) is parsed and frame-indexed
+//!   (exact duration/bitrate/seek cues, AudioSpecificConfig
+//!   incl. SBR/PS and GA flags) but not synthesized yet —
+//!   Huffman/IMDCT/filterbank are the named missing stage,
+//!   so AAC/ALAC stay indexed-only like Opus.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
@@ -58,9 +64,11 @@
 //! or a real folder when given paths. `--probe <file>` decodes a
 //! file headlessly and prints codec/format/duration/peak stats.
 
+pub mod aac;
 pub mod agent;
 pub mod analysis;
 pub(crate) mod cea608;
+pub(crate) mod cea708;
 pub mod celt;
 pub mod celt_synth;
 pub mod decoder;
@@ -85,6 +93,11 @@ pub mod track;
 pub mod video;
 pub mod vorbis;
 
+pub use aac::{
+    audio_object_type_label, channel_config_channels, channel_config_label, looks_like_adts,
+    parse_adts_header, parse_audio_specific_config, AacDecoder, AacProfile, AdtsCue,
+    AdtsFrameEntry, AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
+};
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
 pub use analysis::{
     dominant_frequency, downmix, fft_magnitudes, loudness, spectral_centroid, spectrogram,

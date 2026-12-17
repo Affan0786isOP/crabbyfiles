@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|radius|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|radius|contain|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -641,6 +641,8 @@ const ROOT_OVERFLOW_DEMO_HTML: &str = include_str!("../tests/fixtures/root-overf
 const ROOT_OVERFLOW_DEMO_URL: &str = "https://example.com/root-overflow.html";
 const RADIUS_DEMO_HTML: &str = include_str!("../tests/fixtures/border-radius.html");
 const RADIUS_DEMO_URL: &str = "https://example.com/border-radius.html";
+const CONTAIN_DEMO_HTML: &str = include_str!("../tests/fixtures/contain.html");
+const CONTAIN_DEMO_URL: &str = "https://example.com/contain.html";
 const CSSMEDIA_DEMO_URL: &str = "https://example.com/cssmedia.html";
 const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
@@ -1033,6 +1035,30 @@ impl App {
     /// inside the rounded clip.
     fn load_radius_demo_page(&mut self) {
         self.load_fixture_page(RADIUS_DEMO_HTML, RADIUS_DEMO_URL);
+        if let Some(page) = &self.page {
+            let layout = layout_document_viewport(
+                &page.doc,
+                1180.0,
+                640.0,
+                1.0,
+                &approx_measure,
+                &self.form_state,
+            );
+            for b in &layout.scroll_boxes {
+                self.scroll_state
+                    .set(&b.key, b.max_x() * 0.4, b.max_y() * 0.45);
+            }
+        }
+    }
+
+    /// CSS containment fixture for screenshot QA (--page
+    /// contain). Seeds the paint+overflow:auto box partway
+    /// scrolled, like the overflow fixture; the page itself
+    /// demonstrates paint clipping, layout float/abs/fixed
+    /// containment, strict/placeholder sizing, and body
+    /// containment disabling overflow propagation.
+    fn load_contain_demo_page(&mut self) {
+        self.load_fixture_page(CONTAIN_DEMO_HTML, CONTAIN_DEMO_URL);
         if let Some(page) = &self.page {
             let layout = layout_document_viewport(
                 &page.doc,
@@ -5778,7 +5804,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|radius|contain|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -5844,6 +5870,7 @@ fn apply_page(app: &mut App, page: &str) {
         "overflow" => app.load_overflow_demo_page(),
         "rootoverflow" => app.load_root_overflow_demo_page(),
         "radius" => app.load_radius_demo_page(),
+        "contain" => app.load_contain_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;

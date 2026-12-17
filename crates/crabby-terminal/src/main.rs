@@ -19,12 +19,18 @@
 //!       them (http/https/mailto via the OS handler, file paths
 //!       with the default app). Drag to select text, double-click
 //!       selects a word, Ctrl+Shift+C copies, Ctrl+Shift+V pastes
-//!       (control characters stripped; multi-line pastes warn in
-//!       the status bar). Ctrl+= / Ctrl+- / Ctrl+0 zoom the font.
+//!       (bracketed ESC[200~..ESC[201~ when the program enabled
+//!       DECSET 2004, so multi-line pastes insert without running;
+//!       otherwise control characters are stripped and multi-line
+//!       pastes warn in the status bar). Ctrl+= / Ctrl+- / Ctrl+0
+//!       zoom the font (9-28pt, persisted in the session file).
 //!       --import-profiles FILE prints profiles found in a Windows
 //!       Terminal settings.json / alacritty.toml / kitty.conf.
-//!       CRABBY_TERMINAL_SESSION=path restores tabs/panes from and
-//!       saves them to that file (layout + cwd, not processes).
+//!       Session persistence is on by default (per-OS config dir):
+//!       tabs/panes/font size restore on start and save on zoom
+//!       and close. CRABBY_TERMINAL_SESSION=path relocates the
+//!       file, =off disables it (layout + cwd + font, not
+//!       processes/scrollback).
 //!       Shift+PageUp/Down scrollback · wheel scrolls pane under cursor.
 //! QA hooks: CRABBY_TERMINAL_RENDER=/path/out.ppm renders headless;
 //! CRABBY_TERMINAL_THEME=light|dark|glass picks the chrome theme
@@ -32,7 +38,9 @@
 //! tabs and runs a demo command in the active one;
 //! CRABBY_TERMINAL_FIND=<query> seeds find for screenshots;
 //! CRABBY_TERMINAL_SPLIT=right|down also opens a split pane;
-//! CRABBY_TERMINAL_SELECT=1 seeds a text selection (screenshot QA).
+//! CRABBY_TERMINAL_SELECT=1 seeds a text selection (screenshot QA);
+//! CRABBY_TERMINAL_PASTE=1 seeds bracketed-paste mode + zoomed
+//! font with a status notice (screenshot QA).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -42,12 +50,12 @@ use std::time::{Duration, Instant};
 use crabby_suite_ui::chrome as suite;
 use crabby_terminal::links::{find_links, link_at, LinkKind};
 use crabby_terminal::panes::{PaneFocus, SplitLayout, SplitOrientation};
-use crabby_terminal::persistence::{SessionState, SplitState, TabState};
+use crabby_terminal::persistence::{
+    clamp_font_size, default_session_path, SessionState, SplitState, TabState,
+};
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
 use crabby_terminal::search::{find_matches, first_at_or_after, step, SearchMatch};
-use crabby_terminal::selection::{
-    paste_submits, sanitize_paste, word_range, CellPos, PaneId, Selection,
-};
+use crabby_terminal::selection::{paste_submits, word_range, CellPos, PaneId, Selection};
 use crabby_terminal::session::TabSession;
 use crabby_terminal::tabs::TabSet;
 use crabby_terminal::{CELL_H, FONT_SIZE};
@@ -329,6 +337,7 @@ impl App {
                 .collect(),
             self.tabs.active_index(),
         );
+        state.font_size = clamp_font_size(self.font_size);
         if let Some((layout, secondary)) = &self.split {
             state.split = Some(SplitState {
                 layout: *layout,
@@ -346,6 +355,7 @@ impl App {
     /// in their saved directories).
     fn restore_state(&mut self, mut state: SessionState, cols: usize, rows: usize) {
         state.repair_cwds(&self.cwd.clone());
+        self.font_size = clamp_font_size(state.font_size);
         self.tabs = TabSet::new();
         for tab in &state.tabs {
             let session = TabSession::spawn(
@@ -1460,6 +1470,21 @@ fn import_profiles_cli(path: &str) -> i32 {
     0
 }
 
+/// Persist tabs/panes/font size to the session file (creating
+/// the config dir). An empty tab set is not written: closing the
+/// last tab keeps the previous session (and its font size)
+/// restorable instead of overwriting it with an invalid file.
+fn save_session(app: &App, session_path: &Option<PathBuf>) {
+    let Some(path) = session_path else { return };
+    if app.tabs.is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, app.snapshot_state().serialize());
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(pos) = raw_args.iter().position(|a| a == "--import-profiles") {
@@ -1474,14 +1499,29 @@ fn main() {
     let (profile, cwd) = parse_args();
     let text = Text::load();
     let (w0, h0) = (1100u32, 700u32);
-    let (cols, rows) = grid_size(&text, w0 as f32, h0 as f32, FONT_SIZE);
+    let (mut cols, mut rows) = grid_size(&text, w0 as f32, h0 as f32, FONT_SIZE);
     let mut app = App::new(cwd, profile);
-    // Session restore (layout + cwd; shells respawn).
-    let session_path = std::env::var_os("CRABBY_TERMINAL_SESSION").map(PathBuf::from);
+    // Session restore (layout + cwd + font size; shells respawn).
+    // On by default in the per-OS config dir; the env var
+    // relocates it or disables it with =off. Headless demo/render
+    // runs never touch the real session file unless the env var
+    // names one explicitly (screenshot QA stays reproducible).
+    let qa_run = std::env::var_os("CRABBY_TERMINAL_DEMO").is_some()
+        || std::env::var_os("CRABBY_TERMINAL_RENDER").is_some();
+    let session_path = match std::env::var("CRABBY_TERMINAL_SESSION").as_deref() {
+        Ok("off") => None,
+        Ok(path) => Some(PathBuf::from(path)),
+        Err(_) if qa_run => None,
+        Err(_) => default_session_path(),
+    };
     if let Some(path) = &session_path {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            match SessionState::parse(&text) {
-                Ok(state) => app.restore_state(state, cols, rows),
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            match SessionState::parse(&contents) {
+                Ok(state) => {
+                    app.restore_state(state, cols, rows);
+                    // Restored font zoom changes the grid geometry.
+                    (cols, rows) = grid_size(&text, w0 as f32, h0 as f32, app.font_size);
+                }
                 Err(e) => eprintln!("crabby-terminal: ignoring session file: {e}"),
             }
         }
@@ -1584,6 +1624,22 @@ fn main() {
         }
         app.blink_on = true;
     }
+    if std::env::var_os("CRABBY_TERMINAL_PASTE").is_some() {
+        // Screenshot QA: bracketed paste on (DECSET 2004 fed
+        // through the real grid path) + a zoomed, persisted-size
+        // font, explained in the status bar.
+        app.font_size = clamp_font_size(16.0);
+        if let Some(tab) = app.tabs.active_mut() {
+            tab.feed_output(
+                b"\x1b[?2004h$ echo one; echo two\r\nBracketed paste on: multi-line paste inserts, it does not run\r\n$ ",
+            );
+        }
+        app.notice = Some(
+            "Bracketed paste on \u{b7} Ctrl+Shift+V inserts without running \u{b7} font 16pt (saved)"
+                .into(),
+        );
+        app.blink_on = true;
+    }
     if let Ok(path) = std::env::var("CRABBY_TERMINAL_RENDER") {
         let (w, h) = (1280u32, 800u32);
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
@@ -1625,9 +1681,7 @@ fn main() {
         }
         match window.next_event(Duration::from_millis(50)) {
             Some(Event::Close) => {
-                if let Some(path) = &session_path {
-                    let _ = std::fs::write(path, app.snapshot_state().serialize());
-                }
+                save_session(&app, &session_path);
                 break;
             }
             Some(Event::Resize { width, height }) => {
@@ -1686,24 +1740,26 @@ fn main() {
                 if !click(
                     &mut app, &text, x as f32, y as f32, w as f32, h as f32, cols, rows, modifiers,
                 ) {
+                    save_session(&app, &session_path);
                     break;
                 }
                 dirty = true;
             }
             Some(Event::PasteText(pasted)) => {
-                let clean = sanitize_paste(&pasted);
-                if !clean.is_empty() {
-                    if paste_submits(&pasted) {
-                        app.notice = Some(
-                            "Pasted multi-line text \u{2014} each line runs as a command".into(),
-                        );
+                // Bracketed only when the focused pane's program
+                // enabled DECSET 2004; then a multi-line paste is
+                // inserted literally and does not run. Otherwise
+                // the safe plain paste, with the submit warning.
+                let sent = app.focused_mut().and_then(|tab| tab.paste_text(&pasted));
+                if let Some(bracketed) = sent {
+                    app.notice = Some(if bracketed {
+                        "Pasted (bracketed) \u{2014} inserted without running".into()
+                    } else if paste_submits(&pasted) {
+                        "Pasted multi-line text \u{2014} each line runs as a command".into()
                     } else {
-                        app.notice = Some("Pasted from clipboard".into());
-                    }
+                        "Pasted from clipboard".into()
+                    });
                     app.selection = None;
-                    if let Some(tab) = app.focused_mut() {
-                        tab.send_text(&clean);
-                    }
                 }
                 dirty = true;
             }
@@ -1789,22 +1845,25 @@ fn main() {
                         Key::Char(c)
                             if modifiers.ctrl && !modifiers.alt && (c == '=' || c == '+') =>
                         {
-                            app.font_size = (app.font_size + 1.0).min(28.0);
+                            app.font_size = clamp_font_size(app.font_size + 1.0);
+                            save_session(&app, &session_path);
                             app.notice = Some(format!(
-                                "Font size {:.0}pt \u{b7} Ctrl+0 resets",
+                                "Font size {:.0}pt (saved) \u{b7} Ctrl+0 resets",
                                 app.font_size
                             ));
                         }
                         Key::Char(c) if modifiers.ctrl && !modifiers.alt && c == '-' => {
-                            app.font_size = (app.font_size - 1.0).max(9.0);
+                            app.font_size = clamp_font_size(app.font_size - 1.0);
+                            save_session(&app, &session_path);
                             app.notice = Some(format!(
-                                "Font size {:.0}pt \u{b7} Ctrl+0 resets",
+                                "Font size {:.0}pt (saved) \u{b7} Ctrl+0 resets",
                                 app.font_size
                             ));
                         }
                         Key::Char(c) if modifiers.ctrl && !modifiers.alt && c == '0' => {
                             app.font_size = FONT_SIZE;
-                            app.notice = Some(format!("Font size {:.0}pt", app.font_size));
+                            save_session(&app, &session_path);
+                            app.notice = Some(format!("Font size {:.0}pt (saved)", app.font_size));
                         }
                         Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'f') => {
                             app.find_open = !app.find_open;
@@ -1820,6 +1879,7 @@ fn main() {
                         }
                         Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'w') => {
                             if !app.close_tab(app.tabs.active_index()) {
+                                save_session(&app, &session_path);
                                 break;
                             }
                         }

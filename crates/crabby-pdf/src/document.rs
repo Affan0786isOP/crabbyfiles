@@ -84,6 +84,17 @@ pub struct Document {
 
 impl Document {
     pub fn open_path(path: &Path) -> Result<Document, OpenError> {
+        Self::open_path_with_password(path, b"")
+    }
+
+    /// Open a file with a password for encrypted PDFs (the
+    /// password-prompt retry path). The file is re-read on
+    /// each attempt, so a file replaced or removed while the
+    /// prompt was open reports its current state honestly
+    /// instead of opening stale bytes. The password is used
+    /// for this call only and is not retained in the returned
+    /// document.
+    pub fn open_path_with_password(path: &Path, password: &[u8]) -> Result<Document, OpenError> {
         // Bounded read: check metadata first, then read through
         // a `take` cap so a file that grows (or lies about its
         // size, e.g. a FIFO/device) still cannot exhaust memory.
@@ -100,7 +111,7 @@ impl Document {
         if bytes.len() as u64 > MAX_PDF_BYTES {
             return Err(OpenError::TooLarge(bytes.len() as u64));
         }
-        let mut doc = Self::open_bytes(&bytes)?;
+        let mut doc = Self::open_bytes_with_password(&bytes, password)?;
         doc.path = Some(path.to_path_buf());
         if doc.scan.title.is_none() {
             if let Some(name) = path.file_name() {
@@ -384,6 +395,56 @@ mod tests {
             doc.encryption.as_ref().unwrap().authenticated_as,
             "owner password"
         );
+    }
+
+    #[test]
+    fn locked_sample_needs_a_password_end_to_end() {
+        // Non-empty user password: empty open asks, wrong
+        // password is rejected as such, user and owner
+        // passwords both open the decrypted rewrite.
+        let bytes = crate::sample::password_sample_pdf();
+        assert!(matches!(
+            Document::open_bytes(&bytes),
+            Err(OpenError::PasswordRequired)
+        ));
+        assert!(matches!(
+            Document::open_bytes_with_password(&bytes, b"nope"),
+            Err(OpenError::WrongPassword)
+        ));
+        let doc = Document::open_bytes_with_password(&bytes, b"crabby-user").unwrap();
+        let info = doc.encryption.as_ref().expect("encryption reported");
+        assert_eq!(info.authenticated_as, "user password");
+        assert_eq!(doc.title, "Password-protected Crabby PDF");
+        assert_eq!(doc.outline()[0].title, "Unlocked chapter");
+        assert!(
+            doc.page_text(0).contains("quokka"),
+            "{:?}",
+            doc.page_text(0)
+        );
+        let doc = Document::open_bytes_with_password(&bytes, b"crabby-owner").unwrap();
+        assert_eq!(
+            doc.encryption.as_ref().unwrap().authenticated_as,
+            "owner password"
+        );
+        // Path form (prompt retry): same classification, and
+        // the opened document carries the path for recents /
+        // annotation sidecars, never the password.
+        let dir = std::env::temp_dir().join(format!("crabby-pdf-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("locked.pdf");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            Document::open_path(&path),
+            Err(OpenError::PasswordRequired)
+        ));
+        assert!(matches!(
+            Document::open_path_with_password(&path, b"nope"),
+            Err(OpenError::WrongPassword)
+        ));
+        let doc = Document::open_path_with_password(&path, b"crabby-user").unwrap();
+        assert_eq!(doc.path.as_deref(), Some(path.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

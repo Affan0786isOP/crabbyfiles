@@ -29,11 +29,30 @@ for the honest scope).
   store home and record the install; uninstall removes exactly
   that version's artifact directory and persisted record.
   Nothing executes an installer.
-- Rollback is planned only from real known-good history and
-  only when a signature-verified manifest lists that exact
-  version; the channel dialog shows the planner's refusal
-  (confirmation / data-risk acknowledgement not yet collected
-  in the GUI) instead of a fake rollback button.
+- Rollback is offered in the channel dialog only from real
+  known-good history and only when the planner
+  (`channels::plan_rollback`) says it is eligible modulo the
+  two acknowledgements: a signature-verified manifest (channel,
+  freshness and anti-rollback gates already passed) listing
+  that exact older version on an accepted channel. Every other
+  outcome shows the planner's honest refusal and no rollback
+  controls. When offered, the dialog collects an explicit
+  confirmation checkbox and a separate data-risk
+  acknowledgement (older build may not read newer data; back
+  up first) — both are required, consent is bound to the exact
+  app/from/to candidate, and Close/Esc/outside-click/channel
+  switch discard it without changing anything. Executing
+  re-plans with the collected consent and installs the exact
+  signed-manifest artifact through the same verified download
+  path as installs/updates (full artifact, size + SHA-256
+  checked, staged, never executed; the state machine's
+  `RequestRollback` is the only downgrade transition). Success
+  records the rollback in version history (target known-good,
+  version left behind not) and persists it; failure leaves the
+  current version installed with history unchanged and says so.
+  Preview/demo mode (`--view rollback`, a labeled test-signed
+  in-memory fixture for screenshot QA) shows the flow but
+  execution there is refused and persists nothing.
 
 ## Agent API
 

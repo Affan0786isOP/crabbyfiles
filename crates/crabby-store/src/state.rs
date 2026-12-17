@@ -150,6 +150,31 @@ impl StoreState {
         self.installed.insert(app_id.to_string(), version);
     }
 
+    /// Record a completed, verified rollback to `version`.
+    /// Unlike [`Self::record_install`], the version being left is
+    /// *not* marked known-good (the user is leaving it precisely
+    /// because it misbehaved), and the target is recorded
+    /// known-good (it was the known-good history entry the
+    /// rollback planner selected).
+    pub fn record_rollback(&mut self, app_id: &str, version: Version, now_unix: i64) {
+        if let Some(previous) = self.installed.get(app_id).cloned() {
+            if previous != version {
+                if let Some(history) = self.history.get_mut(app_id) {
+                    for record in &mut history.entries {
+                        if record.version == previous {
+                            record.known_good = false;
+                        }
+                    }
+                }
+            }
+        }
+        self.history
+            .entry(app_id.to_string())
+            .or_default()
+            .record(version.clone(), now_unix, true);
+        self.installed.insert(app_id.to_string(), version);
+    }
+
     pub fn record_uninstall(&mut self, app_id: &str) -> Option<Version> {
         self.installed.remove(app_id)
     }
@@ -250,6 +275,39 @@ mod tests {
         )
         .is_err());
         assert!(StoreState::decode("crabby-store-state v1\ninstalled: a|1.0.0\n").is_err());
+    }
+
+    #[test]
+    fn record_rollback_history_marks_target_good_and_leaver_not() {
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        state.record_install("com.crabbyfiles.files", v("0.1.4"), 200);
+        assert_eq!(
+            state.rollback_target("com.crabbyfiles.files"),
+            Some(v("0.1.3"))
+        );
+        state.record_rollback("com.crabbyfiles.files", v("0.1.3"), 300);
+        assert_eq!(
+            state.installed.get("com.crabbyfiles.files"),
+            Some(&v("0.1.3"))
+        );
+        let history = &state.history["com.crabbyfiles.files"];
+        // The version rolled back to is known-good; the version
+        // left behind is not, so it never becomes a future
+        // rollback target by accident.
+        assert!(history
+            .entries
+            .iter()
+            .filter(|r| r.version == v("0.1.3"))
+            .all(|r| r.known_good));
+        assert!(history
+            .entries
+            .iter()
+            .filter(|r| r.version == v("0.1.4"))
+            .all(|r| !r.known_good));
+        assert_eq!(state.rollback_target("com.crabbyfiles.files"), None);
+        // Round-trips through the strict text format.
+        assert_eq!(StoreState::decode(&state.encode()).unwrap(), state);
     }
 
     #[test]
