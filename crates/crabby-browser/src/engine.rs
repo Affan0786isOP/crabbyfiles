@@ -2302,6 +2302,10 @@ fn supports_condition(cond: &str) -> bool {
         "overflow",
         "overflow-x",
         "overflow-y",
+        "contain",
+        "contain-intrinsic-size",
+        "contain-intrinsic-width",
+        "contain-intrinsic-height",
         "flex-flow",
         "grid-area",
         "grid-column-end",
@@ -3077,6 +3081,141 @@ pub fn effective_overflow(x: Overflow, y: Overflow) -> (Overflow, Overflow) {
     (couple(x, y), couple(y, x))
 }
 
+/// CSS Containment (`contain`): independent flags for size,
+/// inline-size (CSS Contain 3), layout, style and paint
+/// containment. `strict` is size+layout+style+paint, `content`
+/// is layout+style+paint. Not inherited. Effects in this
+/// engine: layout/paint establish an independent formatting
+/// context (floats contained, box narrows beside floats), an
+/// absolute+fixed positioning containing block, and a stacking
+/// context; paint also clips descendants to the padding box
+/// (overflow `visible` behaves as `clip`, scrollable overflow
+/// values keep their scroll mechanism); size/inline-size size
+/// the box as if empty (see `contain-intrinsic-size`); style
+/// scopes counters/quotes, which this engine does not
+/// implement yet, so it is parsed and stored but otherwise a
+/// no-op. Labeled limits: layout containment's ink-overflow
+/// rule (visible/clip overflow not contributing to ancestors'
+/// scrollable overflow) is not modeled -- paint containment
+/// clips, so only layout-only overflow can still extend a
+/// scroll range; `content-visibility` is not parsed; margin
+/// collapsing and baseline suppression have no engine
+/// counterpart to suppress (margins never collapse here and
+/// inline-block baselines are already bottom-edge). Any
+/// active containment on `html` or `body` disables
+/// body-to-viewport propagation (see
+/// [`propagate_root_overflow`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Containment {
+    pub size: bool,
+    pub inline_size: bool,
+    pub layout: bool,
+    pub style: bool,
+    pub paint: bool,
+}
+
+impl Containment {
+    pub const NONE: Containment = Containment {
+        size: false,
+        inline_size: false,
+        layout: false,
+        style: false,
+        paint: false,
+    };
+
+    /// Parse a `contain` value. `None` is an invalid
+    /// declaration, which CSS drops whole (the previously
+    /// cascaded value stands): unknown keywords, duplicates,
+    /// `size` together with `inline-size`, and `none` /
+    /// `strict` / `content` combined with anything are all
+    /// invalid. `initial`/`unset` compute to `none` (the
+    /// property is not inherited); `inherit`/`revert` are
+    /// outside this engine's subset and reject like any other
+    /// unsupported value.
+    pub fn parse(value: &str) -> Option<Containment> {
+        let tokens: Vec<String> = value
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        match tokens
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [] => None,
+            ["none"] | ["initial"] | ["unset"] => Some(Containment::NONE),
+            ["strict"] => Some(Containment {
+                size: true,
+                inline_size: false,
+                layout: true,
+                style: true,
+                paint: true,
+            }),
+            ["content"] => Some(Containment {
+                size: false,
+                inline_size: false,
+                layout: true,
+                style: true,
+                paint: true,
+            }),
+            tokens => {
+                let mut out = Containment::NONE;
+                for token in tokens {
+                    let slot = match *token {
+                        "size" => &mut out.size,
+                        "inline-size" => &mut out.inline_size,
+                        "layout" => &mut out.layout,
+                        "style" => &mut out.style,
+                        "paint" => &mut out.paint,
+                        _ => return None,
+                    };
+                    if *slot {
+                        return None;
+                    }
+                    *slot = true;
+                }
+                if out.size && out.inline_size {
+                    return None;
+                }
+                Some(out)
+            }
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.size || self.inline_size || self.layout || self.style || self.paint
+    }
+
+    /// Containments that actually take effect on a box with
+    /// this display type: size/layout/paint have no effect on
+    /// a non-atomic inline-level box or a `display: none`
+    /// element (CSS Contain 2 section 3); style containment
+    /// still scopes counters/quotes there. Block-level layout
+    /// paths in this engine only run for blockified boxes
+    /// (block/flex/grid/float/abspos/inline-block), so they
+    /// read the raw flags; this gate is for intrinsic sizing
+    /// and root propagation, where the authored display type
+    /// is what matters.
+    pub fn active_for(self, display: Display) -> Containment {
+        if matches!(display, Display::Inline | Display::None) {
+            Containment {
+                style: self.style,
+                ..Containment::NONE
+            }
+        } else {
+            self
+        }
+    }
+
+    /// Layout or paint containment: independent formatting
+    /// context, absolute+fixed containing block, stacking
+    /// context.
+    pub fn layout_or_paint(self) -> bool {
+        self.layout || self.paint
+    }
+}
+
 /// Which element's `overflow` propagated to the viewport
 /// (CSS Overflow 3 section 3.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3105,6 +3244,12 @@ pub struct RootOverflow {
     pub source: ViewportOverflowSource,
     pub root_used: (Overflow, Overflow),
     pub body_used: (Overflow, Overflow),
+    /// Active containment on `html` or `body` disabled
+    /// body-to-viewport propagation (overflow, background,
+    /// writing-mode/direction): the viewport took the root's
+    /// values even when the root was `visible` in both axes,
+    /// and the body keeps its own values as an ordinary box.
+    pub body_propagation_disabled: bool,
 }
 
 /// CSS Overflow 3 section 3.3 viewport propagation, as a pure
@@ -3117,13 +3262,20 @@ pub struct RootOverflow {
 /// that an `html` root `visible` in both axes defers to its
 /// `body` child. On the viewport `visible` is interpreted as
 /// `auto` and `clip` as `hidden`, then the axis-coupling
-/// rule in [`effective_overflow`] applies. `contain` on
-/// html/body would disable body propagation in the spec;
-/// this engine does not parse `contain` yet, so there is
-/// nothing to disable (labeled limit).
+/// rule in [`effective_overflow`] applies.
+/// `body_propagation_disabled` is the CSS Containment rule:
+/// any active containment on either `html` or `body`
+/// disables propagation from the body to the viewport (and
+/// the canvas background / initial containing block), so a
+/// `visible` root no longer defers to the body -- the
+/// viewport takes the root's values and the body keeps its
+/// own as an ordinary box. Propagation of the root's own
+/// values is unaffected, including when a fragment's body
+/// is itself the document element (`root: None`).
 pub fn propagate_root_overflow(
     root: Option<(Overflow, Overflow)>,
     body: Option<(Overflow, Overflow)>,
+    body_propagation_disabled: bool,
 ) -> RootOverflow {
     let visible = (Overflow::Visible, Overflow::Visible);
     let to_viewport = |(x, y): (Overflow, Overflow)| {
@@ -3135,7 +3287,9 @@ pub fn propagate_root_overflow(
         effective_overflow(map(x), map(y))
     };
     match (root, body) {
-        (Some(root_values), Some(body_values)) if root_values == visible => {
+        (Some(root_values), Some(body_values))
+            if root_values == visible && !body_propagation_disabled =>
+        {
             let (viewport_x, viewport_y) = to_viewport(body_values);
             RootOverflow {
                 viewport_x,
@@ -3143,6 +3297,7 @@ pub fn propagate_root_overflow(
                 source: ViewportOverflowSource::Body,
                 root_used: root_values,
                 body_used: visible,
+                body_propagation_disabled: false,
             }
         }
         (Some(root_values), body_values) => {
@@ -3153,6 +3308,7 @@ pub fn propagate_root_overflow(
                 source: ViewportOverflowSource::Root,
                 root_used: visible,
                 body_used: body_values.unwrap_or(visible),
+                body_propagation_disabled: body_propagation_disabled && body_values.is_some(),
             }
         }
         (None, Some(body_values)) => {
@@ -3166,6 +3322,7 @@ pub fn propagate_root_overflow(
                 source: ViewportOverflowSource::Root,
                 root_used: visible,
                 body_used: visible,
+                body_propagation_disabled: false,
             }
         }
         (None, None) => RootOverflow {
@@ -3174,6 +3331,7 @@ pub fn propagate_root_overflow(
             source: ViewportOverflowSource::None,
             root_used: visible,
             body_used: visible,
+            body_propagation_disabled: false,
         },
     }
 }
@@ -3256,6 +3414,15 @@ pub struct ComputedStyle {
     /// floats, narrows beside them). Kept in sync with
     /// `overflow_x`/`overflow_y` by the declaration parser.
     pub overflow_bfc: bool,
+    /// `contain` (see [`Containment`]); not inherited.
+    pub contain: Containment,
+    /// `contain-intrinsic-width`/`-height` placeholder sizes
+    /// used when size/inline-size containment would otherwise
+    /// size the box as empty. `auto <length>` (remembered
+    /// size) reads as the length; there is no remembered-size
+    /// store yet.
+    pub contain_intrinsic_w: Option<f32>,
+    pub contain_intrinsic_h: Option<f32>,
     pub line_height: f32,
     pub border_width: f32,
     pub border_color: Option<CssColor>,
@@ -3323,12 +3490,23 @@ impl Default for ComputedStyle {
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
             overflow_bfc: false,
+            contain: Containment::NONE,
+            contain_intrinsic_w: None,
+            contain_intrinsic_h: None,
             line_height: 1.35,
             border_width: 0.0,
             border_color: None,
             border_radius: BorderRadius::default(),
             monospace: false,
         }
+    }
+}
+
+impl ComputedStyle {
+    /// Containment in effect for the authored display type
+    /// (see [`Containment::active_for`]).
+    pub fn active_contain(&self) -> Containment {
+        self.contain.active_for(self.display)
     }
 }
 
@@ -4157,9 +4335,71 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                 style.overflow_bfc =
                     style.overflow_x.is_scrollable() || style.overflow_y.is_scrollable();
             }
+            "contain" => {
+                // Invalid values drop whole; the cascaded
+                // value stands (see Containment::parse).
+                if let Some(contain) = Containment::parse(v) {
+                    style.contain = contain;
+                }
+            }
+            "contain-intrinsic-width" | "contain-intrinsic-height" => {
+                let parsed = parse_contain_intrinsic(v, style.font_size);
+                if name == "contain-intrinsic-width" {
+                    style.contain_intrinsic_w = parsed;
+                } else {
+                    style.contain_intrinsic_h = parsed;
+                }
+            }
+            "contain-intrinsic-size" => {
+                // One component sets both axes, two set
+                // width then height; each is `none`, a length,
+                // or `auto <length>`.
+                let parts: Vec<&str> = v.split_whitespace().collect();
+                let (w, h) = match parts.as_slice() {
+                    [one] => {
+                        let one = parse_contain_intrinsic(one, style.font_size);
+                        (one, one)
+                    }
+                    [first, second] if first.eq_ignore_ascii_case("auto") => {
+                        let one = parse_contain_intrinsic(second, style.font_size);
+                        (one, one)
+                    }
+                    [first, second] => (
+                        parse_contain_intrinsic(first, style.font_size),
+                        parse_contain_intrinsic(second, style.font_size),
+                    ),
+                    // `auto <w> auto <h>` and friends: pair up
+                    // the length-bearing components in order.
+                    _ => {
+                        let mut lengths = parts
+                            .iter()
+                            .filter(|p| !p.eq_ignore_ascii_case("auto"))
+                            .map(|p| parse_contain_intrinsic(p, style.font_size));
+                        match (lengths.next(), lengths.next(), lengths.next()) {
+                            (Some(w), Some(h), None) => (w, h),
+                            (Some(w), None, None) => (w, w),
+                            _ => (style.contain_intrinsic_w, style.contain_intrinsic_h),
+                        }
+                    }
+                };
+                style.contain_intrinsic_w = w;
+                style.contain_intrinsic_h = h;
+            }
             _ => {}
         }
     }
+}
+
+/// One `contain-intrinsic-*` component: `none`, a
+/// non-negative length, or `auto <length>` (the remembered
+/// size; no store yet, so the length is the placeholder).
+fn parse_contain_intrinsic(v: &str, font_size: f32) -> Option<f32> {
+    let t = v.trim().to_ascii_lowercase();
+    let t = t.strip_prefix("auto ").map(str::trim).unwrap_or(&t);
+    if t == "none" || t == "auto" {
+        return None;
+    }
+    parse_length(t, font_size).filter(|n| n.is_finite() && *n >= 0.0)
 }
 
 fn parse_justify(v: &str) -> Option<Justify> {
@@ -5325,11 +5565,22 @@ struct Deferred {
 /// One containing block for abspos descendants: the padding box
 /// of a positioned ancestor, or the initial containing block
 /// (root frame, viewport-sized) at the bottom of the stack.
+/// Layout/paint containment boxes are also containing blocks,
+/// for fixed descendants too (`fixed_cb`); a merely positioned
+/// ancestor is not, so fixed boxes skip past it to the nearest
+/// containment box or the viewport.
 struct CbFrame {
     x: f32,
     y: f32,
     w: f32,
     deferred: Vec<Deferred>,
+    /// This frame captures `position: fixed` descendants
+    /// (root viewport frame, or a layout/paint containment
+    /// box).
+    fixed_cb: bool,
+    /// The root frame: fixed boxes resolve against the
+    /// viewport, not the frame's own origin/size.
+    is_viewport: bool,
 }
 
 struct Ctx<'a> {
@@ -5675,6 +5926,8 @@ pub fn layout_document_viewport_with_scroll(
             y: 0.0,
             w: width,
             deferred: Vec::new(),
+            fixed_cb: true,
+            is_viewport: true,
         }],
         z_stack: vec![0],
         viewport_w: width,
@@ -5696,7 +5949,6 @@ pub fn layout_document_viewport_with_scroll(
         _ => (vec![body], root_style.clone()),
     };
     let body_style = computed_style(doc, &path, &parent_style);
-    let background = body_style.background.or(parent_style.background);
     // Root overflow propagation (CSS Overflow 3 section
     // 3.3): html's values go to the viewport, unless html is
     // visible in both axes and a body child exists, in which
@@ -5707,7 +5959,12 @@ pub fn layout_document_viewport_with_scroll(
     // and `html { overflow: hidden } body { overflow: auto }`
     // leaves body scrolling as an ordinary box inside a
     // locked viewport. A display:none root propagates
-    // nothing; a display:none body never propagates.
+    // nothing; a display:none body never propagates. Any
+    // active `contain` on html or body disables the body
+    // deferral (CSS Containment): the viewport then takes
+    // html's values (visible reads as auto) and body keeps
+    // its own overflow as an ordinary box; html's own
+    // propagation is unaffected.
     let root_overflow = {
         let html_el = html.filter(|html| !std::ptr::eq(*html, body));
         let root_values = match html_el {
@@ -5722,13 +5979,26 @@ pub fn layout_document_viewport_with_scroll(
         } else {
             None
         };
+        let body_propagation_disabled = html_el.is_some()
+            && (parent_style.active_contain().any() || body_style.active_contain().any());
         if html_el.is_some() && parent_style.display == Display::None {
-            propagate_root_overflow(None, None)
+            propagate_root_overflow(None, None, false)
         } else if html_el.is_none() {
-            propagate_root_overflow(root_values, None)
+            propagate_root_overflow(root_values, None, false)
         } else {
-            propagate_root_overflow(root_values, body_values)
+            propagate_root_overflow(root_values, body_values, body_propagation_disabled)
         }
+    };
+    // Canvas background (CSS Backgrounds 3 section 2.11.2):
+    // html's background paints the canvas; body's propagates
+    // only when html has none -- and not at all when
+    // containment disabled body propagation, in which case
+    // the body background paints just the body box (its fill
+    // is emitted by layout as usual).
+    let background = if root_overflow.body_propagation_disabled {
+        parent_style.background
+    } else {
+        parent_style.background.or(body_style.background)
     };
     match root_overflow.source {
         ViewportOverflowSource::Body => {
@@ -5933,7 +6203,15 @@ impl Ctx<'_> {
     /// z-index (auto/0 in the positioned layer, negative
     /// behind in-flow content).
     fn stacking_delta(style: &ComputedStyle) -> i32 {
-        if style.position != Position::Static {
+        if style.contain.layout_or_paint() && style.z_index.is_none() {
+            // Layout/paint containment creates a stacking
+            // context at stack level 0: it layers with
+            // positioned z-auto boxes even when static or
+            // floated, and its descendants' z-indexes compete
+            // only inside it (the additive key approximates
+            // that scoping, as for positioned boxes).
+            3
+        } else if style.position != Position::Static {
             match style.z_index {
                 None | Some(0) => 3,
                 Some(z) if z > 0 => 3 + z.min(900),
@@ -5983,8 +6261,9 @@ impl Ctx<'_> {
     }
 
     /// Queue an abspos/fixed element on its containing block:
-    /// nearest positioned ancestor's frame, or the root frame
-    /// for fixed (viewport) and root-level abspos.
+    /// nearest positioned (or layout/paint containment)
+    /// ancestor's frame for abspos; for fixed, the nearest
+    /// containment frame, else the root frame (viewport).
     fn defer(
         &mut self,
         el: &Element,
@@ -6010,7 +6289,16 @@ impl Ctx<'_> {
             static_w,
         };
         if style.position == Position::Fixed {
-            self.cb_stack[0].deferred.push(deferred);
+            // Nearest fixed containing block: a layout/paint
+            // containment ancestor captures fixed descendants;
+            // positioned ancestors alone do not.
+            let frame = self
+                .cb_stack
+                .iter_mut()
+                .rev()
+                .find(|f| f.fixed_cb)
+                .expect("root frame is a fixed containing block");
+            frame.deferred.push(deferred);
         } else if let Some(frame) = self.cb_stack.last_mut() {
             frame.deferred.push(deferred);
         }
@@ -6038,12 +6326,17 @@ impl Ctx<'_> {
             if style.display == Display::None {
                 continue;
             }
-            let (cb_x, cb_y, cb_w) = if style.position == Position::Fixed {
+            // Fixed boxes resolve against the viewport only
+            // when no containment ancestor captured them (the
+            // root frame); a containment frame's padding box
+            // is their containing block, exactly like abspos.
+            let viewport_fixed = style.position == Position::Fixed && frame.is_viewport;
+            let (cb_x, cb_y, cb_w) = if viewport_fixed {
                 (0.0, 0.0, self.viewport_w)
             } else {
                 (frame.x, frame.y, frame.w)
             };
-            let cb_h = if style.position == Position::Fixed {
+            let cb_h = if viewport_fixed {
                 self.viewport_h
             } else {
                 cb_h
@@ -6355,15 +6648,20 @@ impl Ctx<'_> {
         let clip_start = self.marks();
         let anchors_start = self.anchors.len();
         // Positioned boxes are containing blocks for abspos
-        // descendants (padding box). The frame collects them
-        // until this box's height is final.
-        let pushed_cb = style.position != Position::Static;
+        // descendants (padding box); layout/paint containment
+        // boxes are containing blocks for abspos *and* fixed
+        // descendants. The frame collects them until this
+        // box's height is final, so contained abspos/fixed
+        // paint lands inside this box's clip slice below.
+        let pushed_cb = style.position != Position::Static || style.contain.layout_or_paint();
         if pushed_cb {
             self.cb_stack.push(CbFrame {
                 x: box_x + style.border_width,
                 y: box_y + style.border_width,
                 w: (box_w - style.border_width * 2.0).max(0.0),
                 deferred: Vec::new(),
+                fixed_cb: style.contain.layout_or_paint(),
+                is_viewport: false,
             });
         }
         let floats_before = self.floats.len();
@@ -6439,24 +6737,45 @@ impl Ctx<'_> {
         // extent when this box is overflow:auto/scroll with a
         // fixed height.
         let natural_content_h = content_h;
-        let content_h = forced_h
-            .or(style.height)
-            .map(|h| h.max(content_h.min(h)))
-            .unwrap_or(content_h);
+        // Size containment: the used height is determined as
+        // if the box were empty (children still lay out and
+        // may overflow/paint, or clip under paint
+        // containment); `contain-intrinsic-height` stands in
+        // as the placeholder. An explicit/forced height (flex
+        // or grid stretch, abspos stretch) is a definite size
+        // and wins, as does min-height below. Internal table
+        // boxes are exempt in the spec; this engine's table
+        // box is the <table> element itself, so it is exempt
+        // here too. Inline-size containment leaves the block
+        // axis content-sized.
+        let size_contained = style.contain.size && el.tag != "table";
+        let content_h = if size_contained && forced_h.is_none() && style.height.is_none() {
+            style.contain_intrinsic_h.unwrap_or(0.0)
+        } else {
+            forced_h
+                .or(style.height)
+                .map(|h| h.max(content_h.min(h)))
+                .unwrap_or(content_h)
+        };
         let content_h = match style.min_height {
             Some(min_h) => content_h.max(min_h),
             None => content_h,
         };
         // Block formatting contexts contain their floats:
         // overflow != visible, floats themselves, abspos boxes,
-        // flex/grid containers. Other blocks let floats
-        // overflow into following content, per CSS.
+        // flex/grid containers, and layout/paint containment
+        // (an independent formatting context). Other blocks
+        // let floats overflow into following content, per CSS.
         let is_bfc = style.overflow_bfc
+            || style.contain.layout_or_paint()
             || style.display == Display::InlineBlock
             || style.float != FloatSide::None
             || matches!(style.position, Position::Absolute | Position::Fixed)
             || matches!(style.display, Display::Flex | Display::Grid);
-        let content_h = if is_bfc && forced_h.is_none() && style.height.is_none() {
+        // A size-contained box does not grow to contain its
+        // floats either: its height was fixed as if empty.
+        let content_h = if is_bfc && forced_h.is_none() && style.height.is_none() && !size_contained
+        {
             let float_bottom = self.floats[floats_before..]
                 .iter()
                 .map(|f| f.y + f.h - content_y)
@@ -6772,13 +7091,17 @@ impl Ctx<'_> {
                             None
                         };
                         // A BFC block narrows beside floats
-                        // instead of sliding under them.
-                        let (bx, bw) = if child_style.overflow_bfc {
-                            let (li, ri) = self.float_intrusions(x, cursor, w, 1.0);
-                            (x + li, (w - li - ri).max(40.0))
-                        } else {
-                            (x, w)
-                        };
+                        // instead of sliding under them; a
+                        // layout/paint containment box (an
+                        // independent formatting context) does
+                        // the same.
+                        let (bx, bw) =
+                            if child_style.overflow_bfc || child_style.contain.layout_or_paint() {
+                                let (li, ri) = self.float_intrusions(x, cursor, w, 1.0);
+                                (x + li, (w - li - ri).max(40.0))
+                            } else {
+                                (x, w)
+                            };
                         let marks = self.marks();
                         let natural_y = cursor;
                         let h = self.layout_block(
@@ -7028,8 +7351,14 @@ impl Ctx<'_> {
         box_h: f32,
     ) {
         let (eff_x, eff_y) = effective_overflow(style.overflow_x, style.overflow_y);
-        let clip_x = eff_x != Overflow::Visible;
-        let clip_y = eff_y != Overflow::Visible;
+        // Paint containment clips contents (ink and scrollable
+        // overflow alike) to the padding box, corner clipping
+        // included: exactly `overflow: visible` computing to
+        // `clip` on both axes at used-value time, while
+        // hidden/auto/scroll keep their own mechanism (the
+        // scroll box recorded by the caller is untouched).
+        let clip_x = eff_x != Overflow::Visible || style.contain.paint;
+        let clip_y = eff_y != Overflow::Visible || style.contain.paint;
         if !clip_x && !clip_y {
             return;
         }
@@ -7118,6 +7447,22 @@ impl Ctx<'_> {
         }
         if let Some(pct) = style.width_pct {
             return avail * pct / 100.0;
+        }
+        // Size/inline-size containment: intrinsic inline size
+        // is determined as if the element had no content
+        // (replaced elements count as 0x0 with no ratio), so
+        // shrink-to-fit, float, abspos, flex/grid track and
+        // inline-block sizing see only padding, border,
+        // min-width and the contain-intrinsic placeholder.
+        // No effect on non-atomic inline boxes or tables.
+        let active = style.active_contain();
+        if (active.size || active.inline_size) && el.tag != "table" {
+            let placeholder = style
+                .contain_intrinsic_w
+                .unwrap_or(0.0)
+                .max(style.min_width.unwrap_or(0.0));
+            return (placeholder + style.padding[1] + style.padding[3] + style.border_width * 2.0)
+                .clamp(24.0, avail.max(24.0));
         }
         if el.tag == "img" {
             return self.image_atomic(el, &style).w.min(avail.max(24.0));
@@ -12310,7 +12655,8 @@ mod tests {
             ),
         ];
         for (root, body, viewport, source, root_used, body_used) in cases {
-            let got = propagate_root_overflow(*root, *body);
+            let got = propagate_root_overflow(*root, *body, false);
+            assert!(!got.body_propagation_disabled);
             assert_eq!(
                 (got.viewport_x, got.viewport_y),
                 *viewport,
@@ -12450,6 +12796,332 @@ mod tests {
             ViewportOverflowSource::Root
         );
         assert_eq!(layout.viewport_overflow_y, Overflow::Auto);
+    }
+
+    #[test]
+    fn contain_parsing_grammar_and_cascade() {
+        let parse = Containment::parse;
+        assert_eq!(parse("none"), Some(Containment::NONE));
+        assert_eq!(parse("initial"), Some(Containment::NONE));
+        assert_eq!(parse("unset"), Some(Containment::NONE));
+        let strict = parse("strict").unwrap();
+        assert!(strict.size && strict.layout && strict.style && strict.paint);
+        assert!(!strict.inline_size);
+        let content = parse("content").unwrap();
+        assert!(!content.size && content.layout && content.style && content.paint);
+        let combo = parse("Paint  layout").unwrap();
+        assert!(combo.paint && combo.layout && !combo.size && !combo.style);
+        assert!(parse("inline-size").unwrap().inline_size);
+        // Invalid declarations: unknown, duplicate, size with
+        // inline-size, shorthand combined with anything, empty.
+        for bad in [
+            "",
+            "bogus",
+            "layout layout",
+            "size inline-size",
+            "none layout",
+            "strict paint",
+            "content size",
+            "inherit",
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?} must reject");
+        }
+        // Cascade: a later invalid declaration drops whole and
+        // the earlier value stands; a later valid one wins.
+        let mut style = ComputedStyle::default();
+        apply_declarations(&mut style, &parse_declarations("contain: layout paint"));
+        assert!(style.contain.layout && style.contain.paint);
+        apply_declarations(&mut style, &parse_declarations("contain: bogus"));
+        assert!(
+            style.contain.layout && style.contain.paint,
+            "invalid dropped"
+        );
+        apply_declarations(&mut style, &parse_declarations("contain: none"));
+        assert_eq!(style.contain, Containment::NONE);
+        // Not inherited: a child of a contained parent computes
+        // to none.
+        let doc = parse_html(
+            "<html><head><style>.c{contain:strict}</style></head>\
+             <body><div class=\"c\"><p id=\"kid\">x</p></div></body></html>",
+            "https://example.com/",
+        );
+        let body = doc.body();
+        let div = body
+            .children
+            .iter()
+            .find_map(|n| match n {
+                Node::Element(e) if e.tag == "div" => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        let kid = div
+            .children
+            .iter()
+            .find_map(|n| match n {
+                Node::Element(e) => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        let html = doc.root.find_first("html").unwrap();
+        let parent = computed_style(&doc, &[html, body, div], &ComputedStyle::default());
+        assert!(parent.contain.size && parent.contain.paint);
+        let kid_style = computed_style(&doc, &[html, body, div, kid], &parent);
+        assert_eq!(
+            kid_style.contain,
+            Containment::NONE,
+            "contain not inherited"
+        );
+        // @supports knows the property now.
+        assert!(supports_condition("(contain: layout)"));
+        assert!(supports_condition("(contain-intrinsic-size: 10px)"));
+    }
+
+    #[test]
+    fn contain_paint_clips_to_padding_box_without_scroller() {
+        // Paint containment: oversized kid clipped to the
+        // padding box (border excluded), no scroll box, and
+        // the clipped overflow does not extend the page.
+        let html = "<html><head><style>body{margin:0}\
+            .box{contain:paint;width:200px;height:100px;padding:10px;\
+            border:5px solid black;background:yellow}\
+            .kid{width:400px;height:300px;background:red}\
+            </style></head><body><div class=\"box\"><div class=\"kid\"></div></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert!(layout.scroll_boxes.is_empty(), "paint invents no scroller");
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(255, 0, 0)),
+            Some(ClipRect::new(5.0, 5.0, 220.0, 120.0)),
+            "clipped to padding box"
+        );
+        assert!(layout.height <= 130.0, "height {}", layout.height);
+        assert!(layout.width <= 900.0);
+        // Paint + overflow:auto keeps the scroll mechanism:
+        // a real scroll box with a working offset, still
+        // clipped to the same padding box.
+        let html = "<html><head><style>body{margin:0}\
+            .box{contain:paint;overflow:auto;width:200px;height:100px;background:yellow}\
+            .kid{width:400px;height:300px;background:red}\
+            </style></head><body><div class=\"box\"><div class=\"kid\"></div></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 1, "overflow auto still scrolls");
+        let b = &layout.scroll_boxes[0];
+        assert_eq!((b.max_x(), b.max_y()), (200.0, 200.0));
+        let mut state = ScrollState::new();
+        state.set(&b.key, 50.0, 60.0);
+        let layout = laid_out_vp(html, 900.0, 800.0, &state);
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).0, -50.0);
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(255, 0, 0)),
+            Some(ClipRect::new(0.0, 0.0, 200.0, 100.0))
+        );
+        // Plain inline box: paint containment has no effect
+        // (non-atomic inline-level), words flow unclipped.
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .plain{contain:paint;color:purple;font-weight:bold}\
+            </style></head><body><p>Before <span class=\"plain\">inside words here</span> after</p></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(
+            text_clip(&layout, "inside"),
+            None,
+            "inline paint contain is a no-op"
+        );
+    }
+
+    #[test]
+    fn contain_layout_floats_abspos_fixed_and_stacking() {
+        // Layout containment: independent formatting context
+        // (float contained, following text below it), abspos
+        // and fixed descendants anchor to the box, and the box
+        // is a stacking context (layers above a later static
+        // sibling it overlaps).
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .box{contain:layout;width:300px;background:yellow;margin:20px 0 0 40px}\
+            .f{float:left;width:80px;height:90px;background:blue}\
+            .badge{position:absolute;right:0;bottom:0;width:50px;height:20px;background:red}\
+            .chip{position:fixed;right:0;top:0;width:60px;height:20px;background:purple}\
+            .after{height:30px;background:green;margin-top:-10px}\
+            </style></head><body><div class=\"box\"><div class=\"f\"></div><p>Inside</p>\
+            <div class=\"badge\"></div><div class=\"chip\"></div></div>\
+            <div class=\"after\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        let (bx, by, bw, bh, bz) = fill_paint(&layout, CssColor::rgb(255, 255, 0));
+        assert_eq!((bx, by, bw), (40.0, 20.0, 300.0));
+        assert!(bh >= 90.0, "box contains its float: h={bh}");
+        // Abspos badge: bottom-right of the containment box.
+        let (rx, ry, rw, rh, _) = fill_paint(&layout, CssColor::rgb(255, 0, 0));
+        assert_eq!(
+            (rx + rw, ry + rh),
+            (bx + bw, by + bh),
+            "badge anchored to box"
+        );
+        // Fixed chip: top-right of the box, NOT the viewport.
+        let (px, py, pw, _, _) = fill_paint(&layout, CssColor::rgb(128, 0, 128));
+        assert_eq!(
+            (px + pw, py),
+            (bx + bw, by),
+            "fixed captured by containment"
+        );
+        // Following block starts below the contained float
+        // (minus its own negative margin), not beside it.
+        let (_, gy, _, _, gz) = fill_paint(&layout, CssColor::rgb(0, 128, 0));
+        assert!(gy >= by + 80.0, "after below float: {gy} vs box {by}+{bh}");
+        // Stacking context: contained box layers above the
+        // later static sibling.
+        assert!(bz > gz, "contained z {bz} above sibling z {gz}");
+        // Without containment the fixed chip goes to the
+        // viewport corner and the float escapes the box.
+        let plain = html.replace("contain:layout;", "");
+        let layout = laid_out_vp(&plain, 900.0, 800.0, &ScrollState::default());
+        let (px, py, pw, _, _) = fill_paint(&layout, CssColor::rgb(128, 0, 128));
+        assert_eq!(
+            (px + pw, py),
+            (900.0, 0.0),
+            "fixed at viewport without contain"
+        );
+        let (_, _, _, bh, _) = fill_paint(&layout, CssColor::rgb(255, 255, 0));
+        assert!(bh < 90.0, "float escapes uncontained box: h={bh}");
+    }
+
+    #[test]
+    fn contain_size_and_inline_size_sizing() {
+        // Size containment: auto height as if empty, children
+        // still paint (overflow visible) but do not size the
+        // box; following content starts right below the
+        // collapsed box.
+        let html = "<html><head><style>body{margin:0}\
+            .box{contain:size;background:yellow;padding:10px}\
+            .kid{height:200px;background:red}\
+            .after{height:30px;background:green}\
+            </style></head><body><div class=\"box\"><div class=\"kid\"></div></div>\
+            <div class=\"after\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        let (_, _, _, bh, _) = fill_paint(&layout, CssColor::rgb(255, 255, 0));
+        assert_eq!(bh, 20.0, "padding only: sized as if empty");
+        let (_, gy, _, _, _) = fill_paint(&layout, CssColor::rgb(0, 128, 0));
+        assert_eq!(gy, 20.0, "after follows collapsed box");
+        // contain-intrinsic-size placeholder stands in.
+        let html = html.replace(
+            "contain:size;",
+            "contain:size;contain-intrinsic-size:150px 70px;",
+        );
+        let layout = laid_out_vp(&html, 900.0, 800.0, &ScrollState::default());
+        let (_, _, _, bh, _) = fill_paint(&layout, CssColor::rgb(255, 255, 0));
+        assert_eq!(bh, 90.0, "70 placeholder + 20 padding");
+        // Explicit height wins over size containment.
+        let html = html.replace("padding:10px", "padding:10px;height:120px");
+        let layout = laid_out_vp(&html, 900.0, 800.0, &ScrollState::default());
+        let (_, _, _, bh, _) = fill_paint(&layout, CssColor::rgb(255, 255, 0));
+        assert_eq!(bh, 140.0, "explicit height + padding");
+        // Inline-size: shrink-to-fit width as if empty (float),
+        // block axis still content-sized.
+        let html = "<html><head><style>body{margin:0}\
+            .f{float:left;contain:inline-size;background:yellow;padding:10px}\
+            .kid{width:300px;height:80px;background:red}\
+            </style></head><body><div class=\"f\"><div class=\"kid\"></div></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        let (_, _, bw, bh, _) = fill_paint(&layout, CssColor::rgb(255, 255, 0));
+        assert!(bw <= 60.0, "inline size as if empty: w={bw}");
+        assert_eq!(bh, 100.0, "height still from content");
+        // Strict combines both: collapsed and clipped.
+        let html = "<html><head><style>body{margin:0}\
+            .box{contain:strict;background:yellow}\
+            .kid{width:400px;height:200px;background:red}\
+            .after{height:30px;background:green}\
+            </style></head><body><div class=\"box\"><div class=\"kid\"></div></div>\
+            <div class=\"after\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        let (_, gy, _, _, _) = fill_paint(&layout, CssColor::rgb(0, 128, 0));
+        assert_eq!(gy, 0.0, "strict box collapses to zero height");
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("strict clips");
+        assert_eq!(clip.h, 0.0, "kid clipped to collapsed box");
+        assert!(layout.height <= 30.0, "height {}", layout.height);
+    }
+
+    #[test]
+    fn contain_on_html_or_body_disables_body_propagation() {
+        // Pure function: disabled propagation means a visible
+        // root no longer defers to the body.
+        let got = propagate_root_overflow(
+            Some((Overflow::Visible, Overflow::Visible)),
+            Some((Overflow::Hidden, Overflow::Hidden)),
+            true,
+        );
+        assert_eq!(
+            (got.viewport_x, got.viewport_y),
+            (Overflow::Auto, Overflow::Auto),
+            "viewport takes root visible as auto"
+        );
+        assert_eq!(got.source, ViewportOverflowSource::Root);
+        assert_eq!(got.body_used, (Overflow::Hidden, Overflow::Hidden));
+        assert!(got.body_propagation_disabled);
+        // Root's own propagation is unaffected by containment.
+        let got = propagate_root_overflow(
+            Some((Overflow::Hidden, Overflow::Visible)),
+            Some((Overflow::Auto, Overflow::Auto)),
+            true,
+        );
+        assert_eq!(
+            (got.viewport_x, got.viewport_y),
+            (Overflow::Hidden, Overflow::Auto)
+        );
+        assert_eq!(got.source, ViewportOverflowSource::Root);
+        // End to end: body contain + overflow:hidden no longer
+        // locks page scroll; the body box clips/scrolls as an
+        // ordinary box (fixed height here) and the viewport
+        // stays auto. Background does not propagate either.
+        let html = "<html><head><style>\
+            body{margin:0;contain:layout;overflow:hidden;height:300px;background:red}\
+            .kid{width:200px;height:2000px;background:blue}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(
+            (layout.viewport_overflow_x, layout.viewport_overflow_y),
+            (Overflow::Auto, Overflow::Auto),
+            "no viewport lock"
+        );
+        assert_eq!(
+            layout.viewport_overflow_source,
+            ViewportOverflowSource::Root
+        );
+        assert_eq!(layout.background, None, "body background not propagated");
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(0, 0, 255)),
+            Some(ClipRect::new(0.0, 0.0, 900.0, 300.0)),
+            "body box clips its own overflow"
+        );
+        assert!(layout.height <= 300.0, "height {}", layout.height);
+        // Containment on html disables body propagation too.
+        let html = "<html><head><style>html{contain:style}\
+            body{margin:0;overflow:hidden;height:300px}\
+            .kid{width:200px;height:2000px;background:blue}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(layout.viewport_overflow_y, Overflow::Auto);
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(0, 0, 255)),
+            Some(ClipRect::new(0.0, 0.0, 900.0, 300.0))
+        );
+        // But html's own overflow still propagates even with
+        // containment on body.
+        let html = "<html><head><style>html{overflow:hidden}\
+            body{margin:0;contain:paint}\
+            .kid{width:200px;height:2000px;background:blue}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(layout.viewport_overflow_y, Overflow::Hidden);
+        assert_eq!(layout.max_scroll_y(800.0), 0.0, "root lock stands");
+        // Sanity: without containment the same body hidden
+        // still propagates and locks (existing behavior).
+        let html = "<html><head><style>body{margin:0;overflow:hidden;background:red}\
+            .kid{width:200px;height:2000px;background:blue}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        assert_eq!(
+            layout.viewport_overflow_source,
+            ViewportOverflowSource::Body
+        );
+        assert_eq!(layout.viewport_overflow_y, Overflow::Hidden);
+        assert_eq!(layout.background, Some(CssColor::rgb(255, 0, 0)));
     }
 
     #[test]

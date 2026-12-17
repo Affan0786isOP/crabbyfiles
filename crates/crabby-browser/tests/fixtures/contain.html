@@ -1,0 +1,88 @@
+<!doctype html>
+<html><head><title>CSS Containment Lab</title><style>
+/* body carries contain:layout, so its overflow-x:hidden does
+   NOT propagate to the viewport: the viewport stays auto and
+   the body box itself clips the wide banner below. Without
+   containment the hidden would lock page sideways scroll. */
+body { background:#f7f3ec; color:#223; margin:0; font-size:15px;
+  contain:layout; overflow-x:hidden; }
+.wrap { max-width:1060px; margin:0 auto; padding:8px 24px; }
+h1 { font-size:23px; color:#122238; margin:0 0 2px 0; }
+.lede { color:#556; margin:0 0 8px 0; }
+.widebanner { width:1600px; height:24px; background:#c0392b; color:white;
+  font-weight:bold; padding:4px 12px; margin:0 0 10px 0; }
+.cards { display:flex; gap:12px; margin:0 0 10px 0; }
+.card { flex:1; background:white; border:1px solid #d8d2c4; padding:8px 14px; }
+.card h2 { font-size:16px; margin:0 0 4px 0; color:#122238; }
+.card p { margin:0 0 6px 0; color:#445; }
+.box { width:292px; height:62px; background:#fdf6e9;
+  border:1px solid #e3d5b8; padding:6px; margin:0 0 6px 0; }
+.paint { contain:paint; }
+.content { contain:content; }
+.layout { contain:layout; height:auto; }
+.stripe { width:340px; height:20px; margin:0 0 5px 0; padding:4px 10px;
+  color:white; font-weight:bold; }
+.s1 { background:#2e9e5b; } .s2 { background:#3a6ea5; }
+.s3 { background:#f06423; } .s4 { background:#7a4fa3; }
+.floatkid { float:left; width:74px; height:56px; background:#3a6ea5;
+  color:white; font-weight:bold; padding:4px 6px; margin:0 8px 4px 0; }
+.badge { position:absolute; right:6px; bottom:6px; background:#c0392b;
+  color:white; font-weight:bold; padding:2px 8px; }
+.fixedchip { position:fixed; right:6px; top:6px; background:#7a4fa3;
+  color:white; font-weight:bold; padding:2px 8px; }
+.strict { contain:strict; width:292px; height:46px; background:#e7f4ec;
+  border:1px solid #b9dcc6; padding:6px; margin:0 0 6px 0; }
+.placeholder { contain:size; contain-intrinsic-size:292px 30px;
+  background:#fdf6e9; border:1px dashed #c9a86a; padding:6px; margin:0 0 6px 0; }
+.scroller { contain:paint; overflow:auto; }
+.note { background:#e7f4ec; border:1px solid #b9dcc6; padding:8px 14px;
+  color:#1d4d33; margin:0; }
+@media (prefers-color-scheme: dark) {
+  body { background:#101826; color:#dbe4f0; }
+  h1 { color:#f2f6fc; }
+  .lede { color:#9fb0c4; }
+  .card { background:#1a2638; border-color:#2c3d57; }
+  .card h2 { color:#f2f6fc; }
+  .card p { color:#b8c6da; }
+  .box, .placeholder { background:#141f30; border-color:#2c3d57; }
+  .strict { background:#14301f; border-color:#245c3a; }
+  .note { background:#14301f; border-color:#245c3a; color:#bfe6cf; }
+}
+</style></head><body><div class="wrap">
+<h1>CSS containment: contain</h1>
+<p class="lede">body has contain:layout, so its overflow-x:hidden stays on the
+body box instead of propagating to the viewport - the wide banner is clipped
+by the body itself and the viewport keeps its normal auto overflow.</p>
+<div class="widebanner">Wide banner, 1600px: clipped by the contained body box, not by a propagated viewport lock</div>
+<div class="cards">
+  <div class="card"><h2>contain: paint</h2>
+    <p>Descendants clip to the padding box; no scrollbar is invented.</p>
+    <div class="box paint"><div class="stripe s1">Stripe one, wide</div><div class="stripe s2">Stripe two</div><div class="stripe s3">Stripe three</div><div class="stripe s4">Stripe four, cut</div></div>
+    <p>Overflow visible behaves as clip on both axes.</p></div>
+  <div class="card"><h2>contain: layout</h2>
+    <p>Independent formatting context: the float is contained, and
+    absolute/fixed descendants anchor to this box, not the viewport.</p>
+    <div class="box layout"><div class="floatkid">Float</div>
+    Beside float.
+    <span class="badge">abs badge</span><span class="fixedchip">fixed chip</span></div>
+    <p>Following text starts below the float, inside the card.</p></div>
+  <div class="card"><h2>contain: content</h2>
+    <p>Layout + paint + style: the safe widget default.</p>
+    <div class="box content"><div class="stripe s2">Wide stripe one</div><div class="stripe s3">Wide stripe two</div><div class="stripe s4">Wide stripe three</div><div class="stripe s1">Wide stripe four, cut</div></div>
+    <p>Clipped like paint, sized by content unlike strict.</p></div>
+</div>
+<div class="cards">
+  <div class="card"><h2>contain: strict</h2>
+    <p>Size + layout + paint + style at an explicit size.</p>
+    <div class="strict"><div class="stripe s3">Oversized kid, clipped</div><div class="stripe s4">Second kid, cut</div></div>
+    <p>Content never changes the box size.</p></div>
+  <div class="card"><h2>Size placeholder</h2>
+    <p>contain:size with contain-intrinsic-size stands in for content.</p>
+    <div class="placeholder">Placeholder box: 292 by 30 plus padding.</div>
+    <p>Sized as if empty, then laid out in place.</p></div>
+  <div class="card"><h2>Paint + overflow auto</h2>
+    <p>Paint containment keeps the scroll mechanism overflow asks for.</p>
+    <div class="box scroller"><div class="stripe s1">Line 01 - top</div><div class="stripe s2">Line 02</div><div class="stripe s3">Line 03</div><div class="stripe s4">Line 04</div><div class="stripe s1">Line 05 - in view</div><div class="stripe s2">Line 06</div><div class="stripe s3">Line 07</div><div class="stripe s4">Line 08 - bottom</div></div>
+    <p>Scrolled partway; both bars show.</p></div>
+</div>
+</div></body></html>
