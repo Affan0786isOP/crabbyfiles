@@ -536,8 +536,8 @@ impl App {
         let pasta = CountdownTimer::new(3, "Pasta", 600_000);
         let mut intervals = CountdownTimer::new(8, "Intervals", 60_000);
         intervals.set_cycles_total(4);
-        intervals.cycles_done = 1;
         intervals.start(now_ms - 20_000);
+        intervals.cycles_done = 1; // second cycle running
         self.timers = vec![focus, tea, pasta, intervals];
         // Alarms.
         let mut wake = Alarm::new(4, "Wake up", 7, 30);
@@ -1862,7 +1862,7 @@ fn draw_clock_tab(
     let left_w = (w * 0.38).min(460.0);
     let card_r = Rect::new(x, y, left_w, h);
     chrome::card(p, card_r, pal, glass);
-    let radius = (left_w / 2.0 - 34.0).min(h * 0.34);
+    let radius = (left_w / 2.0 - 34.0).min(h * 0.295);
     analog_clock(
         text,
         p,
@@ -1879,7 +1879,7 @@ fn draw_clock_tab(
         p,
         &digital,
         x + left_w / 2.0,
-        y + radius * 2.0 + 84.0,
+        y + radius * 2.0 + 76.0,
         42.0,
         pal.ink,
         true,
@@ -1888,7 +1888,7 @@ fn draw_clock_tab(
         p,
         &app.locale.format_date_long(&local),
         x + left_w / 2.0,
-        y + radius * 2.0 + 114.0,
+        y + radius * 2.0 + 104.0,
         15.0,
         pal.muted,
         false,
@@ -1902,7 +1902,7 @@ fn draw_clock_tab(
         p,
         &offset_note,
         x + left_w / 2.0,
-        y + radius * 2.0 + 138.0,
+        y + radius * 2.0 + 126.0,
         12.5,
         pal.faint,
         false,
@@ -1924,7 +1924,7 @@ fn draw_clock_tab(
                 left_w - 28.0,
             ),
             x + left_w / 2.0,
-            y + radius * 2.0 + 164.0,
+            y + radius * 2.0 + 148.0,
             12.5,
             CRAB,
             true,
@@ -1934,7 +1934,7 @@ fn draw_clock_tab(
     // transition + today's 9-17 business overlap with local.
     {
         let city = &WORLD_CITIES[app.selected_city.min(WORLD_CITIES.len() - 1)];
-        let dy = y + radius * 2.0 + 180.0;
+        let dy = y + radius * 2.0 + 166.0;
         if dy + 24.0 < y + h - 54.0 {
             let dst_line = match next_transition(city, now) {
                 Some((when, to_dst)) => {
@@ -1981,7 +1981,7 @@ fn draw_clock_tab(
                 p,
                 &text.fit(&overlap_line, 12.0, left_w - 28.0),
                 x + left_w / 2.0,
-                dy + 22.0,
+                dy + 20.0,
                 12.0,
                 pal.muted,
                 false,
@@ -2012,12 +2012,12 @@ fn draw_clock_tab(
                     format!("{}: polar night (sun down all day)", city.name)
                 }
             };
-            if dy + 46.0 < y + h - 54.0 {
+            if dy + 40.0 < y + h - 56.0 {
                 text.draw_center(
                     p,
                     &text.fit(&sun_line, 12.0, left_w - 28.0),
                     x + left_w / 2.0,
-                    dy + 44.0,
+                    dy + 40.0,
                     12.0,
                     pal.muted,
                     false,
@@ -2242,15 +2242,15 @@ fn draw_clock_tab(
         };
         text.draw(
             p,
-            &text.fit(&label, 12.5, ww - 190.0),
+            &text.fit(&label, 12.5, ww - 218.0),
             wx + 4.0,
             fy + 22.0,
             12.5,
             pal.muted,
         );
         if pages > 1 {
-            let prev_r = Rect::new(x + w - 176.0, fy, 84.0, 34.0);
-            let next_r = Rect::new(x + w - 84.0, fy, 84.0, 34.0);
+            let prev_r = Rect::new(x + w - 204.0, fy, 98.0, 34.0);
+            let next_r = Rect::new(x + w - 98.0, fy, 98.0, 34.0);
             chrome::button(
                 text,
                 p,

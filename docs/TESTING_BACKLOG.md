@@ -240,12 +240,15 @@ app, the testing still owed before the app can be called done.
 
 ### Clock (Remy)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (whole-app run
+      remy/clock-whole: 74 lib + 17 bin tests, fmt clean,
+      Light/Dark/Glass trios visually verified, gallery
+      recount exact at 1687)
 - [ ] DST rules (incl. Egypt/Cairo) against system tzdata across
       transition boundaries; focus/timer survival across restart
       and system sleep
 - [ ] Notification delivery on real Windows/Mac/Linux
-- [ ] Whole-app run (remy/clock-whole) owed at end gate: expanded
+- [x] Whole-app run (remy/clock-whole) owed at end gate: expanded
       world catalogue + Israel DST + solar sunrise/sunset vs
       known almanac values; accent/alias city search; i18n
       strings (en/es/de/fr/pt) + locale date/hour defaults;
