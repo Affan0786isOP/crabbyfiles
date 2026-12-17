@@ -49,8 +49,14 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   tabular output; short lines extract as empty rows so the
   rectangle's line count and alignment survive, and the status
   bar reports the block's lines × columns on release and on
-  copy. Double-click selects a word/path/flag, Ctrl+Shift+C
-  copies to the OS clipboard, Ctrl+Shift+V pastes.
+  copy. Double-click selects a word/path/flag (POSIX and
+  Windows paths, `user@host:path`, `--flag=value`, `$HOME/bin`;
+  trailing sentence `.`/`:` trimmed), Ctrl+Shift+C copies to
+  the OS clipboard, Ctrl+Shift+V pastes. Copy extraction is
+  bounded (lines/columns/bytes caps far above grid size) so
+  hostile coordinates cannot allocate without limit, and a
+  paste warning fires for any newline that would submit a
+  non-blank line, including a single trailing one.
   **Bracketed paste** (DECSET/DECRST 2004, tracked per pane by
   the VT grid): when the foreground program enabled it, the
   paste is wrapped in `ESC[200~` … `ESC[201~` so it is inserted
