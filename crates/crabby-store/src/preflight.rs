@@ -240,6 +240,7 @@ mod tests {
             release_notes: String::new(),
             deltas: vec![],
             security_floor: None,
+            revoked: Vec::new(),
         }
     }
 

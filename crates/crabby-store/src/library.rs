@@ -785,6 +785,7 @@ mod tests {
             release_notes: String::new(),
             deltas: Vec::new(),
             security_floor: None,
+            revoked: Vec::new(),
         }
     }
 

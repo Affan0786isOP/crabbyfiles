@@ -75,6 +75,19 @@ temp directories:
   the OS allows (manifest-only `stored=0` where it refuses, e.g.
   Windows without symlink privilege); non-UTF-8 targets and
   special files (FIFO/socket/device) are skipped and counted.
+  Hard links are preserved as one inode, not two copies: paths
+  sharing an inode (Unix device+inode, link count > 1) record
+  the first sorted path as primary and a `hardlink` record on
+  each secondary (which still carries its own size/hash/chunks,
+  so it verifies and restores alone); restore lands a secondary
+  as a staged hard link to the hash-verified restored primary,
+  re-links an identical-but-separate existing secondary as a
+  metadata-only action on Unix, and falls back to a verified
+  byte copy when the primary is not restored or sits on another
+  filesystem. Duplicate content in separate inodes is never
+  merged. Detection is Unix-only (no stable Windows file
+  identity in std); a Unix-made manifest still restores its
+  links on Windows.
   Manifests
   written before dedup have no `chunk` records: those files stay
   plain under the snapshot's `files/`, parse byte-identically
