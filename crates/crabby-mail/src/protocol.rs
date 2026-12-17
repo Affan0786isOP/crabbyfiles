@@ -26,7 +26,12 @@
 //! IMAP IDLE (RFC 2177; both the blocking event-handler loop and
 //! the start/poll/done watcher API), APPEND with UIDPLUS
 //! `APPENDUID` (RFC 3501/4315), EXPUNGE / UID EXPUNGE, untagged
-//! mailbox events (EXISTS/RECENT/EXPUNGE/flag FETCH/VANISHED) and
+//! mailbox events (EXISTS/RECENT/EXPUNGE/flag FETCH/VANISHED),
+//! LITERAL+ / LITERAL- (RFC 7888: APPEND uses a
+//! non-synchronizing `{n+}` literal when the server advertises
+//! it -- any size for LITERAL+, up to 4096 octets for LITERAL-,
+//! synchronizing otherwise, including when capabilities are
+//! still unknown), and
 //! CONDSTORE (RFC 7162, obsoleting RFC 4551: `ENABLE
 //! CONDSTORE`, `SELECT (CONDSTORE)`, HIGHESTMODSEQ/NOMODSEQ,
 //! `CHANGEDSINCE` flag fetch, and conditional `UID STORE
@@ -97,8 +102,7 @@
 //! (moves/trash are; a message permanently deleted locally
 //! before its move was pushed can re-import from the server
 //! copy), no SASL-IR,
-//! no CRAM-MD5, no LITERAL+ (APPEND always uses a synchronizing
-//! literal), and TLS is the foundation TLS
+//! no CRAM-MD5, and TLS is the foundation TLS
 //! 1.3-only client (servers requiring TLS 1.2 will fail the
 //! handshake). Account setup and the credential source
 //! (session/env/OS-keychain/OAuth) live in `crate::wiring`;
@@ -120,6 +124,10 @@ use crate::{
 
 pub const MAX_LINE: usize = 64 * 1024;
 pub const MAX_LITERAL: usize = 32 * 1024 * 1024;
+/// RFC 7888: a `LITERAL-` server accepts non-synchronizing
+/// literals only up to this many octets; larger APPENDs must
+/// still synchronize. `LITERAL+` has no such limit.
+pub const LITERAL_MINUS_MAX: usize = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------- secret
@@ -1246,6 +1254,16 @@ impl<T: Transport> ImapClient<T> {
     pub fn supports_enable(&self) -> bool {
         self.has_cap("ENABLE")
     }
+    /// RFC 7888 `LITERAL+`: non-synchronizing APPEND literals
+    /// of any size.
+    pub fn supports_literal_plus(&self) -> bool {
+        self.has_cap("LITERAL+")
+    }
+    /// RFC 7888 `LITERAL-`: non-synchronizing APPEND literals
+    /// up to [`LITERAL_MINUS_MAX`] octets.
+    pub fn supports_literal_minus(&self) -> bool {
+        self.has_cap("LITERAL-")
+    }
     /// True once `ENABLE QRESYNC` succeeded on this connection.
     pub fn qresync_enabled(&self) -> bool {
         self.enabled.iter().any(|c| c == "QRESYNC")
@@ -2136,13 +2154,21 @@ impl<T: Transport> ImapClient<T> {
 
     /// APPEND a raw RFC 5322 message to `folder` (RFC 3501
     /// section 6.3.11), e.g. filing a sent copy in Sent or a
-    /// draft in Drafts with the `\Draft` flag. Always uses a
-    /// synchronizing literal: the message bytes are sent only
-    /// after the server's continuation request, so a refusal
-    /// (`[TRYCREATE]`, quota, read-only) never receives the body.
-    /// `date_unix` becomes the INTERNALDATE; `None` lets the
-    /// server stamp arrival time. A trailing CRLF is added when
-    /// missing. Returns the UIDPLUS APPENDUID when offered.
+    /// draft in Drafts with the `\Draft` flag. When the server
+    /// advertises RFC 7888 `LITERAL+` (any size) or `LITERAL-`
+    /// (payload up to [`LITERAL_MINUS_MAX`] octets) the literal
+    /// is non-synchronizing (`{n+}`): command and body go in one
+    /// flight, saving a round trip, and a refusal such as
+    /// `[TRYCREATE]` arrives only after the server has consumed
+    /// and discarded the body -- the caller can still CREATE and
+    /// retry, it just spent the bandwidth. Otherwise (including
+    /// unknown capabilities, which are never guessed at) the
+    /// literal synchronizes: the body is sent only after the
+    /// server's continuation request, so a refusal never
+    /// receives it. `date_unix` becomes the INTERNALDATE; `None`
+    /// lets the server stamp arrival time. A trailing CRLF is
+    /// added when missing. Returns the UIDPLUS APPENDUID when
+    /// offered.
     pub fn append(
         &mut self,
         folder: &str,
@@ -2167,33 +2193,38 @@ impl<T: Transport> ImapClient<T> {
             Some(unix) => format!(" \"{}\"", format_imap_internal_date(unix)),
             None => String::new(),
         };
+        let non_synchronizing = use_non_synchronizing_literal(&self.capabilities, payload.len());
         self.tag += 1;
         let tag = format!("a{:03}", self.tag);
         self.conn.write_line(&format!(
-            "{tag} APPEND {} {}{} {{{}}}",
+            "{tag} APPEND {} {}{} {{{}{}}}",
             imap_quote(folder)?,
             flags_to_imap(flags),
             date_part,
-            payload.len()
+            payload.len(),
+            if non_synchronizing { "+" } else { "" }
         ))?;
-        // Wait for the continuation; untagged updates may precede
-        // it, and a tagged NO/BAD means do not send the literal.
-        loop {
-            let line = self.read_line()?;
-            if line.text.starts_with('+') {
-                break;
-            }
-            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
-                return Err(MailError::Server(scrub(rest, None)));
-            }
-            if line.text.to_ascii_uppercase().starts_with("* BYE") {
-                self.state = ConnectionState::Disconnected;
-                self.selected = None;
-                return Err(MailError::Server(scrub(&line.text, None)));
-            }
-            if let Some(event) = parse_untagged_event(&line.text) {
-                if self.pending_events.len() < 10_000 {
-                    self.pending_events.push(event);
+        if !non_synchronizing {
+            // Wait for the continuation; untagged updates may
+            // precede it, and a tagged NO/BAD means do not send
+            // the literal.
+            loop {
+                let line = self.read_line()?;
+                if line.text.starts_with('+') {
+                    break;
+                }
+                if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                    return Err(MailError::Server(scrub(rest, None)));
+                }
+                if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                    self.state = ConnectionState::Disconnected;
+                    self.selected = None;
+                    return Err(MailError::Server(scrub(&line.text, None)));
+                }
+                if let Some(event) = parse_untagged_event(&line.text) {
+                    if self.pending_events.len() < 10_000 {
+                        self.pending_events.push(event);
+                    }
                 }
             }
         }
@@ -2201,6 +2232,12 @@ impl<T: Transport> ImapClient<T> {
         self.conn.write_all(b"\r\n")?;
         loop {
             let line = self.read_line()?;
+            // A stray continuation (a server must not send one
+            // for a non-synchronizing literal) is ignored, never
+            // mistaken for the tagged result.
+            if line.text.starts_with('+') {
+                continue;
+            }
             if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
                 let upper = rest.to_ascii_uppercase();
                 if upper.starts_with("OK") {
@@ -2814,6 +2851,21 @@ fn parse_modified_uids(tagged: &str) -> Vec<u64> {
     uids.sort_unstable();
     uids.dedup();
     uids
+}
+
+/// RFC 7888: may an APPEND literal of `len` octets be sent
+/// non-synchronizing (`{n+}`) given the advertised
+/// capabilities? `LITERAL+` allows any size, `LITERAL-` only
+/// up to [`LITERAL_MINUS_MAX`]. Anything else -- no capability,
+/// unknown (empty) capabilities, or a lookalike token such as
+/// `LITERAL` / `LITERAL++` -- synchronizes, which every IMAP
+/// server accepts. Capability tokens are stored uppercased;
+/// the comparison is case-insensitive anyway so a malformed
+/// casing can never widen or narrow the decision by accident
+/// beyond an exact token match.
+fn use_non_synchronizing_literal(capabilities: &[String], len: usize) -> bool {
+    let has = |cap: &str| capabilities.iter().any(|c| c.eq_ignore_ascii_case(cap));
+    has("LITERAL+") || (len <= LITERAL_MINUS_MAX && has("LITERAL-"))
 }
 
 /// `[APPENDUID <uidvalidity> <uid>]` from a tagged APPEND OK.
@@ -6870,6 +6922,238 @@ mod tests {
             format_imap_internal_date(1_797_328_800),
             "15-Dec-2026 10:00:00 +0000"
         );
+    }
+
+    /// Mock server advertising one RFC 7888 capability (`cap`,
+    /// e.g. "LITERAL+"). APPEND honours the literal form the
+    /// client chose: a synchronizing `{n}` gets a continuation
+    /// first, a non-synchronizing `{n+}` is read immediately.
+    /// APPEND to a "Missing" folder is refused [TRYCREATE]
+    /// until CREATE -- consuming and discarding the body first
+    /// when it arrived non-synchronizing, as a real server
+    /// must. `stray_continuation` makes the server wrongly
+    /// send `+` after a non-synchronizing literal;
+    /// `truncate` closes the connection mid-APPEND with no
+    /// tagged reply.
+    fn literal_handler(
+        cap: &'static str,
+        stray_continuation: bool,
+        truncate: bool,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            let caps = format!("IMAP4rev1 UIDPLUS {cap}");
+            send(w, &format!("* OK [CAPABILITY {caps}] mock ready\r\n"));
+            let mut created = false;
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK [CAPABILITY {caps}] logged in\r\n"));
+                } else if upper.contains(" CREATE") {
+                    created = true;
+                    send(w, &format!("{tag} OK created\r\n"));
+                } else if upper.contains(" APPEND") {
+                    let open = line.rfind('{').unwrap();
+                    let inner = &line[open + 1..line.len() - 1];
+                    let non_sync = inner.ends_with('+');
+                    let n: usize = inner.trim_end_matches('+').parse().unwrap();
+                    if truncate {
+                        // Die without a tagged reply; the client
+                        // must surface an error, never a success.
+                        return;
+                    }
+                    if upper.contains("MISSING") && !created {
+                        if non_sync {
+                            let mut body = vec![0u8; n + 2];
+                            r.read_exact(&mut body).unwrap();
+                            t.lock().unwrap().push(format!(
+                                "APPEND-DISCARDED:{}",
+                                String::from_utf8_lossy(&body)
+                            ));
+                        }
+                        send(w, &format!("{tag} NO [TRYCREATE] no such folder\r\n"));
+                        continue;
+                    }
+                    if !non_sync {
+                        send(w, "+ ready for literal\r\n");
+                    }
+                    let mut body = vec![0u8; n + 2]; // literal + CRLF
+                    r.read_exact(&mut body).unwrap();
+                    t.lock()
+                        .unwrap()
+                        .push(format!("APPEND-BODY:{}", String::from_utf8_lossy(&body)));
+                    if stray_continuation && non_sync {
+                        send(w, "+ stray continuation\r\n");
+                    }
+                    send(w, "* 5 EXISTS\r\n");
+                    send(w, &format!("{tag} OK [APPENDUID 777 44] append done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    fn literal_client(port: u16) -> ImapClient<MockTransport> {
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("demo@crabby.local", &Secret::new("fake-password-123"))
+            .unwrap();
+        client
+    }
+
+    #[test]
+    fn non_synchronizing_literal_decision_boundaries() {
+        let caps = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        // LITERAL+: any size, including past the LITERAL- cap.
+        assert!(use_non_synchronizing_literal(&caps(&["LITERAL+"]), 1));
+        assert!(use_non_synchronizing_literal(
+            &caps(&["LITERAL+"]),
+            LITERAL_MINUS_MAX + 1
+        ));
+        assert!(use_non_synchronizing_literal(
+            &caps(&["IMAP4REV1", "LITERAL+"]),
+            MAX_LITERAL
+        ));
+        // LITERAL-: exactly at the cap yes, one octet over no.
+        assert!(use_non_synchronizing_literal(
+            &caps(&["LITERAL-"]),
+            LITERAL_MINUS_MAX
+        ));
+        assert!(!use_non_synchronizing_literal(
+            &caps(&["LITERAL-"]),
+            LITERAL_MINUS_MAX + 1
+        ));
+        // Both advertised (should not happen): LITERAL+ wins.
+        assert!(use_non_synchronizing_literal(
+            &caps(&["LITERAL-", "LITERAL+"]),
+            LITERAL_MINUS_MAX + 1
+        ));
+        // Unknown / absent / lookalike tokens never guess.
+        assert!(!use_non_synchronizing_literal(&caps(&[]), 1));
+        assert!(!use_non_synchronizing_literal(&caps(&["IMAP4REV1"]), 1));
+        assert!(!use_non_synchronizing_literal(&caps(&["LITERAL"]), 1));
+        assert!(!use_non_synchronizing_literal(&caps(&["LITERAL++"]), 1));
+        assert!(!use_non_synchronizing_literal(&caps(&["LITERAL+-"]), 1));
+        // Exact token, any casing (caps are stored uppercased,
+        // but the decision must not hinge on that).
+        assert!(use_non_synchronizing_literal(&caps(&["literal+"]), 1));
+    }
+
+    #[test]
+    fn append_literal_plus_sends_body_without_continuation() {
+        // Stray continuation + untagged EXISTS before the tagged
+        // OK must both be absorbed, not mistaken for the result.
+        let (port, transcript, server) = mock_server(literal_handler("LITERAL+", true, false));
+        let mut client = literal_client(port);
+        assert!(client.supports_literal_plus());
+        assert!(!client.supports_literal_minus());
+        // Past the LITERAL- cap: only LITERAL+ may do this.
+        let mut raw = String::from("Subject: big\r\n\r\n");
+        raw.push_str(&"x".repeat(LITERAL_MINUS_MAX + 500));
+        raw.push_str("\r\n");
+        let result = client
+            .append("Sent", &Flags::default(), None, raw.as_bytes())
+            .unwrap();
+        assert_eq!(result.uid, Some(44));
+        assert_eq!(
+            client.take_events(),
+            vec![MailboxEvent::Exists { count: 5 }]
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        let append_line = sent.iter().find(|l| l.contains(" APPEND ")).unwrap();
+        assert!(
+            append_line.ends_with(&format!("{{{}+}}", raw.len())),
+            "{append_line}"
+        );
+        let body = sent.iter().find(|l| l.starts_with("APPEND-BODY:")).unwrap();
+        assert!(body.contains("Subject: big"), "body truncated");
+        assert_eq!(body.len(), "APPEND-BODY:".len() + raw.len() + 2);
+    }
+
+    #[test]
+    fn append_literal_minus_syncs_over_the_cap() {
+        let (port, transcript, server) = mock_server(literal_handler("LITERAL-", false, false));
+        let mut client = literal_client(port);
+        assert!(client.supports_literal_minus());
+        assert!(!client.supports_literal_plus());
+        // Small payload: non-synchronizing.
+        let small = client
+            .append("Sent", &Flags::default(), None, FULL_MSG.as_bytes())
+            .unwrap();
+        assert_eq!(small.uid, Some(44));
+        // Payload over 4096 octets: must synchronize.
+        let mut raw = String::from("Subject: big\r\n\r\n");
+        raw.push_str(&"y".repeat(LITERAL_MINUS_MAX + 500));
+        raw.push_str("\r\n");
+        let big = client
+            .append("Sent", &Flags::default(), None, raw.as_bytes())
+            .unwrap();
+        assert_eq!(big.uid, Some(44));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        let appends: Vec<&String> = sent.iter().filter(|l| l.contains(" APPEND ")).collect();
+        assert_eq!(appends.len(), 2);
+        assert!(appends[0].ends_with("+}"), "{}", appends[0]);
+        assert!(
+            appends[1].ends_with(&format!("{{{}}}", raw.len())),
+            "{}",
+            appends[1]
+        );
+        assert!(!appends[1].ends_with("+}"), "{}", appends[1]);
+    }
+
+    #[test]
+    fn append_literal_plus_trycreate_discards_body_then_retry() {
+        let (port, transcript, server) = mock_server(literal_handler("LITERAL+", false, false));
+        let mut client = literal_client(port);
+        // The body crosses the wire before the refusal (that is
+        // the RFC 7888 trade), but CREATE + retry still works
+        // and the connection stays in sync.
+        let err = client
+            .append("Missing", &Flags::default(), None, FULL_MSG.as_bytes())
+            .unwrap_err();
+        assert!(err.to_string().contains("TRYCREATE"), "{err}");
+        client.create_folder("Missing").unwrap();
+        let result = client
+            .append("Missing", &Flags::default(), None, FULL_MSG.as_bytes())
+            .unwrap();
+        assert_eq!(result.uid, Some(44));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert!(sent.iter().any(|l| l.starts_with("APPEND-DISCARDED:")));
+        assert!(sent.iter().any(|l| l.starts_with("APPEND-BODY:")));
+        assert!(sent
+            .iter()
+            .filter(|l| l.contains(" APPEND "))
+            .all(|l| l.ends_with("+}")));
+    }
+
+    #[test]
+    fn append_literal_plus_truncated_reply_is_an_error() {
+        let (port, _transcript, server) = mock_server(literal_handler("LITERAL+", false, true));
+        let mut client = literal_client(port);
+        let err = client
+            .append("Sent", &Flags::default(), None, FULL_MSG.as_bytes())
+            .unwrap_err();
+        assert!(matches!(err, MailError::Io(_)), "{err}");
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]
