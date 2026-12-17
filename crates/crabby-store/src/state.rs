@@ -1,7 +1,14 @@
 //! Persisted Store state: installed versions, per-app version
 //! history (rollback targets), update channel, the user's
-//! update policy (per-app pin/skip, global hold), and the
-//! anti-rollback clock (newest manifest epoch ever accepted).
+//! update policy (per-app pin/skip, global hold), the local
+//! staged-rollout device id, and the anti-rollback clock
+//! (newest manifest epoch ever accepted).
+//!
+//! The device id exists only so staged-rollout bucketing is
+//! stable across restarts. It is generated locally, stored only
+//! in this file, and never sent anywhere: the manifest carries
+//! the wave percent, the bucket math runs on-device, and no
+//! request the store makes contains it (no telemetry).
 //!
 //! Honesty rules:
 //! - Only real, signature-verified installs are recorded here.
@@ -43,6 +50,10 @@ pub struct StoreState {
     pub skipped: BTreeMap<String, Version>,
     /// Hold all update offers until this Unix time.
     pub hold_until_unix: Option<i64>,
+    /// Stable local id for staged-rollout bucketing (see module
+    /// docs). `None` until first needed; old state files load
+    /// without it. Not a secret, but also never transmitted.
+    pub device_id: Option<String>,
 }
 
 impl Default for StoreState {
@@ -55,8 +66,54 @@ impl Default for StoreState {
             pinned: BTreeMap::new(),
             skipped: BTreeMap::new(),
             hold_until_unix: None,
+            device_id: None,
         }
     }
+}
+
+/// Device-id shape: 16..=64 chars of `[A-Za-z0-9-]` (the
+/// generated form is `dev-` + 32 hex). Strict on parse like
+/// every other record: a malformed id is a malformed file,
+/// never a silent regeneration that would re-bucket the device
+/// mid-rollout.
+pub fn valid_device_id(id: &str) -> bool {
+    (16..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Generate a fresh local device id. OS randomness where the
+/// platform exposes it as a file (`/dev/urandom`); otherwise a
+/// SHA-256 over time + pid + a process counter. Bucketing needs
+/// stability and spread, not secrecy, so the fallback is honest
+/// for this use and is never presented as a credential.
+pub fn generate_device_id() -> String {
+    let mut bytes = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| {
+            use std::io::Read as _;
+            f.read_exact(&mut bytes)
+        })
+        .is_ok();
+    if !filled {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let material = format!(
+            "crabby-store-device:{}:{}:{}",
+            nanos,
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        bytes.copy_from_slice(&foundation::crypto::sha256(material.as_bytes())[..16]);
+    }
+    let mut id = String::with_capacity(36);
+    id.push_str("dev-");
+    for b in bytes {
+        id.push_str(&format!("{b:02x}"));
+    }
+    id
 }
 
 /// `id|version` with the same app-id rule as `installed:`.
@@ -90,6 +147,9 @@ impl StoreState {
         }
         if let Some(until) = self.hold_until_unix {
             s.push_str(&format!("hold-until-unix: {until}\n"));
+        }
+        if let Some(device_id) = &self.device_id {
+            s.push_str(&format!("device-id: {device_id}\n"));
         }
         s
     }
@@ -162,6 +222,14 @@ impl StoreState {
                     return Err(bad("duplicate hold-until-unix"));
                 }
                 state.hold_until_unix = Some(v.parse().map_err(|_| bad("bad hold epoch"))?);
+            } else if let Some(v) = line.strip_prefix("device-id: ") {
+                if state.device_id.is_some() {
+                    return Err(bad("duplicate device-id"));
+                }
+                if !valid_device_id(v) {
+                    return Err(bad("bad device-id"));
+                }
+                state.device_id = Some(v.to_string());
             } else {
                 return Err(bad("unknown record"));
             }
@@ -243,17 +311,40 @@ impl StoreState {
         self.installed.remove(app_id)
     }
 
-    /// The persisted policy as the evaluator consumes it.
-    /// Rollout percentage/device bucketing stay publisher-side
-    /// (manifest-driven), so they keep their defaults here.
+    /// The persisted device id, generating (but not persisting)
+    /// one on first use. Callers that hold a real state file
+    /// save after this so the bucket survives restart; preview
+    /// callers must not persist it (see the GUI policy rules).
+    pub fn ensure_device_id(&mut self) -> &str {
+        if self.device_id.is_none() {
+            self.device_id = Some(generate_device_id());
+        }
+        self.device_id.as_deref().expect("just ensured")
+    }
+
+    /// The persisted policy as the evaluator consumes it,
+    /// including the local device id for rollout bucketing.
+    /// The wave percent itself is publisher-set per manifest;
+    /// use [`Self::update_policy_for_manifest`] when a verified
+    /// manifest is in hand.
     pub fn update_policy(&self) -> UpdatePolicy {
         UpdatePolicy {
             channel: self.channel.clone(),
             pinned: self.pinned.clone(),
             skipped: self.skipped.clone(),
             hold_until_unix: self.hold_until_unix,
-            ..UpdatePolicy::default()
+            rollout_percent: 100,
+            device_id: self.device_id.clone().unwrap_or_default(),
         }
+    }
+
+    /// Policy for one signature-verified manifest: the user's
+    /// pin/skip/hold plus the manifest's staged-rollout wave
+    /// evaluated against this device's bucket.
+    pub fn update_policy_for_manifest(&self, manifest: &crate::Manifest) -> UpdatePolicy {
+        let mut policy = self.update_policy();
+        policy.rollout_percent = manifest.effective_rollout_percent();
+        policy
     }
 
     pub fn set_pin(&mut self, app_id: &str, version: Version) {
@@ -292,6 +383,8 @@ impl StoreState {
     }
 
     /// Clear every pin/skip/hold. Returns how many entries went.
+    /// The device id is identity, not policy, and is kept:
+    /// clearing it would silently re-bucket the device.
     pub fn clear_update_policy(&mut self) -> usize {
         let n =
             self.pinned.len() + self.skipped.len() + usize::from(self.hold_until_unix.is_some());
@@ -481,6 +574,52 @@ mod tests {
         assert!(state.pinned.is_empty() && state.skipped.is_empty());
         assert_eq!(state.clear_update_policy(), 1); // the hold
         assert_eq!(state.clear_update_policy(), 0);
+    }
+
+    #[test]
+    fn device_id_persists_strictly_and_buckets_the_wave() {
+        // Pre-rollout state files load with no device id.
+        let old =
+            StoreState::decode("crabby-store-state v1\nchannel: stable\ninstalled: a|1.0.0\n")
+                .unwrap();
+        assert_eq!(old.device_id, None);
+
+        let mut state = StoreState::default();
+        let generated = state.ensure_device_id().to_string();
+        assert!(valid_device_id(&generated), "{generated}");
+        // Stable once ensured; a second device differs.
+        assert_eq!(state.ensure_device_id(), generated);
+        assert_ne!(generate_device_id(), generate_device_id());
+        let decoded = StoreState::decode(&state.encode()).unwrap();
+        assert_eq!(decoded.device_id.as_deref(), Some(generated.as_str()));
+        assert_eq!(decoded.update_policy().device_id, generated);
+
+        // Strict: duplicate or malformed ids fail closed rather
+        // than silently re-bucketing the device mid-rollout.
+        for bad in [
+            "crabby-store-state v1\nchannel: stable\ndevice-id: demo-device-0001\ndevice-id: demo-device-0002\n",
+            "crabby-store-state v1\nchannel: stable\ndevice-id: short\n",
+            "crabby-store-state v1\nchannel: stable\ndevice-id: has space in it ok\n",
+            "crabby-store-state v1\nchannel: stable\ndevice-id: under_score_id_0001\n",
+        ] {
+            assert!(StoreState::decode(bad).is_err(), "{bad}");
+        }
+
+        // The wave comes from the manifest, the bucket identity
+        // from the state; clearing policy keeps the identity.
+        state.device_id = Some("demo-device-0001".into());
+        state.set_pin("com.crabbyfiles.files", v("0.1.3"));
+        let manifest = crate::Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: Some(65),
+            entries: Vec::new(),
+        };
+        let policy = state.update_policy_for_manifest(&manifest);
+        assert_eq!(policy.rollout_percent, 65);
+        assert_eq!(policy.device_id, "demo-device-0001");
+        assert_eq!(state.clear_update_policy(), 1); // the pin
+        assert_eq!(state.device_id.as_deref(), Some("demo-device-0001"));
     }
 
     #[test]

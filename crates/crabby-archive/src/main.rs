@@ -61,8 +61,9 @@
 //! for screenshot QA only), CRABBY_ARCHIVE_FILTER=text,
 //! CRABBY_ARCHIVE_SORT=name|size|modified,
 //! CRABBY_ARCHIVE_FORMAT=zip|tar|tar.gz|7z preselects the create format,
-//! CRABBY_ARCHIVE_RENDER_STATE=filtered|multi-select|no-matches
-//! drives the sample into those listing states for screenshot QA.
+//! CRABBY_ARCHIVE_RENDER_STATE=filtered|multi-select|no-matches|
+//! queue-problems|empty-archive|drag-over drives the sample
+//! into those listing/queue/drop states for screenshot QA.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -2515,6 +2516,69 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
             app.filter_focused = true;
             true
         }
+        Some("queue-problems") => {
+            // Screenshot QA: a real create queue holding every
+            // queue state the sidebar marks — ready files, a
+            // duplicate archive name, a missing path, and (on
+            // Unix) a symlink that will not be followed. Built
+            // through drop_files/add_paths, the same path a
+            // real drop takes, so the marks and status are the
+            // model's own.
+            app.inspect = false;
+            app.queue.clear();
+            let dir = std::env::temp_dir().join("crabby-archive-queue-qa");
+            let a = dir.join("a");
+            let b = dir.join("b");
+            let _ = std::fs::create_dir_all(&a);
+            let _ = std::fs::create_dir_all(&b);
+            let report_a = a.join("report.txt");
+            let notes = a.join("notes.md");
+            let report_b = b.join("report.txt");
+            let _ = std::fs::write(&report_a, "quarterly report (sample queue file)\n");
+            let _ = std::fs::write(&notes, "# Notes\nSample queue file.\n");
+            let _ = std::fs::write(&report_b, "same archive name, other folder\n");
+            let mut paths = vec![report_a.clone(), notes, report_b, dir.join("gone.txt")];
+            #[cfg(unix)]
+            {
+                let link = dir.join("link.txt");
+                let _ = std::fs::remove_file(&link);
+                if std::os::unix::fs::symlink(&report_a, &link).is_ok() {
+                    paths.push(link);
+                }
+            }
+            app.drop_files(paths);
+            true
+        }
+        Some("empty-archive") => {
+            // Screenshot QA: a real empty ZIP (bare end-of-
+            // central-directory record) opened through the
+            // same parser as any dropped archive — zero
+            // entries, empty listing, health card says so.
+            app.inspect = false;
+            let mut bytes = b"PK\x05\x06".to_vec();
+            bytes.extend_from_slice(&[0u8; 18]);
+            match ArchiveDoc::open_bytes("empty.zip".into(), bytes) {
+                Ok(doc) => {
+                    app.status = format!("Opened {} — {}", doc.display_name, doc.listing_summary());
+                    app.doc = doc;
+                    app.is_sample = false;
+                    app.selected.clear();
+                    app.scroll = 0;
+                    app.preview = None;
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        Some("drag-over") => {
+            // Screenshot QA: the drop-target state the window
+            // shows while files hover over it (crab border +
+            // highlighted queue hint), exactly as the drag
+            // event handler sets it.
+            app.inspect = false;
+            app.drag_over = true;
+            true
+        }
         Some("selected") => {
             // Screenshot QA: select the first file entry so the
             // status bar shows its method/detail line.
@@ -3222,5 +3286,45 @@ mod gui_wiring_tests {
         assert!(!apply_render_state(&mut app, Some("bogus")));
         assert!(!apply_render_state(&mut app, None));
         assert!(app.filter.is_empty());
+        assert!(!app.drag_over);
+        assert!(app.queue.items.is_empty());
+    }
+
+    #[test]
+    fn render_states_drive_queue_empty_and_drag_over() {
+        // Queue problems: every sidebar queue mark, from real
+        // files through the real drop path.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(apply_render_state(&mut app, Some("queue-problems")));
+        let states: Vec<QueueState> = app.queue.items.iter().map(|i| i.state).collect();
+        assert!(states.contains(&QueueState::Ready), "{states:?}");
+        assert!(states.contains(&QueueState::Duplicate), "{states:?}");
+        assert!(states.contains(&QueueState::Missing), "{states:?}");
+        #[cfg(unix)]
+        assert!(states.contains(&QueueState::Symlink), "{states:?}");
+        assert_eq!(app.queue.ready_count(), 2);
+        assert!(app.status.contains("ready"), "{}", app.status);
+
+        // Empty archive: a bare-EOCD ZIP opens with no entries.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(apply_render_state(&mut app, Some("empty-archive")));
+        assert_eq!(app.doc.display_name, "empty.zip");
+        assert!(app.doc.entries.is_empty());
+        assert_eq!(app.doc.file_count(), 0);
+        assert!(!app.is_sample);
+        assert!(app.selected.is_empty());
+        assert!(app.status.contains("0 files"), "{}", app.status);
+
+        // Drag-over: only the drop-target flag flips.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(apply_render_state(&mut app, Some("drag-over")));
+        assert!(app.drag_over);
+        assert!(app.is_sample);
+
+        // Unknown names stay inert for the new states too.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(!apply_render_state(&mut app, Some("queue-problem")));
+        assert!(app.queue.items.is_empty());
+        assert!(!app.drag_over);
     }
 }

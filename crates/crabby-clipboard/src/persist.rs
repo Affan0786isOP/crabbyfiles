@@ -419,6 +419,66 @@ pub fn load_history_with_report(path: &Path) -> Result<LoadReport, String> {
     }
 }
 
+/// How a session (GUI window or agent host) should start
+/// from a store path: the one decision every loader must
+/// make identically, so no host can start empty with saving
+/// on over a store it never read.
+#[derive(Clone, Debug)]
+pub enum SessionLoad {
+    /// Neither the primary nor its backup exists yet:
+    /// empty history, saving on, first save creates both.
+    Fresh,
+    /// A history was read, from the primary or (marked in
+    /// the report) recovered from the last-good backup.
+    /// Saving stays on; the next save rewrites both files.
+    Loaded(LoadReport),
+    /// Something exists at the primary or backup path but
+    /// neither could be read. The files must be left
+    /// untouched and saving disabled for the session, or
+    /// the first mutation would overwrite the only copies
+    /// (including a corrupt backup whose primary is gone).
+    /// Carries the primary's error, contents-free.
+    Unreadable(String),
+}
+
+impl SessionLoad {
+    /// Whether this session may save back to the store.
+    pub fn saving_enabled(&self) -> bool {
+        !matches!(self, SessionLoad::Unreadable(_))
+    }
+}
+
+/// Load a store for a new session, classifying the outcome
+/// as [`SessionLoad`]. This is the loader both the GUI and
+/// the agent host use; calling
+/// [`load_history_with_report`] only when the primary
+/// exists would skip backup recovery for a missing primary
+/// and then let the first save clobber the backup.
+pub fn load_history_for_session(path: &Path) -> SessionLoad {
+    match load_history_with_report(path) {
+        Ok(report) => SessionLoad::Loaded(report),
+        Err(e) => {
+            // Fresh only when both files are provably
+            // absent. Any other metadata outcome (present,
+            // or an error that is not NotFound, e.g. a
+            // permission failure) means something may be
+            // there that we could not read: refuse to save
+            // over it.
+            let absent = |p: &Path| {
+                matches!(
+                    std::fs::symlink_metadata(p),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+            };
+            if absent(path) && absent(&backup_path(path)) {
+                SessionLoad::Fresh
+            } else {
+                SessionLoad::Unreadable(e)
+            }
+        }
+    }
+}
+
 fn load_one_store(path: &Path) -> Result<LoadReport, String> {
     let metadata =
         std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -890,6 +950,74 @@ mod tests {
             "previous store untouched"
         );
         assert!(!backup_path(&path).exists(), "backup not clobbered");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn session_load_classifies_fresh_loaded_recovered_and_unreadable() {
+        let path = temp_store("session-load");
+
+        // Neither file exists: fresh, saving on.
+        let load = load_history_for_session(&path);
+        assert!(matches!(load, SessionLoad::Fresh), "{load:?}");
+        assert!(load.saving_enabled());
+
+        // Normal store: loaded from the primary.
+        let mut h = History::default();
+        h.add("session note", Source::Manual, 100);
+        save_history(&h, &path).unwrap();
+        match load_history_for_session(&path) {
+            SessionLoad::Loaded(report) => {
+                assert!(!report.recovered_from_backup);
+                assert_eq!(report.history.entries.len(), 1);
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+
+        // Missing primary, good backup: recovered, saving on.
+        // (The agent host used to skip this case entirely
+        // and start empty with saving on.)
+        std::fs::remove_file(&path).unwrap();
+        let load = load_history_for_session(&path);
+        assert!(load.saving_enabled());
+        match load {
+            SessionLoad::Loaded(report) => {
+                assert!(report.recovered_from_backup);
+                assert_eq!(report.history.entries[0].text, "session note");
+            }
+            other => panic!("expected recovered Loaded, got {other:?}"),
+        }
+
+        // Missing primary, corrupt backup: unreadable,
+        // saving off, backup left untouched. Treating this
+        // as fresh would let the first save overwrite the
+        // only remaining copy.
+        std::fs::write(backup_path(&path), "backup junk\n").unwrap();
+        let load = load_history_for_session(&path);
+        assert!(!load.saving_enabled());
+        match load {
+            SessionLoad::Unreadable(e) => assert!(!e.is_empty()),
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).unwrap(),
+            "backup junk\n"
+        );
+
+        // Corrupt primary, no backup: unreadable, saving off.
+        std::fs::remove_file(backup_path(&path)).unwrap();
+        std::fs::write(&path, "primary junk\n").unwrap();
+        let load = load_history_for_session(&path);
+        assert!(matches!(load, SessionLoad::Unreadable(_)), "{load:?}");
+        assert!(!load.saving_enabled());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "primary junk\n");
+
+        // Both corrupt: unreadable, saving off.
+        std::fs::write(backup_path(&path), "backup junk\n").unwrap();
+        assert!(matches!(
+            load_history_for_session(&path),
+            SessionLoad::Unreadable(_)
+        ));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
