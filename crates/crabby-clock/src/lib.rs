@@ -18,6 +18,7 @@ pub mod dst;
 pub mod model;
 pub mod persist;
 pub mod solar;
+pub mod strings;
 pub use crabby_suite_ui::png;
 pub mod time;
 
@@ -39,6 +40,7 @@ pub use persist::{
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use solar::{format_sun_minute, sun_times, sun_times_at, SunTimes};
+pub use strings::{Locale, Strings};
 pub use time::{
     civil_from_unix, discover_offset_min, format_date_long, format_duration_ms, format_offset,
     format_remaining, format_time, parse_hhmm, unix_from_civil, Civil, OffsetSource,

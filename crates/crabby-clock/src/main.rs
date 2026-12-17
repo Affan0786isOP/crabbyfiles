@@ -35,9 +35,10 @@ use crabby_clock::model::{
     pinned_first, search_cities, Alarm, CountdownTimer, FocusPhase, FocusSession, Stopwatch,
     TimerState, TIMER_PRESETS, WORLD_CITIES,
 };
+use crabby_clock::strings::Locale;
 use crabby_clock::time::{
-    civil_from_unix, discover_offset_min, format_date_long, format_duration_ms, format_offset,
-    format_remaining, format_time, OffsetSource,
+    civil_from_unix, discover_offset_min, format_duration_ms, format_offset, format_remaining,
+    format_time, OffsetSource,
 };
 use crabby_clock::{
     backup_path, deserialize_store, effective_offset, encode_png_argb, format_sun_minute,
@@ -180,6 +181,9 @@ struct App {
     offset_min: i32,
     offset_source: OffsetSource,
     hour12: bool,
+    /// UI locale (chrome strings + long date). Chosen by
+    /// --lang / CRABBY_CLOCK_LANG / persisted pref / LANG.
+    locale: Locale,
     /// Selected world-clock city (index into WORLD_CITIES).
     selected_city: usize,
     /// World list sorted west-to-east by effective offset.
@@ -262,6 +266,10 @@ fn repair_ids(alarms: &mut Vec<Alarm>, timers: &mut Vec<CountdownTimer>) -> (usi
 }
 
 impl App {
+    fn strings(&self) -> &'static crabby_clock::strings::Strings {
+        self.locale.strings()
+    }
+
     fn new(
         kind: ThemeKind,
         demo: bool,
@@ -289,6 +297,7 @@ impl App {
             offset_min,
             offset_source,
             hour12: true,
+            locale: Locale::En,
             selected_city: WORLD_CITIES
                 .iter()
                 .position(|c| c.name == "London")
@@ -1396,7 +1405,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         w,
         "Crabby Clock",
-        "World clock, stopwatch, timers, alarms and focus",
+        app.strings().subtitle,
         app.kind,
         &pal,
         &mut app.hits,
@@ -1407,14 +1416,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         16.0,
         tabs_y,
-        &TABS,
+        &app.strings().tabs,
         app.tab,
         &pal,
         app.hover,
         &mut app.hits,
     );
     if app.demo {
-        let label = "DEMO DATA";
+        let label = app.strings().demo_data;
         let cw = text.width(label, 11.0) + 18.0;
         let r = Rect::new(w - 16.0 - cw, tabs_y + 6.0, cw, 22.0);
         p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
@@ -1710,7 +1719,7 @@ fn draw_clock_tab(
     );
     text.draw_center(
         p,
-        &format_date_long(&local),
+        &app.locale.format_date_long(&local),
         x + left_w / 2.0,
         y + radius * 2.0 + 114.0,
         15.0,
@@ -1768,7 +1777,7 @@ fn draw_clock_tab(
                         city.name,
                         if to_dst { "DST starts" } else { "DST ends" },
                         format_time(&civil, app.hour12, false),
-                        format_date_long(&civil),
+                        app.locale.format_date_long(&civil),
                         format_remaining(when - now)
                     )
                 }
@@ -1854,7 +1863,7 @@ fn draw_clock_tab(
         text,
         p,
         toggle,
-        if app.hour12 { "12-hour" } else { "24-hour" },
+        if app.hour12 { app.strings().hour12 } else { app.strings().hour24 },
         Btn::Normal,
         pal,
         toggle.contains(app.hover),
@@ -1875,10 +1884,10 @@ fn draw_clock_tab(
     // World clock: two columns of city cards.
     let wx = x + left_w + 16.0;
     let ww = x + w - wx;
-    chrome::heading(text, p, "World clock", wx, y + 18.0, pal);
+    chrome::heading(text, p, app.strings().world_clock, wx, y + 18.0, pal);
     text.draw_right(
         p,
-        "DST rules applied; not a full tz database",
+        app.strings().dst_note,
         x + w - 118.0,
         y + 18.0,
         12.0,
@@ -1898,9 +1907,9 @@ fn draw_clock_tab(
         p,
         sort_r,
         if app.sort_by_offset {
-            "Curated"
+            app.strings().curated
         } else {
-            "Sort W-E"
+            app.strings().sort_w_e
         },
         Btn::Normal,
         pal,
@@ -1937,7 +1946,7 @@ fn draw_clock_tab(
         },
     );
     let shown = if app.city_query.is_empty() {
-        "Search cities or countries…".to_string()
+        app.strings().search_placeholder.to_string()
     } else {
         format!(
             "{}{}",
@@ -1968,7 +1977,7 @@ fn draw_clock_tab(
             text,
             p,
             clear_r,
-            "Clear",
+            app.strings().clear,
             Btn::Normal,
             pal,
             clear_r.contains(app.hover),
@@ -2042,8 +2051,8 @@ fn draw_clock_tab(
         if pages > 1 {
             let prev_r = Rect::new(x + w - 176.0, fy, 84.0, 34.0);
             let next_r = Rect::new(x + w - 84.0, fy, 84.0, 34.0);
-            chrome::button(text, p, prev_r, "Prev", Btn::Normal, pal, prev_r.contains(app.hover), 12.5);
-            chrome::button(text, p, next_r, "Next", Btn::Normal, pal, next_r.contains(app.hover), 12.5);
+            chrome::button(text, p, prev_r, app.strings().prev, Btn::Normal, pal, prev_r.contains(app.hover), 12.5);
+            chrome::button(text, p, next_r, app.strings().next, Btn::Normal, pal, next_r.contains(app.hover), 12.5);
             app.hits.push_semantic(
                 prev_r,
                 "city-page-prev",
@@ -2347,10 +2356,10 @@ fn draw_stopwatch_tab(
     let lw = x + w - lx;
     let panel = Rect::new(lx, y, lw, h);
     chrome::card(p, panel, pal, glass);
-    chrome::heading(text, p, "Laps", lx + 16.0, y + 28.0, pal);
+    chrome::heading(text, p, app.strings().laps, lx + 16.0, y + 28.0, pal);
     if app.stopwatch.laps.is_empty() {
         let lines = text.wrap(
-            "No laps yet. Start the stopwatch and press Lap (or the L key) to record splits.",
+            app.strings().no_laps,
             13.0,
             lw - 32.0,
             4,
@@ -2461,7 +2470,7 @@ fn draw_timer_tab(
     glass: bool,
 ) {
     let now_ms = app.time.now_ms();
-    chrome::heading(text, p, "Quick timers", x, y + 18.0, pal);
+    chrome::heading(text, p, app.strings().quick_timers, x, y + 18.0, pal);
     let mut cx = x;
     for (i, (label, _)) in TIMER_PRESETS.iter().enumerate() {
         let bw = text.width(label, 13.5) + 44.0;
@@ -2534,7 +2543,7 @@ fn draw_timer_tab(
     let gy = cy + 56.0;
     if app.timers.is_empty() {
         let lines = text.wrap(
-            "No timers yet. Pick a quick timer above (it starts immediately) or add a custom one.",
+            app.strings().no_timers,
             14.0,
             w - 32.0,
             3,
@@ -2776,7 +2785,7 @@ fn draw_focus_tab(
     let rw = x + w - rx;
     let right = Rect::new(rx, y, rw, h);
     chrome::card(p, right, pal, glass);
-    chrome::heading(text, p, "Focus cycle", rx + 20.0, y + 32.0, pal);
+    chrome::heading(text, p, app.strings().focus_cycle, rx + 20.0, y + 32.0, pal);
     let mut cy = y + 56.0;
     for (label, value, key, step) in [
         (
@@ -2841,7 +2850,7 @@ fn draw_focus_tab(
         pal.border,
     );
     cy += 18.0;
-    chrome::heading(text, p, "Totals", rx + 20.0, cy + 14.0, pal);
+    chrome::heading(text, p, app.strings().totals, rx + 20.0, cy + 14.0, pal);
     cy += 34.0;
     for (label, value) in [
         (
@@ -2890,7 +2899,7 @@ fn draw_alarms_tab(
     let now = app.time.now_unix();
     let editor_w = 360.0;
     let list_w = w - editor_w - 16.0;
-    chrome::heading(text, p, "Alarms", x, y + 18.0, pal);
+    chrome::heading(text, p, app.strings().alarms, x, y + 18.0, pal);
     text.draw_right(
         p,
         "Ring only while the app runs",
@@ -2902,7 +2911,7 @@ fn draw_alarms_tab(
     );
     if app.alarms.is_empty() {
         let lines = text.wrap(
-            "No alarms yet. Set a time and repeat days in the editor, then press Add alarm.",
+            app.strings().no_alarms,
             14.0,
             list_w - 16.0,
             3,
@@ -3181,12 +3190,12 @@ fn draw_alarms_tab(
     {
         let ny = y + 356.0;
         if ny + 120.0 < y + h - 104.0 {
-            chrome::heading(text, p, "Next up", ex + 18.0, ny, pal);
+            chrome::heading(text, p, app.strings().next_up, ex + 18.0, ny, pal);
             let upcoming = app.upcoming_alarms();
             if upcoming.is_empty() {
                 text.draw(
                     p,
-                    "No enabled alarms.",
+                    app.strings().no_enabled_alarms,
                     ex + 18.0,
                     ny + 26.0,
                     12.5,
@@ -3271,6 +3280,7 @@ struct Args {
     store: Option<PathBuf>,
     offset_min: Option<i32>,
     now: Option<i64>,
+    lang: Option<Locale>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -3283,6 +3293,7 @@ fn parse_args() -> Result<Args, String> {
         store: None,
         offset_min: None,
         now: None,
+        lang: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -3308,6 +3319,13 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--lang" => {
+                let v = value(&mut it, "--lang")?;
+                a.lang = Some(
+                    Locale::parse(&v)
+                        .ok_or_else(|| format!("unknown language {v:?} (en|es|de|fr|pt)"))?,
+                );
+            }
             "--tab" => {
                 let v = value(&mut it, "--tab")?;
                 a.tab = Some(match v.to_ascii_lowercase().as_str() {
@@ -3358,11 +3376,13 @@ Crabby Clock — world clock, stopwatch, timers, alarms and focus
 Usage: crabby-clock [--theme light|dark|glass] [--demo]
                     [--store PATH] [--offset-min N] [--now UNIX]
                     [--tab clock|stopwatch|timer|alarms|focus]
-                    [--render out.png]
+                    [--lang en|es|de|fr|pt] [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CLOCK_THEME works too)
   --demo           Frozen demo clock with seeded data (labelled)
+  --lang <code>    UI language en|es|de|fr|pt (default: env
+                   CRABBY_CLOCK_LANG, persisted pref, LANG, en)
   --store <path>   Persist alarms (incl. snooze), timers, focus,
                    stopwatch, pinned cities and preferences
                    (env CRABBY_CLOCK_STORE works too)
@@ -3380,7 +3400,7 @@ the top of the world list; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
 city-no-matches|ringing|alarm-snoozed|focus-break|a11y-focus|
-world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed|store-recovered
+world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed|store-recovered|spanish|world-page2
 renders those states for screenshots.
 Keyboard: Tab/Shift+Tab move focus, arrows move within the
 tab strip and between controls, Enter/Space activates.
@@ -3572,6 +3592,15 @@ fn apply_render_state(app: &mut App, state: &str) {
             // the toggle state render in 24-hour form.
             app.activate("hour12");
         }
+        "spanish" => {
+            app.locale = Locale::Es;
+            app.hour12 = false;
+            app.tab = 0;
+        }
+        "world-page2" => {
+            app.tab = 0;
+            app.city_page = 1;
+        }
         "focus-break" => {
             app.tab = 4;
             app.activate("focus-skip");
@@ -3622,6 +3651,24 @@ fn main() {
             .or_else(|| std::env::var_os("CRABBY_CLOCK_STORE").map(PathBuf::from))
     };
     let mut app = App::new(kind, demo, offset_min, offset_source, store, args.now);
+    // Locale: --lang wins, then env detection; a persisted
+    // preference (store v5) applies inside App::new load and
+    // is overridden here only when explicitly chosen.
+    if let Some(lang) = args.lang {
+        app.locale = lang;
+        app.hour12 = lang.default_hour12();
+    } else if std::env::var_os("CRABBY_CLOCK_LANG").is_some()
+        || std::env::var_os("LC_ALL").is_some()
+        || std::env::var_os("LANG").is_some()
+    {
+        let detected = Locale::detect();
+        if app.locale == Locale::En {
+            app.locale = detected;
+            if demo {
+                app.hour12 = detected.default_hour12();
+            }
+        }
+    }
     if let Some(tab) = args.tab {
         app.tab = tab;
     }
