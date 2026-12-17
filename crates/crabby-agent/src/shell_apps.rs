@@ -4036,6 +4036,9 @@ impl SemanticApp for RecoveryApp {
             desc("recovery", "list", "Providers, restore points, boot and reset options", false, false, schema(&[])),
             desc("recovery", "get", "Get one recovery object by id (provider:/boot:/reset:/backup:/point)", false, false, schema(&[("id", "string", true)])),
             desc("recovery", "plan_create", "Plan restore-point creation (plan only; execution is disabled, admin ack/typed phrase never taken from agent args)", true, true, schema(&[("provider_id", "string", true), ("label", "string", false)])),
+            desc("recovery", "health", "Readiness score, reasons and evidence-based recommendations", false, false, schema(&[])),
+            desc("recovery", "export", "Inventory export as CSV (providers, points, backups)", false, false, schema(&[])),
+            desc("recovery", "plan_retention", "Plan restore-point retention thinning (plan only; pruning disabled)", true, true, schema(&[("keep_last", "number", false)])),
             desc("recovery", "plan_drive", "Plan a recovery drive (plan only; writing is disabled)", true, true, schema(&[("label", "string", false)])),
         ]
     }
@@ -4051,6 +4054,13 @@ impl SemanticApp for RecoveryApp {
             "summary" => read(self.dispatch("recovery.summary", "", "")?),
             "list" => read(self.dispatch("recovery.list", "", "")?),
             "get" => read(self.dispatch("recovery.get", arg_str(args, "id")?, "")?),
+            "health" => read(self.dispatch("recovery.health", "", "")?),
+            "export" => read(self.dispatch("recovery.export", "", "")?),
+            "plan_retention" => {
+                let keep = args.get("keep_last").and_then(|v| v.as_f64()).map(|n| (n as i64).to_string()).unwrap_or_default();
+                let result = self.dispatch("recovery.plan_retention", "", &keep)?;
+                mutated(result, "plan only; nothing pruned, nothing to undo")
+            }
             "plan_create" => {
                 let result = self.dispatch(
                     "recovery.plan_create",
