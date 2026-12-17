@@ -827,8 +827,6 @@ impl SemanticApp for NotificationsApp {
                     "post" => (
                         true,
                         schema(&[
-                            ("app_id", "string", true),
-                            ("app_name", "string", false),
                             ("title", "string", true),
                             ("body", "string", false),
                             ("urgency", "string", false),
@@ -924,10 +922,11 @@ impl SemanticApp for NotificationsApp {
                 read(Json::obj(vec![("health", Json::s(line))]))
             }
             "post" => {
-                let app_id = arg_str(args, "app_id")?.to_string();
+                // Attribution is forced inside the facade; any
+                // caller-supplied app identity is ignored.
                 let mut new = crabby_notifications::model::NewNotification::new(
-                    &app_id,
-                    opt_str(args, "app_name").unwrap_or(&app_id),
+                    "crabby-agent",
+                    "Crabby Agent",
                     arg_str(args, "title")?,
                     opt_str(args, "body").unwrap_or(""),
                 );
@@ -942,7 +941,7 @@ impl SemanticApp for NotificationsApp {
                 if let Some(g) = opt_str(args, "group") {
                     new = new.group(g);
                 }
-                let outcome = self.api.post(new, now).map_err(err)?;
+                let outcome = self.api.post(new, confirmed, now).map_err(err)?;
                 mutated(
                     Json::obj(vec![
                         (
