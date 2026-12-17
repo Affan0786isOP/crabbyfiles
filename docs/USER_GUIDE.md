@@ -75,9 +75,9 @@ nothing else to install.
   Extraction overwrites same-named files; symlink/device entries are
   shown but never created. Archives are loaded into memory (512 MiB
   limit) and compress/extract run synchronously, so very large
-  archives will pause the window. RAR5 archives browse and extract
-  stored (uncompressed) entries; compressed RAR entries list but
-  cannot be extracted yet, and encrypted archives / RAR4 are not
+  archives will pause the window. RAR5 and RAR4 archives browse and
+  extract stored (uncompressed) entries; compressed RAR entries
+  list but cannot be extracted yet, and encrypted archives are not
   supported.
 - **Find duplicates** — size-then-hash duplicate finder (right-click menu).
 - **Disk usage** — treemap view of what's eating space.
