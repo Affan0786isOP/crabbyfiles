@@ -22,6 +22,19 @@
 //!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom
 //!   CRABBY_IMAGE_THEME=light|dark|glass (or --theme)
 //!   crabby-image-viewer --demo --render out.ppm --view exif
+//!
+//! Accessibility (issue #9, same pattern as Archive/Backup):
+//! every painted control is registered each frame in one
+//! `Hits` registry that drives pointer focus, Tab/Shift+Tab
+//! traversal (registration order; filmstrip/grid/albums/edit
+//! sliders are roving groups), Alt+letter mnemonics,
+//! Enter/Space activation and the published semantics tree
+//! served over AT-SPI. `CRABBY_IMAGE_VIEW=a11y-focus` renders
+//! the keyboard-focus state for screenshot QA. Honest limit:
+//! no real Orca/AT-SPI, Narrator or VoiceOver session has
+//! verified this app yet; the shared `ui::Role` has no Slider
+//! variant, so edit sliders publish as buttons whose labels
+//! carry the value and the arrow-key adjustment.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -41,9 +54,10 @@ use crabby_image_viewer::{
     Rotation, ViewTransform,
 };
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Image, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -226,10 +240,24 @@ struct App {
     // Info-panel curation: tag entry field.
     tag_text: String,
     tag_focus: bool,
+    // Accessibility (issue #9): shared settings/focus/semantics,
+    // the per-frame control registry, the AT bridge rendezvous
+    // and a focus target to apply after the next sync (surface
+    // switches move focus to the control that opened them).
+    a11y: SuiteA11y,
+    a11y_shared: ui::A11yShared,
+    hits: Hits,
+    pending_focus: Option<String>,
+    last_size: (f32, f32),
 }
 
 impl App {
     fn new(theme: Theme) -> Self {
+        // Shared accessibility settings (high contrast, reduced
+        // transparency/motion, text scale) resolve the theme so
+        // every surface honours Explorer/Shell Settings choices.
+        let a11y = SuiteA11y::load();
+        let theme = a11y.theme(theme.kind);
         Self {
             theme,
             items: Vec::new(),
@@ -280,6 +308,11 @@ impl App {
             sort: PhotoSort::NewestFirst,
             tag_text: String::new(),
             tag_focus: false,
+            a11y,
+            a11y_shared: ui::A11yShared::new(),
+            hits: Hits::default(),
+            pending_focus: None,
+            last_size: (1280.0, 800.0),
         }
     }
 
@@ -578,11 +611,12 @@ impl App {
                 };
             }
             Action::Theme => {
-                self.theme = match self.theme.kind {
-                    ThemeKind::Glass => suite::theme_for(ThemeKind::Dark),
-                    ThemeKind::Dark => suite::theme_for(ThemeKind::Light),
-                    ThemeKind::Light => suite::theme_for(ThemeKind::Glass),
+                let next = match self.theme.kind {
+                    ThemeKind::Glass => ThemeKind::Dark,
+                    ThemeKind::Dark => ThemeKind::Light,
+                    ThemeKind::Light => ThemeKind::Glass,
                 };
+                self.theme = self.a11y.theme(next);
             }
         }
     }
@@ -1122,10 +1156,642 @@ fn grid_cell(app: &App, w: f32, i: usize) -> Rect {
     )
 }
 
+// ---------- accessibility (issue #9) ----------
+//
+// One registry for pointer, keyboard and AT: `build_hits`
+// registers every painted control from the same geometry the
+// draw code uses, in Tab order (toolbar, current surface,
+// side panel, status). Filmstrip/grid photos, album cards and
+// edit sliders are roving groups (one Tab stop, arrows move
+// inside). `draw` syncs the registry, paints the focus ring
+// and publishes the audited semantics tree; `key_mod` and
+// `activate_id` route keyboard/AT activation through the same
+// helpers pointer clicks use.
+
+fn action_id(action: Action) -> &'static str {
+    match action {
+        Action::Gallery => "action:gallery",
+        Action::Albums => "action:albums",
+        Action::Edit => "action:edit",
+        Action::Prev => "action:prev",
+        Action::Next => "action:next",
+        Action::ZoomOut => "action:zoom-out",
+        Action::ZoomLabel => "action:zoom-label",
+        Action::ZoomIn => "action:zoom-in",
+        Action::Fit => "action:fit",
+        Action::Actual => "action:actual",
+        Action::Rotate => "action:rotate",
+        Action::Info => "action:info",
+        Action::Slideshow => "action:slideshow",
+        Action::Theme => "action:theme",
+    }
+}
+
+fn photo_label(app: &App, i: usize) -> String {
+    let name = app
+        .items
+        .get(i)
+        .map(|item| item.name.clone())
+        .unwrap_or_default();
+    let mut label = format!("{name}, photo {} of {}", i + 1, app.items.len());
+    if let Some(entry) = app.lib_id_of(i).and_then(|id| app.library.get(id)) {
+        if entry.favorite {
+            label.push_str(", favorite");
+        }
+        if entry.rating > 0 {
+            label.push_str(&format!(", {} stars", entry.rating));
+        }
+    }
+    label
+}
+
+fn build_hits(app: &mut App, w: f32, h: f32) {
+    app.hits.clear();
+    let vp = viewport(app, w, h);
+    // Toolbar, left to right as painted. Symbol-only buttons
+    // get full accessible names; toggles carry checked state.
+    if app.chrome {
+        for (r, action, label) in toolbar(app, w) {
+            let meta = match action {
+                Action::Gallery => HitMeta::button("Gallery")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.grid)
+                    .access_key('g')
+                    .shortcut("G"),
+                Action::Albums => HitMeta::button("Albums")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.albums_open)
+                    .access_key('a')
+                    .shortcut("A"),
+                Action::Edit => HitMeta::button("Edit")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.edit_open)
+                    .access_key('e')
+                    .shortcut("E"),
+                Action::Prev => HitMeta::button("Previous photo")
+                    .disabled(app.items.len() < 2)
+                    .shortcut("Left"),
+                Action::Next => HitMeta::button("Next photo")
+                    .disabled(app.items.len() < 2)
+                    .shortcut("Right"),
+                Action::ZoomOut => HitMeta::button("Zoom out")
+                    .disabled(app.image.is_none())
+                    .shortcut("-"),
+                Action::ZoomLabel => HitMeta::button(format!("Zoom {label}, fit to window"))
+                    .disabled(app.image.is_none()),
+                Action::ZoomIn => HitMeta::button("Zoom in")
+                    .disabled(app.image.is_none())
+                    .shortcut("+"),
+                Action::Fit => HitMeta::button("Fit to window")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.fit_mode)
+                    .disabled(app.image.is_none())
+                    .shortcut("0"),
+                Action::Actual => HitMeta::button("Actual size, 1 to 1")
+                    .disabled(app.image.is_none())
+                    .shortcut("1"),
+                Action::Rotate => HitMeta::button("Rotate")
+                    .disabled(app.image.is_none())
+                    .access_key('r')
+                    .shortcut("R"),
+                Action::Info => HitMeta::button("Info")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.info)
+                    .access_key('i')
+                    .shortcut("I"),
+                Action::Slideshow => HitMeta::button(if app.slideshow {
+                    "Pause slideshow"
+                } else {
+                    "Play slideshow"
+                })
+                .role(ui::Role::ToggleButton)
+                .checked(app.slideshow)
+                .disabled(app.items.len() < 2)
+                .shortcut("Space"),
+                Action::Theme => {
+                    HitMeta::button(format!("Theme: {}", suite::theme_name(app.theme.kind)))
+                        .access_key('t')
+                        .shortcut("T")
+                }
+            };
+            app.hits.push_semantic(r, action_id(action), meta);
+        }
+    }
+    // Current surface.
+    if app.items.is_empty() {
+        app.hits.push_semantic(
+            demo_button(vp),
+            "demo",
+            HitMeta::button("Open demo gallery"),
+        );
+    } else if app.albums_open {
+        let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
+        for (r, ctl, label, _active) in album_controls(app, area) {
+            let (id, meta) = match ctl {
+                AlbumCtl::Search => (
+                    "album-search",
+                    HitMeta::button(if app.search_text.is_empty() {
+                        "Search photos by name, folder or tag".to_string()
+                    } else {
+                        format!("Search photos: {}", app.search_text)
+                    })
+                    .role(ui::Role::TextField)
+                    .access_key('s'),
+                ),
+                AlbumCtl::Favorites => (
+                    "album-favorites",
+                    HitMeta::button("Favorites only")
+                        .role(ui::Role::ToggleButton)
+                        .checked(app.fav_only),
+                ),
+                AlbumCtl::Rating => (
+                    "album-rating",
+                    HitMeta::button(format!("Minimum rating: {label}")),
+                ),
+                AlbumCtl::Tag => ("album-tag", HitMeta::button(format!("Tag filter: {label}"))),
+                AlbumCtl::Sort => ("album-sort", HitMeta::button(label)),
+                AlbumCtl::Results => (
+                    "album-results",
+                    HitMeta::button(format!(
+                        "Show {} search results in gallery",
+                        app.search_results().len()
+                    )),
+                ),
+                AlbumCtl::NewAlbum => ("album-new", HitMeta::button("New album")),
+                AlbumCtl::Clear => (
+                    "album-clear",
+                    HitMeta::button("Clear search and filters")
+                        .disabled(!app.query_active() && app.search_text.is_empty()),
+                ),
+            };
+            app.hits.push_semantic(r, id, meta);
+        }
+        for (i, album) in app.library.albums().iter().enumerate() {
+            let r = album_card_rect(area, i);
+            if r.y() > area.bottom() || r.bottom() < area.y() {
+                continue;
+            }
+            app.hits.push_semantic(
+                r,
+                format!("album:{i}"),
+                HitMeta::button(format!("{}, {}", album.name, album.count_label()))
+                    .role(ui::Role::ListItem)
+                    .group("Albums")
+                    .selected(app.album_title == album.name),
+            );
+        }
+    } else if app.grid {
+        let area_w = w - right_w(app);
+        let area = Rect::new(0.0, top_h(), area_w, h - top_h() - status_h());
+        for (pos, i) in app.display_indices().into_iter().enumerate() {
+            let r = grid_cell(app, area_w, pos);
+            if r.bottom() < area.y() || r.y() > area.bottom() {
+                continue;
+            }
+            app.hits.push_semantic(
+                r,
+                format!("photo:{i}"),
+                HitMeta::button(photo_label(app, i))
+                    .role(ui::Role::ListItem)
+                    .group("Photos")
+                    .selected(i == app.index),
+            );
+        }
+    } else {
+        // Canvas: the photo itself is one Tab stop (Enter
+        // toggles fit/actual size, or restores chrome when the
+        // immersive view hid it), then the filmstrip group.
+        let name = app
+            .current()
+            .map(|item| item.name.clone())
+            .unwrap_or_default();
+        let label = if app.chrome {
+            format!(
+                "Photo: {name}, {} of {}. Enter toggles fit and actual size",
+                app.index + 1,
+                app.items.len()
+            )
+        } else {
+            format!(
+                "Photo: {name}, {} of {}. Controls hidden; activate or press Escape to show them",
+                app.index + 1,
+                app.items.len()
+            )
+        };
+        app.hits.push_semantic(
+            vp,
+            "photo-canvas",
+            HitMeta::button(label).role(ui::Role::Image),
+        );
+        for (i, r) in filmstrip_rects(app, w - right_w(app), h) {
+            app.hits.push_semantic(
+                r,
+                format!("photo:{i}"),
+                HitMeta::button(photo_label(app, i))
+                    .role(ui::Role::ListItem)
+                    .group("Filmstrip")
+                    .selected(i == app.index),
+            );
+        }
+    }
+    // Side panel: Edit sliders + buttons, or Info curation.
+    if app.edit_open {
+        let layout = edit_layout(w, h);
+        let stack = app.history.current();
+        let sliders = stack.adj.sliders();
+        for i in 0..10 {
+            let value = if i < 9 {
+                sliders[i].1
+            } else {
+                stack.straighten_deg
+            };
+            let r = Rect::new(
+                layout.panel.x() + 16.0,
+                layout.sliders_top + i as f32 * layout.slider_row_h,
+                layout.panel.width() - 32.0,
+                layout.slider_row_h - 2.0,
+            );
+            // No Slider variant in the shared Role enum: publish
+            // as a button whose label carries name, value and
+            // the arrow-key adjustment (honest limit, see docs).
+            app.hits.push_semantic(
+                r,
+                format!("edit-slider:{i}"),
+                HitMeta::button(format!(
+                    "{} slider, {value:.2}. Left and Right arrows adjust",
+                    edit_slider_label(i)
+                ))
+                .group("Edit sliders")
+                .selected(app.edit_focus == i),
+            );
+        }
+        for (n, (r, btn, label)) in edit_buttons(app, &layout).into_iter().enumerate() {
+            let meta = match btn {
+                EditBtn::Undo => HitMeta::button("Undo edit")
+                    .disabled(!app.history.can_undo())
+                    .shortcut("Ctrl+Z"),
+                EditBtn::Redo => HitMeta::button("Redo edit")
+                    .disabled(!app.history.can_redo())
+                    .shortcut("Ctrl+Y"),
+                EditBtn::Auto => HitMeta::button("Auto enhance"),
+                EditBtn::Reset => HitMeta::button("Reset edits and filter"),
+                EditBtn::FlipH => HitMeta::button("Flip horizontal")
+                    .role(ui::Role::ToggleButton)
+                    .checked(stack.flip_h),
+                EditBtn::FlipV => HitMeta::button("Flip vertical")
+                    .role(ui::Role::ToggleButton)
+                    .checked(stack.flip_v),
+                EditBtn::Compare => HitMeta::button("Compare before edit")
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.compare_before),
+                EditBtn::Export => HitMeta::button(label),
+                EditBtn::Aspect(i) => {
+                    HitMeta::button(format!("Crop aspect: {}", AspectPreset::ALL[i].label()))
+                        .role(ui::Role::RadioButton)
+                        .group("Crop aspect")
+                }
+                EditBtn::Filter(i) => HitMeta::button(format!("Filter: {}", FILTERS[i].1))
+                    .role(ui::Role::RadioButton)
+                    .group("Filters")
+                    .checked(app.filter == FILTERS[i].0)
+                    .selected(app.filter == FILTERS[i].0),
+                EditBtn::Format => HitMeta::button(format!("Export format: {label}")),
+                EditBtn::JpegQuality => {
+                    HitMeta::button(format!("JPEG export quality: {}", app.export_jpeg_quality))
+                }
+                EditBtn::MaxDim => HitMeta::button(format!("Export size cap: {label}")),
+                EditBtn::ResampleKind => HitMeta::button(format!("Export resampler: {label}")),
+            };
+            app.hits.push_semantic(r, format!("edit-btn:{n}"), meta);
+        }
+    } else if app.info {
+        let top = if app.chrome { top_h() } else { 0.0 };
+        let bottom = if app.chrome { h - status_h() } else { h };
+        let panel = Rect::new(w - INFO_W, top, INFO_W, bottom - top);
+        let layout = curation_layout(panel, bottom);
+        let entry = app.current_entry();
+        let favorite = entry.map(|e| e.favorite).unwrap_or(false);
+        let rating = entry.map(|e| e.rating).unwrap_or(0);
+        let no_photo = app.items.is_empty();
+        app.hits.push_semantic(
+            layout.favorite,
+            "curation-favorite",
+            HitMeta::button("Favorite")
+                .role(ui::Role::ToggleButton)
+                .checked(favorite)
+                .disabled(no_photo)
+                .access_key('v')
+                .shortcut("V"),
+        );
+        for (i, r) in layout.stars.iter().enumerate() {
+            app.hits.push_semantic(
+                *r,
+                format!("curation-star:{}", i + 1),
+                HitMeta::button(format!(
+                    "Rate {} star{}",
+                    i + 1,
+                    if i == 0 { "" } else { "s" }
+                ))
+                .role(ui::Role::RadioButton)
+                .group("Star rating")
+                .checked(rating == i as u8 + 1)
+                .selected(rating == i as u8 + 1)
+                .disabled(no_photo),
+            );
+        }
+        app.hits.push_semantic(
+            layout.tag_field,
+            "tag-field",
+            HitMeta::button(if app.tag_text.is_empty() {
+                "Add a tag".to_string()
+            } else {
+                format!("Add a tag: {}", app.tag_text)
+            })
+            .role(ui::Role::TextField)
+            .disabled(no_photo),
+        );
+        app.hits.push_semantic(
+            layout.tag_add,
+            "tag-add",
+            HitMeta::button("Add tag").disabled(no_photo),
+        );
+        app.hits.push_semantic(
+            layout.album,
+            "curation-album",
+            HitMeta::button(if app.library.user_albums().is_empty() {
+                "Add to album, creates Keepers".to_string()
+            } else {
+                "Add to album".to_string()
+            })
+            .disabled(no_photo),
+        );
+    }
+    // Status bar: announced, never a Tab stop.
+    if app.chrome {
+        let status = if app.status.is_empty() {
+            match app.current() {
+                Some(item) => format!("{}, {} of {}", item.name, app.index + 1, app.items.len()),
+                None => "No photos open".to_string(),
+            }
+        } else {
+            app.status.clone()
+        };
+        app.hits.push_semantic(
+            Rect::new(0.0, h - status_h(), w, status_h()),
+            "status",
+            HitMeta::button(status)
+                .role(ui::Role::StatusBar)
+                .disabled(true),
+        );
+    }
+}
+
+/// Rebuild + sync the registry and apply any pending focus
+/// move (surface switches, AT commands, edge stepping).
+fn sync_a11y(app: &mut App, w: f32, h: f32) {
+    app.last_size = (w, h);
+    build_hits(app, w, h);
+    app.a11y.sync_hits(&app.hits);
+    if let Some(id) = app.pending_focus.take() {
+        if app.a11y.focus(&id) {
+            apply_focus_id(app, &id);
+        }
+    }
+}
+
+/// Keep the app's own focus flags in step with a11y focus:
+/// text fields capture typing only while focused, and the
+/// Edit slider row follows slider focus.
+fn apply_focus_id(app: &mut App, id: &str) {
+    app.search_focus = id == "album-search";
+    app.tag_focus = id == "tag-field";
+    if let Some(n) = id.strip_prefix("edit-slider:") {
+        if let Ok(i) = n.parse::<usize>() {
+            app.edit_focus = i.min(9);
+        }
+    }
+}
+
+/// Open an album card into the grid (pointer, keyboard and AT
+/// share this path).
+fn open_album(app: &mut App, i: usize) {
+    let albums = app.library.albums();
+    let Some(album) = albums.get(i) else { return };
+    let index_of = app.lib_index_of.clone();
+    let indices: Vec<usize> = album
+        .photo_ids
+        .iter()
+        .filter_map(|id| index_of.get((id - 1) as usize).copied())
+        .collect();
+    if let Some(first) = indices.first() {
+        app.goto(*first);
+    }
+    app.album_title = album.name.clone();
+    app.album_filter = Some(indices);
+    app.albums_open = false;
+    app.grid = true;
+    app.grid_scroll = 0.0;
+    app.pending_focus = Some(format!("photo:{}", app.index));
+}
+
+/// Activate a registered control by id through the same
+/// helpers pointer clicks use. Disabled/unknown ids refuse.
+fn activate_id(app: &mut App, id: &str, vp: Rect) {
+    let (w, h) = app.last_size;
+    let disabled = app
+        .hits
+        .entries()
+        .find(|(_, hid, _)| *hid == id)
+        .map(|(_, _, meta)| meta.disabled)
+        .unwrap_or(true);
+    if disabled {
+        return;
+    }
+    match id {
+        "demo" => app.open_demo(),
+        "photo-canvas" => {
+            if !app.chrome {
+                app.chrome = true;
+                app.pending_focus = Some("action:gallery".into());
+            } else if app.fit_mode {
+                if let Some(img) = &app.image {
+                    let (iw, ih) = (img.width, img.height);
+                    app.transform.set_scale_at(vp, iw, ih, vp.center(), 1.0);
+                    app.fit_mode = false;
+                }
+            } else {
+                app.fit_mode = true;
+                app.fit_pending = true;
+            }
+        }
+        "album-search" => apply_focus_id(app, id),
+        "album-favorites" => album_control_click(app, AlbumCtl::Favorites),
+        "album-rating" => album_control_click(app, AlbumCtl::Rating),
+        "album-tag" => album_control_click(app, AlbumCtl::Tag),
+        "album-sort" => album_control_click(app, AlbumCtl::Sort),
+        "album-results" => {
+            album_control_click(app, AlbumCtl::Results);
+            app.pending_focus = Some(format!("photo:{}", app.index));
+        }
+        "album-new" => album_control_click(app, AlbumCtl::NewAlbum),
+        "album-clear" => album_control_click(app, AlbumCtl::Clear),
+        "curation-favorite" => app.toggle_favorite(),
+        "tag-field" => apply_focus_id(app, id),
+        "tag-add" => app.add_current_tag(),
+        "curation-album" => app.add_current_to_album(),
+        _ => {
+            if let Some(action) = [
+                Action::Gallery,
+                Action::Albums,
+                Action::Edit,
+                Action::Prev,
+                Action::Next,
+                Action::ZoomOut,
+                Action::ZoomLabel,
+                Action::ZoomIn,
+                Action::Fit,
+                Action::Actual,
+                Action::Rotate,
+                Action::Info,
+                Action::Slideshow,
+                Action::Theme,
+            ]
+            .into_iter()
+            .find(|a| action_id(*a) == id)
+            {
+                app.do_action(action, vp);
+            } else if let Some(n) = id.strip_prefix("photo:") {
+                if let Ok(i) = n.parse::<usize>() {
+                    app.goto(i);
+                    if app.grid {
+                        // Enter on a grid photo opens it.
+                        app.grid = false;
+                        app.pending_focus = Some("photo-canvas".into());
+                    }
+                }
+            } else if let Some(n) = id.strip_prefix("album:") {
+                if let Ok(i) = n.parse::<usize>() {
+                    open_album(app, i);
+                }
+            } else if let Some(n) = id.strip_prefix("edit-slider:") {
+                if let Ok(i) = n.parse::<usize>() {
+                    app.edit_focus = i.min(9);
+                    app.status = format!(
+                        "{} slider (Left/Right arrows adjust)",
+                        edit_slider_label(app.edit_focus)
+                    );
+                }
+            } else if let Some(n) = id.strip_prefix("edit-btn:") {
+                if let Ok(n) = n.parse::<usize>() {
+                    let layout = edit_layout(w, h);
+                    if let Some((r, _, _)) = edit_buttons(app, &layout).into_iter().nth(n) {
+                        edit_panel_click(app, r.center(), w, h);
+                    }
+                }
+            } else if let Some(n) = id.strip_prefix("curation-star:") {
+                if let Ok(rating) = n.parse::<u8>() {
+                    app.set_current_rating(rating);
+                }
+            }
+        }
+    }
+}
+
+/// Drain AT commands (AT-SPI Action/EditableText/Selection/
+/// Value) into the same activation paths. Returns true when
+/// anything was queued so the caller redraws.
+fn poll_a11y_commands(app: &mut App) -> bool {
+    let commands = app.a11y_shared.drain_commands();
+    if commands.is_empty() {
+        return false;
+    }
+    let (w, h) = app.last_size;
+    sync_a11y(app, w, h);
+    let vp = viewport(app, w, h);
+    for command in commands {
+        match command {
+            ui::A11yCommand::Activate { action_id } => {
+                let disabled = app
+                    .hits
+                    .entries()
+                    .find(|(_, id, _)| *id == action_id)
+                    .map(|(_, _, meta)| meta.disabled)
+                    .unwrap_or(true);
+                if !disabled {
+                    app.a11y.pointer_focus(&action_id);
+                    apply_focus_id(app, &action_id);
+                    activate_id(app, &action_id, vp);
+                }
+            }
+            ui::A11yCommand::Focus { action_id } => {
+                if app.a11y.focus(&action_id) {
+                    apply_focus_id(app, &action_id);
+                }
+            }
+            ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                "album-search" => {
+                    app.search_text = text.chars().take(80).collect();
+                    app.a11y.focus("album-search");
+                    apply_focus_id(app, "album-search");
+                }
+                "tag-field" => {
+                    app.tag_text = text.chars().take(80).collect();
+                    app.a11y.focus("tag-field");
+                    apply_focus_id(app, "tag-field");
+                }
+                _ => {}
+            },
+            ui::A11yCommand::SetValue { action_id, value } => {
+                // Slider range value as a 0..1 fraction of the
+                // slider's range (the label carries the value).
+                if let Some(n) = action_id.strip_prefix("edit-slider:") {
+                    if let Ok(i) = n.parse::<usize>() {
+                        let start = app.history.current();
+                        edit_slider_value(app, i.min(9), value as f32);
+                        app.history.commit_from(edit_slider_label(i.min(9)), start);
+                    }
+                }
+            }
+            ui::A11yCommand::SelectChild {
+                action_id, index, ..
+            } => {
+                // Selection containers are the semantic groups
+                // (Filmstrip, Photos, Albums, ...): resolve the
+                // child index through the published tree.
+                let tree = app
+                    .a11y
+                    .semantic_tree("Crabby Image Viewer", Rect::new(0.0, 0.0, w, h));
+                let mut stack = vec![&tree];
+                let mut target = None;
+                while let Some(node) = stack.pop() {
+                    if node.action_id.as_deref() == Some(action_id.as_str()) {
+                        target = node.children.get(index).and_then(|c| c.action_id.clone());
+                        break;
+                    }
+                    stack.extend(node.children.iter());
+                }
+                if let Some(id) = target {
+                    app.a11y.pointer_focus(&id);
+                    apply_focus_id(app, &id);
+                    activate_id(app, &id, vp);
+                }
+            }
+            // No caret/selection model in the text fields:
+            // honestly unhandled.
+            ui::A11yCommand::SetTextSelection { .. }
+            | ui::A11yCommand::SelectAll { .. }
+            | ui::A11yCommand::ClearSelection { .. } => {}
+        }
+        sync_a11y(app, w, h);
+    }
+    true
+}
+
 // ---------- drawing ----------
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let vp = viewport(app, w, h);
     app.last_vp = vp;
+    app.last_size = (w, h);
     if app.fit_pending || (app.fit_mode && !app.grid) {
         // Fit is recomputed on resize too: cheap and always correct.
         if app.fit_pending {
@@ -1174,13 +1840,30 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.chrome {
         draw_filmstrip(app, text, fb, w, h, scale);
     }
+    // One registry for pointer, keyboard and AT: sync this
+    // frame's controls, apply pending focus, paint the ring on
+    // top, publish the audited snapshot for the AT-SPI bridge
+    // (issue #9). Publishing never blocks drawing.
+    sync_a11y(app, w, h);
+    {
+        let mut p = Painter::new(fb);
+        p.set_scale(scale);
+        let pal = app.a11y.palette(app.theme.kind);
+        app.a11y.draw_focus_ring(&mut p, &pal);
+    }
+    if let (Some(node), _issues) = app
+        .a11y
+        .publish("Crabby Image Viewer", Rect::new(0.0, 0.0, w, h))
+    {
+        app.a11y_shared.set(node);
+    }
 }
 
 fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     let theme = app.theme;
     // Navy OS chrome band in every theme (suite identity), accent
     // hairline under it; toolbar click rects unchanged.
-    let pal = suite::palette(theme.kind);
+    let pal = app.a11y.palette(theme.kind);
     let bar = Rect::new(0.0, 0.0, w, top_h());
     let (top, bottom) = if theme.is_glass() {
         (Color::rgb(0x1b, 0x3a, 0x5f), Color::rgb(0x0b, 0x1c, 0x30))
@@ -1231,7 +1914,7 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
             p,
             r,
             style,
-            &suite::palette(theme.kind),
+            &app.a11y.palette(theme.kind),
             suite::BtnState {
                 hover: hov,
                 ..Default::default()
@@ -1455,7 +2138,7 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     let theme = app.theme;
     let strip = Rect::new(0.0, h - status_h() - FILM_H, w, FILM_H);
     // Navy filmstrip tray matching the toolbar/status chrome.
-    let pal = suite::palette(theme.kind);
+    let pal = app.a11y.palette(theme.kind);
     let (top, bottom) = if theme.is_glass() {
         (Color::rgb(0x16, 0x30, 0x4f), Color::rgb(0x0b, 0x1c, 0x30))
     } else {
@@ -1865,7 +2548,7 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                     &mut p,
                     r,
                     style,
-                    &suite::palette(theme.kind),
+                    &app.a11y.palette(theme.kind),
                     suite::BtnState {
                         hover: r.contains(app.hover),
                         ..Default::default()
@@ -2320,7 +3003,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             p,
             r,
             style,
-            &suite::palette(theme.kind),
+            &app.a11y.palette(theme.kind),
             suite::BtnState {
                 hover: r.contains(app.hover) && enabled,
                 ..Default::default()
@@ -2415,7 +3098,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         p,
         layout.favorite,
         style,
-        &suite::palette(theme.kind),
+        &app.a11y.palette(theme.kind),
         suite::BtnState {
             hover: layout.favorite.contains(app.hover),
             ..Default::default()
@@ -2499,7 +3182,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         p,
         layout.tag_add,
         suite::Btn::Normal,
-        &suite::palette(theme.kind),
+        &app.a11y.palette(theme.kind),
         suite::BtnState {
             hover: layout.tag_add.contains(app.hover),
             ..Default::default()
@@ -2511,7 +3194,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         p,
         layout.album,
         suite::Btn::Normal,
-        &suite::palette(theme.kind),
+        &app.a11y.palette(theme.kind),
         suite::BtnState {
             hover: layout.album.contains(app.hover),
             ..Default::default()
@@ -2650,7 +3333,7 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = app.theme;
     // Navy status band matching the toolbar (suite chrome pair).
-    let pal = suite::palette(theme.kind);
+    let pal = app.a11y.palette(theme.kind);
     let bar = Rect::new(0.0, h - status_h(), w, status_h());
     let (top, bottom) = if theme.is_glass() {
         (Color::rgb(0x1b, 0x3a, 0x5f), Color::rgb(0x0b, 0x1c, 0x30))
@@ -2726,6 +3409,15 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let vp = viewport(app, w, h);
+    // Focus follows the pointer so a following Tab continues
+    // from the clicked control (ring suppressed for pointer
+    // modality unless always-visible is set).
+    sync_a11y(app, w, h);
+    if let Some(id) = app.hits.hit(pt).map(str::to_string) {
+        if app.a11y.pointer_focus(&id) {
+            apply_focus_id(app, &id);
+        }
+    }
     if app.chrome && y < top_h() {
         for (r, action, _) in toolbar(app, w) {
             if r.contains(pt) {
@@ -2750,23 +3442,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         app.search_focus = false;
-        let albums = app.library.albums();
-        let index_of = app.lib_index_of.clone();
-        for (i, album) in albums.iter().enumerate() {
+        for i in 0..app.library.albums().len() {
             if album_card_rect(area, i).contains(pt) {
-                let indices: Vec<usize> = album
-                    .photo_ids
-                    .iter()
-                    .filter_map(|id| index_of.get((id - 1) as usize).copied())
-                    .collect();
-                if let Some(first) = indices.first() {
-                    app.goto(*first);
-                }
-                app.album_title = album.name.clone();
-                app.album_filter = Some(indices);
-                app.albums_open = false;
-                app.grid = true;
-                app.grid_scroll = 0.0;
+                open_album(app, i);
                 return;
             }
         }
@@ -3023,11 +3701,65 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
     }
 }
 
+#[cfg(test)]
 fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
-    // Returns true to quit.
-    // Text fields (Albums search, Info tag entry) capture typing
-    // before any single-letter shortcut can fire.
-    if !ctrl && (app.search_focus || app.tag_focus) {
+    key_mod(
+        app,
+        key,
+        Modifiers {
+            ctrl,
+            ..Modifiers::NONE
+        },
+        vp,
+    )
+}
+
+/// Keyboard routing (issue #9): Tab/Shift+Tab traverse the
+/// registered controls in paint order (roving groups share one
+/// stop), Alt+letter mnemonics jump, arrows move inside a
+/// focused group (photo selection follows focus), Enter/Space
+/// activate the focused control. Legacy behaviour is preserved
+/// when nothing is focused: arrows step photos (or nudge the
+/// Edit slider), Space plays/pauses the slideshow, Enter opens
+/// the grid photo, single-letter shortcuts still work, and
+/// text fields capture typing. Returns true to quit (never).
+fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
+    let (w, h) = app.last_size;
+    sync_a11y(app, w, h);
+    // Alt+letter mnemonics, even from a text field.
+    if modifiers.alt && !modifiers.ctrl {
+        if let Key::Char(c) = key {
+            if let A11yKeyOutcome::Focused(id) = app
+                .a11y
+                .handle_key(A11yKey::AccessKey(c.to_ascii_lowercase()))
+            {
+                apply_focus_id(app, &id);
+            }
+            return false;
+        }
+    }
+    // Tab traversal always belongs to the registry; leaving a
+    // text field by Tab ends its typing capture.
+    if key == Key::Tab {
+        let outcome = app.a11y.handle_key(if modifiers.shift {
+            A11yKey::ShiftTab
+        } else {
+            A11yKey::Tab
+        });
+        match outcome {
+            A11yKeyOutcome::Focused(id) => apply_focus_id(app, &id),
+            _ if app.edit_open => {
+                // No registry stop moved (shouldn't happen with
+                // the panel open): keep the legacy slider cycle.
+                app.edit_focus = (app.edit_focus + 1) % 10;
+            }
+            _ => {}
+        }
+        return false;
+    }
+    // Text fields (Albums search, Info tag entry) capture
+    // typing before any single-letter shortcut can fire.
+    if !modifiers.ctrl && (app.search_focus || app.tag_focus) {
         let field = if app.search_focus {
             &mut app.search_text
         } else {
@@ -3053,36 +3785,129 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
             Key::Enter => {
                 if app.search_focus {
                     app.open_search_results();
+                    app.pending_focus = Some(format!("photo:{}", app.index));
                 } else {
                     app.add_current_tag();
                 }
                 return false;
             }
             Key::Escape => {
+                let back = if app.search_focus {
+                    "action:albums"
+                } else {
+                    "action:info"
+                };
                 app.search_focus = false;
                 app.tag_focus = false;
+                app.pending_focus = Some(back.into());
                 return false;
             }
             _ => return false,
+        }
+    }
+    let focused = app.a11y.focused_id().map(str::to_string);
+    // Enter/Space activate the focused control; with no focus
+    // they keep their legacy meanings below.
+    if matches!(key, Key::Enter | Key::Space) && focused.is_some() {
+        if let A11yKeyOutcome::Activate(id) = app.a11y.handle_key(if key == Key::Enter {
+            A11yKey::Enter
+        } else {
+            A11yKey::Space
+        }) {
+            activate_id(app, &id, vp);
+            sync_a11y(app, w, h);
+        }
+        return false;
+    }
+    // Arrows/Home/End/Page keys: a focused slider nudges with
+    // Left/Right; a focused group member moves focus inside
+    // the group (photo selection follows); anything else keeps
+    // the legacy photo stepping.
+    let nav = match key {
+        Key::Left => Some(A11yKey::Left),
+        Key::Right => Some(A11yKey::Right),
+        Key::Up => Some(A11yKey::Up),
+        Key::Down => Some(A11yKey::Down),
+        Key::Home => Some(A11yKey::Home),
+        Key::End => Some(A11yKey::End),
+        Key::PageUp => Some(A11yKey::PageUp),
+        Key::PageDown => Some(A11yKey::PageDown),
+        _ => None,
+    };
+    if let Some(nav_key) = nav {
+        let in_group = focused.as_deref().is_some_and(|id| {
+            id.starts_with("photo:")
+                || id.starts_with("album:")
+                || id.starts_with("edit-slider:")
+                || id.starts_with("curation-star:")
+                || id.starts_with("edit-btn:")
+        });
+        if app.edit_open
+            && matches!(key, Key::Left | Key::Right)
+            && (focused.is_none()
+                || focused
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("edit-slider:")))
+        {
+            edit_slider_nudge(app, if key == Key::Left { -1.0 } else { 1.0 });
+            return false;
+        }
+        if in_group {
+            match app.a11y.handle_key(nav_key) {
+                A11yKeyOutcome::Focused(id) => {
+                    apply_focus_id(app, &id);
+                    if let Some(n) = id.strip_prefix("photo:") {
+                        if let Ok(i) = n.parse::<usize>() {
+                            app.goto(i);
+                        }
+                    }
+                    return false;
+                }
+                A11yKeyOutcome::Trapped => {
+                    // At the filmstrip/grid edge, Left/Right keep
+                    // stepping photos; focus follows the new
+                    // current photo once it registers.
+                    if focused
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("photo:"))
+                        && matches!(key, Key::Left | Key::Right)
+                    {
+                        app.step(if key == Key::Left { -1 } else { 1 });
+                        app.pending_focus = Some(format!("photo:{}", app.index));
+                        sync_a11y(app, w, h);
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        } else if focused.is_some() && matches!(key, Key::Left | Key::Right | Key::Up | Key::Down) {
+            // Spatial arrow movement between loose controls
+            // (toolbar, album controls, curation).
+            if let A11yKeyOutcome::Focused(id) = app.a11y.handle_key(nav_key) {
+                apply_focus_id(app, &id);
+                return false;
+            }
         }
     }
     match key {
         Key::Escape => {
             if app.edit_open {
                 app.edit_open = false;
+                app.pending_focus = Some("action:edit".into());
             } else if app.albums_open {
                 app.albums_open = false;
+                app.pending_focus = Some("action:albums".into());
             } else if app.grid {
                 app.grid = false;
+                app.pending_focus = Some("action:gallery".into());
             } else if !app.chrome {
                 app.chrome = true;
+                app.pending_focus = Some("action:gallery".into());
             } else if app.info {
                 app.info = false;
+                app.pending_focus = Some("action:info".into());
             }
         }
-        Key::Tab if app.edit_open => app.edit_focus = (app.edit_focus + 1) % 10,
-        Key::Left if app.edit_open => edit_slider_nudge(app, -1.0),
-        Key::Right if app.edit_open => edit_slider_nudge(app, 1.0),
         Key::Left => app.step(-1),
         Key::Right => app.step(1),
         Key::Home => app.goto(0),
@@ -3103,7 +3928,7 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
             let cols = grid_cols(vp.width()) as i32;
             app.step(cols);
         }
-        Key::Char(c) if !ctrl => match c.to_ascii_lowercase() {
+        Key::Char(c) if !modifiers.ctrl && !modifiers.alt => match c.to_ascii_lowercase() {
             'g' => app.do_action(Action::Gallery, vp),
             'a' => app.do_action(Action::Albums, vp),
             'e' => app.do_action(Action::Edit, vp),
@@ -3191,7 +4016,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -3352,6 +4177,11 @@ fn main() {
             app.info = true;
         }
         "exif" | "info" => app.info = true,
+        "a11y-focus" => {
+            app.status =
+                "Keyboard focus on the filmstrip. Tab moves, arrows choose a photo, Enter opens."
+                    .into();
+        }
         "zoom" => {
             app.fit_mode = false;
             app.fit_pending = false;
@@ -3365,6 +4195,22 @@ fn main() {
     if let Some(path) = &args.render {
         let (w, h) = args.size;
         let mut fb = Framebuffer::new(w, h);
+        if args.view == "a11y-focus" {
+            // Warm draw registers the controls; Tab to the
+            // filmstrip so the focus ring is visible in the shot.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            let vp = viewport(&app, w as f32, h as f32);
+            for _ in 0..40 {
+                if app
+                    .a11y
+                    .focused_id()
+                    .is_some_and(|id| id.starts_with("photo:"))
+                {
+                    break;
+                }
+                key_mod(&mut app, Key::Tab, Modifiers::NONE, vp);
+            }
+        }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         if app.status == "__zoom__" {
             app.status.clear();
@@ -3408,6 +4254,22 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge (issue #9): serves the published tree and
+    // queues Action/EditableText/Selection/Value commands back
+    // to the app. Graceful when no a11y bus is present;
+    // CRABBY_A11Y_DISABLE=1 opts out, as in Archive/Backup.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Image Viewer"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
+    // Register controls before the first event so an early
+    // click/keyboard/AT command already has a registry.
+    sync_a11y(&mut app, w as f32, h as f32);
     let mut last_title = String::new();
     loop {
         let timeout = if app.anim.is_some() || app.slideshow {
@@ -3415,7 +4277,7 @@ fn main() {
         } else {
             Duration::from_millis(500)
         };
-        let mut dirty = app.tick();
+        let mut dirty = app.tick() | poll_a11y_commands(&mut app);
         match window.next_event(timeout) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -3464,6 +4326,8 @@ fn main() {
                             26.0,
                         );
                         if hit.contains(Point::new(x as f32, y as f32)) {
+                            app.edit_focus = i;
+                            app.a11y.pointer_focus(&format!("edit-slider:{i}"));
                             app.edit_drag = Some((i, app.history.current()));
                             let frac = (x as f32 - track.x()) / track.width();
                             edit_slider_value(&mut app, i, frac);
@@ -3563,7 +4427,7 @@ fn main() {
                     }
                 } else {
                     let vp = viewport(&app, w as f32, h as f32);
-                    key(&mut app, k, false, vp);
+                    key_mod(&mut app, k, modifiers, vp);
                 }
                 dirty = true;
             }
@@ -3730,5 +4594,254 @@ mod gui_wiring_tests {
         // Sidecar carries the curation for real galleries.
         let sidecar = app.library.to_sidecar();
         assert!(sidecar.contains("keeper"));
+    }
+
+    fn demo_app() -> App {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        sync_a11y(&mut app, 1280.0, 800.0);
+        app
+    }
+
+    fn meta<'a>(app: &'a App, id: &str) -> &'a HitMeta {
+        app.hits
+            .entries()
+            .find(|(_, hid, _)| *hid == id)
+            .map(|(_, _, m)| m)
+            .unwrap_or_else(|| panic!("no hit {id}"))
+    }
+
+    #[test]
+    fn a11y_registry_labels_roles_and_states() {
+        let mut app = demo_app();
+        // Toolbar: full names for symbol buttons, toggle state.
+        assert_eq!(meta(&app, "action:prev").label, "Previous photo");
+        assert_eq!(meta(&app, "action:next").label, "Next photo");
+        assert_eq!(meta(&app, "action:gallery").role, ui::Role::ToggleButton);
+        assert!(!meta(&app, "action:gallery").checked);
+        assert!(meta(&app, "action:fit").checked);
+        assert!(meta(&app, "action:zoom-label").label.contains("Zoom"));
+        // Canvas + filmstrip: image role, selected current photo.
+        assert_eq!(meta(&app, "photo-canvas").role, ui::Role::Image);
+        assert!(meta(&app, "photo-canvas").label.contains("crab-sunset.jpg"));
+        let current = format!("photo:{}", app.index);
+        assert!(meta(&app, &current).selected);
+        assert_eq!(meta(&app, &current).role, ui::Role::ListItem);
+        assert_eq!(meta(&app, &current).group.as_deref(), Some("Filmstrip"));
+        assert!(meta(&app, &current).label.contains("photo 3 of 6"));
+        // Status is published but never a Tab stop.
+        assert_eq!(meta(&app, "status").role, ui::Role::StatusBar);
+        assert!(meta(&app, "status").disabled);
+        // Published tree audits clean (no error-severity issues).
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Image Viewer", Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert!(node.is_some());
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "semantic errors: {issues:?}"
+        );
+        // Albums surface: search field, toggle, album cards.
+        app.albums_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert_eq!(meta(&app, "album-search").role, ui::Role::TextField);
+        assert_eq!(meta(&app, "album-favorites").role, ui::Role::ToggleButton);
+        assert!(app
+            .hits
+            .entries()
+            .any(|(_, id, m)| id.starts_with("album:") && m.group.as_deref() == Some("Albums")));
+        // Edit panel: sliders carry name+value, undo disabled
+        // with empty history, filter radio checked state.
+        app.albums_open = false;
+        app.edit_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(meta(&app, "edit-slider:0")
+            .label
+            .starts_with("Exposure slider"));
+        assert_eq!(
+            meta(&app, "edit-slider:0").group.as_deref(),
+            Some("Edit sliders")
+        );
+        let undo = app
+            .hits
+            .entries()
+            .find(|(_, _, m)| m.label == "Undo edit")
+            .map(|(_, _, m)| m.disabled);
+        assert_eq!(undo, Some(true));
+        // Info curation: favorite toggle, star radios, tag field.
+        app.edit_open = false;
+        app.info = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert_eq!(meta(&app, "curation-favorite").role, ui::Role::ToggleButton);
+        assert_eq!(meta(&app, "curation-star:3").role, ui::Role::RadioButton);
+        assert_eq!(meta(&app, "tag-field").role, ui::Role::TextField);
+    }
+
+    #[test]
+    fn a11y_tab_traversal_and_activation() {
+        let mut app = demo_app();
+        let vp = viewport(&app, 1280.0, 800.0);
+        // Tab order starts at the toolbar, in paint order.
+        key_mod(&mut app, Key::Tab, Modifiers::NONE, vp);
+        assert_eq!(app.a11y.focused_id(), Some("action:gallery"));
+        key_mod(&mut app, Key::Tab, Modifiers::NONE, vp);
+        assert_eq!(app.a11y.focused_id(), Some("action:albums"));
+        // Shift+Tab goes back; wrapping reaches the last stop.
+        key_mod(
+            &mut app,
+            Key::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            vp,
+        );
+        assert_eq!(app.a11y.focused_id(), Some("action:gallery"));
+        key_mod(
+            &mut app,
+            Key::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            vp,
+        );
+        assert!(
+            app.a11y
+                .focused_id()
+                .is_some_and(|id| id.starts_with("photo:")),
+            "wrap lands on filmstrip group, got {:?}",
+            app.a11y.focused_id()
+        );
+        // Arrows inside the filmstrip move focus and selection.
+        let before = app.index;
+        key_mod(&mut app, Key::Right, Modifiers::NONE, vp);
+        assert_eq!(app.index, (before + 1) % app.items.len());
+        assert_eq!(
+            app.a11y.focused_id(),
+            Some(format!("photo:{}", app.index).as_str())
+        );
+        // Alt+letter mnemonic jumps to Info; Enter activates it.
+        key_mod(
+            &mut app,
+            Key::Char('i'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+            vp,
+        );
+        assert_eq!(app.a11y.focused_id(), Some("action:info"));
+        key_mod(&mut app, Key::Enter, Modifiers::NONE, vp);
+        assert!(app.info);
+        // Space on the focused Slideshow toggle plays/pauses
+        // instead of the legacy global toggle path.
+        app.a11y.focus("action:slideshow");
+        sync_a11y(&mut app, 1280.0, 800.0);
+        key_mod(&mut app, Key::Space, Modifiers::NONE, vp);
+        assert!(app.slideshow);
+        // Grid: Enter on a focused photo opens it.
+        app.slideshow = false;
+        app.info = false;
+        app.grid = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(app.a11y.focus(&format!("photo:{}", app.index)));
+        key_mod(&mut app, Key::Enter, Modifiers::NONE, vp);
+        assert!(!app.grid);
+    }
+
+    #[test]
+    fn a11y_text_field_and_slider_focus_sync() {
+        let mut app = demo_app();
+        let vp = viewport(&app, 1280.0, 800.0);
+        // Focusing search by traversal captures typing; Tab
+        // leaves and ends capture.
+        app.albums_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(app.a11y.focus("album-search"));
+        apply_focus_id(&mut app, "album-search");
+        for c in "coast".chars() {
+            key_mod(&mut app, Key::Char(c), Modifiers::NONE, vp);
+        }
+        assert_eq!(app.search_text, "coast");
+        key_mod(&mut app, Key::Tab, Modifiers::NONE, vp);
+        assert!(!app.search_focus);
+        assert_eq!(app.a11y.focused_id(), Some("album-favorites"));
+        // Escape from the field returns focus to Albums.
+        assert!(app.a11y.focus("album-search"));
+        apply_focus_id(&mut app, "album-search");
+        key_mod(&mut app, Key::Escape, Modifiers::NONE, vp);
+        assert!(!app.search_focus);
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert_eq!(app.a11y.focused_id(), Some("action:albums"));
+        // Slider focus syncs edit_focus; Left/Right nudge the
+        // focused slider instead of stepping photos.
+        app.albums_open = false;
+        app.edit_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(app.a11y.focus("edit-slider:2"));
+        apply_focus_id(&mut app, "edit-slider:2");
+        assert_eq!(app.edit_focus, 2);
+        let index = app.index;
+        let before = app.history.current().adj.contrast;
+        key_mod(&mut app, Key::Right, Modifiers::NONE, vp);
+        assert!(app.history.current().adj.contrast > before);
+        assert_eq!(app.index, index);
+        // Down moves to the next slider in the roving group.
+        key_mod(&mut app, Key::Down, Modifiers::NONE, vp);
+        assert_eq!(app.a11y.focused_id(), Some("edit-slider:3"));
+        assert_eq!(app.edit_focus, 3);
+    }
+
+    #[test]
+    fn a11y_at_commands_activate_focus_and_set_text() {
+        let mut app = demo_app();
+        // Activate via AT: Gallery toggles the grid.
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "action:gallery".into(),
+        });
+        assert!(poll_a11y_commands(&mut app));
+        assert!(app.grid);
+        app.grid = false;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        // Disabled controls refuse AT activation.
+        app.slideshow = false;
+        app.items.truncate(1);
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(meta(&app, "action:slideshow").disabled);
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "action:slideshow".into(),
+        });
+        poll_a11y_commands(&mut app);
+        assert!(!app.slideshow);
+        // SetText fills the search field and focuses it.
+        let mut app = demo_app();
+        app.albums_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "album-search".into(),
+            text: "alps".into(),
+        });
+        poll_a11y_commands(&mut app);
+        assert_eq!(app.search_text, "alps");
+        assert!(app.search_focus);
+        // SelectChild on the Albums group opens that album.
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Albums".into(),
+            index: 0,
+            mode: ui::SelectMode::Replace,
+        });
+        poll_a11y_commands(&mut app);
+        assert!(app.grid && !app.albums_open);
+        // SetValue sets a slider by range fraction.
+        let mut app = demo_app();
+        app.edit_open = true;
+        sync_a11y(&mut app, 1280.0, 800.0);
+        app.a11y_shared.push_command(ui::A11yCommand::SetValue {
+            action_id: "edit-slider:0".into(),
+            value: 0.75,
+        });
+        poll_a11y_commands(&mut app);
+        assert!(app.history.current().adj.exposure_ev > 0.0);
     }
 }
