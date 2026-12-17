@@ -19,7 +19,9 @@
 //! split entries reassemble across volumes; solid, PPMd-block
 //! and VM-filter RAR entries report an honest unsupported
 //! error, and encrypted RAR entries need the Crabby Archive
-//! password prompt (this browser has none). Extraction restores
+//! password prompt (RAR4 AES-128 and RAR5 AES-256 stored/header
+//! decryption live there; this browser has no prompt).
+//! Extraction restores
 //! stored modification times (files as written, explicit
 //! directories deepest-first after children; entries with no
 //! stored time untouched); stamps the platform/filesystem cannot

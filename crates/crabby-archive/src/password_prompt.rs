@@ -38,8 +38,8 @@ pub fn scrub_password(bytes: &mut [u8]) {
 
 /// Whether `err` is the model asking for a password (encrypted
 /// entry/header, none supplied). The GUI prompts on exactly
-/// this; undecryptable formats (ZIP strong, RAR4, compressed
-/// RAR) refuse with a
+/// this; undecryptable formats (ZIP strong, compressed RAR)
+/// refuse with a
 /// different message and must NOT prompt for a password that
 /// cannot help.
 pub fn password_required(err: &ArchiveError) -> bool {

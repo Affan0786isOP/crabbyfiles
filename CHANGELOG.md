@@ -140,6 +140,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   1090 to 1093, Clipboard 24 to 27; counts reconcile if
   parallel screenshot PRs merge first). Honest limit: no
   real Orca/screen-reader verification; AT-SPI only.
+### Added (Archive RAR4 AES-128 decryption, 2026-12-17)
+- **Archive**: AES-128-encrypted RAR4 stored entries and
+  header-encrypted RAR4 archives (unpack version 29+) now
+  decrypt with a password through core's `*_with_password`
+  RAR APIs and the Archive app's existing password prompt
+  (read/preview/test/extract, incl. split-volume stored
+  entries and volume-set loading). RAR 3.x SHA-1 key
+  derivation (262144 rounds, UTF-16LE password, per-file /
+  per-header 8-byte salts, IV bytes snapshotted from
+  intermediate digests) over the audited pure-Rust
+  `sha1`/`aes` crates; no new dependencies. There is no
+  password-check value, so a wrong password reports
+  wrong-password-or-corrupt via header/data CRC and extract
+  preflight writes nothing. Fixtures are spec-crafted with
+  Python hashlib + OpenSSL (non-ASCII password) and the KDF
+  is cross-checked against the published hashcat
+  mode-12500 example; no WinRAR-produced archive was
+  available to test. Compressed/solid encrypted RAR4,
+  pre-AES cipher generations, and RAR5 encryption remain
+  honest Unsupported. No UI surface changed, so no new
+  screenshots.
 
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`

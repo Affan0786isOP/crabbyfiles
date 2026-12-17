@@ -13,15 +13,15 @@
 //!   RAR5 stored/compressed and RAR4 stored plus
 //!   unpack-version-29 compressed entries (solid, PPMd-block,
 //!   VM-filter and older-unpack-version entries list only;
-//!   RAR5 AES-256 encrypted stored entries and encrypted
-//!   headers decrypt with a password, RAR4 encryption is
-//!   detection-only),
+//!   RAR5 AES-256 and RAR4 AES-128 encrypted stored entries and
+//!   encrypted headers decrypt with a password),
 //!   including split-volume sets opened from disk: opening any
 //!   `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole
 //!   set from beside it (a missing volume errors naming the
 //!   expected file), split stored and compressed entries
 //!   reassemble and decode with CRC verification, and encrypted
-//!   split stored entries decrypt with a password.
+//!   split stored entries reassemble and decrypt with a
+//!   password.
 //! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, LZMA
 //!   coder when compressing — core's own greedy LZMA1 encoder,
 //!   Copy when that would not shrink it or at Store level; empty
@@ -58,16 +58,17 @@
 //!   byte / password-verification + HMAC + size + CRC; 7z has no
 //!   verifier, so downstream coder/CRC failure reported as
 //!   wrong-password-or-corrupt), never returning garbage. A
-//!   header-encrypted 7z or RAR5 cannot even list without the
+//!   header-encrypted 7z/RAR5/RAR4 cannot even list without the
 //!   password:
 //!   [`ArchiveDoc::open_bytes`] refuses it as password-required
 //!   and [`ArchiveDoc::open_bytes_with_password`] opens it (the
 //!   password is not retained in the doc; the read/test/extract
 //!   methods take it again; a wrong RAR5 password is caught by
-//!   its password check value). ZIP strong encryption, RAR4
-//!   encryption, and compressed RAR entries are still
-//!   detection-only and refused with the reason. No encrypted
-//!   writer is offered for any format: decryption is
+//!   its password check value, RAR4 has none so wrong-password
+//!   is wrong-password-or-corrupt via CRC). ZIP strong
+//!   encryption and compressed/solid encrypted RAR entries are
+//!   still detection-only and refused with the reason. No
+//!   encrypted writer is offered for any format: decryption is
 //!   compatibility for existing archives
 //!   only.
 //!   ZIP detection reads the central
@@ -76,9 +77,9 @@
 //!   itself; ZIP timestamps come from core's `ZipEntry`
 //!   (UT extra field preferred over DOS date/time), so ZIP
 //!   entries carry `modified_unix` like TAR/7z/RAR entries);
-//!   RAR5 uses
-//!   core's encryption-extra-record flag and decryptable-stored
-//!   marking (RAR4/compressed encryption never prompts); 7z
+//!   RAR5/RAR4 use core's encryption flags and
+//!   decryptable-stored marking (compressed/solid RAR
+//!   encryption never prompts); 7z
 //!   listing now carries
 //!   the real coder chain (LZMA2, Delta+LZMA, AES-256+...), exact
 //!   packed size for non-solid folders, solid-folder marking and
@@ -165,8 +166,9 @@ pub struct EntryView {
     pub method: String,
     pub encryption: Encryption,
     /// Encrypted entry a password can actually decrypt (RAR5
-    /// AES-256 stored, 7z AES). ZIP decryptability is checked
-    /// dynamically; undecryptable encryption never prompts.
+    /// AES-256 / RAR4 AES-128 stored, 7z AES). ZIP
+    /// decryptability is checked dynamically; undecryptable
+    /// encryption never prompts.
     pub decryptable: bool,
     /// Link entries are refused at extract time (targets can escape).
     pub is_link: bool,
@@ -309,7 +311,7 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::open_path`] with an optional password, for
-    /// header-encrypted 7z/RAR5 archives that cannot list
+    /// header-encrypted 7z/RAR5/RAR4 archives that cannot list
     /// without one.
     pub fn open_path_with_password(path: &Path, password: Option<&[u8]>) -> Result<Self> {
         // Bounded read (metadata first, then a `take` cap so a
@@ -387,7 +389,7 @@ impl ArchiveDoc {
     }
 
     /// [`ArchiveDoc::open_bytes`] with an optional password
-    /// (UTF-8 bytes). Only a header-encrypted 7z/RAR5 needs it
+    /// (UTF-8 bytes). Only header-encrypted 7z/RAR5/RAR4 need it
     /// at open time; it is used to list and then dropped, never
     /// stored.
     pub fn open_bytes_with_password(
@@ -445,8 +447,8 @@ impl ArchiveDoc {
 
     /// Whether any encrypted entry can actually be decrypted
     /// with a password (ZipCrypto / WinZip AES ZIP, AES-256
-    /// 7z, RAR5 AES-256 stored). The GUI prompts only when
-    /// this is true, so ZIP strong-encryption / RAR4 /
+    /// 7z, RAR5 AES-256 / RAR4 AES-128 stored). The GUI prompts
+    /// only when this is true, so ZIP strong-encryption /
     /// compressed-RAR archives never ask for a password that
     /// cannot help.
     pub fn has_decryptable_encrypted(&self) -> bool {
@@ -546,10 +548,10 @@ impl ArchiveDoc {
     /// 7z passwords are Unicode and are hashed as UTF-16LE, so
     /// non-UTF-8 bytes are refused for 7z; RAR5 passwords are
     /// the raw UTF-8 bytes). Traditional-ZipCrypto, WinZip
-    /// AES, 7z AES-256, and RAR5 AES-256 stored entries decrypt
-    /// with the correct password and fail honestly with a wrong
-    /// one; ZIP strong-encryption, RAR4 encryption, and
-    /// compressed RAR entries are refused with the specific
+    /// AES, 7z AES-256, and RAR5 AES-256 / RAR4 AES-128 stored
+    /// entries decrypt with the correct password and fail
+    /// honestly with a wrong one; ZIP strong-encryption and
+    /// compressed/solid RAR entries are refused with the specific
     /// reason whether or not a password is supplied.
     /// Unencrypted entries ignore the
     /// password, so one password can be offered for a mixed
@@ -575,10 +577,15 @@ impl ArchiveDoc {
         ExtractionBudget::default().check_single(entry.size, entry.packed_size)?;
         let bytes = if self.format == ArchiveFormat::Rar {
             // Core re-lists with the password (header-encrypted
-            // RAR5 needs it even to reach the entry) or reads
-            // through the loaded volume set; encrypted stored
-            // entries decrypt, compressed/RAR4 refuse honestly.
-            if entry.encryption.is_encrypted() && entry.decryptable && password.is_none() {
+            // RAR5/RAR4 needs it even to reach the entry) or reads
+            // through the loaded volume set; decryptable stored
+            // entries decrypt, others refuse honestly.
+            if entry.encryption.is_encrypted() && !entry.decryptable {
+                return Err(ArchiveError::Unsupported(
+                    "password-protected entry (decryption not supported for this entry)",
+                ));
+            }
+            if entry.encryption.is_encrypted() && password.is_none() {
                 return Err(ArchiveError::Unsupported(
                     "password-protected entry (password required)",
                 ));
@@ -712,10 +719,10 @@ impl ArchiveDoc {
 
     /// [`ArchiveDoc::test_integrity`] with an optional password:
     /// ZipCrypto / WinZip AES ZIP, AES-256 7z, and RAR5
-    /// AES-256 stored entries are decrypted and verified (a
-    /// wrong password reports FAILED, never OK); encrypted
-    /// entries that cannot be decrypted (no password, ZIP
-    /// strong, RAR4/compressed RAR) stay `EncryptedSkipped`.
+    /// AES-256 / RAR4 AES-128 stored entries are decrypted and
+    /// verified (a wrong password reports FAILED, never OK);
+    /// encrypted entries that cannot be decrypted (no password,
+    /// ZIP strong, compressed RAR) stay `EncryptedSkipped`.
     pub fn test_integrity_with_password(&self, password: Option<&[u8]>) -> IntegrityReport {
         let decryptable = |entry: &EntryView| {
             entry.encryption.is_encrypted()
@@ -793,10 +800,10 @@ impl ArchiveDoc {
 
     /// [`ArchiveDoc::extract`] with an optional password for
     /// ZipCrypto / WinZip AES ZIP, AES-256 7z, and RAR5
-    /// AES-256 stored entries. The preflight contract is
-    /// unchanged and stronger for passwords: an encrypted
-    /// entry that cannot be decrypted (no password, ZIP
-    /// strong, RAR4/compressed RAR) aborts before `dest` is
+    /// AES-256 / RAR4 AES-128 stored entries. The preflight
+    /// contract is unchanged and stronger for passwords: an
+    /// encrypted entry that cannot be decrypted (no password,
+    /// ZIP strong, compressed RAR) aborts before `dest` is
     /// created, and the verify pass decrypts + CRC-checks
     /// every entry before anything is written, so a wrong
     /// password leaves the destination unwritten.
@@ -831,7 +838,7 @@ impl ArchiveDoc {
                 if self.format == ArchiveFormat::Rar {
                     if !entry.decryptable {
                         return Err(ArchiveError::Unsupported(
-                            "password-protected entry (decryption not supported for this format)",
+                            "password-protected entry (decryption not supported for this entry)",
                         ));
                     }
                     if password.is_none() {
@@ -2350,6 +2357,76 @@ mod tests {
             fs::read(dest.join("secret.txt")).unwrap(),
             b"header-encrypted secret file contents\n".repeat(4)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rar4_aes_password_read_test_extract() {
+        // Independently generated fixtures (provenance in
+        // core's rar tests): entry-encrypted and
+        // header-encrypted RAR4, password "pässwörd-🔑".
+        const PW: &[u8] = "pässwörd-🔑".as_bytes();
+        let secret = b"RAR4 stored secret contents, AES-128 CBC.\n".repeat(3);
+        let bytes = hex_fixture(include_str!("../../core/src/rar4_fixture_entry_crypt.hex"));
+        let doc = ArchiveDoc::open_bytes("secret.rar".into(), bytes).unwrap();
+        assert_eq!(doc.format, ArchiveFormat::Rar);
+        assert_eq!(doc.entries.len(), 3);
+        assert!(doc.has_encrypted());
+        assert!(doc.has_decryptable_encrypted());
+        assert!(doc.entries[0].decryptable);
+        assert!(!doc.entries[2].decryptable); // compressed+encrypted
+        let err = doc.read_entry(0).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = doc.read_entry_with_password(0, Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        assert_eq!(doc.read_entry_with_password(0, Some(PW)).unwrap(), secret);
+        // Compressed encrypted entry refuses even with password.
+        assert!(doc.read_entry_with_password(2, Some(PW)).is_err());
+        // Integrity: secret/plain OK, compressed entry skipped
+        // as encrypted, never claimed verified.
+        let report = doc.test_integrity_with_password(Some(PW));
+        assert_eq!(report.results[0].1, EntryStatus::Ok);
+        assert_eq!(report.results[1].1, EntryStatus::Ok);
+        assert_eq!(report.results[2].1, EntryStatus::EncryptedSkipped);
+        let report = doc.test_integrity_with_password(Some(b"wrong"));
+        assert!(matches!(report.results[0].1, EntryStatus::Failed(_)));
+        // Selective extract: wrong password writes nothing.
+        let dir = tempdir("rar4-aes");
+        let dest = dir.join("out");
+        assert!(doc
+            .extract_with_password(&[0, 1], &dest, Overwrite::Replace, Some(b"wrong"))
+            .is_err());
+        assert!(!dest.join("secret.txt").exists());
+        let report = doc
+            .extract_with_password(&[0, 1], &dest, Overwrite::Replace, Some(PW))
+            .unwrap();
+        assert_eq!(report.written.len(), 2);
+        assert_eq!(fs::read(dest.join("secret.txt")).unwrap(), secret);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Header-encrypted: cannot list without the password.
+        let bytes = hex_fixture(include_str!("../../core/src/rar4_fixture_header_crypt.hex"));
+        let err = ArchiveDoc::open_bytes("hidden.rar".into(), bytes.clone()).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = ArchiveDoc::open_bytes_with_password(
+            "hidden.rar".into(),
+            bytes.clone(),
+            Some(b"wrong"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        let doc =
+            ArchiveDoc::open_bytes_with_password("hidden.rar".into(), bytes, Some(PW)).unwrap();
+        assert_eq!(doc.entries.len(), 1);
+        assert_eq!(doc.entries[0].name, "hidden.txt");
+        assert_eq!(doc.read_entry_with_password(0, Some(PW)).unwrap(), secret);
+        let dir = tempdir("rar4-aes-hdr");
+        let dest = dir.join("out");
+        let report = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, Some(PW))
+            .unwrap();
+        assert_eq!(report.written.len(), 1);
+        assert_eq!(fs::read(dest.join("hidden.txt")).unwrap(), secret);
         let _ = fs::remove_dir_all(&dir);
     }
 

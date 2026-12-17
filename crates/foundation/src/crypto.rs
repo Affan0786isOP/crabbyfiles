@@ -152,6 +152,33 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+/// Streaming SHA-1 hasher (RustCrypto `sha1`), clonable so a
+/// caller can snapshot intermediate digests (the RAR 3.x key
+/// derivation reads one every 16384 rounds). Legacy-format
+/// compatibility only — see the module docs.
+#[derive(Clone)]
+pub struct Sha1(sha1::Sha1);
+
+impl Default for Sha1 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha1 {
+    pub fn new() -> Self {
+        Self(<sha1::Sha1 as sha1::Digest>::new())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        sha1::Digest::update(&mut self.0, data);
+    }
+
+    pub fn finalize(self) -> [u8; 20] {
+        sha1::Digest::finalize(self.0).into()
+    }
+}
+
 /// One-shot SHA-1 (RustCrypto `sha1`). Legacy-format
 /// compatibility only — see the module docs. Prefer SHA-256
 /// for anything new.

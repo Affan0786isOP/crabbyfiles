@@ -982,6 +982,24 @@ nothing here claims real-Windows/Mac proof.
    (stored RAR4/RAR5 landed, split-volume stored landed
    round 3, compressed RAR5 landed round 5, RAR5 AES-256
    stored/header decryption landed PR #25).
+2. Archive: RAR4 compressed and solid-archive extraction,
+   RAR5 encrypted extraction, and compressed split-volume
+   entries (stored RAR4/RAR5 landed, split-volume stored
+   landed round 3, compressed RAR5 landed round 5,
+   AES-128-encrypted RAR4 stored entries + encrypted RAR4
+   headers landed on agent/rar4-encrypted: RAR 3.x SHA-1
+   KDF, 262144 rounds, password UTF-16LE, per-file/per-header
+   salts, CRC-verified, no password-check value so wrong
+   password is wrong-password-or-corrupt; fixtures
+   spec-crafted with Python hashlib + OpenSSL AES-128-CBC,
+   KDF cross-checked against the published hashcat
+   mode-12500 example, non-ASCII password; split encrypted
+   stored entries reassemble ciphertext then decrypt).
+   Still honest Unsupported: compressed/solid encrypted
+   RAR4 (decryption cannot unpack the unpublished codec),
+   pre-AES unpack versions 15/20/26, RAR5 encryption, and
+   a real WinRAR-produced RAR4 encrypted archive is still
+   untested (no WinRAR available).
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real

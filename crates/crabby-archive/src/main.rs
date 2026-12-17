@@ -2,20 +2,22 @@
 //! engine (own platform/render/text/theme crates, no frameworks).
 //!
 //! Open/list/extract/test ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd, 7z
-//! and RAR5/RAR4 (stored + compressed; RAR5 AES-256 encrypted
-//! stored decrypts with a password) via crabby-core; create
+//! and RAR5/RAR4 (stored + compressed; RAR5 AES-256 / RAR4
+//! AES-128 encrypted stored decrypts with a password) via
+//! crabby-core; create
 //! ZIP/TAR/TAR.GZ/7Z from
 //! a drag-and-drop queue (the Format button cycles all four).
 //! Password-protected entries are detected and flagged; ZIP
 //! password decryption (traditional ZipCrypto and WinZip AES),
-//! 7z AES-256 decryption, and RAR5 AES-256 decryption (stored
-//! entries and encrypted headers) are supported in the model, and
+//! 7z AES-256, RAR5 AES-256 and RAR4 AES-128 decryption
+//! (stored entries and encrypted headers) are supported in
+//! the model, and
 //! this window prompts for the password (masked input, wrong-
 //! password retry, cancel) when opening a header-encrypted
 //! archive or previewing / extracting / testing encrypted
 //! entries. The password is used for that one operation only:
 //! never retained, logged, or persisted, so the next encrypted
-//! operation prompts again. ZIP strong, RAR4, and compressed
+//! operation prompts again. ZIP strong and compressed/solid
 //! RAR encryption is refused with the reason and never prompts
 //! or fakes success.
 //!
@@ -423,7 +425,7 @@ impl App {
     fn test(&mut self) {
         // Encrypted entries the model can decrypt get a prompt
         // so they are verified, not skipped. Undecryptable
-        // encryption (ZIP strong/RAR4/compressed RAR) never prompts.
+        // encryption (ZIP strong/compressed RAR) never prompts.
         if self.doc.has_decryptable_encrypted() {
             let detail = format!(
                 "{} password-protected {} in {} will be decrypted and verified. Enter the archive password to test them.",
@@ -616,7 +618,7 @@ impl App {
                 lines.push("Multi-disk archive: other volumes are required.".into());
             }
             if let Some(n) = z.encrypted_entries {
-                lines.push(format!("Encrypted entries: {n} (traditional ZIP password, WinZip AES, 7z AES-256 and RAR5 AES-256 stored supported; ZIP strong/RAR4/compressed RAR not)"));
+                lines.push(format!("Encrypted entries: {n} (traditional ZIP password, WinZip AES, 7z AES-256, RAR5 AES-256 and RAR4 AES-128 stored supported; ZIP strong/compressed RAR not)"));
             }
         }
         if let Some(t) = &probe.tar {
