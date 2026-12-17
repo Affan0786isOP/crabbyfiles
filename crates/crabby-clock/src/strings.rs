@@ -596,7 +596,12 @@ mod tests {
             Locale::En
         );
         assert_eq!(
-            Locale::resolve(None, &[Some("ja".into())], None, &[Some("de_DE.UTF-8".into())]),
+            Locale::resolve(
+                None,
+                &[Some("ja".into())],
+                None,
+                &[Some("de_DE.UTF-8".into())]
+            ),
             Locale::De
         );
         assert_eq!(Locale::resolve(None, &[], None, &[]), Locale::En);

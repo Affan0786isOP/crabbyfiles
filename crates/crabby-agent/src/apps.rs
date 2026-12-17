@@ -912,10 +912,7 @@ impl SemanticApp for ClockApp {
                     ("timer_cap", Json::Num(h.timer_cap as f64)),
                     ("can_read", Json::Bool(h.can_read)),
                     ("can_control", Json::Bool(h.can_control)),
-                    (
-                        "require_confirmation",
-                        Json::Bool(h.require_confirmation),
-                    ),
+                    ("require_confirmation", Json::Bool(h.require_confirmation)),
                     ("audit_entries", Json::Num(h.audit_entries as f64)),
                     ("audit_dropped", Json::Num(h.audit_dropped as f64)),
                 ])))
