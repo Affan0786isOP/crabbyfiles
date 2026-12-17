@@ -433,6 +433,239 @@ pub fn compressed_sample_pdf() -> Vec<u8> {
     pdf
 }
 
+/// A hybrid-reference PDF the way Word/Excel write one
+/// (ISO 32000 §7.5.8.4): `startxref` points at a classic
+/// cross-reference *table* whose subsections cover only the
+/// uncompressed objects (so a pre-1.5 reader can open the
+/// file), and the trailer's `/XRefStm` points at a
+/// cross-reference *stream* whose `/Index` subsections cover
+/// only the compressed objects' type-2 entries. Coverage is
+/// disjoint; a 1.5-aware reader merges both. Validated
+/// against poppler (`pdfinfo`/`pdftotext`) on the VM. Used by
+/// tests and screenshot QA (`CRABBY_PDF_SAMPLE=hybrid`).
+pub fn hybrid_sample_pdf() -> Vec<u8> {
+    build_hybrid(false)
+}
+
+/// The hybrid sample with deliberately conflicting table vs
+/// stream entries (non-canonical coverage: the table covers
+/// every number, as some producers write), to pin the merge
+/// rule this reader applies on conflict — stream wins within
+/// the revision:
+/// - object 5: table `n` -> a stale decoy content stream,
+///   stream type 1 -> the real content stream;
+/// - object 6: table `f`, stream type 1 -> the real content;
+/// - object 10: table `n` -> a stale decoy Info dictionary,
+///   stream type 2 -> the real Info in the object stream;
+/// - object 13: table `n` -> a plain dictionary, stream
+///   type 0 -> free (deleted by the stream entry).
+pub fn hybrid_conflicting_sample_pdf() -> Vec<u8> {
+    build_hybrid(true)
+}
+
+fn build_hybrid(conflicting: bool) -> Vec<u8> {
+    let page1 = format!(
+        "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
+         BT /F1 30 Tf 1 1 1 rg 56 738 Td (Hybrid PDF) Tj ET\n\
+         {}",
+        text_block(&[
+            (56.0, 640.0, 19.0, "Table plus stream"),
+            (
+                56.0,
+                608.0,
+                13.0,
+                "The catalog lives in an object stream, absent",
+            ),
+            (
+                56.0,
+                588.0,
+                13.0,
+                "from the classic table. The quokka is in the stream.",
+            ),
+        ]),
+    );
+    let page2 = format!(
+        "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
+         BT /F1 24 Tf 1 1 1 rg 56 736 Td (Second hybrid page) Tj ET\n\
+         {}",
+        text_block(&[
+            (56.0, 640.0, 13.0, "This page dictionary is compressed too.",),
+            (56.0, 620.0, 13.0, "Search still finds the word rendezvous."),
+        ]),
+    );
+    // Contained in the object stream (11): catalog, pages,
+    // both page dicts, font, outlines root + item, Info.
+    let contained: Vec<(u32, String)> = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R /PageMode /UseOutlines >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>".into()),
+        (4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".into()),
+        (7, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into()),
+        (8, "<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 1 >>".into()),
+        (9, "<< /Title (Hybrid chapter) /Parent 8 0 R /Dest [3 0 R /XYZ 0 792 0] >>".into()),
+        (10, "<< /Title (Hybrid Crabby PDF) /Author (Crabby suite) /Creator (crabby-pdf) >>".into()),
+    ];
+    let mut header = String::new();
+    let mut bodies = String::new();
+    for (num, body) in &contained {
+        header.push_str(&format!("{num} {} ", bodies.len()));
+        bodies.push_str(body);
+        bodies.push('\n');
+    }
+    let objstm_data = zlib_stored(format!("{header}{bodies}").as_bytes());
+
+    let mut pdf: Vec<u8> = b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets: std::collections::BTreeMap<u32, usize> = Default::default();
+    let write_plain = |pdf: &mut Vec<u8>, num: u32, body: &[u8]| {
+        let at = pdf.len();
+        pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+        at
+    };
+    // Conflicting variant: decoys the table points at. They sit
+    // before the real objects so a plain scan-for-objects
+    // fallback (later revision wins) cannot mask a wrong
+    // table-over-stream merge for object 10, and object 5's
+    // decoy text is what a table-first reader would extract.
+    let mut decoy5 = 0usize;
+    let mut decoy10 = 0usize;
+    if conflicting {
+        let stale = "BT /F1 24 Tf 56 700 Td (Stale table content) Tj ET\n";
+        decoy5 = write_plain(
+            &mut pdf,
+            5,
+            format!("<< /Length {} >>\nstream\n{stale}endstream", stale.len()).as_bytes(),
+        );
+        decoy10 = write_plain(
+            &mut pdf,
+            10,
+            b"<< /Title (Stale table title) /Author (Decoy) >>",
+        );
+    }
+    for (num, content) in [(5u32, &page1), (6, &page2)] {
+        let at = write_plain(
+            &mut pdf,
+            num,
+            format!(
+                "<< /Length {} >>\nstream\n{content}endstream",
+                content.len()
+            )
+            .as_bytes(),
+        );
+        offsets.insert(num, at);
+    }
+    let objstm_dict = format!(
+        "<< /Type /ObjStm /N {} /First {} /Length {} /Filter /FlateDecode >>\nstream\n",
+        contained.len(),
+        header.len(),
+        objstm_data.len()
+    );
+    let mut objstm_body = objstm_dict.into_bytes();
+    objstm_body.extend_from_slice(&objstm_data);
+    objstm_body.extend_from_slice(b"\nendstream");
+    offsets.insert(11, write_plain(&mut pdf, 11, &objstm_body));
+    let mut extra13 = 0usize;
+    if conflicting {
+        extra13 = write_plain(&mut pdf, 13, b"<< /Title (Deleted by stream) >>");
+    }
+
+    let size: u32 = if conflicting { 14 } else { 13 };
+    let contained_index: std::collections::BTreeMap<u32, u32> = contained
+        .iter()
+        .enumerate()
+        .map(|(i, (num, _))| (*num, i as u32))
+        .collect();
+    // Cross-reference stream (12). Canonical form: /Index
+    // subsections cover only the compressed objects (1-4,
+    // 7-10). Conflicting form: every number, with the
+    // authoritative entry for each conflict.
+    let xref_stm_at = pdf.len();
+    offsets.insert(12, xref_stm_at);
+    let stream_nums: Vec<u32> = if conflicting {
+        (0..size).collect()
+    } else {
+        contained.iter().map(|(num, _)| *num).collect()
+    };
+    let index = if conflicting {
+        format!("0 {size}")
+    } else {
+        "1 4 7 4".to_string()
+    };
+    let mut rows: Vec<u8> = Vec::new();
+    for num in stream_nums {
+        if num == 0 || (conflicting && num == 13) {
+            rows.extend_from_slice(&[0, 0, 0, 0, 0, 0xff, 0xff]);
+        } else if let Some(index) = contained_index.get(&num) {
+            rows.push(2);
+            rows.extend_from_slice(&11u32.to_be_bytes());
+            rows.extend_from_slice(&(*index as u16).to_be_bytes());
+        } else {
+            rows.push(1);
+            rows.extend_from_slice(&(offsets[&num] as u32).to_be_bytes());
+            rows.extend_from_slice(&0u16.to_be_bytes());
+        }
+    }
+    let xref_data = zlib_stored(&rows);
+    pdf.extend_from_slice(
+        format!(
+            "12 0 obj\n<< /Type /XRef /Size {size} /Root 1 0 R /Info 10 0 R \
+             /W [1 4 2] /Index [{index}] /Length {} /Filter /FlateDecode >>\nstream\n",
+            xref_data.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&xref_data);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    // Classic table (`startxref` points here). Canonical
+    // form: subsections cover only object 0 and the plain
+    // objects. Conflicting form: every number, compressed
+    // objects free, decoys in use.
+    let table_at = pdf.len();
+    pdf.extend_from_slice(b"xref\n");
+    let table_nums: Vec<u32> = if conflicting {
+        (0..size).collect()
+    } else {
+        vec![0, 5, 6, 11, 12]
+    };
+    let mut i = 0;
+    while i < table_nums.len() {
+        let start = table_nums[i];
+        let mut j = i;
+        while j + 1 < table_nums.len() && table_nums[j + 1] == table_nums[j] + 1 {
+            j += 1;
+        }
+        pdf.extend_from_slice(format!("{start} {}\n", j - i + 1).as_bytes());
+        for num in &table_nums[i..=j] {
+            let num = *num;
+            let entry = if num == 0 {
+                "0000000000 65535 f \n".to_string()
+            } else if conflicting && num == 5 {
+                format!("{decoy5:010} 00000 n \n")
+            } else if conflicting && num == 10 {
+                format!("{decoy10:010} 00000 n \n")
+            } else if conflicting && num == 13 {
+                format!("{extra13:010} 00000 n \n")
+            } else if contained_index.contains_key(&num) || (conflicting && num == 6) {
+                "0000000000 65535 f \n".to_string()
+            } else {
+                format!("{:010} 00000 n \n", offsets[&num])
+            };
+            pdf.extend_from_slice(entry.as_bytes());
+        }
+        i = j + 1;
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {size} /Root 1 0 R /Info 10 0 R /XRefStm {xref_stm_at} >>\n\
+             startxref\n{table_at}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
 fn page_dict_with_widgets(contents: u32) -> String {
     format!(
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
@@ -616,15 +849,24 @@ fn encrypted_sample(
     pdf
 }
 
-/// A linearized ("Fast Web View") PDF the way Acrobat writes
-/// one (ISO 32000 Annex F): linearization dictionary first,
-/// then the first-page cross-reference table (its trailer's
-/// `/Prev` points at the main xref), the hint stream, the
-/// first page's objects, the remaining objects, and finally
-/// the main cross-reference table holding only the remaining
-/// objects, its trailer `/Prev` pointing back at the
-/// first-page xref. `startxref` points at the main xref, so a
-/// reader must merge both sections to see every object.
+/// A linearized ("Fast Web View") PDF in Annex F layout:
+/// linearization dictionary as the first object (6), then the
+/// first-page cross-reference table — a single subsection
+/// (6-12, no free entries) covering the dictionary, catalog,
+/// page tree, first page, its content, the font and the hint
+/// stream — whose trailer `/Prev` points at the main table.
+/// Remaining objects (1-5: second page, its content, outline,
+/// Info) follow the first-page section (`/E`), then the main
+/// cross-reference table (single subsection from object 0,
+/// entries for the remaining objects only, no `/Prev` in its
+/// trailer). `startxref` points at the *first-page* table and
+/// `/T` at the first entry of the main table, per Annex F.
+/// A reader must merge both sections to see every object.
+///
+/// Honest limit: the hint stream body is zero-filled
+/// placeholder bytes, not valid Annex F hint tables, so
+/// byte-range readers that parse hints (poppler) warn about
+/// the hint table while reading the document itself fine.
 pub fn linearized_sample_pdf() -> Vec<u8> {
     let page1 = format!(
         "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
@@ -660,17 +902,21 @@ pub fn linearized_sample_pdf() -> Vec<u8> {
             (56.0, 620.0, 13.0, "Search still finds the word rendezvous."),
         ]),
     );
+    // Remaining objects 1-5 (main table), first-page objects
+    // 7-11 plus dictionary 6 and hint stream 12 (first-page
+    // table). Contiguous ranges are what Annex F requires of
+    // the two single-subsection tables.
     let bodies: std::collections::BTreeMap<u32, String> = [
-        (2, "<< /Type /Catalog /Pages 3 0 R /Outlines 10 0 R /PageMode /UseOutlines >>".into()),
-        (3, "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>".into()),
-        (4, "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 8 0 R >> >> /Contents 5 0 R >>".into()),
-        (5, stream(&page1)),
-        (6, "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 8 0 R >> >> /Contents 7 0 R >>".into()),
-        (7, stream(&page2)),
-        (8, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into()),
-        (10, "<< /Type /Outlines /First 11 0 R /Last 11 0 R /Count 1 >>".into()),
-        (11, "<< /Title (Linearized chapter) /Parent 10 0 R /Dest [4 0 R /XYZ 0 792 0] >>".into()),
-        (12, "<< /Title (Linearized Crabby PDF) /Author (Crabby suite) >>".into()),
+        (1, "<< /Type /Page /Parent 8 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 11 0 R >> >> /Contents 2 0 R >>".into()),
+        (2, stream(&page2)),
+        (3, "<< /Type /Outlines /First 4 0 R /Last 4 0 R /Count 1 >>".into()),
+        (4, "<< /Title (Linearized chapter) /Parent 3 0 R /Dest [9 0 R /XYZ 0 792 0] >>".into()),
+        (5, "<< /Title (Linearized Crabby PDF) /Author (Crabby suite) >>".into()),
+        (7, "<< /Type /Catalog /Pages 8 0 R /Outlines 3 0 R /PageMode /UseOutlines >>".into()),
+        (8, "<< /Type /Pages /Kids [9 0 R 1 0 R] /Count 2 >>".into()),
+        (9, "<< /Type /Page /Parent 8 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 11 0 R >> >> /Contents 10 0 R >>".into()),
+        (10, stream(&page1)),
+        (11, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into()),
     ]
     .into_iter()
     .collect();
@@ -680,55 +926,52 @@ pub fn linearized_sample_pdf() -> Vec<u8> {
 
 fn build_linearized(bodies: &std::collections::BTreeMap<u32, String>, hint: &[u8]) -> Vec<u8> {
     // Fixed-width numeric fields in the linearization dict so
-    // patching offsets cannot shift the layout.
-    let lin = |total: usize, hint_at: usize, first_end: usize, main_xref: usize| -> String {
+    // patching offsets cannot shift the layout. /T is the
+    // offset of the first entry of the main table (Annex F
+    // Table F.1), not of its `xref` keyword.
+    let lin = |total: usize, hint_at: usize, first_end: usize, main_entry: usize| -> String {
         format!(
-            "1 0 obj\n<< /Linearized 1.0 /L {total:010} /H [{hint_at:010} {}] /O 4 \
-             /E {first_end:010} /N 2 /T {main_xref:010} >>\nendobj\n",
+            "6 0 obj\n<< /Linearized 1.0 /L {total:010} /H [{hint_at:010} {}] /O 9 \
+             /E {first_end:010} /N 2 /T {main_entry:010} >>\nendobj\n",
             hint.len()
         )
     };
     let mut pdf: Vec<u8> = b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n".to_vec();
     let lin_at = pdf.len();
     pdf.extend_from_slice(lin(0, 0, 0, 0).as_bytes());
-    // First-page xref: entries are fixed-width, so reserve the
-    // exact space and patch offsets in afterwards.
+    // First-page xref: single subsection 6-12, no free
+    // entries. Entries are fixed-width, so reserve the exact
+    // space and patch offsets in afterwards.
     let first_xref = pdf.len();
-    let first_nums = [1u32, 2, 3, 4, 5, 8, 9];
-    let xref_section =
-        |nums: &[u32], offsets: &std::collections::BTreeMap<u32, usize>, prev: usize| -> Vec<u8> {
-            let mut out = b"xref\n".to_vec();
-            let mut i = 0;
-            while i < nums.len() {
-                let start = nums[i];
-                let mut j = i;
-                while j + 1 < nums.len() && nums[j + 1] == nums[j] + 1 {
-                    j += 1;
-                }
-                out.extend_from_slice(format!("{start} {}\n", j - i + 1).as_bytes());
-                for num in &nums[i..=j] {
-                    let off = offsets.get(num).copied().unwrap_or(0);
-                    out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-                }
-                i = j + 1;
+    let first_section =
+        |offsets: &std::collections::BTreeMap<u32, usize>, main_xref: usize| -> Vec<u8> {
+            let mut out = b"xref\n6 7\n".to_vec();
+            for num in 6..=12u32 {
+                let off = offsets.get(&num).copied().unwrap_or(0);
+                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
             }
             out.extend_from_slice(
-                format!("trailer\n<< /Size 13 /Root 2 0 R /Info 12 0 R /Prev {prev:010} >>\n")
+                format!("trailer\n<< /Size 13 /Root 7 0 R /Info 5 0 R /Prev {main_xref:010} >>\n")
                     .as_bytes(),
             );
             out
         };
     let empty = std::collections::BTreeMap::new();
-    let first_xref_len = xref_section(&first_nums, &empty, 0).len();
+    let first_xref_len = first_section(&empty, 0).len();
     pdf.resize(pdf.len() + first_xref_len, b' ');
     let mut offsets: std::collections::BTreeMap<u32, usize> = Default::default();
-    offsets.insert(1, lin_at);
-    // Hint stream, then first-page objects.
-    offsets.insert(9, pdf.len());
+    offsets.insert(6, lin_at);
+    // Catalog, page tree, first page, content, font, then the
+    // hint stream closing the first-page section.
+    for num in [7u32, 8, 9, 10, 11] {
+        offsets.insert(num, pdf.len());
+        pdf.extend_from_slice(format!("{num} 0 obj\n{}\nendobj\n", bodies[&num]).as_bytes());
+    }
+    offsets.insert(12, pdf.len());
     let hint_at = pdf.len();
     pdf.extend_from_slice(
         format!(
-            "9 0 obj\n<< /Length {} /S {} >>\nstream\n",
+            "12 0 obj\n<< /Length {} /S {} >>\nstream\n",
             hint.len(),
             hint.len()
         )
@@ -736,26 +979,34 @@ fn build_linearized(bodies: &std::collections::BTreeMap<u32, String>, hint: &[u8
     );
     pdf.extend_from_slice(hint);
     pdf.extend_from_slice(b"\nendstream\nendobj\n");
-    for num in [2u32, 3, 4, 5, 8] {
-        offsets.insert(num, pdf.len());
-        pdf.extend_from_slice(format!("{num} 0 obj\n{}\nendobj\n", bodies[&num]).as_bytes());
-    }
     let first_end = pdf.len();
-    for num in [6u32, 7, 10, 11, 12] {
+    // Remaining objects, then the main table: single
+    // subsection from object 0, entries for 1-5 only, trailer
+    // without /Prev. startxref points at the first-page table.
+    for num in 1..=5u32 {
         offsets.insert(num, pdf.len());
         pdf.extend_from_slice(format!("{num} 0 obj\n{}\nendobj\n", bodies[&num]).as_bytes());
     }
     let main_xref = pdf.len();
-    let main_nums = [6u32, 7, 10, 11, 12];
-    pdf.extend_from_slice(&xref_section(&main_nums, &offsets, first_xref));
-    pdf.extend_from_slice(format!("startxref\n{main_xref}\n%%EOF\n").as_bytes());
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    let main_entry = pdf.len() - "0000000000 65535 f \n".len();
+    for num in 1..=5u32 {
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", offsets[&num]).as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size 13 /Root 7 0 R /Info 5 0 R >>\n\
+             startxref\n{first_xref}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
     let total = pdf.len();
     // Patch the first xref and linearization dictionary in
     // place (identical widths by construction).
-    let first = xref_section(&first_nums, &offsets, main_xref);
+    let first = first_section(&offsets, main_xref);
     assert_eq!(first.len(), first_xref_len);
     pdf[first_xref..first_xref + first.len()].copy_from_slice(&first);
-    let lin_text = lin(total, hint_at, first_end, main_xref);
+    let lin_text = lin(total, hint_at, first_end, main_entry);
     pdf[lin_at..lin_at + lin_text.len()].copy_from_slice(lin_text.as_bytes());
     pdf
 }

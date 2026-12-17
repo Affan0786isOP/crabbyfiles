@@ -1454,8 +1454,13 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&ProcR
     );
 
     if vis.is_empty() {
+        let owned;
         let msg = if app.rows.is_empty() {
-            "No process data on this platform yet (Linux /proc sampler; Windows/macOS planned)."
+            owned = app
+                .snap
+                .sampler
+                .empty_message(app.snap.sampler_error.as_deref());
+            owned.as_str()
         } else {
             "No processes match your search."
         };
@@ -1654,13 +1659,23 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             } else {
                 String::new()
             },
-            match (r.proc.io_read_bytes, r.proc.io_write_bytes, r.proc.fd_count) {
-                (Some(rd), Some(wr), Some(fd)) => format!(
+            match (
+                r.proc.io_read_bytes,
+                r.proc.io_write_bytes,
+                r.proc.fd_count,
+                r.proc.handle_count,
+            ) {
+                (Some(rd), Some(wr), Some(fd), _) => format!(
                     "  ·  io {} read / {} written  ·  {fd} fds",
                     human_bytes(rd),
                     human_bytes(wr)
                 ),
-                _ => format!("  ·  io/fds unavailable"),
+                (Some(rd), Some(wr), None, Some(handles)) => format!(
+                    "  ·  io {} read / {} written  ·  {handles} handles",
+                    human_bytes(rd),
+                    human_bytes(wr)
+                ),
+                _ => "  ·  io/fds unavailable".to_string(),
             },
             priority_seg,
             r.proc.cmdline

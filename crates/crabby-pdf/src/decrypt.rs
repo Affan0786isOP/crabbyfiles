@@ -552,8 +552,18 @@ fn startxref_candidates(data: &[u8]) -> Vec<usize> {
 }
 
 /// Read one xref section (table or stream) plus `/XRefStm` and
-/// `/Prev` companions. Entries already present (newer) win;
-/// trailers accumulate newest first.
+/// `/Prev` companions. Entries already present (from a newer
+/// revision) win; trailers accumulate newest first.
+///
+/// Hybrid merge rule (ISO 32000 §7.5.8.4), same as the scan
+/// layer: inside one revision the `/XRefStm` stream entries
+/// win over the classic table (which omits compressed
+/// objects, or marks them free, for pre-1.5 readers), so
+/// this section's entries are
+/// buffered, the companion stream merges first, and the
+/// buffered entries only fill gaps. The companion's own
+/// `/Prev` is an older revision and is followed after the
+/// merge, alongside this section's `/Prev`.
 fn read_xref_chain(
     data: &[u8],
     offset: usize,
@@ -563,6 +573,59 @@ fn read_xref_chain(
 ) -> Result<()> {
     if !visited.insert(offset) || visited.len() > 64 {
         return Ok(());
+    }
+    let mut local: BTreeMap<u32, Entry> = BTreeMap::new();
+    let trailer = read_xref_section(data, offset, &mut local)?;
+    let trailer_number = |dict: &Vec<(Vec<u8>, Value)>, key: &[u8]| {
+        dict_get(dict, key)
+            .and_then(Value::as_int)
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    let mut xref_stm = trailer_number(&trailer, b"XRefStm");
+    let prev = trailer_number(&trailer, b"Prev");
+    trailers.push(trailer);
+    let mut first_error = None;
+    let mut companion_prev = None;
+    while let Some(at) = xref_stm.take() {
+        if !visited.insert(at) || visited.len() > 64 {
+            break;
+        }
+        match read_xref_section(data, at, entries) {
+            Ok(companion) => {
+                xref_stm = trailer_number(&companion, b"XRefStm");
+                companion_prev = companion_prev.or_else(|| trailer_number(&companion, b"Prev"));
+                trailers.push(companion);
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+                break;
+            }
+        }
+    }
+    for (num, entry) in local {
+        entries.entry(num).or_insert(entry);
+    }
+    for next in [prev, companion_prev].into_iter().flatten() {
+        if let Err(e) = read_xref_chain(data, next, entries, trailers, visited) {
+            first_error.get_or_insert(e);
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Read a single xref section (table or stream) at `offset`
+/// into `entries` (first entry for a number wins) and return
+/// its trailer dictionary.
+fn read_xref_section(
+    data: &[u8],
+    offset: usize,
+    entries: &mut BTreeMap<u32, Entry>,
+) -> Result<Vec<(Vec<u8>, Value)>> {
+    if offset >= data.len() {
+        return Err(corrupt("cross-reference offset past end of file"));
     }
     let mut lex = Lexer::new(data, offset);
     lex.skip_ws();
@@ -701,23 +764,7 @@ fn read_xref_chain(
         }
         dict
     };
-    let xref_stm = dict_get(&trailer, b"XRefStm")
-        .and_then(Value::as_int)
-        .and_then(|n| usize::try_from(n).ok());
-    let prev = dict_get(&trailer, b"Prev")
-        .and_then(Value::as_int)
-        .and_then(|n| usize::try_from(n).ok());
-    trailers.push(trailer);
-    let mut first_error = None;
-    for next in [xref_stm, prev].into_iter().flatten() {
-        if let Err(e) = read_xref_chain(data, next, entries, trailers, visited) {
-            first_error.get_or_insert(e);
-        }
-    }
-    match first_error {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    Ok(trailer)
 }
 
 /// Scan-for-objects fallback (broken/absent xref): every
@@ -751,11 +798,33 @@ fn plain_scan(data: &[u8]) -> (BTreeMap<u32, RawObject>, Vec<Vec<(Vec<u8>, Value
 fn parse_structure(data: &[u8]) -> Structure {
     let mut entries = BTreeMap::new();
     let mut trailers = Vec::new();
+    let mut visited_offsets = HashSet::new();
     for offset in startxref_candidates(data) {
         let mut visited = HashSet::new();
         let _ = read_xref_chain(data, offset, &mut entries, &mut trailers, &mut visited);
         if !entries.is_empty() || !trailers.is_empty() {
+            visited_offsets = visited;
             break;
+        }
+    }
+    // Linearized file whose xref chain never reached one of
+    // its two sections: recover it via the linearization
+    // dictionary (same fill as the scan layer), so an
+    // encrypted linearized file does not lose pages.
+    if let Some(lin) = crate::linearized::validate_linearized(data) {
+        for section in [lin.first_xref_offset, lin.main_section_offset]
+            .into_iter()
+            .flatten()
+        {
+            if !visited_offsets.contains(&section) {
+                let _ = read_xref_chain(
+                    data,
+                    section,
+                    &mut entries,
+                    &mut trailers,
+                    &mut visited_offsets,
+                );
+            }
         }
     }
     // The plain scan is only needed when the file might be
@@ -2219,6 +2288,52 @@ mod tests {
         assert!(decrypt_pdf(&plain, b"").unwrap().is_none());
         let linearized = crate::sample::linearized_sample_pdf();
         assert!(decrypt_pdf(&linearized, b"").unwrap().is_none());
+        let hybrid = crate::sample::hybrid_sample_pdf();
+        assert!(decrypt_pdf(&hybrid, b"").unwrap().is_none());
+    }
+
+    #[test]
+    fn hybrid_entries_resolve_stream_over_table() {
+        // The decrypt layer's own xref chain must apply the
+        // §7.5.8.4 merge: table-`f` compressed objects resolve
+        // through the /XRefStm stream, conflicting table
+        // entries lose, and a stream type-0 frees its object.
+        // (An encrypted hybrid file reaches this same chain;
+        // the fixture itself is unencrypted, so entries are
+        // asserted directly.)
+        let pdf = crate::sample::hybrid_conflicting_sample_pdf();
+        let structure = parse_structure(&pdf);
+        assert!(
+            matches!(
+                structure.entries.get(&1),
+                Some(Entry::Compressed { stm: 11, .. })
+            ),
+            "catalog: {:?}",
+            structure.entries.get(&1)
+        );
+        assert!(
+            matches!(
+                structure.entries.get(&10),
+                Some(Entry::Compressed { stm: 11, .. })
+            ),
+            "Info must come from the stream, not the table decoy: {:?}",
+            structure.entries.get(&10)
+        );
+        assert!(
+            matches!(structure.entries.get(&6), Some(Entry::Normal { .. })),
+            "table-`f` plain object must resolve via the stream: {:?}",
+            structure.entries.get(&6)
+        );
+        assert_eq!(structure.entries.get(&13), Some(&Entry::Free));
+        // Object 5 resolves to the real content stream, whose
+        // text mentions the quokka, not the table decoy.
+        let content = structure.object(&pdf, 5).expect("content object");
+        let stream = content.stream.expect("content stream");
+        assert!(
+            String::from_utf8_lossy(&stream).contains("quokka"),
+            "{}",
+            String::from_utf8_lossy(&stream)
+        );
     }
 
     #[test]

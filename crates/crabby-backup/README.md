@@ -27,15 +27,40 @@ temp directories:
   `empty-dir` records existed have none and parse byte-identically
   (same canonical text, so the parent-digest chain is undisturbed);
   the next backup of such a job starts recording empty dirs.
-- **Incremental backup** — scan + hash, diff against the previous
-  snapshot (added / changed / deleted / unchanged), copy only
-  added+changed, hard-link unchanged files from the previous snapshot
-  (copy fallback is reported, not hidden). Built in a `.partial-`
-  folder and renamed into place, so an interrupted run never looks
-  complete. Symlinks are skipped and counted, never followed.
-- **Verify** — re-hash every file in a snapshot; reports missing and
-  corrupt files by name, recorded empty directories missing from
-  `files/`, and unlisted files/directories present there.
+- **Incremental backup + deduplication** (`src/dedup.rs`) — scan +
+  hash, diff against the previous snapshot (added / changed /
+  deleted / unchanged), then store content in the job's
+  content-addressed chunk store (`<job-id>/chunks/<2-hex>/<62-hex>`):
+  content-defined chunking (gear-hash rolling boundary, 16 KiB min /
+  256 KiB max, ~64 KiB average) splits each file, chunks are kept
+  once under their SHA-256, and the manifest records ordered
+  `chunk` references per file. Unchanged files reuse the previous
+  references, duplicate files and unchanged regions of edited large
+  files (boundaries resync after an insertion) are stored once;
+  run reports count new vs reused chunk bytes. Built in a
+  `.partial-` folder and renamed into place, so an interrupted run
+  never looks complete (chunks it wrote are unreferenced, see GC).
+  Symlinks are skipped and counted, never followed. Manifests
+  written before dedup have no `chunk` records: those files stay
+  plain under the snapshot's `files/`, parse byte-identically
+  (parent-digest chain undisturbed), and verify/restore as before;
+  the next backup migrates the job to chunked storage.
+- **Chunk garbage collection, plan-first** — `plan_gc` /
+  `--gc-plan <job-id>` reports chunks no manifest references
+  (plus missing referenced chunks and unrecognized store entries,
+  which are never deleted); `execute_gc` / `--gc-execute <job-id>`
+  prints the plan, re-plans, and deletes only chunks still
+  unreferenced. Retention pruning never deletes chunks implicitly.
+  GC refuses (fail-closed) when a `.partial-` snapshot exists or
+  any snapshot manifest is missing/unparseable, since the
+  referenced set would be unknowable.
+- **Verify** — re-hash every file in a snapshot (chunked files are
+  re-assembled from the store, hash-verifying every chunk and the
+  whole file; missing/corrupt chunks are named); reports missing
+  and corrupt files by name, recorded empty directories missing
+  from `files/`, and unlisted files/directories present there.
+  Restore assembles chunked files to a temp file and verifies the
+  manifest hash before anything lands at the destination.
 - **Restore, plan-first** — `plan_restore` classifies every file
   (copy / overwrite / skip / keep-both-rename / fail) and every
   recorded empty directory (create / already present / blocked)
@@ -54,7 +79,7 @@ temp directories:
   chunk counters and final flag (reorder/truncate/tamper all fail).
   Decryption renames into place only after full authentication, so a
   wrong password never leaves partial plaintext. Snapshot folders
-  themselves stay plain (hard-link incrementals); encryption is the
+  and the chunk store themselves stay plain; encryption is the
   export layer. No recovery key; PBKDF2 is not memory-hard (Argon2
   needs the ADR 0002 dependency process first).
 - **Compare + selective restore** (`src/compare.rs`) — diff any two
@@ -95,7 +120,8 @@ Snapshot layout:
 
 ```text
 <destination>/<job-id>/snapshots/<yyyymmdd-hhmmss>/manifest.txt
-<destination>/<job-id>/snapshots/<yyyymmdd-hhmmss>/files/<rel-path>...
+<destination>/<job-id>/snapshots/<yyyymmdd-hhmmss>/files/<empty dirs; legacy plain files>
+<destination>/<job-id>/chunks/<2-hex>/<62-hex>   (content-addressed chunk store)
 <destination>/<job-id>/history.log
 ```
 
@@ -143,13 +169,18 @@ cargo test -p crabby-backup
   `--daemon-once` periodically. Schedule times are UTC.
 - No in-window job editor or folder picker yet: jobs are created
   with `--add-job` or by editing the jobs file.
-- No compression, deduplication beyond hard-links, network
-  destinations, or progress/cancel UI. Backups run synchronously
-  on the UI thread.
+- No compression, network destinations, or progress/cancel UI.
+  Backups run synchronously on the UI thread. A snapshot folder
+  alone is not self-contained: move/copy the whole `<job-id>/`
+  folder including `chunks/`, or chunked files verify as missing.
+  Chunk existence is trusted by size at ingest; Verify re-hashes
+  every chunk, which is where store bit-rot is caught. Do not run
+  GC while a backup of the same job is running (no inter-process
+  lock; a `.partial-` snapshot makes GC refuse).
 - Manifests are unsigned (digest-chained, see above); snapshot
   folders are plain, encryption is the `.crabenc` export layer.
-- Hard-links need snapshots on one filesystem; cross-device
-  destinations fall back to copying unchanged files (reported).
+- Deduplication is per job: two jobs backing up the same content
+  each keep their own chunk store.
 - Empty-directory records carry no timestamps/permissions: restore
   recreates the directory structure, not directory metadata.
   A directory whose contents were all excluded or skipped

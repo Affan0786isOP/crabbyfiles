@@ -142,7 +142,12 @@ pub use permissions::{
     BitState, ChmodChange, ModeAggregate, PermissionsError, PermissionsResult, MODE_MASK,
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
-pub use rar::{extract_rar, is_rar4, is_rar5, list_rar, read_rar_entry, RarEntry};
+pub use rar::{
+    extract_rar, extract_rar_volumes, is_rar4, is_rar5, list_rar, list_rar_volumes,
+    load_rar_volume_set, load_rar_volume_set_with_limit, next_rar_volume_name,
+    rar_first_volume_name, rar_volume_name_for, read_rar_entry, read_rar_entry_volumes, RarEntry,
+    RarVolumeSet, MAX_RAR_VOLUMES, MAX_RAR_VOLUME_SET_BYTES,
+};
 pub use rename::{
     analyze_batch_rename, batch_rename, plan_batch_rename, validate_new_name, RenameCase,
     RenamePlan, RenamePreview, RenameSpec, RenameStatus, RenameSummary,

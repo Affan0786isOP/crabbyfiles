@@ -40,7 +40,9 @@
 //! CRABBY_TERMINAL_SPLIT=right|down also opens a split pane;
 //! CRABBY_TERMINAL_SELECT=1 seeds a text selection (screenshot QA);
 //! CRABBY_TERMINAL_PASTE=1 seeds bracketed-paste mode + zoomed
-//! font with a status notice (screenshot QA).
+//! font with a status notice (screenshot QA);
+//! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
+//! through the real DCS path (screenshot QA).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1099,6 +1101,29 @@ fn draw_pane(
             }
         }
     }
+    // Sixel images over the cells (1:1 pixels, run-length
+    // merged per row; the pane clip bounds them).
+    for image in tab.visible_images(tab.scroll_offset) {
+        let ix = origin_x + image.col as f32 * cell_w;
+        let iy = origin_y + image.row as f32 * cell_h;
+        for py in 0..image.height {
+            let mut px = 0;
+            while px < image.width {
+                let Some(color) = image.pixels[py * image.width + px] else {
+                    px += 1;
+                    continue;
+                };
+                let start = px;
+                while px < image.width && image.pixels[py * image.width + px] == Some(color) {
+                    px += 1;
+                }
+                p.fill_rect(
+                    Rect::new(ix + start as f32, iy + py as f32, (px - start) as f32, 1.0),
+                    color,
+                );
+            }
+        }
+    }
     if focused && app.blink_on && tab.scroll_offset == 0 && tab.cursor().2 && !tab.exited {
         let x = origin_x + tab.cursor().0 as f32 * cell_w;
         let y = origin_y + tab.cursor().1 as f32 * cell_h;
@@ -1636,6 +1661,127 @@ fn main() {
         }
         app.notice = Some(
             "Bracketed paste on \u{b7} Ctrl+Shift+V inserts without running \u{b7} font 16pt (saved)"
+                .into(),
+        );
+        app.blink_on = true;
+    }
+    if std::env::var_os("CRABBY_TERMINAL_SIXEL").is_some() {
+        // Screenshot QA: a sixel test pattern (color bars,
+        // checkerboard, gradient + disc) encoded here and fed
+        // through the real DCS path, labelled as demo data.
+        fn sixel_pattern() -> String {
+            // Palette: 0 navy bg, 1..=8 bars, 9 cream, 10 ink,
+            // 11..=14 gradient ramp, 15 crab orange, 16 white.
+            let palette: [(u32, u32, u32); 17] = [
+                (5, 8, 16),
+                (90, 15, 20),
+                (95, 45, 10),
+                (95, 80, 15),
+                (25, 75, 30),
+                (10, 70, 70),
+                (15, 35, 90),
+                (45, 25, 85),
+                (85, 25, 70),
+                (92, 88, 78),
+                (8, 10, 14),
+                (10, 20, 55),
+                (10, 45, 75),
+                (15, 70, 65),
+                (55, 85, 35),
+                (94, 42, 14),
+                (100, 100, 100),
+            ];
+            let (w, h) = (560usize, 192usize);
+            let pixel = |x: usize, y: usize| -> usize {
+                if x < 2 || y < 2 || x >= w - 2 || y >= h - 2 {
+                    return 16;
+                }
+                if y < 56 {
+                    return 1 + (x * 8 / w).min(7);
+                }
+                if y < 112 {
+                    return if (x / 28 + y / 28).is_multiple_of(2) {
+                        9
+                    } else {
+                        10
+                    };
+                }
+                let (cx, cy, r) = (w / 2, 152, 34);
+                let d2 = (x as isize - cx as isize).pow(2) + (y as isize - cy as isize).pow(2);
+                if d2 < r * r {
+                    return 15;
+                }
+                if d2 < (r + 5) * (r + 5) {
+                    return 16;
+                }
+                11 + ((x + y) * 4 / (w + h)).min(3)
+            };
+            let mut out = String::from("\x1bP0;1;0q\"1;1;560;192");
+            for (i, (r, g, b)) in palette.iter().enumerate() {
+                out += &format!("#{i};2;{r};{g};{b}");
+            }
+            for band in 0..h / 6 {
+                if band > 0 {
+                    out.push('-');
+                }
+                for color in 0..palette.len() {
+                    let mut row = String::new();
+                    let mut last_nonempty = 0;
+                    for x in 0..w {
+                        let mut bits = 0u8;
+                        for bit in 0..6 {
+                            if pixel(x, band * 6 + bit) == color {
+                                bits |= 1 << bit;
+                            }
+                        }
+                        if bits != 0 {
+                            last_nonempty = x + 1;
+                        }
+                        row.push((0x3f + bits) as char);
+                    }
+                    if last_nonempty == 0 {
+                        continue;
+                    }
+                    row.truncate(last_nonempty);
+                    // Run-length encode repeats of >= 4.
+                    let mut encoded = String::new();
+                    let bytes = row.as_bytes();
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        let mut j = i + 1;
+                        while j < bytes.len() && bytes[j] == bytes[i] {
+                            j += 1;
+                        }
+                        if j - i >= 4 {
+                            encoded += &format!("!{}{}", j - i, bytes[i] as char);
+                        } else {
+                            encoded += &row[i..j];
+                        }
+                        i = j;
+                    }
+                    out += &format!("#{color}{encoded}$");
+                }
+            }
+            out += "\x1b\\";
+            out
+        }
+        // Let the shell prompt land first so the clear below
+        // makes the shot deterministic (no prompt interleaving).
+        let warm = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < warm {
+            app.poll_all((cols, rows), None);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if let Some(tab) = app.tabs.active_mut() {
+            let mut feed = String::from(
+                "\x1b[2J\x1b[H$ img2sixel test-pattern.png\r\nsixel graphics (DCS q): palette, raster attributes, repeat, bands\r\n",
+            );
+            feed += &sixel_pattern();
+            feed += "\r\n560x192 test pattern above; this caption is plain text below it\r\n$ ";
+            tab.feed_output(feed.as_bytes());
+        }
+        app.notice = Some(
+            "Sixel image rendered in the grid \u{b7} scrolls with scrollback \u{b7} kitty/iTerm2 payloads are consumed, not rendered yet"
                 .into(),
         );
         app.blink_on = true;

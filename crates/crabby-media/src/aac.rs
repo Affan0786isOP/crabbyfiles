@@ -31,8 +31,8 @@
 //! pretends otherwise — [`AacDecoder`] is indexed-only
 //! (`decodable()` is false, `read_frames` returns an honest
 //! `Unsupported` naming the missing stage), exactly like Ogg
-//! Opus. ALAC synthesis is likewise still absent; only its
-//! MP4 sample-entry metadata is probed. ADTS CRC-16 values are
+//! Opus. ALAC synthesis is likewise still absent; its
+//! magic cookie and MP4 frame index live in [`crate::alac`]. ADTS CRC-16 values are
 //! located (header length accounts for them) but not verified,
 //! and LATM/LOAS framing is not parsed.
 

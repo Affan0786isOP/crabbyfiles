@@ -52,8 +52,11 @@ Rejected alternatives:
   `$<name>` and `$n` replacement, groups argument to function
   replacers), alternation, backreferences (`\1`..`\9`,
   `\k<name>`, Annex B literal-`\k` reading when the pattern has
-  no named groups), lookbehind (`(?<=...)`/`(?<!...)`,
-  variable length, atomic, body evaluated backwards as in JS),
+  no named groups), lookahead (`(?=...)`/`(?!...)`, atomic,
+  quantifiable as in JS, positive captures persist and
+  negative-probe captures are discarded), lookbehind
+  (`(?<=...)`/`(?<!...)`, variable length, atomic, body
+  evaluated backwards as in JS),
   `\d\w\s\b`, anchors, flags `i m s g y` with `lastIndex`
   semantics, `test`/`exec`, and string
   `match`/`matchAll`/`search`/`replace`/`replaceAll`/`split`
@@ -61,7 +64,7 @@ Rejected alternatives:
   group names and unknown `\k<name>` are SyntaxErrors; group
   names approximate Unicode IdentifierName (see `src/regex.rs`
   module docs for the exact subset). A step budget bounds
-  catastrophic backtracking, including inside lookbehind
+  catastrophic backtracking, including inside assertions
   (ReDoS guard).
 - **Async**: `async` functions/arrows/methods always return a
   promise (throws become rejections); `await` unwraps settled
@@ -112,8 +115,7 @@ Rejected alternatives:
 ## Honest limits (labeled in UI/banner)
 
 - Not spec-complete: no generators, proxies, symbols, BigInt,
-  private `#fields`, static blocks, regex lookahead,
-  unicode property escapes,
+  private `#fields`, static blocks, unicode property escapes,
   import maps (bare specifiers are a labeled error), live module
   bindings (imports are value snapshots), or JIT.
 - `await` on a promise that never settles during the drain is a

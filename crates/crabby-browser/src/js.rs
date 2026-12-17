@@ -31,9 +31,7 @@
 //! Honest limits, labeled in the page banner via
 //! [`ScriptReport`]: this is not a spec-complete engine. No
 //! generators, proxies, symbols, BigInt, private
-//! `#fields`, regex lookahead (named groups, `\k<name>` and
-//! lookbehind are supported; see [`crate::regex`]), live
-//! module bindings, import maps, or JIT. `await` pumps
+//! `#fields`, live module bindings, import maps, or JIT. `await` pumps
 //! microtasks/timers until the promise settles; a promise that
 //! never settles in that drain is a labeled error, not a
 //! suspended continuation.
@@ -7582,6 +7580,37 @@ mod tests {
             text.contains(
                 "2026 12 16 2026 hey 12/2026 12/2026 a[]c a$<y>c 12/2026 a1 b2 42 1 undefined undefined SyntaxError SyntaxError"
             ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn regex_lookahead_match_replace_split_and_groups() {
+        let (doc, report) = run(&page(
+            r#"
+            const digit = "12px".match(/\d(?=px)/)[0];
+            const cap = "aaa".match(/(?=(a+))a/)[1];
+            const neg = String("xb".match(/(?!(a))b/)[1]);
+            const named = "1212".match(/(?=(?<n>\d+))\k<n>/).groups.n;
+            const commas = "1234567".replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+            const split = "abc".split(/(?=b)/).join("|");
+            const all = [..."a1b2".matchAll(/(?=\d)/g)].length;
+            const quant = String("a".match(/(?=(a))*a/)[1]);
+            const quantPlus = "a".match(/(?=(a))+a/)[1];
+            const search = "a42".search(/(?=\d)/);
+            let err = "";
+            try { new RegExp("(?<=a)+"); } catch (e) { err = e.name; }
+            const out = [
+              digit, cap, neg, named, commas, split, all,
+              quant, quantPlus, search, err
+            ].join(" ");
+            document.getElementById("h").textContent = out;
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains("2 aaa undefined 1212 1,234,567 a|bc 2 undefined a 1 SyntaxError"),
             "{text}"
         );
     }

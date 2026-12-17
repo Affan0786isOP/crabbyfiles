@@ -102,6 +102,23 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   (10 1809+; older Windows reports honestly). Background tabs keep
   draining output. ANSI/VT: SGR 256/RGB, cursor/erase, scroll
   regions, alternate screen, OSC title (tab label follows it).
+- **Sixel graphics** (`DCS ... q`, in the shared VT grid so the
+  embedded CrabbyFiles pane renders them too): palette
+  definitions in RGB and HLS, raster attributes (declared size;
+  pixels drawn 1:1, aspect ratio not rescaled), repeat
+  introducer, graphics CR/LF bands, P2 transparent/opaque
+  background. Images anchor to the line they were printed on,
+  scroll into scrollback with the text, are saved/restored with
+  the alternate screen, and are erased by ED (row granularity;
+  EL and text overwrite do not erase). Cursor moves to the line
+  below the image. Bounds: 4 MiB DCS payload (over-cap strings
+  are consumed to ST and discarded), images clipped to
+  4096x4096 / 2 Mpx, at most 16 placements / 4 Mpx retained
+  (oldest evicted). Kitty graphics (APC) and iTerm2 inline
+  images (OSC 1337) are **not rendered yet** — their payloads
+  are consumed as string sequences so they never print as text.
+  No DA/XTWINOPS capability replies are sent yet, so programs
+  that probe before drawing may still fall back to text.
 
 ## Architecture / honest caveats
 

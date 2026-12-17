@@ -35,7 +35,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::{hash_file, invalid, list_snapshots, verify_snapshot, BackupJob, Result, SnapshotInfo};
+use crate::dedup;
+use crate::{
+    hash_file, invalid, list_snapshots, verify_snapshot, BackupJob, ChunkRef, Result, SnapshotInfo,
+};
 
 // ---------------------------------------------------------------- chain
 
@@ -108,8 +111,9 @@ pub struct ChainReport {
     /// Sum of manifest file sizes across all snapshots.
     pub logical_bytes: u64,
     /// Sum over distinct content hashes (first size seen per hash).
-    /// Content-level accounting: it says what hard-linking *should*
-    /// save, not measured disk usage.
+    /// Content-level accounting at whole-file granularity: what
+    /// deduplication saves at minimum (chunk-level sharing saves
+    /// more), not measured disk usage.
     pub unique_content_bytes: u64,
     pub distinct_contents: usize,
 }
@@ -313,7 +317,11 @@ pub struct RepairAction {
     pub size: u64,
     /// Snapshot the verified donor bytes would come from.
     pub donor_snapshot_id: String,
+    /// Legacy donor: the plain file path. Chunked donor: the
+    /// job's chunk store directory, with `donor_chunks` naming
+    /// the verified references to assemble.
     pub donor_path: PathBuf,
+    pub donor_chunks: Vec<ChunkRef>,
     /// Where the bytes belong in the damaged snapshot.
     pub target_path: PathBuf,
 }
@@ -358,11 +366,15 @@ impl RepairPlan {
 ///
 /// Donors are searched newest-first among the job's other snapshots
 /// for the same rel-path with the same recorded hash and size, and a
-/// donor is only proposed after its bytes are re-hashed and match.
-/// That second check matters: hard-linked siblings share inodes, so
-/// corruption of a shared file corrupts every snapshot that links it
-/// — exactly the case where a manifest-only donor search would
-/// confidently propose rotten bytes.
+/// donor is only proposed after its bytes are re-hashed and match
+/// (legacy plain file re-hashed; chunked donor re-assembled from
+/// the store with every chunk verified). That second check matters:
+/// chunked siblings share the same store chunks for identical
+/// content, so a corrupt/missing chunk damages every chunked
+/// snapshot referencing it — exactly the case where a manifest-only
+/// donor search would confidently propose rotten bytes. In that
+/// case the honest answer is usually `unrecoverable` unless a
+/// legacy plain copy survives in an older snapshot.
 pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
     let snapshots = list_snapshots(job);
     let Some(target) = snapshots.iter().find(|s| s.id == snapshot_id) else {
@@ -403,6 +415,28 @@ pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
             if candidate.sha256_hex != entry.sha256_hex || candidate.size != entry.size {
                 continue;
             }
+            if candidate.is_chunked() {
+                let Some(store) = dedup::store_for_snapshot(&sibling.dir) else {
+                    continue;
+                };
+                match dedup::assemble_chunks(&store, &candidate.chunks, None) {
+                    Ok((size, hash)) if size == entry.size && hash == entry.sha256_hex => {
+                        donor = Some(RepairAction {
+                            rel_path: rel.to_string(),
+                            expected_sha256: entry.sha256_hex.clone(),
+                            size: entry.size,
+                            donor_snapshot_id: sibling.id.clone(),
+                            donor_path: store,
+                            donor_chunks: candidate.chunks.clone(),
+                            target_path: target.dir.join("files").join(rel),
+                        });
+                        break;
+                    }
+                    // Manifest agrees but chunks do not: rotten
+                    // donor, keep looking at older siblings.
+                    _ => continue,
+                }
+            }
             let donor_path = sibling.dir.join("files").join(rel);
             if fs::symlink_metadata(&donor_path)
                 .map(|m| m.file_type().is_symlink() || !m.is_file())
@@ -418,6 +452,7 @@ pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
                         size: entry.size,
                         donor_snapshot_id: sibling.id.clone(),
                         donor_path,
+                        donor_chunks: Vec::new(),
                         target_path: target.dir.join("files").join(rel),
                     });
                     break;
@@ -491,6 +526,7 @@ mod tests {
             size,
             modified_unix: 1,
             sha256_hex: hash_byte.repeat(32),
+            chunks: Vec::new(),
         }
     }
 
@@ -589,6 +625,7 @@ mod tests {
     fn verify_flags_unlisted_files() {
         let (_tmp, job, _first, second) = two_snapshot_job();
         let dir = job.snapshots_dir().join(&second);
+        fs::create_dir_all(dir.join("files/0-docs")).unwrap();
         fs::write(dir.join("files/0-docs/stowaway.txt"), "not in manifest").unwrap();
         let report = verify_snapshot(&dir).unwrap();
         assert!(!report.is_healthy());
@@ -605,25 +642,60 @@ mod tests {
     fn repair_plan_uses_verified_donor_and_reports_unrecoverable() {
         let (_tmp, job, first, second) = two_snapshot_job();
         let second_dir = job.snapshots_dir().join(&second);
-        // Damage the newest snapshot: delete a.txt there. Note the
-        // two snapshots hard-link unchanged files, so deleting the
-        // link leaves the donor inode intact in the first snapshot.
-        fs::remove_file(second_dir.join("files/0-docs/a.txt")).unwrap();
-        // Corrupt b.txt in BOTH snapshots by replacing each link
-        // with fresh bytes (breaking the hard link first), so no
-        // verified donor exists for it.
-        for id in [&first, &second] {
-            let p = job.snapshots_dir().join(id).join("files/0-docs/b.txt");
-            fs::remove_file(&p).unwrap();
-            fs::write(&p, "rotten").unwrap();
-        }
+        // A legacy (pre-dedup) snapshot older than both, holding a
+        // plain copy of a.txt under files/ and no b.txt.
+        let legacy_id = "20200101-000000";
+        let legacy_dir = job.snapshots_dir().join(legacy_id);
+        fs::create_dir_all(legacy_dir.join("files/0-docs")).unwrap();
+        fs::write(legacy_dir.join("files/0-docs/a.txt"), "alpha").unwrap();
+        let legacy_manifest = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: legacy_id.into(),
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            created_unix: 1_577_836_800,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec![],
+            files: vec![FileEntry {
+                rel_path: "0-docs/a.txt".into(),
+                size: 5,
+                modified_unix: 1,
+                sha256_hex: crate::hex(&foundation::crypto::sha256(b"alpha")),
+                chunks: Vec::new(),
+            }],
+        };
+        fs::write(
+            legacy_dir.join(crate::MANIFEST_NAME),
+            legacy_manifest.to_text(),
+        )
+        .unwrap();
+        // Damage the chunk store: delete a.txt's chunk, corrupt
+        // b.txt's chunk. Chunked siblings share these chunks, so
+        // the first snapshot cannot donate either file; only the
+        // legacy plain copy can repair a.txt.
+        let manifests = crate::list_snapshots(&job);
+        let second_manifest = &manifests.iter().find(|s| s.id == second).unwrap().manifest;
+        let chunk_path = |rel: &str| {
+            dedup::chunk_path(
+                &job.chunk_store_dir(),
+                &second_manifest.get(rel).unwrap().chunks[0].sha256_hex,
+            )
+            .unwrap()
+        };
+        fs::remove_file(chunk_path("0-docs/a.txt")).unwrap();
+        fs::write(chunk_path("0-docs/b.txt"), "rotten").unwrap();
+        let _ = first;
         let plan = plan_repair(&job, &second).unwrap();
         assert_eq!(plan.actions.len(), 1, "{}", plan.summary());
         assert_eq!(plan.actions[0].rel_path, "0-docs/a.txt");
-        assert_eq!(plan.actions[0].donor_snapshot_id, first);
+        assert_eq!(plan.actions[0].donor_snapshot_id, legacy_id);
+        assert!(plan.actions[0].donor_chunks.is_empty(), "legacy donor");
         assert_eq!(plan.unrecoverable, vec!["0-docs/b.txt".to_string()]);
         assert!(!plan.is_fully_repairable());
-        // Planning wrote nothing: the damaged file is still absent.
+        // Planning wrote nothing: the chunk is still missing.
+        assert!(!chunk_path("0-docs/a.txt").exists());
         assert!(!second_dir.join("files/0-docs/a.txt").exists());
         // Unknown snapshot is an error, not an empty plan.
         assert!(plan_repair(&job, "nope").is_err());
@@ -643,10 +715,13 @@ mod tests {
         // Sound chain first: child recorded the parent digest.
         assert!(verify_chain(&job).is_sound());
         // Rewrite the parent manifest (bless different bytes by
-        // editing a recorded size). The child's digest link breaks.
+        // editing a recorded size and its chunk length, keeping
+        // the manifest parseable). The child's digest link breaks.
         let manifest_path = job.snapshots_dir().join(&first).join(crate::MANIFEST_NAME);
         let text = fs::read_to_string(&manifest_path).unwrap();
-        let tampered = text.replacen("\t5\t", "\t6\t", 1);
+        let tampered = text
+            .replacen("\t5\t", "\t6\t", 1)
+            .replacen("\t5\n", "\t6\n", 1);
         assert_ne!(text, tampered);
         fs::write(&manifest_path, tampered).unwrap();
         let r = verify_chain(&job);

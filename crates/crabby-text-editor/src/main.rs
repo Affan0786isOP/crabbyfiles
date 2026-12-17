@@ -35,11 +35,11 @@ use std::time::{Duration, Instant};
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use crabby_text_editor::session::{
-    default_session_path, SessionState, TabState, ThemeChoice, MAX_RECOVERY_BYTES,
+    default_session_path, SessionState, TabState, ThemeChoice, MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
 };
 use crabby_text_editor::snippets::{by_prefix, TabStopSession};
 use crabby_text_editor::{
-    compute_folds, highlight, Document, Editor, FoldState, Language, MinimapKind, TokenKind,
+    compute_folds, highlight, Document, Editor, Language, MinimapKind, TokenKind,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -180,7 +180,12 @@ struct App {
     outline_open: bool,
     outline_scroll: usize,
     minimap_drag: bool,
-    folds: FoldState,
+    /// Collapsed folds remembered per file path (most recent
+    /// first), restored when a closed file is reopened. Open tabs
+    /// carry their own fold state in `Document::folds`.
+    file_folds: Vec<(PathBuf, Vec<(usize, u64)>)>,
+    /// Ctrl+K chord armed: next key is a folding command.
+    pending_chord: bool,
     snippet: Option<TabStopSession>,
     last_click: Option<(Instant, usize)>,
     hover: Point,
@@ -220,7 +225,8 @@ impl App {
             outline_open: true,
             outline_scroll: 0,
             minimap_drag: false,
-            folds: FoldState::new(),
+            file_folds: Vec::new(),
+            pending_chord: false,
             snippet: None,
             last_click: None,
             hover: Point::ZERO,
@@ -246,6 +252,43 @@ impl App {
         self.recent.insert(0, path);
         self.recent
             .truncate(crabby_text_editor::session::MAX_RECENT);
+    }
+
+    /// Remember a file's collapsed folds (empty clears the entry).
+    fn remember_folds(&mut self, path: PathBuf, entries: Vec<(usize, u64)>) {
+        self.file_folds.retain(|(p, _)| *p != path);
+        if !entries.is_empty() {
+            self.file_folds.insert(0, (path, entries));
+            self.file_folds.truncate(MAX_FILE_FOLDS);
+        }
+    }
+
+    /// After opening a file into the active tab, restore the folds
+    /// remembered for its path (re-anchored by fingerprint, so a
+    /// file edited since still folds the same blocks).
+    fn apply_remembered_folds(&mut self) {
+        let Some(path) = self.editor.doc().path.clone() else {
+            return;
+        };
+        if let Some((_, entries)) = self.file_folds.iter().find(|(p, _)| *p == path) {
+            let entries = entries.clone();
+            let doc = self.editor.doc_mut();
+            doc.folds.set_collapsed(entries);
+            let folds = compute_folds(doc);
+            doc.folds.prune(&folds);
+        }
+    }
+
+    /// Unfold ancestors of the caret line (explicit jumps: find,
+    /// go-to-line, outline). Returns folds opened. Ordinary caret
+    /// movement does NOT call this: vertical movement steps over
+    /// folded lines, and folding a block under the caret parks the
+    /// caret on the fold's start line (see `ensure_visible`).
+    fn reveal_caret(&mut self) -> usize {
+        let doc = self.editor.doc_mut();
+        let folds = compute_folds(doc);
+        let (line, _) = doc.line_col(doc.cursor);
+        doc.folds.reveal(&folds, line)
     }
 
     fn stamp_file(&mut self, path: &PathBuf) {
@@ -274,10 +317,33 @@ impl App {
                     } else {
                         None
                     },
+                    folds: doc.folds.collapsed_entries(),
                 })
                 .collect(),
             active: self.editor.active,
             recent: self.recent.clone(),
+            file_folds: {
+                // Open tabs' current folds win over remembered ones.
+                let mut merged: Vec<(PathBuf, Vec<(usize, u64)>)> = self
+                    .editor
+                    .tabs
+                    .iter()
+                    .filter_map(|doc| {
+                        let entries = doc.folds.collapsed_entries();
+                        match (&doc.path, entries.is_empty()) {
+                            (Some(path), false) => Some((path.clone(), entries)),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                for (path, entries) in &self.file_folds {
+                    if !merged.iter().any(|(p, _)| p == path) {
+                        merged.push((path.clone(), entries.clone()));
+                    }
+                }
+                merged.truncate(MAX_FILE_FOLDS);
+                merged
+            },
         }
     }
 
@@ -312,6 +378,7 @@ impl App {
         self.font_size = state.font_size;
         self.outline_open = state.outline_open;
         self.recent = state.recent.clone();
+        self.file_folds = state.file_folds.clone();
         if !restore_tabs || state.tabs.is_empty() {
             return "Ready".into();
         }
@@ -371,6 +438,9 @@ impl App {
             }
             doc.anchor = doc.cursor;
             doc.scroll_line = tab.scroll_line.min(doc.line_count().saturating_sub(1));
+            doc.folds.set_collapsed(tab.folds.iter().copied());
+            let folds = compute_folds(&doc);
+            doc.folds.prune(&folds);
             tabs.push(doc);
         }
         if tabs.is_empty() {
@@ -446,6 +516,9 @@ impl App {
                             doc.anchor = doc.cursor;
                             doc.scroll_line =
                                 old.scroll_line.min(doc.line_count().saturating_sub(1));
+                            doc.folds = old.folds.clone();
+                            let folds = compute_folds(&doc);
+                            doc.folds.prune(&folds);
                             let title = doc.title();
                             self.editor.tabs[idx] = doc;
                             self.file_stamps.insert(path.clone(), stamp);
@@ -482,7 +555,31 @@ impl App {
             self.whole_word,
         );
         match self.editor.doc_mut().find_next(&q, cs, ww, forward) {
-            Some((i, total)) => self.status = format!("Match {} of {total}", i + 1),
+            Some((i, total)) => {
+                // A match inside a folded block unfolds its
+                // ancestors so the match is actually visible; say
+                // how many matches remain hidden in other folds.
+                let opened = self.reveal_caret();
+                let doc = self.editor.doc();
+                let folds = compute_folds(doc);
+                let hidden = doc.folds.hidden_match_count(
+                    &folds,
+                    doc.find_all(&q, cs, ww)
+                        .iter()
+                        .map(|&(ms, _)| doc.line_col(ms).0),
+                );
+                self.status = format!("Match {} of {total}", i + 1);
+                if opened > 0 {
+                    self.status.push_str(&format!(
+                        " \u{b7} unfolded {opened} folded block{}",
+                        if opened == 1 { "" } else { "s" }
+                    ));
+                }
+                if hidden > 0 {
+                    self.status
+                        .push_str(&format!(" \u{b7} {hidden} in folded blocks"));
+                }
+            }
             None => self.status = format!("No matches for “{q}”"),
         }
     }
@@ -496,6 +593,8 @@ impl App {
                 match std::fs::write(&path, bytes) {
                     Ok(()) => {
                         self.editor.doc_mut().mark_saved(path.clone());
+                        let entries = self.editor.doc().folds.collapsed_entries();
+                        self.remember_folds(path.clone(), entries);
                         self.stamp_file(&path);
                         self.note_recent(path.clone());
                         self.external_warned.remove(&path);
@@ -544,7 +643,7 @@ impl App {
                     } else {
                         format!("Opened {}", doc.title())
                     };
-                    self.folds.unfold_all();
+                    self.apply_remembered_folds();
                 }
                 Err(e) => self.status = e,
             },
@@ -569,6 +668,7 @@ impl App {
         match crabby_text_editor::Document::parse_goto(&raw) {
             Some((line, col)) => {
                 let (l, c) = self.editor.doc_mut().goto_line_col(line, col);
+                self.reveal_caret();
                 self.status = format!("Line {}, column {}", l + 1, c + 1);
                 self.goto_open = false;
                 self.focus = Focus::Editor;
@@ -591,6 +691,10 @@ impl App {
             return false;
         }
         self.pending_close = None;
+        if let Some(path) = self.editor.tabs[idx].path.clone() {
+            let entries = self.editor.tabs[idx].folds.collapsed_entries();
+            self.remember_folds(path, entries);
+        }
         self.editor.close_tab(idx);
         self.status = "Tab closed".into();
         true
@@ -668,7 +772,12 @@ impl App {
                     self.case_sensitive,
                     self.whole_word,
                 );
+                // Never replace a selection the user cannot see:
+                // unfold to it first, and unfold to the next match
+                // replace_current advances to.
+                self.reveal_caret();
                 if self.editor.doc_mut().replace_current(&q, &r, cs, ww) {
+                    self.reveal_caret();
                     self.status = "Replaced".into();
                 } else {
                     self.status = "Nothing to replace".into();
@@ -681,8 +790,31 @@ impl App {
                     self.case_sensitive,
                     self.whole_word,
                 );
+                // Replace-all acts on the whole document including
+                // folded text (like VS Code), but the count in
+                // folded blocks is reported, never silent. Folds
+                // stay collapsed and re-anchor after the edit.
+                let hidden = {
+                    let doc = self.editor.doc();
+                    let folds = compute_folds(doc);
+                    doc.folds.hidden_match_count(
+                        &folds,
+                        doc.find_all(&q, cs, ww)
+                            .iter()
+                            .map(|&(ms, _)| doc.line_col(ms).0),
+                    )
+                };
                 let n = self.editor.doc_mut().replace_all(&q, &r, cs, ww);
+                {
+                    let doc = self.editor.doc_mut();
+                    let folds = compute_folds(doc);
+                    doc.folds.prune(&folds);
+                }
                 self.status = format!("Replaced {n} occurrence{}", if n == 1 { "" } else { "s" });
+                if hidden > 0 {
+                    self.status
+                        .push_str(&format!(" \u{b7} {hidden} in folded blocks"));
+                }
             }
             Action::ToggleCase => {
                 self.case_sensitive = !self.case_sensitive;
@@ -1066,7 +1198,7 @@ fn draw(
     let gutter_w = digits as f32 * char_w + 26.0;
     let visible = ((area.height() - 12.0) / lh).floor().max(1.0) as usize;
     let folds = compute_folds(doc);
-    let vis_lines = app.folds.visible_lines(&folds, doc.line_count());
+    let vis_lines = doc.folds.visible_lines(&folds, doc.line_count());
     let first_idx = vis_lines
         .iter()
         .position(|&l| l >= doc.scroll_line)
@@ -1120,7 +1252,7 @@ fn draw(
         if folds.iter().any(|f| f.start_line == line_idx) {
             // ASCII chevrons: the UI font has no ▸/▾ glyphs
             // (they rendered as tofu boxes in screenshot QA).
-            let chevron = if app.folds.is_collapsed(line_idx) {
+            let chevron = if doc.folds.is_collapsed(line_idx) {
                 ">"
             } else {
                 "v"
@@ -1244,7 +1376,7 @@ fn draw(
             }
         }
         // Folded-block placeholder chip.
-        if let Some(hidden) = app.folds.placeholder(&folds, line_idx) {
+        if let Some(hidden) = doc.folds.placeholder(&folds, line_idx) {
             let label = format!("+{hidden} lines");
             let lx = x0 + total_v as f32 * char_w + 10.0;
             let lw = ui_text.width(&label, 11.5) + 14.0;
@@ -1771,18 +1903,37 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
     let lh = app.line_height();
     let visible = ((area.height() - 12.0) / lh).floor().max(1.0) as usize;
     let char_w = mono.width("M", app.font_size).max(1.0);
-    // A jump into a folded block unfolds its ancestors.
     {
-        let folds = compute_folds(app.editor.doc());
-        let (line, _) = app.editor.doc().line_col(app.editor.doc().cursor);
-        app.folds.reveal(&folds, line);
-        app.folds.prune(&folds);
+        let doc = app.editor.doc_mut();
+        let folds = compute_folds(doc);
+        doc.folds.prune(&folds);
+        // Caret hidden by a fold (folded from inside the block, or
+        // text edited around it): park it at the end of the
+        // outermost collapsed ancestor's start line. The anchor is
+        // left alone, so an active selection keeps spanning the
+        // folded text. Explicit jumps (find/goto/outline) unfold
+        // instead, via `reveal_caret`.
+        let (line, _) = doc.line_col(doc.cursor);
+        if let Some(start) = doc.folds.outermost_collapsed_ancestor(&folds, line) {
+            let had_selection = doc.has_selection();
+            doc.cursor = doc.line_range(start).1;
+            if !had_selection {
+                doc.anchor = doc.cursor;
+            }
+            doc.reseed_multi();
+        }
+        if let Some(start) = doc
+            .folds
+            .outermost_collapsed_ancestor(&folds, doc.scroll_line)
+        {
+            doc.scroll_line = start;
+        }
     }
     let doc = app.editor.doc_mut();
     let (line, col) = doc.line_col(doc.cursor);
     {
         let folds = compute_folds(doc);
-        let vis = app.folds.visible_lines(&folds, doc.line_count());
+        let vis = doc.folds.visible_lines(&folds, doc.line_count());
         let cur_idx = vis.iter().position(|&l| l == line).unwrap_or(0);
         let first_idx = vis.iter().position(|&l| l >= doc.scroll_line).unwrap_or(0);
         if cur_idx < first_idx {
@@ -1816,7 +1967,7 @@ fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<u
     let gutter_w = digits as f32 * char_w + 26.0;
     let row = (((y - area.y() - 6.0) / lh).floor() as isize).max(0) as usize;
     let folds = compute_folds(doc);
-    let vis = app.folds.visible_lines(&folds, doc.line_count());
+    let vis = doc.folds.visible_lines(&folds, doc.line_count());
     let first_idx = vis.iter().position(|&l| l >= doc.scroll_line).unwrap_or(0);
     let line = vis
         .get(first_idx + row)
@@ -1884,7 +2035,7 @@ Ctrl+Shift+K delete line, Ctrl+Shift+O outline, Ctrl+Tab cycle tabs,
 Ctrl+=/- font size. Session (tabs, settings, unsaved-buffer
 recovery) restores on launch; CRABBY_EDIT_SESSION=off disables. Multi-cursor: Ctrl+Shift+D add occurrence,
 Ctrl+Shift+L all occurrences, Ctrl+Alt+Up/Down add cursor, Alt+click,
-Esc collapse. Folding: Ctrl+Shift+[ / ] or gutter chevron.
+Esc collapse. Folding: Ctrl+Shift+[ / ] at caret, Ctrl+Alt+[ / ] all,\nCtrl+K Ctrl+0/J/1-5/[ ] fold all/unfold all/level/recursive, gutter chevron.
 Snippets: type a prefix (fn, impl, for, test...) then Tab.
 Outline + minimap: click to jump/scroll."
         );
@@ -1911,10 +2062,37 @@ Outline + minimap: click to jump/scroll."
         app.editor.doc_mut().select_all_occurrences();
         let folds = compute_folds(app.editor.doc());
         if let Some(f) = folds.iter().find(|f| f.start_line == 10) {
-            app.folds.toggle(f.start_line);
+            let f = *f;
+            app.editor.doc_mut().folds.toggle_range(&f);
         }
         app.status =
             "Multi-cursor: every 'CrabbyEditor' selected · impl folded · Ctrl+Shift+D adds one"
+                .into();
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_FOLDING").is_some() {
+        // Screenshot QA for folding depth: region + bracket +
+        // nested brace folds collapsed, one block left open.
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        let sample = "// Crabby Text Editor \u{2014} folding depth\nuse std::path::PathBuf;\n\n// region setup\nconst MAX_TABS: usize = 24;\nconst THEMES: [&str; 3] = [\n    \"light\",\n    \"dark\",\n    \"glass\",\n];\n// endregion\n\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n\nfn main() {\n    let mut editor = CrabbyEditor::new();\n    editor.open(\"notes.md\".into()).expect(\"open\");\n}\n";
+        app.editor.tabs[0] = crabby_text_editor::Document::from_path(
+            PathBuf::from("crabby_editor.rs"),
+            sample.into(),
+        );
+        app.editor.active = 0;
+        let folds = compute_folds(app.editor.doc());
+        // Collapse the region (line 3), the impl block and the
+        // struct; leave main() open with the caret in it.
+        for start in [3usize, 12, 17] {
+            if let Some(f) = folds.iter().find(|f| f.start_line == start) {
+                let f = *f;
+                app.editor.doc_mut().folds.toggle_range(&f);
+            }
+        }
+        let off = app.editor.doc().offset_of(34, 4);
+        app.editor.doc_mut().move_to(off, false);
+        app.status =
+            "Folding: region + struct + impl collapsed \u{b7} Ctrl+Alt+[ fold all \u{b7} folds persist per file"
                 .into();
     }
     if demo && std::env::var_os("CRABBY_EDIT_GOTO").is_some() {
@@ -1962,6 +2140,7 @@ Outline + minimap: click to jump/scroll."
                 Ok(_) => {
                     app.stamp_file(&path);
                     app.note_recent(path);
+                    app.apply_remembered_folds();
                 }
                 Err(e) => app.status = e,
             }
@@ -2069,6 +2248,8 @@ Outline + minimap: click to jump/scroll."
                 } else {
                     let folds = compute_folds(app.editor.doc());
                     let vis = app
+                        .editor
+                        .doc()
                         .folds
                         .visible_lines(&folds, app.editor.doc().line_count());
                     let cur = vis
@@ -2087,6 +2268,7 @@ Outline + minimap: click to jump/scroll."
                         Ok(_) => {
                             app.stamp_file(&path);
                             app.note_recent(path);
+                            app.apply_remembered_folds();
                         }
                         Err(e) => app.status = e,
                     }
@@ -2258,7 +2440,8 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
                         .count();
                     let off = doc.offset_of(line, indent);
                     doc.move_to(off, false);
-                    doc.scroll_line = line.saturating_sub(3);
+                    app.reveal_caret();
+                    app.editor.doc_mut().scroll_line = line.saturating_sub(3);
                     app.focus = Focus::Editor;
                     app.status = format!("{name} — line {}", line + 1);
                 }
@@ -2284,8 +2467,9 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
             if let Some(off) = offset_at(app, mono, w, h, gutter_w + 20.0, pt.y) {
                 let (line, _) = doc.line_col(off);
                 let folds = compute_folds(doc);
-                if folds.iter().any(|f| f.start_line == line) {
-                    let collapsed = app.folds.toggle(line);
+                if let Some(f) = folds.iter().find(|f| f.start_line == line) {
+                    let f = *f;
+                    let collapsed = app.editor.doc_mut().folds.toggle_range(&f);
                     app.status = if collapsed {
                         format!("Folded block at line {}", line + 1)
                     } else {
@@ -2366,6 +2550,54 @@ fn handle_key(
     window: &mut Box<dyn platform::Window>,
 ) -> bool {
     let primary = m.primary();
+    // Ctrl+K folding chord: the second key may carry Ctrl or not
+    // (VS Code style). Anything unrecognised cancels the chord.
+    if app.pending_chord {
+        app.pending_chord = false;
+        let (line, _) = app.editor.doc().line_col(app.editor.doc().cursor);
+        let folds = compute_folds(app.editor.doc());
+        let doc = app.editor.doc_mut();
+        match key {
+            Key::Char('0') => {
+                let n = folds.len();
+                doc.folds.fold_all(&folds);
+                app.status = format!("Folded all {n} blocks (Ctrl+K Ctrl+J to unfold)");
+            }
+            Key::Char('j') | Key::Char('J') => {
+                doc.folds.unfold_all();
+                app.status = "Unfolded all".into();
+            }
+            Key::Char(c @ '1'..='5') => {
+                let level = c as usize - '1' as usize;
+                doc.folds.fold_level(&folds, level);
+                app.status = format!("Folded level {} and deeper", level + 1);
+            }
+            Key::Char('[') => {
+                let n = doc.folds.fold_recursive_at(&folds, line);
+                app.status = if n > 0 {
+                    format!(
+                        "Folded {n} block{} recursively",
+                        if n == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "No foldable block here".into()
+                };
+            }
+            Key::Char(']') => {
+                let n = doc.folds.unfold_recursive_at(&folds, line);
+                app.status = if n > 0 {
+                    format!(
+                        "Unfolded {n} block{} recursively",
+                        if n == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Nothing folded here".into()
+                };
+            }
+            _ => app.status = "Chord cancelled".into(),
+        }
+        return false;
+    }
     // Field editing for find/replace/path.
     if app.focus != Focus::Editor && !primary {
         let field = match app.focus {
@@ -2460,7 +2692,15 @@ fn handle_key(
                 app.editor.doc_mut().redo();
                 app.editor.doc_mut().reseed_multi();
             }
-            Key::Char('a') => app.editor.doc_mut().select_all(),
+            Key::Char('a') => {
+                app.editor.doc_mut().select_all();
+                let doc = app.editor.doc();
+                if doc.folds.collapsed_count() > 0 {
+                    let folds = compute_folds(doc);
+                    let hidden = doc.folds.hidden_line_count(&folds, doc.line_count());
+                    app.status = format!("Selected all (includes {hidden} folded lines)");
+                }
+            }
             Key::Char('c') => {
                 let sel = app.editor.doc().selected_text().to_string();
                 if !sel.is_empty() {
@@ -2509,24 +2749,48 @@ fn handle_key(
                     );
                 }
             }
+            Key::Char('[') if m.alt => {
+                let folds = compute_folds(app.editor.doc());
+                let n = folds.len();
+                app.editor.doc_mut().folds.fold_all(&folds);
+                app.status = format!("Folded all {n} blocks (Ctrl+Alt+] to unfold)");
+            }
+            Key::Char(']') if m.alt => {
+                app.editor.doc_mut().folds.unfold_all();
+                app.status = "Unfolded all".into();
+            }
             Key::Char('[') if m.shift => {
                 let (line, _) = app.editor.doc().line_col(app.editor.doc().cursor);
                 let folds = compute_folds(app.editor.doc());
-                match app.folds.toggle_at(&folds, line) {
+                match app.editor.doc_mut().folds.toggle_at(&folds, line) {
                     Some(true) => app.status = "Folded (Ctrl+Shift+] to unfold)".into(),
                     Some(false) => app.status = "Unfolded".into(),
                     None => app.status = "No foldable block here".into(),
                 }
             }
             Key::Char(']') if m.shift => {
+                // Unfold at caret: if the caret line opens a
+                // collapsed fold, open it; else open ancestors.
                 let (line, _) = app.editor.doc().line_col(app.editor.doc().cursor);
                 let folds = compute_folds(app.editor.doc());
-                let opened = app.folds.reveal(&folds, line);
+                let doc = app.editor.doc_mut();
+                let opened = if doc.folds.is_collapsed(line) {
+                    doc.folds.toggle(line);
+                    1
+                } else {
+                    doc.folds.reveal(&folds, line)
+                };
                 app.status = if opened > 0 {
                     "Unfolded".into()
                 } else {
                     "Nothing folded here".into()
                 };
+            }
+            Key::Char('k') if !m.shift => {
+                app.pending_chord = true;
+                app.status =
+                    "Ctrl+K \u{2026} 0 fold all \u{b7} J unfold all \u{b7} 1-5 fold level \u{b7} [ ] fold/unfold recursively"
+                        .into();
             }
             Key::Char('k') if m.shift => app.editor.doc_mut().delete_line(),
             Key::Char('=') | Key::Char('+') => app.run_action(Action::FontUp),

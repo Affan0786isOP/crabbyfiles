@@ -5,7 +5,11 @@
 //! File structure (ISO 32000 §7.5): cross-reference tables
 //! *and* cross-reference streams (`/W` field widths, entry
 //! types 0 free / 1 uncompressed / 2 compressed, `/Index`
-//! subsections, `/Prev` chains and hybrid `/XRefStm`), plus
+//! subsections, `/Prev` chains and hybrid `/XRefStm` — where
+//! the stream entries win over the classic table inside one
+//! revision, per ISO 32000 §7.5.8.4, because the table omits
+//! compressed objects or marks them free for pre-1.5
+//! readers), plus
 //! FlateDecode object streams (`/ObjStm`, `/N` + `/First`
 //! header) whose contained objects are exposed to outline,
 //! search, forms and the other scan consumers exactly like
@@ -80,6 +84,13 @@ pub struct Scan {
     /// document, corrupt xref stream / object stream, ...).
     /// `None` means everything the xref claimed was readable.
     pub error: Option<String>,
+    /// Linearization dictionary validation (Annex F), when
+    /// the file claims to be linearized. Warnings here do not
+    /// make the scan incomplete: a stale dictionary (the
+    /// usual result of an incremental update) still leaves a
+    /// fully readable document, it just breaks fast-web-view
+    /// byte-range readers. See [`crate::linearized`].
+    pub linearization: Option<crate::linearized::Linearization>,
 }
 
 struct Object {
@@ -88,11 +99,12 @@ struct Object {
 }
 
 pub fn scan(data: &[u8]) -> Scan {
-    let parsed = parse_document(data);
+    let mut parsed = parse_document(data);
     let objects = &parsed.objects;
     let mut out = Scan {
         compressed_objects: parsed.compressed_objects,
         error: parsed.error.clone(),
+        linearization: parsed.linearization.take(),
         ..Scan::default()
     };
 
@@ -125,6 +137,9 @@ pub fn scan(data: &[u8]) -> Scan {
         collect_pages(pages_ref, objects, &mut visited, &mut out.page_objects, 0);
     }
     out.complete = !out.page_objects.is_empty() && out.error.is_none();
+    if let Some(lin) = &mut out.linearization {
+        lin.cross_check_pages(&out.page_objects);
+    }
 
     let page_index: HashMap<u32, usize> = out
         .page_objects
@@ -345,6 +360,7 @@ struct Parsed {
     trailers: Vec<String>,
     compressed_objects: usize,
     error: Option<String>,
+    linearization: Option<crate::linearized::Linearization>,
 }
 
 /// Object dictionaries for the sibling modules (forms, bake,
@@ -375,6 +391,8 @@ fn parse_document(data: &[u8]) -> Parsed {
     let mut errors: Vec<String> = Vec::new();
     let mut entries: BTreeMap<u32, XrefEntry> = BTreeMap::new();
     let mut trailers: Vec<String> = Vec::new();
+    let mut linearization = crate::linearized::validate_linearized(data);
+    let mut visited_offsets: HashSet<usize> = HashSet::new();
 
     // Follow the xref chain from the newest startxref that
     // actually parses. Candidates are tried newest-first so a
@@ -387,6 +405,7 @@ fn parse_document(data: &[u8]) -> Parsed {
                 // A working chain supersedes errors from stray
                 // startxref candidates tried before it.
                 errors.clear();
+                visited_offsets = visited;
                 break;
             }
             Ok(()) => {}
@@ -395,9 +414,70 @@ fn parse_document(data: &[u8]) -> Parsed {
                 if !entries.is_empty() || !trailers.is_empty() {
                     // Partial chain (e.g. corrupt /Prev): keep
                     // what the newer sections gave us.
+                    visited_offsets = visited;
                     break;
                 }
                 // Nothing recovered; try an older startxref.
+            }
+        }
+    }
+
+    // Linearized file whose xref chain never reached one of
+    // its two sections (missing/broken /Prev, or startxref
+    // pointing at the main section only): read the missing
+    // section directly via the linearization dictionary, as
+    // an older section filling only numbers the chain did not
+    // claim. Reported as a warning, not silently: the file's
+    // own chain is defective even though the document recovers.
+    if let Some(lin) = &mut linearization {
+        for (name, section) in [
+            ("first-page", lin.first_xref_offset),
+            ("main", lin.main_section_offset),
+        ] {
+            if let Some(section) = section {
+                if !visited_offsets.contains(&section) {
+                    lin.warnings.push(format!(
+                        "cross-reference chain did not reach the {name} \
+                         section; recovered it via the linearization dictionary"
+                    ));
+                    let entries_before = entries.len();
+                    if let Err(e) = read_xref_chain(
+                        data,
+                        section,
+                        &mut entries,
+                        &mut trailers,
+                        &mut visited_offsets,
+                    ) {
+                        if entries.len() > entries_before {
+                            lin.warnings.push(format!(
+                                "{name} cross-reference section recovered, \
+                                 but its /Prev chain failed: {e}"
+                            ));
+                        } else {
+                            lin.warnings
+                                .push(format!("{name} cross-reference section is unreadable: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        // /O must sit inside the first-page section (/E): a
+        // first page past /E defeats the whole layout.
+        if let (Some(o), Some(end)) = (lin.first_page_object, lin.first_page_end) {
+            match entries.get(&o) {
+                Some(XrefEntry::Normal(offset)) if *offset >= end => {
+                    lin.warnings.push(format!(
+                        "linearization /O object {o} is at byte {offset}, \
+                         past the first-page section end /E {end}"
+                    ));
+                }
+                Some(XrefEntry::Free) => {
+                    lin.warnings.push(format!(
+                        "linearization /O object {o} is marked free in the \
+                         cross-reference"
+                    ));
+                }
+                _ => {}
             }
         }
     }
@@ -414,6 +494,7 @@ fn parse_document(data: &[u8]) -> Parsed {
                  decrypted rewrite from crate::decrypt (Document decrypts on open)"
                     .into(),
             ),
+            linearization,
         };
     }
 
@@ -553,6 +634,7 @@ fn parse_document(data: &[u8]) -> Parsed {
         } else {
             Some(errors.join("; "))
         },
+        linearization,
     }
 }
 
@@ -580,8 +662,21 @@ fn startxref_candidates(data: &[u8]) -> Vec<usize> {
 
 /// Read one xref section (table or stream) plus its `/XRefStm`
 /// hybrid companion and `/Prev` chain. Entries already present
-/// (from a newer section) win; trailers accumulate newest
+/// (from a newer revision) win; trailers accumulate newest
 /// first.
+///
+/// Hybrid merge rule (ISO 32000 §7.5.8.4): inside one
+/// revision the `/XRefStm` stream entries win over the
+/// classic table, because the table omits compressed objects
+/// (or marks them free, `f`) for pre-1.5 readers and only the
+/// stream locates them. So this section's entries are buffered, the
+/// companion stream is merged into the shared map first
+/// (still losing to any newer revision already there), and
+/// only then do the buffered table entries fill the gaps.
+/// The companion is read as a single section, not a chain:
+/// its own `/Prev`, when present, names an older revision and
+/// must not shadow this revision's table, so it is followed
+/// after the merge, alongside this section's `/Prev`.
 fn read_xref_chain(
     data: &[u8],
     offset: usize,
@@ -592,34 +687,62 @@ fn read_xref_chain(
     if !visited.insert(offset) || visited.len() > 64 {
         return Ok(());
     }
-    let mut pos = offset;
-    while pos < data.len() && data[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    let trailer = if data[pos..].starts_with(b"xref") {
-        read_xref_table(data, pos + 4, entries)?
-    } else {
-        read_xref_stream(data, pos, entries)?
-    };
-    // Hybrid companion and previous revision are older than
-    // this section, so they are read after it (first wins).
-    let xref_stm = dict_number(&trailer, "XRefStm");
+    let mut local: BTreeMap<u32, XrefEntry> = BTreeMap::new();
+    let trailer = read_xref_section(data, offset, &mut local)?;
+    let mut xref_stm = dict_number(&trailer, "XRefStm");
     let prev = dict_number(&trailer, "Prev");
     trailers.push(trailer);
     let mut first_error = None;
-    if let Some(at) = xref_stm {
-        if let Err(e) = read_xref_chain(data, at, entries, trailers, visited) {
-            first_error = Some(e);
+    let mut companion_prev = None;
+    while let Some(at) = xref_stm.take() {
+        if !visited.insert(at) || visited.len() > 64 {
+            break;
+        }
+        match read_xref_section(data, at, entries) {
+            Ok(companion) => {
+                xref_stm = dict_number(&companion, "XRefStm");
+                companion_prev = companion_prev.or_else(|| dict_number(&companion, "Prev"));
+                trailers.push(companion);
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+                break;
+            }
         }
     }
-    if let Some(at) = prev {
-        if let Err(e) = read_xref_chain(data, at, entries, trailers, visited) {
+    for (num, entry) in local {
+        entries.entry(num).or_insert(entry);
+    }
+    for next in [prev, companion_prev].into_iter().flatten() {
+        if let Err(e) = read_xref_chain(data, next, entries, trailers, visited) {
             first_error.get_or_insert(e);
         }
     }
     match first_error {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Read a single xref section (table or stream) at `offset`
+/// into `entries` (first entry for a number wins) and return
+/// its trailer dictionary.
+fn read_xref_section(
+    data: &[u8],
+    offset: usize,
+    entries: &mut BTreeMap<u32, XrefEntry>,
+) -> Result<String, String> {
+    let mut pos = offset;
+    while pos < data.len() && data[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= data.len() {
+        return Err("cross-reference offset is past the end of the file".into());
+    }
+    if data[pos..].starts_with(b"xref") {
+        read_xref_table(data, pos + 4, entries)
+    } else {
+        read_xref_stream(data, pos, entries)
     }
 }
 
@@ -1784,6 +1907,161 @@ mod tests {
         assert_eq!(s.title.as_deref(), Some("Compressed Crabby PDF"));
         assert_eq!(s.page_objects, vec![3, 4]);
         assert!(s.page_texts[0].contains("quokka"));
+    }
+
+    #[test]
+    fn hybrid_reference_table_plus_stream_scan() {
+        // Word/Excel hybrid shape: table subsections cover
+        // only plain objects, /XRefStm stream subsections
+        // only the compressed type-2 entries. Both halves
+        // must merge or catalog/pages/Info are lost.
+        let s = scan(&crate::sample::hybrid_sample_pdf());
+        assert_eq!(s.error, None);
+        assert!(s.complete, "{s:?}");
+        assert_eq!(s.title.as_deref(), Some("Hybrid Crabby PDF"));
+        assert_eq!(s.page_objects, vec![3, 4]);
+        assert_eq!(s.compressed_objects, 8);
+        assert_eq!(s.outline[0].title, "Hybrid chapter");
+        assert!(s.page_texts[0].contains("quokka"), "{:?}", s.page_texts[0]);
+        assert!(s.page_texts[1].contains("rendezvous"));
+    }
+
+    #[test]
+    fn hybrid_conflicting_entries_stream_wins() {
+        // Table vs stream conflicts (see sample builder):
+        // stale decoy content/Info in the table, a table-`f`
+        // plain object, and a table-`n` object the stream
+        // frees. Every one must resolve the stream's way.
+        let pdf = crate::sample::hybrid_conflicting_sample_pdf();
+        let s = scan(&pdf);
+        assert_eq!(s.error, None);
+        assert!(s.complete, "{s:?}");
+        assert_eq!(s.title.as_deref(), Some("Hybrid Crabby PDF"));
+        assert_eq!(s.author.as_deref(), Some("Crabby suite"));
+        assert!(s.page_texts[0].contains("quokka"), "{:?}", s.page_texts[0]);
+        assert!(
+            !s.page_texts[0].contains("Stale"),
+            "table decoy content must not win: {:?}",
+            s.page_texts[0]
+        );
+        assert!(s.page_texts[1].contains("rendezvous"));
+        let parsed = parse_document(&pdf);
+        assert!(
+            !parsed.objects.contains_key(&13),
+            "stream type-0 must delete table-`n` object 13"
+        );
+    }
+
+    #[test]
+    fn hybrid_newer_revision_wins_over_stream() {
+        // An incremental update on top of a hybrid file: the
+        // update's plain Info (10) must shadow the hybrid
+        // stream's type-2 entry, even though the stream wins
+        // over its own revision's table.
+        let mut pdf = crate::sample::hybrid_sample_pdf();
+        let text = latin1(&pdf);
+        let prev: usize = text
+            .rfind("startxref")
+            .and_then(|at| {
+                text[at + 9..]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse().ok())
+            })
+            .unwrap();
+        let obj_at = pdf.len();
+        pdf.extend_from_slice(
+            b"10 0 obj\n<< /Title (Updated hybrid title) /Author (Crabby suite) >>\nendobj\n",
+        );
+        let xref_at = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n10 1\n{obj_at:010} 00000 n \n\
+                 trailer\n<< /Size 13 /Root 1 0 R /Info 10 0 R /Prev {prev} >>\n\
+                 startxref\n{xref_at}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let s = scan(&pdf);
+        assert_eq!(s.error, None);
+        assert!(s.complete, "{s:?}");
+        assert_eq!(s.title.as_deref(), Some("Updated hybrid title"));
+        assert_eq!(s.page_objects, vec![3, 4]);
+    }
+
+    #[test]
+    fn incremental_free_entry_shadows_older_object() {
+        // Update section frees Info (10) and the first outline
+        // item (12): neither the older xref entries nor the
+        // plain-scan fallback may resurrect them.
+        let mut pdf = sample_pdf();
+        let text = latin1(&pdf);
+        let prev: usize = text
+            .rfind("startxref")
+            .and_then(|at| {
+                text[at + 9..]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse().ok())
+            })
+            .unwrap();
+        let xref_at = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n10 1\n0000000000 65535 f \n12 1\n0000000000 65535 f \n\
+                 trailer\n<< /Size 21 /Root 1 0 R /Info 10 0 R /Prev {prev} >>\n\
+                 startxref\n{xref_at}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let s = scan(&pdf);
+        assert_eq!(s.error, None);
+        assert!(s.complete, "{s:?}");
+        assert_eq!(s.title, None, "freed Info must stay deleted");
+        assert!(s.outline.is_empty(), "freed outline item must stay deleted");
+        assert_eq!(s.page_objects.len(), 3);
+    }
+
+    #[test]
+    fn linearized_scan_validates_and_recovers_main_section() {
+        let pdf = crate::sample::linearized_sample_pdf();
+        let s = scan(&pdf);
+        assert!(s.complete, "{s:?}");
+        let lin = s.linearization.expect("linearization reported");
+        assert!(lin.is_clean(), "{:?}", lin.warnings);
+
+        // Blank the first-page trailer's /Prev (same byte
+        // length): the chain from startxref then reaches only
+        // the first-page section, so the main section must be
+        // recovered through /T in the linearization
+        // dictionary, with a warning.
+        let mut broken = pdf.clone();
+        // Byte offsets: latin-1 string indices drift past the
+        // binary header comment.
+        let prev_at = broken.windows(5).rposition(|w| w == b"/Prev").unwrap();
+        let dict_end = broken[prev_at..]
+            .windows(2)
+            .position(|w| w == b">>")
+            .unwrap()
+            + prev_at;
+        for byte in &mut broken[prev_at..dict_end] {
+            *byte = b' ';
+        }
+        let s = scan(&broken);
+        assert_eq!(s.error, None);
+        assert!(s.complete, "{s:?}");
+        assert_eq!(s.title.as_deref(), Some("Linearized Crabby PDF"));
+        assert_eq!(s.page_objects, vec![9, 1]);
+        assert!(s.page_texts[0].contains("First page first"));
+        assert!(s.page_texts[1].contains("rendezvous"));
+        let lin = s.linearization.unwrap();
+        assert!(
+            lin.warnings
+                .iter()
+                .any(|w| w.contains("did not reach the main")),
+            "{:?}",
+            lin.warnings
+        );
     }
 
     #[test]

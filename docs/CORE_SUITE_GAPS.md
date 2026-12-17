@@ -417,7 +417,8 @@ nothing here claims real-Windows/Mac proof.
   `\k` without named groups), variable-length atomic
   lookbehind, `match.groups`, `$<name>` replacement and the
   groups replacer argument, under the shared step budget.
-  Limit: lookahead remains a labelled SyntaxError.
+  Limit at the time: lookahead remained a labelled
+  SyntaxError (closed below, round 3).
 - Browser: CSS `contain` parsing (none/strict/content/size/
   inline-size/layout/style/paint, invalid dropped whole, not
   inherited) with layout/paint/size containment and
@@ -501,9 +502,10 @@ nothing here claims real-Windows/Mac proof.
   action negotiation, pre-v3 send-then-cancelled reads as
   accepted) and macOS; specific reasons instead of a bare
   "not supported" (missing manager/seat/serial distinguished).
-  Limits: copy-only everywhere, no Wayland drag icon,
-  Windows drag-out still unimplemented, no
-  real-compositor/Windows/Mac proof.
+  Limits at the time: copy-only everywhere, no Wayland
+  drag icon, Windows drag-out still unimplemented
+  (closed below, round 3), no real-compositor/Windows/
+  Mac proof.
 - PDF: masked password prompt UI end to end (modal in
   Light/Dark/Glass, wrong/empty retry with attempt count,
   cancel leaves document untouched, non-password failures
@@ -530,40 +532,207 @@ nothing here claims real-Windows/Mac proof.
   looped is now a block expression); `cargo clippy -p
   crabby-core` passes with warnings only.
 
+- Mail: IMAP QRESYNC quick resync (RFC 7162):
+  `ENABLE QRESYNC`, `SELECT (QRESYNC (...))` returning
+  `VANISHED (EARLIER)` + changed-flag FETCH, and
+  `CHANGEDSINCE ... VANISHED`; IDLE sessions enable QRESYNC
+  best-effort so expunges arrive as VANISHED (stable UIDs)
+  instead of shifting EXPUNGE sequence numbers, with
+  EXPUNGE kept when the server refuses. Mock-server tested;
+  no real IMAP server proof. Limits: seq-match-data is never
+  sent (known-UIDs form, omitted past the UID-set cap, when
+  the server then reports every expunge since the modseq).
+- Calendar: full VTIMEZONE observance expansion — custom
+  TZIDs (e.g. Outlook Customized Time Zone) now resolve:
+  STANDARD/DAYLIGHT observances with DTSTART/RRULE/RDATE/
+  EXDATE onsets, second-precision TZOFFSETFROM/TO,
+  transition expansion incl. southern-hemisphere
+  year-spanning DST and pre-first-onset offsets, wall
+  resolution with RFC 5545 gap/overlap policies, per-
+  occurrence offsets for recurring events, import pre-scan
+  (definition authoritative, invalid observances warn and
+  fall back, duplicate TZIDs keep last with warning),
+  export re-emitting each referenced definition once, and
+  persistence of definitions per TZID (missing record is a
+  strict load error). Limits: RRULE parts outside the
+  supported subset (BYSETPOS etc.) keep DTSTART/RDATE
+  onsets only with a warning; embedded IANA zones still
+  export as bare TZID without a synthesized VTIMEZONE.
+- Text Editor: folding depth — bracket folds (`{}`, `[]`,
+  `()`; strings/comments skipped, mismatched closers
+  recover), indentation (Python/YAML/plain text), Markdown
+  headings, region markers and vim `{{{`/`}}}`; fold/unfold
+  all, fold-level and recursive chords; fold state per
+  tab/file persisted in the session and re-anchored by
+  start-line fingerprint; vertical caret movement steps
+  over folded lines, find/go-to-line/outline unfold
+  ancestors, find/replace-all report matches inside folded
+  blocks instead of acting silently. Lexical, not a parser.
+  Light/Dark/Glass `apps/text-editor/editor-folding-*.png`.
+- Task Manager: Windows process sampler —
+  `platform::process_sampler` parses
+  `NtQuerySystemInformation` SystemProcessInformation
+  snapshots (pid/ppid/image/CPU times/working set+private
+  bytes/threads/handles/session/base priority/I-O counters,
+  per-thread suspended/running counts) with a pure
+  bounds-checked 32/64-bit parser unit-tested on Linux with
+  synthetic buffers; corrupt snapshots error instead of
+  inventing rows. Windows FFI resolves the entry point from
+  ntdll at call time, grows the buffer on
+  STATUS_INFO_LENGTH_MISMATCH (capped), reads per-core
+  times/GlobalMemoryStatusEx/uptime; off Windows it refuses
+  honestly. Wired via explicit SamplerKind (Linux /proc,
+  Windows NT, Unsupported-labelled), failures surface as
+  `sampler_error`, suspended maps to Stopped so the toggle
+  offers Resume, no fabricated user/cmdline/load/swap.
+  Processes shots recaptured in place. Compile-checked for
+  x86_64-pc-windows-gnu; no real-Windows run yet, and
+  non-Linux network/disk I/O counter sources remain open.
+- Browser: JS regex lookahead `(?=...)` / `(?!...)` with
+  atomic capture semantics (positive commits its body's
+  first success and captures persist, negative probes
+  discard captures, bodies evaluate forwards even nested
+  in lookbehind), quantifiable lookahead under RepeatMatcher
+  rules (per-iteration capture clearing, optional empty
+  iterations rejected), shared step budget covering
+  assertion probes. Closes the earlier "lookahead is a
+  labelled SyntaxError" limit.
+- Terminal: sixel graphics (DCS q) in the shared VT grid
+  and both renderers (standalone + embedded pane): RGB+HLS
+  palette, raster attributes, repeat, band CR/LF, P2
+  transparency; placements anchor to their line, scroll
+  into scrollback, save/restore with alt screen, erase with
+  ED. Bounded (4 MiB DCS payload, 4096x4096/2 Mpx per image
+  clipped, 16 placements/4 Mpx retained). Limits: Kitty APC
+  / iTerm2 OSC 1337 and non-sixel DCS payloads are consumed
+  as string sequences, not rendered; no DA/XTWINOPS
+  capability replies yet. Light/Dark/Glass
+  `apps/terminal/terminal-sixel-*.png`.
+- Explorer: Windows OLE drag-out — `platform::windows_drag`
+  pure CF_HDROP/FileGroupDescriptorW encoders, effect
+  negotiation, and real COM objects (IDataObject,
+  IDropSource, IEnumFORMATETC) compiled on every OS and
+  unit-tested on Linux; only HGLOBAL allocation and the
+  modal DoDragDrop driver are cfg(windows). Copy only,
+  matching X11/Wayland/macOS; OleInitialize on the window
+  thread, honest unsupported if it fails. Closes the
+  earlier "Windows drag-out unimplemented" limit.
+  Compile-checked for x86_64-pc-windows-gnu; no
+  real-Windows drop tested yet.
+- Media: ALAC-in-MP4/M4A magic-cookie parse
+  (`ALACSpecificConfig` frame length/bit depth/Rice
+  parameters/channels/max frame bytes/average bitrate/
+  sample rate, optional `chan` layout, legacy `frma`
+  wrapping) plus sample-table per-frame index (offset/size/
+  chunk, `stts` durations, exact coded sample count,
+  seek cues, truncation and table/config-mismatch
+  reporting). Indexed-only: audio-only ALAC opens with
+  `decodable()` false and an honest synthesis-gap error, no
+  fake PCM (like ADTS AAC). Synthesis (Rice/Golomb, LPC,
+  matrixing), edit-list/gapless trimming and fragmented-MP4
+  ALAC indexing remain named limits.
+- Backup: content-addressed chunk deduplication replacing
+  hard-link incrementals — gear-hash content-defined
+  chunking (16 KiB min/256 KiB max), SHA-256-addressed
+  per-job chunk store, manifest chunk references,
+  verify/restore assembled and hash-verified through the
+  store, legacy plain manifests byte-compatible, GC
+  plan-first and fail-closed (`--gc-plan`/`--gc-execute`,
+  never implicit, retention deletes no chunks, refuses on
+  `.partial-` snapshots). Limits: dedup is per job (same
+  content in two jobs stored twice), no inter-process lock
+  against GC during a same-job backup.
+- Office: ODS spreadsheet writing end to end — `export_ods`
+  writes a real ODF package (stored-first mimetype,
+  manifest, content.xml with automatic cell/column styles,
+  data styles, typed cells, OpenFormula `of:` conversion
+  with cached values, merged-cell spans + covered cells,
+  column widths, repeated empty rows/columns; styles/meta/
+  settings with active table); Sheets Export writes .xlsx
+  and .ods. Sheet gains a merges model (merge/unmerge,
+  undo, own format, insert/delete/sort handling); the ODS
+  reader imports spans as merges, column widths, right
+  alignment, error cells and style-only cells. Verified by
+  importer round-trip + package validation in unit tests
+  and LibreOffice headless recalculation on the VM.
+  Limits: no merge/unmerge GUI yet, .xlsx export does not
+  emit merges, no .pptx/.odt/.odp writing (see
+  crates/crabby-office/GAPS.md).
+- Archive: split-volume RAR stored-entry extraction
+  (RAR4+RAR5) — volume-set facts (RAR5 main/end flags and
+  0-based volume number, RAR4 MHD_VOLUME/EARC_NEXT_VOLUME),
+  split fragments merged into logical entries with
+  continuity validation, stored entries reassembled across
+  volumes with CRC-32 verification; sibling sequencing by
+  name (.partN.rar zero-padding preserved, legacy .rar/.rNN,
+  plain-.rar first volume falling back to .part2.rar),
+  opening any volume loads the set from the first, missing
+  volume is `ArchiveError::MissingVolume` naming the
+  expected file; caps 4096 volumes / 512 MiB in memory;
+  zip-slip and bomb-budget pre-checks kept. Wired into the
+  Archive app/agent and Explorer archive browsing/extract.
+  Limits: compressed and encrypted split entries list
+  merged and stay Unsupported; spec-built fixtures only
+  (no rar/unrar binary on the VM); no RAR writing.
+- PDF: hybrid-reference `/XRefStm` merge precedence +
+  linearized validation — stream entries now win over the
+  classic table within one revision in all three parsers
+  (scan, decrypt, render), a newer incremental revision
+  still wins over both, render records Free entries and
+  rejects unknown xref-stream entry types, `/Prev` followed
+  after the merge. Linearized module validates the Annex F
+  dictionary (first object within 1024 bytes, /L, /H hint
+  bounds, /O//E//N//T, /T locating the main table,
+  startxref, single-subsection tables, first trailer
+  /Prev) with honest warnings that never block opening;
+  sections the xref chain never reaches are recovered
+  through the dictionary with a warning; encrypted
+  linearized files validate the original bytes. Spec-built
+  fixtures validated with poppler. Limits: hint-stream
+  contents are not decoded or validated (placeholder hint
+  tables warn), producer corpus still owed (see Remaining).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC synthesis
    (ADTS index + config parsing landed; Huffman/IMDCT/
-   filterbank still missing) and ALAC (MP4/M4A), video frame
-   decoding, WASAPI/CoreAudio output backends. Largest
-   honest-stub surface in the suite. (CEA-708 decoding
-   landed; see Closed.)
-2. Archive: compressed/encrypted/split-volume RAR
-   extraction (stored RAR4/RAR5 landed), third-party
-   7z interop verification (including a real 7-Zip/py7zr-written
-   AES-encrypted archive and header-encrypted archive, and a
-   third-party reader opening Crabby-written 7z). RAR writing
-   stays unoffered (proprietary format).
+   filterbank still missing), ALAC synthesis (magic-cookie
+   parse + frame index landed, indexed-only; Rice/Golomb,
+   LPC, matrixing still missing), video frame decoding,
+   WASAPI/CoreAudio output backends. Largest honest-stub
+   surface in the suite. (CEA-708 decoding landed; see
+   Closed.)
+2. Archive: compressed/encrypted RAR extraction, including
+   compressed/encrypted split-volume entries (stored
+   RAR4/RAR5 landed, split-volume stored landed round 3),
+   third-party 7z interop verification (including a real
+   7-Zip/py7zr-written AES-encrypted archive and
+   header-encrypted archive, and a third-party reader
+   opening Crabby-written 7z). RAR writing stays unoffered
+   (proprietary format).
 3. PDF: real-document fidelity beyond synthetic fixtures
-   (object-stream/xref-stream, Standard-handler decryption
-   and the password prompt UI landed; Ghostscript encrypted
+   (object-stream/xref-stream, Standard-handler decryption,
+   password prompt UI, hybrid /XRefStm precedence and
+   linearized validation landed; Ghostscript encrypted
    fixtures are committed, but an Acrobat/qpdf producer
-   corpus — AES-256 R6, linearized, hybrid — and
-   third-party-reader checks of Crabby-written updates are
-   still owed).
-4. Explorer: Windows drag-out (X11/Wayland/macOS typed
-   outcomes landed, copy-only); real-Windows proof of the
-   NTFS ACL read/apply path (model + UI landed,
-   compile-checked for windows-gnu, never run on Windows).
-5. Task Manager: Windows process sampler (suspend/resume +
-   priority machinery landed, compile-checked windows-gnu,
-   no rows to act on yet) and a non-Linux network/disk I/O
-   counter source (Linux counters + honest unsupported
-   states landed).
+   corpus — AES-256 R6, linearized, hybrid — hint-stream
+   decoding/validation, and third-party-reader checks of
+   Crabby-written updates are still owed).
+4. Explorer: real-Windows proof of the OLE drag-out path
+   and the NTFS ACL read/apply path (both landed,
+   compile-checked for windows-gnu, model/UI unit-tested
+   and screenshot-verified on the Linux VM, never run on
+   Windows).
+5. Task Manager: real-Windows proof of the NT process
+   sampler (landed, compile-checked windows-gnu, parser
+   unit-tested with synthetic buffers) and a non-Linux
+   network/disk I/O counter source (Linux counters +
+   honest unsupported states landed).
 6. Screenshot coverage: Notes/Clock/Clipboard 24 each,
-   Task Manager 21, Paint 21 after this round; gallery
-   1042 PNGs, index regenerated against disk, sha256 audit
-   finds no exact duplicates.
+   Terminal 24, Task Manager 21, Paint 21, Text Editor 19
+   after this round; gallery 1048 PNGs, index counts
+   verified against disk, sha256 audit finds no exact
+   duplicates, all PNGs referenced in the index.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
    a third-party 7z reader opening Crabby-written archives.

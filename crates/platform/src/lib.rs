@@ -26,6 +26,10 @@ pub mod layer_shell;
 // counters): pure model compiled everywhere, Win32/NT FFI only
 // under cfg(windows), honest refusal elsewhere.
 pub mod process_control;
+// Windows process sampler (NtQuerySystemInformation snapshot):
+// pure bounds-checked parser compiled/tested everywhere, FFI
+// only under cfg(windows), honest refusal elsewhere.
+pub mod process_sampler;
 pub mod shell;
 pub mod single_instance;
 pub mod wayland;
@@ -33,6 +37,11 @@ pub mod wayland;
 // registry FFI inside is `cfg(windows)`) so vtables, refcounting
 // and stream reading are unit-tested on Linux CI-less dev too.
 pub mod windows_com;
+// OLE drag-out source (IDropSource/IDataObject, CF_HDROP +
+// FileGroupDescriptorW): model + COM objects compiled everywhere
+// and unit-tested off Windows; only HGLOBAL allocation and the
+// DoDragDrop driver are cfg(windows).
+pub mod windows_drag;
 // Win32 mouse-message decoding is likewise pure and compiled on
 // every OS, so the CS_DBLCLKS double-click sequence is
 // unit-tested off Windows too.
@@ -359,7 +368,7 @@ pub trait Window {
     /// Ask for primary-selection text; delivered as `Event::PasteText`.
     fn request_primary_text(&mut self) {}
     /// Whether this backend/session can drag files out at all.
-    /// Default: no drag source (Windows, for now) -- reported
+    /// Default: no drag source on this backend -- reported
     /// honestly as unsupported, never as a started drag.
     fn file_drag_support(&self) -> dnd::DragOutSupport {
         dnd::DragOutSupport::Unsupported {
@@ -367,14 +376,15 @@ pub trait Window {
         }
     }
     /// Start dragging `paths` out to other applications (XDND on X11,
-    /// `wl_data_device.start_drag` on Wayland). Call while the pointer
+    /// `wl_data_device.start_drag` on Wayland, OLE `DoDragDrop` on
+    /// Windows, `NSDraggingSession` on macOS). Call while the pointer
     /// button is still held, typically as the pointer leaves the window
     /// during an internal drag. The outcome distinguishes started /
     /// protocol unavailable / this attempt rejected; completion of a
-    /// started drag arrives as `Event::DragFinished`. The X11 backend
-    /// runs the drag modally and only returns after the drop/cancel
-    /// (its `DragFinished` is already queued); Wayland returns
-    /// immediately.
+    /// started drag arrives as `Event::DragFinished`. The X11 and
+    /// Windows backends run the drag modally and only return after
+    /// the drop/cancel (their `DragFinished` is already queued);
+    /// Wayland returns immediately.
     fn start_file_drag(&mut self, _paths: &[std::path::PathBuf]) -> dnd::DragStartOutcome {
         dnd::DragStartOutcome::Unsupported {
             reason: "no drag-out source on this platform/backend",

@@ -11,6 +11,20 @@ use platform::{Key, Modifiers};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// A sixel image placement intersecting the visible window.
+/// `row` is the window row of the image top (may be negative
+/// or past the bottom when partly scrolled out; clip when
+/// drawing). Pixels are row-major, `None` transparent, shared
+/// by `Arc` so a frame does not copy them.
+#[derive(Clone)]
+pub struct ImageView {
+    pub col: usize,
+    pub row: isize,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: std::sync::Arc<[Option<foundation::Color>]>,
+}
+
 #[derive(Clone, Copy)]
 pub struct CellView {
     pub ch: char,
@@ -128,6 +142,23 @@ impl TabSession {
                 })
                 .collect()
         })
+    }
+    /// Sixel placements visible at scroll `offset`.
+    pub fn visible_images(&self, offset: usize) -> Vec<ImageView> {
+        self.grid
+            .visible_images(offset)
+            .into_iter()
+            .map(|(row, col, image)| ImageView {
+                col,
+                row,
+                width: image.width,
+                height: image.height,
+                pixels: std::sync::Arc::clone(&image.pixels),
+            })
+            .collect()
+    }
+    pub fn image_count(&self) -> usize {
+        self.grid.image_count()
     }
     pub fn title(&self) -> String {
         if self.grid.title.is_empty() {

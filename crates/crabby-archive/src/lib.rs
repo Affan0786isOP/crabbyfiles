@@ -10,7 +10,13 @@
 //! Honest capability notes (P1):
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
-//!   RAR5 stored entries (compressed RAR entries list only).
+//!   RAR5/RAR4 stored entries (compressed RAR entries list only),
+//!   including split-volume sets opened from disk: opening any
+//!   `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole
+//!   set from beside it (a missing volume errors naming the
+//!   expected file), split stored entries reassemble with CRC
+//!   verification, and compressed/encrypted split entries list
+//!   merged but stay unreadable.
 //! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, LZMA
 //!   coder when compressing — core's own greedy LZMA1 encoder,
 //!   Copy when that would not shrink it or at Store level; empty
@@ -144,7 +150,9 @@ pub struct EntryView {
     pub crc32: Option<u32>,
     /// Entry lives in a solid block/folder (7z solid, RAR solid).
     pub solid: bool,
-    /// Entry continues across volumes (RAR split); refused on read.
+    /// Entry is split across volumes (RAR). Readable when the
+    /// doc holds the complete volume set (opened from disk);
+    /// a lone volume's fragment lists but refuses on read.
     pub split: bool,
     /// Extra listing detail for the properties pane.
     pub detail: String,
@@ -257,10 +265,18 @@ pub struct ArchiveDoc {
     pub format: ArchiveFormat,
     pub entries: Vec<EntryView>,
     pub archive_size: u64,
+    /// Number of volume files in the set this doc was opened
+    /// from (1 for ordinary archives and byte-opened docs).
+    pub volume_count: usize,
     /// Structural probe (ZIP64/multi-disk/split/TAR variant/gzip
-    /// header) computed from the same bytes; see [`probe`].
+    /// header) computed from the same bytes; see [`probe`]. For a
+    /// RAR set loaded complete from disk the split finding is
+    /// cleared: the other volumes are already here.
     pub probe: ArchiveProbe,
     data: Vec<u8>,
+    /// Complete RAR volume set when opened from a split set on
+    /// disk (`data` is then empty; reads go through the set).
+    rar_set: Option<crabby_core::rar::RarVolumeSet>,
 }
 
 impl ArchiveDoc {
@@ -295,6 +311,43 @@ impl ArchiveDoc {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        // RAR: sequence the volume set beside the opened file
+        // (.partN.rar / legacy .rar+.rNN, opening any volume).
+        // A needed volume that is not present errors here naming
+        // the expected file, instead of listing fragments that
+        // can never be read.
+        if detect_format(&data) == Some(ArchiveFormat::Rar) {
+            let set = crabby_core::rar::load_rar_volume_set_with_limit(path, MAX_ARCHIVE_BYTES)?;
+            let entries = rar_entry_views(set.entries(), true);
+            if entries.len() > MAX_LISTED_ENTRIES {
+                return Err(ArchiveError::LimitExceeded(format!(
+                    "more than {MAX_LISTED_ENTRIES} entries; refusing possible decompression bomb"
+                )));
+            }
+            let mut probe = probe_archive(&name, &data);
+            probe.split = None;
+            probe
+                .warnings
+                .retain(|w| !w.contains("split") && !w.contains("volume"));
+            let volume_count = set.volume_count();
+            let archive_size = set.total_bytes();
+            let (data, rar_set) = if set.is_multivolume() {
+                (Vec::new(), Some(set))
+            } else {
+                (set.into_first_volume(), None)
+            };
+            return Ok(Self {
+                path: Some(path.to_path_buf()),
+                display_name: name,
+                format: ArchiveFormat::Rar,
+                entries,
+                archive_size,
+                volume_count,
+                probe,
+                data,
+                rar_set,
+            });
+        }
         let mut doc = Self::open_bytes_with_password(name, data, password)?;
         doc.path = Some(path.to_path_buf());
         Ok(doc)
@@ -333,8 +386,10 @@ impl ArchiveDoc {
             format,
             entries,
             archive_size: data.len() as u64,
+            volume_count: 1,
             probe,
             data,
+            rar_set: None,
         })
     }
 
@@ -409,6 +464,9 @@ impl ArchiveDoc {
         let split = self.entries.iter().filter(|e| e.split).count();
         if split > 0 {
             out.push_str(&format!(", {split} split across volumes"));
+        }
+        if self.volume_count > 1 {
+            out.push_str(&format!(", {} volumes", self.volume_count));
         }
         if self.has_encrypted() {
             out.push_str(&format!(", {} password-protected", self.encrypted_count()));
@@ -524,6 +582,8 @@ impl ArchiveDoc {
                     }
                 }
             }
+        } else if let Some(set) = &self.rar_set {
+            set.read_entry(index)?
         } else {
             read_archive_entry(&self.data, index)?
         };
@@ -942,6 +1002,76 @@ pub enum EntryPreview {
     },
 }
 
+/// Entry views for RAR entries. `volumes_complete` is true when
+/// the entries are merged from a complete volume set loaded from
+/// disk (split stored entries are then readable), false for a
+/// lone volume's fragment listing.
+fn rar_entry_views(
+    entries: &[crabby_core::rar::RarEntry],
+    volumes_complete: bool,
+) -> Vec<EntryView> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, e)| {
+            let method = match e.method {
+                0 => "Stored".to_string(),
+                1 => "RAR fastest".to_string(),
+                2 => "RAR fast".to_string(),
+                3 => "RAR normal".to_string(),
+                4 => "RAR good".to_string(),
+                5 => "RAR best".to_string(),
+                other => format!("RAR method {other}"),
+            };
+            let mut detail = format!(
+                "RAR {}, {} host",
+                match e.algorithm_version {
+                    0 => "5.0".to_string(),
+                    1 => "7.0".to_string(),
+                    // RAR4 unpack version (15/20/26/29).
+                    v => format!("4.x (unpack v{v})"),
+                },
+                if e.host_os == 1 { "Unix" } else { "Windows" }
+            );
+            if e.solid {
+                detail.push_str(", solid");
+            }
+            if e.split {
+                detail.push_str(if volumes_complete {
+                    ", split across volumes"
+                } else {
+                    ", split across volumes (list only)"
+                });
+            }
+            if e.method != 0 {
+                detail.push_str(", compressed entries list only");
+            }
+            if let Some(target) = &e.link_target {
+                detail.push_str(&format!(", link to {target}"));
+            }
+            EntryView {
+                index,
+                name: e.name.clone(),
+                size: e.size,
+                packed_size: Some(e.packed_size),
+                is_dir: e.is_dir,
+                modified_unix: e.mtime_unix,
+                method,
+                encryption: if e.encrypted {
+                    Encryption::Yes
+                } else {
+                    Encryption::No
+                },
+                is_link: e.link_target.is_some(),
+                crc32: e.crc32(),
+                solid: e.solid,
+                split: e.split,
+                detail,
+            }
+        })
+        .collect()
+}
+
 fn build_entries(
     format: ArchiveFormat,
     data: &[u8],
@@ -981,62 +1111,7 @@ fn build_entries(
                 })
                 .collect())
         }
-        ArchiveFormat::Rar => Ok(crabby_core::rar::list_rar(data)?
-            .into_iter()
-            .enumerate()
-            .map(|(index, e)| {
-                let method = match e.method {
-                    0 => "Stored".to_string(),
-                    1 => "RAR fastest".to_string(),
-                    2 => "RAR fast".to_string(),
-                    3 => "RAR normal".to_string(),
-                    4 => "RAR good".to_string(),
-                    5 => "RAR best".to_string(),
-                    other => format!("RAR method {other}"),
-                };
-                let mut detail = format!(
-                    "RAR {}, {} host",
-                    match e.algorithm_version {
-                        0 => "5.0".to_string(),
-                        1 => "7.0".to_string(),
-                        // RAR4 unpack version (15/20/26/29).
-                        v => format!("4.x (unpack v{v})"),
-                    },
-                    if e.host_os == 1 { "Unix" } else { "Windows" }
-                );
-                if e.solid {
-                    detail.push_str(", solid");
-                }
-                if e.split {
-                    detail.push_str(", split across volumes (list only)");
-                }
-                if e.method != 0 {
-                    detail.push_str(", compressed entries list only");
-                }
-                if let Some(target) = &e.link_target {
-                    detail.push_str(&format!(", link to {target}"));
-                }
-                EntryView {
-                    index,
-                    name: e.name.clone(),
-                    size: e.size,
-                    packed_size: Some(e.packed_size),
-                    is_dir: e.is_dir,
-                    modified_unix: e.mtime_unix,
-                    method,
-                    encryption: if e.encrypted {
-                        Encryption::Yes
-                    } else {
-                        Encryption::No
-                    },
-                    is_link: e.link_target.is_some(),
-                    crc32: e.crc32(),
-                    solid: e.solid,
-                    split: e.split,
-                    detail,
-                }
-            })
-            .collect()),
+        ArchiveFormat::Rar => Ok(rar_entry_views(&crabby_core::rar::list_rar(data)?, false)),
         ArchiveFormat::SevenZip => Ok(crabby_core::sevenzip::list_7z_with_password(
             data, password,
         )?
@@ -2450,6 +2525,116 @@ mod agent_audit_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn rar_split_volume_set_opens_reads_extracts() {
+        // Spec-built RAR5 volumes (same layout core's fixtures
+        // use): main header volume flags + 0-based number, file
+        // headers repeating the full size/CRC per fragment with
+        // split-before/after header flags, end header more flag.
+        fn vint(out: &mut Vec<u8>, mut value: u64) {
+            loop {
+                let mut byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        fn block(header_type: u64, flags: u64, fields: &[u8], data: &[u8]) -> Vec<u8> {
+            let mut flags = flags;
+            if !data.is_empty() {
+                flags |= 0x0002; // data area present
+            }
+            let mut body = Vec::new();
+            vint(&mut body, header_type);
+            vint(&mut body, flags);
+            if flags & 0x0002 != 0 {
+                vint(&mut body, data.len() as u64);
+            }
+            body.extend_from_slice(fields);
+            let mut size_and_body = Vec::new();
+            vint(&mut size_and_body, body.len() as u64);
+            size_and_body.extend_from_slice(&body);
+            let mut out = crabby_core::crc32(&size_and_body).to_le_bytes().to_vec();
+            out.extend_from_slice(&size_and_body);
+            out.extend_from_slice(data);
+            out
+        }
+        fn file(name: &str, fragment: &[u8], full: &[u8], flags: u64) -> Vec<u8> {
+            let mut fields = Vec::new();
+            vint(&mut fields, 0x0004); // CRC32 present
+            vint(&mut fields, full.len() as u64);
+            vint(&mut fields, 0o100644);
+            fields.extend_from_slice(&crabby_core::crc32(full).to_le_bytes());
+            vint(&mut fields, 0); // stored
+            vint(&mut fields, 1); // unix host
+            vint(&mut fields, name.len() as u64);
+            fields.extend_from_slice(name.as_bytes());
+            block(2, flags, &fields, fragment)
+        }
+        fn volume(number: u64, blocks: &[Vec<u8>], more: bool) -> Vec<u8> {
+            let mut main = Vec::new();
+            vint(&mut main, 0x0003); // volume set + number present
+            vint(&mut main, number);
+            let mut end = Vec::new();
+            vint(&mut end, if more { 0x0003 } else { 0x0002 });
+            vint(&mut end, number);
+            let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+            out.extend_from_slice(&block(1, 0, &main, &[]));
+            for b in blocks {
+                out.extend_from_slice(b);
+            }
+            out.extend_from_slice(&block(5, 0, &end, &[]));
+            out
+        }
+        let full: Vec<u8> = (0u8..=255).cycle().take(500).collect();
+        let v1 = volume(
+            0,
+            &[file("big.bin", &full[..200], &full, 0x0010)], // split after
+            true,
+        );
+        let v2 = volume(
+            1,
+            &[
+                file("big.bin", &full[200..], &full, 0x0008), // split before
+                file("tail.txt", b"tail", b"tail", 0),
+            ],
+            false,
+        );
+        let dir = tempdir("rar-mv");
+        fs::write(dir.join("set.part1.rar"), &v1).unwrap();
+        fs::write(dir.join("set.part2.rar"), &v2).unwrap();
+
+        // Opening volume 2 loads the complete set.
+        let doc = ArchiveDoc::open_path(&dir.join("set.part2.rar")).unwrap();
+        assert_eq!(doc.volume_count, 2);
+        assert_eq!(doc.entries.len(), 2);
+        assert_eq!(doc.entries[0].name, "big.bin");
+        assert_eq!(doc.entries[0].size, 500);
+        assert!(doc.entries[0].split);
+        assert!(!doc.probe.needs_other_volumes());
+        assert!(doc.listing_summary().contains("2 volumes"));
+        assert_eq!(doc.read_entry(0).unwrap(), full);
+        assert_eq!(doc.read_entry(1).unwrap(), b"tail");
+        assert!(doc.test_integrity().is_clean());
+        let dest = dir.join("out");
+        let report = doc.extract_all(&dest, Overwrite::Fail).unwrap();
+        assert_eq!(report.written.len(), 2);
+        assert_eq!(fs::read(dest.join("big.bin")).unwrap(), full);
+
+        // A missing volume errors at open, naming the file.
+        fs::remove_file(dir.join("set.part2.rar")).unwrap();
+        match ArchiveDoc::open_path(&dir.join("set.part1.rar")) {
+            Err(ArchiveError::MissingVolume(name)) => assert_eq!(name, "set.part2.rar"),
+            other => panic!("expected MissingVolume, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn doc_with(names: &[(&str, &[u8])]) -> ArchiveDoc {

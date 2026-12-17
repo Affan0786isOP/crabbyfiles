@@ -441,7 +441,7 @@ impl WeekdayRule {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RecurrenceRule {
     pub freq: Frequency,
     pub interval: u32, // >= 1
@@ -867,6 +867,33 @@ impl Event {
             })
             .filter(|o| o.start < range_end && o.end > range_start)
             .collect()
+    }
+
+    /// UTC instant an occurrence starts, resolving its wall time
+    /// in the event's zone — so each occurrence of a recurring
+    /// series converts under the offset in force *for that
+    /// occurrence* (embedded DST rules or the event's `VTIMEZONE`
+    /// definition), including gap/overlap occurrences under the
+    /// RFC 5545 default policies. `None` for floating/unresolved
+    /// zones and all-day events (dates, not instants).
+    pub fn occurrence_start_utc(&self, occurrence: &Occurrence) -> Option<DateTime> {
+        if self.all_day {
+            return None;
+        }
+        self.timezone.wall_to_utc(occurrence.start)
+    }
+
+    /// UTC instant an occurrence ends. The stored end is a wall
+    /// time (start wall + wall duration), so an occurrence spanning
+    /// a transition has a UTC duration differing from its wall
+    /// duration by the offset change — as written in the source
+    /// document. `None` under the same conditions as
+    /// [`Event::occurrence_start_utc`].
+    pub fn occurrence_end_utc(&self, occurrence: &Occurrence) -> Option<DateTime> {
+        if self.all_day {
+            return None;
+        }
+        self.timezone.wall_to_utc(occurrence.end)
     }
 
     /// Next occurrence starting at or after `from`, if any within a

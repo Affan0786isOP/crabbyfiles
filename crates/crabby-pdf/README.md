@@ -30,9 +30,10 @@ QA hooks: `CRABBY_PDF_RENDER=/path/out.ppm` renders headless and
 exits, `CRABBY_PDF_DEMO=1` seeds annotations, fills the sample
 form and opens search, `CRABBY_PDF_DIALOG=forms|print|open`,
 `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`,
-`CRABBY_PDF_SAMPLE=objstm|encrypted|linearized` opens the
-object-stream/xref-stream, owner-restricted encrypted, or
-linearized sample instead of the plain one.
+`CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|linearized` opens
+the object-stream/xref-stream, hybrid-reference,
+owner-restricted encrypted, or linearized sample instead of
+the plain one.
 
 ## What works (P1)
 
@@ -40,8 +41,13 @@ linearized sample instead of the plain one.
   sizes, thumbnails, summary. Encrypted PDFs (Standard handler
   R2-R6, RC4/AES-128/AES-256) decrypt in memory on open —
   empty/user/owner password, status line shows the cipher —
-  and linearized files merge their first-page and main xref
-  sections; corrupt files surface honest errors.
+  hybrid-reference files (classic table + `/XRefStm` stream,
+  stream entries winning inside the revision) and linearized
+  files merge their sections — the linearization dictionary
+  (`/L`/`/H`/`/O`/`/E`/`/N`/`/T`) is validated with honest
+  warnings for stale dictionaries, and a section the xref
+  chain never reaches is recovered through it;
+  corrupt files surface honest errors.
 - Navigation: prev/next/first/last, typed page numbers, outline
   jumps, thumbnail sidebar, recent files reopen at last page.
 - Zoom: fit page, fit width, actual size, Acrobat-style ladder,

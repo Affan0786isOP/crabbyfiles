@@ -266,6 +266,9 @@ pub enum DragProtocol {
     WaylandDataDevice,
     /// `NSDraggingSession` (macOS).
     NsDraggingSession,
+    /// OLE `DoDragDrop` with an `IDropSource`/`IDataObject`
+    /// (Windows; `CF_HDROP` + `FileGroupDescriptorW`).
+    OleDoDragDrop,
 }
 
 impl DragProtocol {
@@ -274,6 +277,7 @@ impl DragProtocol {
             DragProtocol::Xdnd => "XDND",
             DragProtocol::WaylandDataDevice => "wl_data_device",
             DragProtocol::NsDraggingSession => "NSDraggingSession",
+            DragProtocol::OleDoDragDrop => "OLE DoDragDrop",
         }
     }
 }
@@ -322,8 +326,9 @@ impl DragOutSupport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragStartOutcome {
     /// The platform took the drag over; completion arrives as
-    /// `Event::DragFinished` (the X11 backend runs modally, so its
-    /// `DragFinished` is already queued when this returns).
+    /// `Event::DragFinished` (the X11 and Windows backends run
+    /// modally, so their `DragFinished` is already queued when
+    /// this returns).
     Started { protocol: DragProtocol },
     /// No drag-out protocol is available in this backend/session.
     Unsupported { reason: &'static str },

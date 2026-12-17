@@ -693,6 +693,9 @@ pub struct Document {
     /// First visible line (scroll), owned by the view but kept per tab.
     /// Multi-cursor selection set (primary mirrors cursor/anchor).
     pub multi: MultiCursor,
+    /// Collapsed code folds for this tab/file (per-file state;
+    /// persisted in the session, see `folding.rs`/`session.rs`).
+    pub folds: FoldState,
     pub scroll_line: usize,
     pub scroll_col: usize,
     undo: Vec<Snapshot>,
@@ -716,6 +719,7 @@ impl Document {
             decode_had_errors: false,
             save_line_ending: LineEnding::Lf,
             multi: MultiCursor::single(0, 0),
+            folds: FoldState::new(),
             scroll_line: 0,
             scroll_col: 0,
             undo: Vec::new(),
@@ -743,6 +747,7 @@ impl Document {
             decode_had_errors: false,
             save_line_ending,
             multi: MultiCursor::single(0, 0),
+            folds: FoldState::new(),
             scroll_line: 0,
             scroll_col: 0,
             undo: Vec::new(),
@@ -1030,8 +1035,17 @@ impl Document {
     pub fn move_vertical(&mut self, delta_lines: isize, extend: bool) {
         let (line, col) = self.line_col(self.cursor);
         let goal = self.goal_col.unwrap_or(col);
-        let target = (line as isize + delta_lines).clamp(0, self.line_count() as isize - 1);
-        let offset = self.offset_of(target as usize, goal);
+        // Step over folded (hidden) lines so the caret never lands
+        // inside a collapsed block; extending a selection this way
+        // still spans the hidden text between anchor and caret.
+        let target = if self.folds.collapsed_count() > 0 {
+            let folds = compute_folds(self);
+            self.folds
+                .visible_step(&folds, self.line_count(), line, delta_lines)
+        } else {
+            (line as isize + delta_lines).clamp(0, self.line_count() as isize - 1) as usize
+        };
+        let offset = self.offset_of(target, goal);
         self.cursor = offset;
         if !extend {
             self.anchor = offset;
@@ -1662,6 +1676,27 @@ mod tests {
         d.move_end(false);
         assert_eq!(d.selected_text(), "");
         assert_eq!(d.line_col(d.cursor), (1, 11));
+    }
+
+    #[test]
+    fn vertical_movement_skips_folded_lines() {
+        let mut d = Document::from_path(
+            PathBuf::from("a.rs"),
+            "fn f() {\n    a();\n    b();\n}\nfn g() {}\n".into(),
+        );
+        let folds = compute_folds(&d);
+        d.folds.toggle_at(&folds, 0);
+        d.cursor = 0;
+        d.anchor = 0;
+        // Down steps over the folded body to the closing line.
+        d.move_vertical(1, false);
+        assert_eq!(d.line_col(d.cursor).0, 3);
+        d.move_vertical(-1, false);
+        assert_eq!(d.line_col(d.cursor).0, 0);
+        // Extending a selection across the fold spans hidden text.
+        d.move_vertical(2, true);
+        assert_eq!(d.line_col(d.cursor).0, 4);
+        assert!(d.selected_text().contains("a();"));
     }
 
     #[test]

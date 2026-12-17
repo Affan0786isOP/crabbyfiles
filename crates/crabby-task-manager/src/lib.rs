@@ -4,8 +4,11 @@
 //! (`main.rs`) renders this with the Crabby UI engine (own
 //! platform/render/text/theme crates, no frameworks).
 //!
-//! Linux reads `/proc` directly. Other platforms compile with an empty
-//! sampler for now (honest placeholder, see `sample_system`); kill uses
+//! Linux reads `/proc` directly; Windows enumerates via
+//! `NtQuerySystemInformation` in the platform layer
+//! (`platform::process_sampler`); other platforms get an empty,
+//! labelled-unsupported snapshot (see `sample_system`/`SamplerKind`).
+//! Kill uses
 //! `taskkill` on Windows and `kill(1)` on Unix. Suspend/resume and
 //! set-priority work on both: SIGSTOP/SIGCONT + `renice` on Unix,
 //! `NtSuspendProcess`/`NtResumeProcess` + `SetPriorityClass` on
@@ -147,6 +150,10 @@ pub struct ProcInfo {
     /// Open file descriptors (`/proc/<pid>/fd` entry count).
     /// `None` when not readable for this process.
     pub fd_count: Option<u32>,
+    /// Open handles (Windows `HandleCount`). `None` off Windows —
+    /// handles and Unix fds are different namespaces, so they are
+    /// never conflated into one field.
+    pub handle_count: Option<u32>,
 }
 
 impl ProcInfo {
@@ -206,6 +213,7 @@ pub fn parse_stat(stat: &str) -> Option<ProcInfo> {
         io_read_bytes: None,
         io_write_bytes: None,
         fd_count: None,
+        handle_count: None,
     })
 }
 
@@ -356,6 +364,67 @@ pub fn parse_meminfo(text: &str) -> MemInfo {
     }
 }
 
+/// Which process sampler produced (or would produce) a snapshot.
+/// Selection is compile-time and explicit: there is no silent
+/// fallback from a failing sampler to invented rows, and
+/// `Unsupported` platforms say so in the UI instead of showing an
+/// unexplained empty table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SamplerKind {
+    /// Linux `/proc`.
+    LinuxProc,
+    /// Windows `NtQuerySystemInformation(SystemProcessInformation)`
+    /// via `platform::process_sampler`.
+    WindowsNtQuery,
+    /// No sampler for this platform yet (macOS and others).
+    #[default]
+    Unsupported,
+}
+
+impl SamplerKind {
+    /// The sampler this build uses.
+    pub fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::LinuxProc
+        }
+        #[cfg(windows)]
+        {
+            Self::WindowsNtQuery
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            Self::Unsupported
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LinuxProc => "Linux /proc sampler",
+            Self::WindowsNtQuery => "Windows NtQuerySystemInformation sampler",
+            Self::Unsupported => "no process sampler on this platform",
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        self != Self::Unsupported
+    }
+
+    /// Why the process table is empty, for the UI. A supported
+    /// sampler that failed reports its error; an unsupported
+    /// platform is labelled as such, never as "no processes".
+    pub fn empty_message(self, error: Option<&str>) -> String {
+        match (self, error) {
+            (_, Some(e)) => format!("Process sampler failed ({e})."),
+            (Self::Unsupported, None) => {
+                "No process sampler on this platform yet (Linux /proc and                  Windows NtQuerySystemInformation are supported)."
+                    .into()
+            }
+            (supported, None) => format!("No processes reported by the {}.", supported.label()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SystemSnapshot {
     pub cpu: CpuTimes,
@@ -365,6 +434,12 @@ pub struct SystemSnapshot {
     pub pressure: Pressure,
     pub uptime_secs: u64,
     pub procs: Vec<ProcInfo>,
+    /// Sampler that produced this snapshot (provenance for the UI
+    /// and agent summaries).
+    pub sampler: SamplerKind,
+    /// Why sampling failed, when it did. `procs` is empty then;
+    /// the error is shown instead of a fake empty system.
+    pub sampler_error: Option<String>,
 }
 
 impl SystemSnapshot {
@@ -376,16 +451,125 @@ impl SystemSnapshot {
     }
 }
 
-/// Read the live system. Linux: `/proc`. Elsewhere: empty snapshot
-/// (the UI says so rather than inventing numbers).
+/// Read the live system with this platform's sampler
+/// ([`SamplerKind::current`]). Unsupported platforms and sampler
+/// failures return an empty snapshot that says why
+/// (`sampler`/`sampler_error`), never invented numbers.
 pub fn sample_system() -> SystemSnapshot {
     #[cfg(target_os = "linux")]
     {
         sample_linux()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        SystemSnapshot::default()
+        match platform::process_sampler::sample_windows_system() {
+            Ok(sample) => windows_snapshot(sample),
+            Err(e) => SystemSnapshot {
+                sampler: SamplerKind::WindowsNtQuery,
+                sampler_error: Some(e),
+                ..Default::default()
+            },
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        SystemSnapshot {
+            sampler: SamplerKind::Unsupported,
+            ..Default::default()
+        }
+    }
+}
+
+/// Convert a Windows NT snapshot into the cross-platform model.
+/// Pure and compiled everywhere, so the mapping is unit-tested on
+/// Linux with synthetic samples; only filling the sample needs
+/// Windows. Honest gaps: the NT snapshot has no command line or
+/// owning user (both would need per-process token/PEB reads), no
+/// load average and no PSI, and pagefile commit limits are not
+/// Unix swap — those stay empty/zero and labelled by `sampler`,
+/// not fabricated. I/O transfer counters cover all I/O, not
+/// disk alone.
+pub fn windows_snapshot(sample: platform::process_sampler::WindowsSystemSample) -> SystemSnapshot {
+    use platform::process_sampler::WindowsCpuSample;
+    // 100 ns units -> 100 Hz ticks, matching CLK_TCK accounting.
+    let ticks = |c: &WindowsCpuSample| CpuTimes {
+        total: c.total_100ns() / 100_000,
+        idle: c.idle_time_100ns / 100_000,
+    };
+    let cores: Vec<CpuTimes> = sample.cores.iter().map(ticks).collect();
+    let cpu = cores.iter().fold(CpuTimes::default(), |acc, c| CpuTimes {
+        total: acc.total + c.total,
+        idle: acc.idle + c.idle,
+    });
+    let mem = sample.memory.map_or_else(MemInfo::default, |m| MemInfo {
+        total_kb: m.total_phys_bytes / 1024,
+        avail_kb: m.avail_phys_bytes / 1024,
+        // Windows reports available physical memory, not a
+        // separate free/cache split; free mirrors avail and
+        // cached stays 0 rather than inventing a cache figure.
+        free_kb: m.avail_phys_bytes / 1024,
+        cached_kb: 0,
+        // Pagefile figures are commit limits, not swap usage;
+        // left zero (see the doc comment above).
+        swap_total_kb: 0,
+        swap_free_kb: 0,
+    });
+    let procs = sample
+        .processes
+        .into_iter()
+        .map(|p| {
+            let name = if p.name.is_empty() && p.pid == 0 {
+                "System Idle Process".to_string()
+            } else if p.name.is_empty() {
+                format!("[pid {}]", p.pid)
+            } else {
+                p.name.clone()
+            };
+            // Windows has no single process state; derive the
+            // closest honest letter from thread states: all
+            // threads suspended -> stopped (so the Suspend/Resume
+            // toggle offers Resume), any running -> running,
+            // otherwise waiting. Unknown thread records -> '?'.
+            let state = if p.is_suspended() {
+                'T'
+            } else if p.running_threads.is_some_and(|n| n > 0) {
+                'R'
+            } else if p.suspended_threads.is_some() {
+                'S'
+            } else {
+                '?'
+            };
+            ProcInfo {
+                pid: p.pid,
+                ppid: p.ppid,
+                cmdline: name.clone(),
+                name,
+                user: "unknown".into(),
+                uid: 0,
+                state,
+                ticks: p.cpu_ticks_100hz(),
+                rss_kb: p.working_set_bytes / 1024,
+                vsize_kb: p.virtual_bytes / 1024,
+                // Private bytes are not swap; not mapped here.
+                swap_kb: 0,
+                threads: p.threads,
+                io_read_bytes: Some(p.io.read_transfer_bytes),
+                io_write_bytes: Some(p.io.write_transfer_bytes),
+                fd_count: None,
+                handle_count: Some(p.handles),
+            }
+        })
+        .collect();
+    SystemSnapshot {
+        cpu,
+        cores,
+        mem,
+        load: (0.0, 0.0, 0.0),
+        pressure: Pressure::default(),
+        uptime_secs: sample.uptime_secs.unwrap_or(0),
+        procs,
+        sampler: SamplerKind::WindowsNtQuery,
+        sampler_error: None,
     }
 }
 
@@ -461,6 +645,8 @@ fn sample_linux() -> SystemSnapshot {
         pressure,
         uptime_secs,
         procs,
+        sampler: SamplerKind::LinuxProc,
+        sampler_error: None,
     }
 }
 
@@ -1770,5 +1956,94 @@ mod tests {
             .find(|p| p.pid == std::process::id())
             .unwrap();
         assert!(me.rss_kb > 0 && me.threads >= 1 && !me.cmdline.is_empty());
+    }
+
+    #[test]
+    fn windows_snapshot_conversion_and_sampler_labels() {
+        use platform::process_sampler::{
+            WindowsCpuSample, WindowsMemoryStatus, WindowsProcessSample, WindowsSystemSample,
+        };
+        let proc = |pid, name: &str, suspended, running| WindowsProcessSample {
+            pid,
+            ppid: 4,
+            name: name.into(),
+            user_time_100ns: 3_000_000,
+            kernel_time_100ns: 2_000_000,
+            working_set_bytes: 64 * 1024 * 1024,
+            private_bytes: 48 * 1024 * 1024,
+            virtual_bytes: 512 * 1024 * 1024,
+            threads: 2,
+            handles: 321,
+            session_id: 1,
+            base_priority: 8,
+            suspended_threads: suspended,
+            running_threads: running,
+            io: platform::process_control::ProcessIoCounters::from_raw([1, 2, 3, 4000, 5000, 6000]),
+        };
+        let snap = windows_snapshot(WindowsSystemSample {
+            processes: vec![
+                proc(0, "", Some(0), Some(1)),
+                proc(4242, "crabbyfiles.exe", Some(0), Some(1)),
+                proc(777, "frozen.exe", Some(2), Some(0)),
+                proc(888, "mystery.exe", None, None),
+            ],
+            cores: vec![
+                WindowsCpuSample {
+                    idle_time_100ns: 80_000_000,
+                    kernel_time_100ns: 100_000_000,
+                    user_time_100ns: 20_000_000,
+                },
+                WindowsCpuSample {
+                    idle_time_100ns: 90_000_000,
+                    kernel_time_100ns: 100_000_000,
+                    user_time_100ns: 10_000_000,
+                },
+            ],
+            memory: Some(WindowsMemoryStatus {
+                total_phys_bytes: 16 << 30,
+                avail_phys_bytes: 8 << 30,
+                total_pagefile_bytes: 20 << 30,
+                avail_pagefile_bytes: 12 << 30,
+            }),
+            uptime_secs: Some(3600),
+        });
+        assert_eq!(snap.sampler, SamplerKind::WindowsNtQuery);
+        assert_eq!(snap.sampler_error, None);
+        assert_eq!(snap.cores.len(), 2);
+        // Aggregate = sum of cores, in 100 Hz ticks.
+        assert_eq!(snap.cpu.total, (120_000_000 + 110_000_000) / 100_000);
+        assert_eq!(snap.cpu.idle, 170_000_000 / 100_000);
+        assert_eq!(snap.mem.total_kb, (16 << 30) / 1024);
+        assert_eq!(snap.mem.used_pct(), 50.0);
+        // Pagefile commit is not presented as swap.
+        assert_eq!(snap.mem.swap_total_kb, 0);
+        assert_eq!(snap.uptime_secs, 3600);
+
+        assert_eq!(snap.procs[0].name, "System Idle Process");
+        let app = &snap.procs[1];
+        assert_eq!(app.state, 'R');
+        assert_eq!(app.ticks, 50);
+        assert_eq!(app.rss_kb, 64 * 1024);
+        assert_eq!(app.handle_count, Some(321));
+        assert_eq!(app.fd_count, None);
+        assert_eq!(app.io_read_bytes, Some(4000));
+        assert_eq!(app.user, "unknown");
+        // Fully suspended maps to 'T' so the toggle offers Resume.
+        assert_eq!(snap.procs[2].state, 'T');
+        assert_eq!(snap.procs[2].state_label(), "Stopped");
+        // Unknown thread records stay unknown.
+        assert_eq!(snap.procs[3].state, '?');
+
+        // Sampler selection labels are honest per platform.
+        assert!(SamplerKind::Unsupported
+            .empty_message(None)
+            .contains("No process sampler on this platform"));
+        assert!(SamplerKind::WindowsNtQuery
+            .empty_message(Some("NTSTATUS 0xC0000022"))
+            .contains("sampler failed"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(SamplerKind::current(), SamplerKind::LinuxProc);
+        #[cfg(windows)]
+        assert_eq!(SamplerKind::current(), SamplerKind::WindowsNtQuery);
     }
 }

@@ -149,7 +149,18 @@ impl Document {
             None => (bytes, None),
         };
         let inner = PdfDocument::open(effective).map_err(|e| OpenError::Parse(format!("{e:?}")))?;
-        let scan = scan::scan(effective);
+        let mut scan = scan::scan(effective);
+        // An encrypted linearized file is scanned through its
+        // decrypted rewrite, which drops the (stale)
+        // linearization dictionary; validate the original
+        // bytes so the report still describes the file the
+        // user actually has.
+        if scan.linearization.is_none() {
+            if let Some(mut lin) = crate::linearized::validate_linearized(bytes) {
+                lin.cross_check_pages(&scan.page_objects);
+                scan.linearization = Some(lin);
+            }
+        }
         // Form parsing is best-effort at open: a malformed
         // AcroForm must not block reading the document. The
         // empty model + has_xfa flag keep the UI honest.
@@ -241,6 +252,16 @@ impl Document {
         self.scan.compressed_objects
     }
 
+    /// Linearization dictionary validation, when the file
+    /// claims to be linearized ("Fast Web View"). Warnings
+    /// mean the dictionary no longer describes the file
+    /// (usually an incremental update after linearization);
+    /// the document still reads normally. See
+    /// [`crate::linearized`].
+    pub fn linearization(&self) -> Option<&crate::linearized::Linearization> {
+        self.scan.linearization.as_ref()
+    }
+
     pub fn searchable_pages(&self) -> usize {
         self.scan
             .page_texts
@@ -291,6 +312,17 @@ impl Document {
         );
         if let Some(info) = &self.encryption {
             summary.push_str(&format!(" - decrypted ({})", info.label()));
+        }
+        if let Some(lin) = &self.scan.linearization {
+            if lin.is_clean() {
+                summary.push_str(" - linearized");
+            } else {
+                summary.push_str(&format!(
+                    " - linearized ({} warning{})",
+                    lin.warnings.len(),
+                    if lin.warnings.len() == 1 { "" } else { "s" }
+                ));
+            }
         }
         summary
     }
@@ -471,6 +503,121 @@ mod tests {
         let img = doc.render_page(1, 0.5).unwrap();
         let px = img.pixel(10, 10);
         assert_ne!(px & 0x00ff_ffff, 0x00ff_ffff, "header band rendered");
+    }
+
+    #[test]
+    fn opens_hybrid_reference_document_end_to_end() {
+        // Word/Excel hybrid shape: classic table (plain
+        // objects only) + /XRefStm stream (compressed only).
+        // Render,
+        // outline, search text and title must all resolve
+        // through the stream entries.
+        for bytes in [
+            crate::sample::hybrid_sample_pdf(),
+            crate::sample::hybrid_conflicting_sample_pdf(),
+        ] {
+            let doc = Document::open_bytes(&bytes).unwrap();
+            assert_eq!(doc.page_count(), 2);
+            assert_eq!(doc.title, "Hybrid Crabby PDF");
+            assert!(doc.scan_complete(), "{:?}", doc.scan_error());
+            assert_eq!(doc.compressed_objects(), 8);
+            assert_eq!(doc.outline()[0].title, "Hybrid chapter");
+            assert!(
+                doc.page_text(0).contains("quokka"),
+                "{:?}",
+                doc.page_text(0)
+            );
+            assert!(!doc.page_text(0).contains("Stale"));
+            assert!(doc.page_text(1).contains("rendezvous"));
+            assert!(doc.linearization().is_none());
+            let img = doc.render_page(0, 0.5).unwrap();
+            let px = img.pixel(10, 10);
+            assert_ne!(px & 0x00ff_ffff, 0x00ff_ffff, "header band rendered");
+        }
+    }
+
+    #[test]
+    fn linearized_validation_and_main_section_recovery_end_to_end() {
+        let pdf = crate::sample::linearized_sample_pdf();
+        let doc = Document::open_bytes(&pdf).unwrap();
+        let lin = doc.linearization().expect("linearization reported");
+        assert!(lin.is_clean(), "{:?}", lin.warnings);
+        assert!(doc.summary().contains("linearized"), "{}", doc.summary());
+        assert!(!doc.summary().contains("warning"), "{}", doc.summary());
+
+        // First-page trailer /Prev blanked: both the render
+        // engine and the scan must recover the main section
+        // through /T in the linearization dictionary.
+        let mut broken = pdf.clone();
+        // Byte offsets: lossy string indices drift past the
+        // binary header comment.
+        let prev_at = broken.windows(5).rposition(|w| w == b"/Prev").unwrap();
+        let dict_end = broken[prev_at..]
+            .windows(2)
+            .position(|w| w == b">>")
+            .unwrap()
+            + prev_at;
+        for byte in &mut broken[prev_at..dict_end] {
+            *byte = b' ';
+        }
+        let doc = Document::open_bytes(&broken).unwrap();
+        assert_eq!(doc.page_count(), 2);
+        assert_eq!(doc.title, "Linearized Crabby PDF");
+        assert!(doc.scan_complete(), "{:?}", doc.scan_error());
+        assert!(doc.page_text(0).contains("First page first"));
+        let lin = doc.linearization().unwrap();
+        assert!(
+            lin.warnings
+                .iter()
+                .any(|w| w.contains("did not reach the main")),
+            "{:?}",
+            lin.warnings
+        );
+        assert!(doc.summary().contains("warning"), "{}", doc.summary());
+        let img = doc.render_page(0, 0.5).unwrap();
+        assert_ne!(img.pixel(10, 10) & 0x00ff_ffff, 0x00ff_ffff);
+    }
+
+    #[test]
+    fn stale_linearization_warns_but_document_opens() {
+        // Incremental update after linearization: new Info
+        // wins, /L and startxref are stale, warnings say so,
+        // and the document still opens completely.
+        let mut pdf = crate::sample::linearized_sample_pdf();
+        let text = String::from_utf8_lossy(&pdf).into_owned();
+        let prev: usize = text
+            .rfind("startxref")
+            .and_then(|at| {
+                text[at + 9..]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse().ok())
+            })
+            .unwrap();
+        let obj_at = pdf.len();
+        pdf.extend_from_slice(
+            b"5 0 obj\n<< /Title (Updated linearized title) /Author (Crabby suite) >>\nendobj\n",
+        );
+        let xref_at = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n5 1\n{obj_at:010} 00000 n \n\
+                 trailer\n<< /Size 13 /Root 7 0 R /Info 5 0 R /Prev {prev} >>\n\
+                 startxref\n{xref_at}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let doc = Document::open_bytes(&pdf).unwrap();
+        assert_eq!(doc.title, "Updated linearized title");
+        assert_eq!(doc.page_count(), 2);
+        assert!(doc.scan_complete(), "{:?}", doc.scan_error());
+        let lin = doc.linearization().unwrap();
+        assert!(!lin.is_clean());
+        assert!(
+            lin.warnings.iter().any(|w| w.contains("/L declares")),
+            "{:?}",
+            lin.warnings
+        );
     }
 
     #[test]

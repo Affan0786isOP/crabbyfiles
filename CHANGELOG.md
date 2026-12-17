@@ -7,6 +7,59 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Terminal sixel graphics, 2026-12-16)
+- **Terminal**: sixel graphics end to end in the shared VT
+  grid (standalone Crabby Terminal and the embedded
+  CrabbyFiles pane): DCS parsing with palette definitions
+  (RGB + HLS), raster attributes, repeat introducer, band
+  CR/LF, P2 transparent/opaque background; placements anchor
+  to their line, scroll into scrollback, save/restore with
+  the alternate screen, and erase with ED. Bounded against
+  hostile output (4 MiB DCS payload, 4096x4096 / 2 Mpx per
+  image clipped, 16 placements / 4 Mpx retained). Kitty
+  graphics (APC) and iTerm2 inline images (OSC 1337) are not
+  rendered yet, but their payloads are now consumed as string
+  sequences instead of printing as text (previously any DCS
+  payload printed literally). No capability-probe replies
+  (DA/XTWINOPS) yet. Screenshot QA:
+  `terminal-sixel-{light,dark,glass}.png` (560x192 test
+  pattern through the real DCS path). No new dependencies;
+  evidence is VM/headless only.
+
+### Added / Fixed (Explorer Windows OLE drag-out, 2026-12-16)
+- **Explorer (Windows)**: drag-out to other applications via OLE
+  `DoDragDrop` (previously Windows had drag-in only and reported
+  drag-out unsupported). New `platform::windows_drag` model + COM
+  objects: `IDropSource` (Escape cancels, button release drops,
+  default cursors), `IDataObject` offering `CF_HDROP`,
+  `FileGroupDescriptorW` + `FileContents` (real files and
+  virtual-file entries; contents capped at 256 MiB), and
+  `Preferred DropEffect`; `Performed DropEffect` `SetData` is
+  recorded, advise sinks honestly refused. Copy only, matching
+  X11/Wayland/macOS. The model/COM layer compiles on every OS
+  and is unit-tested on Linux (10 new tests); only `HGLOBAL`
+  allocation and the modal `DoDragDrop` driver are
+  `cfg(windows)`, type-checked for `x86_64-pc-windows-gnu`
+  (platform + app). No real-Windows drop has been tested yet;
+  that smoke test is still owed. No UI change, no new
+  dependencies.
+
+### Added / Fixed (Media ALAC probe + frame index, 2026-12-16)
+- **Media**: ALAC-in-MP4/M4A magic cookie fully parsed
+  (`ALACSpecificConfig` frame length/bit depth/Rice
+  parameters/channels/max frame bytes/average bitrate/
+  sample rate, optional `chan` channel-layout section or
+  sibling atom, legacy `frma` wrapping) and surfaced on
+  the probe track; sample tables expand into a per-frame
+  index (offset/size/chunk, `stts` durations, exact coded
+  sample count, sample/second seek cues, truncated and
+  table/config-mismatch reporting). Audio-only ALAC opens
+  indexed-only (`decodable()` false, honest synthesis-gap
+  error, no fake PCM), like ADTS AAC. Synthesis (Rice/
+  Golomb, LPC, matrixing), edit-list/gapless trimming and
+  fragmented-MP4 ALAC indexing remain named limits. No
+  new dependencies.
+
 ### Added / Fixed (core-suite integration round 2, 2026-12-16)
 - Merged 15 core-suite branches into main: Backup empty-dir
   records + job-list paging; Browser regex named groups /

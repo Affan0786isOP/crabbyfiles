@@ -26,6 +26,12 @@
 //! show as accent preedit until `WM_CHAR` commits the composed
 //! character.
 //!
+//! Drag-out is OLE: `OleInitialize` on the window thread at
+//! creation, then a modal `DoDragDrop` with the `IDropSource` /
+//! `IDataObject` from [`super::windows_drag`] (copy only,
+//! `CF_HDROP` + `FileGroupDescriptorW`/`FileContents`). Drag-in
+//! stays `DragAcceptFiles`/`WM_DROPFILES`.
+//!
 //! Window state lives in a heap box whose pointer travels through
 //! `CREATESTRUCTW.lpCreateParams` into `GWLP_USERDATA` on `WM_NCCREATE`, so
 //! the window procedure can reach the event queue. The box is reclaimed in
@@ -347,7 +353,23 @@ extern "system" {
         flags: UINT,
     ) -> BOOL;
     fn SetProcessDPIAware() -> BOOL;
+    fn RegisterClipboardFormatW(name: *const u16) -> UINT;
+    fn GetAsyncKeyState(vk: i32) -> i16;
 }
+
+#[link(name = "ole32")]
+extern "system" {
+    fn OleInitialize(reserved: *mut c_void) -> i32;
+    fn OleUninitialize();
+    fn DoDragDrop(
+        data_object: *mut c_void,
+        drop_source: *mut c_void,
+        allowed_effects: DWORD,
+        effect: *mut DWORD,
+    ) -> i32;
+}
+
+const VK_LBUTTON: i32 = 0x01;
 
 #[link(name = "gdi32")]
 extern "system" {
@@ -1391,11 +1413,21 @@ unsafe extern "system" fn wnd_proc(
 pub struct WinWindow {
     hwnd: HWND,
     state: *mut WindowState,
+    /// `OleInitialize` succeeded on this thread (S_OK/S_FALSE), so
+    /// OLE drag-out can run; balanced by `OleUninitialize` in Drop.
+    ole_ready: bool,
 }
 
 impl WinWindow {
     pub fn new(config: &WindowConfig) -> Result<Self, PlatformError> {
         enable_dpi_awareness();
+        // OLE drag-and-drop needs an STA thread. S_FALSE (already
+        // initialised) is fine; a failure such as
+        // RPC_E_CHANGED_MODE (thread already MTA) leaves ole_ready
+        // false and drag-out reports unsupported honestly instead
+        // of failing inside DoDragDrop.
+        let ole_hr = unsafe { OleInitialize(ptr::null_mut()) };
+        let ole_ready = ole_hr >= 0;
         unsafe {
             let instance = GetModuleHandleW(ptr::null());
             let class_name = wide("CrabbyFilesWindow");
@@ -1420,6 +1452,9 @@ impl WinWindow {
             if RegisterClassExW(&class) == 0 {
                 let err = GetLastError();
                 if err != ERROR_CLASS_ALREADY_EXISTS {
+                    if ole_ready {
+                        OleUninitialize();
+                    }
                     return Err(PlatformError::NoDisplay(format!(
                         "RegisterClassExW failed (error {err})"
                     )));
@@ -1471,6 +1506,9 @@ impl WinWindow {
             if hwnd.is_null() {
                 let err = GetLastError();
                 drop(Box::from_raw(state));
+                if ole_ready {
+                    OleUninitialize();
+                }
                 return Err(PlatformError::NoDisplay(format!(
                     "CreateWindowExW failed (error {err})"
                 )));
@@ -1503,7 +1541,11 @@ impl WinWindow {
             }
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
-            Ok(Self { hwnd, state })
+            Ok(Self {
+                hwnd,
+                state,
+                ole_ready,
+            })
         }
     }
 
@@ -1771,6 +1813,81 @@ impl Window for WinWindow {
             bytes: bytes.unwrap_or_default(),
         });
     }
+
+    fn file_drag_support(&self) -> crate::dnd::DragOutSupport {
+        if self.ole_ready {
+            crate::dnd::DragOutSupport::Supported {
+                protocol: crate::dnd::DragProtocol::OleDoDragDrop,
+                actions: &crate::dnd::OFFERED_ACTIONS,
+            }
+        } else {
+            crate::dnd::DragOutSupport::Unsupported {
+                reason: "OLE could not be initialised on this thread",
+            }
+        }
+    }
+
+    fn start_file_drag(&mut self, paths: &[std::path::PathBuf]) -> crate::dnd::DragStartOutcome {
+        use crate::dnd::DragStartOutcome;
+        use crate::windows_drag;
+        if paths.is_empty() {
+            return DragStartOutcome::Rejected {
+                reason: "nothing to drag",
+            };
+        }
+        if !self.ole_ready {
+            return DragStartOutcome::Unsupported {
+                reason: "OLE could not be initialised on this thread",
+            };
+        }
+        unsafe {
+            // DoDragDrop tracks the physical button; if it is
+            // already up the drag would cancel instantly, which
+            // is a rejected attempt, not a cancelled drop.
+            if GetAsyncKeyState(VK_LBUTTON) >= 0 {
+                return DragStartOutcome::Rejected {
+                    reason: "pointer button already released",
+                };
+            }
+            let mut registered = [0u16; 5];
+            for (slot, name) in registered.iter_mut().zip(windows_drag::OleFormatIds::NAMES) {
+                let name_wide = wide(name);
+                *slot = RegisterClipboardFormatW(name_wide.as_ptr()) as u16;
+            }
+            let Some(format_ids) = windows_drag::OleFormatIds::from_registered(registered) else {
+                return DragStartOutcome::Rejected {
+                    reason: "could not register OLE clipboard formats",
+                };
+            };
+            let data = windows_drag::OleDragData::from_paths(paths, format_ids);
+            let data_object = windows_drag::create_data_object(data);
+            let drop_source = windows_drag::create_drop_source();
+            // OLE must own mouse tracking during the modal loop;
+            // our own capture would starve it.
+            ReleaseCapture();
+            let mut effect = windows_drag::DROPEFFECT_NONE;
+            let hr = DoDragDrop(
+                data_object,
+                drop_source,
+                windows_drag::allowed_effects(&crate::dnd::OFFERED_ACTIONS),
+                &mut effect,
+            );
+            // Release our references (vtable slot 2 of IUnknown).
+            for object in [data_object, drop_source] {
+                let vtbl = *(object as *const *const crate::windows_com::IUnknownVtbl);
+                ((*vtbl).release)(object);
+            }
+            // Modal like X11: completion is already known, queue
+            // it before returning Started. A DoDragDrop error
+            // (not drop/cancel) counts as not accepted.
+            self.state().queue.push_back(Event::DragFinished {
+                accepted: windows_drag::drop_accepted(hr, effect),
+            });
+            DragStartOutcome::Started {
+                protocol: crate::dnd::DragProtocol::OleDoDragDrop,
+            }
+        }
+    }
 }
 
 impl Drop for WinWindow {
@@ -1778,6 +1895,9 @@ impl Drop for WinWindow {
         unsafe {
             if !self.hwnd.is_null() {
                 DestroyWindow(self.hwnd);
+            }
+            if self.ole_ready {
+                OleUninitialize();
             }
             // Reclaim the state box now that no more messages can arrive.
             drop(Box::from_raw(self.state));
