@@ -7,6 +7,15 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Archive screenshot states, issue #11)
+- **Archive**: `CRABBY_ARCHIVE_RENDER_STATE=filtered|multi-select|no-matches`
+  drives the sample archive into the missing listing states
+  (Documents filter sorted largest-first, three selected
+  entries with Replace-existing overwrite, honest
+  no-entries-match filter) for headless screenshot QA;
+  Light/Dark/Glass shots in `screenshots/apps/archive/`
+  (Archive 28 to 37, gallery 1090 to 1099), visually
+  inspected. No new dependencies.
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
