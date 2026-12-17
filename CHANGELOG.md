@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Archive RAR4 compressed stage 1, 2026-12-17)
+- **Archive**: RAR4 unpack-version-29 (RAR 2.9 / 3.x-4.x)
+  non-solid LZSS/Huffman compressed entries now decode in core
+  and extract through the Archive app and Explorer browsing,
+  including split-volume reassembly, with CRC-32 verification:
+  byte-aligned blocks, keep-old-table delta-coded Huffman
+  tables (299 literal/length, 60 distance, 17 low-distance,
+  28 repeat-length), short/repeat-last/repeat-distance matches
+  and the low-offset repeat marker. Fixtures were produced by
+  an independent Python encoder and cross-checked byte-exact
+  through libarchive 3.7.2; no WinRAR-produced archive is
+  pinned yet. Honest limits: PPMd blocks, VM filters, solid
+  archives, unpack versions 15/20/26 and encrypted RAR entries
+  remain named Unsupported; no RAR writing. No UI surface
+  changed, no new dependencies.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
