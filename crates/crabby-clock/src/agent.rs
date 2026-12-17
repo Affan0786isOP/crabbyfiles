@@ -84,6 +84,24 @@ pub struct CityDetail {
     pub sunset_min: Option<f64>,
 }
 
+/// Counts-only health summary for `clock.health`: no alarm
+/// or timer labels, no city/location, no UTC offset — a
+/// read-only caller learns posture, not content.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthInfo {
+    pub alarms: usize,
+    pub enabled_alarms: usize,
+    pub timers: usize,
+    pub running_timers: usize,
+    pub alarm_cap: usize,
+    pub timer_cap: usize,
+    pub can_read: bool,
+    pub can_control: bool,
+    pub require_confirmation: bool,
+    pub audit_entries: usize,
+    pub audit_dropped: u64,
+}
+
 pub struct AgentApi {
     pub alarms: Vec<Alarm>,
     pub timers: Vec<CountdownTimer>,
@@ -214,6 +232,28 @@ impl AgentApi {
             return Err("permission denied: agent may not read the clock".into());
         }
         Ok(())
+    }
+
+    /// Read-gated health summary (counts/posture only).
+    pub fn health(&self) -> Result<HealthInfo, String> {
+        self.read_gate()?;
+        Ok(HealthInfo {
+            alarms: self.alarms.len(),
+            enabled_alarms: self.alarms.iter().filter(|a| a.enabled).count(),
+            timers: self.timers.len(),
+            running_timers: self
+                .timers
+                .iter()
+                .filter(|t| t.state == TimerState::Running)
+                .count(),
+            alarm_cap: MAX_ALARMS,
+            timer_cap: MAX_TIMERS,
+            can_read: self.permissions.can_read,
+            can_control: self.permissions.can_control,
+            require_confirmation: self.permissions.require_confirmation,
+            audit_entries: self.audit.len(),
+            audit_dropped: self.audit_dropped,
+        })
     }
 
     pub fn list_alarms(&self) -> Result<&[Alarm], String> {
@@ -351,6 +391,10 @@ impl AgentApi {
             },
         };
         vec![
+            read(
+                "health",
+                "Counts-only health summary (no labels or location)",
+            ),
             read("list_alarms", "List alarms with schedule and enabled state"),
             read("list_timers", "List countdown timers with state"),
             read("next_alarm", "Next alarm trigger time"),
@@ -1125,6 +1169,7 @@ mod tests {
         let actions = api.actions();
         let names: Vec<_> = actions.iter().map(|a| a.name).collect();
         for expected in [
+            "health",
             "list_alarms",
             "list_timers",
             "next_alarm",
@@ -1423,5 +1468,26 @@ mod tests {
         });
         assert!(ro.city_detail("London", now).is_err());
         assert!(ro.search_world_cities("london", now).is_err());
+    }
+    #[test]
+    fn health_is_counts_only_and_read_gated() {
+        let api = demo_api(AgentPermissions::default());
+        let h = api.health().unwrap();
+        assert_eq!(h.alarms, api.alarms.len());
+        assert!(h.enabled_alarms <= h.alarms);
+        assert_eq!(h.alarm_cap, MAX_ALARMS);
+        assert!(h.can_read && !h.can_control);
+        // No labels/location in the summary type: Debug
+        // rendering must not contain a demo label.
+        assert!(!format!("{h:?}").contains("Wake"));
+        let denied = demo_api(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.health().is_err());
+        assert!(denied
+            .actions()
+            .iter()
+            .any(|a| a.name == "health" && !a.allowed));
     }
 }
