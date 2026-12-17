@@ -231,7 +231,7 @@ external dependencies, no telemetry):
   read-only until the host grants write, bounded text, every
   attempt audited in-memory, and deliberately no file,
   network or shell action. Registered on the crabby-agent bus
-  as 11 `office.*` verbs (catalog 390) over in-process models
+  as 11 `office.*` verbs (catalog 392 after Store union) over in-process models
   (demo documents in `register_suite`); writes are
   confirmation-gated and not undoable through the bus. Live
   host-state wiring (the running window's documents) and the

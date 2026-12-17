@@ -1,0 +1,49 @@
+{
+  "generated_from": "apps/notes/app.toml",
+  "name": "Crabby Notes",
+  "package_id": "crabby-notes",
+  "crate_name": "crabby-notes",
+  "version": "0.2.0",
+  "tag_prefix": "notes-v",
+  "update_channel": "notes-stable",
+  "short_description": "Notebooks, tags and markdown notes that stay local \u2014 small, fast, no account, no telemetry.",
+  "long_description_status": "hand-written",
+  "keywords": [
+    "notes",
+    "markdown",
+    "notebook",
+    "local-first",
+    "folder-sync",
+    "wiki-links"
+  ],
+  "category": "notes",
+  "license": "MIT",
+  "homepage": "https://crabbyfiles.com",
+  "page_url": "https://crabbyfiles.com/apps/notes",
+  "support_url": "https://github.com/crabbyfiles/crabbyfiles/issues",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "file_associations": {
+    "status": "proposed-owner-confirm",
+    "extensions": [
+      "md"
+    ],
+    "mime_types": [
+      "text/markdown"
+    ],
+    "default_for": []
+  },
+  "icon_master": "assets/icons/suite/crabby-notes.svg",
+  "honest_limits": [
+    "Local-first; folder sync only \u2014 no cloud sync service is offered and sync folders are not encrypted by the app.",
+    "Not yet released as a standalone download.",
+    "Chrome localized en/fr/de/es; note content is never translated."
+  ],
+  "owner_todo": [
+    "Confirm accent color (proposal)."
+  ],
+  "long_description": "Crabby Notes is the Crabby suite notes app on the shared pure-Rust UI engine: notebooks, tags, pin, archive and trash, markdown notes with checklists, full-text search with ranked snippets, attachment metadata, and local persistence with atomic saves. Markdown import and export are built in, an import picker takes any folder, and folder sync transport moves a hash-verified manifest plus content-addressed blobs between machines with three-way merge, conflict copies and tombstone deletes. Chrome is localized en/fr/de/es. Honest limits: there is no network sync protocol and the sync folder is not encrypted by the app, and it is not yet released as a standalone download."
+}

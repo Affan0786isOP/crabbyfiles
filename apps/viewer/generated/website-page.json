@@ -1,0 +1,30 @@
+{
+  "generated_from": "apps/viewer/app.toml",
+  "name": "Crabby Viewer",
+  "slug": "viewer",
+  "tier": 2,
+  "pitch": "A fast photo viewer with zoom, gallery and EXIF \u2014 pure Rust, no frameworks.",
+  "category": "image-viewer",
+  "accent": "#00A6A6",
+  "icon_master": "assets/icons/suite/crabby-image-viewer.svg",
+  "path": "/apps/viewer",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/image-viewer",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-viewer",
+  "honest_limits": [
+    "Crate/package id is crabby-image-viewer today; crabby-viewer is the target id.",
+    "Not yet released as a standalone download.",
+    "AVIF/HEIC are not decoded (no AV1/HEVC decoder); opening one is a named refusal, and the gallery never lists them.",
+    "ICC mAB/mBA and non-RGB profiles are reported by name and left unconverted.",
+    "Chrome i18n covers toolbar/empty-state labels (en/fr/de/es); status and panel prose is English."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Viewer opens photos fast and keeps them honest: gallery and albums over your folders, zoom/pan/rotate, EXIF and ICC colour management (matrix/TRC and A2B0 LUT profiles converted to sRGB), animated GIF/WebP/APNG, multi-page TIFF, QOI/TGA/SVG, non-destructive edits with sidecar undo, slideshow, recents, and Light/Dark/Glass themes. Pure Rust on the Crabby engine, no frameworks, no webview, no telemetry."
+}

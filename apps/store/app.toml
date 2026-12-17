@@ -19,6 +19,10 @@ crate_name = "crabby-store"
 binary_name = "crabby-store"
 
 [associations]
+# Honest: the Store claims no file association. Signed manifest
+# files are opened only through explicit CLI flags
+# (--check-manifest/--manifest-file) with a pinned key, never by
+# double-click, so no extension/MIME/default is proposed.
 status = "proposed-owner-confirm"  # not yet registered with any OS
 extensions = []
 mime_types = []
@@ -30,8 +34,9 @@ status = "not-yet-standalone-released"
 
 [listing]
 short_description = "The Crabby suite catalog and updater — signed manifests and verified install staging."
-long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
-keywords = ["app store", "updater", "catalog"]
+long_description_status = "hand-written"
+long_description = "Crabby Store is the catalog and updater for the Crabby suite: the 19 core apps plus Shell and Widgets, in one pure-Rust app on the suite's own UI engine, with no frameworks and no telemetry. Browse by category, search the catalog, and see each app's version, availability and install state before anything downloads. Updates are only offered from an Ed25519-signed manifest verified against a host-pinned key on the expected channel, with anti-rollback and publisher-expiry checks; artifacts must match the signed size and SHA-256 before staging, and staging never executes an installer. Staged rollout waves, update pin/skip/hold policy, signed security floors, version revocation and a library integrity audit are built in, and agents get the same catalog through confirmation-gated semantic verbs with a plan-only install preview. Honest limits: there is no production signing key or remote catalog server yet, so the shipped app pins no key, downloads stay clearly labeled simulated, and installs are refused until a verified manifest is configured. It is a suite catalog, not a general third-party app store, and it is not yet released as a standalone download."
+keywords = ["app store", "updater", "catalog", "signed updates", "crabby suite"]
 license = "MIT"
 homepage = "https://crabbyfiles.com"
 page_url = "https://crabbyfiles.com/apps/store"
@@ -49,7 +54,7 @@ update_channel = "store-stable"
 tag_prefix = "store-v"
 
 [limits]
-honest_limits = ["Catalog covers the Crabby suite; not a general third-party app store.", "No production signing key or update server yet; signed-manifest verification is proven locally with test keys.", "Not yet released as a standalone download."]
+honest_limits = ["Catalog covers the Crabby suite (19 core apps + Shell/Widgets); not a general third-party app store.", "No production signing key or remote catalog/update server yet; signed-manifest verification is proven locally with test keys, GUI downloads are labeled simulated, and agent installs refuse without a host-pinned key.", "Not yet released as a standalone download; real Windows/macOS/Linux install, update and rollback proof is still owed.", "Chrome is localized en/es/fr/de; catalog content, manifest/plan detail and engine status text stay English pending native-speaker review.", "No file associations are claimed; signed manifests load only via explicit CLI flags with a pinned key."]
 
 [owner]
-todo = ["Confirm accent color (proposal)."]
+todo = ["Confirm accent color (proposal).", "Production signing-key ceremony + remote catalog server before any real install claim.", "Approve long listing copy and standalone release/signing route."]

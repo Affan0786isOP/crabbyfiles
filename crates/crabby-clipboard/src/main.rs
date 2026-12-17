@@ -79,6 +79,23 @@ fn entry_is_sensitive(entry: &Entry) -> bool {
 /// Preview that can never carry secret-looking text into the
 /// list, insights, or the semantics tree, even when the
 /// entry's stored sensitive flag is wrong.
+/// Text safe to draw: control and bidi/format characters
+/// become spaces so entry content cannot inject terminal
+/// escapes or visually reorder the detail pane.
+fn display_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if (c.is_control() && c != '\n')
+                || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{61c}' | '\u{feff}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn safe_preview(entry: &Entry) -> String {
     if entry_is_sensitive(entry) {
         masked_preview(&entry.text)
@@ -108,15 +125,10 @@ fn safe_detail_facts(entry: &Entry) -> Vec<(&'static str, String)> {
 /// named, so the line never claims "0 sensitive dropped"
 /// noise — and never hides a category either.
 ///
-/// `cap_dropped` is `Option` because PR #158 adds
-/// `LoadReport::cap_dropped` in persist.rs and it is not in
-/// this branch's base: the call site passes `None` here and
-/// the union with #158 is the one-line change to
-/// `Some(report.cap_dropped)` (see the call-site comment).
-/// Until then, if `dropped_anything` is set but every
-/// itemised count is zero, some unitemised category (the
-/// cap, once #158 lands) dropped entries and the summary
-/// says so instead of reporting a clean-looking zero.
+/// If `dropped_anything` is set but every itemised count is
+/// zero, some unitemised category dropped entries and the
+/// summary says so instead of reporting a clean-looking
+/// zero.
 fn load_drop_summary(
     skipped_total: usize,
     sensitive_dropped: usize,
@@ -183,6 +195,12 @@ struct App {
     selected: Option<u64>,
     list_scroll: usize,
     revealed: Option<u64>,
+    /// When the current reveal started; auto-hides after
+    /// 30 s so a revealed secret does not stay on screen
+    /// indefinitely. `None` in render states (frozen frame).
+    revealed_at: Option<Instant>,
+    /// Two-step confirm for Clear-all in Insights.
+    clear_all_armed: bool,
     manual_text: String,
     watch: bool,
     capture_requested: bool,
@@ -213,6 +231,8 @@ impl App {
             selected: None,
             list_scroll: 0,
             revealed: None,
+            revealed_at: None,
+            clear_all_armed: false,
             manual_text: String::new(),
             watch: false,
             capture_requested: false,
@@ -232,16 +252,11 @@ impl App {
                 SessionLoad::Loaded(report) => {
                     let dropped = report.dropped_anything();
                     let recovered_from_backup = report.recovered_from_backup;
-                    // UNION with PR #158 (persist cap_dropped,
-                    // not in this base): pass
-                    // `Some(report.cap_dropped)` here instead
-                    // of `None` and the status line itemises
-                    // cap evictions with no other change.
                     let drop_summary = load_drop_summary(
                         report.skipped_total,
                         report.sensitive_dropped,
                         report.duplicates_dropped,
-                        None,
+                        Some(report.cap_dropped),
                         dropped,
                     );
                     let mut history = report.history;
@@ -344,7 +359,7 @@ impl App {
         self.frozen_now.unwrap_or_else(crabby_clipboard::now_unix)
     }
 
-    fn visible(&self) -> Vec<Entry> {
+    fn visible_refs(&self) -> Vec<&Entry> {
         self.history
             .search_ranked(&self.query)
             .into_iter()
@@ -353,8 +368,11 @@ impl App {
                 Filter::Pinned => e.pinned,
                 Filter::Kind(k) => e.kind == k,
             })
-            .cloned()
             .collect()
+    }
+
+    fn visible(&self) -> Vec<Entry> {
+        self.visible_refs().into_iter().cloned().collect()
     }
 
     fn persist(&mut self) {
@@ -513,7 +531,11 @@ impl App {
                     true
                 }
                 PKey::Char(c) if c.eq_ignore_ascii_case(&'t') => {
-                    self.activate("transform-next");
+                    self.activate(if modifiers.shift {
+                        "transform-prev"
+                    } else {
+                        "transform-next"
+                    });
                     true
                 }
                 PKey::Char(c) if c.eq_ignore_ascii_case(&'u') => {
@@ -743,6 +765,7 @@ impl App {
                 self.selected = Some(eid);
                 if self.revealed != Some(eid) {
                     self.revealed = None;
+                    self.revealed_at = None;
                 }
             }
             return;
@@ -787,6 +810,7 @@ impl App {
                             } else {
                                 Some(eid)
                             };
+                            self.revealed_at = self.revealed.map(|_| Instant::now());
                             self.status = if self.revealed.is_some() {
                                 "Sensitive entry revealed. It stays masked in the list.".into()
                             } else {
@@ -816,6 +840,7 @@ impl App {
             "clear-sensitive" => {
                 let removed = self.history.clear_sensitive();
                 self.revealed = None;
+                self.revealed_at = None;
                 if self
                     .selected
                     .map(|id| self.history.get(id).is_none())
@@ -836,6 +861,7 @@ impl App {
                 self.status = format!("Cleared {removed} unpinned entries.");
                 self.persist();
             }
+            "transform-cycle" => self.activate("transform-next"),
             "transform-prev" => {
                 self.transform_index =
                     (self.transform_index + Transform::ALL.len() - 1) % Transform::ALL.len();
@@ -916,7 +942,24 @@ impl App {
                     }
                 }
             }
+            "clear-all" => {
+                if !self.clear_all_armed {
+                    self.clear_all_armed = true;
+                    self.status =
+                        "Clear ALL history, pinned included? Activate again to confirm.".into();
+                } else {
+                    let removed = self.history.clear_all();
+                    self.clear_all_armed = false;
+                    self.selected = None;
+                    self.revealed = None;
+                    self.revealed_at = None;
+                    self.list_scroll = 0;
+                    self.status = format!("Cleared all {removed} entries, pinned included.");
+                    self.persist();
+                }
+            }
             "insights" => {
+                self.clear_all_armed = false;
                 self.insights = !self.insights;
                 self.status = if self.insights {
                     "History insights: kinds, most copied and retention.".into()
@@ -924,7 +967,10 @@ impl App {
                     "Insights closed.".into()
                 };
             }
-            "insights-close" => self.insights = false,
+            "insights-close" => {
+                self.insights = false;
+                self.clear_all_armed = false;
+            }
             "insights-bg" => {}
             "prune-now" => {
                 let removed = self
@@ -1567,6 +1613,7 @@ fn draw_list(
     pal: &Pal,
     glass: bool,
 ) {
+    // Cloned: rows register hits on `app` while iterating.
     let visible = app.visible();
     if visible.is_empty() {
         let panel = Rect::new(x, y, w, h);
@@ -1813,7 +1860,7 @@ fn draw_detail(
     let sensitive = entry_is_sensitive(&entry);
     let revealed = !sensitive || app.revealed == Some(entry.id);
     let body = if revealed {
-        entry.text.clone()
+        display_safe(&entry.text)
     } else {
         format!(
             "{}\n\nThis entry looks like a secret, so it is masked here and excluded from the on-disk store. Reveal it only if you need to check it.",
@@ -1956,7 +2003,7 @@ fn draw_detail(
                 "No change — Apply would add nothing.".to_string(),
                 pal.muted,
             ),
-            Some(Ok(result)) => (result, pal.ink),
+            Some(Ok(result)) => (display_safe(&result), pal.ink),
             Some(Err(e)) => (format!("Refused: {e}."), pal.danger),
             None => (String::new(), pal.muted),
         };
@@ -2034,6 +2081,13 @@ fn draw_detail(
         p.rounded_rect(label_r, 9.0, pal.field);
         p.border(label_r, 9.0, 1.0, pal.border);
         let tlabel = Transform::ALL[app.transform_index].label();
+        app.hits.push_semantic(
+            label_r,
+            "transform-cycle",
+            HitMeta::button(format!(
+                "Transform {tlabel}; activate for next, Ctrl+Shift+T for previous"
+            )),
+        );
         text.draw(
             p,
             &text.fit(tlabel, 13.0, label_r.width() - 20.0),
@@ -2200,6 +2254,22 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
         12.5,
         pal.muted,
     );
+    y += 22.0;
+    let storage = match &app.store_path {
+        Some(path) => format!(
+            "Store: {} (sensitive never written) · unpinned {} / {} KiB budget",
+            path.display(),
+            stats.unpinned_bytes / 1024,
+            stats.byte_budget / 1024
+        ),
+        None if app.demo => "Demo data: nothing is stored.".to_string(),
+        None => format!(
+            "Memory only this session (no --store) · unpinned {} / {} KiB budget",
+            stats.unpinned_bytes / 1024,
+            stats.byte_budget / 1024
+        ),
+    };
+    text.draw(p, &text.fit(&storage, 12.0, inner), x, y, 12.0, pal.muted);
     y += 30.0;
     chrome::heading(text, p, "By kind", x, y, pal);
     y += 14.0;
@@ -2236,9 +2306,9 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
             pal.ink,
             true,
         );
-        y += 26.0;
+        y += 24.0;
     }
-    y += 12.0;
+    y += 10.0;
     chrome::heading(text, p, "Most copied", x, y, pal);
     y += 14.0;
     let most: Vec<Entry> = app.history.most_copied(4).into_iter().cloned().collect();
@@ -2312,14 +2382,14 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
                 .selected(app.selected == Some(entry.id))
                 .group("Most copied"),
             );
-            y += 54.0;
+            y += 50.0;
         }
     }
-    y += 10.0;
+    y += 8.0;
     chrome::heading(text, p, "Retention", x, y, pal);
     y += 14.0;
     for line in text.wrap(
-        "Ordinary entries expire after 30 days, sensitive after 1 hour; pinned entries are kept. Sensitive entries are never written to disk.",
+        "Ordinary entries expire after 30 days, sensitive after 1 hour; pinned kept. Sensitive entries are never stored.",
         12.5,
         inner,
         3,
@@ -2327,12 +2397,14 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
         text.draw(p, &line, x, y + 16.0, 12.5, pal.muted);
         y += 18.0;
     }
-    let prune = Rect::new(x, (y + 12.0).min(r.bottom() - 54.0), inner, 38.0);
+    let btn_y = (y + 12.0).min(r.bottom() - 54.0);
+    let half = (inner - 10.0) / 2.0;
+    let prune = Rect::new(x, btn_y, half, 38.0);
     chrome::button(
         text,
         p,
         prune,
-        "Prune expired now",
+        "Prune expired",
         Btn::Normal,
         pal,
         prune.contains(app.hover),
@@ -2342,6 +2414,30 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
         prune,
         "prune-now",
         HitMeta::button("Prune expired entries now"),
+    );
+    let clear_all = Rect::new(x + half + 10.0, btn_y, half, 38.0);
+    chrome::button(
+        text,
+        p,
+        clear_all,
+        if app.clear_all_armed {
+            "Confirm clear all"
+        } else {
+            "Clear all history"
+        },
+        Btn::Danger,
+        pal,
+        clear_all.contains(app.hover),
+        13.5,
+    );
+    app.hits.push_semantic(
+        clear_all,
+        "clear-all",
+        HitMeta::button(if app.clear_all_armed {
+            "Confirm clear all history, pinned included"
+        } else {
+            "Clear all history, pinned included; asks to confirm"
+        }),
     );
 }
 
@@ -2418,19 +2514,14 @@ made while the app is closed are not recorded. Tab/Shift+Tab
 move through every control with a visible focus ring, arrows
 move in the filter/entry lists, Enter/Space activates;
 Ctrl+F search, Up/Down select, Enter copy, Ctrl+P pin,
-Delete removes. The detail pane previews the selected
-transform before Apply; Insights shows kind breakdown,
-most-copied entries and retention. Env
+Ctrl+T / Ctrl+Shift+T cycle transforms, Ctrl+U apply,
+Delete removes. Sensitive entries reveal for 30 seconds.
+The detail pane previews the selected transform before
+Apply; Insights shows kind breakdown, most-copied entries,
+storage and retention, with prune and clear-all. Env
 CRABBY_CLIPBOARD_RENDER_STATE=insights|transform-preview|
 search|sensitive|pinned|watch|revealed|a11y-focus|empty|
-code-filter|url-detail renders those states.
-made while the app is closed are not recorded. Ctrl+F
-search, Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
-The detail pane previews the selected transform before
-Apply; Insights shows kind breakdown, most-copied entries
-and retention. Env CRABBY_CLIPBOARD_RENDER_STATE=insights|
-transform-preview|search|sensitive|no-matches|
-manual-entry|color-detail|empty|code-filter|url-detail
+no-matches|manual-entry|color-detail|code-filter|url-detail
 renders those states.
 ";
 
@@ -2519,6 +2610,28 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             }
             app.status = "URL entry detail: host and scheme facts.".into();
         }
+        Some("pinned") => {
+            app.filter = Filter::Pinned;
+            app.selected = app.visible().first().map(|e| e.id);
+            app.status = "Pinned entries are kept past retention pruning.".into();
+        }
+        Some("watch") => {
+            app.watch = true;
+            app.status = "Watching: new copies are recorded while this window is open.".into();
+        }
+        Some("revealed") => {
+            if let Some(e) = app.history.entries.iter().find(|e| e.sensitive) {
+                app.selected = Some(e.id);
+                app.revealed = Some(e.id);
+                // Frozen frame: no auto-hide timer in renders.
+                app.revealed_at = None;
+            }
+            app.status = "Sensitive entry revealed. It stays masked in the list.".into();
+        }
+        Some("a11y-focus") => {
+            app.status =
+                "Keyboard focus on Capture now. Tab moves, Enter or Space activates.".into();
+        }
         _ => {}
     }
 }
@@ -2564,62 +2677,6 @@ fn main() {
     let text = Text::load();
 
     if render.is_some() {
-        match std::env::var("CRABBY_CLIPBOARD_RENDER_STATE").as_deref() {
-            Ok("insights") => {
-                app.insights = true;
-                app.status = "History insights: kinds, most copied and retention.".into();
-            }
-            Ok("transform-preview") => {
-                // Meeting note + slugify shows a real preview.
-                if let Some(e) = app
-                    .history
-                    .entries
-                    .iter()
-                    .find(|e| e.text.starts_with("Meeting"))
-                {
-                    app.selected = Some(e.id);
-                }
-                app.transform_index = Transform::ALL
-                    .iter()
-                    .position(|t| *t == Transform::Slugify)
-                    .unwrap_or(0);
-                app.status = "Transform preview: Apply adds a new entry, original kept.".into();
-            }
-            Ok("search") => {
-                app.query = "kind:url #pin".into();
-                app.focus = Focus::Search;
-                app.selected = app.visible().first().map(|e| e.id);
-                app.status = "Ranked search: kind:, #pin, \"phrase\" and -exclude terms.".into();
-            }
-            Ok("a11y-focus") => {
-                app.status =
-                    "Keyboard focus on Capture now. Tab moves, Enter or Space activates.".into();
-            }
-            Ok("sensitive") => {
-                if let Some(e) = app.history.entries.iter().find(|e| e.sensitive) {
-                    app.selected = Some(e.id);
-                }
-                app.revealed = None;
-                app.status = "Sensitive entry masked, never stored, transform refused.".into();
-            }
-            Ok("pinned") => {
-                app.filter = Filter::Pinned;
-                app.selected = app.visible().first().map(|e| e.id);
-                app.status = "Pinned entries are kept past retention pruning.".into();
-            }
-            Ok("watch") => {
-                app.watch = true;
-                app.status = "Watching: new copies are recorded while this window is open.".into();
-            }
-            Ok("revealed") => {
-                if let Some(e) = app.history.entries.iter().find(|e| e.sensitive) {
-                    app.selected = Some(e.id);
-                    app.revealed = Some(e.id);
-                }
-                app.status = "Sensitive entry revealed. It stays masked in the list.".into();
-            }
-            _ => {}
-        }
         apply_render_state(
             &mut app,
             std::env::var("CRABBY_CLIPBOARD_RENDER_STATE")
@@ -2777,6 +2834,17 @@ fn main() {
                     dirty = true;
                 }
             }
+        }
+        if app.revealed.is_some()
+            && app
+                .revealed_at
+                .map(|at| at.elapsed() >= Duration::from_secs(30))
+                .unwrap_or(false)
+        {
+            app.revealed = None;
+            app.revealed_at = None;
+            app.status = "Sensitive entry hidden again (30 second reveal limit).".into();
+            dirty = true;
         }
         if app.watch && last_poll.elapsed() >= Duration::from_millis(900) {
             last_poll = Instant::now();
@@ -3292,5 +3360,29 @@ mod gui_wiring_tests {
         apply_render_state(&mut app, None);
         assert_eq!(app.status, status);
         assert!(app.query.is_empty());
+    }
+
+    #[test]
+    fn clear_all_needs_two_step_confirm_and_render_states_consolidated() {
+        let mut app = App::new(ThemeKind::Light, true, None);
+        let before = app.history.entries.len();
+        assert!(before > 0);
+        app.activate("clear-all");
+        assert_eq!(app.history.entries.len(), before, "first click only arms");
+        assert!(app.status.contains("confirm"), "{}", app.status);
+        app.activate("clear-all");
+        assert!(app.history.entries.is_empty());
+        assert!(app.selected.is_none());
+        // Consolidated render states drive the same fields.
+        let mut app = App::new(ThemeKind::Light, true, None);
+        apply_render_state(&mut app, Some("pinned"));
+        assert_eq!(app.filter, Filter::Pinned);
+        apply_render_state(&mut app, Some("watch"));
+        assert!(app.watch);
+        apply_render_state(&mut app, Some("revealed"));
+        assert!(app.revealed.is_some());
+        assert!(app.revealed_at.is_none(), "frozen render frame");
+        // Display sanitisation strips escapes/bidi, keeps lines.
+        assert_eq!(display_safe("a\u{1b}[31m\u{202e}b\nc"), "a [31m b\nc");
     }
 }
