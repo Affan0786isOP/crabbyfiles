@@ -96,6 +96,7 @@
 //! file headlessly and prints codec/format/duration/peak stats.
 
 pub mod aac;
+pub mod aac_ps;
 pub mod aac_sbr;
 pub mod aac_spectral;
 pub mod aac_synth;
@@ -136,6 +137,11 @@ pub use aac::{
     channel_config_label, looks_like_adts, parse_adts_header, parse_audio_specific_config,
     verify_adts_frame_crc, AacDecoder, AacProfile, AdtsCrcStatus, AdtsCue, AdtsFrameEntry,
     AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
+};
+pub use aac_ps::{
+    PsAllpassDecorrelator, PsHybridAnalysis, PsHybridBand, PsHybridFrame, PsHybridGeometry,
+    PsHybridSynthesis, PS_DECORRELATOR_COEFFS, PS_HYBRID_BANDS, PS_HYBRID_BLOCK_SLOTS,
+    PS_QMF_BANDS,
 };
 pub use aac_sbr::{
     apply_sbr_patches, compute_sbr_envelope_gains, decode_sbr_extension_data,
