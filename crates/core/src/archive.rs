@@ -548,6 +548,128 @@ pub struct ZipEntry {
     pub is_dir: bool,
     pub local_header_offset: u64,
     pub external_attrs: u32,
+    /// Modification time as Unix seconds: the Info-ZIP extended
+    /// timestamp extra field (0x5455) when present, else the DOS
+    /// date/time read as UTC. `None` only when the DOS fields are
+    /// invalid/zeroed and no UT extra is present.
+    pub modified_unix: Option<i64>,
+}
+
+/// ZIP DOS date/time -> Unix seconds. DOS times carry no timezone;
+/// they are interpreted as UTC (the naive convention most archive
+/// tools display), with 2-second granularity and a 1980 epoch.
+/// Invalid fields (zeroed dates from some producers, month 13,
+/// Feb 30, ...) yield `None` instead of a fabricated timestamp.
+pub fn dos_datetime_to_unix(time: u16, date: u16) -> Option<i64> {
+    let year = 1980 + ((date >> 9) & 0x7f) as i64;
+    let month = ((date >> 5) & 0x0f) as u32;
+    let day = (date & 0x1f) as u32;
+    let hour = ((time >> 11) & 0x1f) as i64;
+    let minute = ((time >> 5) & 0x3f) as i64;
+    let second = ((time & 0x1f) as i64) * 2;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ][(month - 1) as usize];
+    if day == 0 || day > days_in_month {
+        return None;
+    }
+    // Days from civil date (Howard Hinnant's algorithm), relative
+    // to 1970-01-01.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((month + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+/// First/last Unix seconds a DOS date/time can hold:
+/// 1980-01-01 00:00:00 ..= 2107-12-31 23:59:58 (UTC-naive).
+const DOS_MIN_UNIX: i64 = 315_532_800;
+const DOS_MAX_UNIX: i64 = 4_354_819_198;
+
+/// Unix seconds -> DOS (time, date), clamped into the DOS range
+/// and floored to its 2-second granularity. `None` (unknown mtime)
+/// writes the DOS epoch, the reproducible-archive convention;
+/// pre-1980 and post-2107 times clamp to the range ends in the
+/// DOS fields and are preserved exactly only via the UT extra
+/// field when they fit its signed 32-bit seconds.
+fn unix_to_dos_datetime(modified_unix: Option<i64>) -> (u16, u16) {
+    let t = modified_unix
+        .unwrap_or(DOS_MIN_UNIX)
+        .clamp(DOS_MIN_UNIX, DOS_MAX_UNIX);
+    let t = t - t.rem_euclid(2);
+    let days = t.div_euclid(86400);
+    let secs = t.rem_euclid(86400);
+    // Civil date from days (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let time = ((secs / 3600) as u16) << 11
+        | (((secs % 3600) / 60) as u16) << 5
+        | ((secs % 60) / 2) as u16;
+    let date = (((year - 1980) as u16) << 9) | ((month as u16) << 5) | day as u16;
+    (time, date)
+}
+
+/// Info-ZIP extended timestamp extra field (0x5455) carrying just
+/// the modification time, or empty when the time is unknown or
+/// outside the field's signed 32-bit Unix-seconds range
+/// (1901..=2038); outside that range the DOS fields alone carry
+/// the (clamped, 2-second) time.
+fn ut_extra_field(modified_unix: Option<i64>) -> Vec<u8> {
+    match modified_unix.and_then(|t| i32::try_from(t).ok()) {
+        Some(t) => {
+            let mut extra = Vec::with_capacity(9);
+            extra.extend_from_slice(&0x5455u16.to_le_bytes());
+            extra.extend_from_slice(&5u16.to_le_bytes());
+            extra.push(1); // bit 0: modification time present
+            extra.extend_from_slice(&t.to_le_bytes());
+            extra
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Modification time from a central-directory extra-field block's
+/// 0x5455 entry, if present and well-formed. In the central
+/// directory only the mtime may follow the flags byte.
+fn ut_extra_mtime(extra: &[u8]) -> Option<i64> {
+    let mut pos = 0;
+    while pos + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let size = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        let body = extra.get(pos + 4..pos + 4 + size)?;
+        if id == 0x5455 && body.len() >= 5 && body[0] & 1 != 0 {
+            return Some(i32::from_le_bytes(body[1..5].try_into().unwrap()) as i64);
+        }
+        pos += 4 + size;
+    }
+    None
 }
 
 fn u16le(d: &[u8], o: usize) -> Result<u16> {
@@ -605,6 +727,12 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
             .get(pos + 46..pos + 46 + name_len)
             .ok_or(ArchiveError::Invalid("truncated entry name"))?;
         let name = String::from_utf8_lossy(name_bytes).into_owned();
+        let extra = data
+            .get(pos + 46 + name_len..pos + 46 + name_len + extra_len)
+            .ok_or(ArchiveError::Invalid("truncated entry extra field"))?;
+        let modified_unix = ut_extra_mtime(extra).or_else(|| {
+            dos_datetime_to_unix(u16le(data, pos + 12).ok()?, u16le(data, pos + 14).ok()?)
+        });
         let is_dir = name.ends_with('/');
         entries.push(ZipEntry {
             name,
@@ -615,6 +743,7 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
             is_dir,
             local_header_offset: local_offset,
             external_attrs,
+            modified_unix,
         });
         pos += 46 + name_len + extra_len + comment_len;
     }
@@ -1257,7 +1386,8 @@ pub fn extract_zip(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub struct ZipWriter {
-    entries: Vec<(String, u16, u32, Vec<u8>, u64)>, // name, method, crc, payload, uncompressed size
+    // name, method, crc, payload, uncompressed size, modified (Unix s)
+    entries: Vec<(String, u16, u32, Vec<u8>, u64, Option<i64>)>,
 }
 impl Default for ZipWriter {
     fn default() -> Self {
@@ -1271,13 +1401,33 @@ impl ZipWriter {
         }
     }
     pub fn add_dir(&mut self, name: &str) {
+        self.add_dir_with_mtime(name, None);
+    }
+    /// Directory entry carrying its source modification time
+    /// (Unix seconds; see `unix_to_dos_datetime` for how times
+    /// outside the DOS range are stored).
+    pub fn add_dir_with_mtime(&mut self, name: &str, modified_unix: Option<i64>) {
         let mut n = name.replace('\\', "/");
         if !n.ends_with('/') {
             n.push('/');
         }
-        self.entries.push((n, 0, 0, Vec::new(), 0));
+        self.entries.push((n, 0, 0, Vec::new(), 0, modified_unix));
     }
     pub fn add_file(&mut self, name: &str, data: &[u8], compress: bool) {
+        self.add_file_with_mtime(name, data, compress, None);
+    }
+    /// File entry carrying its source modification time (Unix
+    /// seconds): written as DOS date/time plus, when it fits
+    /// signed 32-bit seconds, an Info-ZIP extended timestamp
+    /// extra field (0x5455) in both headers, so odd seconds and
+    /// pre-1980 times survive exactly.
+    pub fn add_file_with_mtime(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        compress: bool,
+        modified_unix: Option<i64>,
+    ) {
         let crc = crc32(data);
         let (method, payload) = if compress && data.len() > 16 {
             let deflated = deflate(data);
@@ -1295,27 +1445,31 @@ impl ZipWriter {
             crc,
             payload,
             data.len() as u64,
+            modified_unix,
         ));
     }
     pub fn finish(self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
-        for (name, method, crc, payload, uncompressed) in &self.entries {
+        for (name, method, crc, payload, uncompressed, modified_unix) in &self.entries {
             let offset = out.len() as u32;
             let name_b = name.as_bytes();
-            // Local file header (DOS date 1980-01-01).
+            let (dos_time, dos_date) = unix_to_dos_datetime(*modified_unix);
+            let extra = ut_extra_field(*modified_unix);
+            // Local file header.
             out.extend_from_slice(b"PK\x03\x04");
             out.extend_from_slice(&20u16.to_le_bytes()); // version needed
             out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
             out.extend_from_slice(&method.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // time
-            out.extend_from_slice(&0x21u16.to_le_bytes()); // date 1980-01-01
+            out.extend_from_slice(&dos_time.to_le_bytes());
+            out.extend_from_slice(&dos_date.to_le_bytes());
             out.extend_from_slice(&crc.to_le_bytes());
             out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             out.extend_from_slice(&(*uncompressed as u32).to_le_bytes());
             out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
             out.extend_from_slice(name_b);
+            out.extend_from_slice(&extra);
             out.extend_from_slice(payload);
             // Central directory entry.
             central.extend_from_slice(b"PK\x01\x02");
@@ -1323,13 +1477,13 @@ impl ZipWriter {
             central.extend_from_slice(&20u16.to_le_bytes());
             central.extend_from_slice(&0x0800u16.to_le_bytes());
             central.extend_from_slice(&method.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0x21u16.to_le_bytes());
+            central.extend_from_slice(&dos_time.to_le_bytes());
+            central.extend_from_slice(&dos_date.to_le_bytes());
             central.extend_from_slice(&crc.to_le_bytes());
             central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             central.extend_from_slice(&(*uncompressed as u32).to_le_bytes());
             central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes()); // extra
+            central.extend_from_slice(&(extra.len() as u16).to_le_bytes()); // extra
             central.extend_from_slice(&0u16.to_le_bytes()); // comment
             central.extend_from_slice(&0u16.to_le_bytes()); // disk
             central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
@@ -1342,6 +1496,7 @@ impl ZipWriter {
             central.extend_from_slice(&ext_attrs.to_le_bytes());
             central.extend_from_slice(&offset.to_le_bytes());
             central.extend_from_slice(name_b);
+            central.extend_from_slice(&extra);
         }
         let cd_offset = out.len() as u32;
         let count = self.entries.len() as u16;
@@ -1491,7 +1646,7 @@ pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
                 name: e.name,
                 size: e.uncompressed_size,
                 is_dir: e.is_dir,
-                modified_unix: None,
+                modified_unix: e.modified_unix,
                 mode: Some(e.external_attrs >> 16),
             })
             .collect()),
@@ -1686,6 +1841,52 @@ mod tests {
             b"hello crabby ".repeat(50)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_mtime_roundtrip_dos_and_ut_extra() {
+        // Fixed instants: odd second (UT extra preserves it, DOS
+        // floors to even), pre-1980 (DOS clamps, UT preserves),
+        // far future beyond both DOS (2107) and UT (2038) ranges
+        // (DOS clamps to its max), and unknown (DOS epoch).
+        let mut w = ZipWriter::new();
+        w.add_dir_with_mtime("docs", Some(1_700_000_000));
+        w.add_file_with_mtime("docs/odd.txt", b"odd", false, Some(1_709_251_199));
+        w.add_file_with_mtime("old.txt", b"old", false, Some(-301_233_599)); // 1960-06-15T12:00:01Z
+        w.add_file_with_mtime("future.txt", b"f", false, Some(4_500_000_000)); // year 2112
+        w.add_file("unknown.txt", b"u", false);
+        let zip = w.finish();
+        let entries = list_zip(&zip).unwrap();
+        let times: Vec<Option<i64>> = entries.iter().map(|e| e.modified_unix).collect();
+        assert_eq!(
+            times,
+            [
+                Some(1_700_000_000),
+                Some(1_709_251_199),
+                Some(-301_233_599),
+                Some(DOS_MAX_UNIX),
+                Some(DOS_MIN_UNIX),
+            ]
+        );
+        // DOS fields themselves: odd second floored, pre-1980
+        // clamped to 1980-01-01, future clamped to 2107-12-31.
+        assert_eq!(unix_to_dos_datetime(Some(1_709_251_199)), {
+            let (t, d) = unix_to_dos_datetime(Some(1_709_251_198));
+            (t, d)
+        });
+        assert_eq!(dos_datetime_to_unix(0, 0x21), Some(DOS_MIN_UNIX));
+        let (t, d) = unix_to_dos_datetime(Some(-301_233_599));
+        assert_eq!(dos_datetime_to_unix(t, d), Some(DOS_MIN_UNIX));
+        let (t, d) = unix_to_dos_datetime(Some(4_500_000_000));
+        assert_eq!(dos_datetime_to_unix(t, d), Some(DOS_MAX_UNIX));
+        // Invalid DOS fields are None, never fabricated.
+        assert_eq!(dos_datetime_to_unix(0, 0), None);
+        assert_eq!(dos_datetime_to_unix(0, (44 << 9) | (13 << 5) | 1), None);
+        // Format-neutral listing carries the same times.
+        let listed = list_archive(&zip).unwrap();
+        assert_eq!(listed[1].modified_unix, Some(1_709_251_199));
+        // Payloads still read back through the extra fields.
+        assert_eq!(read_zip_entry(&zip, &entries[1]).unwrap(), b"odd");
     }
 
     #[test]
@@ -2022,6 +2223,7 @@ mod tests {
             is_dir: false,
             local_header_offset: 0,
             external_attrs: 0,
+            modified_unix: None,
         };
         assert!(matches!(
             read_zip_entry(b"not a real zip payload", &entry),

@@ -19,9 +19,14 @@
 //! so a non-faststart file whose `moov` sits past any head
 //! window still probes without reading the media payload.
 //!
-//! What is not: no enclosed codec is decoded here. AAC/ALAC
-//! (and H.264/HEVC video, timed-text cue payloads) stay honest
-//! stubs named by the probe; [`crate::video`] indexes MP4
+//! Embedded text subtitle cues are extracted from the sample
+//! tables by [`extract_subtitle_cues`] (`tx3g`/`text`/`wvtt`/
+//! `stpp`; other entries and fragmented samples are named
+//! skips, not silent gaps).
+//!
+//! What is not: no enclosed audio/video codec is decoded
+//! here. AAC/ALAC (and H.264/HEVC video) stay honest stubs
+//! named by the probe; [`crate::video`] indexes MP4
 //! samples and decodes only Motion JPEG / raw video and
 //! MP3-in-MP4 audio, and [`crate::decoder`] reports MP4/M4A
 //! audio as indexed-only with the probed codec/rate/channels.
@@ -61,6 +66,14 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// feature film are far below this.
 const MAX_MOOV_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FTYP_BYTES: u64 = 1024 * 1024;
+/// Caps for subtitle cue extraction ([`extract_subtitle_cues`]):
+/// a feature film's subtitle track is a few thousand samples;
+/// these bounds keep a corrupt sample table from forcing
+/// unbounded expansion work or text allocation.
+const MAX_SUBTITLE_SAMPLES: u64 = 1_000_000;
+const MAX_SUBTITLE_CHUNKS: u64 = 1_000_000;
+const MAX_SUBTITLE_TEXT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_EXTRACTION_WARNINGS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mp4Error {
@@ -293,7 +306,8 @@ impl Mp4Track {
     }
 
     /// True for text/subtitle tracks a player would list in
-    /// a subtitle menu (cue payloads are not extracted).
+    /// a subtitle menu. Whether their cues extract depends on
+    /// the sample entry ([`embedded_subtitle_codec_supported`]).
     pub fn is_subtitle(&self) -> bool {
         self.kind == TrackKind::Subtitle
             || (self.kind == TrackKind::Text
@@ -2460,6 +2474,1393 @@ fn parse_chpl(body: &[u8], info: &mut Mp4Info) -> Result<()> {
     Ok(())
 }
 
+// ------------------------------------------------------------------
+// Embedded subtitle cue extraction (sample-table walk)
+// ------------------------------------------------------------------
+
+/// One timed cue from an embedded MP4/M4A text subtitle track.
+///
+/// `text` is the codec payload text with the container framing
+/// removed: for `tx3g`/`text` the length prefix and trailing
+/// modifier boxes (`styl`, `hlit`, ...) are stripped and the
+/// text itself is kept as stored (markup such as `<i>` that a
+/// muxer embedded in the text is *not* removed here); for
+/// `wvtt` the `vttc`/`payl` text; for `stpp` the TTML `<p>`
+/// text with tags removed and entities decoded (see
+/// [`extract_subtitle_cues`] for the TTML limits). Display
+/// cleaning lives in [`crate::subtitles::CueSheet::from_mp4`].
+/// `end_secs` is the sample's presentation end (start plus its
+/// `stts` delta, mapped through `ctts`/`elst`); it is `None`
+/// only for a zero-delta sample, whose end the container does
+/// not state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mp4SubtitleCue {
+    pub start_secs: f64,
+    pub end_secs: Option<f64>,
+    pub text: String,
+}
+
+/// Extracted cues for one embedded subtitle track, sorted by
+/// start time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mp4SubtitleCues {
+    /// MP4 track id (`tkhd`).
+    pub track_id: u32,
+    /// First `stsd` sample-entry type (`tx3g`, `wvtt`, ...).
+    pub sample_entry: String,
+    pub cues: Vec<Mp4SubtitleCue>,
+}
+
+/// An embedded subtitle track whose cues were not extracted,
+/// with the reason (unsupported sample entry, fragmented
+/// samples, duplicate track id, zero timescale).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mp4SkippedSubtitleTrack {
+    pub track_id: u32,
+    pub sample_entry: String,
+    pub reason: String,
+}
+
+/// Result of [`extract_subtitle_cues`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mp4SubtitleExtraction {
+    /// One entry per supported subtitle track (possibly with
+    /// zero cues), in track order.
+    pub tracks: Vec<Mp4SubtitleCues>,
+    /// Subtitle tracks that were listed but not extracted.
+    pub skipped_tracks: Vec<Mp4SkippedSubtitleTrack>,
+    /// Samples dropped instead of shown: malformed payloads
+    /// (bad length prefix, invalid UTF-8, oversized sample),
+    /// samples referencing an unsupported sample entry, and
+    /// samples whose bytes lie past the end of the buffer.
+    /// Empty gap samples (zero-length text, the normal way
+    /// muxers space cues) are not counted here.
+    pub dropped_cues: usize,
+    /// Some sample bytes lie past the end of the buffer
+    /// (truncated file or head window); cues whose samples
+    /// are fully present are still returned.
+    pub truncated: bool,
+    /// Non-fatal oddities (malformed modifier tails ignored,
+    /// unsupported edit-list segments skipped, ...), capped.
+    pub warnings: Vec<String>,
+    /// Container duration from the probe, when declared.
+    pub duration_secs: Option<f64>,
+}
+
+impl Mp4SubtitleExtraction {
+    pub fn track(&self, track_id: u32) -> Option<&Mp4SubtitleCues> {
+        self.tracks.iter().find(|t| t.track_id == track_id)
+    }
+    pub fn total_cues(&self) -> usize {
+        self.tracks.iter().map(|t| t.cues.len()).sum()
+    }
+}
+
+/// True for the embedded subtitle sample entries whose cues
+/// [`extract_subtitle_cues`] extracts: `tx3g` (3GPP timed
+/// text / mov_text), `text` (QuickTime text), `wvtt`
+/// (WebVTT-in-MP4) and `stpp` (TTML-in-MP4).
+pub fn embedded_subtitle_codec_supported(sample_entry: &str) -> bool {
+    matches!(sample_entry, "tx3g" | "text" | "wvtt" | "stpp")
+}
+
+fn skipped_reason(sample_entry: &str) -> String {
+    match sample_entry {
+        "" => "subtitle track declares no sample entry".to_string(),
+        "clcp" => "clcp closed captions are binary CEA-608/708 data; not decoded".to_string(),
+        "sbtl" | "subt" => format!(
+            "generic '{sample_entry}' subtitle sample entry; the payload \
+             format is not identified by the entry alone, cues not extracted"
+        ),
+        other => format!("'{other}' embedded subtitles are not extracted yet"),
+    }
+}
+
+fn push_warning(warnings: &mut Vec<String>, msg: String) {
+    if warnings.len() < MAX_EXTRACTION_WARNINGS && !warnings.contains(&msg) {
+        warnings.push(msg);
+    }
+}
+
+/// Extract timed cues from every embedded text subtitle track
+/// in an MP4/M4A/MOV buffer, walking each subtitle track's
+/// sample tables (`stts`/`ctts` timing, `stsz`/`stz2` sizes,
+/// `stsc` chunk mapping, `stco`/`co64` chunk offsets) and
+/// reading the sample payloads they point at. Presentation
+/// times apply the `ctts` composition offset and the `elst`
+/// edit list (empty edits shift, media-time offsets and
+/// clipping are honoured, rate scaling is applied; dwell
+/// rate-0 and reverse segments are skipped with a warning).
+///
+/// Track metadata comes from [`parse_mp4`], so the same
+/// defensive box validation applies; QuickTime chapter tracks
+/// (referenced by `tref/chap`) are not subtitle tracks and are
+/// neither extracted nor reported as skipped. Unsupported
+/// sample entries are reported in `skipped_tracks`, not
+/// treated as errors. Structurally corrupt sample tables
+/// (count mismatches between `stts`/`ctts`/`stsz`/`stsc`,
+/// a missing or duplicated table, a bad `stsc` run, ...)
+/// are refused with an error naming the table. Samples whose
+/// bytes lie past the buffer are dropped and flagged
+/// `truncated` instead, so a head window still yields the
+/// cues it contains.
+///
+/// Limits: fragmented MP4 (`moof`/`traf`) subtitle samples
+/// are not extracted (reported as skipped when the sample
+/// table is empty, as every fragmented file's is); `stpp`
+/// TTML support reads `<p>` elements with `begin`/`end`/`dur`
+/// treated as offsets from the sample's presentation start
+/// (clock and offset time expressions; frame/tick expressions
+/// fall back to the sample interval) and does not apply
+/// ancestor `<div>`/`<body>` timing or styling; `tx3g`/`text`
+/// styling modifiers are stripped, not rendered, and text
+/// must be UTF-8 or BOM-marked UTF-16 (legacy MacRoman
+/// QuickTime text is dropped, not guessed).
+pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
+    let info = parse_mp4(data)?;
+    let trak_bodies = locate_trak_bodies(data)?;
+    if trak_bodies.len() != info.tracks.len() {
+        return invalid(format!(
+            "moov: {} trak boxes but probe reported {} tracks",
+            trak_bodies.len(),
+            info.tracks.len()
+        ));
+    }
+    let mut extraction = Mp4SubtitleExtraction {
+        tracks: Vec::new(),
+        skipped_tracks: Vec::new(),
+        dropped_cues: 0,
+        truncated: info.truncated,
+        warnings: Vec::new(),
+        duration_secs: info.duration_secs,
+    };
+    let mut seen_ids: Vec<u32> = Vec::new();
+    for (track, trak_body) in info.tracks.iter().zip(trak_bodies.iter()) {
+        if !track.is_subtitle() {
+            continue;
+        }
+        let skip = |extraction: &mut Mp4SubtitleExtraction, reason: String| {
+            extraction.skipped_tracks.push(Mp4SkippedSubtitleTrack {
+                track_id: track.id,
+                sample_entry: track.sample_entry.clone(),
+                reason,
+            });
+        };
+        if seen_ids.contains(&track.id) {
+            skip(
+                &mut extraction,
+                "duplicate subtitle track id; samples are ambiguous".to_string(),
+            );
+            continue;
+        }
+        seen_ids.push(track.id);
+        if !embedded_subtitle_codec_supported(&track.sample_entry) {
+            skip(&mut extraction, skipped_reason(&track.sample_entry));
+            continue;
+        }
+        if track.timescale == 0 {
+            skip(
+                &mut extraction,
+                "mdhd timescale is zero; cue times cannot be computed".to_string(),
+            );
+            continue;
+        }
+        if info.fragmented && track.sample_count == 0 {
+            skip(
+                &mut extraction,
+                "fragmented MP4: subtitle samples live in moof fragments, \
+                 which are not extracted yet"
+                    .to_string(),
+            );
+            continue;
+        }
+        let cues = extract_track_cues(data, &info, track, trak_body, &mut extraction)?;
+        extraction.tracks.push(Mp4SubtitleCues {
+            track_id: track.id,
+            sample_entry: track.sample_entry.clone(),
+            cues,
+        });
+    }
+    Ok(extraction)
+}
+
+/// Re-walk the top level (already validated by [`parse_mp4`])
+/// and return the `trak` bodies inside `moov`, in order.
+fn locate_trak_bodies(data: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut pos = 0usize;
+    let mut moov: Option<&[u8]> = None;
+    while let Some((header, end)) = read_header(data, pos, "top level")? {
+        if end > data.len() as u64 {
+            // Clamped payload box (truncated mdat/...); moov
+            // was already found or parse_mp4 would have failed.
+            break;
+        }
+        if &header.typ == b"moov" {
+            moov = Some(&data[header.body_start..header.body_end]);
+        }
+        pos = header.body_end;
+    }
+    let moov = moov.ok_or_else(|| Mp4Error::Invalid("no moov box found".to_string()))?;
+    let mut traks = Vec::new();
+    for_each_child(moov, "moov", &mut |typ, child| {
+        if typ == b"trak" {
+            traks.push(child);
+        }
+        Ok(())
+    })?;
+    Ok(traks)
+}
+
+/// One edit-list segment: presentation duration in movie
+/// timescale units, media start in media timescale units
+/// (-1 = empty edit), playback rate.
+struct EditSegment {
+    segment_duration: u64,
+    media_time: i64,
+    rate: f64,
+}
+
+/// The raw sample tables of one subtitle track.
+#[derive(Default)]
+struct SampleTables {
+    /// `stsd` entry types in order (index 0 = description 1).
+    entries: Vec<String>,
+    saw_stsd: bool,
+    /// `stts` runs (sample count, delta).
+    stts: Option<Vec<(u32, u32)>>,
+    /// `ctts` runs (sample count, composition offset).
+    ctts: Option<Vec<(u32, i64)>>,
+    /// `stsc` runs (first chunk, samples per chunk, description).
+    stsc: Option<Vec<(u32, u32, u32)>>,
+    /// Chunk offsets from `stco` or `co64`.
+    chunk_offsets: Option<Vec<u64>>,
+    /// Per-sample sizes from `stsz` or `stz2`.
+    sizes: Option<Vec<u32>>,
+    edits: Vec<EditSegment>,
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, ctx: &str) -> Result<()> {
+    if slot.is_some() {
+        return invalid(format!("{ctx}: duplicate box in subtitle track"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn table_version(body: &[u8], ctx: &str, allowed: &[u8]) -> Result<u8> {
+    let version = full_box_version(body, ctx)?;
+    if !allowed.contains(&version) {
+        return invalid(format!("{ctx}: unsupported version {version}"));
+    }
+    Ok(version)
+}
+
+/// Counted table entries as raw u32 tuples; `counted_entries`
+/// has already validated that the entries fit the box.
+fn counted_u32s(body: &[u8], per_entry: usize, ctx: &str) -> Result<Vec<Vec<u32>>> {
+    let count = counted_entries(body, per_entry * 4, ctx)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut entry = Vec::with_capacity(per_entry);
+        for j in 0..per_entry {
+            entry.push(be32(body, 8 + (i * per_entry + j) * 4).unwrap_or(0));
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+fn parse_sample_tables(trak_body: &[u8], track_id: u32) -> Result<SampleTables> {
+    let mut tables = SampleTables::default();
+    let mut saw_elst = false;
+    for_each_child(trak_body, "trak", &mut |typ, child| {
+        match typ {
+            b"edts" => {
+                for_each_child(child, "edts", &mut |typ, child| {
+                    if typ == b"elst" {
+                        if saw_elst {
+                            return invalid("elst: duplicate box in subtitle track");
+                        }
+                        saw_elst = true;
+                        tables.edits = parse_elst_full(child)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            b"mdia" => {
+                for_each_child(child, "mdia", &mut |typ, child| {
+                    if typ == b"minf" {
+                        for_each_child(child, "minf", &mut |typ, child| {
+                            if typ == b"stbl" {
+                                parse_stbl_tables(child, &mut tables)?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    let _ = track_id;
+    Ok(tables)
+}
+
+fn parse_elst_full(body: &[u8]) -> Result<Vec<EditSegment>> {
+    let version = table_version(body, "elst", &[0, 1])?;
+    need(body, 8, "elst")?;
+    let count = be32(body, 4).unwrap_or(0) as usize;
+    let entry_len = if version == 1 { 20 } else { 12 };
+    if 8 + count.saturating_mul(entry_len) > body.len() {
+        return invalid(format!(
+            "elst: {count} entries claim {} bytes, box has {}",
+            8 + count * entry_len,
+            body.len()
+        ));
+    }
+    let mut edits = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 8 + i * entry_len;
+        let (segment_duration, media_time, rate_off) = if version == 1 {
+            (
+                be64(body, off).unwrap_or(0),
+                be64(body, off + 8).unwrap_or(0) as i64,
+                off + 16,
+            )
+        } else {
+            (
+                be32(body, off).unwrap_or(0) as u64,
+                be32(body, off + 4).unwrap_or(0) as i32 as i64,
+                off + 8,
+            )
+        };
+        if media_time < -1 {
+            return invalid(format!("elst: entry {i} media_time {media_time}"));
+        }
+        let rate_integer = i16be(body, rate_off).unwrap_or(0) as f64;
+        let rate_fraction = i16be(body, rate_off + 2).unwrap_or(0) as f64;
+        edits.push(EditSegment {
+            segment_duration,
+            media_time,
+            rate: rate_integer + rate_fraction / 65536.0,
+        });
+    }
+    Ok(edits)
+}
+
+fn parse_stbl_tables(body: &[u8], tables: &mut SampleTables) -> Result<()> {
+    for_each_child(body, "stbl", &mut |typ, child| {
+        match typ {
+            b"stsd" => {
+                if tables.saw_stsd {
+                    return invalid("stsd: duplicate box in subtitle track");
+                }
+                tables.saw_stsd = true;
+                table_version(child, "stsd", &[0])?;
+                need(child, 8, "stsd")?;
+                let count = be32(child, 4).unwrap_or(0);
+                let mut pos = 8usize;
+                for i in 0..count {
+                    let Some((header, end)) = read_header(child, pos, "stsd")? else {
+                        return invalid(format!("stsd: declares {count} entries, found {i}"));
+                    };
+                    if end > child.len() as u64 {
+                        return invalid(format!(
+                            "stsd: entry '{}' claims {} bytes, box has {} left",
+                            fourcc_text(&header.typ),
+                            end - pos as u64,
+                            child.len() - pos
+                        ));
+                    }
+                    tables.entries.push(fourcc_text(&header.typ));
+                    pos = header.body_end;
+                }
+            }
+            b"stts" => {
+                table_version(child, "stts", &[0])?;
+                let runs = counted_u32s(child, 2, "stts")?
+                    .into_iter()
+                    .map(|e| (e[0], e[1]))
+                    .collect();
+                set_once(&mut tables.stts, runs, "stts")?;
+            }
+            b"ctts" => {
+                let version = table_version(child, "ctts", &[0, 1])?;
+                let runs = counted_u32s(child, 2, "ctts")?
+                    .into_iter()
+                    .map(|e| {
+                        let offset = if version == 1 {
+                            e[1] as i32 as i64
+                        } else {
+                            e[1] as i64
+                        };
+                        (e[0], offset)
+                    })
+                    .collect();
+                set_once(&mut tables.ctts, runs, "ctts")?;
+            }
+            b"stsc" => {
+                table_version(child, "stsc", &[0])?;
+                let runs = counted_u32s(child, 3, "stsc")?
+                    .into_iter()
+                    .map(|e| (e[0], e[1], e[2]))
+                    .collect();
+                set_once(&mut tables.stsc, runs, "stsc")?;
+            }
+            b"stco" => {
+                table_version(child, "stco", &[0])?;
+                let offsets = counted_u32s(child, 1, "stco")?
+                    .into_iter()
+                    .map(|e| e[0] as u64)
+                    .collect();
+                set_once(&mut tables.chunk_offsets, offsets, "stco/co64")?;
+            }
+            b"co64" => {
+                table_version(child, "co64", &[0])?;
+                let count = counted_entries(child, 8, "co64")? as usize;
+                let offsets = (0..count)
+                    .map(|i| be64(child, 8 + i * 8).unwrap_or(0))
+                    .collect();
+                set_once(&mut tables.chunk_offsets, offsets, "stco/co64")?;
+            }
+            b"stsz" => {
+                table_version(child, "stsz", &[0])?;
+                need(child, 12, "stsz")?;
+                let sample_size = be32(child, 4).unwrap_or(0);
+                let count = be32(child, 8).unwrap_or(0) as u64;
+                if count > MAX_SUBTITLE_SAMPLES {
+                    return invalid(format!(
+                        "stsz: {count} subtitle samples, cap is {MAX_SUBTITLE_SAMPLES}"
+                    ));
+                }
+                let sizes = if sample_size > 0 {
+                    vec![sample_size; count as usize]
+                } else {
+                    if 12 + count.saturating_mul(4) > child.len() as u64 {
+                        return invalid(format!(
+                            "stsz: {count} sizes claim {} bytes, box has {}",
+                            12 + count * 4,
+                            child.len()
+                        ));
+                    }
+                    (0..count as usize)
+                        .map(|i| be32(child, 12 + i * 4).unwrap_or(0))
+                        .collect()
+                };
+                set_once(&mut tables.sizes, sizes, "stsz/stz2")?;
+            }
+            b"stz2" => {
+                table_version(child, "stz2", &[0])?;
+                need(child, 12, "stz2")?;
+                let field_size = child[7];
+                let count = be32(child, 8).unwrap_or(0) as u64;
+                if count > MAX_SUBTITLE_SAMPLES {
+                    return invalid(format!(
+                        "stz2: {count} subtitle samples, cap is {MAX_SUBTITLE_SAMPLES}"
+                    ));
+                }
+                let bytes_needed = match field_size {
+                    4 => count.div_ceil(2),
+                    8 => count,
+                    16 => count * 2,
+                    other => return invalid(format!("stz2: bad field size {other}")),
+                };
+                if 12 + bytes_needed > child.len() as u64 {
+                    return invalid(format!(
+                        "stz2: {count} sizes claim {} bytes, box has {}",
+                        12 + bytes_needed,
+                        child.len()
+                    ));
+                }
+                let packed = &child[12..];
+                let sizes = (0..count as usize)
+                    .map(|i| match field_size {
+                        4 => {
+                            let byte = packed[i / 2];
+                            if i % 2 == 0 {
+                                (byte >> 4) as u32
+                            } else {
+                                (byte & 0x0F) as u32
+                            }
+                        }
+                        8 => packed[i] as u32,
+                        _ => be16(packed, i * 2).unwrap_or(0) as u32,
+                    })
+                    .collect();
+                set_once(&mut tables.sizes, sizes, "stsz/stz2")?;
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
+/// Expand run-length timing runs to one value per sample,
+/// refusing a total that disagrees with the sample count.
+fn expand_runs<T: Copy>(runs: &[(u32, T)], sample_count: usize, ctx: &str) -> Result<Vec<T>> {
+    let total: u64 = runs.iter().map(|(count, _)| *count as u64).sum();
+    if total != sample_count as u64 {
+        return invalid(format!(
+            "{ctx}: runs cover {total} samples, stsz declares {sample_count}"
+        ));
+    }
+    let mut out = Vec::with_capacity(sample_count);
+    for (count, value) in runs {
+        out.extend(std::iter::repeat_n(*value, *count as usize));
+    }
+    Ok(out)
+}
+
+/// Map a media-time interval (ticks, composition time) to
+/// presentation intervals in seconds through the edit list.
+/// Returns one `(start_secs, end_secs)` per edit segment the
+/// interval intersects (an edit list may repeat media), with
+/// `end == start` for a zero-delta sample. `end` is `None`
+/// in the pair when the sample delta is zero.
+fn map_through_edits(
+    edits: &[EditSegment],
+    movie_timescale: u32,
+    media_timescale: u32,
+    media_start_ticks: i64,
+    delta_ticks: u32,
+    track_id: u32,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<(f64, Option<f64>)>> {
+    let media_ts = media_timescale as f64;
+    if edits.is_empty() {
+        let start = media_start_ticks as f64 / media_ts;
+        let end =
+            (delta_ticks > 0).then(|| (media_start_ticks as f64 + delta_ticks as f64) / media_ts);
+        return Ok(vec![(start, end)]);
+    }
+    if movie_timescale == 0 {
+        return invalid("elst: movie timescale is zero, edit list cannot be mapped".to_string());
+    }
+    let movie_ts = movie_timescale as f64;
+    let sample_start = media_start_ticks as f64;
+    let sample_end = sample_start + delta_ticks as f64;
+    let mut out = Vec::new();
+    let mut presentation_cursor = 0.0f64; // seconds
+    for edit in edits {
+        let segment_secs = edit.segment_duration as f64 / movie_ts;
+        if edit.media_time >= 0 && segment_secs > 0.0 {
+            if edit.rate == 0.0 {
+                push_warning(
+                    warnings,
+                    format!(
+                        "track {track_id}: elst dwell segment (rate 0) not modelled; \
+                         cues frozen by it are skipped"
+                    ),
+                );
+            } else if edit.rate < 0.0 {
+                push_warning(
+                    warnings,
+                    format!(
+                        "track {track_id}: elst reverse segment (rate {}) not modelled; \
+                         its cues are skipped",
+                        edit.rate
+                    ),
+                );
+            } else {
+                // Media span this segment presents, in ticks.
+                let media_lo = edit.media_time as f64;
+                let media_hi = media_lo + segment_secs * edit.rate * media_ts;
+                let lo = sample_start.max(media_lo);
+                let hi = sample_end.min(media_hi);
+                let intersects = if delta_ticks == 0 {
+                    sample_start >= media_lo && sample_start < media_hi
+                } else {
+                    hi > lo
+                };
+                if intersects {
+                    let start = presentation_cursor + (lo - media_lo) / media_ts / edit.rate;
+                    let end = (delta_ticks > 0)
+                        .then(|| presentation_cursor + (hi - media_lo) / media_ts / edit.rate);
+                    out.push((start, end));
+                }
+            }
+        }
+        presentation_cursor += segment_secs;
+    }
+    Ok(out)
+}
+
+fn extract_track_cues(
+    data: &[u8],
+    info: &Mp4Info,
+    track: &Mp4Track,
+    trak_body: &[u8],
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Result<Vec<Mp4SubtitleCue>> {
+    let tables = parse_sample_tables(trak_body, track.id)?;
+    if tables.entries.is_empty() {
+        return invalid(format!(
+            "stsd: subtitle track {} declares no sample entries",
+            track.id
+        ));
+    }
+    let Some(sizes) = &tables.sizes else {
+        // No size table: only honest when the track also
+        // declares no samples (handled as zero cues).
+        if track.sample_count == 0 {
+            return Ok(Vec::new());
+        }
+        return invalid(format!(
+            "stsz: subtitle track {} declares {} samples but has no stsz/stz2",
+            track.id, track.sample_count
+        ));
+    };
+    let sample_count = sizes.len();
+    if sample_count == 0 {
+        return Ok(Vec::new());
+    }
+    let stts = tables.stts.as_ref().ok_or_else(|| {
+        Mp4Error::Invalid(format!(
+            "stts: subtitle track {} has {sample_count} samples but no stts",
+            track.id
+        ))
+    })?;
+    let deltas = expand_runs(stts, sample_count, "stts")?;
+    let offsets = match &tables.ctts {
+        Some(runs) => expand_runs(runs, sample_count, "ctts")?,
+        None => vec![0i64; sample_count],
+    };
+    let stsc = tables.stsc.as_ref().ok_or_else(|| {
+        Mp4Error::Invalid(format!(
+            "stsc: subtitle track {} has {sample_count} samples but no stsc",
+            track.id
+        ))
+    })?;
+    let chunk_offsets = tables.chunk_offsets.as_ref().ok_or_else(|| {
+        Mp4Error::Invalid(format!(
+            "stco/co64: subtitle track {} has {sample_count} samples but no chunk offsets",
+            track.id
+        ))
+    })?;
+    if chunk_offsets.len() as u64 > MAX_SUBTITLE_CHUNKS {
+        return invalid(format!(
+            "stco/co64: {} chunks, cap is {MAX_SUBTITLE_CHUNKS}",
+            chunk_offsets.len()
+        ));
+    }
+    // Validate stsc runs and lay samples out chunk by chunk:
+    // (file offset, size, description index) per sample.
+    if stsc.is_empty() {
+        return invalid("stsc: no entries for a track with samples".to_string());
+    }
+    // stsc ordering: first_chunk strictly increasing.
+    for pair in stsc.windows(2) {
+        if pair[1].0 <= pair[0].0 {
+            return invalid(format!(
+                "stsc: first_chunk {} follows {}, runs must increase",
+                pair[1].0, pair[0].0
+            ));
+        }
+    }
+    if let Some(last) = stsc.last() {
+        if last.0 as usize > chunk_offsets.len() {
+            return invalid(format!(
+                "stsc: entry starts at chunk {} but stco/co64 declares {} chunks",
+                last.0,
+                chunk_offsets.len()
+            ));
+        }
+    }
+
+    let mut layout: Vec<(u64, u32, u32)> = Vec::with_capacity(sample_count);
+    let mut sample_idx = 0usize;
+    for (chunk_idx, chunk_offset) in chunk_offsets.iter().enumerate() {
+        let chunk_no = chunk_idx as u32 + 1;
+        // The run covering this chunk is the last whose
+        // first_chunk <= chunk_no; runs must be ordered.
+        let mut covering: Option<&(u32, u32, u32)> = None;
+        for run in stsc {
+            if run.0 <= chunk_no {
+                covering = Some(run);
+            } else {
+                break;
+            }
+        }
+        let Some(&(_, per_chunk, description)) = covering else {
+            return invalid(format!(
+                "stsc: first entry starts at chunk {}, chunk 1 is uncovered",
+                stsc[0].0
+            ));
+        };
+        if per_chunk == 0 {
+            return invalid(format!(
+                "stsc: chunk {chunk_no} declares zero samples per chunk"
+            ));
+        }
+        if description == 0 || description as usize > tables.entries.len() {
+            return invalid(format!(
+                "stsc: chunk {chunk_no} references sample description {description}, \
+                 stsd declares {}",
+                tables.entries.len()
+            ));
+        }
+        if sample_idx >= sample_count {
+            return invalid(format!(
+                "stsc/stco: {sample_count} samples fill {} of {} chunks; \
+                 trailing chunks would be empty",
+                chunk_idx,
+                chunk_offsets.len()
+            ));
+        }
+        let in_chunk = (per_chunk as usize).min(sample_count - sample_idx);
+        let mut offset = *chunk_offset;
+        for _ in 0..in_chunk {
+            let size = sizes[sample_idx];
+            layout.push((offset, size, description));
+            offset = offset.checked_add(size as u64).ok_or_else(|| {
+                Mp4Error::Invalid(format!(
+                    "stco/co64: chunk {chunk_no} sample offsets overflow"
+                ))
+            })?;
+            sample_idx += 1;
+        }
+    }
+    if sample_idx != sample_count {
+        return invalid(format!(
+            "stsc/stco: chunks hold {sample_idx} samples, stsz declares {sample_count}"
+        ));
+    }
+    let mut cues: Vec<Mp4SubtitleCue> = Vec::new();
+    let mut text_bytes = 0usize;
+    let mut decode_time: i64 = 0;
+    for (i, &(offset, size, description)) in layout.iter().enumerate() {
+        let delta = deltas[i];
+        let composition_time = decode_time.saturating_add(offsets[i]);
+        decode_time = decode_time.saturating_add(delta as i64);
+        let entry = &tables.entries[(description - 1) as usize];
+        if !embedded_subtitle_codec_supported(entry) {
+            extraction.dropped_cues += 1;
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: samples with '{entry}' sample entry are not extracted",
+                    track.id
+                ),
+            );
+            continue;
+        }
+        if size as usize > MAX_TEXT_BYTES {
+            extraction.dropped_cues += 1;
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: subtitle sample of {size} bytes exceeds the \
+                     {MAX_TEXT_BYTES}-byte cue cap; dropped",
+                    track.id
+                ),
+            );
+            continue;
+        }
+        let start = offset as usize;
+        let Some(payload) = data.get(start..start.saturating_add(size as usize)) else {
+            // Past the buffer: truncated file/head window.
+            // (A corrupt offset lands here too; it is flagged,
+            // never silently read as something else.)
+            extraction.truncated = true;
+            extraction.dropped_cues += 1;
+            continue;
+        };
+        let payload_cues = decode_sample_payload(entry, payload, track.id, extraction);
+        if payload_cues.is_empty() {
+            continue;
+        }
+        let intervals = map_through_edits(
+            &tables.edits,
+            info.movie_timescale,
+            track.timescale,
+            composition_time,
+            delta,
+            track.id,
+            &mut extraction.warnings,
+        )?;
+        if intervals.is_empty() {
+            // Edited out of the presentation entirely.
+            continue;
+        }
+        for payload_cue in payload_cues {
+            for &(interval_start, interval_end) in &intervals {
+                let start_secs = interval_start + payload_cue.start_offset.unwrap_or(0.0);
+                let end_secs = match (payload_cue.end_offset, interval_end) {
+                    (Some(end_offset), _) => Some(interval_start + end_offset),
+                    (None, end) => end,
+                };
+                if let Some(end) = end_secs {
+                    if end <= start_secs {
+                        continue;
+                    }
+                }
+                text_bytes += payload_cue.text.len();
+                if text_bytes > MAX_SUBTITLE_TEXT_BYTES {
+                    return invalid(format!(
+                        "subtitle track {}: cue text exceeds the \
+                         {MAX_SUBTITLE_TEXT_BYTES}-byte cap",
+                        track.id
+                    ));
+                }
+                cues.push(Mp4SubtitleCue {
+                    start_secs,
+                    end_secs,
+                    text: payload_cue.text.clone(),
+                });
+            }
+        }
+    }
+    cues.sort_by(|a, b| {
+        a.start_secs
+            .partial_cmp(&b.start_secs)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(cues)
+}
+
+/// A cue decoded from one sample payload, before presentation
+/// timing is applied. Offsets are seconds from the sample's
+/// presentation start (`stpp` TTML `begin`/`end`/`dur`);
+/// `None` means the sample interval itself.
+struct PayloadCue {
+    start_offset: Option<f64>,
+    end_offset: Option<f64>,
+    text: String,
+}
+
+fn decode_sample_payload(
+    entry: &str,
+    payload: &[u8],
+    track_id: u32,
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Vec<PayloadCue> {
+    let decoded = match entry {
+        "tx3g" | "text" => {
+            decode_length_prefixed_text(entry, payload, track_id, extraction).map(|text| {
+                vec![PayloadCue {
+                    start_offset: None,
+                    end_offset: None,
+                    text,
+                }]
+            })
+        }
+        "wvtt" => decode_wvtt_sample(payload, track_id, extraction),
+        "stpp" => decode_stpp_sample(payload, track_id, extraction),
+        _ => None,
+    };
+    decoded.unwrap_or_default()
+}
+
+/// `tx3g`/`text` sample: u16 text length, text bytes, then
+/// modifier boxes (`styl`, `hlit`, `href`, ...). The text is
+/// returned as stored (line breaks normalized to `\n`);
+/// modifiers are validated as boxes and stripped, never
+/// rendered. Empty text is a gap sample, not an error.
+fn decode_length_prefixed_text(
+    entry: &str,
+    payload: &[u8],
+    track_id: u32,
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Option<String> {
+    if payload.len() < 2 {
+        extraction.dropped_cues += 1;
+        push_warning(
+            &mut extraction.warnings,
+            format!(
+                "track {track_id}: {entry} sample of {} byte(s) has no text length; dropped",
+                payload.len()
+            ),
+        );
+        return None;
+    }
+    let text_len = be16(payload, 0).unwrap_or(0) as usize;
+    if 2 + text_len > payload.len() {
+        extraction.dropped_cues += 1;
+        push_warning(
+            &mut extraction.warnings,
+            format!(
+                "track {track_id}: {entry} text length {text_len} exceeds the \
+                 {}-byte sample; dropped",
+                payload.len()
+            ),
+        );
+        return None;
+    }
+    let text_bytes = &payload[2..2 + text_len];
+    // Validate (and strip) the modifier-box tail. A malformed
+    // tail does not invalidate the length-prefixed text, but
+    // it is reported rather than silently ignored.
+    let tail = &payload[2 + text_len..];
+    if !tail.is_empty() {
+        let mut pos = 0usize;
+        let mut well_formed = true;
+        while pos < tail.len() {
+            match read_header(tail, pos, "tx3g modifier") {
+                Ok(Some((header, end))) if end <= tail.len() as u64 => {
+                    pos = header.body_end;
+                }
+                _ => {
+                    well_formed = false;
+                    break;
+                }
+            }
+        }
+        if !well_formed {
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {track_id}: {entry} sample has a malformed modifier-box \
+                     tail; text kept, modifiers ignored"
+                ),
+            );
+        }
+    }
+    let text = match decode_text_bytes(text_bytes) {
+        Some(text) => text,
+        None => {
+            extraction.dropped_cues += 1;
+            push_warning(
+                &mut extraction.warnings,
+                format!("track {track_id}: {entry} text is not valid UTF-8/UTF-16; dropped"),
+            );
+            return None;
+        }
+    };
+    let text = normalize_cue_text(&text);
+    if text.is_empty() {
+        return None; // gap sample
+    }
+    Some(text)
+}
+
+/// UTF-8, or UTF-16 with a BOM (BE `FE FF`, LE `FF FE`).
+/// Anything else is refused, not guessed.
+fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, false);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    std::str::from_utf8(bytes).ok().map(|s| s.to_string())
+}
+
+fn decode_utf16(bytes: &[u8], big_endian: bool) -> Option<String> {
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            if big_endian {
+                u16::from_be_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_le_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Trim surrounding whitespace/NULs and normalize line
+/// breaks to `\n` (muxers variously store `\r\n` or `\r`).
+fn normalize_cue_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+        .to_string()
+}
+
+/// `wvtt` sample: a sequence of boxes — `vtte` (empty cue),
+/// `vttc` (cue: optional `iden`/`sttg`, required `payl`
+/// text), `vtta` (additional text, treated as a cue).
+fn decode_wvtt_sample(
+    payload: &[u8],
+    track_id: u32,
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Option<Vec<PayloadCue>> {
+    let mut cues = Vec::new();
+    let mut saw_box = false;
+    let mut malformed = false;
+    let result = for_each_child(payload, "wvtt sample", &mut |typ, body| {
+        saw_box = true;
+        match typ {
+            b"vtte" => {}
+            b"vttc" => {
+                let mut payl: Option<&[u8]> = None;
+                for_each_child(body, "vttc", &mut |typ, body| {
+                    if typ == b"payl" {
+                        payl = Some(body);
+                    }
+                    Ok(())
+                })?;
+                match payl.and_then(decode_text_bytes) {
+                    Some(text) => {
+                        let text = normalize_cue_text(&text);
+                        if !text.is_empty() {
+                            cues.push(PayloadCue {
+                                start_offset: None,
+                                end_offset: None,
+                                text,
+                            });
+                        }
+                    }
+                    None => malformed = true,
+                }
+            }
+            b"vtta" => match decode_text_bytes(body) {
+                Some(text) => {
+                    let text = normalize_cue_text(&text);
+                    if !text.is_empty() {
+                        cues.push(PayloadCue {
+                            start_offset: None,
+                            end_offset: None,
+                            text,
+                        });
+                    }
+                }
+                None => malformed = true,
+            },
+            _ => {}
+        }
+        Ok(())
+    });
+    if result.is_err() || !saw_box || malformed {
+        extraction.dropped_cues += 1;
+        push_warning(
+            &mut extraction.warnings,
+            format!("track {track_id}: malformed wvtt sample; dropped"),
+        );
+        return None;
+    }
+    Some(cues)
+}
+
+/// `stpp` sample: a TTML XML document. Each `<p>` becomes a
+/// cue; `begin`/`end`/`dur` attributes are read as offsets
+/// from the sample's presentation start. Inner markup is
+/// stripped (`<br/>` becomes a line break, `<span>` text is
+/// kept), XML entities are decoded, and whitespace runs
+/// collapse the way TTML's default space handling does.
+/// Ancestor timing/styling and non-`<p>` content are not
+/// applied (documented limit).
+fn decode_stpp_sample(
+    payload: &[u8],
+    track_id: u32,
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Option<Vec<PayloadCue>> {
+    let Some(xml) = decode_text_bytes(payload) else {
+        extraction.dropped_cues += 1;
+        push_warning(
+            &mut extraction.warnings,
+            format!("track {track_id}: stpp sample is not valid UTF-8/UTF-16; dropped"),
+        );
+        return None;
+    };
+    let mut cues = Vec::new();
+    let mut rest = xml.as_str();
+    loop {
+        // Find the next <p ...> or <prefix:p ...> open tag,
+        // skipping comments, processing instructions and
+        // other elements.
+        let Some(open) = find_ttml_paragraph(rest) else {
+            break;
+        };
+        let after_open = &rest[open.tag_end..];
+        if open.self_closing {
+            rest = after_open;
+            continue;
+        }
+        let Some(close_len) = find_ttml_close(after_open, &open.name) else {
+            extraction.dropped_cues += 1;
+            push_warning(
+                &mut extraction.warnings,
+                format!("track {track_id}: stpp <p> without a closing tag; dropped"),
+            );
+            break;
+        };
+        let inner = &after_open[..close_len];
+        rest = &after_open[close_len..];
+        let text = ttml_inner_text(inner);
+        if text.is_empty() {
+            continue;
+        }
+        let begin = open
+            .attrs
+            .iter()
+            .find(|(name, _)| name == "begin")
+            .and_then(|(_, value)| parse_ttml_time(value));
+        let end = open
+            .attrs
+            .iter()
+            .find(|(name, _)| name == "end")
+            .and_then(|(_, value)| parse_ttml_time(value));
+        let dur = open
+            .attrs
+            .iter()
+            .find(|(name, _)| name == "dur")
+            .and_then(|(_, value)| parse_ttml_time(value));
+        let end_offset = match (begin, end, dur) {
+            (_, Some(end), _) => Some(end),
+            (Some(begin), None, Some(dur)) => Some(begin + dur),
+            (None, None, Some(dur)) => Some(dur),
+            _ => None,
+        };
+        cues.push(PayloadCue {
+            start_offset: begin,
+            end_offset,
+            text,
+        });
+    }
+    Some(cues)
+}
+
+struct TtmlParagraph {
+    /// Full tag name as written (may carry a namespace prefix).
+    name: String,
+    attrs: Vec<(String, String)>,
+    /// Byte offset just past the open tag's `>`.
+    tag_end: usize,
+    self_closing: bool,
+}
+
+/// Scan for the next `<p>`/`<prefix:p>` open tag. Returns
+/// `None` at the end of the document. Malformed markup ends
+/// the scan rather than guessing.
+fn find_ttml_paragraph(xml: &str) -> Option<TtmlParagraph> {
+    let bytes = xml.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let lt = xml[pos..].find('<')? + pos;
+        if xml[lt..].starts_with("<!--") {
+            pos = xml[lt + 4..].find("-->")? + lt + 7;
+            continue;
+        }
+        if xml[lt..].starts_with("<![CDATA[") {
+            pos = xml[lt + 9..].find("]]>")? + lt + 12;
+            continue;
+        }
+        let gt = find_tag_end(xml, lt)?;
+        let tag = &xml[lt + 1..gt];
+        pos = gt + 1;
+        if tag.starts_with('/') || tag.starts_with('?') || tag.starts_with('!') {
+            continue;
+        }
+        let self_closing = tag.trim_end().ends_with('/');
+        let tag = tag.trim_end().trim_end_matches('/');
+        let mut parts = tag.splitn(2, |c: char| c.is_whitespace());
+        let name = parts.next().unwrap_or("");
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if local != "p" {
+            continue;
+        }
+        let attrs = parse_xml_attrs(parts.next().unwrap_or(""));
+        return Some(TtmlParagraph {
+            name: name.to_string(),
+            attrs,
+            tag_end: gt + 1,
+            self_closing,
+        });
+    }
+    None
+}
+
+/// Byte offset of the `>` closing the tag that starts at
+/// `lt`, honouring quoted attribute values.
+fn find_tag_end(xml: &str, lt: usize) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, ch) in xml[lt..].char_indices() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '>') => return Some(lt + i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Length of the inner content up to the matching
+/// `</name>` close tag (nested same-name elements are not
+/// valid TTML, so the first close wins).
+fn find_ttml_close(xml: &str, name: &str) -> Option<usize> {
+    let close = format!("</{name}");
+    let at = xml.find(&close)?;
+    // The close must be a tag, not a longer name sharing the
+    // prefix (</para> does not close <p>).
+    let after = xml[at + close.len()..].chars().next()?;
+    if after != '>' && !after.is_whitespace() {
+        return None;
+    }
+    Some(at)
+}
+
+/// `name="value"` / `name='value'` attributes, names reduced
+/// to their local part, values entity-decoded.
+fn parse_xml_attrs(text: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else { break };
+        let name = rest[..eq].trim();
+        let local = name.rsplit(':').next().unwrap_or(name).to_string();
+        let after = rest[eq + 1..].trim_start();
+        let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            break;
+        };
+        let Some(end) = after[1..].find(quote) else {
+            break;
+        };
+        let value = decode_xml_entities(&after[1..1 + end]);
+        if !local.is_empty() {
+            attrs.push((local, value));
+        }
+        rest = after[1 + end + 1..].trim_start();
+    }
+    attrs
+}
+
+/// TTML time expression to seconds: clock form
+/// (`HH:MM:SS.mmm`, `MM:SS.mmm`) and offset form
+/// (`1.5s`, `500ms`, `2m`, `1h`). Frame/tick forms (`12f`,
+/// `30t`) need a frame rate this layer does not model and
+/// return `None` (the sample interval is used instead).
+fn parse_ttml_time(value: &str) -> Option<f64> {
+    let value = value.trim();
+    if value.is_empty() || value.starts_with('-') {
+        return None;
+    }
+    if value.contains(':') {
+        let mut total = 0.0f64;
+        let parts: Vec<&str> = value.split(':').collect();
+        if parts.len() > 3 {
+            return None;
+        }
+        for (i, part) in parts.iter().enumerate() {
+            let number: f64 = part.parse().ok()?;
+            if !number.is_finite() || number < 0.0 {
+                return None;
+            }
+            // Only the last (seconds) part may be fractional.
+            if i + 1 < parts.len() && part.contains('.') {
+                return None;
+            }
+            total = total * 60.0 + number;
+        }
+        return Some(total);
+    }
+    for (suffix, scale) in [("ms", 0.001), ("s", 1.0), ("m", 60.0), ("h", 3600.0)] {
+        if let Some(number) = value.strip_suffix(suffix) {
+            let number: f64 = number.parse().ok()?;
+            return (number.is_finite() && number >= 0.0).then_some(number * scale);
+        }
+    }
+    None
+}
+
+/// Text content of a TTML `<p>`: tags stripped, `<br/>` a
+/// line break, CDATA kept verbatim, entities decoded,
+/// whitespace runs collapsed per line.
+fn ttml_inner_text(inner: &str) -> String {
+    let mut raw = String::with_capacity(inner.len());
+    let mut rest = inner;
+    while let Some(lt) = rest.find('<') {
+        raw.push_str(&decode_xml_entities(&rest[..lt]));
+        let tail = &rest[lt..];
+        if let Some(cdata) = tail.strip_prefix("<![CDATA[") {
+            match cdata.find("]]>") {
+                Some(end) => {
+                    raw.push_str(&cdata[..end]);
+                    rest = &cdata[end + 3..];
+                }
+                None => {
+                    raw.push_str(cdata);
+                    rest = "";
+                }
+            }
+            continue;
+        }
+        if tail.starts_with("<!--") {
+            match tail.find("-->") {
+                Some(end) => rest = &tail[end + 3..],
+                None => rest = "",
+            }
+            continue;
+        }
+        let Some(gt) = find_tag_end(tail, 0) else {
+            break;
+        };
+        let tag = tail[1..gt].trim().trim_start_matches('/');
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if name.rsplit(':').next() == Some("br") {
+            raw.push('\n');
+        }
+        rest = &tail[gt + 1..];
+    }
+    raw.push_str(&decode_xml_entities(rest));
+    raw.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Decode the five predefined XML entities plus numeric
+/// character references; unknown entities are kept as-is.
+fn decode_xml_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let Some(semi) = tail.find(';').filter(|semi| *semi <= 12) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{00A0}'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|dec| dec.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod test_fixtures {
     //! Spec-built synthetic MP4/M4A files (no encoder
@@ -2575,6 +3976,120 @@ pub(crate) mod test_fixtures {
         body.extend_from_slice(&100_000u32.to_be_bytes()); // samples per chunk
         body.extend_from_slice(&1u32.to_be_bytes());
         full_bx(b"stsc", 0, 0, &body)
+    }
+
+    pub(crate) fn stsz_list(sizes: &[u32]) -> Vec<u8> {
+        let mut body = 0u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
+        for size in sizes {
+            body.extend_from_slice(&size.to_be_bytes());
+        }
+        full_bx(b"stsz", 0, 0, &body)
+    }
+
+    pub(crate) fn stsc_runs(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+        let mut body = (entries.len() as u32).to_be_bytes().to_vec();
+        for (first, per_chunk, description) in entries {
+            body.extend_from_slice(&first.to_be_bytes());
+            body.extend_from_slice(&per_chunk.to_be_bytes());
+            body.extend_from_slice(&description.to_be_bytes());
+        }
+        full_bx(b"stsc", 0, 0, &body)
+    }
+
+    pub(crate) fn stco_list(offsets: &[u32]) -> Vec<u8> {
+        let mut body = (offsets.len() as u32).to_be_bytes().to_vec();
+        for offset in offsets {
+            body.extend_from_slice(&offset.to_be_bytes());
+        }
+        full_bx(b"stco", 0, 0, &body)
+    }
+
+    pub(crate) fn co64_list(offsets: &[u64]) -> Vec<u8> {
+        let mut body = (offsets.len() as u32).to_be_bytes().to_vec();
+        for offset in offsets {
+            body.extend_from_slice(&offset.to_be_bytes());
+        }
+        full_bx(b"co64", 0, 0, &body)
+    }
+
+    pub(crate) fn ctts(entries: &[(u32, i32)], version: u8) -> Vec<u8> {
+        let mut body = (entries.len() as u32).to_be_bytes().to_vec();
+        for (count, offset) in entries {
+            body.extend_from_slice(&count.to_be_bytes());
+            body.extend_from_slice(&offset.to_be_bytes());
+        }
+        full_bx(b"ctts", version, 0, &body)
+    }
+
+    /// Edit list v0: (segment_duration movie ticks, media_time, rate).
+    pub(crate) fn elst(entries: &[(u32, i32, i16)]) -> Vec<u8> {
+        let mut body = (entries.len() as u32).to_be_bytes().to_vec();
+        for (duration, media_time, rate) in entries {
+            body.extend_from_slice(&duration.to_be_bytes());
+            body.extend_from_slice(&media_time.to_be_bytes());
+            body.extend_from_slice(&rate.to_be_bytes());
+            body.extend_from_slice(&0i16.to_be_bytes());
+        }
+        full_bx(b"elst", 0, 0, &body)
+    }
+
+    /// Length-prefixed tx3g/text sample payload.
+    pub(crate) fn tx3g_sample(text: &str) -> Vec<u8> {
+        let mut out = (text.len() as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(text.as_bytes());
+        out
+    }
+
+    /// Assemble ftyp + moov(one trak) + mdat, calling
+    /// `build_trak` with the mdat payload's file offset so
+    /// chunk offsets can point into it (two passes; box
+    /// lengths do not depend on the offset values).
+    pub(crate) fn assemble_with_mdat(
+        mdat_payload: &[u8],
+        build_trak: impl Fn(u32) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let build = |offset: u32| {
+            let mut ftyp_body = b"isom".to_vec();
+            ftyp_body.extend_from_slice(&512u32.to_be_bytes());
+            ftyp_body.extend_from_slice(b"isomiso2mp41");
+            let ftyp = bx(b"ftyp", &ftyp_body);
+            let moov = bx(b"moov", &[mvhd(1000, 10_000), build_trak(offset)].concat());
+            [ftyp, moov, bx(b"mdat", mdat_payload)].concat()
+        };
+        let first = build(0);
+        let offset = (first.len() - mdat_payload.len()) as u32;
+        build(offset)
+    }
+
+    /// One subtitle/text track (id 1) whose samples sit in a
+    /// single chunk in mdat, in order, with the given
+    /// (delta, payload) per sample.
+    pub(crate) fn subtitle_mp4(
+        entry: &[u8; 4],
+        handler: &[u8; 4],
+        timescale: u32,
+        samples: &[(u32, Vec<u8>)],
+    ) -> Vec<u8> {
+        let payload: Vec<u8> = samples.iter().flat_map(|(_, p)| p.clone()).collect();
+        let sizes: Vec<u32> = samples.iter().map(|(_, p)| p.len() as u32).collect();
+        let deltas: Vec<(u32, u32)> = samples.iter().map(|(d, _)| (1, *d)).collect();
+        let duration: u32 = samples.iter().map(|(d, _)| *d).sum();
+        let count = samples.len() as u32;
+        assemble_with_mdat(&payload, |offset| {
+            trak(
+                tkhd(1, duration * 1000 / timescale.max(1), 0, 0),
+                mdhd(timescale, duration, "eng"),
+                hdlr(handler, "Subtitles"),
+                vec![
+                    stsd(bx(entry, &[0u8; 40])),
+                    stts(&deltas),
+                    stsc_runs(&[(1, count, 1)]),
+                    stsz_list(&sizes),
+                    stco(offset),
+                ],
+            )
+        })
     }
 
     pub(crate) fn stsd(entry: Vec<u8>) -> Vec<u8> {
@@ -2818,11 +4333,24 @@ pub(crate) mod test_fixtures {
                 stco(mdat_payload_offset),
             ],
         );
+        // tx3g samples: cue, gap, cue, gap (2.5 s each),
+        // stored in mdat after the video/audio sample area.
+        let text_samples: Vec<Vec<u8>> = ["Hola", "", "Segundo\nlinea", ""]
+            .iter()
+            .map(|text| tx3g_sample(text))
+            .collect();
+        let text_sizes: Vec<u32> = text_samples.iter().map(|p| p.len() as u32).collect();
         let text_trak = trak(
             tkhd(3, 10_000, 0, 0),
             mdhd(1000, 10_000, "spa"),
             hdlr(b"text", "Spanish subtitles"),
-            vec![stsd(tx3g_entry()), stts(&[(4, 2500)]), stsz_const(8, 4)],
+            vec![
+                stsd(tx3g_entry()),
+                stts(&[(4, 2500)]),
+                stsc(),
+                stsz_list(&text_sizes),
+                stco(mdat_payload_offset + (240 * 16 + 431 * 16) as u32),
+            ],
         );
         // QuickTime chapter track: disabled text track the
         // video track references via tref/chap.
@@ -2850,13 +4378,19 @@ pub(crate) mod test_fixtures {
             ]
             .concat(),
         );
-        // Payload large enough for the indexed samples.
-        let mdat = bx(b"mdat", &vec![0u8; 240 * 16 + 431 * 16]);
+        // Payload large enough for the indexed samples, with
+        // the tx3g cue samples after the video/audio area.
+        let mut payload = vec![0u8; 240 * 16 + 431 * 16];
+        for sample in &text_samples {
+            payload.extend_from_slice(sample);
+        }
+        let payload_len = payload.len();
+        let mdat = bx(b"mdat", &payload);
         let file = [ftyp.clone(), moov, mdat].concat();
         if mdat_payload_offset == 0 {
             // Second pass with the real mdat payload offset
             // (box lengths are unchanged by the stco values).
-            let offset = (file.len() - (240 * 16 + 431 * 16)) as u32;
+            let offset = (file.len() - payload_len) as u32;
             return build_sample_mp4(offset);
         }
         file
@@ -3251,5 +4785,579 @@ mod tests {
         assert!(looks_like_isobmff(&sample_mp4()));
         assert!(!looks_like_isobmff(b"ID3 not mp4"));
         assert!(!looks_like_isobmff(&[]));
+    }
+
+    // --------------------------------------------------------------
+    // Subtitle cue extraction
+    // --------------------------------------------------------------
+
+    fn cue_texts(extraction: &Mp4SubtitleExtraction) -> Vec<(f64, Option<f64>, &str)> {
+        extraction.tracks[0]
+            .cues
+            .iter()
+            .map(|c| (c.start_secs, c.end_secs, c.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn ffmpeg_mov_text_fixture_cues_extract() {
+        // Generated on the VM with ffmpeg (libx264 64x48 +
+        // mov_text from an SRT, language spa, faststart);
+        // ffprobe reports tx3g, time_base 1/1000000, 7 frames
+        // (3 cues + empty gap samples), and ffmpeg round-trips
+        // it back to the same SRT timings/text.
+        let data = include_bytes!("../tests/fixtures/subs-movtext-ffmpeg.mp4");
+        let info = parse_mp4(data).unwrap();
+        let subs: Vec<_> = info.subtitle_tracks().collect();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].sample_entry, "tx3g");
+        assert_eq!(subs[0].language, "spa");
+        assert_eq!(subs[0].sample_count, 7);
+
+        let extraction = extract_subtitle_cues(data).unwrap();
+        assert_eq!(extraction.tracks.len(), 1);
+        assert!(extraction.skipped_tracks.is_empty());
+        assert_eq!(extraction.dropped_cues, 0, "{:?}", extraction.warnings);
+        assert!(!extraction.truncated);
+        // ffmpeg converted the SRT <i> markup into tx3g styl
+        // modifier atoms, which are stripped, not rendered.
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![
+                (0.5, Some(2.0), "Hello harbor"),
+                (3.0, Some(4.5), "Second line\ntwo rows"),
+                (5.0, Some(6.25), "Third cue"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ffmpeg_stpp_fixture_cues_extract() {
+        // Generated on the VM with ffmpeg (-c:s ttml): one
+        // stpp sample holding a whole TTML document whose
+        // <p> begin/end carry the cue timing.
+        let data = include_bytes!("../tests/fixtures/subs-stpp-ffmpeg.mp4");
+        let info = parse_mp4(data).unwrap();
+        assert_eq!(info.subtitle_tracks().next().unwrap().sample_entry, "stpp");
+        let extraction = extract_subtitle_cues(data).unwrap();
+        assert_eq!(extraction.dropped_cues, 0, "{:?}", extraction.warnings);
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![
+                (0.5, Some(2.0), "Hello harbor"),
+                (3.0, Some(4.5), "Second line\ntwo rows"),
+                (5.0, Some(6.25), "Third cue"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tx3g_styling_utf16_gaps_and_bad_samples() {
+        // Styled sample: text + styl modifier box (stripped).
+        let mut styled = tx3g_sample("Styled");
+        styled.extend_from_slice(&bx(b"styl", &[0u8; 12]));
+        // UTF-16BE with BOM.
+        let mut utf16 = Vec::new();
+        let text16: Vec<u8> = "Héllo"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        utf16.extend_from_slice(&((text16.len() + 2) as u16).to_be_bytes());
+        utf16.extend_from_slice(&[0xFE, 0xFF]);
+        utf16.extend_from_slice(&text16);
+        // Malformed modifier tail: text kept, warning recorded.
+        let mut bad_tail = tx3g_sample("Kept");
+        bad_tail.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+        // Invalid UTF-8 text: dropped.
+        let invalid = vec![0u8, 2, 0xC3, 0x28];
+        // Length prefix claiming past the sample: dropped.
+        let bad_len = vec![0u8, 100, b'x'];
+        let data = subtitle_mp4(
+            b"tx3g",
+            b"sbtl",
+            1000,
+            &[
+                (1000, styled),
+                (1000, tx3g_sample("")), // gap
+                (1000, utf16),
+                (1000, bad_tail),
+                (1000, invalid),
+                (1000, bad_len),
+                (0, tx3g_sample("Instant")), // zero delta: end unknown
+            ],
+        );
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![
+                (0.0, Some(1.0), "Styled"),
+                (2.0, Some(3.0), "Héllo"),
+                (3.0, Some(4.0), "Kept"),
+                (6.0, None, "Instant"),
+            ]
+        );
+        assert_eq!(extraction.dropped_cues, 2);
+        assert!(
+            extraction
+                .warnings
+                .iter()
+                .any(|w| w.contains("malformed modifier")),
+            "{:?}",
+            extraction.warnings
+        );
+        assert!(
+            extraction
+                .warnings
+                .iter()
+                .any(|w| w.contains("not valid UTF-8")),
+            "{:?}",
+            extraction.warnings
+        );
+    }
+
+    /// Build a one-subtitle-track file with caller-supplied
+    /// stbl children (given the mdat payload offset).
+    fn subtitle_file(payload: &[u8], stbl: impl Fn(u32) -> Vec<Vec<u8>>) -> Vec<u8> {
+        assemble_with_mdat(payload, |offset| {
+            trak(
+                tkhd(1, 10_000, 0, 0),
+                mdhd(1000, 10_000, "eng"),
+                hdlr(b"sbtl", "Subtitles"),
+                stbl(offset),
+            )
+        })
+    }
+
+    #[test]
+    fn chunk_mapping_co64_stsc_stz2_ctts() {
+        // Three samples in two chunks (2 + 1) via co64, sizes
+        // in stz2 (8-bit fields), first sample shifted +0.5 s
+        // by a version-1 ctts.
+        let samples = [tx3g_sample("One"), tx3g_sample("Two"), tx3g_sample("Three")];
+        let payload: Vec<u8> = samples.concat();
+        let sizes: Vec<u8> = samples.iter().map(|p| p.len() as u8).collect();
+        let chunk2 = (samples[0].len() + samples[1].len()) as u64;
+        let data = subtitle_file(&payload, |offset| {
+            let mut stz2_body = vec![0u8, 0, 0, 8];
+            stz2_body.extend_from_slice(&3u32.to_be_bytes());
+            stz2_body.extend_from_slice(&sizes);
+            vec![
+                stsd(tx3g_entry()),
+                stts(&[(3, 1000)]),
+                ctts(&[(1, 500), (2, 0)], 1),
+                stsc_runs(&[(1, 2, 1), (2, 1, 1)]),
+                full_bx(b"stz2", 0, 0, &stz2_body),
+                co64_list(&[offset as u64, offset as u64 + chunk2]),
+            ]
+        });
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![
+                (0.5, Some(1.5), "One"),
+                (1.0, Some(2.0), "Two"),
+                (2.0, Some(3.0), "Three"),
+            ]
+        );
+    }
+
+    #[test]
+    fn edit_list_mapping_shifts_clips_repeats_and_scales() {
+        let samples: Vec<(u32, Vec<u8>)> = ["A", "B", "C", "D"]
+            .iter()
+            .map(|t| (1000, tx3g_sample(t)))
+            .collect();
+        let payload: Vec<u8> = samples.iter().flat_map(|(_, p)| p.clone()).collect();
+        let sizes: Vec<u32> = samples.iter().map(|(_, p)| p.len() as u32).collect();
+        let build = |edits: Vec<u8>| {
+            assemble_with_mdat(&payload, |offset| {
+                trak_extra(
+                    tkhd(1, 10_000, 0, 0),
+                    mdhd(1000, 4000, "eng"),
+                    hdlr(b"sbtl", "Subtitles"),
+                    vec![
+                        stsd(tx3g_entry()),
+                        stts(&[(4, 1000)]),
+                        stsc_runs(&[(1, 4, 1)]),
+                        stsz_list(&sizes),
+                        stco(offset),
+                    ],
+                    vec![bx(b"edts", &edits)],
+                )
+            })
+        };
+        // Empty edit 0.5 s, then media 1-3 s (B, C), then a
+        // repeat of media 0-1 s (A). D is edited out.
+        let data = build(elst(&[(500, -1, 0), (2000, 1000, 1), (1000, 0, 1)]));
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![
+                (0.5, Some(1.5), "B"),
+                (1.5, Some(2.5), "C"),
+                (2.5, Some(3.5), "A"),
+            ]
+        );
+        // Rate 2: one presentation second covers A and B.
+        let data = build(elst(&[(1000, 0, 2)]));
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![(0.0, Some(0.5), "A"), (0.5, Some(1.0), "B")]
+        );
+        // Dwell (rate 0): not modelled, warned, no cues.
+        let data = build(elst(&[(1000, 0, 0)]));
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert!(extraction.tracks[0].cues.is_empty());
+        assert!(
+            extraction.warnings.iter().any(|w| w.contains("dwell")),
+            "{:?}",
+            extraction.warnings
+        );
+    }
+
+    #[test]
+    fn wvtt_and_stpp_samples_extract() {
+        let vttc = |payl: &str| {
+            bx(
+                b"vttc",
+                &[
+                    bx(b"iden", b"cue-1"),
+                    bx(b"sttg", b"align:start"),
+                    bx(b"payl", payl.as_bytes()),
+                ]
+                .concat(),
+            )
+        };
+        let malformed = {
+            let mut sample = 0xFFFF_FFFFu32.to_be_bytes().to_vec();
+            sample.extend_from_slice(b"vttc");
+            sample
+        };
+        let data = subtitle_mp4(
+            b"wvtt",
+            b"sbtl",
+            1000,
+            &[
+                (2000, vttc("Hello <i>wvtt</i>")),
+                (1000, bx(b"vtte", &[])),
+                (2000, vttc("Second\nrow")),
+                (1000, malformed),
+            ],
+        );
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![
+                (0.0, Some(2.0), "Hello <i>wvtt</i>"),
+                (3.0, Some(5.0), "Second\nrow"),
+            ]
+        );
+        assert_eq!(extraction.dropped_cues, 1);
+
+        // stpp: one TTML document sample with timed <p>s
+        // (clock form, offset+dur, untimed) plus a namespaced
+        // paragraph, span/br markup and entities.
+        let ttml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tt=\"http://www.w3.org/ns/ttml\">\
+            <body><div>\
+            <p begin=\"00:00:00.500\" end=\"00:00:02.000\">Hello &amp; <span>harbor</span></p>\
+            <tt:p begin=\"3s\" dur=\"1500ms\">Second<br/>two rows</tt:p>\
+            <p>Untimed &lt;cue&gt;</p>\
+            <p begin=\"8s\" end=\"9s\">   </p>\
+            </div></body></tt>";
+        let data = subtitle_mp4(
+            b"stpp",
+            b"sbtl",
+            1000,
+            &[(10_000, ttml.as_bytes().to_vec())],
+        );
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![
+                (0.0, Some(10.0), "Untimed <cue>"),
+                (0.5, Some(2.0), "Hello & harbor"),
+                (3.0, Some(4.5), "Second\ntwo rows"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsupported_fragmented_duplicate_and_zero_timescale_skip() {
+        for (entry, needle) in [
+            (b"clcp" as &[u8; 4], "CEA-608"),
+            (b"sbtl", "generic"),
+            (b"subt", "generic"),
+        ] {
+            let data = subtitle_mp4(entry, b"sbtl", 1000, &[(1000, tx3g_sample("X"))]);
+            let extraction = extract_subtitle_cues(&data).unwrap();
+            assert!(extraction.tracks.is_empty(), "{entry:?}");
+            assert_eq!(extraction.skipped_tracks.len(), 1);
+            assert!(
+                extraction.skipped_tracks[0].reason.contains(needle),
+                "{}",
+                extraction.skipped_tracks[0].reason
+            );
+        }
+        // Fragmented (mvex present) with an empty sample table.
+        let fragmented = {
+            let trak = trak(
+                tkhd(1, 10_000, 0, 0),
+                mdhd(1000, 10_000, "eng"),
+                hdlr(b"sbtl", "Subtitles"),
+                vec![stsd(tx3g_entry()), stts(&[]), stsz_list(&[])],
+            );
+            let moov = bx(
+                b"moov",
+                &[mvhd(1000, 10_000), trak, bx(b"mvex", &[])].concat(),
+            );
+            let mut ftyp_body = b"isom".to_vec();
+            ftyp_body.extend_from_slice(&512u32.to_be_bytes());
+            ftyp_body.extend_from_slice(b"isomiso6");
+            [bx(b"ftyp", &ftyp_body), moov].concat()
+        };
+        let extraction = extract_subtitle_cues(&fragmented).unwrap();
+        assert!(extraction.tracks.is_empty());
+        assert!(
+            extraction.skipped_tracks[0].reason.contains("fragmented"),
+            "{}",
+            extraction.skipped_tracks[0].reason
+        );
+        // Zero timescale.
+        let data = subtitle_mp4(b"tx3g", b"sbtl", 0, &[(1000, tx3g_sample("X"))]);
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert!(extraction.tracks.is_empty());
+        assert!(
+            extraction.skipped_tracks[0].reason.contains("timescale"),
+            "{}",
+            extraction.skipped_tracks[0].reason
+        );
+        // Duplicate track id: first extracts, second skips.
+        let payload = tx3g_sample("One");
+        let sizes = vec![payload.len() as u32];
+        let data = assemble_with_mdat(&payload, |offset| {
+            let make = || {
+                trak(
+                    tkhd(1, 1000, 0, 0),
+                    mdhd(1000, 1000, "eng"),
+                    hdlr(b"sbtl", "Subtitles"),
+                    vec![
+                        stsd(tx3g_entry()),
+                        stts(&[(1, 1000)]),
+                        stsc_runs(&[(1, 1, 1)]),
+                        stsz_list(&sizes),
+                        stco(offset),
+                    ],
+                )
+            };
+            [make(), make()].concat()
+        });
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(extraction.tracks.len(), 1);
+        assert_eq!(extraction.skipped_tracks.len(), 1);
+        assert!(
+            extraction.skipped_tracks[0].reason.contains("duplicate"),
+            "{}",
+            extraction.skipped_tracks[0].reason
+        );
+        // Chapter tracks are neither extracted nor skipped.
+        let extraction = extract_subtitle_cues(&sample_mp4()).unwrap();
+        assert_eq!(extraction.tracks.len(), 1);
+        assert_eq!(extraction.tracks[0].track_id, 3);
+        assert!(extraction.skipped_tracks.is_empty());
+    }
+
+    #[test]
+    fn corrupt_sample_tables_are_named() {
+        let payload = [tx3g_sample("One"), tx3g_sample("Two")].concat();
+        let sizes = vec![5u32, 5];
+        let valid = |offset: u32| {
+            vec![
+                stsd(tx3g_entry()),
+                stts(&[(2, 1000)]),
+                stsc_runs(&[(1, 2, 1)]),
+                stsz_list(&sizes),
+                stco(offset),
+            ]
+        };
+        let expect = |data: &[u8], needle: &str| match extract_subtitle_cues(data) {
+            Err(Mp4Error::Invalid(m)) => assert!(m.contains(needle), "want {needle}: {m}"),
+            other => panic!("expected {needle} error, got {other:?}"),
+        };
+        // Sanity: the valid layout extracts.
+        assert_eq!(
+            extract_subtitle_cues(&subtitle_file(&payload, valid))
+                .unwrap()
+                .total_cues(),
+            2
+        );
+        // stts / ctts totals disagree with stsz.
+        expect(
+            &subtitle_file(&payload, |o| {
+                let mut c = valid(o);
+                c[1] = stts(&[(1, 1000)]);
+                c
+            }),
+            "stts",
+        );
+        expect(
+            &subtitle_file(&payload, |o| {
+                let mut c = valid(o);
+                c.push(ctts(&[(1, 0)], 0));
+                c
+            }),
+            "ctts",
+        );
+        // Missing tables.
+        for (drop_idx, needle) in [(1usize, "stts"), (2, "stsc"), (4, "stco")] {
+            expect(
+                &subtitle_file(&payload, |o| {
+                    let mut c = valid(o);
+                    c.remove(drop_idx);
+                    c
+                }),
+                needle,
+            );
+        }
+        // Duplicate tables, incl. stco + co64 together.
+        expect(
+            &subtitle_file(&payload, |o| {
+                let mut c = valid(o);
+                c.push(stts(&[(2, 1000)]));
+                c
+            }),
+            "stts: duplicate",
+        );
+        expect(
+            &subtitle_file(&payload, |o| {
+                let mut c = valid(o);
+                c.push(co64_list(&[o as u64]));
+                c
+            }),
+            "stco/co64: duplicate",
+        );
+        // Bad stsc runs.
+        for (runs, needle) in [
+            (vec![(2, 2, 1)], "stsc"),
+            (vec![(1, 0, 1)], "zero samples per chunk"),
+            (vec![(1, 2, 0)], "sample description 0"),
+            (vec![(1, 2, 2)], "sample description 2"),
+            (vec![(1, 1, 1), (1, 1, 1)], "must increase"),
+            (vec![(1, 2, 1), (3, 1, 1)], "stsc: entry starts at chunk 3"),
+            (vec![(1, 1, 1)], "chunks hold 1 samples"),
+        ] {
+            expect(
+                &subtitle_file(&payload, |o| {
+                    let mut c = valid(o);
+                    c[2] = stsc_runs(&runs);
+                    c
+                }),
+                needle,
+            );
+        }
+        // Trailing empty chunk.
+        expect(
+            &subtitle_file(&payload, |o| {
+                let mut c = valid(o);
+                c[4] = stco_list(&[o, o + 5]);
+                c
+            }),
+            "trailing chunks",
+        );
+        // Unsupported table version.
+        expect(
+            &subtitle_file(&payload, |o| {
+                let mut c = valid(o);
+                let mut body = 1u32.to_be_bytes().to_vec();
+                body.extend_from_slice(&2u32.to_be_bytes());
+                body.extend_from_slice(&1000u32.to_be_bytes());
+                c[1] = full_bx(b"stts", 1, 0, &body);
+                c
+            }),
+            "stts: unsupported version 1",
+        );
+        // Sample count over the extraction cap.
+        expect(
+            &subtitle_file(&payload, |o| {
+                let mut c = valid(o);
+                c[3] = stsz_const(5, 2_000_000);
+                c
+            }),
+            "stsz: 2000000 subtitle samples",
+        );
+        // Edit list with media_time below -1.
+        let data = assemble_with_mdat(&payload, |offset| {
+            trak_extra(
+                tkhd(1, 10_000, 0, 0),
+                mdhd(1000, 2000, "eng"),
+                hdlr(b"sbtl", "Subtitles"),
+                valid(offset),
+                vec![bx(b"edts", &elst(&[(1000, -2, 1)]))],
+            )
+        });
+        expect(&data, "elst: entry 0 media_time -2");
+    }
+
+    #[test]
+    fn truncated_sample_bytes_flagged_not_fatal() {
+        let data = subtitle_mp4(
+            b"tx3g",
+            b"sbtl",
+            1000,
+            &[
+                (1000, tx3g_sample("One")),
+                (1000, tx3g_sample("Two")),
+                (1000, tx3g_sample("Three")),
+            ],
+        );
+        // Cut inside the last sample (moov precedes mdat).
+        let cut = &data[..data.len() - 3];
+        let extraction = extract_subtitle_cues(cut).unwrap();
+        assert!(extraction.truncated);
+        assert_eq!(extraction.dropped_cues, 1);
+        assert_eq!(
+            cue_texts(&extraction),
+            vec![(0.0, Some(1.0), "One"), (1.0, Some(2.0), "Two")]
+        );
+        // A chunk offset far past EOF behaves the same way:
+        // flagged and dropped, never read as other bytes.
+        let payload = tx3g_sample("One");
+        let data = subtitle_file(&payload, |_| {
+            vec![
+                stsd(tx3g_entry()),
+                stts(&[(1, 1000)]),
+                stsc_runs(&[(1, 1, 1)]),
+                stsz_list(&[5]),
+                stco(0xFFFF_FFF0),
+            ]
+        });
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert!(extraction.truncated);
+        assert_eq!(extraction.dropped_cues, 1);
+        assert!(extraction.tracks[0].cues.is_empty());
+    }
+
+    #[test]
+    fn extraction_never_panics_on_mutated_fixture() {
+        let good = include_bytes!("../tests/fixtures/subs-movtext-ffmpeg.mp4");
+        for cut in 0..good.len() {
+            let _ = extract_subtitle_cues(&good[..cut]);
+        }
+        let mut state = 0x9E37_79B9u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..2000 {
+            let mut mutated = good.to_vec();
+            for _ in 0..4 {
+                let at = (next() as usize) % mutated.len();
+                mutated[at] = next() as u8;
+            }
+            let _ = extract_subtitle_cues(&mutated);
+        }
     }
 }

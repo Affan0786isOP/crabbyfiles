@@ -152,8 +152,8 @@ nothing here claims real-Windows/Mac proof.
   fixtures and an independent Python parse (signature/start/
   header CRCs, raw-deflate payload). No external 7z/libarchive
   binary exists on the build VM, so third-party-reader interop
-  is not yet proven. No timestamps are written (the create
-  model carries none).
+  is not yet proven. (Timestamps landed in the create-model
+  round below.)
 - Explorer: Unix permissions editing completed end to end. The
   Properties rwx/setuid/setgid/sticky checkboxes already existed;
   they now sit on a core permissions API (validated 0000-7777,
@@ -196,38 +196,152 @@ nothing here claims real-Windows/Mac proof.
   merge; the agent undo call site was not updated), which was
   failing `cargo check -p crabby-agent` before this round.
 
+- Archive: GUI password prompt end to end (masked modal,
+  wrong-password retry with attempt count, cancel with honest
+  per-action status) wired into header-encrypted 7z open,
+  encrypted-entry preview/extract, and integrity test; password
+  used once, scrubbed, never retained/logged/persisted, so the
+  next encrypted operation prompts again. One password per
+  operation; headless Light/Dark/Glass shots in
+  `screenshots/apps/archive/archive-password*.png`.
+- Calendar: VALARM `REPEAT`/`DURATION` modelled (RFC 5545):
+  initial + repeat firings for relative, absolute, and
+  recurring alarms, ICS round-trip incl. `REPEAT:0`, invalid
+  combos warn and fire once, caps 1000 repeats / 10 leap-year
+  interval, persistence lossless, Upcoming Reminders lists
+  each firing. GUI new/edit form now creates, edits, and
+  clears the schedule (Repeat count row: typed or stepped,
+  blank = off/clear, `0` kept for ICS round-trip; Repeat
+  every row: typed amount + seconds/minutes/hours/days/weeks
+  unit, imported intervals decomposed losslessly), with live
+  hint/validation against the same caps (1000 repeats,
+  10 leap-year interval) and save refused on an invalid
+  schedule; persistence + ICS export round-trip tested.
+  Limits: only the form's one relative reminder is editable
+  this way — an absolute reminder's repeat schedule is still
+  preserved untouched, not GUI-editable.
+- Browser: border-radius clip shaping: shorthand/longhands
+  incl. logical, slash elliptical radii, percentages, spec
+  corner-overlap scaling, rounded background/border ring, and
+  rounded overflow clips (hidden/auto/scroll/clip, one-axis,
+  nested, inline-block, root-propagated hidden, replaced/
+  control content) with 1px AA in the render painter. Limits:
+  GPU recording mode degrades rounded clip to rect scissor,
+  max 4 rounded clip shapes, plain inline backgrounds still
+  unpainted (pre-existing).
+- Media: MP4/M4A ISOBMFF probe demux (brands, mvhd/trak/
+  stsd codec entries incl. esds-resolved AAC type/rate/
+  channels, avc1/hvc1, alac/fLaC/dOps, text tracks, ilst
+  metadata + cover, chpl chapters, faststart/fragmented
+  detection, seek-walk path probe for moov-at-end, corrupt
+  boxes refused by name, fuzz-tested no-panic). Wired into
+  library/track/video probing; AAC/ALAC/video decoding stays
+  an honest named stub. Cross-checked against ffmpeg/ffprobe
+  files on the VM.
+- Browser: zlib preset dictionaries (RFC 1950 FDICT) in the
+  browser's own inflate (`crates/crabby-browser/src/gzip.rs`).
+  The FDICT flag and 4-byte DICTID are parsed
+  (`zlib_preset_dictionary_id` lets a caller look a dictionary
+  up by ID), `unzlib_with_dictionary` verifies the supplied
+  dictionary's Adler-32 against the DICTID before decoding and
+  seeds the sliding window with its last 32 KiB (history, not
+  output: it does not count against the output cap), and
+  `inflate_with_dictionary` does the same for raw DEFLATE.
+  Absent or mismatched dictionaries are honest errors naming
+  the required DICTID, and the `deflate` content-encoding path
+  (`decode_content_encoding_with_dictionary`) reports them
+  as-is instead of masking them behind the raw-DEFLATE
+  fallback. CINFO over 7 is now refused; a smaller declared
+  window does not shrink the history. Fixtures are Python
+  zlib `zdict` streams (back-references into the dictionary,
+  stored-block FDICT, small-window CINFO=1, a 48 KiB dictionary
+  whose DICTID covers the whole dictionary while only its
+  tail seeds the window, raw DEFLATE with dictionary) plus a
+  spec-built empty-dictionary FDICT stream. Limits: the HTTP
+  fetch path has no dictionary source — nothing negotiates a
+  shared dictionary, so an FDICT response body still fails
+  there, now naming the DICTID it needs; the render crate's
+  PNG/PDF inflate still refuses preset dictionaries (those
+  formats carry no dictionary to supply). No UI surface
+  changed, so no new screenshots.
+- Media: MP4/M4A embedded subtitle cue extraction from the
+  sample tables (`stts`/`ctts` timing, `stsz`/`stz2` sizes,
+  `stsc` chunk mapping, `stco`/`co64` offsets, `elst` edit
+  mapping incl. empty edits/clipping/repeats/rate scaling).
+  `tx3g` (mov_text; length prefix + `styl`-style modifier
+  atoms stripped, UTF-8/UTF-16-BOM), QuickTime `text`,
+  `wvtt` (`vttc`/`payl`, `vtte` gaps) and `stpp` (TTML `<p>`
+  text, `begin`/`end`/`dur` as sample offsets, entities/
+  `<br/>` handled) extract into the same cue sheet/overlay
+  surface as Matroska cues; subtitle menu labels and
+  `--probe` report extracted vs not-extracted honestly.
+  Corrupt sample tables are refused by name (count
+  mismatches, missing/duplicate tables, bad `stsc` runs),
+  samples past EOF are dropped + flagged truncated, and
+  extraction is fuzz-tested no-panic. Cross-checked against
+  an ffmpeg-generated mov_text MP4 pinned as a fixture
+  (exact cue times/text vs ffprobe + SRT round-trip).
+  Limits: fragmented MP4 (`moof`) subtitle samples and
+  `clcp` CEA-608/708 captions are named skips, generic
+  `sbtl`/`subt` entries are not guessed, tx3g/TTML styling
+  is stripped not rendered, TTML ancestor timing is not
+  applied, and legacy MacRoman QuickTime text is dropped.
+
+- Archive: create-model timestamps end to end. `CreateItem`
+  carries `modified_unix` (whole Unix seconds, pre-1970 kept
+  negative), filled from the source file/directory by the queue
+  expansion the Archive GUI and agent `create_archive` share;
+  Explorer compress supplies it for ZIP/TAR.GZ/7Z alike (TAR.GZ
+  already did). Writers: ZIP DOS date/time (clamped to
+  1980..2107, 2-second floor) plus an Info-ZIP extended
+  timestamp extra field (0x5455, both headers) when the time
+  fits signed 32-bit seconds, so odd seconds and pre-1980 times
+  survive exactly and the reader prefers UT over DOS; TAR/
+  TAR.GZ mtime field (pax record beyond the octal range, so
+  negative/far-future times survive); 7z FilesInfo MTime
+  property with a defined-bitset (unknown/pre-1601 entries stay
+  undefined, no fabricated epoch). Unknown times: ZIP writes
+  the DOS epoch, TAR mtime 0, 7z no MTime. Deterministic
+  fixed-instant round-trip tests per format (dir/file/empty,
+  odd second, 1960, year 2112 clamp, unknown), queue/agent/
+  Explorer paths tested with set mtimes, and written ZIP/TAR
+  cross-read by Python `zipfile`/`tarfile` on the VM. Limits:
+  whole seconds only (no sub-second), extraction does not yet
+  restore mtimes to disk, the gzip wrapper header mtime stays
+  0, and no third-party 7z reader exists on the VM to verify
+  the MTime property externally.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC/ALAC (MP4/M4A),
-   video frame decoding, WASAPI/CoreAudio output backends.
-   Largest honest-stub surface in the suite.
+   video frame decoding, WASAPI/CoreAudio output backends;
+   plus fragmented-MP4 subtitle samples and CEA-608/708
+   (`clcp`) caption decoding. Largest honest-stub surface
+   in the suite.
 2. Archive: compressed RAR extraction, an LZMA encoder
    so 7z output can use the format's native coder, third-party
    7z interop verification (including a real 7-Zip/py7zr-written
    AES-encrypted archive and header-encrypted archive, and a
-   third-party reader opening Crabby-written 7z), a GUI password
-   prompt for the model password APIs, and create-model
-   timestamps. RAR writing stays unoffered (proprietary format).
+   third-party reader opening Crabby-written 7z). RAR writing
+   stays unoffered (proprietary format).
 3. PDF: real-document fidelity beyond synthetic fixtures
    (object-stream/xref-stream support landed and its fixture
    is poppler/Ghostscript-validated; a corpus of
    producer-generated compressed/encrypted/linearized files
    and third-party-reader checks of Crabby-written updates
    are still owed).
-4. Browser: border-radius clip shaping, zlib preset
-   dictionaries.
-5. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
+4. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
    editing.
-6. Task Manager: Windows suspend/resume and set-priority
+5. Task Manager: Windows suspend/resume and set-priority
    machinery, network/disk I/O counters on unsupported
    platforms.
-7. Paint: IME composition.
-8. Screenshot thin spots (2026-12-16 counts): Notes 12,
+6. Paint: IME composition.
+7. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
-   coverage as those apps deepen. (Archive 19, Paint 18,
-   Explorer properties 10 after this round; gallery 946 PNGs,
+   coverage as those apps deepen. (Archive 25, Paint 18,
+   Explorer properties 10 after this round; gallery 964 PNGs,
    index recounted.)
-9. Real-hardware verification debt across all apps: Windows
+8. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
     a third-party 7z reader opening Crabby-written archives.
     CI (Linux/Windows/macOS/Nix) is the current ceiling.

@@ -14,8 +14,12 @@
 //! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, Copy or
 //!   Deflate coder — core has no LZMA encoder yet, so 7z output is
 //!   never claimed to be LZMA; empty files/dirs via the format's
-//!   empty-stream bits, per-file CRCs, no timestamps because the
-//!   create model carries none). RAR writing is not offered: the
+//!   empty-stream bits, per-file CRCs). Create items carry the
+//!   source modification time (`modified_unix`, filled from disk
+//!   by the queue expansion the GUI and agent share) into every
+//!   writer: ZIP DOS date/time plus an Info-ZIP UT extra field,
+//!   TAR/TAR.GZ mtime (pax when out of octal range), and the 7z
+//!   MTime property. RAR writing is not offered: the
 //!   format is proprietary and its compression is unpublished.
 //! - Compression levels map onto the one deflate encoder core has:
 //!   `Store` stores, every other level deflates (and stores when
@@ -44,9 +48,10 @@
 //!   only.
 //!   ZIP detection reads the central
 //!   directory general-purpose flag bit 0 (core's `ZipEntry` drops
-//!   flags and timestamps, so this crate parses those central-
-//!   directory fields itself — including the DOS date/time, so
-//!   ZIP entries carry `modified_unix` like TAR/7z/RAR entries);
+//!   flags, so this crate parses that central-directory field
+//!   itself; ZIP timestamps come from core's `ZipEntry`
+//!   (UT extra field preferred over DOS date/time), so ZIP
+//!   entries carry `modified_unix` like TAR/7z/RAR entries);
 //!   RAR5 uses
 //!   core's encryption-extra-record flag; 7z listing now carries
 //!   the real coder chain (LZMA2, Delta+LZMA, AES-256+...), exact
@@ -186,13 +191,12 @@ fn zip_method_label(method: u16) -> String {
     }
 }
 
-/// Per-entry central-directory fields core's `ZipEntry` drops:
-/// general-purpose flags (bit 0 = encrypted) and the DOS
-/// modification date/time. `None` if the directory cannot be
-/// walked (caller then reports `Encryption::Unknown`).
+/// Per-entry central-directory field core's `ZipEntry` drops:
+/// general-purpose flags (bit 0 = encrypted). `None` if the
+/// directory cannot be walked (caller then reports
+/// `Encryption::Unknown`).
 struct ZipEntryMeta {
     flags: u16,
-    modified_unix: Option<i64>,
 }
 
 fn zip_entry_meta(data: &[u8]) -> Option<Vec<ZipEntryMeta>> {
@@ -233,62 +237,13 @@ fn zip_entry_meta(data: &[u8]) -> Option<Vec<ZipEntryMeta>> {
             data.get(pos + o..pos + o + 2)
                 .map(|s| u16::from_le_bytes([s[0], s[1]]))
         };
-        meta.push(ZipEntryMeta {
-            flags: u16at(8)?,
-            modified_unix: dos_datetime_to_unix(u16at(12)?, u16at(14)?),
-        });
+        meta.push(ZipEntryMeta { flags: u16at(8)? });
         let name = u16at(28)? as usize;
         let extra = u16at(30)? as usize;
         let comment = u16at(32)? as usize;
         pos += 46 + name + extra + comment;
     }
     Some(meta)
-}
-
-/// ZIP DOS date/time -> Unix seconds. DOS times carry no
-/// timezone; they are interpreted as UTC (the same naive
-/// convention most archive tools display), with 2-second
-/// granularity and a 1980 epoch. Invalid fields (zeroed dates
-/// from some producers, month 13, Feb 30, ...) yield `None`
-/// instead of a fabricated timestamp.
-fn dos_datetime_to_unix(time: u16, date: u16) -> Option<i64> {
-    let year = 1980 + ((date >> 9) & 0x7f) as i64;
-    let month = ((date >> 5) & 0x0f) as u32;
-    let day = (date & 0x1f) as u32;
-    let hour = ((time >> 11) & 0x1f) as i64;
-    let minute = ((time >> 5) & 0x3f) as i64;
-    let second = ((time & 0x1f) as i64) * 2;
-    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days_in_month = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ][(month - 1) as usize];
-    if day == 0 || day > days_in_month {
-        return None;
-    }
-    // Days from civil date (Howard Hinnant's algorithm), relative
-    // to 1970-01-01.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = ((month + 9) % 12) as i64;
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    Some(days * 86400 + hour * 3600 + minute * 60 + second)
 }
 
 /// An opened archive: bytes retained so entries can be read/tested/
@@ -1012,10 +967,7 @@ fn build_entries(
                         size: e.uncompressed_size,
                         packed_size: Some(e.compressed_size),
                         is_dir: e.is_dir,
-                        modified_unix: meta
-                            .as_ref()
-                            .and_then(|m| m.get(index))
-                            .and_then(|m| m.modified_unix),
+                        modified_unix: e.modified_unix,
                         method: zip_method_label(e.method),
                         encryption,
                         is_link: unix_mode & 0o170000 == 0o120000,
@@ -1260,6 +1212,22 @@ pub struct CreateItem {
     pub archive_name: String,
     pub data: Vec<u8>,
     pub is_dir: bool,
+    /// Source modification time, Unix seconds (whole seconds;
+    /// sub-second precision is not carried). `None` when unknown
+    /// (in-memory/sample items): ZIP then writes the DOS epoch,
+    /// TAR writes mtime 0, and 7z leaves MTime undefined for the
+    /// entry. Queue expansion fills this from the source file or
+    /// directory on disk, including pre-1970 times.
+    pub modified_unix: Option<i64>,
+}
+
+/// `SystemTime` -> Unix seconds, keeping pre-1970 times negative
+/// instead of dropping them.
+fn system_time_to_unix(t: std::time::SystemTime) -> Option<i64> {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|secs| -secs),
+    }
 }
 
 /// Build real archive bytes. Names are validated with the same
@@ -1289,9 +1257,14 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             let mut w = ZipWriter::new();
             for item in items {
                 if item.is_dir {
-                    w.add_dir(&item.archive_name);
+                    w.add_dir_with_mtime(&item.archive_name, item.modified_unix);
                 } else {
-                    w.add_file(&item.archive_name, &item.data, spec.level.compresses());
+                    w.add_file_with_mtime(
+                        &item.archive_name,
+                        &item.data,
+                        spec.level.compresses(),
+                        item.modified_unix,
+                    );
                 }
             }
             Ok(w.finish())
@@ -1300,9 +1273,9 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             let mut w = SevenZipWriter::new();
             for item in items {
                 if item.is_dir {
-                    w.add_dir(&item.archive_name);
+                    w.add_dir_with_mtime(&item.archive_name, item.modified_unix);
                 } else {
-                    w.add_file(&item.archive_name, &item.data);
+                    w.add_file_with_mtime(&item.archive_name, &item.data, item.modified_unix);
                 }
             }
             // Store level = Copy coder; other levels Deflate the
@@ -1313,10 +1286,14 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
         CreateFormat::Tar | CreateFormat::TarGz => {
             let mut w = TarWriter::new();
             for item in items {
+                // TAR mtime is a plain i64 field (pax beyond the
+                // octal range); unknown writes 0, the format's
+                // reproducible-archive convention.
+                let mtime = item.modified_unix.unwrap_or(0);
                 if item.is_dir {
-                    w.add_dir(&item.archive_name, 0o755, 0);
+                    w.add_dir(&item.archive_name, 0o755, mtime);
                 } else {
-                    w.add_file(&item.archive_name, &item.data, 0o644, 0);
+                    w.add_file(&item.archive_name, &item.data, 0o644, mtime);
                 }
             }
             let tar = w.finish();
@@ -1517,6 +1494,7 @@ fn expand_path(
             archive_name: archive_name.to_string(),
             data: Vec::new(),
             is_dir: true,
+            modified_unix: meta.modified().ok().and_then(system_time_to_unix),
         });
         let mut children: Vec<PathBuf> = fs::read_dir(path)?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -1569,6 +1547,7 @@ fn expand_path(
             archive_name: archive_name.to_string(),
             data,
             is_dir: false,
+            modified_unix: meta.modified().ok().and_then(system_time_to_unix),
         });
     }
     Ok(())
@@ -1635,31 +1614,37 @@ pub fn sample_archive() -> ArchiveDoc {
             archive_name: "Documents".into(),
             data: vec![],
             is_dir: true,
+            modified_unix: None,
         },
         CreateItem {
             archive_name: "Documents/readme.txt".into(),
             data: text.into_bytes(),
             is_dir: false,
+            modified_unix: None,
         },
         CreateItem {
             archive_name: "Documents/notes.md".into(),
             data: b"# Notes\n\nDrop a real archive on this window to open it.\n".repeat(12),
             is_dir: false,
+            modified_unix: None,
         },
         CreateItem {
             archive_name: "Photos".into(),
             data: vec![],
             is_dir: true,
+            modified_unix: None,
         },
         CreateItem {
             archive_name: "Photos/index.csv".into(),
             data: b"file,bytes\nbeach.jpg,204800\nfamily.jpg,183104\n".repeat(8),
             is_dir: false,
+            modified_unix: None,
         },
         CreateItem {
             archive_name: "backup-manifest.json".into(),
             data: b"{\"app\":\"crabby-archive\",\"sample\":true}\n".repeat(6),
             is_dir: false,
+            modified_unix: None,
         },
     ];
     let bytes = create_archive(CreateSpec::default(), &items).expect("sample zip");
@@ -1686,16 +1671,19 @@ mod tests {
                 archive_name: "docs".into(),
                 data: vec![],
                 is_dir: true,
+                modified_unix: None,
             },
             CreateItem {
                 archive_name: "docs/hello.txt".into(),
                 data: b"hello crabby archive ".repeat(30),
                 is_dir: false,
+                modified_unix: None,
             },
             CreateItem {
                 archive_name: "data.bin".into(),
                 data: (0..5000u32).map(|i| (i % 251) as u8).collect(),
                 is_dir: false,
+                modified_unix: None,
             },
         ]
     }
@@ -1764,6 +1752,7 @@ mod tests {
                 archive_name: "docs/empty.txt".into(),
                 data: vec![],
                 is_dir: false,
+                modified_unix: None,
             });
             let bytes = create_archive(spec, &queue).unwrap();
             assert!(crabby_core::sevenzip::is_7z(&bytes), "{level:?}");
@@ -1859,6 +1848,7 @@ mod tests {
             archive_name: "../evil.txt".into(),
             data: b"x".to_vec(),
             is_dir: false,
+            modified_unix: None,
         }];
         assert!(create_archive(CreateSpec::default(), &bad).is_err());
         let _ = fs::remove_dir_all(&dir);
@@ -1875,6 +1865,7 @@ mod tests {
                 archive_name: "secret.txt".into(),
                 data: b"classified".to_vec(),
                 is_dir: false,
+                modified_unix: None,
             }],
         )
         .unwrap();
@@ -2194,6 +2185,7 @@ mod tests {
                 archive_name: "a.txt".into(),
                 data: b"integrity matters here".to_vec(),
                 is_dir: false,
+                modified_unix: None,
             }],
         )
         .unwrap();
@@ -2247,11 +2239,13 @@ mod tests {
                 archive_name: "a.txt".into(),
                 data: b"1".to_vec(),
                 is_dir: false,
+                modified_unix: None,
             },
             CreateItem {
                 archive_name: "a.txt".into(),
                 data: b"2".to_vec(),
                 is_dir: false,
+                modified_unix: None,
             },
         ];
         assert!(create_archive(CreateSpec::default(), &dup).is_err());
@@ -2271,16 +2265,10 @@ mod tests {
 
     #[test]
     fn zip_dos_timestamps_populate_modified_unix() {
-        // Known values, UTC-naive per dos_datetime_to_unix docs.
-        assert_eq!(dos_datetime_to_unix(0, 0x0021), Some(315_532_800)); // 1980-01-01
+        // DOS fields are read UTC-naive (core's dos_datetime_to_unix
+        // is unit-tested there, including invalid-field handling).
         let date = ((2024 - 1980) << 9) | (2 << 5) | 29;
         let time = (23 << 11) | (59 << 5) | 29; // 23:59:58
-        assert_eq!(dos_datetime_to_unix(time, date), Some(1_709_251_198));
-        // Invalid fields are None, never fabricated.
-        assert_eq!(dos_datetime_to_unix(0, 0), None);
-        assert_eq!(dos_datetime_to_unix(0, (44 << 9) | (13 << 5) | 1), None);
-        assert_eq!(dos_datetime_to_unix(0, (43 << 9) | (2 << 5) | 29), None); // 2023-02-29
-        assert_eq!(dos_datetime_to_unix(24 << 11, 0x0021), None);
 
         // End to end: patch a created ZIP's central directory.
         let mut bytes = create_archive(
@@ -2293,11 +2281,13 @@ mod tests {
                     archive_name: "old.txt".into(),
                     data: b"old".to_vec(),
                     is_dir: false,
+                    modified_unix: None,
                 },
                 CreateItem {
                     archive_name: "new.txt".into(),
                     data: b"new".to_vec(),
                     is_dir: false,
+                    modified_unix: None,
                 },
             ],
         )
@@ -2321,6 +2311,117 @@ mod tests {
         let newest = doc.visible_entries("", SortKey::ModifiedDesc);
         assert_eq!(newest[0].name, "new.txt");
         assert_eq!(newest[1].name, "old.txt");
+    }
+
+    #[test]
+    fn create_timestamps_roundtrip_all_formats() {
+        // Fixed instants: dir, odd second, pre-1980/pre-epoch, and
+        // unknown. ZIP preserves the first three exactly (UT extra
+        // field) and writes the DOS epoch for unknown; TAR/TAR.GZ
+        // preserve all (mtime 0 for unknown); 7z preserves all and
+        // leaves unknown undefined.
+        let items = vec![
+            CreateItem {
+                archive_name: "docs".into(),
+                data: vec![],
+                is_dir: true,
+                modified_unix: Some(1_700_000_000),
+            },
+            CreateItem {
+                archive_name: "docs/odd.txt".into(),
+                data: b"odd second".to_vec(),
+                is_dir: false,
+                modified_unix: Some(1_709_251_199),
+            },
+            CreateItem {
+                archive_name: "old.txt".into(),
+                data: b"old".to_vec(),
+                is_dir: false,
+                modified_unix: Some(-301_233_599),
+            },
+            CreateItem {
+                archive_name: "unknown.txt".into(),
+                data: b"unknown".to_vec(),
+                is_dir: false,
+                modified_unix: None,
+            },
+        ];
+        for (format, unknown) in [
+            (CreateFormat::Zip, Some(315_532_800)),
+            (CreateFormat::Tar, Some(0)),
+            (CreateFormat::TarGz, Some(0)),
+            (CreateFormat::SevenZip, None),
+        ] {
+            let bytes = create_archive(
+                CreateSpec {
+                    format,
+                    level: CompressionLevel::Normal,
+                },
+                &items,
+            )
+            .unwrap();
+            let doc = ArchiveDoc::open_bytes(format!("t.{}", format.extension()), bytes).unwrap();
+            let time_of = |name: &str| {
+                doc.entries
+                    .iter()
+                    .find(|e| e.name.trim_end_matches('/') == name)
+                    .unwrap_or_else(|| panic!("{format:?}: {name} listed"))
+                    .modified_unix
+            };
+            assert_eq!(time_of("docs"), Some(1_700_000_000), "{format:?} dir");
+            assert_eq!(time_of("docs/odd.txt"), Some(1_709_251_199), "{format:?}");
+            assert_eq!(time_of("old.txt"), Some(-301_233_599), "{format:?}");
+            assert_eq!(time_of("unknown.txt"), unknown, "{format:?} unknown");
+        }
+    }
+
+    #[test]
+    fn queue_expand_carries_source_mtimes() {
+        // The GUI create flow and the agent create_archive share
+        // DropQueue expansion: real files/dirs on disk supply
+        // their mtimes (set deterministically here).
+        let dir = tempdir("queue-mtime");
+        let src = dir.join("proj");
+        fs::create_dir_all(&src).unwrap();
+        let file = src.join("a.txt");
+        fs::write(&file, b"hello").unwrap();
+        let t = |unix: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(t(1_709_251_199))
+            .unwrap();
+        // Directory handles are not portable through std (Windows
+        // needs backup semantics), so the dir mtime is set and
+        // asserted on Unix; the model path is the same code.
+        #[cfg(unix)]
+        fs::File::options()
+            .read(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(t(1_700_000_000))
+            .unwrap();
+        let mut queue = DropQueue::new();
+        queue.add_paths(std::slice::from_ref(&src));
+        let (items, warnings) = queue.expand().unwrap();
+        assert!(warnings.is_empty());
+        let time_of = |name: &str| {
+            items
+                .iter()
+                .find(|i| i.archive_name == name)
+                .unwrap()
+                .modified_unix
+        };
+        #[cfg(unix)]
+        assert_eq!(time_of("proj"), Some(1_700_000_000));
+        assert_eq!(time_of("proj/a.txt"), Some(1_709_251_199));
+        // And through create_file into a ZIP listing.
+        let out = dir.join("made.zip");
+        queue.create_file(CreateSpec::default(), &out).unwrap();
+        let doc = ArchiveDoc::open_path(&out).unwrap();
+        assert_eq!(doc.entries[1].modified_unix, Some(1_709_251_199));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -370,6 +370,7 @@ mod tests {
             archive_name: name.into(),
             data: data.to_vec(),
             is_dir,
+            modified_unix: None,
         }
     }
 
