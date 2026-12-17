@@ -508,14 +508,19 @@ impl AnnotationStore {
         self.items.len() != before
     }
 
+    /// Edit the text of a note or free-text annotation (the
+    /// two kinds that carry editable text).
     pub fn update_note_text(&mut self, id: u64, text: String) -> bool {
         for item in &mut self.items {
             if item.id == id {
-                if let AnnotationKind::Note { text: t, .. } = &mut item.kind {
-                    *t = text;
-                    return true;
+                match &mut item.kind {
+                    AnnotationKind::Note { text: t, .. }
+                    | AnnotationKind::FreeText { text: t, .. } => {
+                        *t = text;
+                        return true;
+                    }
+                    _ => return false,
                 }
-                return false;
             }
         }
         false
