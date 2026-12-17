@@ -929,10 +929,13 @@ nothing here claims real-Windows/Mac proof.
    linearized validation and hint-stream
    decoding/validation landed; Ghostscript encrypted
    fixtures and a LibreOffice 24.2 producer fixture are
-   committed — producer corpus partial — but an
-   Acrobat/qpdf producer corpus — AES-256 R6, linearized,
-   hybrid — and third-party-reader checks of Crabby-written
-   updates are still owed).
+   committed, and a qpdf 12.4 producer corpus (pikepdf
+   rewrites of the LibreOffice fixture: linearized,
+   AES-256 R6 user/owner, object-stream, linearized+R6)
+   opens/decrypts/validates clean — producer corpus
+   partial: an Acrobat-produced corpus, a true hybrid
+   /XRefStm producer file, and third-party-reader checks
+   of Crabby-written updates are still owed).
 4. Explorer: real-Windows proof of the OLE drag-out path
    and the NTFS ACL read/apply path incl. the round-4
    special-permissions editor (all landed, compile-checked
