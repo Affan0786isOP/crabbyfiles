@@ -2691,10 +2691,77 @@ full timezone database. Alarms ring only while Crabby Clock
 is running. Search filters cities; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
-ringing|a11y-focus renders those states for screenshots.
+city-no-matches|ringing|alarm-snoozed|focus-break|a11y-focus
+renders those states for screenshots.
 Keyboard: Tab/Shift+Tab move focus, arrows move within the
 tab strip and between controls, Enter/Space activates.
 ";
+
+/// Drive the frozen demo app into a named screenshot state
+/// (issue #11). Unknown names leave the demo untouched. Each
+/// state goes through the same fields/actions the window uses,
+/// so the render cannot show a state the app cannot reach.
+fn apply_render_state(app: &mut App, state: &str) {
+    match state {
+        "stopwatch" => app.tab = 1,
+        "alarms" => {
+            app.tab = 3;
+            if let Some(first) = app.alarms.first().map(|a| a.id) {
+                app.activate(&format!("alarm-edit:{first}"));
+            }
+        }
+        "city-search" => {
+            app.tab = 0;
+            app.city_query = "aus".into();
+            app.city_search_focus = true;
+            if let Some((i, _)) = app.visible_cities().first() {
+                app.selected_city = *i;
+            }
+            app.status =
+                "City search: name or country substring, Enter selects first match.".into();
+        }
+        "city-no-matches" => {
+            app.tab = 0;
+            app.city_query = "atlantis".into();
+            app.city_search_focus = true;
+            app.status = "No cities match that search. Clear it to see every city.".into();
+        }
+        "a11y-focus" => {
+            app.tab = 1;
+            app.status =
+                "Keyboard focus on the stopwatch toggle. Tab moves, Enter or Space activates."
+                    .into();
+        }
+        "ringing" => {
+            app.tab = 3;
+            app.ringing = app
+                .alarms
+                .iter()
+                .find(|a| a.label.contains("medication"))
+                .map(|a| a.id);
+            app.status = "Alarm ringing: snooze 5, 10 or 30 minutes, or dismiss.".into();
+        }
+        "alarm-snoozed" => {
+            app.tab = 3;
+            app.ringing = app
+                .alarms
+                .iter()
+                .find(|a| a.label.contains("medication"))
+                .map(|a| a.id);
+            app.activate("alarm-snooze:10");
+        }
+        "focus-break" => {
+            app.tab = 4;
+            app.activate("focus-skip");
+            // Start the break 2:03 before the frozen demo now so
+            // the ring/remaining time show a break in progress.
+            let now_ms = app.time.now_ms();
+            app.focus.start(now_ms - 123_000);
+            app.status = "Short break running. It waits for you to start the next focus.".into();
+        }
+        _ => {}
+    }
+}
 
 fn main() {
     platform::enable_dpi_awareness();
@@ -2741,40 +2808,8 @@ fn main() {
     let text = Text::load();
 
     if render.is_some() {
-        match std::env::var("CRABBY_CLOCK_RENDER_STATE").as_deref() {
-            Ok("stopwatch") => app.tab = 1,
-            Ok("alarms") => {
-                app.tab = 3;
-                if let Some(first) = app.alarms.first().map(|a| a.id) {
-                    app.activate(&format!("alarm-edit:{first}"));
-                }
-            }
-            Ok("city-search") => {
-                app.tab = 0;
-                app.city_query = "aus".into();
-                app.city_search_focus = true;
-                if let Some((i, _)) = app.visible_cities().first() {
-                    app.selected_city = *i;
-                }
-                app.status =
-                    "City search: name or country substring, Enter selects first match.".into();
-            }
-            Ok("a11y-focus") => {
-                app.tab = 1;
-                app.status =
-                    "Keyboard focus on the stopwatch toggle. Tab moves, Enter or Space activates."
-                        .into();
-            }
-            Ok("ringing") => {
-                app.tab = 3;
-                app.ringing = app
-                    .alarms
-                    .iter()
-                    .find(|a| a.label.contains("medication"))
-                    .map(|a| a.id);
-                app.status = "Alarm ringing: snooze 5, 10 or 30 minutes, or dismiss.".into();
-            }
-            _ => {}
+        if let Ok(state) = std::env::var("CRABBY_CLOCK_RENDER_STATE") {
+            apply_render_state(&mut app, &state);
         }
     }
     if let Some(path) = render {
@@ -2986,6 +3021,51 @@ mod gui_wiring_tests {
         assert_eq!(deltas.len(), 3);
         assert_eq!(*deltas.iter().min().unwrap(), 0);
         assert!(app.stopwatch.projected_total_ms(10).unwrap() > 0);
+    }
+
+    #[test]
+    fn render_states_drive_real_demo_fields() {
+        let demo = || {
+            App::new(
+                ThemeKind::Light,
+                true,
+                -300,
+                OffsetSource::Explicit,
+                None,
+                None,
+            )
+        };
+        let mut app = demo();
+        apply_render_state(&mut app, "city-no-matches");
+        assert_eq!(app.tab, 0);
+        assert!(app.visible_cities().is_empty());
+        assert!(app.city_search_focus);
+
+        let mut app = demo();
+        apply_render_state(&mut app, "alarm-snoozed");
+        assert_eq!(app.tab, 3);
+        assert!(app.ringing.is_none());
+        let meds = app
+            .alarms
+            .iter()
+            .find(|a| a.label.contains("medication"))
+            .unwrap();
+        assert_eq!(meds.snooze_until_unix, Some(DEMO_NOW_UNIX + 10 * 60));
+        assert!(app.status.contains("Snoozed"), "{}", app.status);
+
+        let mut app = demo();
+        apply_render_state(&mut app, "focus-break");
+        assert_eq!(app.tab, 4);
+        assert_eq!(app.focus.phase, FocusPhase::ShortBreak);
+        assert_eq!(app.focus.state, TimerState::Running);
+        assert_eq!(app.focus.remaining_ms(app.time.now_ms()), 177_000);
+
+        // Unknown names are inert.
+        let mut app = demo();
+        let tab = app.tab;
+        apply_render_state(&mut app, "no-such-state");
+        assert_eq!(app.tab, tab);
+        assert!(app.city_query.is_empty());
     }
 
     fn drawn_app(tab: usize) -> App {
