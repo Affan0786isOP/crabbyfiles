@@ -24,18 +24,18 @@ fn office_verbs_registered_and_deny_by_default() {
     let office: Vec<_> = reg
         .descriptors()
         .into_iter()
-        .filter(|d| d.app == "office")
+        .filter(|(d, _, _)| d.app == "office")
         .collect();
     assert_eq!(office.len(), 11);
     assert_eq!(
-        office.iter().filter(|d| d.mutates).count(),
+        office.iter().filter(|(d, _, _)| d.mutates).count(),
         5,
         "five write verbs, all confirmation-gated"
     );
     assert!(office
         .iter()
-        .filter(|d| d.mutates)
-        .all(|d| d.requires_confirmation));
+        .filter(|(d, _, _)| d.mutates)
+        .all(|(d, _, _)| d.requires_confirmation));
 
     let err = reg
         .call(
@@ -62,8 +62,8 @@ fn office_reads_under_readonly_writes_need_grant_and_confirmation() {
         )
         .unwrap();
     let summary = out
-        .result
-        .get("summary")
+        .get("result")
+        .and_then(|r| r.get("summary"))
         .and_then(Json::as_str)
         .unwrap_or_default();
     assert!(summary.contains("words"), "{summary}");
@@ -130,8 +130,8 @@ fn office_reads_under_readonly_writes_need_grant_and_confirmation() {
         )
         .unwrap();
     let summary = out
-        .result
-        .get("summary")
+        .get("result")
+        .and_then(|r| r.get("summary"))
         .and_then(Json::as_str)
         .unwrap_or_default();
     assert!(summary.contains("42"), "{summary}");
