@@ -7,6 +7,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Archive RAR5 AES-256 decryption, 2026-12-16)
+- **Archive**: RAR5 AES-256 decryption for stored entries and
+  encrypted headers, including split-volume stored entries:
+  PBKDF2-HMAC-SHA256 key/hash-key/password-check derivation
+  (check value verified against the hashcat example), AES-256-CBC
+  over the audited foundation cipher, tweaked-CRC verification,
+  wrong-password refusal via the check value, and Archive app
+  password prompting only for decryptable entries. Fixtures
+  generated independently with Python hashlib + openssl and
+  pinned in core; no WinRAR-produced archive was available on
+  the VM. Compressed RAR and RAR4 encryption remain honest
+  list-only Unsupported. No UI surface changed, so no new
+  screenshots; no new dependencies.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
