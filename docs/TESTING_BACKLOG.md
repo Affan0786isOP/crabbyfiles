@@ -455,6 +455,13 @@ app, the testing still owed before the app can be called done.
       typed-phrase destructive confirmation for agent actions
 - [ ] Backend rule-reorder apply design (analysis-only today)
 
+### Disk Management (diskmgmt bundle)
+- [ ] GPT/MBR probe against real disks + sgdisk/fdisk cross-check (synthetic fixtures only so far)
+- [ ] 4K-sector GPT, hybrid MBR, backup-header recovery cases
+- [ ] SMART/NVMe health attributes (not implemented)
+- [ ] Real Windows/macOS volume enumeration proof
+- [ ] Screen-reader pass; i18n beyond chrome labels
+
 ## Shared platform (chief lane, shared duty)
 
 - [ ] Full workspace test suite + gallery recount at each
