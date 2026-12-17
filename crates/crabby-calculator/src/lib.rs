@@ -42,6 +42,8 @@ pub use graph::{
 pub use persist::{
     deserialize_into, deserialize_with_graph_into, load_into, load_with_graph_into,
     save as save_store, save_with_graph, serialize as serialize_store, serialize_with_graph,
+    MAX_GRAPH_EXPRESSION, MAX_GRAPH_RANGE, MAX_HISTORY_EXPRESSION, MAX_STORE_BYTES,
+    MIN_GRAPH_RANGE,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 
