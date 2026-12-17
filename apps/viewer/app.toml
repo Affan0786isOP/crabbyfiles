@@ -1,0 +1,55 @@
+# Crabby Viewer — standalone app manifest. Schema: docs/APP_MANIFEST.md
+# Generated identity/packaging/listing/website data derives from this file;
+# do not hand-edit generated output. Validate: python3 tools/app-manifest/app_manifest.py check
+schema_version = 1
+
+[app]
+name = "Crabby Viewer"
+slug = "viewer"
+tier = 2  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
+pitch = "A fast photo viewer with zoom, gallery and EXIF — pure Rust, no frameworks."
+category = "image-viewer"
+accent = "#00A6A6"  # proposal, pending owner/brand confirmation
+icon_master = "assets/icons/suite/crabby-image-viewer.svg"
+
+[binary]
+package_id = "crabby-viewer"
+crate_path = "crates/crabby-image-viewer"
+crate_name = "crabby-image-viewer"
+binary_name = "crabby-viewer"
+
+[associations]
+status = "proposed-owner-confirm"  # not yet registered with any OS
+extensions = ["png", "jpg", "jpeg", "gif", "bmp", "webp"]
+mime_types = ["image/png", "image/jpeg"]
+default_for = []  # owner decision per platform; empty = claim nothing
+
+[platforms]
+targets = ["windows", "linux", "macos"]
+status = "not-yet-standalone-released"
+
+[listing]
+short_description = "A fast photo viewer with zoom, gallery and EXIF — pure Rust, no frameworks."
+long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+keywords = ["image viewer", "photo viewer", "exif"]
+license = "MIT"
+homepage = "https://crabbyfiles.com"
+page_url = "https://crabbyfiles.com/apps/viewer"
+support_url = "https://github.com/crabbyfiles/crabbyfiles/issues"
+
+[website]
+path = "/apps/viewer"
+screenshots_dir = "screenshots/apps/image-viewer"
+page_status = "planned"
+
+[release]
+version_source = "crate Cargo.toml"
+current_version = "0.2.0"
+update_channel = "viewer-stable"
+tag_prefix = "viewer-v"
+
+[limits]
+honest_limits = ["Crate/package id is crabby-image-viewer today; crabby-viewer is the target id.", "Not yet released as a standalone download."]
+
+[owner]
+todo = ["Confirm accent color (proposal).", "Confirm package-id rename crabby-image-viewer -> crabby-viewer, or keep crate id as package id."]

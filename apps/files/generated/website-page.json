@@ -1,0 +1,27 @@
+{
+  "generated_from": "apps/files/app.toml",
+  "name": "Crabby Files",
+  "slug": "files",
+  "tier": 1,
+  "pitch": "A fast, familiar file manager in pure Rust \u2014 tabs, previews and nearby sharing, no frameworks, no telemetry.",
+  "category": "file-manager",
+  "accent": "#E4572E",
+  "icon_master": "assets/icons/suite/crabby-files.svg",
+  "path": "/apps/files",
+  "page_status": "live-as-homepage",
+  "screenshots_dir": "screenshots/file-explorer",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "released-prerelease-unsigned",
+  "version": "0.2.0",
+  "package_id": "crabby-files",
+  "honest_limits": [
+    "Unsigned pre-releases; Windows SmartScreen will warn until a signing route is approved.",
+    "Real-Windows/Mac/LAN verification still owed on owner hardware (see docs/TESTING_BACKLOG.md).",
+    "Package id crabby-files is the target; the crate is still named crabbyfiles (crates/app, on crates/core)."
+  ],
+  "long_description_status": "owner-fill-in"
+}
