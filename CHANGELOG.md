@@ -13,12 +13,13 @@ version (currently 0.2.0, pre-release; packaging prep on
   generated (manifest check 19/0). Office agent facade wired
   into the crabby-agent bus: 11 `office.*` verbs over in-process
   models, writes confirmation-gated, no file/network/shell
-  action (catalog 379 to 390 after merging main). `crabby-office --version` added;
+  action (catalog 381 to 392 after merging main). `crabby-office --version` added;
   crate README added. i18n depth: 69 ribbon chrome labels
   (tabs/groups/buttons/badges, incl. a11y labels) plus
   Open/Find/Replace/unsaved prompt statuses in en/es/de/fr;
   long action-result statuses remain English (honest limit).
   French locale Light/Dark/Glass screenshot trio added.
+
 ### Store Leap-1 finalization (chief, 2026-12-17)
 - **Store**: manifest completed (hand-written long description
   — first in the suite, validator-enforced — honest no-claim
