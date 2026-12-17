@@ -1395,6 +1395,41 @@ nothing here claims real-Windows/Mac proof.
   no real Windows/Mac/server/screen-reader proof; Linux
   VM + CI only.
 
+## Closed 2026-12-17 (worker: PDF hybrid corrupt-pointer honesty)
+
+- PDF: corrupt hybrid `/XRefStm` pointers are now reported
+  honestly in all three xref parsers (scan, decrypt, render)
+  instead of silently ignored or merged with wrong
+  precedence. Previously a negative/non-integer/name/
+  indirect-reference `/XRefStm` (and `/Prev`) was treated as
+  absent, a self-pointer/cycle broke the companion loop
+  silently, and a pointer at a classic table merged that
+  table with stream-wins precedence over the current
+  revision. Now each is an error naming `/XRefStm` (scan:
+  `error` set, `complete == false`; decrypt: `Corrupt`
+  error; render: companion ignored), while the current
+  revision's table entries still merge. Render also gained
+  the scan layer's recovery: when a partial xref cannot
+  reach the catalog (corrupt hybrid companion, catalog in
+  an object stream), open retries once with plain-object
+  scan + object-stream expansion filling only unclaimed
+  numbers (Free/stale entries never resurrected; the plain
+  scan no longer overwrites claimed xref entries). Pinned
+  by `hybrid_corrupt_*` tests over the in-code synthetic
+  hybrid fixture (past-EOF, plain/object-stream/mid-object
+  targets, negative, name, reference, fractional,
+  self-pointer, stale-table, corrupt companion `/W`):
+  document opens with title/pages/text recovered and the
+  defect reported. Poppler reads the canonical synthetic
+  hybrid cleanly but refuses the conflicting/corrupt
+  variants — recovery is Crabby behaviour, not producer
+  proof. An Acrobat-produced corpus and a true hybrid
+  producer file remain owed (Remaining #3): no Acrobat or
+  hybrid-writing producer exists on the VM, and provenance
+  is not faked. Fixtures README stale qpdf-owed paragraph
+  corrected (qpdf corpus landed PR #41). No UI change, no
+  screenshots, no new dependencies.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1467,9 +1502,13 @@ nothing here claims real-Windows/Mac proof.
    fixtures, and PR #41 pinned a qpdf 12.4 producer corpus
    (pikepdf rewrites of the LibreOffice fixture: linearized,
    AES-256 R6 user/owner, object-stream, linearized+R6)
-   that opens/decrypts/validates clean — but an
+   that opens/decrypts/validates clean, and corrupt hybrid
+   /XRefStm pointers now report honestly with render/scan
+   recovery over the synthetic hybrid fixture — but an
    Acrobat-produced corpus and a true hybrid /XRefStm
-   producer file are still owed).
+   producer file are still owed: no Acrobat or
+   hybrid-writing producer exists on the VM, so neither can
+   be generated without faking provenance).
 4. Explorer: real-Windows proof of the OLE drag-out path
    and the NTFS ACL read/apply path incl. the round-4
    special-permissions editor (all landed, compile-checked
