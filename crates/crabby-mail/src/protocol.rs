@@ -944,6 +944,9 @@ pub struct RemoteMessage {
     pub seq: u32,
     pub uid: Option<u64>,
     pub flags: Flags,
+    /// Per-message CONDSTORE modseq when the FETCH carried one
+    /// (only requested while CONDSTORE is active).
+    pub modseq: Option<u64>,
     pub size_bytes: Option<u64>,
     pub internal_date: Option<String>,
     /// Parsed headers (fetch_headers) or full message (fetch_message).
@@ -1760,20 +1763,31 @@ impl<T: Transport> ImapClient<T> {
     /// Headers + flags + size for a UID set (`1:*`, `4,9`, `12`).
     /// BODY.PEEK so fetching never marks mail read server-side.
     pub fn fetch_headers(&mut self, uid_set: &str) -> MailResult<Vec<RemoteMessage>> {
-        self.fetch(
-            uid_set,
+        // MODSEQ is only a legal FETCH item with CONDSTORE
+        // active; asking otherwise earns a BAD on strict
+        // servers, so it rides along only then. List headers
+        // ride along always so unsubscribe survives sync.
+        let items = if self.condstore_active {
+            "UID FLAGS MODSEQ INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
+             (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES \
+              LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)]"
+        } else {
             "UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
-             (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES)]",
-        )
+             (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES \
+              LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)]"
+        };
+        self.fetch(uid_set, items)
     }
 
     /// Full RFC 5322 message for one UID, parsed via the existing
     /// MIME parser.
     pub fn fetch_message(&mut self, uid: u64) -> MailResult<Option<RemoteMessage>> {
-        let mut msgs = self.fetch(
-            &uid.to_string(),
-            "UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]",
-        )?;
+        let items = if self.condstore_active {
+            "UID FLAGS MODSEQ INTERNALDATE RFC822.SIZE BODY.PEEK[]"
+        } else {
+            "UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]"
+        };
+        let mut msgs = self.fetch(&uid.to_string(), items)?;
         Ok(if msgs.is_empty() {
             None
         } else {
@@ -3000,6 +3014,7 @@ fn parse_fetch_line(line: ImapLine) -> Option<RemoteMessage> {
         seq,
         uid,
         flags,
+        modseq: bracket_number(&line.text, "MODSEQ").filter(|v| *v > 0),
         size_bytes,
         internal_date,
         parsed: parse_mime_message(&to_parse),
@@ -3284,6 +3299,7 @@ pub fn apply_mailbox_events(
             MailboxEvent::FlagsChanged {
                 uid: Some(uid),
                 flags,
+                modseq,
                 ..
             } => {
                 let mut matched = false;
@@ -3293,6 +3309,9 @@ pub fn apply_mailbox_events(
                         && label_uid(&msg.labels) == Some(*uid)
                     {
                         msg.flags = *flags;
+                        if modseq.is_some() {
+                            msg.modseq = *modseq;
+                        }
                         matched = true;
                     }
                 }
@@ -4665,6 +4684,10 @@ pub struct SyncReport {
     pub move_errors: Vec<String>,
     /// Pending local flag edits pushed (`UID STORE` deltas).
     pub flags_pushed: usize,
+    /// Flag edits that conflicted with another client's change
+    /// (conditional STORE): adopted server state, delta stays
+    /// pending; detail in `server_change_errors`.
+    pub flag_conflicts: usize,
     /// Pending permanent deletions pushed (`UID EXPUNGE`).
     pub expunges_pushed: usize,
     /// Pending flag/expunge pushes that could not complete
@@ -4858,6 +4881,7 @@ fn sync_with_client_auth_view<T: Transport>(
         let changes =
             push_pending_server_changes_with_client(store, account_id, client, &remote_folders);
         report.flags_pushed = changes.flags_pushed;
+        report.flag_conflicts = changes.conflicts;
         report.expunges_pushed = changes.expunges_pushed;
         report.server_change_errors = changes
             .errors
@@ -5237,6 +5261,12 @@ pub struct ServerChangePushReport {
     /// message, so they are reported, not retried forever.
     pub dropped: usize,
     pub failed: usize,
+    /// Flag edits another client touched first (conditional
+    /// STORE `[MODIFIED ...]`): server state was adopted, the
+    /// local delta stays pending for the next cycle against
+    /// the newer modseq, and the conflict is reported here
+    /// instead of silently overwriting.
+    pub conflicts: usize,
     pub errors: Vec<String>,
 }
 
@@ -5264,10 +5294,17 @@ fn validity_matches(expected: Option<u64>, actual: Option<u64>) -> bool {
 /// so each group is one SELECT plus at most two batched
 /// `UID STORE <set> +|-FLAGS (...)` commands (chunked at 200
 /// UIDs). Only the delta is sent, never a full flag replace,
-/// so flags another client changed meanwhile survive; there
-/// is no `UNCHANGEDSINCE` conflict check on this path (no
-/// per-message modseq is persisted), so a same-flag edit by
-/// another client is last-writer-wins. A UID the server no
+/// so flags another client changed meanwhile survive. When a
+/// per-message modseq is persisted and the server offers
+/// CONDSTORE, the push is conditional
+/// (`UNCHANGEDSINCE m`): a message another client touched
+/// since the last sync comes back `[MODIFIED ...]`, its
+/// server flags/modseq are adopted locally, the local delta
+/// stays pending for the next cycle, and the conflict is
+/// counted in the report — never a silent overwrite. Without
+/// a modseq (local mail, `[NOMODSEQ]`, no CONDSTORE) the push
+/// is unconditional and a same-flag edit by another client
+/// is last-writer-wins, as before. A UID the server no
 /// longer has is a silent no-op per RFC 3501, counted as
 /// pushed on the server's OK.
 ///
@@ -5299,6 +5336,7 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
         folder: String,
         uid_validity: Option<u64>,
         uid: u64,
+        modseq: Option<u64>,
     }
     let mut resolved: Vec<ResolvedFlag> = Vec::new();
     let mut drop_flag_ids: Vec<String> = Vec::new();
@@ -5308,15 +5346,18 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
         .filter(|c| c.account_id == account_id)
         .cloned()
     {
-        let identity = store
+        let message = store
             .message(&change.message_id)
-            .filter(|m| m.account_id == account_id)
-            .and_then(|m| m.labels.iter().find_map(|l| parse_imap_label_identity(l)));
+            .filter(|m| m.account_id == account_id);
+        let modseq = message.and_then(|m| m.modseq);
+        let identity =
+            message.and_then(|m| m.labels.iter().find_map(|l| parse_imap_label_identity(l)));
         match identity {
             Some((folder, uid_validity, uid)) => resolved.push(ResolvedFlag {
                 folder: exact_remote_name(&folder, remote_folders),
                 uid_validity,
                 uid,
+                modseq,
                 change,
             }),
             None => {
@@ -5341,7 +5382,25 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
     }
     let mut done_flag_ids: Vec<String> = Vec::new();
     for ((folder, add, remove), group) in groups {
-        let info = match client.select(&folder) {
+        // Conditional push needs CONDSTORE active on the
+        // selected folder; enable it connection-wide when any
+        // entry carries a modseq, falling back to a plain
+        // SELECT (unconditional push) on refusal.
+        let want_condstore =
+            client.supports_condstore() && group.iter().any(|e| e.modseq.is_some());
+        if want_condstore && !client.condstore_active {
+            let _ = client.enable_condstore();
+        }
+        let selected = if want_condstore && client.condstore_active {
+            client.select(&folder)
+        } else if want_condstore {
+            client
+                .select_condstore(&folder)
+                .or_else(|_| client.select(&folder))
+        } else {
+            client.select(&folder)
+        };
+        let info = match selected {
             Ok(info) => info,
             Err(e) => {
                 report.failed += group.len();
@@ -5361,22 +5420,147 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
             ));
             drop_flag_ids.extend(mismatched.into_iter().map(|e| e.change.message_id));
         }
-        for chunk in ready.chunks(200) {
-            let uids: Vec<u64> = chunk.iter().map(|e| e.uid).collect();
-            let uid_set = compact_uid_set(&uids).unwrap_or_else(|| {
-                uids.iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            });
-            match client.store_flags_set(&uid_set, &add, &remove) {
-                Ok(()) => {
-                    report.flags_pushed += chunk.len();
-                    done_flag_ids.extend(chunk.iter().map(|e| e.change.message_id.clone()));
-                }
-                Err(e) => {
-                    report.failed += chunk.len();
-                    report.errors.push(format!("flag edit in {folder}: {e}"));
+        // Sub-group by modseq: conditional entries share one
+        // UNCHANGEDSINCE value per command; entries without a
+        // modseq (or on a [NOMODSEQ] folder) push
+        // unconditionally as before.
+        let mut by_modseq: Vec<(Option<u64>, Vec<&ResolvedFlag>)> = Vec::new();
+        for entry in &ready {
+            let key = if info.nomodseq { None } else { entry.modseq };
+            match by_modseq.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, group)) => group.push(entry),
+                None => by_modseq.push((key, vec![entry])),
+            }
+        }
+        for (modseq, entries) in by_modseq {
+            for chunk in entries.chunks(200) {
+                let uids: Vec<u64> = chunk.iter().map(|e| e.uid).collect();
+                let uid_set = compact_uid_set(&uids).unwrap_or_else(|| {
+                    uids.iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                });
+                let conditional = match modseq {
+                    Some(m) if client.condstore_active && !info.nomodseq => {
+                        let mut modified: Vec<u64> = Vec::new();
+                        let mut records: Vec<(u64, Flags, Option<u64>)> = Vec::new();
+                        let mut failure: Option<MailError> = None;
+                        // A combined add+remove delta is two
+                        // STOREs; the first bumps each applied
+                        // message's modseq, so reusing the
+                        // original UNCHANGEDSINCE for the second
+                        // would report a spurious conflict with
+                        // our own edit. Track the per-UID modseq
+                        // from the first result and condition
+                        // the second STORE on that. UIDs that
+                        // conflicted on the first STORE are
+                        // skipped on the second: neither half
+                        // applies, the whole delta stays pending.
+                        let mut current: Vec<(u64, u64)> =
+                            chunk.iter().map(|e| (e.uid, m)).collect();
+                        for (mode, flags) in
+                            [(FlagStoreMode::Add, &add), (FlagStoreMode::Remove, &remove)]
+                        {
+                            if flags_to_imap(flags) == "()" {
+                                continue;
+                            }
+                            let mut by_current: Vec<(u64, Vec<u64>)> = Vec::new();
+                            for (uid, cm) in &current {
+                                if modified.contains(uid) {
+                                    continue;
+                                }
+                                match by_current.iter_mut().find(|(k, _)| k == cm) {
+                                    Some((_, group)) => group.push(*uid),
+                                    None => by_current.push((*cm, vec![*uid])),
+                                }
+                            }
+                            for (cm, group_uids) in by_current {
+                                let group_set = compact_uid_set(&group_uids).unwrap_or_else(|| {
+                                    group_uids
+                                        .iter()
+                                        .map(u64::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                });
+                                match client
+                                    .store_flags_unchanged_since(&group_set, mode, flags, cm)
+                                {
+                                    Ok(result) => {
+                                        for (uid, _, new_modseq) in &result.updated {
+                                            if let (Some(slot), Some(new)) = (
+                                                current.iter_mut().find(|(u, _)| u == uid),
+                                                new_modseq,
+                                            ) {
+                                                slot.1 = *new;
+                                            }
+                                        }
+                                        modified.extend(result.modified);
+                                        records.extend(result.updated);
+                                        records.extend(result.conflict_state);
+                                    }
+                                    Err(e) => {
+                                        failure = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            if failure.is_some() {
+                                break;
+                            }
+                        }
+                        Some((modified, records, failure))
+                    }
+                    _ => None,
+                };
+                match conditional {
+                    Some((modified, records, None)) => {
+                        // Adopt server records (new modseqs for
+                        // applied entries; current state for
+                        // conflicted ones) before reapplying
+                        // still-pending local deltas below.
+                        for (uid, flags, new_modseq) in &records {
+                            if let Some(entry) = chunk.iter().find(|e| e.uid == *uid) {
+                                if let Some(msg) = store.message_mut(&entry.change.message_id) {
+                                    if modified.contains(uid) {
+                                        msg.flags = *flags;
+                                    }
+                                    if new_modseq.is_some() {
+                                        msg.modseq = *new_modseq;
+                                    }
+                                }
+                            }
+                        }
+                        for entry in chunk {
+                            if modified.contains(&entry.uid) {
+                                report.conflicts += 1;
+                                report.errors.push(format!(
+                                    "flag edit in {folder} for message {} conflicted: another client changed it since the last sync; server state adopted, local edit stays pending for the next cycle",
+                                    entry.change.message_id
+                                ));
+                            } else {
+                                report.flags_pushed += 1;
+                                done_flag_ids.push(entry.change.message_id.clone());
+                            }
+                        }
+                    }
+                    Some((_, _, Some(MailError::Unsupported(_)))) | None => {
+                        match client.store_flags_set(&uid_set, &add, &remove) {
+                            Ok(()) => {
+                                report.flags_pushed += chunk.len();
+                                done_flag_ids
+                                    .extend(chunk.iter().map(|e| e.change.message_id.clone()));
+                            }
+                            Err(e) => {
+                                report.failed += chunk.len();
+                                report.errors.push(format!("flag edit in {folder}: {e}"));
+                            }
+                        }
+                    }
+                    Some((_, _, Some(e))) => {
+                        report.failed += chunk.len();
+                        report.errors.push(format!("flag edit in {folder}: {e}"));
+                    }
                 }
             }
         }
@@ -5386,6 +5570,11 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
             c.account_id != account_id
                 || !(done_flag_ids.contains(&c.message_id) || drop_flag_ids.contains(&c.message_id))
         });
+    }
+    // Conflicted entries adopted server flags above; their
+    // still-pending local delta stays visible on top.
+    if report.conflicts > 0 {
+        store.reapply_pending_flag_changes();
     }
 
     // ---- permanent deletions ----
@@ -5637,6 +5826,17 @@ fn sync_one_folder<T: Transport>(
         }
     }
 
+    if info.nomodseq {
+        // No permanent modseqs here: stored per-message values
+        // are meaningless and must not drive UNCHANGEDSINCE.
+        for msg in store
+            .messages
+            .iter_mut()
+            .filter(|m| m.account_id == account_id && m.folder_id == local_id)
+        {
+            msg.modseq = None;
+        }
+    }
     let mut uids = client.search(&ImapSearch::default())?;
     uids.sort_unstable();
     uids.dedup();
@@ -5688,8 +5888,11 @@ fn sync_one_folder<T: Transport>(
         }
         // QRESYNC flag FETCH records are the flag refresh for
         // this cycle (see the skip below).
-        for (uid, flags, _) in &selected.flag_changes {
+        for (uid, flags, modseq) in &selected.flag_changes {
             if let Some(pos) = known.get(uid) {
+                if modseq.is_some() {
+                    store.messages[*pos].modseq = *modseq;
+                }
                 if store.messages[*pos].flags != *flags {
                     store.messages[*pos].flags = *flags;
                     report.flags_refreshed += 1;
@@ -5747,8 +5950,11 @@ fn sync_one_folder<T: Transport>(
                     .join(",");
                 match client.fetch_changed_since(&uid_set, modseq) {
                     Ok(changed) => {
-                        for (uid, flags, _) in changed {
+                        for (uid, flags, modseq) in changed {
                             if let Some(pos) = known.get(&uid) {
+                                if modseq.is_some() {
+                                    store.messages[*pos].modseq = modseq;
+                                }
                                 if store.messages[*pos].flags != flags {
                                     store.messages[*pos].flags = flags;
                                     report.flags_refreshed += 1;
@@ -5775,6 +5981,9 @@ fn sync_one_folder<T: Transport>(
                     for header in headers {
                         if let Some(uid) = header.uid {
                             if let Some(pos) = known.get(&uid) {
+                                if header.modseq.is_some() {
+                                    store.messages[*pos].modseq = header.modseq;
+                                }
                                 if store.messages[*pos].flags != header.flags {
                                     store.messages[*pos].flags = header.flags;
                                     report.flags_refreshed += 1;
@@ -5827,6 +6036,9 @@ fn sync_one_folder<T: Transport>(
                     store.messages[pos].labels.push(label);
                 }
                 store.messages[pos].flags = flags;
+                if message.modseq.is_some() {
+                    store.messages[pos].modseq = message.modseq;
+                }
                 report.already_present += 1;
                 continue;
             }
@@ -5849,8 +6061,10 @@ fn sync_one_folder<T: Transport>(
                 continue;
             }
         }
+        let modseq = message.modseq;
         let mut msg = message.parsed.into_message(account_id, local_id, now_unix);
         msg.flags = flags;
+        msg.modseq = modseq;
         msg.labels.push(label);
         let new_id = store.add_message(msg);
         // Local rules run on newly imported mail only (never
@@ -6536,7 +6750,7 @@ mod tests {
                         send(w, &format!("{tag} NO bad password in: {line}\r\n"));
                         return;
                     }
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     send(w, "* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"\r\n");
                     send(w, "* LIST (\\HasChildren) \"/\" \"Projects\"\r\n");
@@ -8409,7 +8623,7 @@ mod tests {
                     }
                 } else if upper.contains(" LOGIN") || upper.contains("AUTHENTICATE XOAUTH2") {
                     send(w, &format!("{tag} OK authenticated\r\n"));
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     send(w, &format!("{tag} OK list done\r\n"));
                 } else if upper.contains(" SELECT") {
@@ -9811,7 +10025,7 @@ mod tests {
                     send(w, &format!("{tag} OK capability done\r\n"));
                 } else if upper.contains(" LOGIN") {
                     send(w, &format!("{tag} OK logged in\r\n"));
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     if st.folders.contains_key("Trash") {
                         send(w, "* LIST (\\HasNoChildren \\Trash) \"/\" \"Trash\"\r\n");
@@ -9888,6 +10102,37 @@ mod tests {
                         }
                     }
                     send(w, &format!("{tag} OK {copyuid}done\r\n"));
+                } else if upper.contains(" ENABLE") {
+                    send(w, "* ENABLED CONDSTORE\r\n");
+                    send(w, &format!("{tag} OK enabled\r\n"));
+                } else if upper.contains("UID STORE")
+                    && upper.contains("UNCHANGEDSINCE 900")
+                    && upper.contains("+FLAGS")
+                    && upper.contains("\\FLAGGED")
+                {
+                    // Combined-delta test: the add applies and
+                    // bumps UID 41 to modseq 950.
+                    send(
+                        w,
+                        "* 1 FETCH (UID 41 FLAGS (\\Seen \\Flagged) MODSEQ (950))\r\n",
+                    );
+                    send(w, &format!("{tag} OK conditional store done\r\n"));
+                } else if upper.contains("UID STORE")
+                    && upper.contains("UNCHANGEDSINCE 950")
+                    && upper.contains("-FLAGS")
+                {
+                    // ...so the remove must condition on 950,
+                    // not the original 900.
+                    send(w, "* 1 FETCH (UID 41 FLAGS (\\Flagged) MODSEQ (960))\r\n");
+                    send(w, &format!("{tag} OK conditional store done\r\n"));
+                } else if upper.contains("UID STORE") && upper.contains("UNCHANGEDSINCE") {
+                    // Another client touched UID 41 first:
+                    // conflict record + [MODIFIED 41].
+                    send(w, "* 1 FETCH (UID 41 FLAGS (\\Flagged) MODSEQ (950))\r\n");
+                    send(
+                        w,
+                        &format!("{tag} OK [MODIFIED 41] conditional store done\r\n"),
+                    );
                 } else if upper.contains("UID STORE") {
                     send(w, &format!("{tag} OK store done\r\n"));
                 } else if upper.contains("UID EXPUNGE") {
@@ -9999,6 +10244,10 @@ mod tests {
             flags: Flags::default(),
             attachments: Vec::new(),
             labels: vec![label.to_string()],
+            modseq: None,
+            list_unsubscribe: None,
+            list_unsubscribe_post: false,
+            list_id: None,
         })
     }
 
@@ -10180,6 +10429,104 @@ mod tests {
         assert!(!joined.contains("UID EXPUNGE"), "{joined}");
         let st = state.lock().unwrap();
         assert_eq!(st.folders["INBOX"], vec![(41, 41), (42, 42)]);
+    }
+
+    #[test]
+    fn conditional_flag_push_conflict_adopts_server_and_keeps_delta_pending() {
+        let state = move_state("IMAP4rev1 UIDPLUS CONDSTORE ENABLE");
+        let (port, transcript, server) = mock_server(move_handler(state));
+        let (mut store, acc) = incremental_store();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let keep = seeded_message(&mut store, &acc, &inbox, 41, "imap:777:41");
+        store.message_mut(&keep).unwrap().modseq = Some(900);
+        assert!(store.mark_read(&keep, true));
+        assert_eq!(store.pending_flag_changes.len(), 1);
+
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        client.capability().unwrap();
+        let remote = vec![RemoteFolder {
+            name: "INBOX".into(),
+            delimiter: Some("/".into()),
+            attributes: Vec::new(),
+            kind: FolderKind::Inbox,
+            status: None,
+        }];
+        let report =
+            push_pending_server_changes_with_client(&mut store, &acc, &mut client, &remote);
+        assert_eq!(report.conflicts, 1, "{report:?}");
+        assert_eq!(report.flags_pushed, 0, "{report:?}");
+        // Delta stays pending against the newer modseq; server
+        // flag (Flagged) adopted, local read delta reapplied.
+        assert_eq!(store.pending_flag_changes.len(), 1);
+        let msg = store.message(&keep).unwrap();
+        assert_eq!(msg.modseq, Some(950));
+        assert!(msg.flags.flagged && msg.flags.read, "{:?}", msg.flags);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let joined = transcript.lock().unwrap().join("\n");
+        assert!(
+            joined.contains("UID STORE 41 (UNCHANGEDSINCE 900) +FLAGS (\\Seen)"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn conditional_flag_push_combined_delta_uses_bumped_modseq() {
+        let state = move_state("IMAP4rev1 UIDPLUS CONDSTORE ENABLE");
+        let (port, transcript, server) = mock_server(move_handler(state));
+        let (mut store, acc) = incremental_store();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let keep = seeded_message(&mut store, &acc, &inbox, 41, "imap:777:41");
+        {
+            let msg = store.message_mut(&keep).unwrap();
+            msg.modseq = Some(900);
+            msg.flags.read = true;
+        }
+        // One pending delta with both halves: +Flagged -Seen.
+        assert!(store.set_flagged(&keep, true));
+        assert!(store.mark_read(&keep, false));
+        assert_eq!(store.pending_flag_changes.len(), 1);
+
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        client.capability().unwrap();
+        let remote = vec![RemoteFolder {
+            name: "INBOX".into(),
+            delimiter: Some("/".into()),
+            attributes: Vec::new(),
+            kind: FolderKind::Inbox,
+            status: None,
+        }];
+        let report =
+            push_pending_server_changes_with_client(&mut store, &acc, &mut client, &remote);
+        assert_eq!(report.conflicts, 0, "{report:?}");
+        assert_eq!(report.flags_pushed, 1, "{report:?}");
+        assert!(store.pending_flag_changes.is_empty());
+        let msg = store.message(&keep).unwrap();
+        assert_eq!(msg.modseq, Some(960));
+        assert!(msg.flags.flagged && !msg.flags.read, "{:?}", msg.flags);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let joined = transcript.lock().unwrap().join("\n");
+        assert!(
+            joined.contains("UID STORE 41 (UNCHANGEDSINCE 900) +FLAGS (\\Flagged)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("UID STORE 41 (UNCHANGEDSINCE 950) -FLAGS (\\Seen)"),
+            "{joined}"
+        );
     }
 
     #[test]
@@ -10545,7 +10892,7 @@ mod tests {
                         "* LIST (\\HasNoChildren \\Drafts) \"/\" \"Nur Spezial\"\r\n",
                     );
                     send(w, &format!("{tag} OK list done\r\n"));
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"[Gmail]/Gesendet\"\r\n");
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"Papierkorb\"\r\n");
@@ -10677,7 +11024,7 @@ mod tests {
                     send(w, &format!("{tag} OK capability done\r\n"));
                 } else if upper.contains(" LOGIN") {
                     send(w, &format!("{tag} OK logged in\r\n"));
-                } else if upper.contains(" LIST") && upper.contains("STATUS (") {
+                } else if upper.contains(" LIST ") && upper.contains("STATUS (") {
                     if reject_status_return {
                         send(w, &format!("{tag} BAD status return not supported\r\n"));
                     } else {
@@ -10711,7 +11058,7 @@ mod tests {
                         );
                         send(w, &format!("{tag} OK list done\r\n"));
                     }
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     send(
                         w,
@@ -10889,7 +11236,7 @@ mod tests {
                     send(w, &format!("{tag} OK capability done\r\n"));
                 } else if upper.contains(" LOGIN") {
                     send(w, &format!("{tag} OK logged in\r\n"));
-                } else if upper.contains(" LIST") {
+                } else if upper.contains(" LIST ") {
                     send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
                     send(
                         w,
