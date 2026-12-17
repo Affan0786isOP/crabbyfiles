@@ -24,7 +24,10 @@ cargo run --manifest-path crates/crabby-clipboard/Cargo.toml -- --theme glass --
 
 Capture/copy go through the platform clipboard
 (`request_clipboard_text` / `set_clipboard_text`). Search
-supports words (AND), `kind:url` and `#pin`. Ctrl+F search,
+supports words (AND, Unicode case-insensitive),
+`"quoted phrases"`, `-exclude`, `kind:url` (also
+`kind:color`), `source:manual` and `#pin`; the GUI's
+ranked search adds fuzzy subsequence matching. Ctrl+F search,
 Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
 The detail pane previews the selected transform (case and
 line operations, extraction, JSON pretty-print/minify,
@@ -40,10 +43,14 @@ transform-preview states).
 ## Privacy and honest limits
 
 - Entries that look like secrets (known token prefixes,
-  JWTs, private keys, Luhn-valid card numbers, high-entropy
+  JWTs, private keys, Luhn-valid card numbers and SSNs
+  embedded in text, embedded-password URLs, high-entropy
   tokens, `api_key = ...` shapes) are masked in lists,
   excluded from search content matching, and **never
   written to the store file**. Reveal is explicit per entry.
+  Sensitivity is re-detected from the text wherever the
+  model masks, searches, merges, prunes or counts, so a
+  cleared stored flag cannot unmask a secret.
 - Detection is heuristic and cannot catch everything. The
   store file is plain text (owner-only `0600` on Unix);
   point `--store` somewhere private. A sensitive-looking
@@ -65,10 +72,23 @@ transform-preview states).
   Watch polls only while the window is open, so copies made
   while the app is closed are not recorded.
 - The agent API is a library facade with permissions
-  (including a separate sensitive-read permission),
-  confirmation for destructive actions, and audit; it is
-  not a network endpoint until a suite agent bus with caller
-  authentication exists.
+  (including a separate sensitive-read permission, which
+  only widens an existing read grant), confirmation for
+  destructive actions, and audit; it is not a network
+  endpoint until a suite agent bus with caller
+  authentication exists. List/search always mask sensitive
+  entries, sensitivity is re-detected from the text rather
+  than trusted from the stored flag, search cannot probe
+  secret contents, and agents cannot add sensitive-looking
+  text at all (so `add` cannot plant a secret or confirm
+  one is already present via dedupe). The only reveal is
+  an audited `get` with the sensitive permission. Masked
+  views still expose metadata: kind, pinned state,
+  creation time, and character count. Audit details never
+  contain entry text; the in-memory trail is bounded
+  (1,024 entries, oldest dropped with a dropped count a
+  host can check), so a host that needs a complete trail
+  must export it before it wraps.
 
 ## Core (`src/lib.rs`)
 
@@ -111,15 +131,23 @@ transform-preview states).
   (possible only via many large pinned entries, which are
   cap-exempt) is refused before either file is touched, so
   the previous loadable store and backup survive.
-- `transform` — pure text transforms applied as new entries
-  (original kept); sensitive entries are refused outright,
-  so a transformed secret is never produced or persisted.
-  Hex decode accepts only unseparated even-length hex, and
-  JSON minify validates strictly while copying string,
-  number, and literal tokens verbatim.
-- `agent` — semantic facade: masked list/search, audited
-  sensitive reads, add/delete/clear behind permissions +
-  confirmation.
+- `transform` — 36 pure text transforms (case incl.
+  Pascal/CONSTANT, slug/snake/camel, line sort/dedupe/
+  natural sort/blank/trim/join, HTML strip/escape/unescape
+  with single-pass entity decoding, URL/email/number
+  extraction, JSON pretty-print/minify (strict validation,
+  tokens copied verbatim), base64/base64url, hex (unseparated
+  even-length only) and URL encode/decode with strict
+  padding/alphabet validation, quoting, Markdown link,
+  line-ending normalisation). Sensitive entries are refused,
+  re-detected from the text rather than trusting the stored
+  flag; input/output caps bound expansion. Results are added
+  as new entries, the original is never destroyed.
+- `agent` — semantic facade: masked list/search with
+  re-detected sensitivity, audited sensitive reads,
+  sensitive-add refusal, add/delete/clear behind
+  permissions + confirmation, bounded audit with
+  dedupe/eviction/sensitive-delete notes.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

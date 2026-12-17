@@ -54,7 +54,7 @@ pub use crabby_suite_ui::png;
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasInfo};
 pub use canvas::{
     blend_over, decode_to_canvas, demo_artwork, encode_bmp, harmonies, hsv_to_argb, lerp_color,
-    rgb_to_hsv, Canvas, History, SelectionTransform,
+    rgb_to_hsv, Canvas, History, SelectionTransform, MAX_CANVAS_DIM,
 };
 pub use document::{
     blend_layer_pixel, Adjustment, BlendMode, DocHistory, Document, Layer, Selection,
@@ -63,7 +63,7 @@ pub use document::{
 pub use font_picker::{FontCatalog, FontFamily, FontPicker, ResolvedFont};
 pub use paint_ops::{
     gradient_color, gradient_fill, stroke_dynamic, BrushDynamics, GradientKind, Stabilizer,
-    StrokePoint,
+    StrokePoint, MAX_STROKE_STAMPS,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use project::{

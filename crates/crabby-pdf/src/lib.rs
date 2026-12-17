@@ -97,7 +97,7 @@ pub use linearized::{
     validate_linearized, HintTables, Linearization, PageHint, PageOffsetHintTable, SharedGroupHint,
     SharedObjectHintTable, SharedReference,
 };
-pub use optional_content::{OptionalContent, OptionalContentGroup};
+pub use optional_content::{LayerDisplayRow, OptionalContent, OptionalContentGroup};
 pub use outline_nav::{
     active_row, breadcrumb, group_hits_by_page, highlight_segments, next_section_page,
     outline_rows, prev_section_page, search_outline, section_progress, visible_rows, HitGroup,

@@ -95,9 +95,19 @@ right; click an entry to reuse its result.
   M+/M- reports out-of-range and keeps the old register.
   Paste translates calculator glyphs (`× ÷ − π √`, fullwidth
   digits/operators) instead of dropping them.
-- Units: Length, Mass, Temperature (affine), Area, Volume,
-  Speed, Data, Time, Energy, Pressure, Power, Force, Angle,
-  Frequency (Hz, kHz, MHz, GHz, THz, rpm), Fuel economy.
+- Units: Length, Mass, Temperature (affine, incl. Rankine),
+  Area, Volume, Speed, Data, Time, Energy, Pressure, Power,
+  Force, Angle, Frequency (Hz, kHz, MHz, GHz, THz, rpm),
+  Fuel economy (reciprocal). The library
+  converter also parses typed quantities (`1.5 km`, `72°F`,
+  `.5 km`, `1,500 m`, `5 feet`, `5'10"`) with US spellings,
+  plurals and aliases (`kph`, `lbs`, `sq ft`, `cc`); case
+  distinguishes `kn` (knot) from `kN` (kilonewton), while
+  other symbols match case-insensitively (`mb` is megabyte,
+  megabit is `Mbit`). Temperatures below absolute zero,
+  non-positive fuel economy, and results that overflow the
+  finite range are refused rather than shown as negative
+  Kelvin or infinity.
 - Programmer: HEX/DEC/OCT/BIN, 8/16/32/64-bit words with
   two's-complement DEC display, AND/OR/XOR/NOT/shifts, and a
   64-bit grid you can click to toggle bits in the word.
@@ -178,7 +188,10 @@ right; click an entry to reuse its result.
   formatting with ~12 significant digits.
 - `calc` — keypad state machine: token-wise editing, live
   preview, history tape (capped), memory register.
-- `convert` — unit categories and programmer integer math.
+- `convert` — unit categories (linear, affine temperature,
+  reciprocal fuel economy), typed-quantity parsing with
+  aliases/plurals/compound feet-inches, readable-unit
+  selection, and programmer integer math.
 - `analysis` — dataset statistics, linear regression, date
   arithmetic, loan/compound-growth maths.
 - `graph` — discontinuity-aware sampling, roots/extrema,

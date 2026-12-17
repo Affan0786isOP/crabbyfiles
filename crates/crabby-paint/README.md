@@ -78,8 +78,12 @@ Zooming past fit clips the canvas, checkerboard, selection
 outline/handles and text overlays to the canvas viewport
 (the card area above the zoom controls); pointer mapping
 uses the same viewport, so clicks on the tools/palette/
-toolbar never land on the canvas underneath. There is no
-pan/scroll yet — the zoomed view stays centred.
+toolbar never land on the canvas underneath. While the
+zoomed canvas overflows, pan with Space+drag (canvas
+focused), middle-drag, the mouse wheel over the canvas, or
+the edge scrollbars (draggable, and Left/Right adjustable
+when focused); the pan is clamped so the canvas always
+covers the viewport, and Fit/New/Open recentre it.
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
 D brush dynamics panel, M mask paint cycle, P/B/A/E/G/S/L/R/O/I
 tool shortcuts.
@@ -174,7 +178,14 @@ tool shortcuts.
   and gap-free strokes, spray, shapes, gradient, tolerance
   flood fill, selection regions, adjustments, HSV/harmony
   colour math, BMP encoder, engine decoder import, seeded
-  demo artwork drawn with the same primitives.
+  demo artwork drawn with the same primitives. Geometry is
+  clipped to the canvas (huge/off-canvas drag boxes and
+  stroke endpoints cannot hang painting), non-finite
+  coordinates/parameters are refused or sanitised, canvas
+  dimensions cap at 8192 per axis, flood fill is a scanline
+  span fill with tolerance measured against the seed colour,
+  and blur/sharpen work in premultiplied alpha so transparent
+  pixels' stored RGB cannot tint opaque neighbours.
 - `document` — layered document: named layers with
   visibility, opacity, 12 blend modes, paintable masks and
   retained editable text objects (capped at 512 per layer,
@@ -195,7 +206,11 @@ tool shortcuts.
   with diacritic folding; a no-match search selects nothing
   rather than confirming a hidden family).
 - `paint_ops` — brush dynamics (pressure/velocity/taper/
-  spacing/stabilizer) and multi-stop gradient fills.
+  spacing/stabilizer) and multi-stop gradient fills. Dynamic
+  strokes clip each segment to the canvas before
+  interpolating, count only stamps actually laid, never
+  double-stamp the endpoint, and cap at 262144 stamps;
+  gradient stops are sorted once per fill, not per pixel.
 - `project` — layered `.crabbypaint` format (defensive decode:
   caps, bounds checks, checksum, strict field values; corrupt
   or newer-version files are rejected with the reason;

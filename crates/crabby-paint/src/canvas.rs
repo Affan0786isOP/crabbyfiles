@@ -26,6 +26,71 @@ fn centred(sel: crate::document::Selection, width: u32, height: u32) -> crate::d
     }
 }
 
+/// Largest canvas dimension (either axis). `Canvas::new` clamps
+/// to this and `Canvas::from_pixels` refuses beyond it, so a
+/// canvas is at most 8192x8192 and every `width as i32` /
+/// index computation in this module stays in range.
+pub const MAX_CANVAS_DIM: u32 = 8192;
+
+/// Clamp `v` to `lo..=hi`, mapping NaN to `fallback` (plain
+/// `f32::clamp` propagates NaN, which then poisons geometry
+/// and colour math instead of being refused).
+pub(crate) fn clamp_or(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_nan() {
+        fallback
+    } else {
+        v.clamp(lo, hi)
+    }
+}
+
+/// Liang-Barsky clip of segment a->b to an axis-aligned rect.
+/// Returns the surviving parameter range, or `None` when the
+/// segment misses the rect entirely. Non-finite endpoints miss.
+/// Computed in f64: with f32, a segment starting at x=-1e9 has
+/// its entry parameter rounded to exactly 1.0 and the visible
+/// part is lost.
+pub(crate) fn clip_segment(
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> Option<(f64, f64)> {
+    if ![ax, ay, bx, by].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (ax, ay, bx, by) = (ax as f64, ay as f64, bx as f64, by as f64);
+    let (min_x, min_y, max_x, max_y) = (min_x as f64, min_y as f64, max_x as f64, max_y as f64);
+    let (dx, dy) = (bx - ax, by - ay);
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, q) in [
+        (-dx, ax - min_x),
+        (dx, max_x - ax),
+        (-dy, ay - min_y),
+        (dy, max_y - ay),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((t0, t1))
+}
+
 /// Blend `src` over `dst` (both ARGB, non-premultiplied).
 pub fn blend_over(dst: u32, src: u32) -> u32 {
     let sa = (src >> 24) & 0xff;
@@ -47,7 +112,7 @@ pub fn blend_over(dst: u32, src: u32) -> u32 {
 
 /// Interpolate two ARGB colours (t 0..1), alpha included.
 pub fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
+    let t = clamp_or(t, 0.0, 1.0, 0.0);
     let mut out = 0u32;
     for shift in [24u32, 16, 8, 0] {
         let av = ((a >> shift) & 0xff) as f32;
@@ -59,7 +124,11 @@ pub fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
 
 /// RGB (0..255) to HSV: hue 0..360, saturation/value 0..1.
 pub fn rgb_to_hsv(r: u32, g: u32, b: u32) -> (f32, f32, f32) {
-    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let (r, g, b) = (
+        r.min(255) as f32 / 255.0,
+        g.min(255) as f32 / 255.0,
+        b.min(255) as f32 / 255.0,
+    );
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let d = max - min;
@@ -79,10 +148,12 @@ pub fn rgb_to_hsv(r: u32, g: u32, b: u32) -> (f32, f32, f32) {
 
 /// HSV (hue degrees, saturation/value 0..1) to opaque ARGB.
 pub fn hsv_to_argb(hue: f32, sat: f32, val: f32) -> u32 {
+    let hue = if hue.is_finite() { hue } else { 0.0 };
     let h = hue.rem_euclid(360.0) / 60.0;
-    let c = val.clamp(0.0, 1.0) * sat.clamp(0.0, 1.0);
+    let val = clamp_or(val, 0.0, 1.0, 0.0);
+    let c = val * clamp_or(sat, 0.0, 1.0, 0.0);
     let x = c * (1.0 - (h % 2.0 - 1.0).abs());
-    let m = val.clamp(0.0, 1.0) - c;
+    let m = val - c;
     let (r, g, b) = match h as i32 {
         0 => (c, x, 0.0),
         1 => (x, c, 0.0),
@@ -186,8 +257,8 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(width: u32, height: u32, background: u32) -> Self {
-        let width = width.clamp(1, 8192);
-        let height = height.clamp(1, 8192);
+        let width = width.clamp(1, MAX_CANVAS_DIM);
+        let height = height.clamp(1, MAX_CANVAS_DIM);
         Self {
             width,
             height,
@@ -196,7 +267,16 @@ impl Canvas {
     }
 
     pub fn from_pixels(width: u32, height: u32, pixels: Vec<u32>) -> Option<Self> {
-        if pixels.len() != (width * height) as usize || width == 0 || height == 0 {
+        // Checked in u64: `width * height` in u32 wraps (e.g.
+        // 65536x65536 -> 0), which used to accept a huge canvas
+        // backed by an empty buffer that panicked on first use.
+        let expected = width as u64 * height as u64;
+        if width == 0
+            || height == 0
+            || width > MAX_CANVAS_DIM
+            || height > MAX_CANVAS_DIM
+            || pixels.len() as u64 != expected
+        {
             return None;
         }
         Some(Self {
@@ -230,11 +310,18 @@ impl Canvas {
     /// Round brush stamp. `hardness` 0..1: 1 is a hard edge,
     /// lower values feather the rim by scaling alpha.
     pub fn stamp(&mut self, cx: f32, cy: f32, radius: f32, color: u32, hardness: f32) {
+        if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() {
+            return;
+        }
+        let hardness = clamp_or(hardness, 0.0, 1.0, 1.0);
         let r = radius.max(0.5);
-        let x0 = (cx - r - 1.0).floor() as i32;
-        let x1 = (cx + r + 1.0).ceil() as i32;
-        let y0 = (cy - r - 1.0).floor() as i32;
-        let y1 = (cy + r + 1.0).ceil() as i32;
+        // Intersect the stamp bbox with the canvas: a huge
+        // radius or far-off centre must not iterate (or hang
+        // on) coordinates that can never be painted.
+        let x0 = ((cx - r - 1.0).floor() as i32).max(0);
+        let x1 = ((cx + r + 1.0).ceil() as i32).min(self.width as i32 - 1);
+        let y0 = ((cy - r - 1.0).floor() as i32).max(0);
+        let y1 = ((cy + r + 1.0).ceil() as i32).min(self.height as i32 - 1);
         let base_alpha = (color >> 24) & 0xff;
         for y in y0..=y1 {
             for x in x0..=x1 {
@@ -274,15 +361,36 @@ impl Canvas {
         color: u32,
         hardness: f32,
     ) {
-        let dist = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
-        let step = (radius * 0.35).max(0.6);
+        if !radius.is_finite() {
+            return;
+        }
+        let r = radius.max(0.5);
+        // Clip to the canvas grown by the radius first: a
+        // segment from far off-canvas (or with non-finite
+        // endpoints) otherwise steps billions of stamps that
+        // paint nothing before reaching the visible part.
+        let Some((t0, t1)) = clip_segment(
+            ax,
+            ay,
+            bx,
+            by,
+            -r - 1.0,
+            -r - 1.0,
+            self.width as f32 + r + 1.0,
+            self.height as f32 + r + 1.0,
+        ) else {
+            return;
+        };
+        let dist =
+            ((bx as f64 - ax as f64).powi(2) + (by as f64 - ay as f64).powi(2)).sqrt() * (t1 - t0);
+        let step = (r * 0.35).max(0.6) as f64;
         let steps = (dist / step).ceil().max(1.0) as i32;
         for i in 0..=steps {
-            let t = i as f32 / steps as f32;
+            let t = t0 + (t1 - t0) * i as f64 / steps as f64;
             self.stamp(
-                ax + (bx - ax) * t,
-                ay + (by - ay) * t,
-                radius,
+                (ax as f64 + (bx as f64 - ax as f64) * t) as f32,
+                (ay as f64 + (by as f64 - ay as f64) * t) as f32,
+                r,
                 color,
                 hardness,
             );
@@ -306,13 +414,15 @@ impl Canvas {
         let (xa, xb) = (x0.min(x1), x0.max(x1));
         let (ya, yb) = (y0.min(y1), y0.max(y1));
         if filled {
-            for y in ya..=yb {
-                for x in xa..=xb {
+            // Clip the loop to the canvas; the drag box may be
+            // far larger than (or entirely off) the canvas.
+            for y in ya.max(0)..=yb.min(self.height as i32 - 1) {
+                for x in xa.max(0)..=xb.min(self.width as i32 - 1) {
                     self.set(x, y, color);
                 }
             }
         } else {
-            let w = width.max(1.0);
+            let w = clamp_or(width, 1.0, f32::MAX, 1.0);
             self.line_shape(xa as f32, ya as f32, xb as f32, ya as f32, w, color);
             self.line_shape(xb as f32, ya as f32, xb as f32, yb as f32, w, color);
             self.line_shape(xb as f32, yb as f32, xa as f32, yb as f32, w, color);
@@ -335,8 +445,8 @@ impl Canvas {
         let (cx, cy) = ((xa + xb) / 2.0, (ya + yb) / 2.0);
         let (rx, ry) = (((xb - xa) / 2.0).max(0.5), ((yb - ya) / 2.0).max(0.5));
         if filled {
-            for y in ya as i32..=yb as i32 {
-                for x in xa as i32..=xb as i32 {
+            for y in (ya as i32).max(0)..=(yb as i32).min(self.height as i32 - 1) {
+                for x in (xa as i32).max(0)..=(xb as i32).min(self.width as i32 - 1) {
                     let nx = (x as f32 + 0.5 - cx) / rx;
                     let ny = (y as f32 + 0.5 - cy) / ry;
                     if nx * nx + ny * ny <= 1.0 {
@@ -347,7 +457,11 @@ impl Canvas {
         } else {
             // Stamp along the parametric curve.
             let circumference = std::f32::consts::PI * (rx + ry);
-            let steps = (circumference * 2.0).ceil().max(24.0) as i32;
+            // Cap the sample count: segments between samples
+            // are stroked, so a huge ellipse stays continuous
+            // (and near-straight across the canvas) without
+            // billions of samples.
+            let steps = (circumference * 2.0).ceil().clamp(24.0, 32768.0) as i32;
             let mut prev: Option<(f32, f32)> = None;
             for i in 0..=steps {
                 let a = i as f32 / steps as f32 * std::f32::consts::TAU;
@@ -363,6 +477,15 @@ impl Canvas {
     /// Flood fill from (x, y): replaces the connected region
     /// whose colour is within `tolerance` (per channel) of the
     /// seed colour. Returns pixels changed.
+    ///
+    /// Scanline span fill: each horizontal run is filled in
+    /// one pass and only run starts are queued, so the work
+    /// stack stays proportional to the number of runs rather
+    /// than pushing every pixel's four neighbours (which on a
+    /// large uniform canvas queued several entries per pixel).
+    /// Tolerance is always measured against the seed colour,
+    /// never the neighbouring pixel, so a slow gradient cannot
+    /// leak the fill across the whole image.
     pub fn flood_fill(&mut self, x: i32, y: i32, color: u32, tolerance: u8) -> usize {
         let Some(seed) = self.get(x, y) else {
             return 0;
@@ -378,24 +501,60 @@ impl Canvas {
             })
         };
         let (w, h) = (self.width as i32, self.height as i32);
+        // A filled pixel may still be within tolerance of the
+        // seed (when `color` is), so "already filled" cannot be
+        // inferred from the pixel value alone.
         let mut visited = vec![false; self.pixels.len()];
         let mut stack = vec![(x, y)];
         let mut changed = 0usize;
-        while let Some((cx, cy)) = stack.pop() {
-            if cx < 0 || cy < 0 || cx >= w || cy >= h {
+        while let Some((sx, sy)) = stack.pop() {
+            if sy < 0 || sy >= h {
                 continue;
             }
-            let i = (cy * w + cx) as usize;
-            if visited[i] || !close(self.pixels[i]) {
-                continue;
+            // Walk to the left edge of this run.
+            let mut lx = sx;
+            while lx >= 0 {
+                let i = (sy * w + lx) as usize;
+                if visited[i] || !close(self.pixels[i]) {
+                    break;
+                }
+                lx -= 1;
             }
-            visited[i] = true;
-            self.pixels[i] = color;
-            changed += 1;
-            stack.push((cx + 1, cy));
-            stack.push((cx - 1, cy));
-            stack.push((cx, cy + 1));
-            stack.push((cx, cy - 1));
+            lx += 1;
+            let mut span_up = false;
+            let mut span_down = false;
+            let mut cx = lx;
+            while cx < w {
+                let i = (sy * w + cx) as usize;
+                if visited[i] || !close(self.pixels[i]) {
+                    break;
+                }
+                visited[i] = true;
+                self.pixels[i] = color;
+                changed += 1;
+                // Queue one seed per contiguous run above/below.
+                if sy > 0 {
+                    let above = ((sy - 1) * w + cx) as usize;
+                    let open = !visited[above] && close(self.pixels[above]);
+                    if open && !span_up {
+                        stack.push((cx, sy - 1));
+                        span_up = true;
+                    } else if !open {
+                        span_up = false;
+                    }
+                }
+                if sy + 1 < h {
+                    let below = ((sy + 1) * w + cx) as usize;
+                    let open = !visited[below] && close(self.pixels[below]);
+                    if open && !span_down {
+                        stack.push((cx, sy + 1));
+                        span_down = true;
+                    } else if !open {
+                        span_down = false;
+                    }
+                }
+                cx += 1;
+            }
         }
         changed
     }
@@ -403,6 +562,11 @@ impl Canvas {
     /// Resize keeping the top-left anchored; new area gets
     /// `background`.
     pub fn resize(&mut self, width: u32, height: u32, background: u32) {
+        // Clamp before copying: `Canvas::new` clamps its own
+        // dimensions, so copying with the unclamped stride
+        // panicked (or wrote the wrong rows) past the cap.
+        let width = width.clamp(1, MAX_CANVAS_DIM);
+        let height = height.clamp(1, MAX_CANVAS_DIM);
         let mut next = Canvas::new(width, height, background);
         let copy_w = width.min(self.width);
         let copy_h = height.min(self.height);
@@ -465,7 +629,10 @@ impl Canvas {
     /// map back into source space, so halving averages each
     /// 2x2 block and doubling stays smooth without ringing.
     pub fn scaled(&self, width: u32, height: u32) -> Canvas {
-        let (dw, dh) = (width.clamp(1, 8192), height.clamp(1, 8192));
+        let (dw, dh) = (
+            width.clamp(1, MAX_CANVAS_DIM),
+            height.clamp(1, MAX_CANVAS_DIM),
+        );
         let mut out = Canvas::new(dw, dh, 0);
         for dy in 0..dh {
             let sy = ((dy as f32 + 0.5) * self.height as f32 / dh as f32 - 0.5)
@@ -592,7 +759,11 @@ impl Canvas {
         }
     }
 
-    /// Simple 3x3 box blur, one pass.
+    /// Simple 3x3 box blur, one pass. Averaged in
+    /// premultiplied alpha (like `scaled`), so the RGB stored
+    /// in fully transparent pixels cannot tint opaque
+    /// neighbours; a fully transparent neighbourhood stays
+    /// transparent black.
     pub fn blur(&mut self) {
         let (w, h) = (self.width as i32, self.height as i32);
         let src = self.pixels.clone();
@@ -603,32 +774,42 @@ impl Canvas {
         };
         for y in 0..h {
             for x in 0..w {
+                // [sum a, sum r*a, sum g*a, sum b*a]
                 let mut sums = [0u32; 4];
                 for dy in -1..=1 {
                     for dx in -1..=1 {
                         let px = sample(x + dx, y + dy);
-                        sums[0] += (px >> 24) & 0xff;
-                        sums[1] += (px >> 16) & 0xff;
-                        sums[2] += (px >> 8) & 0xff;
-                        sums[3] += px & 0xff;
+                        let a = (px >> 24) & 0xff;
+                        sums[0] += a;
+                        for (i, shift) in [16u32, 8, 0].iter().enumerate() {
+                            sums[i + 1] += ((px >> shift) & 0xff) * a;
+                        }
                     }
                 }
-                self.pixels[(y * w + x) as usize] = ((sums[0] / 9) << 24)
-                    | ((sums[1] / 9) << 16)
-                    | ((sums[2] / 9) << 8)
-                    | (sums[3] / 9);
+                let a = (sums[0] + 4) / 9;
+                self.pixels[(y * w + x) as usize] = if sums[0] == 0 {
+                    0
+                } else {
+                    let chan = |v: u32| ((v + sums[0] / 2) / sums[0]).min(255);
+                    (a << 24) | (chan(sums[1]) << 16) | (chan(sums[2]) << 8) | chan(sums[3])
+                };
             }
         }
     }
     /// Erase alpha towards transparency (upper layers). `strength`
     /// 0..1 is the fraction of alpha removed at the stamp centre.
     pub fn erase_stamp(&mut self, cx: f32, cy: f32, radius: f32, strength: f32) {
+        if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() {
+            return;
+        }
+        let strength = clamp_or(strength, 0.0, 1.0, 0.0);
         let r = radius.max(0.5);
-        for y in (cy - r - 1.0).floor() as i32..=(cy + r + 1.0).ceil() as i32 {
-            for x in (cx - r - 1.0).floor() as i32..=(cx + r + 1.0).ceil() as i32 {
-                if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-                    continue;
-                }
+        let x0 = ((cx - r - 1.0).floor() as i32).max(0);
+        let x1 = ((cx + r + 1.0).ceil() as i32).min(self.width as i32 - 1);
+        let y0 = ((cy - r - 1.0).floor() as i32).max(0);
+        let y1 = ((cy + r + 1.0).ceil() as i32).min(self.height as i32 - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
                 let dx = x as f32 + 0.5 - cx;
                 let dy = y as f32 + 0.5 - cy;
                 if (dx * dx + dy * dy).sqrt() > r {
@@ -636,7 +817,7 @@ impl Canvas {
                 }
                 let i = (y as u32 * self.width + x as u32) as usize;
                 let px = self.pixels[i];
-                let a = ((px >> 24) & 0xff) as f32 * (1.0 - strength.clamp(0.0, 1.0));
+                let a = ((px >> 24) & 0xff) as f32 * (1.0 - strength);
                 self.pixels[i] = if a < 0.5 {
                     0
                 } else {
@@ -647,11 +828,33 @@ impl Canvas {
     }
 
     pub fn erase_stroke(&mut self, ax: f32, ay: f32, bx: f32, by: f32, radius: f32) {
-        let dist = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
-        let steps = (dist / (radius * 0.35).max(0.6)).ceil().max(1.0) as i32;
+        if !radius.is_finite() {
+            return;
+        }
+        let r = radius.max(0.5);
+        let Some((t0, t1)) = clip_segment(
+            ax,
+            ay,
+            bx,
+            by,
+            -r - 1.0,
+            -r - 1.0,
+            self.width as f32 + r + 1.0,
+            self.height as f32 + r + 1.0,
+        ) else {
+            return;
+        };
+        let dist =
+            ((bx as f64 - ax as f64).powi(2) + (by as f64 - ay as f64).powi(2)).sqrt() * (t1 - t0);
+        let steps = (dist / (r * 0.35).max(0.6) as f64).ceil().max(1.0) as i32;
         for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            self.erase_stamp(ax + (bx - ax) * t, ay + (by - ay) * t, radius, 1.0);
+            let t = t0 + (t1 - t0) * i as f64 / steps as f64;
+            self.erase_stamp(
+                (ax as f64 + (bx as f64 - ax as f64) * t) as f32,
+                (ay as f64 + (by as f64 - ay as f64) * t) as f32,
+                r,
+                1.0,
+            );
         }
     }
 
@@ -668,6 +871,13 @@ impl Canvas {
         density: u32,
         seed: &mut u64,
     ) {
+        if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() {
+            return;
+        }
+        // A caller-supplied density must not hang the app;
+        // a million dots already saturates any canvas region.
+        let density = density.min(1 << 20);
+        let radius = radius.abs();
         if *seed == 0 {
             *seed = 0x9e37_79b9_7f4a_7c15;
         }
@@ -723,11 +933,14 @@ impl Canvas {
 
     /// Filled polygon (even-odd scanline fill).
     pub fn polygon_shape(&mut self, points: &[(f32, f32)], color: u32) {
-        if points.len() < 3 {
+        if points.len() < 3 || points.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
             return;
         }
-        let min_y = points.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor() as i32;
-        let max_y = points.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil() as i32;
+        // Scan only rows the canvas has, however large the
+        // polygon's bounding box is.
+        let min_y = (points.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor() as i32).max(0);
+        let max_y = (points.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil() as i32)
+            .min(self.height as i32 - 1);
         for y in min_y..=max_y {
             let cy = y as f32 + 0.5;
             let mut nodes: Vec<f32> = Vec::new();
@@ -740,10 +953,12 @@ impl Canvas {
             }
             nodes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             for pair in nodes.as_chunks::<2>().0 {
-                let mut x = pair[0].ceil() as i32;
-                while (x as f32) < pair[1] {
-                    self.set(x, y, color);
-                    x += 1;
+                let x_start = (pair[0].ceil() as i32).max(0);
+                let x_end = (pair[1].ceil() as i32).min(self.width as i32);
+                for x in x_start..x_end {
+                    if (x as f32) < pair[1] {
+                        self.set(x, y, color);
+                    }
                 }
             }
         }
@@ -761,9 +976,14 @@ impl Canvas {
         color: u32,
         filled: bool,
     ) {
-        let cx = (x0.min(x1) + x0.max(x1)) as f32 / 2.0;
-        let cy = (y0.min(y1) + y0.max(y1)) as f32 / 2.0;
-        let outer = ((x1 - x0).abs().min((y1 - y0).abs())) as f32 / 2.0;
+        // i64 intermediates: drag-box extremes overflow i32
+        // in `(min + max)` / `(x1 - x0)` arithmetic.
+        let cx = (x0.min(x1) as i64 + x0.max(x1) as i64) as f32 / 2.0;
+        let cy = (y0.min(y1) as i64 + y0.max(y1) as i64) as f32 / 2.0;
+        let outer = ((x1 as i64 - x0 as i64)
+            .abs()
+            .min((y1 as i64 - y0 as i64).abs())) as f32
+            / 2.0;
         let inner = outer * 0.45;
         let mut pts = Vec::with_capacity(10);
         for i in 0..10 {
@@ -808,10 +1028,11 @@ impl Canvas {
             let cy = y.clamp(ya + rr, yb - rr);
             (x - cx).powi(2) + (y - cy).powi(2) <= rr * rr + 0.5
         };
-        for y in ya as i32..=yb as i32 {
-            for x in xa as i32..=xb as i32 {
+        let width = clamp_or(width, 1.0, f32::MAX, 1.0);
+        for y in (ya as i32).max(0)..=(yb as i32).min(self.height as i32 - 1) {
+            for x in (xa as i32).max(0)..=(xb as i32).min(self.width as i32 - 1) {
                 let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                if inside(fx, fy, 0.0) && (filled || !inside(fx, fy, width.max(1.0))) {
+                if inside(fx, fy, 0.0) && (filled || !inside(fx, fy, width)) {
                     self.set(x, y, color);
                 }
             }
@@ -834,16 +1055,16 @@ impl Canvas {
         let (xa, xb) = (x0.min(x1), x0.max(x1));
         let (ya, yb) = (y0.min(y1), y0.max(y1));
         let span = if vertical {
-            (yb - ya).max(1)
+            (yb as i64 - ya as i64).max(1)
         } else {
-            (xb - xa).max(1)
+            (xb as i64 - xa as i64).max(1)
         } as f32;
-        for y in ya..=yb {
-            for x in xa..=xb {
+        for y in ya.max(0)..=yb.min(self.height as i32 - 1) {
+            for x in xa.max(0)..=xb.min(self.width as i32 - 1) {
                 let t = if vertical {
-                    (y - ya) as f32 / span
+                    (y as i64 - ya as i64) as f32 / span
                 } else {
-                    (x - xa) as f32 / span
+                    (x as i64 - xa as i64) as f32 / span
                 };
                 self.set(x, y, lerp_color(from, to, t));
             }
@@ -879,8 +1100,10 @@ impl Canvas {
     pub fn paste(&mut self, src: &Canvas, x: i32, y: i32) {
         for sy in 0..src.height as i32 {
             for sx in 0..src.width as i32 {
-                if let Some(px) = src.get(sx, sy) {
-                    self.set(x + sx, y + sy, px);
+                if let (Some(px), Some(dx), Some(dy)) =
+                    (src.get(sx, sy), x.checked_add(sx), y.checked_add(sy))
+                {
+                    self.set(dx, dy, px);
                 }
             }
         }
@@ -1021,6 +1244,14 @@ impl Canvas {
 
     /// Brightness (-1..1) and contrast (0..3, 1 = unchanged).
     pub fn adjust_brightness_contrast(&mut self, brightness: f32, contrast: f32) {
+        // Non-finite parameters are refused outright rather
+        // than blackening the canvas through NaN channel math;
+        // finite ones clamp to the documented ranges.
+        if !brightness.is_finite() || !contrast.is_finite() {
+            return;
+        }
+        let brightness = brightness.clamp(-1.0, 1.0);
+        let contrast = contrast.clamp(0.0, 3.0);
         for px in &mut self.pixels {
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
@@ -1034,6 +1265,10 @@ impl Canvas {
 
     /// Saturation scale (0 = grayscale, 1 = unchanged, >1 vivid).
     pub fn adjust_saturation(&mut self, scale: f32) {
+        if !scale.is_finite() {
+            return;
+        }
+        let scale = scale.clamp(0.0, 4.0);
         for px in &mut self.pixels {
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
@@ -1060,23 +1295,37 @@ impl Canvas {
         }
     }
 
-    /// 3x3 sharpen convolution (centre 5, neighbours -1).
+    /// 3x3 sharpen convolution (centre 5, neighbours -1),
+    /// computed on premultiplied RGB so transparent pixels'
+    /// stored colour cannot halo opaque neighbours. Alpha
+    /// itself is preserved; fully transparent pixels stay
+    /// transparent black.
     pub fn sharpen(&mut self) {
         let (w, h) = (self.width as i32, self.height as i32);
         let src = self.pixels.clone();
         let sample =
             |x: i32, y: i32| -> u32 { src[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize] };
+        // Premultiplied channel value (0..=255*255).
+        let premul =
+            |px: u32, shift: u32| -> i32 { (((px >> shift) & 0xff) * ((px >> 24) & 0xff)) as i32 };
         for y in 0..h {
             for x in 0..w {
                 let c = sample(x, y);
+                let a = (c >> 24) & 0xff;
+                if a == 0 {
+                    self.pixels[(y * w + x) as usize] = 0;
+                    continue;
+                }
                 let mut out = c & 0xff00_0000;
                 for shift in [16u32, 8, 0] {
-                    let v = 5 * ((c >> shift) & 0xff) as i32
-                        - ((sample(x - 1, y) >> shift) & 0xff) as i32
-                        - ((sample(x + 1, y) >> shift) & 0xff) as i32
-                        - ((sample(x, y - 1) >> shift) & 0xff) as i32
-                        - ((sample(x, y + 1) >> shift) & 0xff) as i32;
-                    out |= (v.clamp(0, 255) as u32) << shift;
+                    let v = 5 * premul(c, shift)
+                        - premul(sample(x - 1, y), shift)
+                        - premul(sample(x + 1, y), shift)
+                        - premul(sample(x, y - 1), shift)
+                        - premul(sample(x, y + 1), shift);
+                    // Unpremultiply by the centre alpha.
+                    let chan = (v / a as i32).clamp(0, 255) as u32;
+                    out |= chan << shift;
                 }
                 self.pixels[(y * w + x) as usize] = out;
             }
@@ -1949,5 +2198,117 @@ mod tests {
             c.get(dest.x + dest.width as i32 - 3, dest.y + 1),
             Some(WHITE)
         );
+    }
+
+    #[test]
+    fn from_pixels_and_resize_dimension_guards() {
+        // u32 wrap: 65536*65536 == 0 used to accept an empty
+        // buffer as a huge canvas.
+        assert!(Canvas::from_pixels(65536, 65536, Vec::new()).is_none());
+        assert!(Canvas::from_pixels(8193, 1, vec![0; 8193]).is_none());
+        assert!(Canvas::from_pixels(0, 4, Vec::new()).is_none());
+        assert!(Canvas::from_pixels(4, 4, vec![0; 15]).is_none());
+        assert!(Canvas::from_pixels(4, 4, vec![0; 16]).is_some());
+        // Resize past the cap clamps instead of panicking on
+        // the unclamped copy stride, and keeps top-left pixels.
+        let mut c = Canvas::new(4, 4, WHITE);
+        c.set(0, 0, RED);
+        c.resize(100_000, 2, BLACK);
+        assert_eq!((c.width, c.height), (MAX_CANVAS_DIM, 2));
+        assert_eq!(c.get(0, 0), Some(RED));
+        assert_eq!(c.get(100, 1), Some(BLACK));
+    }
+
+    #[test]
+    fn hostile_geometry_is_clipped_not_hung() {
+        let mut c = Canvas::new(20, 20, WHITE);
+        // Non-finite centres/radii paint nothing (NaN used to
+        // fall through the distance check and paint at 0,0).
+        c.stamp(f32::NAN, 10.0, 5.0, RED, 1.0);
+        c.stamp(10.0, 10.0, f32::INFINITY, RED, 1.0);
+        c.erase_stamp(f32::NAN, f32::NAN, 5.0, 1.0);
+        c.stroke(f32::NAN, 0.0, 10.0, 10.0, 2.0, RED, 1.0);
+        assert!(c.pixels.iter().all(|p| *p == WHITE));
+        // Huge radius still paints the canvas it covers.
+        c.stamp(10.0, 10.0, 1.0e9, RED, 1.0);
+        assert_eq!(c.get(0, 0), Some(RED));
+        // A stroke entering from far off-canvas paints its
+        // visible part; one missing entirely paints nothing.
+        let mut c = Canvas::new(20, 20, WHITE);
+        c.stroke(-1.0e9, 10.0, 10.0, 10.0, 1.5, RED, 1.0);
+        assert_eq!(c.get(5, 10), Some(RED));
+        c.stroke(-1.0e9, -1.0e9, -5.0e8, -5.0e8, 1.5, BLACK, 1.0);
+        assert!(c.pixels.iter().all(|p| *p != BLACK));
+        // Shape drag boxes far beyond the canvas clip their
+        // loops (and i32-extreme boxes do not overflow).
+        let mut c = Canvas::new(10, 10, WHITE);
+        c.rect_shape(i32::MIN, i32::MIN, i32::MAX, i32::MAX, 1.0, RED, true);
+        assert!(c.pixels.iter().all(|p| *p == RED));
+        c.clear(WHITE);
+        c.gradient_rect(i32::MIN, 0, i32::MAX, 9, BLACK, WHITE, false);
+        c.ellipse_shape(
+            -1_000_000, -1_000_000, 1_000_000, 1_000_000, 2.0, RED, false,
+        );
+        c.star_shape(i32::MIN, i32::MIN, i32::MAX, i32::MAX, 2.0, RED, true);
+        c.polygon_shape(&[(-1.0e9, -1.0e9), (1.0e9, -1.0e9), (0.0, 1.0e9)], RED);
+        assert_eq!(c.get(5, 5), Some(RED));
+        let mut seed = 7u64;
+        c.spray(f32::NAN, 5.0, 4.0, BLACK, 100, &mut seed);
+        assert!(c.pixels.iter().all(|p| *p != BLACK));
+        // Paste at i32 extremes does not overflow.
+        let frag = Canvas::new(2, 2, BLACK);
+        c.paste(&frag, i32::MAX, i32::MAX);
+    }
+
+    #[test]
+    fn flood_fill_seed_tolerance_and_diagonal_barrier() {
+        // Tolerance is vs the seed: a 0,10,20,... ramp with
+        // tolerance 15 fills only the first two steps, it does
+        // not leak step-by-step across the ramp.
+        let mut px = Vec::new();
+        for i in 0..10u32 {
+            px.push(0xff00_0000 | (i * 10) << 16 | (i * 10) << 8 | (i * 10));
+        }
+        let mut c = Canvas::from_pixels(10, 1, px).unwrap();
+        assert_eq!(c.flood_fill(0, 0, RED, 15), 2);
+        assert_ne!(c.get(2, 0), Some(RED));
+        // 4-connectivity: a diagonal wall does not leak.
+        let mut c = Canvas::new(5, 5, WHITE);
+        for i in 0..5 {
+            c.pixels[(i * 5 + i) as usize] = BLACK;
+        }
+        let changed = c.flood_fill(4, 0, RED, 0);
+        assert_eq!(changed, 10);
+        assert_eq!(c.get(0, 4), Some(WHITE));
+        // Fill colour within tolerance of the seed still
+        // terminates and fills the whole region exactly once.
+        let mut c = Canvas::new(30, 30, 0xff64_6464);
+        assert_eq!(c.flood_fill(15, 15, 0xff6e_6e6e, 20), 900);
+    }
+
+    #[test]
+    fn blur_and_sharpen_ignore_transparent_rgb() {
+        // Transparent red beside opaque white: premultiplied
+        // blur must not pink-tint the white.
+        let mut c = Canvas::from_pixels(3, 1, vec![0x00ff_0000, WHITE, WHITE]).unwrap();
+        c.blur();
+        let px = c.get(1, 0).unwrap();
+        let (r, g, b) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff);
+        assert_eq!((r, g, b), (255, 255, 255), "no red bleed: {px:08x}");
+        assert!(px >> 24 < 255, "alpha averaged down");
+        // Fully transparent stays transparent black.
+        let mut c = Canvas::new(3, 3, 0x00ff_0000);
+        c.blur();
+        assert!(c.pixels.iter().all(|p| *p == 0));
+        c.sharpen();
+        assert!(c.pixels.iter().all(|p| *p == 0));
+        // Non-finite adjustments refuse instead of blackening.
+        let mut c = Canvas::new(2, 2, RED);
+        c.adjust_brightness_contrast(f32::NAN, 1.0);
+        c.adjust_saturation(f32::INFINITY);
+        assert!(c.pixels.iter().all(|p| *p == RED));
+        // Colour math sanitises NaN.
+        assert_eq!(lerp_color(BLACK, WHITE, f32::NAN), BLACK);
+        assert_eq!(hsv_to_argb(f32::NAN, f32::NAN, f32::NAN), BLACK);
     }
 }

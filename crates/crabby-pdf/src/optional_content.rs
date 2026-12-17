@@ -49,8 +49,29 @@
 //! are not applied to on-screen extraction/rendering and are
 //! warned about; alternate `/Configs` configurations are
 //! parsed for presence only — the default `/D` is what a
-//! reader applies on open, and there is no layer-toggle UI
-//! yet to select another.
+//! reader applies on open, and selecting another
+//! configuration is not supported yet.
+//!
+//! The Layers panel toggles groups through session-only
+//! overrides ([`OptionalContent::set_override`]): an override
+//! replaces the default-configuration ON/OFF state for
+//! extraction and rendering until reset or document close --
+//! it is never written back to the file. Groups listed in
+//! the default configuration's `/Locked` array refuse
+//! overrides, intent-exempt groups (no matching `/Intent`)
+//! cannot be hidden in this viewing context, and turning a
+//! `/RBGroups` member ON turns its radio siblings OFF. The
+//! panel lists groups in the configuration `/Order` display
+//! tree when present: nested arrays become indented rows
+//! under their text-string heading (a nested array headed by
+//! a group reference, as some producers write parent layers,
+//! indents the remaining entries under that group), and
+//! registered groups `/Order` never mentions are appended
+//! in registration order, as the specification requires.
+//! Duplicate or unregistered `/Order` entries are skipped
+//! with a warning; headings left with no groups under them
+//! are dropped. Without `/Order` the panel falls back to
+//! `/OCGs` registration order.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -66,6 +87,11 @@ const MAX_EXPRESSION_DEPTH: usize = 50;
 /// Cap on distinct warnings retained (a hostile file must not
 /// grow the list without bound; warnings are deduplicated).
 const MAX_WARNINGS: usize = 64;
+/// Cap on `/Order` tree nodes walked (a hostile file must not
+/// make the panel build an unbounded row list; entries past
+/// the cap are skipped with a warning and their groups are
+/// appended as unlisted).
+const MAX_ORDER_NODES: usize = 8192;
 
 /// One registered optional content group, in `/OCGs` order.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +108,64 @@ pub struct OptionalContentGroup {
     pub visible: bool,
     /// `/Intent` names (default `["View"]`).
     pub intents: Vec<String>,
+    /// Listed in the default configuration's `/Locked`
+    /// array: the reader must not let the user toggle it.
+    pub locked: bool,
+}
+
+/// One row of the Layers panel display tree, built from the
+/// default configuration's `/Order` array (see module docs).
+/// `path` holds the heading (or parent-group) labels above
+/// the row, outermost first, so a toggle's accessible name
+/// can say which group it belongs to; `depth` is the
+/// indentation level (`path.len()` except for unlabelled
+/// nested arrays, which indent without adding a label).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayerDisplayRow {
+    /// A text-string heading from a nested `/Order` array.
+    /// Headings are presentation only: not toggleable, and
+    /// keyboard traversal skips them.
+    Heading {
+        label: String,
+        depth: usize,
+        path: Vec<String>,
+    },
+    /// A registered group; `index` is its position in
+    /// [`OptionalContent::groups`].
+    Group {
+        index: usize,
+        depth: usize,
+        path: Vec<String>,
+    },
+}
+
+impl LayerDisplayRow {
+    pub fn depth(&self) -> usize {
+        match self {
+            LayerDisplayRow::Heading { depth, .. } | LayerDisplayRow::Group { depth, .. } => *depth,
+        }
+    }
+
+    pub fn path(&self) -> &[String] {
+        match self {
+            LayerDisplayRow::Heading { path, .. } | LayerDisplayRow::Group { path, .. } => path,
+        }
+    }
+
+    /// Group index for toggle rows, `None` for headings.
+    pub fn group_index(&self) -> Option<usize> {
+        match self {
+            LayerDisplayRow::Group { index, .. } => Some(*index),
+            LayerDisplayRow::Heading { .. } => None,
+        }
+    }
+
+    pub fn heading_label(&self) -> Option<&str> {
+        match self {
+            LayerDisplayRow::Heading { label, .. } => Some(label),
+            LayerDisplayRow::Group { .. } => None,
+        }
+    }
 }
 
 /// The document's optional-content model: registered groups
@@ -98,6 +182,14 @@ pub struct OptionalContent {
     states: HashMap<u32, bool>,
     config_intents: Vec<String>,
     alternate_configs: usize,
+    /// Session-only user toggles by group object number,
+    /// replacing the default-configuration state.
+    overrides: HashMap<u32, bool>,
+    /// `/RBGroups` radio-button sets, for toggle exclusivity.
+    rb_groups: Vec<Vec<u32>>,
+    /// Layers panel rows in `/Order` display order (headings
+    /// plus every registered group exactly once).
+    display_rows: Vec<LayerDisplayRow>,
     warnings: RefCell<Vec<String>>,
 }
 
@@ -308,6 +400,23 @@ impl OptionalContent {
         &self.groups
     }
 
+    /// Layers panel rows in display order: `/Order` headings
+    /// and groups (indented by nesting), then any registered
+    /// groups `/Order` did not mention, in registration
+    /// order. Every registered group appears exactly once.
+    pub fn display_rows(&self) -> &[LayerDisplayRow] {
+        &self.display_rows
+    }
+
+    /// Group indices in display order (headings skipped) --
+    /// the keyboard traversal order for the Layers panel.
+    pub fn display_group_order(&self) -> Vec<usize> {
+        self.display_rows
+            .iter()
+            .filter_map(LayerDisplayRow::group_index)
+            .collect()
+    }
+
     /// Number of alternate `/Configs` configurations (not
     /// applied; the default `/D` governs on open).
     pub fn alternate_configs(&self) -> usize {
@@ -317,6 +426,85 @@ impl OptionalContent {
     /// Deduplicated warnings from parsing/evaluation.
     pub fn warnings(&self) -> Vec<String> {
         self.warnings.borrow().clone()
+    }
+
+    /// Effective on-screen visibility of a group right now:
+    /// the session override when one is set and the group's
+    /// intent matches this viewing context, else the
+    /// default-configuration visibility.
+    pub fn effective_visible(&self, group: &OptionalContentGroup) -> bool {
+        match self.overrides.get(&group.object) {
+            Some(on) if self.intent_matches(&group.intents) => *on,
+            _ => group.visible,
+        }
+    }
+
+    /// True when the Layers panel may toggle this group:
+    /// registered, not `/Locked`, and its intent matches the
+    /// viewing context (an intent-exempt group cannot be
+    /// hidden here, so offering a toggle would lie).
+    pub fn is_toggleable(&self, group: &OptionalContentGroup) -> bool {
+        !group.locked && self.intent_matches(&group.intents)
+    }
+
+    /// The session override for a group, when toggled.
+    pub fn override_for(&self, object: u32) -> Option<bool> {
+        self.overrides.get(&object).copied()
+    }
+
+    /// True when any group carries a session override.
+    pub fn has_overrides(&self) -> bool {
+        !self.overrides.is_empty()
+    }
+
+    /// Set (`Some(on)`) or clear (`None`) a group's session
+    /// override. Returns false -- changing nothing -- for an
+    /// unregistered, `/Locked` or intent-exempt group.
+    /// Turning a radio-button member ON also overrides its
+    /// unlocked siblings OFF, matching reader behaviour.
+    pub fn set_override(&mut self, object: u32, on: Option<bool>) -> bool {
+        let Some(group) = self.groups.iter().find(|g| g.object == object) else {
+            return false;
+        };
+        if !self.is_toggleable(group) {
+            return false;
+        }
+        match on {
+            Some(on) => {
+                self.overrides.insert(object, on);
+                if on {
+                    let siblings: Vec<u32> = self
+                        .rb_groups
+                        .iter()
+                        .filter(|members| members.contains(&object))
+                        .flat_map(|members| members.iter().copied())
+                        .filter(|member| *member != object)
+                        .collect();
+                    for sibling in siblings {
+                        let toggleable = self
+                            .groups
+                            .iter()
+                            .find(|g| g.object == sibling)
+                            .is_some_and(|g| self.is_toggleable(g));
+                        if toggleable {
+                            self.overrides.insert(sibling, false);
+                        }
+                    }
+                }
+            }
+            None => {
+                self.overrides.remove(&object);
+            }
+        }
+        true
+    }
+
+    /// Drop every session override, back to the default
+    /// configuration. Returns true when any were set.
+    pub fn clear_overrides(&mut self) -> bool {
+        let had = !self.overrides.is_empty();
+        self.overrides.clear();
+        had
     }
 
     pub(crate) fn warn(&self, message: String) {
@@ -466,6 +654,12 @@ impl OptionalContent {
             }
         }
 
+        // /Locked groups refuse user toggles in the panel.
+        let locked: HashSet<u32> = oc
+            .ref_list(&config, "Locked", resolve)
+            .into_iter()
+            .collect();
+
         // /RBGroups radio-button exclusivity.
         if let Some(Value::Array(rb_groups)) = dict_get(&config, "RBGroups") {
             for rb in rb_groups {
@@ -479,6 +673,7 @@ impl OptionalContent {
                         .collect::<Vec<_>>(),
                     _ => continue,
                 };
+                oc.rb_groups.push(members.clone());
                 let mut kept_on = false;
                 for num in members {
                     if on_state.get(&num) == Some(&true) {
@@ -523,9 +718,210 @@ impl OptionalContent {
                 on,
                 visible,
                 intents,
+                locked: locked.contains(num),
             });
         }
+        oc.display_rows = oc.build_display_rows(&config, resolve);
         oc
+    }
+
+    /// Build the Layers panel rows from the default
+    /// configuration's `/Order` array (see module docs).
+    /// Groups are already registered when this runs, so
+    /// entries resolve against `self.groups`.
+    fn build_display_rows(
+        &self,
+        config: &[(String, Value)],
+        resolve: &ObjectResolver<'_>,
+    ) -> Vec<LayerDisplayRow> {
+        let mut rows: Vec<LayerDisplayRow> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        if let Some(order) = dict_get(config, "Order") {
+            match self.resolve_value(order, resolve) {
+                Value::Array(items) => {
+                    let mut budget = MAX_ORDER_NODES;
+                    self.walk_order(&items, 0, &[], &mut rows, &mut seen, &mut budget, resolve);
+                }
+                Value::Null => {}
+                _ => self.warn(
+                    "default configuration /Order is not an array; \
+                     layers listed in registration order"
+                        .into(),
+                ),
+            }
+        }
+        // Drop headings with no group under them (an empty
+        // collection, or one whose groups were all skipped).
+        let mut kept: Vec<LayerDisplayRow> = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            if let LayerDisplayRow::Heading { depth, .. } = row {
+                let has_group = rows[i + 1..]
+                    .iter()
+                    .take_while(|next| next.depth() > *depth)
+                    .any(|next| next.group_index().is_some());
+                if !has_group {
+                    continue;
+                }
+            }
+            kept.push(row.clone());
+        }
+        // Registered groups /Order never mentioned are
+        // appended in registration order.
+        for index in 0..self.groups.len() {
+            if seen.insert(index) {
+                kept.push(LayerDisplayRow::Group {
+                    index,
+                    depth: 0,
+                    path: Vec::new(),
+                });
+            }
+        }
+        kept
+    }
+
+    /// Walk one `/Order` array level, appending rows.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_order(
+        &self,
+        items: &[Value],
+        depth: usize,
+        path: &[String],
+        rows: &mut Vec<LayerDisplayRow>,
+        seen: &mut HashSet<usize>,
+        budget: &mut usize,
+        resolve: &ObjectResolver<'_>,
+    ) {
+        for item in items {
+            if *budget == 0 {
+                self.warn(
+                    "default configuration /Order is very large; \
+                     remaining entries ignored"
+                        .into(),
+                );
+                return;
+            }
+            *budget -= 1;
+            match item {
+                Value::Ref(num) => match self.groups.iter().position(|g| g.object == *num) {
+                    Some(index) => self.push_order_group(index, depth, path, rows, seen),
+                    None => match self.resolve_value(item, resolve) {
+                        // A nested array or heading string
+                        // reached through a reference.
+                        Value::Array(nested) => self
+                            .walk_order_nested(&nested, depth, path, rows, seen, budget, resolve),
+                        Value::Str(bytes) => self.push_order_heading(&bytes),
+                        _ => self.warn(format!(
+                            "/Order lists unregistered group {num} 0 R; skipped"
+                        )),
+                    },
+                },
+                Value::Array(nested) => {
+                    self.walk_order_nested(nested, depth, path, rows, seen, budget, resolve)
+                }
+                Value::Str(bytes) => self.push_order_heading(bytes),
+                Value::Null => {}
+                _ => self.warn(
+                    "/Order entry is not a group reference, heading or nested array; skipped"
+                        .into(),
+                ),
+            }
+        }
+    }
+
+    /// Walk a nested `/Order` array: a leading text string is
+    /// the collection heading, a leading group reference is a
+    /// parent layer; either way the remaining entries indent
+    /// one level under it. An unlabelled nested array indents
+    /// its entries without adding a heading or path label.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_order_nested(
+        &self,
+        items: &[Value],
+        depth: usize,
+        path: &[String],
+        rows: &mut Vec<LayerDisplayRow>,
+        seen: &mut HashSet<usize>,
+        budget: &mut usize,
+        resolve: &ObjectResolver<'_>,
+    ) {
+        let Some((first, rest)) = items.split_first() else {
+            return;
+        };
+        match first {
+            Value::Str(bytes) => {
+                let label = decode_pdf_string(bytes).trim().to_string();
+                if label.is_empty() {
+                    self.warn("/Order heading is empty; its layers are listed ungrouped".into());
+                    self.walk_order(rest, depth, path, rows, seen, budget, resolve);
+                } else {
+                    rows.push(LayerDisplayRow::Heading {
+                        label: label.clone(),
+                        depth,
+                        path: path.to_vec(),
+                    });
+                    let mut child_path = path.to_vec();
+                    child_path.push(label);
+                    self.walk_order(rest, depth + 1, &child_path, rows, seen, budget, resolve);
+                }
+            }
+            Value::Ref(num) => match self.groups.iter().position(|g| g.object == *num) {
+                Some(index) => {
+                    self.push_order_group(index, depth, path, rows, seen);
+                    let name = &self.groups[index].name;
+                    let label = if name.trim().is_empty() {
+                        format!("Layer {num} 0 R")
+                    } else {
+                        name.clone()
+                    };
+                    let mut child_path = path.to_vec();
+                    child_path.push(label);
+                    self.walk_order(rest, depth + 1, &child_path, rows, seen, budget, resolve);
+                }
+                None => {
+                    self.walk_order(items, depth + 1, path, rows, seen, budget, resolve);
+                }
+            },
+            _ => {
+                self.walk_order(items, depth + 1, path, rows, seen, budget, resolve);
+            }
+        }
+    }
+
+    fn push_order_group(
+        &self,
+        index: usize,
+        depth: usize,
+        path: &[String],
+        rows: &mut Vec<LayerDisplayRow>,
+        seen: &mut HashSet<usize>,
+    ) {
+        if seen.insert(index) {
+            rows.push(LayerDisplayRow::Group {
+                index,
+                depth,
+                path: path.to_vec(),
+            });
+        } else {
+            self.warn(format!(
+                "/Order lists group {} 0 R more than once; later entries skipped",
+                self.groups[index].object
+            ));
+        }
+    }
+
+    /// A heading string is only meaningful as the first
+    /// element of a nested array (handled in
+    /// [`Self::walk_order_nested`]); anywhere else it names
+    /// no collection, so it is skipped with a warning.
+    fn push_order_heading(&self, bytes: &[u8]) {
+        let label = decode_pdf_string(bytes).trim().to_string();
+        if label.is_empty() {
+            self.warn("/Order heading is empty; skipped".into());
+        } else {
+            self.warn(format!(
+                "/Order heading '{label}' is not the first element of a nested array; skipped"
+            ));
+        }
     }
 
     fn intent_matches(&self, group_intents: &[String]) -> bool {
@@ -765,6 +1161,9 @@ impl OptionalContent {
         match value {
             Value::Null => None,
             Value::Ref(num) => {
+                if let Some(group) = self.groups.iter().find(|g| g.object == *num) {
+                    return Some(self.effective_visible(group));
+                }
                 if let Some(visible) = self.states.get(num) {
                     return Some(*visible);
                 }
@@ -1062,6 +1461,65 @@ mod tests {
     }
 
     #[test]
+    fn overrides_locked_intent_and_radio_toggles() {
+        let objects = [
+            (6, "<< /Type /OCG /Name (Base) >>"),
+            (7, "<< /Type /OCG /Name (Draft) >>"),
+            (8, "<< /Type /OCG /Name (Frame) >>"),
+            (9, "<< /Type /OCG /Name (Design) /Intent /Design >>"),
+            (10, "<< /Type /OCG /Name (Radio A) >>"),
+            (11, "<< /Type /OCG /Name (Radio B) >>"),
+            (12, "<< /Type /OCMD /OCGs [6 0 R 7 0 R] /P /AllOn >>"),
+        ];
+        let catalog = "<< /OCProperties << /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R] \
+                       /D << /BaseState /ON /OFF [7 0 R 9 0 R 11 0 R] /Locked [8 0 R] \
+                       /RBGroups [[10 0 R 11 0 R]] >> >> >>";
+        let mut oc = model(&objects, catalog);
+        let map: HashMap<u32, String> = objects
+            .iter()
+            .map(|(n, text)| (*n, text.to_string()))
+            .collect();
+        let resolve = |num: u32| map.get(&num).cloned();
+        let eff = |oc: &OptionalContent| -> Vec<bool> {
+            oc.groups()
+                .iter()
+                .map(|g| oc.effective_visible(g))
+                .collect()
+        };
+        assert_eq!(eff(&oc), [true, false, true, true, true, false]);
+        assert!(oc.groups()[2].locked);
+        assert!(
+            !oc.visibility_of_value(&Value::Ref(12), &resolve),
+            "AllOn draft off"
+        );
+
+        // Toggle the hidden draft on: membership follows.
+        assert!(oc.set_override(7, Some(true)));
+        assert_eq!(eff(&oc), [true, true, true, true, true, false]);
+        assert!(oc.visibility_of_value(&Value::Ref(12), &resolve));
+        assert_eq!(oc.override_for(7), Some(true));
+        assert!(oc.has_overrides());
+
+        // Locked and intent-exempt groups refuse; unknown too.
+        assert!(!oc.set_override(8, Some(false)), "locked");
+        assert!(!oc.set_override(9, Some(false)), "intent-exempt");
+        assert!(!oc.set_override(99, Some(true)), "unregistered");
+        assert_eq!(eff(&oc), [true, true, true, true, true, false]);
+
+        // Radio exclusivity: B on turns A off.
+        assert!(oc.set_override(11, Some(true)));
+        assert_eq!(eff(&oc), [true, true, true, true, false, true]);
+
+        // Clearing one override, then all, restores defaults.
+        assert!(oc.set_override(7, None));
+        assert_eq!(oc.override_for(7), None);
+        assert!(oc.clear_overrides());
+        assert!(!oc.has_overrides());
+        assert_eq!(eff(&oc), [true, false, true, true, true, false]);
+        assert!(!oc.clear_overrides(), "nothing left to clear");
+    }
+
+    #[test]
     fn as_view_application_and_radio_groups() {
         let objects = [
             (
@@ -1084,6 +1542,129 @@ mod tests {
         assert!(
             warnings.iter().any(|w| w.contains("radio-button")),
             "{warnings:?}"
+        );
+    }
+
+    fn row_summary(oc: &OptionalContent) -> Vec<(String, usize, String)> {
+        oc.display_rows()
+            .iter()
+            .map(|row| {
+                let what = match row {
+                    LayerDisplayRow::Heading { label, .. } => format!("heading:{label}"),
+                    LayerDisplayRow::Group { index, .. } => {
+                        format!("group:{}", oc.groups()[*index].name)
+                    }
+                };
+                (what, row.depth(), row.path().join(">"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn order_tree_nested_headings_and_unlisted_appended() {
+        let objects = [
+            (6, "<< /Type /OCG /Name (Base) >>"),
+            (7, "<< /Type /OCG /Name (Notes) >>"),
+            (8, "<< /Type /OCG /Name (Draft) >>"),
+            (9, "<< /Type /OCG /Name (Frame) >>"),
+            (10, "<< /Type /OCG /Name (Marks) >>"),
+            // The /Order array itself may be indirect.
+            (20, "[[(Artwork) 8 0 R [(Review) 7 0 R]] 6 0 R]"),
+        ];
+        let catalog = "<< /OCProperties << /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R] \
+                       /D << /BaseState /ON /Order 20 0 R >> >> >>";
+        let oc = model(&objects, catalog);
+        assert_eq!(
+            row_summary(&oc),
+            [
+                ("heading:Artwork".into(), 0, "".into()),
+                ("group:Draft".into(), 1, "Artwork".into()),
+                ("heading:Review".into(), 1, "Artwork".into()),
+                ("group:Notes".into(), 2, "Artwork>Review".into()),
+                ("group:Base".into(), 0, "".into()),
+                // Frame and Marks are unlisted: appended in
+                // registration order.
+                ("group:Frame".into(), 0, "".into()),
+                ("group:Marks".into(), 0, "".into()),
+            ]
+        );
+        // Keyboard traversal follows display order.
+        assert_eq!(oc.display_group_order(), [2, 1, 0, 3, 4]);
+        assert!(oc.warnings().is_empty(), "{:?}", oc.warnings());
+    }
+
+    #[test]
+    fn order_parent_group_duplicates_and_bad_entries() {
+        let objects = [
+            (6, "<< /Type /OCG /Name (Base) >>"),
+            (7, "<< /Type /OCG /Name (Notes) >>"),
+            (8, "<< /Type /OCG /Name (Draft) >>"),
+            (9, "<< /Type /OCG /Name (Frame) >>"),
+            (10, "<< /Type /OCG /Name (Marks) >>"),
+        ];
+        // Parent-group nesting, an empty collection, a
+        // duplicate, an unregistered reference, a stray
+        // heading string and an empty heading label.
+        let catalog = "<< /OCProperties << /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R] \
+                       /D << /BaseState /ON \
+                       /Order [[6 0 R 7 0 R] [(Empty)] 8 0 R 8 0 R 99 0 R (Stray) [( ) 9 0 R]] >> >> >>";
+        let oc = model(&objects, catalog);
+        assert_eq!(
+            row_summary(&oc),
+            [
+                ("group:Base".into(), 0, "".into()),
+                ("group:Notes".into(), 1, "Base".into()),
+                ("group:Draft".into(), 0, "".into()),
+                ("group:Frame".into(), 0, "".into()),
+                ("group:Marks".into(), 0, "".into()),
+            ],
+            "empty heading dropped, duplicate/unregistered/stray skipped"
+        );
+        let warnings = oc.warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("more than once")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("unregistered group 99")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("'Stray'")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("heading is empty")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn order_absent_or_malformed_falls_back_to_registration() {
+        let objects = [
+            (6, "<< /Type /OCG /Name (Base) >>"),
+            (7, "<< /Type /OCG /Name (Notes) >>"),
+        ];
+        let oc = model(
+            &objects,
+            "<< /OCProperties << /OCGs [7 0 R 6 0 R] /D << /BaseState /ON >> >> >>",
+        );
+        assert_eq!(oc.display_group_order(), [0, 1]);
+        assert_eq!(oc.groups()[0].name, "Notes");
+        assert!(oc.warnings().is_empty(), "{:?}", oc.warnings());
+
+        let oc = model(
+            &objects,
+            "<< /OCProperties << /OCGs [6 0 R 7 0 R] \
+             /D << /BaseState /ON /Order /Flat >> >> >>",
+        );
+        assert_eq!(oc.display_group_order(), [0, 1]);
+        assert!(
+            oc.warnings()
+                .iter()
+                .any(|w| w.contains("/Order is not an array")),
+            "{:?}",
+            oc.warnings()
         );
     }
 }

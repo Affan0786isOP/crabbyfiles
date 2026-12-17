@@ -67,15 +67,48 @@
 //!   whose macroblocks carry no residual (I_NxN with CBP 0,
 //!   I_16x16 with CBP 0 and DC coded_block_flag 0) is
 //!   consumed exactly to its end_of_slice terminate bin.
+//! - Stage 6: CABAC residual coefficients for I slices
+//!   (`residual_block_cabac`, §7.3.5.3.2): coded_block_flag
+//!   with neighbour-derived contexts for every ctxBlockCat
+//!   (0 Intra_16x16 DC, 1 Intra_16x16 AC, 2 luma 4x4,
+//!   3 chroma DC, 4 chroma AC, 5 luma 8x8 — the 8x8 block
+//!   carries no coded_block_flag syntax), the
+//!   significant/last-significant coefficient maps (frame
+//!   and field context offsets; Table 9-34 scan-position
+//!   maps for 8x8, levelListIdx for 4x4, Min(idx, 2) for
+//!   chroma DC), and coeff_abs_level_minus1 (TU prefix
+//!   cMax 14 with eq1/gt1 contexts, EG0 bypass suffix)
+//!   with bypass coeff_sign_flag, levels decoded in
+//!   reverse scan order and reported in scan order.
+//!   Field/MBAFF pictures still report `Unsupported`
+//!   before slice data, so the field context offsets are
+//!   initialised and mapped but not yet exercised by a
+//!   field slice.
+//! - Stage 7: CABAC P slices (`parse_cabac_p_slice`,
+//!   `cabac_init_idc` 0/1/2): `mb_skip_flag`, the inter
+//!   mb_type prefix (P_L0_16x16 / 16x8 / 8x16 / P_8x8;
+//!   P_8x8ref0 has no CABAC binarization) and the
+//!   intra-in-P suffix (I_NxN / I_16x16 at P mb_type
+//!   5 / 6..29), `sub_mb_type`, `ref_idx_l0` (unary,
+//!   neighbour-derived first-bin context), `mvd_l0`
+//!   (UEG3: context-coded TU prefix with the
+//!   neighbouring-partition absolute-mvd context,
+//!   bypass EG3 suffix and sign), inter
+//!   `transform_size_8x8_flag` after the coded block
+//!   pattern, mb_qp_delta, and the stage-6 residual
+//!   machinery with P-slice context initialisation
+//!   selected by `cabac_init_idc` (§9.3.1.1; contexts
+//!   60..=69 are idc-independent), ending exactly at
+//!   the final `end_of_slice_flag` terminate bin.
+//!   I slices carry no `cabac_init_idc`; their table
+//!   is fixed.
 //!
 //! What is not: no picture is reconstructed — intra/inter
 //! prediction, inverse transform/quantisation, motion
 //! compensation and the loop filter are not done (motion
 //! vectors are reported as signalled mvd_l0 differences,
-//! not resolved against predictors), CABAC residual
-//! coefficient decoding (`residual_block_cabac` beyond the
-//! Intra_16x16 DC coded_block_flag), CABAC I_PCM sample
-//! decoding, CABAC P/B/SP/SI macroblock layers, and CAVLC
+//! not resolved against predictors), CABAC I_PCM sample
+//! decoding, CABAC B/SP/SI macroblock layers, and CAVLC
 //! B/SP/SI macroblock layers report `Unsupported` naming
 //! the feature and macroblock, and H.264 stays
 //! indexed-only in
@@ -1967,6 +2000,22 @@ struct MbNeighbourState {
     intra_chroma_pred_mode: Option<u32>,
     qp_delta: i32,
     intra16_dc_cbf: Option<bool>,
+    /// CABAC coded_block_flag per luma 4x4 block
+    /// (ctxBlockCat 1/2 neighbour derivation). For an
+    /// Intra_8x8 macroblock the 8x8 block has no
+    /// coded_block_flag syntax; neighbours derive it as
+    /// coded when the quadrant CBP bit is set.
+    luma_cbf: [Option<bool>; 16],
+    chroma_dc_cbf: [Option<bool>; 2],
+    chroma_ac_cbf: [[Option<bool>; 4]; 2],
+    /// CABAC P inter partitions as decoded so far
+    /// (neighbouring-partition derivation for the
+    /// ref_idx_l0 / mvd_l0 contexts, §9.3.3.1.1.6/7).
+    /// During mb_pred the current macroblock's entries
+    /// are pre-created with their sub_mb_type and
+    /// filled in syntax order; a sub-partition whose
+    /// mvd_l0 is not yet in `mvd_l0` is not yet decoded.
+    partitions: Vec<MbPartition>,
 }
 
 impl MbNeighbourState {
@@ -1983,6 +2032,10 @@ impl MbNeighbourState {
             intra_chroma_pred_mode: None,
             qp_delta: 0,
             intra16_dc_cbf: None,
+            luma_cbf: [None; 16],
+            chroma_dc_cbf: [None; 2],
+            chroma_ac_cbf: [[None; 4]; 2],
+            partitions: Vec::new(),
         }
     }
 }
@@ -2294,7 +2347,7 @@ pub fn parse_cavlc_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResult
         .ok_or_else(|| invalid(format!("PPS references unknown SPS {}", pps.sps_id)))?;
     if pps.entropy_coding_mode_cabac {
         return Err(unsupported(
-            "CABAC slice data (entropy_coding_mode_flag = 1; use parse_cabac_i_slice for I slices)",
+            "CABAC slice data (entropy_coding_mode_flag = 1; use parse_cabac_i_slice / parse_cabac_p_slice)",
         ));
     }
     if !matches!(header.slice_type, SliceType::I | SliceType::P) {
@@ -2733,29 +2786,45 @@ pub fn parse_cavlc_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResult
     })
 }
 
-/// One parsed macroblock of a CABAC I slice (stage 1:
-/// header layer only). Residual coefficients are not
-/// decoded yet: a macroblock that carries residual
-/// reports `Unsupported` from [`parse_cabac_i_slice`]
-/// naming the macroblock, so every macroblock returned
-/// here is known to carry no residual.
+/// One parsed macroblock of a CABAC I or P slice:
+/// header layer plus residual coefficient levels in
+/// scan order (the same block shape as
+/// [`MacroblockInfo`]; `CavlcBlock` is reused as the
+/// scan-order level list, with `trailing_ones` counting
+/// the trailing +/-1 levels from the last significant
+/// coefficient, capped at 3). Blocks the coded block
+/// pattern does not code are `None`; a coded quadrant
+/// whose coded_block_flag is 0 is `Some` with zero
+/// levels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CabacMacroblockInfo {
     pub addr: u32,
-    /// Signalled mb_type (Table 7-8: 0 = I_NxN,
-    /// 1..=24 = I_16x16, 25 = I_PCM — the latter reports
-    /// `Unsupported` and is never returned).
-    pub mb_type: u32,
-    pub kind: IntraMbKind,
+    /// Signalled mb_type (I slices, Table 7-8: 0 =
+    /// I_NxN, 1..=24 = I_16x16, 25 = I_PCM; P slices,
+    /// Table 7-10: 0..=3 inter, 5 = I_NxN, 6..=29 =
+    /// I_16x16, 30 = I_PCM — I_PCM reports
+    /// `Unsupported` and is never returned, and
+    /// P_8x8ref0 (4) has no CABAC binarization).
+    /// `None` for a P_Skip macroblock, which carries
+    /// only `mb_skip_flag`.
+    pub mb_type: Option<u32>,
+    pub kind: MacroblockKind,
+    /// Inter partitions (empty for intra and skipped
+    /// macroblocks): 1 / 2 / 2 / 4 entries for
+    /// P_L0_16x16 / 16x8 / 8x16 / P_8x8, with
+    /// ref_idx_l0 and the signalled mvd_l0 differences
+    /// per sub-partition.
+    pub partitions: Vec<MbPartition>,
     /// Resolved Intra_4x4 prediction modes by
     /// luma4x4BlkIdx (`None` unless I_NxN). For an
     /// Intra_8x8 macroblock each 4x4 entry carries its
     /// quadrant's Intra_8x8 mode, matching
     /// [`MacroblockInfo`].
     pub intra4x4_modes: [Option<u8>; 16],
-    /// `transform_size_8x8_flag` as signalled: true only
-    /// when the PPS enables the 8x8 transform and this
-    /// I_NxN macroblock selected Intra_8x8.
+    /// `transform_size_8x8_flag` as signalled/inferred:
+    /// true only when the PPS enables the 8x8 transform
+    /// and this macroblock selected it (Intra_8x8 for
+    /// I_NxN, 8x8 residual for eligible inter types).
     pub transform_size_8x8: bool,
     /// Resolved Intra_8x8 prediction modes by
     /// luma8x8BlkIdx (`None` unless Intra_8x8).
@@ -2763,7 +2832,6 @@ pub struct CabacMacroblockInfo {
     pub intra_chroma_pred_mode: Option<u32>,
     /// Coded block pattern: luma in the low nibble
     /// (bit per 8x8 quadrant), chroma (0/1/2) above it.
-    /// Always 0 in a returned slice (see the type note).
     pub coded_block_pattern: u32,
     /// Signalled mb_qp_delta (0 when the syntax was
     /// absent because the macroblock carries no residual
@@ -2772,21 +2840,72 @@ pub struct CabacMacroblockInfo {
     /// Macroblock QP after mb_qp_delta.
     pub qp: i32,
     /// Intra_16x16 DC `coded_block_flag` (ctxBlockCat 0);
-    /// `None` unless I_16x16. Always `Some(false)` in a
-    /// returned slice.
+    /// `None` unless I_16x16.
     pub intra16_dc_cbf: Option<bool>,
+    /// Intra_16x16 DC levels (16, scan order).
+    pub intra16_dc: Option<CavlcBlock>,
+    /// Luma 4x4 levels by luma4x4BlkIdx (Intra_16x16 AC
+    /// levels, 15 each in scan order starting at AC, or
+    /// 16 each otherwise). `None` for 8x8-transform
+    /// macroblocks (see `luma8x8_blocks`).
+    pub luma_blocks: Vec<Option<CavlcBlock>>,
+    /// Luma 8x8 levels by luma8x8BlkIdx (64 each, scan
+    /// order) for 8x8-transform macroblocks.
+    pub luma8x8_blocks: Vec<Option<CavlcBlock>>,
+    /// Chroma DC levels per component (4 each).
+    pub chroma_dc: [Option<CavlcBlock>; 2],
+    /// Chroma AC levels per component and
+    /// chroma4x4BlkIdx (15 each).
+    pub chroma_ac: [[Option<CavlcBlock>; 4]; 2],
 }
 
-/// A CABAC I slice with its macroblock header layer
-/// parsed. `end_bit` is the RBSP bit position of the
-/// arithmetic decoder after the final macroblock's
-/// `end_of_slice_flag` terminate bin; arithmetic flush
-/// bits and the RBSP trailing bits may follow it.
+impl CabacMacroblockInfo {
+    pub fn nonzero_coeffs(&self) -> u32 {
+        let mut n = 0;
+        if let Some(b) = &self.intra16_dc {
+            n += b.total_coeff;
+        }
+        for b in self.luma_blocks.iter().flatten() {
+            n += b.total_coeff;
+        }
+        for b in self.luma8x8_blocks.iter().flatten() {
+            n += b.total_coeff;
+        }
+        for b in self.chroma_dc.iter().flatten() {
+            n += b.total_coeff;
+        }
+        for comp in &self.chroma_ac {
+            for b in comp.iter().flatten() {
+                n += b.total_coeff;
+            }
+        }
+        n
+    }
+}
+
+/// A CABAC I or P slice with its macroblock header and
+/// residual layers parsed. `end_bit` is the RBSP bit
+/// position of the arithmetic decoder after the final
+/// macroblock's `end_of_slice_flag` terminate bin;
+/// arithmetic flush bits and the RBSP trailing bits
+/// may follow it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CabacSlice {
     pub header: SliceHeader,
     pub macroblocks: Vec<CabacMacroblockInfo>,
     pub end_bit: usize,
+}
+
+impl CabacSlice {
+    pub fn nonzero_coeffs(&self) -> u32 {
+        self.macroblocks.iter().map(|m| m.nonzero_coeffs()).sum()
+    }
+    pub fn skipped_macroblocks(&self) -> u32 {
+        self.macroblocks
+            .iter()
+            .filter(|m| m.kind == MacroblockKind::Skipped)
+            .count() as u32
+    }
 }
 
 // CABAC arithmetic decoding (H.264 §9.3.3.2). The two
@@ -2874,7 +2993,8 @@ const CABAC_TRANS_LPS: [u8; 64] = [
 /// (64..=67), prev/rem intra modes (68, 69),
 /// coded_block_pattern luma/chroma (73..=84),
 /// Intra_16x16 DC coded_block_flag (85..=88), and
-/// transform_size_8x8_flag (399..=401).
+/// transform_size_8x8_flag (399..=401). The residual
+/// contexts are in [`CABAC_INIT_I_RESIDUAL`].
 const CABAC_INIT_I: &[(usize, i32, i32)] = &[
     (3, 20, -15),
     (4, 2, 54),
@@ -2921,7 +3041,16 @@ const CABAC_INIT_I: &[(usize, i32, i32)] = &[
 /// SliceQPY)) >> 4) + n); pStateIdx/valMPS split at 63.
 /// `None` for a context this stage does not initialise.
 fn cabac_context_init(ctx: usize, slice_qp_y: i32) -> Option<(u8, u8)> {
-    let &(_, m, n) = CABAC_INIT_I.iter().find(|&&(c, _, _)| c == ctx)?;
+    cabac_context_init_from(cabac_init_pair(ctx)?, slice_qp_y)
+}
+
+/// Initial (pStateIdx, valMPS) for one P-slice context
+/// under `cabac_init_idc` at the given SliceQPY.
+fn cabac_context_init_p(ctx: usize, slice_qp_y: i32, cabac_init_idc: u32) -> Option<(u8, u8)> {
+    cabac_context_init_from(cabac_init_pair_p(ctx, cabac_init_idc)?, slice_qp_y)
+}
+
+fn cabac_context_init_from((m, n): (i32, i32), slice_qp_y: i32) -> Option<(u8, u8)> {
     let pre = ((m * slice_qp_y.clamp(0, 51)) >> 4) + n;
     let pre = pre.clamp(1, 126);
     if pre <= 63 {
@@ -2949,12 +3078,47 @@ impl<'a> CabacDecoder<'a> {
     /// codIOffset, and initialise the I-slice contexts
     /// from SliceQPY (§9.3.1).
     fn new(data: &'a [u8], bitpos: usize, slice_qp_y: i32) -> DecodeResult<Self> {
+        let mut dec = Self::engine(data, bitpos)?;
+        for &(ctx, _, _) in CABAC_INIT_I {
+            dec.contexts[ctx] = cabac_context_init(ctx, slice_qp_y);
+        }
+        for &(start, pairs) in CABAC_INIT_I_RESIDUAL {
+            for i in 0..pairs.len() {
+                dec.contexts[start + i] = cabac_context_init(start + i, slice_qp_y);
+            }
+        }
+        Ok(dec)
+    }
+
+    /// As [`CabacDecoder::new`], but initialise the
+    /// P-slice contexts for `cabac_init_idc` 0/1/2
+    /// (§9.3.1.1) instead of the I-slice contexts.
+    fn new_p(
+        data: &'a [u8],
+        bitpos: usize,
+        slice_qp_y: i32,
+        cabac_init_idc: u32,
+    ) -> DecodeResult<Self> {
+        let mut dec = Self::engine(data, bitpos)?;
+        for &(start, pairs) in cabac_init_table_p(cabac_init_idc) {
+            for i in 0..pairs.len() {
+                dec.contexts[start + i] =
+                    cabac_context_init_p(start + i, slice_qp_y, cabac_init_idc);
+            }
+        }
+        for ctx in 60..=69 {
+            dec.contexts[ctx] = cabac_context_init_p(ctx, slice_qp_y, cabac_init_idc);
+        }
+        Ok(dec)
+    }
+
+    fn engine(data: &'a [u8], bitpos: usize) -> DecodeResult<Self> {
         let mut dec = Self {
             data,
             pos: bitpos,
             range: 510,
             offset: 0,
-            contexts: vec![None; 402],
+            contexts: vec![None; 460],
         };
         while dec.pos % 8 != 0 {
             if dec.next_bit()? != 1 {
@@ -2963,9 +3127,6 @@ impl<'a> CabacDecoder<'a> {
         }
         for _ in 0..9 {
             dec.offset = (dec.offset << 1) | dec.next_bit()?;
-        }
-        for &(ctx, _, _) in CABAC_INIT_I {
-            dec.contexts[ctx] = cabac_context_init(ctx, slice_qp_y);
         }
         Ok(dec)
     }
@@ -3046,6 +3207,1995 @@ impl<'a> CabacDecoder<'a> {
     }
 }
 
+/// I-slice residual context initialisation (m, n) as
+/// contiguous ctxIdx ranges (§9.3.1.1 Tables 9-18..9-23):
+/// coded_block_flag 85..=104 (85..=88 in
+/// [`CABAC_INIT_I`]), significant_coeff_flag frame
+/// 105..=165 / field 277..=337, last_significant frame
+/// 166..=226 / field 338..=398, coeff_abs_level_minus1
+/// 227..=275, and the 8x8 contexts 402..=435
+/// (significant 402..=416, last 417..=425, level
+/// 426..=435), and the field 8x8 contexts
+/// 436..=459 (significant 436..=450, last 451..=459).
+const CABAC_INIT_I_RESIDUAL: &[(usize, &[(i32, i32)])] = &[
+    (
+        88,
+        &[
+            (-11, 115),
+            (-12, 63),
+            (-2, 68),
+            (-15, 84),
+            (-13, 104),
+            (-3, 70),
+            (-8, 93),
+            (-10, 90),
+            (-30, 127),
+            (-1, 74),
+            (-6, 97),
+            (-7, 91),
+            (-20, 127),
+            (-4, 56),
+            (-5, 82),
+            (-7, 76),
+            (-22, 125),
+        ],
+    ),
+    (
+        105,
+        &[
+            (-7, 93),
+            (-11, 87),
+            (-3, 77),
+            (-5, 71),
+            (-4, 63),
+            (-4, 68),
+            (-12, 84),
+            (-7, 62),
+            (-7, 65),
+            (8, 61),
+            (5, 56),
+            (-2, 66),
+            (1, 64),
+            (0, 61),
+            (-2, 78),
+            (1, 50),
+            (7, 52),
+            (10, 35),
+            (0, 44),
+            (11, 38),
+            (1, 45),
+            (0, 46),
+            (5, 44),
+            (31, 17),
+            (1, 51),
+            (7, 50),
+            (28, 19),
+            (16, 33),
+            (14, 62),
+            (-13, 108),
+            (-15, 100),
+        ],
+    ),
+    (
+        136,
+        &[
+            (-13, 101),
+            (-13, 91),
+            (-12, 94),
+            (-10, 88),
+            (-16, 84),
+            (-10, 86),
+            (-7, 83),
+            (-13, 87),
+            (-19, 94),
+            (1, 70),
+            (0, 72),
+            (-5, 74),
+            (18, 59),
+            (-8, 102),
+            (-15, 100),
+            (0, 95),
+            (-4, 75),
+            (2, 72),
+            (-11, 75),
+            (-3, 71),
+            (15, 46),
+            (-13, 69),
+            (0, 62),
+            (0, 65),
+            (21, 37),
+            (-15, 72),
+            (9, 57),
+            (16, 54),
+            (0, 62),
+            (12, 72),
+        ],
+    ),
+    (
+        166,
+        &[
+            (24, 0),
+            (15, 9),
+            (8, 25),
+            (13, 18),
+            (15, 9),
+            (13, 19),
+            (10, 37),
+            (12, 18),
+            (6, 29),
+            (20, 33),
+            (15, 30),
+            (4, 45),
+            (1, 58),
+            (0, 62),
+            (7, 61),
+            (12, 38),
+            (11, 45),
+            (15, 39),
+            (11, 42),
+            (13, 44),
+            (16, 45),
+            (12, 41),
+            (10, 49),
+            (30, 34),
+            (18, 42),
+            (10, 55),
+            (17, 51),
+            (17, 46),
+            (0, 89),
+            (26, -19),
+            (22, -17),
+        ],
+    ),
+    (
+        197,
+        &[
+            (26, -17),
+            (30, -25),
+            (28, -20),
+            (33, -23),
+            (37, -27),
+            (33, -23),
+            (40, -28),
+            (38, -17),
+            (33, -11),
+            (40, -15),
+            (41, -6),
+            (38, 1),
+            (41, 17),
+            (30, -6),
+            (27, 3),
+            (26, 22),
+            (37, -16),
+            (35, -4),
+            (38, -8),
+            (38, -3),
+            (37, 3),
+            (38, 5),
+            (42, 0),
+            (35, 16),
+            (39, 22),
+            (14, 48),
+            (27, 37),
+            (21, 60),
+            (12, 68),
+            (2, 97),
+        ],
+    ),
+    (
+        227,
+        &[
+            (-3, 71),
+            (-6, 42),
+            (-5, 50),
+            (-3, 54),
+            (-2, 62),
+            (0, 58),
+            (1, 63),
+            (-2, 72),
+            (-1, 74),
+            (-9, 91),
+            (-5, 67),
+            (-5, 27),
+            (-3, 39),
+            (-2, 44),
+            (0, 46),
+            (-16, 64),
+            (-8, 68),
+            (-10, 78),
+            (-6, 77),
+            (-10, 86),
+            (-12, 92),
+            (-15, 55),
+            (-10, 60),
+            (-6, 62),
+            (-4, 65),
+        ],
+    ),
+    (
+        252,
+        &[
+            (-12, 73),
+            (-8, 76),
+            (-7, 80),
+            (-9, 88),
+            (-17, 110),
+            (-11, 97),
+            (-20, 84),
+            (-11, 79),
+            (-6, 73),
+            (-4, 74),
+            (-13, 86),
+            (-13, 96),
+            (-11, 97),
+            (-19, 117),
+            (-8, 78),
+            (-5, 33),
+            (-4, 48),
+            (-2, 53),
+            (-3, 62),
+            (-13, 71),
+            (-10, 79),
+            (-12, 86),
+            (-13, 90),
+            (-14, 97),
+        ],
+    ),
+    (
+        277,
+        &[
+            (-6, 93),
+            (-6, 84),
+            (-8, 79),
+            (0, 66),
+            (-1, 71),
+            (0, 62),
+            (-2, 60),
+            (-2, 59),
+            (-5, 75),
+            (-3, 62),
+            (-4, 58),
+            (-9, 66),
+            (-1, 79),
+            (0, 71),
+            (3, 68),
+            (10, 44),
+            (-7, 62),
+            (15, 36),
+            (14, 40),
+            (16, 27),
+            (12, 29),
+            (1, 44),
+            (20, 36),
+            (18, 32),
+            (5, 42),
+            (1, 48),
+            (10, 62),
+            (17, 46),
+            (9, 64),
+            (-12, 104),
+            (-11, 97),
+        ],
+    ),
+    (
+        308,
+        &[
+            (-16, 96),
+            (-7, 88),
+            (-8, 85),
+            (-7, 85),
+            (-9, 85),
+            (-13, 88),
+            (4, 66),
+            (-3, 77),
+            (-3, 76),
+            (-6, 76),
+            (10, 58),
+            (-1, 76),
+            (-1, 83),
+            (-7, 99),
+            (-14, 95),
+            (2, 95),
+            (0, 76),
+            (-5, 74),
+            (0, 70),
+            (-11, 75),
+            (1, 68),
+            (0, 65),
+            (-14, 73),
+            (3, 62),
+            (4, 62),
+            (-1, 68),
+            (-13, 75),
+            (11, 55),
+            (5, 64),
+            (12, 70),
+        ],
+    ),
+    (
+        338,
+        &[
+            (15, 6),
+            (6, 19),
+            (7, 16),
+            (12, 14),
+            (18, 13),
+            (13, 11),
+            (13, 15),
+            (15, 16),
+            (12, 23),
+            (13, 23),
+            (15, 20),
+            (14, 26),
+            (14, 44),
+            (17, 40),
+            (17, 47),
+            (24, 17),
+            (21, 21),
+            (25, 22),
+            (31, 27),
+            (22, 29),
+            (19, 35),
+            (14, 50),
+            (10, 57),
+            (7, 63),
+            (-2, 77),
+            (-4, 82),
+            (-3, 94),
+            (9, 69),
+            (-12, 109),
+            (36, -35),
+            (36, -34),
+        ],
+    ),
+    (
+        369,
+        &[
+            (32, -26),
+            (37, -30),
+            (44, -32),
+            (34, -18),
+            (34, -15),
+            (40, -15),
+            (33, -7),
+            (35, -5),
+            (33, 0),
+            (38, 2),
+            (33, 13),
+            (23, 35),
+            (13, 58),
+            (29, -3),
+            (26, 0),
+            (22, 30),
+            (31, -7),
+            (35, -15),
+            (34, -3),
+            (34, 3),
+            (36, -1),
+            (34, 5),
+            (32, 11),
+            (35, 5),
+            (34, 12),
+            (39, 11),
+            (30, 29),
+            (34, 26),
+            (29, 39),
+            (19, 66),
+        ],
+    ),
+    (
+        402,
+        &[
+            (-17, 120),
+            (-20, 112),
+            (-18, 114),
+            (-11, 85),
+            (-15, 92),
+            (-14, 89),
+            (-26, 71),
+            (-15, 81),
+            (-14, 80),
+            (0, 68),
+            (-14, 70),
+            (-24, 56),
+            (-23, 68),
+            (-24, 50),
+            (-11, 74),
+            (23, -13),
+            (26, -13),
+            (40, -15),
+            (49, -14),
+            (44, 3),
+            (45, 6),
+            (44, 34),
+            (33, 54),
+            (19, 82),
+            (-3, 75),
+            (-1, 23),
+            (1, 34),
+            (1, 43),
+            (0, 54),
+            (-2, 55),
+            (0, 61),
+            (1, 64),
+            (0, 68),
+            (-9, 92),
+        ],
+    ),
+    (
+        436,
+        &[
+            (-14, 106),
+            (-13, 97),
+            (-15, 90),
+            (-12, 90),
+            (-18, 88),
+            (-10, 73),
+            (-9, 79),
+            (-14, 86),
+            (-10, 73),
+            (-10, 70),
+            (-10, 69),
+            (-5, 66),
+            (-9, 64),
+            (-5, 58),
+            (2, 59),
+            (21, -10),
+            (24, -11),
+            (28, -8),
+            (28, -1),
+            (29, 3),
+            (29, 9),
+            (35, 20),
+            (29, 36),
+            (14, 67),
+        ],
+    ),
+];
+
+/// P-slice context initialisation (m, n) for
+/// `cabac_init_idc` 0 as contiguous ctxIdx ranges
+/// (§9.3.1.1 Tables 9-13, 9-15, 9-16, 9-18..9-21 and
+/// the 8x8 contexts 399..=435): mb_skip_flag /
+/// mb_type / sub_mb_type 11..=23, mvd_l0 40..=53,
+/// ref_idx_l0 54..=59, coded_block_pattern and
+/// coded_block_flag 73..=104, significant/last frame
+/// 105..=226, coeff_abs_level_minus1 227..=275, and
+/// transform_size_8x8_flag plus the 8x8 residual
+/// contexts 399..=435. Contexts 60..=69 (mb_qp_delta,
+/// intra chroma, intra modes) share the I-slice pairs
+/// of Table 9-17 (the same pairs for every
+/// `cabac_init_idc`); the field contexts 277..=398
+/// and 436..=459 are not initialised (field pictures
+/// report `Unsupported` before slice data). The
+/// `cabac_init_idc` 1/2 columns of the same tables
+/// are [`CABAC_INIT_P_IDC1`] / [`CABAC_INIT_P_IDC2`],
+/// in the same ctxIdx ranges.
+const CABAC_INIT_P_IDC0: &[(usize, &[(i32, i32)])] = &[
+    (
+        11,
+        &[
+            (23, 33),
+            (23, 2),
+            (21, 0),
+            (1, 9),
+            (0, 49),
+            (-37, 118),
+            (5, 57),
+            (-13, 78),
+            (-11, 65),
+            (1, 62),
+            (12, 49),
+            (-4, 73),
+            (17, 50),
+        ],
+    ),
+    (
+        40,
+        &[
+            (-3, 69),
+            (-6, 81),
+            (-11, 96),
+            (6, 55),
+            (7, 67),
+            (-5, 86),
+            (2, 88),
+            (0, 58),
+            (-3, 76),
+            (-10, 94),
+            (5, 54),
+            (4, 69),
+            (-3, 81),
+            (0, 88),
+            (-7, 67),
+            (-5, 74),
+            (-4, 74),
+            (-5, 80),
+            (-7, 72),
+            (1, 58),
+        ],
+    ),
+    (
+        73,
+        &[
+            (-27, 126),
+            (-28, 98),
+            (-25, 101),
+            (-23, 67),
+            (-28, 82),
+            (-20, 94),
+            (-16, 83),
+            (-22, 110),
+            (-21, 91),
+            (-18, 102),
+            (-13, 93),
+            (-29, 127),
+            (-7, 92),
+            (-5, 89),
+            (-7, 96),
+            (-13, 108),
+            (-3, 46),
+            (-1, 65),
+            (-1, 57),
+            (-9, 93),
+            (-3, 74),
+            (-9, 92),
+            (-8, 87),
+            (-23, 126),
+            (5, 54),
+            (6, 60),
+            (6, 59),
+            (6, 69),
+            (-1, 48),
+            (0, 68),
+            (-4, 69),
+            (-8, 88),
+        ],
+    ),
+    (
+        105,
+        &[
+            (-2, 85),
+            (-6, 78),
+            (-1, 75),
+            (-7, 77),
+            (2, 54),
+            (5, 50),
+            (-3, 68),
+            (1, 50),
+            (6, 42),
+            (-4, 81),
+            (1, 63),
+            (-4, 70),
+            (0, 67),
+            (2, 57),
+            (-2, 76),
+            (11, 35),
+            (4, 64),
+            (1, 61),
+            (11, 35),
+            (18, 25),
+            (12, 24),
+            (13, 29),
+            (13, 36),
+            (-10, 93),
+            (-7, 73),
+            (-2, 73),
+            (13, 46),
+            (9, 49),
+            (-7, 100),
+            (9, 53),
+            (2, 53),
+        ],
+    ),
+    (
+        136,
+        &[
+            (5, 53),
+            (-2, 61),
+            (0, 56),
+            (0, 56),
+            (-13, 63),
+            (-5, 60),
+            (-1, 62),
+            (4, 57),
+            (-6, 69),
+            (4, 57),
+            (14, 39),
+            (4, 51),
+            (13, 68),
+            (3, 64),
+            (1, 61),
+            (9, 63),
+            (7, 50),
+            (16, 39),
+            (5, 44),
+            (4, 52),
+            (11, 48),
+            (-5, 60),
+            (-1, 59),
+            (0, 59),
+            (22, 33),
+            (5, 44),
+            (14, 43),
+            (-1, 78),
+            (0, 60),
+            (9, 69),
+        ],
+    ),
+    (
+        166,
+        &[
+            (11, 28),
+            (2, 40),
+            (3, 44),
+            (0, 49),
+            (0, 46),
+            (2, 44),
+            (2, 51),
+            (0, 47),
+            (4, 39),
+            (2, 62),
+            (6, 46),
+            (0, 54),
+            (3, 54),
+            (2, 58),
+            (4, 63),
+            (6, 51),
+            (6, 57),
+            (7, 53),
+            (6, 52),
+            (6, 55),
+            (11, 45),
+            (14, 36),
+            (8, 53),
+            (-1, 82),
+            (7, 55),
+            (-3, 78),
+            (15, 46),
+            (22, 31),
+            (-1, 84),
+            (25, 7),
+            (30, -7),
+        ],
+    ),
+    (
+        197,
+        &[
+            (28, 3),
+            (28, 4),
+            (32, 0),
+            (34, -1),
+            (30, 6),
+            (30, 6),
+            (32, 9),
+            (31, 19),
+            (26, 27),
+            (26, 30),
+            (37, 20),
+            (28, 34),
+            (17, 70),
+            (1, 67),
+            (5, 59),
+            (9, 67),
+            (16, 30),
+            (18, 32),
+            (18, 35),
+            (22, 29),
+            (24, 31),
+            (23, 38),
+            (18, 43),
+            (20, 41),
+            (11, 63),
+            (9, 59),
+            (9, 64),
+            (-1, 94),
+            (-2, 89),
+            (-9, 108),
+        ],
+    ),
+    (
+        227,
+        &[
+            (-6, 76),
+            (-2, 44),
+            (0, 45),
+            (0, 52),
+            (-3, 64),
+            (-2, 59),
+            (-4, 70),
+            (-4, 75),
+            (-8, 82),
+            (-17, 102),
+            (-9, 77),
+            (3, 24),
+            (0, 42),
+            (0, 48),
+            (0, 55),
+            (-6, 59),
+            (-7, 71),
+            (-12, 83),
+            (-11, 87),
+            (-30, 119),
+            (1, 58),
+            (-3, 29),
+            (-1, 36),
+            (1, 38),
+            (2, 43),
+        ],
+    ),
+    (
+        252,
+        &[
+            (-6, 55),
+            (0, 58),
+            (0, 64),
+            (-3, 74),
+            (-10, 90),
+            (0, 70),
+            (-4, 29),
+            (5, 31),
+            (7, 42),
+            (1, 59),
+            (-2, 58),
+            (-3, 72),
+            (-3, 81),
+            (-11, 97),
+            (0, 58),
+            (8, 5),
+            (10, 14),
+            (14, 18),
+            (13, 27),
+            (2, 40),
+            (0, 58),
+            (-3, 70),
+            (-6, 79),
+            (-8, 85),
+        ],
+    ),
+    (
+        399,
+        &[
+            (12, 40),
+            (11, 51),
+            (14, 59),
+            (-4, 79),
+            (-7, 71),
+            (-5, 69),
+            (-9, 70),
+            (-8, 66),
+            (-10, 68),
+            (-19, 73),
+            (-12, 69),
+            (-16, 70),
+            (-15, 67),
+            (-20, 62),
+            (-19, 70),
+            (-16, 66),
+            (-22, 65),
+            (-20, 63),
+            (9, -2),
+            (26, -9),
+            (33, -9),
+            (39, -7),
+            (41, -2),
+            (45, 3),
+            (49, 9),
+            (45, 27),
+            (36, 59),
+            (-6, 66),
+            (-7, 35),
+            (-7, 42),
+            (-8, 45),
+            (-5, 48),
+            (-12, 56),
+            (-6, 60),
+            (-5, 62),
+            (-8, 66),
+            (-8, 76),
+        ],
+    ),
+];
+
+/// P-slice context initialisation (m, n) for
+/// `cabac_init_idc` 1, same ctxIdx ranges as
+/// [`CABAC_INIT_P_IDC0`] (§9.3.1.1). Note ctxIdx
+/// 179 and 193 are (0, 0) in the spec table for
+/// this idc, so they initialise to preCtxState 1
+/// (pStateIdx 62, valMPS 0) at every QP.
+const CABAC_INIT_P_IDC1: &[(usize, &[(i32, i32)])] = &[
+    (
+        11,
+        &[
+            (22, 25),
+            (34, 0),
+            (16, 0),
+            (-2, 9),
+            (4, 41),
+            (-29, 118),
+            (2, 65),
+            (-6, 71),
+            (-13, 79),
+            (5, 52),
+            (9, 50),
+            (-3, 70),
+            (10, 54),
+        ],
+    ),
+    (
+        40,
+        &[
+            (-2, 69),
+            (-5, 82),
+            (-10, 96),
+            (2, 59),
+            (2, 75),
+            (-3, 87),
+            (-3, 100),
+            (1, 56),
+            (-3, 74),
+            (-6, 85),
+            (0, 59),
+            (-3, 81),
+            (-7, 86),
+            (-5, 95),
+            (-1, 66),
+            (-1, 77),
+            (1, 70),
+            (-2, 86),
+            (-5, 72),
+            (0, 61),
+        ],
+    ),
+    (
+        73,
+        &[
+            (-39, 127),
+            (-18, 91),
+            (-17, 96),
+            (-26, 81),
+            (-35, 98),
+            (-24, 102),
+            (-23, 97),
+            (-27, 119),
+            (-24, 99),
+            (-21, 110),
+            (-18, 102),
+            (-36, 127),
+            (0, 80),
+            (-5, 89),
+            (-7, 94),
+            (-4, 92),
+            (0, 39),
+            (0, 65),
+            (-15, 84),
+            (-35, 127),
+            (-2, 73),
+            (-12, 104),
+            (-9, 91),
+            (-31, 127),
+            (3, 55),
+            (7, 56),
+            (7, 55),
+            (8, 61),
+            (-3, 53),
+            (0, 68),
+            (-7, 74),
+            (-9, 88),
+        ],
+    ),
+    (
+        105,
+        &[
+            (-13, 103),
+            (-13, 91),
+            (-9, 89),
+            (-14, 92),
+            (-8, 76),
+            (-12, 87),
+            (-23, 110),
+            (-24, 105),
+            (-10, 78),
+            (-20, 112),
+            (-17, 99),
+            (-78, 127),
+            (-70, 127),
+            (-50, 127),
+            (-46, 127),
+            (-4, 66),
+            (-5, 78),
+            (-4, 71),
+            (-8, 72),
+            (2, 59),
+            (-1, 55),
+            (-7, 70),
+            (-6, 75),
+            (-8, 89),
+            (-34, 119),
+            (-3, 75),
+            (32, 20),
+            (30, 22),
+            (-44, 127),
+            (0, 54),
+            (-5, 61),
+        ],
+    ),
+    (
+        136,
+        &[
+            (0, 58),
+            (-1, 60),
+            (-3, 61),
+            (-8, 67),
+            (-25, 84),
+            (-14, 74),
+            (-5, 65),
+            (5, 52),
+            (2, 57),
+            (0, 61),
+            (-9, 69),
+            (-11, 70),
+            (18, 55),
+            (-4, 71),
+            (0, 58),
+            (7, 61),
+            (9, 41),
+            (18, 25),
+            (9, 32),
+            (5, 43),
+            (9, 47),
+            (0, 44),
+            (0, 51),
+            (2, 46),
+            (19, 38),
+            (-4, 66),
+            (15, 38),
+            (12, 42),
+            (9, 34),
+            (0, 89),
+        ],
+    ),
+    (
+        166,
+        &[
+            (4, 45),
+            (10, 28),
+            (10, 31),
+            (33, -11),
+            (52, -43),
+            (18, 15),
+            (28, 0),
+            (35, -22),
+            (38, -25),
+            (34, 0),
+            (39, -18),
+            (32, -12),
+            (102, -94),
+            (0, 0),
+            (56, -15),
+            (33, -4),
+            (29, 10),
+            (37, -5),
+            (51, -29),
+            (39, -9),
+            (52, -34),
+            (69, -58),
+            (67, -63),
+            (44, -5),
+            (32, 7),
+            (55, -29),
+            (32, 1),
+            (0, 0),
+            (27, 36),
+            (33, -25),
+            (34, -30),
+        ],
+    ),
+    (
+        197,
+        &[
+            (36, -28),
+            (38, -28),
+            (38, -27),
+            (34, -18),
+            (35, -16),
+            (34, -14),
+            (32, -8),
+            (37, -6),
+            (35, 0),
+            (30, 10),
+            (28, 18),
+            (26, 25),
+            (29, 41),
+            (0, 75),
+            (2, 72),
+            (8, 77),
+            (14, 35),
+            (18, 31),
+            (17, 35),
+            (21, 30),
+            (17, 45),
+            (20, 42),
+            (18, 45),
+            (27, 26),
+            (16, 54),
+            (7, 66),
+            (16, 56),
+            (11, 73),
+            (10, 67),
+            (-10, 116),
+        ],
+    ),
+    (
+        227,
+        &[
+            (-23, 112),
+            (-15, 71),
+            (-7, 61),
+            (0, 53),
+            (-5, 66),
+            (-11, 77),
+            (-9, 80),
+            (-9, 84),
+            (-10, 87),
+            (-34, 127),
+            (-21, 101),
+            (-3, 39),
+            (-5, 53),
+            (-7, 61),
+            (-11, 75),
+            (-15, 77),
+            (-17, 91),
+            (-25, 107),
+            (-25, 111),
+            (-28, 122),
+            (-11, 76),
+            (-10, 44),
+            (-10, 52),
+            (-10, 57),
+            (-9, 58),
+        ],
+    ),
+    (
+        252,
+        &[
+            (-16, 72),
+            (-7, 69),
+            (-4, 69),
+            (-5, 74),
+            (-9, 86),
+            (2, 66),
+            (-9, 34),
+            (1, 32),
+            (11, 31),
+            (5, 52),
+            (-2, 55),
+            (-2, 67),
+            (0, 73),
+            (-8, 89),
+            (3, 52),
+            (7, 4),
+            (10, 8),
+            (17, 8),
+            (16, 19),
+            (3, 37),
+            (-1, 61),
+            (-5, 73),
+            (-1, 70),
+            (-4, 78),
+        ],
+    ),
+    (
+        399,
+        &[
+            (25, 32),
+            (21, 49),
+            (21, 54),
+            (-5, 85),
+            (-6, 81),
+            (-10, 77),
+            (-7, 81),
+            (-17, 80),
+            (-18, 73),
+            (-4, 74),
+            (-10, 83),
+            (-9, 71),
+            (-9, 67),
+            (-1, 61),
+            (-8, 66),
+            (-14, 66),
+            (0, 59),
+            (2, 59),
+            (17, -10),
+            (32, -13),
+            (42, -9),
+            (49, -5),
+            (53, 0),
+            (64, 3),
+            (68, 10),
+            (66, 27),
+            (47, 57),
+            (-5, 71),
+            (0, 24),
+            (-1, 36),
+            (-2, 42),
+            (-2, 52),
+            (-9, 57),
+            (-6, 63),
+            (-4, 65),
+            (-4, 67),
+            (-7, 82),
+        ],
+    ),
+];
+
+/// P-slice context initialisation (m, n) for
+/// `cabac_init_idc` 2, same ctxIdx ranges as
+/// [`CABAC_INIT_P_IDC0`] (§9.3.1.1).
+const CABAC_INIT_P_IDC2: &[(usize, &[(i32, i32)])] = &[
+    (
+        11,
+        &[
+            (29, 16),
+            (25, 0),
+            (14, 0),
+            (-10, 51),
+            (-3, 62),
+            (-27, 99),
+            (26, 16),
+            (-4, 85),
+            (-24, 102),
+            (5, 57),
+            (6, 57),
+            (-17, 73),
+            (14, 57),
+        ],
+    ),
+    (
+        40,
+        &[
+            (-11, 89),
+            (-15, 103),
+            (-21, 116),
+            (19, 57),
+            (20, 58),
+            (4, 84),
+            (6, 96),
+            (1, 63),
+            (-5, 85),
+            (-13, 106),
+            (5, 63),
+            (6, 75),
+            (-3, 90),
+            (-1, 101),
+            (3, 55),
+            (-4, 79),
+            (-2, 75),
+            (-12, 97),
+            (-7, 50),
+            (1, 60),
+        ],
+    ),
+    (
+        73,
+        &[
+            (-36, 127),
+            (-17, 91),
+            (-14, 95),
+            (-25, 84),
+            (-25, 86),
+            (-12, 89),
+            (-17, 91),
+            (-31, 127),
+            (-14, 76),
+            (-18, 103),
+            (-13, 90),
+            (-37, 127),
+            (11, 80),
+            (5, 76),
+            (2, 84),
+            (5, 78),
+            (-6, 55),
+            (4, 61),
+            (-14, 83),
+            (-37, 127),
+            (-5, 79),
+            (-11, 104),
+            (-11, 91),
+            (-30, 127),
+            (0, 65),
+            (-2, 79),
+            (0, 72),
+            (-4, 92),
+            (-6, 56),
+            (3, 68),
+            (-8, 71),
+            (-13, 98),
+        ],
+    ),
+    (
+        105,
+        &[
+            (-4, 86),
+            (-12, 88),
+            (-5, 82),
+            (-3, 72),
+            (-4, 67),
+            (-8, 72),
+            (-16, 89),
+            (-9, 69),
+            (-1, 59),
+            (5, 66),
+            (4, 57),
+            (-4, 71),
+            (-2, 71),
+            (2, 58),
+            (-1, 74),
+            (-4, 44),
+            (-1, 69),
+            (0, 62),
+            (-7, 51),
+            (-4, 47),
+            (-6, 42),
+            (-3, 41),
+            (-6, 53),
+            (8, 76),
+            (-9, 78),
+            (-11, 83),
+            (9, 52),
+            (0, 67),
+            (-5, 90),
+            (1, 67),
+            (-15, 72),
+        ],
+    ),
+    (
+        136,
+        &[
+            (-5, 75),
+            (-8, 80),
+            (-21, 83),
+            (-21, 64),
+            (-13, 31),
+            (-25, 64),
+            (-29, 94),
+            (9, 75),
+            (17, 63),
+            (-8, 74),
+            (-5, 35),
+            (-2, 27),
+            (13, 91),
+            (3, 65),
+            (-7, 69),
+            (8, 77),
+            (-10, 66),
+            (3, 62),
+            (-3, 68),
+            (-20, 81),
+            (0, 30),
+            (1, 7),
+            (-3, 23),
+            (-21, 74),
+            (16, 66),
+            (-23, 124),
+            (17, 37),
+            (44, -18),
+            (50, -34),
+            (-22, 127),
+        ],
+    ),
+    (
+        166,
+        &[
+            (4, 39),
+            (0, 42),
+            (7, 34),
+            (11, 29),
+            (8, 31),
+            (6, 37),
+            (7, 42),
+            (3, 40),
+            (8, 33),
+            (13, 43),
+            (13, 36),
+            (4, 47),
+            (3, 55),
+            (2, 58),
+            (6, 60),
+            (8, 44),
+            (11, 44),
+            (14, 42),
+            (7, 48),
+            (4, 56),
+            (4, 52),
+            (13, 37),
+            (9, 49),
+            (19, 58),
+            (10, 48),
+            (12, 45),
+            (0, 69),
+            (20, 33),
+            (8, 63),
+            (35, -18),
+            (33, -25),
+        ],
+    ),
+    (
+        197,
+        &[
+            (28, -3),
+            (24, 10),
+            (27, 0),
+            (34, -14),
+            (52, -44),
+            (39, -24),
+            (19, 17),
+            (31, 25),
+            (36, 29),
+            (24, 33),
+            (34, 15),
+            (30, 20),
+            (22, 73),
+            (20, 34),
+            (19, 31),
+            (27, 44),
+            (19, 16),
+            (15, 36),
+            (15, 36),
+            (21, 28),
+            (25, 21),
+            (30, 20),
+            (31, 12),
+            (27, 16),
+            (24, 42),
+            (0, 93),
+            (14, 56),
+            (15, 57),
+            (26, 38),
+            (-24, 127),
+        ],
+    ),
+    (
+        227,
+        &[
+            (-24, 115),
+            (-22, 82),
+            (-9, 62),
+            (0, 53),
+            (0, 59),
+            (-14, 85),
+            (-13, 89),
+            (-13, 94),
+            (-11, 92),
+            (-29, 127),
+            (-21, 100),
+            (-14, 57),
+            (-12, 67),
+            (-11, 71),
+            (-10, 77),
+            (-21, 85),
+            (-16, 88),
+            (-23, 104),
+            (-15, 98),
+            (-37, 127),
+            (-10, 82),
+            (-8, 48),
+            (-8, 61),
+            (-8, 66),
+            (-7, 70),
+        ],
+    ),
+    (
+        252,
+        &[
+            (-14, 75),
+            (-10, 79),
+            (-9, 83),
+            (-9, 88),
+            (-18, 108),
+            (-4, 79),
+            (-22, 69),
+            (-16, 75),
+            (-2, 58),
+            (1, 58),
+            (-13, 78),
+            (-9, 83),
+            (-4, 81),
+            (-13, 99),
+            (-13, 81),
+            (-6, 38),
+            (-13, 62),
+            (-6, 58),
+            (-2, 59),
+            (-16, 73),
+            (-10, 76),
+            (-13, 86),
+            (-9, 83),
+            (-10, 87),
+        ],
+    ),
+    (
+        399,
+        &[
+            (21, 33),
+            (19, 50),
+            (17, 61),
+            (-3, 78),
+            (-8, 74),
+            (-9, 72),
+            (-10, 72),
+            (-18, 75),
+            (-12, 71),
+            (-11, 63),
+            (-5, 70),
+            (-17, 75),
+            (-14, 72),
+            (-16, 67),
+            (-8, 53),
+            (-14, 59),
+            (-9, 52),
+            (-11, 68),
+            (9, -2),
+            (30, -10),
+            (31, -4),
+            (33, -1),
+            (33, 7),
+            (31, 12),
+            (37, 23),
+            (31, 38),
+            (20, 64),
+            (-9, 71),
+            (-7, 37),
+            (-8, 44),
+            (-11, 49),
+            (-10, 56),
+            (-12, 59),
+            (-8, 63),
+            (-9, 67),
+            (-6, 68),
+            (-10, 79),
+        ],
+    ),
+];
+
+/// The P-slice initialisation table selected by
+/// `cabac_init_idc`; values above 2 are rejected by
+/// the caller before slice data, so they fall back
+/// to the idc 0 table here rather than panicking.
+fn cabac_init_table_p(cabac_init_idc: u32) -> &'static [(usize, &'static [(i32, i32)])] {
+    match cabac_init_idc {
+        1 => CABAC_INIT_P_IDC1,
+        2 => CABAC_INIT_P_IDC2,
+        _ => CABAC_INIT_P_IDC0,
+    }
+}
+
+fn cabac_init_pair(ctx: usize) -> Option<(i32, i32)> {
+    if let Some(&(_, m, n)) = CABAC_INIT_I.iter().find(|&&(c, _, _)| c == ctx) {
+        return Some((m, n));
+    }
+    for &(start, pairs) in CABAC_INIT_I_RESIDUAL {
+        if ctx >= start && ctx < start + pairs.len() {
+            return Some(pairs[ctx - start]);
+        }
+    }
+    None
+}
+
+/// P-slice initialisation pair for one context under
+/// `cabac_init_idc`; contexts 60..=69 share the
+/// I-slice Table 9-17 pairs for every idc. `None`
+/// for a context a frame P slice does not decode.
+fn cabac_init_pair_p(ctx: usize, cabac_init_idc: u32) -> Option<(i32, i32)> {
+    for &(start, pairs) in cabac_init_table_p(cabac_init_idc) {
+        if ctx >= start && ctx < start + pairs.len() {
+            return Some(pairs[ctx - start]);
+        }
+    }
+    if (60..=69).contains(&ctx) {
+        return cabac_init_pair(ctx);
+    }
+    None
+}
+
+/// Table 9-34: ctxIdxInc for significant_coeff_flag in
+/// 8x8 luma blocks (ctxBlockCat 5), by levelListIdx
+/// 0..=62, frame macroblocks.
+const CABAC_SIG8_FRAME: [usize; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
+];
+/// Table 9-34, field macroblocks.
+const CABAC_SIG8_FIELD: [usize; 63] = [
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5, 6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8,
+    11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 8, 13, 13, 9,
+    9, 10, 10, 14, 14, 14, 14, 14,
+];
+/// Table 9-34: ctxIdxInc for last_significant_coeff_flag
+/// in 8x8 luma blocks (same for frame and field).
+const CABAC_LAST8: [usize; 63] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
+];
+
+/// ctxIdxBlockCatOffset for significant/last flags
+/// (Table 9-31), by ctxBlockCat 0..=4.
+const CABAC_SIG_CAT_OFFSET: [usize; 5] = [0, 15, 29, 44, 47];
+/// ctxIdxBlockCatOffset for coeff_abs_level_minus1
+/// (Table 9-31), by ctxBlockCat 0..=4.
+const CABAC_LEVEL_CAT_OFFSET: [usize; 5] = [0, 10, 20, 30, 39];
+
+fn cabac_sig_ctx(cat: usize, idx: usize, field: bool) -> usize {
+    if cat == 5 {
+        if field {
+            436 + CABAC_SIG8_FIELD[idx]
+        } else {
+            402 + CABAC_SIG8_FRAME[idx]
+        }
+    } else {
+        (if field { 277 } else { 105 })
+            + CABAC_SIG_CAT_OFFSET[cat]
+            + if cat == 3 { idx.min(2) } else { idx }
+    }
+}
+
+fn cabac_last_ctx(cat: usize, idx: usize, field: bool) -> usize {
+    if cat == 5 {
+        (if field { 451 } else { 417 }) + CABAC_LAST8[idx]
+    } else {
+        (if field { 338 } else { 166 })
+            + CABAC_SIG_CAT_OFFSET[cat]
+            + if cat == 3 { idx.min(2) } else { idx }
+    }
+}
+
+/// ctxIdx for one coeff_abs_level_minus1 prefix bin
+/// (§9.3.3.1.3): bin 0 by the eq1/gt1 counts decoded so
+/// far in this block, later bins by the gt1 count.
+fn cabac_level_ctx(cat: usize, bin_idx: usize, eq1: usize, gt1: usize) -> usize {
+    let base = if cat == 5 {
+        426
+    } else {
+        227 + CABAC_LEVEL_CAT_OFFSET[cat]
+    };
+    let inc = if bin_idx == 0 {
+        if gt1 != 0 {
+            0
+        } else {
+            (1 + eq1).min(4)
+        }
+    } else {
+        5 + gt1.min(if cat == 3 { 3 } else { 4 })
+    };
+    base + inc
+}
+
+/// residual_block_cabac (§7.3.5.3.2) for one transform
+/// block: coded_block_flag (absent for the 64-coefficient
+/// 8x8 block, ctxBlockCat 5), the significance map, then
+/// levels in reverse scan order. `cbf_ctx_inc` is the
+/// neighbour-derived ctxIdxInc for coded_block_flag
+/// (§9.3.3.1.1.9); ignored for cat 5. Returns the
+/// coded_block_flag (true for cat 5) and the levels in
+/// scan order.
+fn residual_block_cabac(
+    dec: &mut CabacDecoder,
+    cat: usize,
+    max_coeff: usize,
+    field: bool,
+    cbf_ctx_inc: usize,
+) -> DecodeResult<(bool, CavlcBlock)> {
+    let cbf = if cat == 5 {
+        true
+    } else {
+        dec.decision(85 + cat * 4 + cbf_ctx_inc)? == 1
+    };
+    if !cbf {
+        return Ok((false, CavlcBlock::zero(max_coeff)));
+    }
+    let mut significant = vec![false; max_coeff];
+    let mut last_found = false;
+    for idx in 0..max_coeff - 1 {
+        if dec.decision(cabac_sig_ctx(cat, idx, field))? == 1 {
+            significant[idx] = true;
+            if dec.decision(cabac_last_ctx(cat, idx, field))? == 1 {
+                last_found = true;
+                break;
+            }
+        }
+    }
+    if !last_found {
+        // No last flag: the final scan position is the
+        // last significant coefficient by inference.
+        significant[max_coeff - 1] = true;
+    }
+    let mut coeffs = vec![0i32; max_coeff];
+    let (mut eq1, mut gt1) = (0usize, 0usize);
+    for idx in (0..max_coeff).rev() {
+        if !significant[idx] {
+            continue;
+        }
+        // coeff_abs_level_minus1: TU prefix cMax 14,
+        // EG0 bypass suffix when the prefix saturates.
+        let mut prefix = 0usize;
+        while prefix < 14 {
+            if dec.decision(cabac_level_ctx(cat, prefix, eq1, gt1))? == 0 {
+                break;
+            }
+            prefix += 1;
+        }
+        let abs_minus1 = if prefix < 14 {
+            prefix as u32
+        } else {
+            let mut k = 0u32;
+            while dec.bypass()? == 1 {
+                k += 1;
+                if k > 20 {
+                    return Err(invalid("coeff_abs_level_minus1 suffix too long"));
+                }
+            }
+            let mut suffix = 0u32;
+            for _ in 0..k {
+                suffix = (suffix << 1) | dec.bypass()?;
+            }
+            14 + ((1u32 << k) - 1) + suffix
+        };
+        if abs_minus1 > (1 << 20) {
+            return Err(invalid(format!(
+                "coeff_abs_level_minus1 {abs_minus1} implausible"
+            )));
+        }
+        let level = abs_minus1 as i32 + 1;
+        // coeff_sign_flag is a bypass bin: 0 positive.
+        coeffs[idx] = if dec.bypass()? == 1 { -level } else { level };
+        if level == 1 {
+            eq1 += 1;
+        } else {
+            gt1 += 1;
+        }
+    }
+    let total_coeff = significant.iter().filter(|&&s| s).count() as u32;
+    let mut trailing_ones = 0u32;
+    for &c in coeffs.iter().rev() {
+        if c == 0 {
+            continue;
+        }
+        if c.abs() == 1 && trailing_ones < 3 {
+            trailing_ones += 1;
+        } else {
+            break;
+        }
+    }
+    Ok((
+        true,
+        CavlcBlock {
+            total_coeff,
+            trailing_ones,
+            coeffs,
+        },
+    ))
+}
+
+/// Neighbour coded_block_flag state for §9.3.3.1.1.9:
+/// `None` = neighbouring macroblock unavailable (cond
+/// term 1 when the current macroblock is intra, 0
+/// when it is inter), `Some(None)` = macroblock
+/// available but the transform block is not (cond
+/// term 0; this covers skipped neighbours), and
+/// `Some(Some(cbf))` = the block's flag.
+type CbfNeighbour = Option<Option<bool>>;
+
+fn cbf_ctx_inc(a: CbfNeighbour, b: CbfNeighbour, current_intra: bool) -> usize {
+    let cond = |n: CbfNeighbour| match n {
+        None => usize::from(current_intra),
+        Some(None) => 0,
+        Some(Some(cbf)) => usize::from(cbf),
+    };
+    cond(a) + 2 * cond(b)
+}
+
+/// Macroblock state at (mbx, mby) for neighbour
+/// derivation: the current macroblock's in-progress
+/// state, an already-decoded macroblock of this slice,
+/// or `None` when unavailable (picture edge / other
+/// slice).
+#[allow(clippy::too_many_arguments)]
+fn cabac_mb_state<'a>(
+    states: &'a [Option<MbNeighbourState>],
+    current: &'a MbNeighbourState,
+    current_addr: u32,
+    width_mbs: u32,
+    mbx: i32,
+    mby: i32,
+) -> Option<&'a MbNeighbourState> {
+    if mbx < 0 || mby < 0 || mbx >= width_mbs as i32 {
+        return None;
+    }
+    let addr = mby as u32 * width_mbs + mbx as u32;
+    if addr == current_addr {
+        return Some(current);
+    }
+    states.get(addr as usize).and_then(|s| s.as_ref())
+}
+
+/// coded_block_flag neighbour state of the luma 4x4
+/// block at global 4x4 coordinates (ctxBlockCat 1/2).
+#[allow(clippy::too_many_arguments)]
+fn cabac_luma_cbf_neighbour(
+    states: &[Option<MbNeighbourState>],
+    current: &MbNeighbourState,
+    current_addr: u32,
+    width_mbs: u32,
+    bx: i32,
+    by: i32,
+) -> CbfNeighbour {
+    let st = cabac_mb_state(
+        states,
+        current,
+        current_addr,
+        width_mbs,
+        bx.div_euclid(4),
+        by.div_euclid(4),
+    )?;
+    let idx = luma_block_idx(bx.rem_euclid(4), by.rem_euclid(4));
+    let (x, y) = luma_block_xy(idx);
+    let quadrant = (y / 2) * 2 + (x / 2);
+    if st.cbp_luma & (1 << quadrant) == 0 {
+        return Some(None);
+    }
+    if st.transform_size_8x8 {
+        // The 8x8 block carries no coded_block_flag
+        // syntax; a set CBP quadrant bit means coded.
+        return Some(Some(true));
+    }
+    Some(st.luma_cbf[idx])
+}
+
+/// coded_block_flag neighbour state of the chroma AC
+/// block at global chroma-4x4 coordinates (ctxBlockCat
+/// 4; 2 blocks per macroblock dimension in 4:2:0).
+#[allow(clippy::too_many_arguments)]
+fn cabac_chroma_ac_cbf_neighbour(
+    states: &[Option<MbNeighbourState>],
+    current: &MbNeighbourState,
+    current_addr: u32,
+    width_mbs: u32,
+    comp: usize,
+    bx: i32,
+    by: i32,
+) -> CbfNeighbour {
+    let st = cabac_mb_state(
+        states,
+        current,
+        current_addr,
+        width_mbs,
+        bx.div_euclid(2),
+        by.div_euclid(2),
+    )?;
+    if st.cbp_chroma != 2 {
+        return Some(None);
+    }
+    let idx = (by.rem_euclid(2) * 2 + bx.rem_euclid(2)) as usize;
+    Some(st.chroma_ac_cbf[comp][idx])
+}
+
+/// Inter partition rectangles in 4x4-block units:
+/// (mbPartIdx, subMbPartIdx, x, y, width, height)
+/// within the macroblock (§6.4.2 inverse partition
+/// scanning). Empty for intra/skipped macroblocks.
+fn cabac_partition_rects(
+    kind: MacroblockKind,
+    partitions: &[MbPartition],
+) -> Vec<(usize, usize, i32, i32, i32, i32)> {
+    let MacroblockKind::Inter(inter) = kind else {
+        return Vec::new();
+    };
+    match inter {
+        InterMbKind::L0_16x16 => vec![(0, 0, 0, 0, 4, 4)],
+        InterMbKind::L0_16x8 => vec![(0, 0, 0, 0, 4, 2), (1, 0, 0, 2, 4, 2)],
+        InterMbKind::L0_8x16 => vec![(0, 0, 0, 0, 2, 4), (1, 0, 2, 0, 2, 4)],
+        InterMbKind::L0_8x8 | InterMbKind::L0_8x8Ref0 => {
+            let mut rects = Vec::new();
+            for part in 0..4usize {
+                let (qx, qy) = ((part % 2) as i32 * 2, (part / 2) as i32 * 2);
+                // Table 7-13 sub-partition shapes.
+                let subs: &[(i32, i32, i32, i32)] =
+                    match partitions.get(part).and_then(|p| p.sub_mb_type) {
+                        Some(1) => &[(0, 0, 2, 1), (0, 1, 2, 1)],
+                        Some(2) => &[(0, 0, 1, 2), (1, 0, 1, 2)],
+                        Some(3) => &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)],
+                        _ => &[(0, 0, 2, 2)],
+                    };
+                for (sub, &(x, y, w, h)) in subs.iter().enumerate() {
+                    rects.push((part, sub, qx + x, qy + y, w, h));
+                }
+            }
+            rects
+        }
+    }
+}
+
+/// Neighbouring inter partition covering the global
+/// 4x4-block location (gx, gy) (§6.4.7.5: neighbour A
+/// is the partition covering the location left of the
+/// current partition's top-left block, B the one
+/// above it). Returns its ref_idx_l0 and its mvd_l0
+/// when that sub-partition's mvd is already decoded.
+/// `None` when the macroblock is unavailable, skipped,
+/// intra, or — for the current macroblock — the
+/// partition's ref_idx_l0 is not yet decoded
+/// (`current_decoded_ref_parts` partitions so far),
+/// which is the §9.3.3.1.1.6/7 cond-term-0 case (in a
+/// P slice every inter partition predicts from L0, so
+/// predModeEqualFlag is 1 whenever this returns
+/// `Some`).
+#[allow(clippy::too_many_arguments)]
+fn cabac_neighbour_partition(
+    states: &[Option<MbNeighbourState>],
+    current: &MbNeighbourState,
+    current_addr: u32,
+    width_mbs: u32,
+    gx: i32,
+    gy: i32,
+    current_decoded_ref_parts: usize,
+) -> Option<(u32, Option<(i32, i32)>)> {
+    let st = cabac_mb_state(
+        states,
+        current,
+        current_addr,
+        width_mbs,
+        gx.div_euclid(4),
+        gy.div_euclid(4),
+    )?;
+    if !matches!(st.kind, MacroblockKind::Inter(_)) {
+        return None;
+    }
+    let (lx, ly) = (gx.rem_euclid(4), gy.rem_euclid(4));
+    let (part, sub, ..) = cabac_partition_rects(st.kind, &st.partitions)
+        .into_iter()
+        .find(|&(_, _, x, y, w, h)| lx >= x && lx < x + w && ly >= y && ly < y + h)?;
+    let mbx = gx.div_euclid(4);
+    let mby = gy.div_euclid(4);
+    if mby as u32 * width_mbs + mbx as u32 == current_addr && part >= current_decoded_ref_parts {
+        return None;
+    }
+    let partition = st.partitions.get(part)?;
+    Some((partition.ref_idx_l0, partition.mvd_l0.get(sub).copied()))
+}
+
+/// ref_idx_l0 first-bin ctxIdxInc (§9.3.3.1.1.6):
+/// condTermFlagN is 1 only when the neighbouring
+/// partition is available inter with ref_idx_l0 > 0.
+fn cabac_ref_cond(
+    a: Option<(u32, Option<(i32, i32)>)>,
+    b: Option<(u32, Option<(i32, i32)>)>,
+) -> usize {
+    usize::from(a.is_some_and(|(ref_idx, _)| ref_idx > 0))
+        + 2 * usize::from(b.is_some_and(|(ref_idx, _)| ref_idx > 0))
+}
+
+/// mvd_l0 first-bin ctxIdxInc (§9.3.3.1.1.7) for one
+/// component: 0 when the neighbouring partitions'
+/// absolute mvd components sum to less than 3, 2 when
+/// the sum exceeds 32, else 1. An unavailable,
+/// skipped, intra, or not-yet-decoded neighbour
+/// contributes 0.
+fn cabac_mvd_cond(
+    a: Option<(u32, Option<(i32, i32)>)>,
+    b: Option<(u32, Option<(i32, i32)>)>,
+    comp: usize,
+) -> usize {
+    let abs_comp = |n: Option<(u32, Option<(i32, i32)>)>| match n {
+        Some((_, Some(mvd))) => {
+            if comp == 0 {
+                mvd.0.abs()
+            } else {
+                mvd.1.abs()
+            }
+        }
+        _ => 0,
+    };
+    let sum = abs_comp(a) + abs_comp(b);
+    if sum < 3 {
+        0
+    } else if sum > 32 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Decode ref_idx_l0 (ae(v), ctxIdxOffset 54): unary
+/// bins, bin 0 in ctx 54+cond (§9.3.3.1.1.6), bin 1
+/// in ctx 58, later bins in ctx 59 (Table 9-29).
+fn cabac_decode_ref_idx(
+    dec: &mut CabacDecoder,
+    cond_inc: usize,
+    num_ref: u32,
+) -> DecodeResult<u32> {
+    let mut value = 0u32;
+    loop {
+        let ctx = match value {
+            0 => 54 + cond_inc,
+            1 => 58,
+            _ => 59,
+        };
+        if dec.decision(ctx)? == 0 {
+            return Ok(value);
+        }
+        value += 1;
+        if value >= num_ref {
+            return Err(invalid(format!(
+                "ref_idx_l0 at least {value} with only {num_ref} active references"
+            )));
+        }
+    }
+}
+
+/// Decode one mvd_l0 component (ae(v), ctxIdxOffset
+/// 40 for x, 47 for y): UEG3 binarization (§9.3.2.3)
+/// — a TU prefix with cMax 9 for Min(|mvd|, 9), bin 0
+/// in ctx offset+cond (§9.3.3.1.1.7), bins 1/2/3 in
+/// ctx offset+3/+4/+5 and later prefix bins in ctx
+/// offset+6 (Table 9-29), then, when |mvd| >= 9, a
+/// bypass EG3 suffix for |mvd| - 9, and a bypass sign
+/// bin (1 = negative) for a nonzero value.
+fn cabac_decode_mvd(
+    dec: &mut CabacDecoder,
+    ctx_offset: usize,
+    cond_inc: usize,
+) -> DecodeResult<i32> {
+    let mut prefix = 0usize;
+    while prefix < 9 {
+        let ctx = ctx_offset
+            + match prefix {
+                0 => cond_inc,
+                1 => 3,
+                2 => 4,
+                3 => 5,
+                _ => 6,
+            };
+        if dec.decision(ctx)? == 0 {
+            break;
+        }
+        prefix += 1;
+    }
+    if prefix == 0 {
+        return Ok(0);
+    }
+    let abs = if prefix < 9 {
+        prefix as i32
+    } else {
+        // EG3 suffix: unary bins of 1 each add 1<<k
+        // (k from 3), a terminating 0 is followed by
+        // k bypass bits of remainder.
+        let mut value = 9i32;
+        let mut k = 3u32;
+        loop {
+            if dec.bypass()? == 1 {
+                value += 1 << k;
+                k += 1;
+                if value > 8192 {
+                    return Err(invalid("mvd_l0 component implausible"));
+                }
+            } else {
+                let mut remainder = 0i32;
+                for _ in 0..k {
+                    remainder = (remainder << 1) | dec.bypass()? as i32;
+                }
+                value += remainder;
+                break;
+            }
+        }
+        value
+    };
+    if abs > 8192 {
+        return Err(invalid(format!("mvd_l0 component {abs} implausible")));
+    }
+    Ok(if dec.bypass()? == 1 { -abs } else { abs })
+}
+
 /// mb_qp_delta value for its unary codeNum (§9.3.2.7):
 /// 0 -> 0, 1 -> +1, 2 -> -1, 3 -> +2, 4 -> -2, ...
 fn cabac_qp_delta_from_code_num(code_num: u32) -> i32 {
@@ -3097,16 +5247,40 @@ fn cabac_decode_qp_delta(
     Ok(cabac_qp_delta_from_code_num(code_num))
 }
 
-/// Parse the macroblock header layer of a CABAC I slice
-/// NAL (types 1/5 with slice_type I, entropy mode
-/// CABAC). See the stage-5 scope note above: a slice
-/// whose macroblocks carry no residual is consumed
-/// exactly; the first residual-bearing macroblock (or
-/// I_PCM macroblock) reports `Unsupported` naming it,
-/// after its header syntax has been decoded — the
-/// arithmetic decoder is never left desynchronised and
-/// no later macroblock is claimed.
+/// Parse the macroblock header and residual layers of
+/// a CABAC I slice NAL (types 1/5 with slice_type I,
+/// entropy mode CABAC). See the stage-5+6 scope notes
+/// above: the slice is consumed exactly to its final
+/// `end_of_slice_flag` terminate bin. An I_PCM
+/// macroblock reports `Unsupported` naming it, after
+/// its mb_type bins have been decoded.
 pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResult<CabacSlice> {
+    parse_cabac_slice(nal, spss, ppss, SliceType::I)
+}
+
+/// Parse the macroblock header and residual layers of
+/// a CABAC P slice NAL (type 1 with slice_type P,
+/// entropy mode CABAC, `cabac_init_idc` 0/1/2). See the
+/// stage-7 scope note above: mb_skip_flag, inter and
+/// intra-in-P mb_type, sub_mb_type, ref_idx_l0,
+/// mvd_l0, coded block pattern, mb_qp_delta and the
+/// residual layer are consumed exactly to the final
+/// `end_of_slice_flag` terminate bin. Motion vectors
+/// are reported as signalled mvd_l0 differences, not
+/// resolved against predictors, and no picture is
+/// reconstructed. I_PCM macroblocks report
+/// `Unsupported` naming them; a `cabac_init_idc`
+/// above 2 (outside the spec range) is `Invalid`.
+pub fn parse_cabac_p_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResult<CabacSlice> {
+    parse_cabac_slice(nal, spss, ppss, SliceType::P)
+}
+
+fn parse_cabac_slice(
+    nal: &[u8],
+    spss: &[Sps],
+    ppss: &[Pps],
+    expected: SliceType,
+) -> DecodeResult<CabacSlice> {
     let header = parse_slice_header(nal, spss, ppss)?;
     let pps = ppss
         .iter()
@@ -3121,12 +5295,26 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
             "CAVLC slice data (entropy_coding_mode_flag = 0; use parse_cavlc_slice)",
         ));
     }
-    if header.slice_type != SliceType::I {
+    if header.slice_type != expected {
         return Err(unsupported(format!(
-            "CABAC {} slice macroblock layer (only I slices are parsed; P/B/SP/SI CABAC is not yet implemented)",
-            header.slice_type.label()
+            "CABAC {} slice macroblock layer (only {} slices are parsed by this entry point; B/SP/SI CABAC is not yet implemented)",
+            header.slice_type.label(),
+            expected.label()
         )));
     }
+    let is_p = expected == SliceType::P;
+    let cabac_init_idc = if is_p {
+        match header.cabac_init_idc {
+            Some(idc @ 0..=2) => idc,
+            other => {
+                return Err(invalid(format!(
+                    "cabac_init_idc {other:?} in a CABAC P slice (spec range 0..=2)"
+                )));
+            }
+        }
+    } else {
+        0
+    };
     if pps.num_slice_groups > 1 {
         return Err(unsupported("slice groups (FMO)"));
     }
@@ -3153,7 +5341,16 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
     }
     let rbsp = rbsp_unescape(&nal[1..]);
     let qp_bd_offset = 6 * (sps.bit_depth_luma as i32 - 8);
-    let mut dec = CabacDecoder::new(&rbsp, header.header_bits, header.slice_qp - qp_bd_offset)?;
+    let mut dec = if is_p {
+        CabacDecoder::new_p(
+            &rbsp,
+            header.header_bits,
+            header.slice_qp - qp_bd_offset,
+            cabac_init_idc,
+        )?
+    } else {
+        CabacDecoder::new(&rbsp, header.header_bits, header.slice_qp - qp_bd_offset)?
+    };
     let mut qp = header.slice_qp;
     let mut states: Vec<Option<MbNeighbourState>> = vec![None; total_mbs as usize];
     let mut prev_state: Option<MbNeighbourState> = None;
@@ -3172,64 +5369,244 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
         } else {
             None
         };
-        // mb_type (ae(v), ctxIdxOffset 3, §9.3.2.5 /
-        // §9.3.3.1): bin 0 separates I_NxN, bin 1 is the
-        // terminate process separating I_PCM from
-        // I_16x16, then luma/chroma CBP and prediction
-        // mode bins. condTermFlagN for bin 0 is 0 when
-        // the neighbour is unavailable or I_NxN, else 1.
-        let cond =
-            usize::from(left.is_some_and(|s| s.kind != MacroblockKind::Intra(IntraMbKind::NxN)))
-                + usize::from(
-                    top.is_some_and(|s| s.kind != MacroblockKind::Intra(IntraMbKind::NxN)),
-                );
-        let (mb_type, kind, cbp_from_type): (u32, IntraMbKind, Option<u32>) = if dec
-            .decision(3 + cond)?
-            == 0
-        {
-            (0, IntraMbKind::NxN, None)
-        } else if dec.terminate()? == 1 {
-            return Err(unsupported(format!(
-                    "CABAC I_PCM macroblock {addr} (mb_type 25; PCM sample decoding is not yet implemented)"
-                )));
-        } else {
-            let cbp_luma = if dec.decision(6)? == 1 { 15 } else { 0 };
-            let cbp_chroma = if dec.decision(7)? == 0 {
-                0
-            } else if dec.decision(8)? == 1 {
-                2
+        // mb_skip_flag (P slices, ctxIdxOffset 11,
+        // §9.3.3.1.1.1): condTermFlagN is 1 when the
+        // neighbour is available and not skipped. A
+        // skipped macroblock carries no further syntax
+        // but the end_of_slice_flag below; it falls
+        // through with CBP 0 and the carried QP.
+        // mb_type (ae(v), §9.3.2.5 / §9.3.3.1): in an
+        // I slice (ctxIdxOffset 3) bin 0 separates
+        // I_NxN, bin 1 is the terminate process
+        // separating I_PCM from I_16x16, then
+        // luma/chroma CBP and prediction mode bins;
+        // condTermFlagN for bin 0 is 0 when the
+        // neighbour is unavailable or I_NxN, else 1.
+        // In a P slice the prefix (ctxIdxOffset 14,
+        // Table 9-27) is 000 P_L0_16x16, 011
+        // P_L0_L0_16x8, 010 P_L0_L0_8x16, 001 P_8x8
+        // (bin 2 in ctx 16 when bin 1 is 0, ctx 17
+        // when bin 1 is 1; P_8x8ref0 has no CABAC
+        // binarization), and a prefix bin of 1 starts
+        // the intra suffix (ctxIdxOffset 17, Table
+        // 9-26 indexed by mb_type - 5): bin 0 separates
+        // I_NxN, bin 1 is the I_PCM terminate bin, then
+        // CBP/mode bins in ctx 18/19/19-or-20/20.
+        let (mb_type, kind, cbp_from_type): (Option<u32>, MacroblockKind, Option<u32>) = if is_p {
+            let cond = usize::from(left.is_some_and(|s| s.kind != MacroblockKind::Skipped))
+                + usize::from(top.is_some_and(|s| s.kind != MacroblockKind::Skipped));
+            if dec.decision(11 + cond)? == 1 {
+                (None, MacroblockKind::Skipped, Some(0))
+            } else if dec.decision(14)? == 1 {
+                // Intra-in-P suffix.
+                if dec.decision(17)? == 0 {
+                    (Some(5), MacroblockKind::Intra(IntraMbKind::NxN), None)
+                } else if dec.terminate()? == 1 {
+                    return Err(unsupported(format!(
+                            "CABAC I_PCM macroblock {addr} (mb_type 30; PCM sample decoding is not yet implemented)"
+                        )));
+                } else {
+                    let cbp_luma = if dec.decision(18)? == 1 { 15 } else { 0 };
+                    let (cbp_chroma, mode) = if dec.decision(19)? == 0 {
+                        // No chroma CBP bin follows;
+                        // the mode bins are ctx 20/20.
+                        (0, (dec.decision(20)? * 2 + dec.decision(20)?) as u8)
+                    } else {
+                        let cbp_chroma = if dec.decision(19)? == 1 { 2 } else { 1 };
+                        (
+                            cbp_chroma,
+                            (dec.decision(20)? * 2 + dec.decision(20)?) as u8,
+                        )
+                    };
+                    let group = (if cbp_luma == 15 { 3 } else { 0 }) + cbp_chroma;
+                    (
+                        Some(6 + group * 4 + mode as u32),
+                        MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(mode)),
+                        Some(cbp_luma | (cbp_chroma << 4)),
+                    )
+                }
             } else {
-                1
-            };
-            // Prediction-mode bins: ctx 9 then ctx 10
-            // whether or not the chroma-CBP bin was
-            // present (§9.3.3.1 ctxIdxInc for bins
-            // 4..=6).
-            let mode = (dec.decision(9)? * 2 + dec.decision(10)?) as u8;
-            let group = (if cbp_luma == 15 { 3 } else { 0 }) + cbp_chroma;
-            (
-                1 + group * 4 + mode as u32,
-                IntraMbKind::SixteenBySixteen(mode),
-                Some(cbp_luma | (cbp_chroma << 4)),
-            )
+                let b1 = dec.decision(15)?;
+                let b2 = dec.decision(if b1 == 1 { 17 } else { 16 })?;
+                let (mb_type, inter) = match (b1, b2) {
+                    (0, 0) => (0, InterMbKind::L0_16x16),
+                    (1, 1) => (1, InterMbKind::L0_16x8),
+                    (1, 0) => (2, InterMbKind::L0_8x16),
+                    _ => (3, InterMbKind::L0_8x8),
+                };
+                (Some(mb_type), MacroblockKind::Inter(inter), None)
+            }
+        } else {
+            let cond = usize::from(
+                left.is_some_and(|s| s.kind != MacroblockKind::Intra(IntraMbKind::NxN)),
+            ) + usize::from(
+                top.is_some_and(|s| s.kind != MacroblockKind::Intra(IntraMbKind::NxN)),
+            );
+            if dec.decision(3 + cond)? == 0 {
+                (Some(0), MacroblockKind::Intra(IntraMbKind::NxN), None)
+            } else if dec.terminate()? == 1 {
+                return Err(unsupported(format!(
+                        "CABAC I_PCM macroblock {addr} (mb_type 25; PCM sample decoding is not yet implemented)"
+                    )));
+            } else {
+                let cbp_luma = if dec.decision(6)? == 1 { 15 } else { 0 };
+                let cbp_chroma = if dec.decision(7)? == 0 {
+                    0
+                } else if dec.decision(8)? == 1 {
+                    2
+                } else {
+                    1
+                };
+                // Prediction-mode bins: ctx 9 then
+                // ctx 10 whether or not the
+                // chroma-CBP bin was present
+                // (§9.3.3.1 ctxIdxInc for bins
+                // 4..=6).
+                let mode = (dec.decision(9)? * 2 + dec.decision(10)?) as u8;
+                let group = (if cbp_luma == 15 { 3 } else { 0 }) + cbp_chroma;
+                (
+                    Some(1 + group * 4 + mode as u32),
+                    MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(mode)),
+                    Some(cbp_luma | (cbp_chroma << 4)),
+                )
+            }
         };
-        let mut state =
-            MbNeighbourState::new(MacroblockKind::Intra(kind), cbp_from_type.unwrap_or(0));
+        let mut state = MbNeighbourState::new(kind, cbp_from_type.unwrap_or(0));
         // transform_size_8x8_flag (ctxIdxOffset 399) for
         // I_NxN precedes mb_pred; condTermFlagN is 0 when
         // the neighbour is unavailable or did not select
         // the 8x8 transform, else 1.
         let mut transform_size_8x8 = false;
-        if kind == IntraMbKind::NxN && transform_8x8_mode {
+        if kind == MacroblockKind::Intra(IntraMbKind::NxN) && transform_8x8_mode {
             let cond = usize::from(left.is_some_and(|s| s.transform_size_8x8))
                 + usize::from(top.is_some_and(|s| s.transform_size_8x8));
             transform_size_8x8 = dec.decision(399 + cond)? == 1;
             state.transform_size_8x8 = transform_size_8x8;
         }
+        // mb_pred() for inter macroblocks (§7.3.5.1 /
+        // sub_mb_pred §7.3.5.2): sub_mb_type for P_8x8
+        // (ctxIdxOffset 21, Table 9-28: 1 = P_L0_8x8,
+        // 00 = P_L0_8x4, 011 = P_L0_4x8, 010 =
+        // P_L0_4x4), then ref_idx_l0 per partition when
+        // more than one reference is active, then
+        // mvd_l0 per partition/sub-partition. Neighbour
+        // contexts come from the neighbouring partition
+        // covering the location left of / above the
+        // current (sub-)partition's top-left block
+        // (§6.4.7.5), reading the current macroblock's
+        // partitions as they are filled in syntax order.
+        let mut no_sub_mb_part_less_than_8x8 = true;
+        if let MacroblockKind::Inter(inter) = kind {
+            let num_parts = match inter {
+                InterMbKind::L0_16x16 => 1,
+                InterMbKind::L0_16x8 | InterMbKind::L0_8x16 => 2,
+                InterMbKind::L0_8x8 | InterMbKind::L0_8x8Ref0 => 4,
+            };
+            state.partitions = (0..num_parts)
+                .map(|_| MbPartition {
+                    ref_idx_l0: 0,
+                    sub_mb_type: None,
+                    mvd_l0: Vec::new(),
+                })
+                .collect();
+            if inter == InterMbKind::L0_8x8 {
+                for part in 0..4 {
+                    let sub = if dec.decision(21)? == 1 {
+                        0
+                    } else if dec.decision(22)? == 0 {
+                        1
+                    } else if dec.decision(23)? == 1 {
+                        2
+                    } else {
+                        3
+                    };
+                    if sub != 0 {
+                        no_sub_mb_part_less_than_8x8 = false;
+                    }
+                    state.partitions[part].sub_mb_type = Some(sub);
+                }
+            }
+            let num_ref = header.num_ref_idx_l0_active;
+            if num_ref > 1 {
+                for part in 0..num_parts {
+                    let (_, _, x, y, _, _) = cabac_partition_rects(kind, &state.partitions)
+                        .into_iter()
+                        .find(|&(p, s, ..)| p == part && s == 0)
+                        .expect("partition rectangle");
+                    let (gx, gy) = (mbx * 4 + x, mby * 4 + y);
+                    let cond = cabac_ref_cond(
+                        cabac_neighbour_partition(
+                            &states,
+                            &state,
+                            addr,
+                            width_mbs,
+                            gx - 1,
+                            gy,
+                            part,
+                        ),
+                        cabac_neighbour_partition(
+                            &states,
+                            &state,
+                            addr,
+                            width_mbs,
+                            gx,
+                            gy - 1,
+                            part,
+                        ),
+                    );
+                    state.partitions[part].ref_idx_l0 =
+                        cabac_decode_ref_idx(&mut dec, cond, num_ref)?;
+                }
+            }
+            for part in 0..num_parts {
+                let rects: Vec<(i32, i32)> = cabac_partition_rects(kind, &state.partitions)
+                    .into_iter()
+                    .filter(|&(p, ..)| p == part)
+                    .map(|(_, _, x, y, _, _)| (x, y))
+                    .collect();
+                for (x, y) in rects {
+                    let (gx, gy) = (mbx * 4 + x, mby * 4 + y);
+                    let neighbour_a = cabac_neighbour_partition(
+                        &states,
+                        &state,
+                        addr,
+                        width_mbs,
+                        gx - 1,
+                        gy,
+                        num_parts,
+                    );
+                    let neighbour_b = cabac_neighbour_partition(
+                        &states,
+                        &state,
+                        addr,
+                        width_mbs,
+                        gx,
+                        gy - 1,
+                        num_parts,
+                    );
+                    let mvd_x = cabac_decode_mvd(
+                        &mut dec,
+                        40,
+                        cabac_mvd_cond(neighbour_a, neighbour_b, 0),
+                    )?;
+                    // The y component's neighbours are
+                    // the same partitions; the x just
+                    // decoded is not yet in state, which
+                    // is correct — cond terms read the
+                    // neighbours' y components only.
+                    let mvd_y = cabac_decode_mvd(
+                        &mut dec,
+                        47,
+                        cabac_mvd_cond(neighbour_a, neighbour_b, 1),
+                    )?;
+                    state.partitions[part].mvd_l0.push((mvd_x, mvd_y));
+                }
+            }
+        }
         // mb_pred(): prev_intra*_pred_mode_flag (ctx 68)
         // interleaved with rem_intra*_pred_mode (FL cMax
         // 7, ctx 69 for all three bins).
-        if kind == IntraMbKind::NxN && transform_size_8x8 {
+        if kind == MacroblockKind::Intra(IntraMbKind::NxN) && transform_size_8x8 {
             for quadrant in 0..4usize {
                 let (qx, qy) = ((quadrant % 2) as i32, (quadrant / 2) as i32);
                 let (ex, ey) = (mbx * 2 + qx, mby * 2 + qy);
@@ -3265,7 +5642,7 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
                     state.intra4x4_modes[idx] = Some(mode);
                 }
             }
-        } else if kind == IntraMbKind::NxN {
+        } else if kind == MacroblockKind::Intra(IntraMbKind::NxN) {
             for idx in 0..16 {
                 let (x, y) = luma_block_xy(idx);
                 let (bx, by) = (mbx * 4 + x, mby * 4 + y);
@@ -3304,7 +5681,7 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
         // neighbour is unavailable or its chroma mode is
         // 0, else 1), later bins in ctx 67.
         let mut intra_chroma_pred_mode = None;
-        if sps.chroma_format_idc != 0 {
+        if matches!(kind, MacroblockKind::Intra(_)) && sps.chroma_format_idc != 0 {
             let cond =
                 usize::from(left.is_some_and(|s| s.intra_chroma_pred_mode.is_some_and(|m| m != 0)))
                     + usize::from(
@@ -3323,7 +5700,8 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
             state.intra_chroma_pred_mode = Some(mode);
         }
         // coded_block_pattern (ctxIdxOffset 73) for
-        // I_NxN; Intra_16x16 carries it in mb_type. Luma
+        // I_NxN and inter macroblocks; Intra_16x16
+        // carries it in mb_type and P_Skip has none. Luma
         // prefix bins are the four quadrant bits in
         // luma8x8BlkIdx order, ctxIdxInc =
         // condTermFlagA + 2*condTermFlagB where
@@ -3378,13 +5756,40 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
         if sps.chroma_format_idc == 0 && state.cbp_chroma != 0 {
             return Err(invalid("chroma CBP in a monochrome picture"));
         }
-        let intra16 = matches!(kind, IntraMbKind::SixteenBySixteen(_));
-        // residual() header: mb_qp_delta precedes the
+        let intra16 = matches!(
+            kind,
+            MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(_))
+        );
+        let current_intra = matches!(kind, MacroblockKind::Intra(_));
+        // Inter transform_size_8x8_flag (§7.3.5,
+        // ctxIdxOffset 399): present only when luma
+        // residual is coded, the PPS enables the 8x8
+        // transform, and no sub-partition is smaller
+        // than 8x8; inferred 0 otherwise. The neighbour
+        // cond terms match the I_NxN position.
+        if matches!(kind, MacroblockKind::Inter(_))
+            && state.cbp_luma > 0
+            && transform_8x8_mode
+            && no_sub_mb_part_less_than_8x8
+        {
+            let cond = usize::from(left.is_some_and(|s| s.transform_size_8x8))
+                + usize::from(top.is_some_and(|s| s.transform_size_8x8));
+            transform_size_8x8 = dec.decision(399 + cond)? == 1;
+            state.transform_size_8x8 = transform_size_8x8;
+        }
+        // residual() (§7.3.5.3): mb_qp_delta precedes the
         // blocks when any residual is present or the
-        // macroblock is Intra_16x16. Coefficient decoding
-        // itself is the next CABAC stage.
+        // macroblock is Intra_16x16, then
+        // residual_block_cabac per coded block in luma,
+        // chroma DC, chroma AC order.
         let mut qp_delta = 0;
         let mut intra16_dc_cbf = None;
+        let mut intra16_dc = None;
+        let mut luma_blocks: Vec<Option<CavlcBlock>> = vec![None; 16];
+        let mut luma8x8_blocks: Vec<Option<CavlcBlock>> = vec![None; 4];
+        let mut chroma_dc: [Option<CavlcBlock>; 2] = [None, None];
+        let mut chroma_ac: [[Option<CavlcBlock>; 4]; 2] =
+            [[None, None, None, None], [None, None, None, None]];
         if state.cbp_luma > 0 || state.cbp_chroma > 0 || intra16 {
             qp_delta = cabac_decode_qp_delta(
                 &mut dec,
@@ -3395,43 +5800,133 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
             qp = (qp + qp_delta + modulus).rem_euclid(modulus);
             state.qp_delta = qp_delta;
             if intra16 {
-                // Intra_16x16 DC coded_block_flag
-                // (ctxBlockCat 0, ctxIdxOffset 85):
-                // condTermFlagN is 1 when the neighbour's
-                // DC block was coded, else 0.
-                let cond = usize::from(left.is_some_and(|s| s.intra16_dc_cbf == Some(true)))
-                    + 2 * usize::from(top.is_some_and(|s| s.intra16_dc_cbf == Some(true)));
-                let cbf = dec.decision(85 + cond)? == 1;
+                // Intra_16x16 DC (ctxBlockCat 0): the
+                // neighbour block exists only when the
+                // neighbouring macroblock is Intra_16x16;
+                // an unavailable neighbour gives cond
+                // term 1 (intra macroblock, §9.3.3.1.1.9).
+                let neighbour = |st: Option<&MbNeighbourState>| -> CbfNeighbour {
+                    match st {
+                        None => None,
+                        Some(st)
+                            if matches!(
+                                st.kind,
+                                MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(_))
+                            ) =>
+                        {
+                            Some(st.intra16_dc_cbf)
+                        }
+                        Some(_) => Some(None),
+                    }
+                };
+                let cond = cbf_ctx_inc(neighbour(left), neighbour(top), current_intra);
+                let (cbf, block) = residual_block_cabac(&mut dec, 0, 16, false, cond)?;
                 intra16_dc_cbf = Some(cbf);
                 state.intra16_dc_cbf = Some(cbf);
-                if cbf {
-                    return Err(unsupported(format!(
-                        "CABAC residual_block_cabac at macroblock {addr} (Intra_16x16 DC, ctxBlockCat 0, coded_block_flag 1; coefficient decoding is not yet implemented)"
-                    )));
+                intra16_dc = Some(block);
+                if state.cbp_luma == 15 {
+                    for idx in 0..16 {
+                        let (x, y) = luma_block_xy(idx);
+                        let (bx, by) = (mbx * 4 + x, mby * 4 + y);
+                        let cond = cbf_ctx_inc(
+                            cabac_luma_cbf_neighbour(&states, &state, addr, width_mbs, bx - 1, by),
+                            cabac_luma_cbf_neighbour(&states, &state, addr, width_mbs, bx, by - 1),
+                            current_intra,
+                        );
+                        let (cbf, block) = residual_block_cabac(&mut dec, 1, 15, false, cond)?;
+                        state.luma_cbf[idx] = Some(cbf);
+                        state.luma_n[idx] = block.total_coeff as u8;
+                        luma_blocks[idx] = Some(block);
+                    }
                 }
-                if state.cbp_luma > 0 || state.cbp_chroma > 0 {
-                    return Err(unsupported(format!(
-                        "CABAC residual_block_cabac at macroblock {addr} (Intra_16x16 AC/chroma, coded_block_pattern {}; coefficient decoding is not yet implemented)",
-                        cbp
-                    )));
+            } else if transform_size_8x8 {
+                for quadrant in 0..4 {
+                    if state.cbp_luma & (1 << quadrant) == 0 {
+                        continue;
+                    }
+                    let (_, block) = residual_block_cabac(&mut dec, 5, 64, false, 0)?;
+                    for sub in 0..4 {
+                        state.luma_n[quadrant * 4 + sub] = block.total_coeff as u8;
+                    }
+                    luma8x8_blocks[quadrant] = Some(block);
                 }
             } else {
-                return Err(unsupported(format!(
-                    "CABAC residual_block_cabac at macroblock {addr} (I_NxN{}, coded_block_pattern luma {} chroma {}; coefficient decoding is not yet implemented)",
-                    if transform_size_8x8 {
-                        " Intra_8x8"
-                    } else {
-                        ""
-                    },
-                    state.cbp_luma,
-                    state.cbp_chroma
-                )));
+                for idx in 0..16 {
+                    let (x, y) = luma_block_xy(idx);
+                    let quadrant = (y / 2) * 2 + (x / 2);
+                    if state.cbp_luma & (1 << quadrant) == 0 {
+                        continue;
+                    }
+                    let (bx, by) = (mbx * 4 + x, mby * 4 + y);
+                    let cond = cbf_ctx_inc(
+                        cabac_luma_cbf_neighbour(&states, &state, addr, width_mbs, bx - 1, by),
+                        cabac_luma_cbf_neighbour(&states, &state, addr, width_mbs, bx, by - 1),
+                        current_intra,
+                    );
+                    let (cbf, block) = residual_block_cabac(&mut dec, 2, 16, false, cond)?;
+                    state.luma_cbf[idx] = Some(cbf);
+                    state.luma_n[idx] = block.total_coeff as u8;
+                    luma_blocks[idx] = Some(block);
+                }
+            }
+            if sps.chroma_format_idc == 1 && state.cbp_chroma > 0 {
+                for comp in 0..2 {
+                    // Chroma DC (ctxBlockCat 3): neighbour
+                    // block exists only when the
+                    // neighbouring macroblock codes chroma
+                    // residual.
+                    let neighbour = |st: Option<&MbNeighbourState>| -> CbfNeighbour {
+                        match st {
+                            None => None,
+                            Some(st) if st.cbp_chroma > 0 => Some(st.chroma_dc_cbf[comp]),
+                            Some(_) => Some(None),
+                        }
+                    };
+                    let cond = cbf_ctx_inc(neighbour(left), neighbour(top), current_intra);
+                    let (cbf, block) = residual_block_cabac(&mut dec, 3, 4, false, cond)?;
+                    state.chroma_dc_cbf[comp] = Some(cbf);
+                    chroma_dc[comp] = Some(block);
+                }
+                if state.cbp_chroma == 2 {
+                    for comp in 0..2 {
+                        for idx in 0..4 {
+                            let (x, y) = ((idx % 2) as i32, (idx / 2) as i32);
+                            let (bx, by) = (mbx * 2 + x, mby * 2 + y);
+                            let cond = cbf_ctx_inc(
+                                cabac_chroma_ac_cbf_neighbour(
+                                    &states,
+                                    &state,
+                                    addr,
+                                    width_mbs,
+                                    comp,
+                                    bx - 1,
+                                    by,
+                                ),
+                                cabac_chroma_ac_cbf_neighbour(
+                                    &states,
+                                    &state,
+                                    addr,
+                                    width_mbs,
+                                    comp,
+                                    bx,
+                                    by - 1,
+                                ),
+                                current_intra,
+                            );
+                            let (cbf, block) = residual_block_cabac(&mut dec, 4, 15, false, cond)?;
+                            state.chroma_ac_cbf[comp][idx] = Some(cbf);
+                            state.chroma_n[comp][idx] = block.total_coeff as u8;
+                            chroma_ac[comp][idx] = Some(block);
+                        }
+                    }
+                }
             }
         }
         macroblocks.push(CabacMacroblockInfo {
             addr,
             mb_type,
             kind,
+            partitions: state.partitions.clone(),
             intra4x4_modes: state.intra4x4_modes,
             transform_size_8x8,
             intra8x8_modes: state.intra8x8_modes,
@@ -3440,6 +5935,11 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
             qp_delta,
             qp,
             intra16_dc_cbf,
+            intra16_dc,
+            luma_blocks,
+            luma8x8_blocks,
+            chroma_dc,
+            chroma_ac,
         });
         states[addr as usize] = Some(state.clone());
         prev_state = Some(state);
@@ -3457,7 +5957,10 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
         }
     }
     if macroblocks.is_empty() {
-        return Err(invalid("I slice carries no macroblocks"));
+        return Err(invalid(format!(
+            "{} slice carries no macroblocks",
+            expected.label()
+        )));
     }
     // The loop only exits on an end_of_slice_flag
     // terminate bin of 1, so the slice data is consumed
@@ -3560,6 +6063,62 @@ mod tests {
     // `I` (I_16x16); `-debug qp`: QP 48.
     const MAIN_CABAC_I16_GRAY_MP4: &[u8] =
         include_bytes!("../tests/fixtures/tone-h264-main-cabac-i16-gray.mp4");
+    // tone-h264-high-cabac-residual.mp4: FFmpeg 8.1.2
+    // libx264, testsrc2=size=128x96:rate=1, 1 frame,
+    // -profile:v high -pix_fmt yuv420p with
+    // cabac=1:8x8dct=1:bframes=0:keyint=1:scenecut=0:qp=28,
+    // faststart. ffprobe: High profile, one I frame.
+    // x264 stats: mb I I16..4 35.4%/10.4%/54.2% (of 48
+    // macroblocks: 17 I_16x16, 5 Intra_8x8, 26 Intra_4x4),
+    // 8x8 transform intra 10.4%, coded y/uvDC/uvAC intra
+    // 42.2%/72.9%/66.7%, Avg QP 25.00. FFmpeg
+    // `-debug qp`: every macroblock QP 25.
+    const HIGH_CABAC_RESIDUAL_MP4: &[u8] =
+        include_bytes!("../tests/fixtures/tone-h264-high-cabac-residual.mp4");
+    // tone-h264-high-cabac-p.mp4: FFmpeg 8.1.2 libx264,
+    // testsrc2 128x96, 10 fps, 5 frames (I P P P P),
+    // -profile:v high -pix_fmt yuv420p -qp 28 with
+    // cabac=1:8x8dct=1:bframes=0:keyint=250:scenecut=0:
+    // ref=3:partitions=all, faststart. ffprobe: High
+    // profile, pict_types I P P P P. trace_headers:
+    // entropy_coding_mode_flag 1, transform_8x8_mode_flag
+    // 1, P slices cabac_init_idc 0, slice_qp_delta 0
+    // (slice QP 28), num_ref_idx_l0_active 1/3/4/4.
+    // x264 stats over the 4 P frames (192 macroblocks):
+    // mb P I16..4 1.0%/0.0%/2.1%, P16..4
+    // 21.4%/11.5%/16.1%/6.6%/2.7%, skip 38.5%; 8x8
+    // transform inter 19.7%; coded y/uvDC/uvAC inter
+    // 19.2%/44.6%/35.5%; ref P L0
+    // 73.4%/14.7%/8.7%/3.1%. FFmpeg `-debug qp`: every
+    // P macroblock QP 28.
+    const HIGH_CABAC_P_MP4: &[u8] = include_bytes!("../tests/fixtures/tone-h264-high-cabac-p.mp4");
+    // tone-h264-high-cabac-p-idc12.mp4: synthetic
+    // cabac_init_idc 1/2 fixture. No available encoder
+    // emits idc 1/2 (libx264 always writes 0), so the
+    // two P slices were built with a spec CABAC encoder
+    // (arithmetic encoding per §9.3.4, context init from
+    // the §9.3.1.1 idc 1/2 tables) over the SPS/PPS/IDR
+    // of tone-h264-high-cabac-p.mp4 (128x96, slice QP
+    // 28), then muxed with FFmpeg stream copy. Each P
+    // slice carries the same designed macroblocks:
+    // 38 skipped, P_L0_16x16/16x8/8x16/P_8x8 (all four
+    // sub_mb_types, mvd through the EG3 suffix),
+    // inter 8x8-transform residual, I_NxN and I_16x16
+    // intra-in-P, chroma DC/AC residual, and an
+    // mb_qp_delta +2/-2 pair; the idc 1 slice has one
+    // active reference, the idc 2 slice two (one
+    // ref_idx_l0 = 1 partition). FFmpeg 8.1.2 decodes
+    // the file with no warnings or concealment
+    // (framemd5 601fc58d... / 511d685b... for the two P
+    // frames); corrupting one init-table entry in the
+    // encoder makes FFmpeg report CABAC decode errors,
+    // so the clean decode cross-checks the tables
+    // against an independent decoder. The table values
+    // themselves were transcribed from §9.3.1.1 and
+    // cross-checked against two independent published
+    // transcriptions of the same normative tables.
+    const HIGH_CABAC_P_IDC12_MP4: &[u8] =
+        include_bytes!("../tests/fixtures/tone-h264-high-cabac-p-idc12.mp4");
 
     /// Extract the avcC record and sample payloads from an MP4
     /// fixture with a minimal box walk (test-only; the real
@@ -4537,8 +7096,8 @@ mod tests {
         // is I_NxN Intra_8x8 DC, chroma DC, CBP 0, QP 48.
         for (i, mb) in slice.macroblocks.iter().enumerate() {
             assert_eq!(mb.addr, i as u32);
-            assert_eq!(mb.mb_type, 0);
-            assert_eq!(mb.kind, IntraMbKind::NxN);
+            assert_eq!(mb.mb_type, Some(0));
+            assert_eq!(mb.kind, MacroblockKind::Intra(IntraMbKind::NxN));
             assert!(mb.transform_size_8x8);
             assert_eq!(mb.intra8x8_modes, [Some(2); 4]);
             assert_eq!(mb.intra4x4_modes, [Some(2); 16]);
@@ -4569,34 +7128,605 @@ mod tests {
         // mb_type 3 = I_16x16 DC mode, CBP luma 0 chroma
         // 0 (Table 7-8); mb_qp_delta 0; DC
         // coded_block_flag 0.
-        assert_eq!(mb.mb_type, 3);
-        assert_eq!(mb.kind, IntraMbKind::SixteenBySixteen(2));
+        assert_eq!(mb.mb_type, Some(3));
+        assert_eq!(
+            mb.kind,
+            MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(2))
+        );
         assert!(!mb.transform_size_8x8);
         assert_eq!(mb.intra_chroma_pred_mode, Some(0));
         assert_eq!(mb.coded_block_pattern, 0);
         assert_eq!(mb.qp_delta, 0);
         assert_eq!(mb.qp, 48);
         assert_eq!(mb.intra16_dc_cbf, Some(false));
-        assert_eq!(slice.end_bit, 41);
+        // Both neighbours unavailable: condTermFlagA/B
+        // are 1 for an intra macroblock (§9.3.3.1.1.9),
+        // so the DC coded_block_flag uses ctx 88.
+        assert_eq!(slice.end_bit, 42);
     }
 
     #[test]
-    fn cabac_i_slice_residual_and_wrong_modes_refuse_by_name() {
-        // The High testsrc2 fixture's I slice carries
-        // residual coefficients: header syntax decodes,
-        // then residual_block_cabac is named Unsupported
-        // at the first residual-bearing macroblock.
-        let (sps, pps, samples) = fixture_params(HIGH_MP4);
-        let err = parse_cabac_i_slice(
+    fn cabac_residual_context_maps() {
+        // ctxIdxOffset + ctxIdxBlockCatOffset (Table
+        // 9-31) + ctxIdxInc (§9.3.3.1.3), frame and
+        // field, every ctxBlockCat.
+        assert_eq!(cabac_sig_ctx(0, 14, false), 119);
+        assert_eq!(cabac_sig_ctx(1, 13, false), 133);
+        assert_eq!(cabac_sig_ctx(2, 15, false), 149);
+        assert_eq!(cabac_sig_ctx(3, 2, false), 151);
+        assert_eq!(cabac_sig_ctx(3, 3, false), 151, "chroma DC Min(idx, 2)");
+        assert_eq!(cabac_sig_ctx(4, 13, false), 165);
+        assert_eq!(cabac_sig_ctx(0, 0, true), 277);
+        assert_eq!(cabac_sig_ctx(4, 13, true), 337);
+        assert_eq!(cabac_last_ctx(0, 0, false), 166);
+        assert_eq!(cabac_last_ctx(4, 13, false), 226);
+        assert_eq!(cabac_last_ctx(2, 15, true), 338 + 29 + 15);
+        // 8x8 Table 9-34 maps, incl. the high scan
+        // positions where frame/field diverge.
+        assert_eq!(cabac_sig_ctx(5, 0, false), 402);
+        assert_eq!(cabac_sig_ctx(5, 42, false), 402 + 14);
+        assert_eq!(cabac_sig_ctx(5, 55, false), 402 + 9);
+        assert_eq!(cabac_sig_ctx(5, 62, false), 402 + 12);
+        assert_eq!(cabac_sig_ctx(5, 37, true), 436 + 11);
+        assert_eq!(cabac_sig_ctx(5, 62, true), 436 + 14);
+        assert_eq!(cabac_last_ctx(5, 0, false), 417);
+        assert_eq!(cabac_last_ctx(5, 16, false), 417 + 2);
+        assert_eq!(cabac_last_ctx(5, 62, false), 417 + 8);
+        assert_eq!(cabac_last_ctx(5, 62, true), 451 + 8);
+        // coeff_abs_level_minus1 eq1/gt1 contexts.
+        assert_eq!(cabac_level_ctx(0, 0, 0, 0), 227 + 1);
+        assert_eq!(cabac_level_ctx(0, 0, 9, 0), 227 + 4);
+        assert_eq!(cabac_level_ctx(0, 0, 9, 1), 227);
+        assert_eq!(cabac_level_ctx(0, 1, 0, 0), 227 + 5);
+        assert_eq!(cabac_level_ctx(3, 1, 0, 9), 227 + 30 + 8, "cat 3 cap");
+        assert_eq!(cabac_level_ctx(5, 0, 0, 0), 426 + 1);
+        assert_eq!(cabac_level_ctx(5, 3, 0, 9), 426 + 9);
+        // Residual context initialisation pairs at the
+        // range boundaries (§9.3.1.1).
+        for (ctx, pair) in [
+            (88, (-11, 115)),
+            (104, (-22, 125)),
+            (105, (-7, 93)),
+            (165, (12, 72)),
+            (166, (24, 0)),
+            (226, (2, 97)),
+            (227, (-3, 71)),
+            (275, (-14, 97)),
+            (277, (-6, 93)),
+            (337, (12, 70)),
+            (338, (15, 6)),
+            (398, (19, 66)),
+            (402, (-17, 120)),
+            (416, (-11, 74)),
+            (417, (23, -13)),
+            (425, (19, 82)),
+            (426, (-3, 75)),
+            (435, (-9, 92)),
+            (436, (-14, 106)),
+            (450, (2, 59)),
+            (451, (21, -10)),
+            (459, (14, 67)),
+        ] {
+            assert_eq!(cabac_init_pair(ctx), Some(pair), "ctx {ctx}");
+        }
+        assert_eq!(cabac_init_pair(276), None, "terminate context");
+        // coded_block_flag neighbour cond terms
+        // (§9.3.3.1.1.9): unavailable neighbour = 1,
+        // available macroblock without the block = 0.
+        assert_eq!(cbf_ctx_inc(None, None, true), 3);
+        assert_eq!(cbf_ctx_inc(None, None, false), 0, "inter current");
+        assert_eq!(cbf_ctx_inc(Some(None), Some(Some(true)), true), 2);
+        assert_eq!(cbf_ctx_inc(Some(Some(true)), Some(None), false), 1);
+        assert_eq!(cbf_ctx_inc(Some(Some(false)), Some(Some(false)), true), 0);
+    }
+
+    #[test]
+    fn cabac_i_slice_residual_exact_consumption() {
+        let (sps, pps, samples) = fixture_params(HIGH_CABAC_RESIDUAL_MP4);
+        assert!(pps.entropy_coding_mode_cabac);
+        assert_eq!(pps.transform_8x8_mode, Some(true));
+        let slice = parse_cabac_i_slice(
             &samples[0][0],
             std::slice::from_ref(&sps),
             std::slice::from_ref(&pps),
         )
-        .unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("residual_block_cabac"), "{msg}");
-        assert!(msg.contains("macroblock"), "{msg}");
-        // A CABAC B slice is named, not misparsed as I.
+        .unwrap();
+        assert_eq!(slice.header.slice_qp, 25);
+        assert_eq!(slice.macroblocks.len(), 48);
+        // x264 stats in the fixture note: 17 I_16x16,
+        // 5 Intra_8x8, 26 Intra_4x4. FFmpeg
+        // `-debug mb_type` I_16x16 positions and
+        // `-debug qp` (all QP 25) cross-check the
+        // header layer; exact consumption to the final
+        // terminate bin cross-checks every residual
+        // context.
+        let i16_at: Vec<u32> = slice
+            .macroblocks
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.kind,
+                    MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(_))
+                )
+            })
+            .map(|m| m.addr)
+            .collect();
+        assert_eq!(
+            i16_at,
+            vec![9, 10, 12, 21, 25, 26, 27, 35, 36, 38, 39, 40, 43, 44, 45, 46, 47]
+        );
+        assert_eq!(
+            slice
+                .macroblocks
+                .iter()
+                .filter(|m| m.transform_size_8x8)
+                .count(),
+            5
+        );
+        assert!(slice.macroblocks.iter().all(|m| m.qp == 25));
+        // Nonzero levels by ctxBlockCat: Intra16 DC 60,
+        // Intra16 AC 50, luma 4x4 1120, luma 8x8 129,
+        // chroma DC 225, chroma AC 1425.
+        let (mut dc, mut ac, mut l4, mut l8, mut cdc, mut cac) = (0, 0, 0, 0, 0, 0);
+        let (mut max_abs, mut neg, mut gt1) = (0, 0, 0);
+        for mb in &slice.macroblocks {
+            let mut scan = |b: &CavlcBlock| {
+                for &c in &b.coeffs {
+                    max_abs = max_abs.max(c.abs());
+                    if c < 0 {
+                        neg += 1;
+                    }
+                    if c.abs() > 1 {
+                        gt1 += 1;
+                    }
+                }
+            };
+            if let Some(b) = &mb.intra16_dc {
+                dc += b.total_coeff;
+                scan(b);
+            }
+            for b in mb.luma_blocks.iter().flatten() {
+                if matches!(
+                    mb.kind,
+                    MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(_))
+                ) {
+                    ac += b.total_coeff;
+                } else {
+                    l4 += b.total_coeff;
+                }
+                scan(b);
+            }
+            for b in mb.luma8x8_blocks.iter().flatten() {
+                l8 += b.total_coeff;
+                scan(b);
+            }
+            for b in mb.chroma_dc.iter().flatten() {
+                cdc += b.total_coeff;
+                scan(b);
+            }
+            for comp in &mb.chroma_ac {
+                for b in comp.iter().flatten() {
+                    cac += b.total_coeff;
+                    scan(b);
+                }
+            }
+        }
+        assert_eq!((dc, ac, l4, l8, cdc, cac), (60, 50, 1120, 129, 225, 1425));
+        assert_eq!(slice.nonzero_coeffs(), 3009);
+        // Levels above the TU prefix (EG0 suffix) and
+        // bypass signs are exercised: max |level| 62,
+        // 1466 negative, 2082 with |level| > 1.
+        assert_eq!((max_abs, neg, gt1), (62, 1466, 2082));
+        assert_eq!(samples[0][0].len(), 2267);
+        assert_eq!(slice.end_bit, 18123);
+    }
+
+    #[test]
+    fn cabac_i_slice_high_fixture_residual_exact() {
+        // The pre-existing High testsrc2 fixture: its I
+        // slice now parses through the residual layer.
+        // FFmpeg `-debug mb_type`: 11 I_16x16 at the
+        // positions below; `-debug qp`: QP range
+        // 0..=30 (adaptive quantisation).
+        let (sps, pps, samples) = fixture_params(HIGH_MP4);
+        let slice = parse_cabac_i_slice(
+            &samples[0][0],
+            std::slice::from_ref(&sps),
+            std::slice::from_ref(&pps),
+        )
+        .unwrap();
+        assert_eq!(slice.header.slice_qp, 26);
+        assert_eq!(slice.macroblocks.len(), 48);
+        let i16_at: Vec<u32> = slice
+            .macroblocks
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.kind,
+                    MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(_))
+                )
+            })
+            .map(|m| m.addr)
+            .collect();
+        assert_eq!(i16_at, vec![7, 9, 10, 19, 24, 27, 36, 38, 44, 45, 46]);
+        assert_eq!(
+            slice
+                .macroblocks
+                .iter()
+                .filter(|m| m.transform_size_8x8)
+                .count(),
+            7
+        );
+        assert_eq!(slice.nonzero_coeffs(), 2956);
+        assert_eq!(slice.end_bit, 17675);
+    }
+
+    #[test]
+    fn cabac_p_slice_exact_consumption() {
+        // The 4 P slices of the High CABAC fixture (see
+        // the fixture note): exact consumption to each
+        // final end_of_slice_flag terminate bin, with
+        // mb_type/QP cross-checked against FFmpeg
+        // `-debug mb_type` / `-debug qp` and the skip /
+        // intra counts against the x264 stats (74/192
+        // skipped = 38.5%, 6 intra-in-P).
+        let (sps, pps, samples) = fixture_params(HIGH_CABAC_P_MP4);
+        assert!(pps.entropy_coding_mode_cabac);
+        assert_eq!(pps.transform_8x8_mode, Some(true));
+        assert_eq!(samples.len(), 5);
+        let expect = [
+            // (num_ref, skipped, nonzero, end_bit, nal_len)
+            (1, 22, 795, 5090, 638),
+            (3, 20, 666, 4935, 618),
+            (4, 17, 730, 5137, 644),
+            (4, 15, 870, 5870, 735),
+        ];
+        let (mut kinds, mut subs, mut refs) = ([0u32; 7], [0u32; 4], [0u32; 4]);
+        let (mut partitions, mut mvds, mut t8_inter) = (0u32, 0u32, 0u32);
+        let (mut max_mvd, mut eg_suffix) = (0i32, 0u32);
+        let mut intra_at = Vec::new();
+        for (i, &(num_ref, skipped, nonzero, end_bit, nal_len)) in expect.iter().enumerate() {
+            let sample = &samples[i + 1];
+            let slice = parse_cabac_p_slice(
+                &sample[0],
+                std::slice::from_ref(&sps),
+                std::slice::from_ref(&pps),
+            )
+            .unwrap();
+            assert_eq!(slice.header.slice_type, SliceType::P);
+            assert_eq!(slice.header.cabac_init_idc, Some(0));
+            assert_eq!(slice.header.slice_qp, 28);
+            assert_eq!(slice.header.num_ref_idx_l0_active, num_ref);
+            assert_eq!(slice.macroblocks.len(), 48, "128x96 = 8x6 macroblocks");
+            assert_eq!(slice.skipped_macroblocks(), skipped);
+            assert_eq!(slice.nonzero_coeffs(), nonzero);
+            assert_eq!(slice.end_bit, end_bit);
+            assert_eq!(sample[0].len(), nal_len);
+            for (addr, mb) in slice.macroblocks.iter().enumerate() {
+                assert_eq!(mb.addr, addr as u32);
+                assert_eq!(mb.qp, 28, "FFmpeg -debug qp: all P macroblocks QP 28");
+                assert_eq!(mb.qp_delta, 0);
+                kinds[match mb.kind {
+                    MacroblockKind::Skipped => 0,
+                    MacroblockKind::Inter(InterMbKind::L0_16x16) => 1,
+                    MacroblockKind::Inter(InterMbKind::L0_16x8) => 2,
+                    MacroblockKind::Inter(InterMbKind::L0_8x16) => 3,
+                    MacroblockKind::Inter(InterMbKind::L0_8x8) => 4,
+                    MacroblockKind::Intra(IntraMbKind::NxN) => 5,
+                    MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(_)) => 6,
+                    other => panic!("unexpected kind {other:?}"),
+                }] += 1;
+                if mb.kind == MacroblockKind::Skipped {
+                    assert_eq!(mb.mb_type, None);
+                    assert!(mb.partitions.is_empty());
+                    assert_eq!(mb.coded_block_pattern, 0);
+                }
+                if matches!(mb.kind, MacroblockKind::Intra(_)) {
+                    intra_at.push((i + 1, mb.addr, mb.mb_type));
+                }
+                if matches!(mb.kind, MacroblockKind::Inter(_)) && mb.transform_size_8x8 {
+                    t8_inter += 1;
+                }
+                for part in &mb.partitions {
+                    partitions += 1;
+                    assert!(part.ref_idx_l0 < num_ref);
+                    refs[part.ref_idx_l0 as usize] += 1;
+                    if let Some(sub) = part.sub_mb_type {
+                        subs[sub as usize] += 1;
+                    }
+                    for &(x, y) in &part.mvd_l0 {
+                        mvds += 1;
+                        max_mvd = max_mvd.max(x.abs()).max(y.abs());
+                        eg_suffix += u32::from(x.abs() >= 9) + u32::from(y.abs() >= 9);
+                    }
+                }
+            }
+        }
+        // Skipped / 16x16 / 16x8 / 8x16 / P_8x8 / I_NxN /
+        // I_16x16 over the 192 P macroblocks.
+        assert_eq!(kinds, [74, 41, 16, 6, 49, 4, 2]);
+        // FFmpeg `-debug mb_type` intra positions
+        // (sample, addr, mb_type): I_NxN at P mb_type 5,
+        // I_16x16 at 6/7.
+        assert_eq!(
+            intra_at,
+            vec![
+                (1, 14, Some(5)),
+                (2, 23, Some(6)),
+                (2, 34, Some(5)),
+                (3, 34, Some(7)),
+                (4, 9, Some(5)),
+                (4, 10, Some(5)),
+            ]
+        );
+        // All four sub_mb_types, ref_idx_l0 0..=3 (the
+        // x264 ref distribution is area-weighted, hence
+        // close but not identical), 15 inter
+        // 8x8-transform macroblocks, and mvd_l0 values
+        // through the EG3 suffix (|mvd| >= 9).
+        assert_eq!(subs, [124, 33, 18, 21]);
+        assert_eq!(refs, [204, 43, 27, 7]);
+        assert_eq!((partitions, mvds, t8_inter), (281, 395, 15));
+        assert_eq!((max_mvd, eg_suffix), (48, 124));
+    }
+
+    #[test]
+    fn cabac_p_context_init_and_neighbour_conds() {
+        // P-slice cabac_init_idc 0 pairs at the range
+        // boundaries (§9.3.1.1); contexts 60..=69 share
+        // the I pairs, field/B contexts are absent.
+        for (ctx, pair) in [
+            (11, (23, 33)),
+            (13, (21, 0)),
+            (14, (1, 9)),
+            (20, (1, 62)),
+            (23, (17, 50)),
+            (40, (-3, 69)),
+            (53, (0, 88)),
+            (54, (-7, 67)),
+            (59, (1, 58)),
+            (60, (0, 41)),
+            (69, (3, 62)),
+            (73, (-27, 126)),
+            (84, (-29, 127)),
+            (85, (-7, 92)),
+            (104, (-8, 88)),
+            (105, (-2, 85)),
+            (165, (9, 69)),
+            (166, (11, 28)),
+            (226, (-9, 108)),
+            (227, (-6, 76)),
+            (275, (-8, 85)),
+            (399, (12, 40)),
+            (401, (14, 59)),
+            (402, (-4, 79)),
+            (435, (-8, 76)),
+        ] {
+            assert_eq!(cabac_init_pair_p(ctx, 0), Some(pair), "ctx {ctx}");
+        }
+        for ctx in [3, 24, 70, 276, 277, 436] {
+            assert_eq!(cabac_init_pair_p(ctx, 0), None, "ctx {ctx}");
+        }
+        // The §9.3.1.1 formula at the fixture slice QP.
+        assert_eq!(cabac_context_init_p(11, 28, 0), Some((9, 1)));
+        assert_eq!(cabac_context_init_p(14, 28, 0), Some((53, 0)));
+        // ref_idx_l0 cond (§9.3.3.1.1.6): only an
+        // available inter neighbour with ref > 0 counts.
+        assert_eq!(cabac_ref_cond(None, None), 0);
+        assert_eq!(cabac_ref_cond(Some((0, None)), Some((2, None))), 2);
+        assert_eq!(cabac_ref_cond(Some((1, None)), Some((0, None))), 1);
+        assert_eq!(cabac_ref_cond(Some((3, None)), Some((1, None))), 3);
+        // mvd_l0 cond (§9.3.3.1.1.7): absolute-component
+        // sum thresholds 3 and 32, per component.
+        let n = |x: i32, y: i32| Some((0, Some((x, y))));
+        assert_eq!(cabac_mvd_cond(None, n(2, 40), 0), 0);
+        assert_eq!(cabac_mvd_cond(n(1, 0), n(-2, 0), 0), 1, "sum 3");
+        assert_eq!(cabac_mvd_cond(n(16, 0), n(-16, 0), 0), 1, "sum 32");
+        assert_eq!(cabac_mvd_cond(n(16, 0), n(-17, 0), 0), 2, "sum 33");
+        assert_eq!(cabac_mvd_cond(n(0, 20), n(0, -13), 1), 2);
+        assert_eq!(cabac_mvd_cond(Some((0, None)), None, 0), 0, "not decoded");
+    }
+
+    #[test]
+    fn cabac_p_context_init_idc12() {
+        // P-slice cabac_init_idc 1/2 pairs at the range
+        // boundaries (§9.3.1.1 idc 1/2 columns),
+        // including the idc 1 (0, 0) entries at
+        // ctx 179/193.
+        for (idc, pairs) in [
+            (
+                1,
+                [
+                    (11, (22, 25)),
+                    (14, (-2, 9)),
+                    (23, (10, 54)),
+                    (40, (-2, 69)),
+                    (53, (-5, 95)),
+                    (54, (-1, 66)),
+                    (59, (0, 61)),
+                    (73, (-39, 127)),
+                    (84, (-36, 127)),
+                    (85, (0, 80)),
+                    (104, (-9, 88)),
+                    (105, (-13, 103)),
+                    (165, (0, 89)),
+                    (166, (4, 45)),
+                    (179, (0, 0)),
+                    (193, (0, 0)),
+                    (226, (-10, 116)),
+                    (227, (-23, 112)),
+                    (275, (-4, 78)),
+                    (399, (25, 32)),
+                    (401, (21, 54)),
+                    (402, (-5, 85)),
+                    (435, (-7, 82)),
+                ],
+            ),
+            (
+                2,
+                [
+                    (11, (29, 16)),
+                    (14, (-10, 51)),
+                    (23, (14, 57)),
+                    (40, (-11, 89)),
+                    (53, (-1, 101)),
+                    (54, (3, 55)),
+                    (59, (1, 60)),
+                    (73, (-36, 127)),
+                    (84, (-37, 127)),
+                    (85, (11, 80)),
+                    (104, (-13, 98)),
+                    (105, (-4, 86)),
+                    (165, (-22, 127)),
+                    (166, (4, 39)),
+                    (179, (2, 58)),
+                    (193, (20, 33)),
+                    (226, (-24, 127)),
+                    (227, (-24, 115)),
+                    (275, (-10, 87)),
+                    (399, (21, 33)),
+                    (401, (17, 61)),
+                    (402, (-3, 78)),
+                    (435, (-10, 79)),
+                ],
+            ),
+        ] {
+            for (ctx, pair) in pairs {
+                assert_eq!(
+                    cabac_init_pair_p(ctx, idc),
+                    Some(pair),
+                    "idc {idc} ctx {ctx}"
+                );
+            }
+        }
+        // The idc 1/2 tables cover exactly the idc 0
+        // ranges (273 contexts), contexts 60..=69 are
+        // idc-independent, and field/B contexts stay
+        // absent for every idc.
+        let ranges = [
+            (11, 23),
+            (40, 59),
+            (73, 104),
+            (105, 135),
+            (136, 165),
+            (166, 196),
+            (197, 226),
+            (227, 251),
+            (252, 275),
+            (399, 435),
+        ];
+        let mut total = 0;
+        for (lo, hi) in ranges {
+            for ctx in lo..=hi {
+                total += 1;
+                for idc in 0..=2 {
+                    assert!(cabac_init_pair_p(ctx, idc).is_some(), "idc {idc} ctx {ctx}");
+                }
+            }
+        }
+        assert_eq!(total, 273);
+        for ctx in 60..=69 {
+            assert_eq!(cabac_init_pair_p(ctx, 1), cabac_init_pair_p(ctx, 0));
+            assert_eq!(cabac_init_pair_p(ctx, 2), cabac_init_pair_p(ctx, 0));
+        }
+        for ctx in [3, 24, 70, 276, 277, 436] {
+            for idc in 0..=2 {
+                assert_eq!(cabac_init_pair_p(ctx, idc), None, "idc {idc} ctx {ctx}");
+            }
+        }
+        // Selection actually differs by idc where the
+        // tables differ.
+        assert_ne!(cabac_init_pair_p(11, 1), cabac_init_pair_p(11, 2));
+        assert_ne!(cabac_init_pair_p(11, 1), cabac_init_pair_p(11, 0));
+        // The §9.3.1.1 formula at the fixture slice QP,
+        // including the idc 1 (0, 0) contexts, which
+        // initialise to preCtxState 1 at every QP.
+        assert_eq!(cabac_context_init_p(11, 28, 1), Some((0, 0)));
+        assert_eq!(cabac_context_init_p(11, 28, 2), Some((2, 1)));
+        assert_eq!(cabac_context_init_p(14, 28, 1), Some((58, 0)));
+        assert_eq!(cabac_context_init_p(14, 28, 2), Some((30, 0)));
+        assert_eq!(cabac_context_init_p(73, 28, 1), Some((5, 0)));
+        assert_eq!(cabac_context_init_p(73, 28, 2), Some((0, 1)));
+        for qp in [0, 28, 51] {
+            assert_eq!(cabac_context_init_p(179, qp, 1), Some((62, 0)));
+            assert_eq!(cabac_context_init_p(193, qp, 1), Some((62, 0)));
+        }
+    }
+
+    #[test]
+    fn cabac_p_slice_idc12_exact_consumption() {
+        // The synthetic cabac_init_idc 1/2 fixture (see
+        // the fixture note): both P slices parse exactly
+        // to their final end_of_slice_flag terminate bin
+        // under the idc 1/2 context initialisation, with
+        // the designed macroblock layer recovered.
+        let (sps, pps, samples) = fixture_params(HIGH_CABAC_P_IDC12_MP4);
+        assert_eq!(samples.len(), 3);
+        // (cabac_init_idc, num_ref, end_bit, nal_len)
+        let expect = [(1, 1, 640, 82), (2, 2, 634, 81)];
+        for (i, &(idc, num_ref, end_bit, nal_len)) in expect.iter().enumerate() {
+            let sample = &samples[i + 1];
+            let slice = parse_cabac_p_slice(
+                &sample[0],
+                std::slice::from_ref(&sps),
+                std::slice::from_ref(&pps),
+            )
+            .unwrap();
+            assert_eq!(slice.header.slice_type, SliceType::P);
+            assert_eq!(slice.header.cabac_init_idc, Some(idc));
+            assert_eq!(slice.header.slice_qp, 28);
+            assert_eq!(slice.header.num_ref_idx_l0_active, num_ref);
+            assert_eq!(slice.macroblocks.len(), 48);
+            assert_eq!(slice.skipped_macroblocks(), 38);
+            assert_eq!(slice.nonzero_coeffs(), 32);
+            assert_eq!(slice.end_bit, end_bit);
+            assert_eq!(sample[0].len(), nal_len);
+            let mb = |addr: usize| &slice.macroblocks[addr];
+            assert_eq!(mb(0).kind, MacroblockKind::Inter(InterMbKind::L0_16x16));
+            assert_eq!(mb(2).kind, MacroblockKind::Inter(InterMbKind::L0_16x8));
+            assert_eq!(mb(2).coded_block_pattern, 1);
+            assert_eq!(mb(3).kind, MacroblockKind::Inter(InterMbKind::L0_8x16));
+            assert_eq!(mb(3).coded_block_pattern, 32, "chroma CBP 2");
+            assert_eq!(mb(4).kind, MacroblockKind::Inter(InterMbKind::L0_8x8));
+            let subs: Vec<Option<u32>> = mb(4).partitions.iter().map(|p| p.sub_mb_type).collect();
+            assert_eq!(subs, vec![Some(0), Some(1), Some(2), Some(3)]);
+            assert_eq!(mb(4).partitions[0].mvd_l0, vec![(12, -9)]);
+            assert_eq!(
+                mb(4).partitions[3].mvd_l0,
+                vec![(1, 1), (0, 0), (0, 0), (-20, 17)]
+            );
+            assert_eq!(mb(5).kind, MacroblockKind::Inter(InterMbKind::L0_16x16));
+            assert!(mb(5).transform_size_8x8);
+            assert_eq!(mb(5).coded_block_pattern, 31);
+            assert_eq!(mb(6).kind, MacroblockKind::Intra(IntraMbKind::NxN));
+            assert_eq!(mb(6).mb_type, Some(5));
+            assert_eq!(mb(6).coded_block_pattern, 8);
+            assert_eq!(
+                mb(7).kind,
+                MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(2))
+            );
+            assert_eq!(mb(7).mb_type, Some(28));
+            assert_eq!(mb(7).coded_block_pattern, 47);
+            // ref_idx_l0 syntax only in the two-reference
+            // idc 2 slice, where macroblock 8 uses ref 1.
+            assert_eq!(mb(8).partitions[0].ref_idx_l0, u32::from(idc == 2));
+            // The mb_qp_delta +2 / -2 pair.
+            assert_eq!((mb(16).qp_delta, mb(16).qp), (2, 30));
+            assert_eq!((mb(17).qp_delta, mb(17).qp), (-2, 28));
+            for (addr, m) in slice.macroblocks.iter().enumerate() {
+                assert_eq!(m.addr, addr as u32);
+                if addr != 16 {
+                    assert_eq!(m.qp, 28, "addr {addr}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cabac_i_slice_wrong_modes_refuse_by_name() {
+        // A CABAC B slice is named, not misparsed as I
+        // or P; B/SP/SI CABAC remains Unsupported.
+        let (sps, pps, samples) = fixture_params(HIGH_MP4);
         let err = parse_cabac_i_slice(
             &samples[2][0],
             std::slice::from_ref(&sps),
@@ -4604,6 +7734,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err}").contains("CABAC B slice"), "{err}");
+        let err = parse_cabac_p_slice(
+            &samples[2][0],
+            std::slice::from_ref(&sps),
+            std::slice::from_ref(&pps),
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("CABAC B slice"), "{err}");
+        // I and P entry points refuse each other's slices
+        // by name.
+        let (sps, pps, samples) = fixture_params(HIGH_CABAC_P_MP4);
+        let err = parse_cabac_p_slice(
+            &samples[0][0],
+            std::slice::from_ref(&sps),
+            std::slice::from_ref(&pps),
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("CABAC I slice"), "{err}");
+        let err = parse_cabac_i_slice(
+            &samples[1][0],
+            std::slice::from_ref(&sps),
+            std::slice::from_ref(&pps),
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("CABAC P slice"), "{err}");
         // A CAVLC slice points at the CAVLC entry point.
         let (sps, pps, samples) = fixture_params(BASE_MP4);
         let err = parse_cabac_i_slice(
@@ -4617,7 +7771,11 @@ mod tests {
 
     #[test]
     fn cabac_i_slice_corrupt_inputs_refuse_not_panic() {
-        for fixture in [HIGH_CABAC_GRAY_MP4, MAIN_CABAC_I16_GRAY_MP4] {
+        for fixture in [
+            HIGH_CABAC_GRAY_MP4,
+            MAIN_CABAC_I16_GRAY_MP4,
+            HIGH_CABAC_RESIDUAL_MP4,
+        ] {
             let (sps, pps, samples) = fixture_params(fixture);
             let nal = &samples[0][0];
             for cut in 0..nal.len() {
@@ -4632,6 +7790,32 @@ mod tests {
                     let mut mutated = nal.clone();
                     mutated[pos] ^= mask;
                     let _ = parse_cabac_i_slice(
+                        &mutated,
+                        std::slice::from_ref(&sps),
+                        std::slice::from_ref(&pps),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cabac_p_slice_corrupt_inputs_refuse_not_panic() {
+        let (sps, pps, samples) = fixture_params(HIGH_CABAC_P_MP4);
+        for sample in &samples[1..] {
+            let nal = &sample[0];
+            for cut in 0..nal.len() {
+                let _ = parse_cabac_p_slice(
+                    &nal[..cut],
+                    std::slice::from_ref(&sps),
+                    std::slice::from_ref(&pps),
+                );
+            }
+            for pos in 1..nal.len() {
+                for mask in [0x01u8, 0x80, 0xff] {
+                    let mut mutated = nal.clone();
+                    mutated[pos] ^= mask;
+                    let _ = parse_cabac_p_slice(
                         &mutated,
                         std::slice::from_ref(&sps),
                         std::slice::from_ref(&pps),

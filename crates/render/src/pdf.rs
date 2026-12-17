@@ -385,6 +385,9 @@ struct OptionalContentState {
     groups: Vec<PdfOptionalContentGroup>,
     states: HashMap<u32, bool>,
     config_intents: Vec<String>,
+    /// Session-only user toggles (Layers panel) by group
+    /// object number, replacing the default state.
+    overrides: HashMap<u32, bool>,
 }
 
 impl Default for OptionalContentState {
@@ -394,6 +397,7 @@ impl Default for OptionalContentState {
             groups: Vec::new(),
             states: HashMap::new(),
             config_intents: vec!["View".to_string()],
+            overrides: HashMap::new(),
         }
     }
 }
@@ -1193,6 +1197,55 @@ impl PdfDocument {
         &self.optional_content.groups
     }
 
+    /// Set (`Some(on)`) or clear (`None`) a session-only
+    /// visibility override for a registered group, as the
+    /// reader's Layers panel does. Rendering after this call
+    /// honours the override (membership policies and `/VE`
+    /// expressions included); the file is never modified.
+    /// Returns false for an unregistered group. Intent-exempt
+    /// groups stay visible whatever the override says, and
+    /// `/Locked`/radio-group policy is the caller's (the
+    /// extraction-side model enforces both).
+    pub fn set_optional_content_override(&mut self, object: u32, on: Option<bool>) -> bool {
+        if !self
+            .optional_content
+            .groups
+            .iter()
+            .any(|g| g.object == object)
+        {
+            return false;
+        }
+        match on {
+            Some(on) => {
+                self.optional_content.overrides.insert(object, on);
+            }
+            None => {
+                self.optional_content.overrides.remove(&object);
+            }
+        }
+        true
+    }
+
+    /// Drop every session visibility override, back to the
+    /// default configuration.
+    pub fn clear_optional_content_overrides(&mut self) {
+        self.optional_content.overrides.clear();
+    }
+
+    /// Effective visibility of a registered group right now
+    /// (override applied), or `None` when unregistered.
+    pub fn optional_content_visible(&self, object: u32) -> Option<bool> {
+        let group = self
+            .optional_content
+            .groups
+            .iter()
+            .find(|g| g.object == object)?;
+        Some(match self.optional_content.overrides.get(&object) {
+            Some(on) if self.optional_content.intent_matches(&group.intents) => *on,
+            _ => group.visible,
+        })
+    }
+
     /// Warnings from optional-content parsing/evaluation
     /// (unsupported `/VE` operators, malformed memberships,
     /// unapplied `/AS` categories, …), deduplicated.
@@ -1561,6 +1614,9 @@ impl PdfDocument {
         match value {
             Obj::Null => None,
             Obj::Ref(num, _) => {
+                if let Some(visible) = self.optional_content_visible(*num) {
+                    return Some(visible);
+                }
                 if let Some(visible) = self.optional_content.states.get(num) {
                     return Some(*visible);
                 }
@@ -5207,7 +5263,7 @@ mod tests {
                 b"1 1 0 rg 72 350 100 40 re f",
             ),
         ];
-        let doc = PdfDocument::open(&make_pdf(&objects)).unwrap();
+        let mut doc = PdfDocument::open(&make_pdf(&objects)).unwrap();
         let groups = doc.optional_content_groups();
         assert_eq!(groups.len(), 2);
         assert!(groups[0].visible && !groups[1].visible);
@@ -5256,6 +5312,30 @@ mod tests {
             "{:?}",
             doc.optional_content_warnings()
         );
+
+        // Session override (Layers panel): OFF layer on paints
+        // red, and the /VE And(On, Not(Off)) membership flips
+        // hidden; clearing restores the default rendering.
+        assert!(!doc.set_optional_content_override(99, Some(true)));
+        assert!(doc.set_optional_content_override(7, Some(true)));
+        assert_eq!(doc.optional_content_visible(7), Some(true));
+        assert_eq!(doc.optional_content_visible(99), None);
+        let img = doc.render_page(0, 1.0).unwrap();
+        assert_eq!(px(&img, 120, 792 - 670), (255, 0, 0), "override paints red");
+        assert_eq!(
+            px(&img, 120, 792 - 550),
+            (255, 255, 255),
+            "VE membership follows override"
+        );
+        doc.clear_optional_content_overrides();
+        assert_eq!(doc.optional_content_visible(7), Some(false));
+        let img = doc.render_page(0, 1.0).unwrap();
+        assert_eq!(
+            px(&img, 120, 792 - 670),
+            (255, 255, 255),
+            "default restored"
+        );
+        assert_eq!(px(&img, 120, 792 - 550), (0, 0, 255), "VE blue back");
     }
 
     #[test]

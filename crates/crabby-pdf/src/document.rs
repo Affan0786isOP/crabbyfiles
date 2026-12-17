@@ -80,6 +80,12 @@ pub struct Document {
     /// original bytes on disk are untouched, and write-back
     /// paths (bake/sign) still refuse the encrypted original.
     pub encryption: Option<EncryptionInfo>,
+    /// Effective (decrypted when needed) bytes, retained
+    /// only for layered documents so a Layers-panel toggle
+    /// can re-run text extraction under the new visibility.
+    /// `None` for documents without optional content, which
+    /// never pay the second copy.
+    layer_bytes: Option<Vec<u8>>,
 }
 
 impl Document {
@@ -170,11 +176,17 @@ impl Document {
             .clone()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "Untitled".into());
+        let layer_bytes = if scan.optional_content.is_present() {
+            Some(effective.to_vec())
+        } else {
+            None
+        };
         Ok(Document {
             version: inner.version().to_string(),
             author: scan.author.clone(),
             inner,
             scan,
+            layer_bytes,
             path: None,
             title,
             file_size: bytes.len() as u64,
@@ -279,6 +291,69 @@ impl Document {
     /// runs and rendering. See [`crate::optional_content`].
     pub fn optional_content(&self) -> &crate::optional_content::OptionalContent {
         &self.scan.optional_content
+    }
+
+    /// Toggle one layer's session visibility (Layers panel):
+    /// updates the extraction model, re-extracts page text
+    /// and runs under the new visibility, and pushes the
+    /// same overrides into the render engine, so search,
+    /// text export, thumbnails and page rendering all agree.
+    /// The file is never modified; overrides last until
+    /// [`Document::reset_layers`] or close. Returns false --
+    /// changing nothing -- for an unregistered, `/Locked` or
+    /// intent-exempt group.
+    pub fn set_layer_visible(&mut self, object: u32, visible: bool) -> bool {
+        if !self
+            .scan
+            .optional_content
+            .set_override(object, Some(visible))
+        {
+            return false;
+        }
+        self.apply_layer_overrides();
+        true
+    }
+
+    /// Drop every layer toggle, back to the document's
+    /// default configuration. Returns true when any toggle
+    /// was in effect.
+    pub fn reset_layers(&mut self) -> bool {
+        if !self.scan.optional_content.clear_overrides() {
+            return false;
+        }
+        self.apply_layer_overrides();
+        true
+    }
+
+    /// Re-extract text under the current overrides and sync
+    /// them into the render engine. A full re-scan per toggle
+    /// keeps one extraction code path (no incremental layer
+    /// bookkeeping to drift); outline/metadata/form state is
+    /// untouched because only texts, runs and the
+    /// optional-content model are adopted from the re-scan.
+    fn apply_layer_overrides(&mut self) {
+        let overrides: Vec<(u32, bool)> = self
+            .scan
+            .optional_content
+            .groups()
+            .iter()
+            .filter_map(|g| {
+                self.scan
+                    .optional_content
+                    .override_for(g.object)
+                    .map(|on| (g.object, on))
+            })
+            .collect();
+        if let Some(bytes) = &self.layer_bytes {
+            let rescan = scan::scan_with_overrides(bytes, &overrides);
+            self.scan.page_texts = rescan.page_texts;
+            self.scan.page_runs = rescan.page_runs;
+            self.scan.optional_content = rescan.optional_content;
+        }
+        self.inner.clear_optional_content_overrides();
+        for (object, on) in &overrides {
+            self.inner.set_optional_content_override(*object, Some(*on));
+        }
     }
 
     /// Objects recovered from object streams (0 for plain PDFs).
@@ -873,6 +948,82 @@ mod tests {
             "{:?}",
             lin.warnings
         );
+    }
+
+    #[test]
+    fn layered_sample_toggles_drive_extraction_and_rendering() {
+        let mut doc = Document::open_bytes(&crate::sample::layered_sample_pdf()).unwrap();
+        assert_eq!(doc.title, "Layered Crabby PDF");
+        let oc = doc.optional_content();
+        assert!(oc.is_present());
+        let names: Vec<&str> = oc.groups().iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Base artwork",
+                "Annotations",
+                "Draft watermark",
+                "Locked frame",
+                "Print marks"
+            ]
+        );
+        let eff: Vec<bool> = oc
+            .groups()
+            .iter()
+            .map(|g| oc.effective_visible(g))
+            .collect();
+        // Draft OFF by default; Print marks OFF but Design
+        // intent, so visible on screen.
+        assert_eq!(eff, [true, true, false, true, true]);
+        assert!(oc.groups()[3].locked);
+        let object = |doc: &Document, name: &str| {
+            doc.optional_content()
+                .groups()
+                .iter()
+                .find(|g| g.name == name)
+                .unwrap()
+                .object
+        };
+        let draft = object(&doc, "Draft watermark");
+        let base = object(&doc, "Base artwork");
+        let frame = object(&doc, "Locked frame");
+        let marks = object(&doc, "Print marks");
+
+        // Default extraction/rendering: no draft text.
+        let text = doc.page_text(0).to_string();
+        assert!(text.contains("Base layer"), "{text:?}");
+        assert!(text.contains("Annotation layer"), "{text:?}");
+        assert!(text.contains("Locked frame"), "{text:?}");
+        assert!(text.contains("Print marks"), "{text:?}");
+        assert!(!text.contains("Draft layer secret"), "{text:?}");
+        assert!(!doc.export_text().contains("Draft layer secret"));
+        let before = doc.render_page(0, 1.0).unwrap();
+
+        // Locked and intent-exempt layers refuse toggles.
+        assert!(!doc.set_layer_visible(frame, false));
+        assert!(!doc.set_layer_visible(marks, false));
+        assert!(!doc.optional_content().has_overrides());
+
+        // Draft on: extraction, export and pixels all follow.
+        assert!(doc.set_layer_visible(draft, true));
+        assert!(doc.page_text(0).contains("Draft layer secret"));
+        assert!(doc.page_layout_text(0).contains("Draft layer secret"));
+        assert!(doc.export_text().contains("Draft layer secret"));
+        let after = doc.render_page(0, 1.0).unwrap();
+        assert_ne!(before.pixels, after.pixels, "draft watermark rendered");
+
+        // Base off hides its text; draft stays on.
+        assert!(doc.set_layer_visible(base, false));
+        assert!(!doc.page_text(0).contains("Base layer"));
+        assert!(doc.page_text(0).contains("Draft layer secret"));
+
+        // Reset restores the default configuration exactly.
+        assert!(doc.reset_layers());
+        assert!(!doc.reset_layers(), "nothing left to reset");
+        assert!(doc.page_text(0).contains("Base layer"));
+        assert!(!doc.page_text(0).contains("Draft layer secret"));
+        let reset = doc.render_page(0, 1.0).unwrap();
+        assert_eq!(before.pixels, reset.pixels, "render back to default");
     }
 
     #[test]

@@ -322,72 +322,13 @@ impl<T> TabSet<T> {
     /// stealing activation, unless the set was empty. The active
     /// tab stays the same tab, shifting right when needed.
     pub fn insert(&mut self, index: usize, tab: T) -> usize {
-        let index = index.min(self.tabs.len());
-        let was_empty = self.tabs.is_empty();
-        self.tabs.insert(index, tab);
-        if was_empty {
-            self.active = 0;
-        } else if index <= self.active {
-            self.active += 1;
+        // Legacy wrapper: at MAX_TABS the tab is dropped (its
+        // PTY with it) and the active index is returned, like
+        // `push`; `try_insert` surfaces the refusal.
+        match self.try_insert(index, tab) {
+            Ok(at) => at,
+            Err(_) => self.active,
         }
-        index
-    }
-    /// Move the tab at `from` to position `to` (both must exist).
-    /// Activation follows the moved tab when it was active, and
-    /// stays on the same tab otherwise. Returns false, changing
-    /// nothing, for out-of-range indices.
-    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
-        if from >= self.tabs.len() || to >= self.tabs.len() {
-            return false;
-        }
-        if from == to {
-            return true;
-        }
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        self.active = if self.active == from {
-            to
-        } else if from < self.active && to >= self.active {
-            self.active - 1
-        } else if from > self.active && to <= self.active {
-            self.active + 1
-        } else {
-            self.active
-        };
-        true
-    }
-    /// Close every tab except `index`, which becomes active.
-    /// Removed tabs return in their original order so the caller
-    /// drops their PTY sessions. Out-of-range closes nothing.
-    pub fn close_others(&mut self, index: usize) -> Vec<T> {
-        if index >= self.tabs.len() {
-            return Vec::new();
-        }
-        let mut removed = Vec::new();
-        let mut kept = Vec::with_capacity(1);
-        for (i, tab) in self.tabs.drain(..).enumerate() {
-            if i == index {
-                kept.push(tab);
-            } else {
-                removed.push(tab);
-            }
-        }
-        self.tabs = kept;
-        self.active = 0;
-        removed
-    }
-    /// Close every tab right of `index`. Activation stays on the
-    /// same tab unless it was closed, in which case `index`
-    /// becomes active. Removed tabs return in original order.
-    pub fn close_to_right(&mut self, index: usize) -> Vec<T> {
-        if index >= self.tabs.len() {
-            return Vec::new();
-        }
-        let removed = self.tabs.split_off(index + 1);
-        if self.active > index {
-            self.active = index;
-        }
-        removed
     }
 }
 

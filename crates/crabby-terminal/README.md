@@ -224,7 +224,25 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   while this crate stays isolated from the app crate. Follow-up:
   extract it to `crates/terminal-core` shared by both.
 - The PTY layer (`src/session.rs`) is profile-aware (program+args),
-  adapted from the embedded pane's fixed-shell spawn.
+  adapted from the embedded pane's fixed-shell spawn. Session
+  hardening: geometry clamps to 1024x512 cells; PTY output is a
+  bounded channel drained at most 1 MiB per poll, so a flooding
+  program (`yes`) backpressures instead of growing memory or
+  freezing a frame; input queues (4 MiB cap, paste truncated at
+  1 MiB) behind a non-blocking Unix master, so typing/pasting
+  into a child that stopped reading never stalls the UI
+  (Windows ConPTY writes are still blocking — overlapped writer
+  is future work). A scrolled-up viewport stays anchored to the
+  same lines as output arrives and snaps to the live screen when
+  scrollback is cleared; shell-integration marks re-anchor when
+  scrollback trims. OSC scanning is linear-time under hostile
+  output, carries sequences split across read chunks, and only
+  adopts absolute, control-free OSC 7 cwds; OSC titles are
+  control-stripped and capped before reaching tab labels.
+  Modified keys encode xterm-style (Ctrl+Right = `CSI 1;5C`,
+  Alt = ESC prefix); Meta combos stay with the app. A restored
+  cwd that no longer exists falls back to its nearest existing
+  ancestor instead of silently spawning elsewhere.
 - Verified: unit tests (profiles incl. Windows candidate order,
   tab close/cycle semantics, missing-profile tab), a real bash PTY
   round-trip test, `x86_64-pc-windows-gnu` check, headless
