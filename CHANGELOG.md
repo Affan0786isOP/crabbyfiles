@@ -631,6 +631,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   empty-history copy when a search/filter is active.
   Clipboard 24 to 33 shots, gallery 1090 to 1099.
 
+### Added (Paint screenshot states, issue #11, 2026-12-17)
+- **Paint**: layers/selection/picker headless views
+  (`--view layers|selection|picker`) with Light/Dark/Glass
+  shots (Paint 21 to 30, gallery 1090 to 1099 on this
+  branch): hidden Background + 60% Multiply Sketch layer,
+  copied 217x139 selection, picker-sampled star colour in
+  Recent. Distinct from PR #28 gradient/shapes/text-selected.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired

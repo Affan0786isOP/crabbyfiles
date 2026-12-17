@@ -1403,6 +1403,11 @@ nothing here claims real-Windows/Mac proof.
    filtered/multi-select/no-matches listing-states round
    (issue #11); gallery 1099 PNGs, index
    Clock a11y + Notes scales/a11y; gallery 1099 PNGs, index
+   scale), Clock 27, Clipboard 24, Terminal 27, Task
+   Manager 21, Paint 30 (layers/selection/picker states,
+   issue #11), Text Editor 19 after round 4 +
+   Clock a11y + Notes scales/a11y; gallery 1099 PNGs on
+   this branch, index
    counts verified against disk, all PNGs referenced in
    the index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to media-aac-synth.

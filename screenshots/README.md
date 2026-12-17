@@ -1928,6 +1928,14 @@ Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with
 
 ### paint-gradient-light.png
 <img src="apps/paint/paint-gradient-light.png" width="720" alt="paint-gradient-light.png">
+### paint-layers-dark.png
+<img src="apps/paint/paint-layers-dark.png" width="720" alt="paint-layers-dark.png">
+
+### paint-layers-glass.png
+<img src="apps/paint/paint-layers-glass.png" width="720" alt="paint-layers-glass.png">
+
+### paint-layers-light.png
+<img src="apps/paint/paint-layers-light.png" width="720" alt="paint-layers-light.png">
 
 ### paint-light.png
 <img src="apps/paint/paint-light.png" width="720" alt="paint-light.png">
@@ -1940,6 +1948,15 @@ Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with
 
 ### paint-mask-light.png
 <img src="apps/paint/paint-mask-light.png" width="720" alt="paint-mask-light.png">
+
+### paint-picker-dark.png
+<img src="apps/paint/paint-picker-dark.png" width="720" alt="paint-picker-dark.png">
+
+### paint-picker-glass.png
+<img src="apps/paint/paint-picker-glass.png" width="720" alt="paint-picker-glass.png">
+
+### paint-picker-light.png
+<img src="apps/paint/paint-picker-light.png" width="720" alt="paint-picker-light.png">
 
 ### paint-selection-dark.png
 <img src="apps/paint/paint-selection-dark.png" width="720" alt="paint-selection-dark.png">
