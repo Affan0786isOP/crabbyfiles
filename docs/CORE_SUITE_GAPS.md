@@ -371,6 +371,39 @@ nothing here claims real-Windows/Mac proof.
   0, and no third-party 7z reader exists on the VM to verify
   the MTime property externally.
 
+- Explorer: Windows NTFS ACL editing model + Properties surface.
+  Core `ntfs_acl` models DACLs platform-independently (canonical
+  SIDs, allow/deny ACEs, generic/specific masks, Explorer rights
+  presets, OI/CI/NP/IO/ID inheritance flags, protected and
+  null-vs-empty DACL distinction, canonical ordering, duplicate
+  merging, effective-rights computation, SDDL DACL round-trip)
+  with validation that blocks Apply on errors (zero/unknown
+  rights or flags, inheritance modifiers without an inherit flag,
+  inheritance flags on a file, oversized ACL) and warns on
+  lockout shapes (deny-Everyone-full, empty/null DACL, allow/deny
+  overlap, non-canonical order). The OS path is cfg(windows):
+  `GetNamedSecurityInfoW` read (principal names via
+  `LookupAccountSidW`; unmodelled ACE types such as object/
+  callback/audit ACEs refuse the read instead of being dropped on
+  rewrite), `SetNamedSecurityInfoW` write of explicit entries
+  only in canonical order with the protected/unprotected flag,
+  then read-back; account-name resolution via
+  `LookupAccountNameW`. Non-Windows returns honest Unsupported
+  after validation. Properties on Windows replaces the no-ACL
+  note with the DACL editor (entry list, add-by-name-or-SID,
+  allow/deny + preset + inheritance cycling, remove, protected
+  toggle, inherited rows disabled, multi-selection explained as
+  single-item); Unix keeps the mode grid plus a Windows-only ACL
+  note, and the headless `properties-ntfs-acl` scene renders the
+  same surface disabled over labelled sample entries. Limits:
+  DACL only (no owner/group/SACL editing), no arbitrary
+  special-permissions mask editor beyond presets/custom display,
+  3 visible rows on Windows (selection window + arrow keys), and
+  no real-Windows proof — the Windows path is compile-checked
+  for x86_64-pc-windows-gnu and the model/UI are unit-tested and
+  screenshot-verified on the Linux VM only. Light/Dark/Glass in
+  screenshots/file-explorer/properties/ (gallery 967 PNGs).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC/ALAC (MP4/M4A),
@@ -390,8 +423,9 @@ nothing here claims real-Windows/Mac proof.
    AES-256 R6, linearized, hybrid — a password prompt UI,
    and third-party-reader checks of Crabby-written updates
    are still owed).
-4. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
-   editing.
+4. Explorer: drag-out on unsupported platforms; real-Windows
+   proof of the NTFS ACL read/apply path (model + UI landed,
+   compile-checked for windows-gnu, never run on Windows).
 5. Task Manager: Windows suspend/resume and set-priority
    machinery, network/disk I/O counters on unsupported
    platforms.
@@ -399,7 +433,7 @@ nothing here claims real-Windows/Mac proof.
 7. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
    coverage as those apps deepen. (Archive 25, Paint 18,
-   Explorer properties 10 after this round; gallery 967 PNGs,
+   Explorer properties 13 after this round; gallery 967 PNGs,
    index recounted.)
 8. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and

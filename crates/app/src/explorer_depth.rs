@@ -1056,6 +1056,44 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 }
             }
         }
+        "properties-ntfs-acl" => {
+            // Properties Permissions tab with the NTFS DACL editor
+            // surface. On Windows this is the live editor over the
+            // item's real DACL; on this Linux VM it renders the
+            // explained disabled state over clearly-labelled
+            // sample entries (allow/deny, presets, inheritance,
+            // an inherited row), never as the item's real ACL.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-ntfs-acl-{}", std::process::id()));
+            let shared = dir.join("Shared");
+            let _ = std::fs::create_dir_all(&shared);
+            app.open_properties(vec![shared], 1);
+            if let Some(dlg) = &mut app.properties {
+                if !crabby_core::acl_supported() {
+                    dlg.acl = crabby_core::Dacl::from_sddl(concat!(
+                        "D:(D;;FW;;;WD)(A;OICI;FA;;;BA)(A;OICINP;0x001301bf;;;AU)",
+                        "(A;OICI;0x001200a9;;;BU)(A;OICIID;FR;;;S-1-5-21-100-200-300-1001)"
+                    ))
+                    .ok();
+                    dlg.orig_acl = dlg.acl.clone();
+                    dlg.acl_preview = true;
+                    dlg.acl_selected = 1;
+                }
+            }
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(5) {
+                app.poll_properties();
+                if app
+                    .properties
+                    .as_ref()
+                    .map(|d| d.stats.is_some())
+                    .unwrap_or(true)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         "a11y-focus" => {
             // Keyboard focus on the search field via its Alt+E
             // access key, first row selected: the focus ring,

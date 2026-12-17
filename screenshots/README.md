@@ -2134,6 +2134,15 @@ File properties: general, details, hashes, permissions
 ### properties-hashes.png
 <img src="file-explorer/properties/properties-hashes.png" width="720" alt="properties-hashes.png">
 
+### properties-ntfs-acl-dark.png
+<img src="file-explorer/properties/properties-ntfs-acl-dark.png" width="720" alt="properties-ntfs-acl-dark.png">
+
+### properties-ntfs-acl-glass.png
+<img src="file-explorer/properties/properties-ntfs-acl-glass.png" width="720" alt="properties-ntfs-acl-glass.png">
+
+### properties-ntfs-acl-light.png
+<img src="file-explorer/properties/properties-ntfs-acl-light.png" width="720" alt="properties-ntfs-acl-light.png">
+
 ### properties-permissions.png
 <img src="file-explorer/properties/properties-permissions.png" width="720" alt="properties-permissions.png">
 
