@@ -10,12 +10,13 @@
 //! Honest capability notes (P1):
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
-//!   RAR5 stored/compressed and RAR4 stored entries (RAR4
-//!   compressed and solid entries list only), including
+//!   RAR5 stored/compressed, RAR4 stored and RAR4
+//!   unpack-version-29 LZSS-compressed entries (solid, PPMd
+//!   and VM-filter entries list only), including
 //!   split-volume sets opened from disk: opening any
 //!   `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole
 //!   set from beside it (a missing volume errors naming the
-//!   expected file), split stored and RAR5-compressed entries
+//!   expected file), split stored and compressed entries
 //!   reassemble and decode with CRC verification, and encrypted
 //!   split entries list merged but stay unreadable.
 //! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, LZMA
@@ -1049,26 +1050,31 @@ fn rar_entry_views(
         .iter()
         .enumerate()
         .map(|(index, e)| {
-            let method = match e.method {
-                0 => "Stored".to_string(),
-                1 => "RAR fastest".to_string(),
-                2 => "RAR fast".to_string(),
-                3 => "RAR normal".to_string(),
-                4 => "RAR good".to_string(),
-                5 => "RAR best".to_string(),
-                other => format!("RAR method {other}"),
+            let method = match (e.method, e.method_byte) {
+                (0xff, Some(byte)) => format!("RAR4 method byte 0x{byte:02x} (unknown)"),
+                (0, _) => "Stored".to_string(),
+                (1, _) => "RAR fastest".to_string(),
+                (2, _) => "RAR fast".to_string(),
+                (3, _) => "RAR normal".to_string(),
+                (4, _) => "RAR good".to_string(),
+                (5, _) => "RAR best".to_string(),
+                (other, _) => format!("RAR method {other}"),
             };
             let mut detail = format!(
                 "RAR {}, {} host",
-                match e.algorithm_version {
-                    0 => "5.0".to_string(),
-                    1 => "7.0".to_string(),
-                    // RAR4 unpack version (15/20/26/29).
-                    v => format!("4.x (unpack v{v})"),
+                if e.is_rar5() {
+                    match e.algorithm_version {
+                        0 => "5.0".to_string(),
+                        1 => "7.0".to_string(),
+                        v => format!("unknown algorithm version {v}"),
+                    }
+                } else {
+                    // RAR4 unpack version (15/20/26/29 recognized).
+                    format!("4.x (unpack v{})", e.algorithm_version)
                 },
                 if e.host_os == 1 { "Unix" } else { "Windows" }
             );
-            if e.solid {
+            if e.solid && e.unsupported_reason().is_none() {
                 detail.push_str(", solid");
             }
             if e.split {
@@ -1078,7 +1084,12 @@ fn rar_entry_views(
                     ", split across volumes (list only)"
                 });
             }
-            if e.method != 0 && !e.is_readable() && !e.encrypted {
+            if let Some(reason) = e.unsupported_reason() {
+                // Name the refused feature in the listing, the
+                // same reason read/integrity/extract report.
+                detail.push_str(", lists only: ");
+                detail.push_str(reason);
+            } else if e.method != 0 && !e.is_readable() && !e.encrypted {
                 detail.push_str(", compressed entry lists only");
             }
             if let Some(target) = &e.link_target {
@@ -2846,6 +2857,100 @@ mod agent_audit_tests {
             Err(ArchiveError::MissingVolume(name)) => assert_eq!(name, "set.part2.rar"),
             other => panic!("expected MissingVolume, got {other:?}"),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rar_refusals_named_in_list_integrity_and_extract() {
+        // Spec-built RAR5 archive (synthetic; no WinRAR/rar
+        // fixture claimed): a stored entry, a solid compressed
+        // entry and an unknown-method entry. The refused
+        // feature must be named identically in the listing
+        // detail, the integrity report and the extract error,
+        // and extract must write nothing (not even good.txt).
+        fn vint(out: &mut Vec<u8>, mut value: u64) {
+            loop {
+                let mut byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        fn block(header_type: u64, fields: &[u8], data: &[u8]) -> Vec<u8> {
+            let flags = if data.is_empty() { 0 } else { 0x0002 };
+            let mut body = Vec::new();
+            vint(&mut body, header_type);
+            vint(&mut body, flags);
+            if flags != 0 {
+                vint(&mut body, data.len() as u64);
+            }
+            body.extend_from_slice(fields);
+            let mut size_and_body = Vec::new();
+            vint(&mut size_and_body, body.len() as u64);
+            size_and_body.extend_from_slice(&body);
+            let mut out = crabby_core::crc32(&size_and_body).to_le_bytes().to_vec();
+            out.extend_from_slice(&size_and_body);
+            out.extend_from_slice(data);
+            out
+        }
+        fn file(name: &str, data: &[u8], compression: u64) -> Vec<u8> {
+            let mut fields = Vec::new();
+            vint(&mut fields, 0x0004); // CRC32 present
+            vint(&mut fields, data.len() as u64);
+            vint(&mut fields, 0o100644);
+            fields.extend_from_slice(&crabby_core::crc32(data).to_le_bytes());
+            vint(&mut fields, compression);
+            vint(&mut fields, 1); // unix host
+            vint(&mut fields, name.len() as u64);
+            fields.extend_from_slice(name.as_bytes());
+            block(2, &fields, data)
+        }
+        let mut bytes = b"Rar!\x1a\x07\x01\x00".to_vec();
+        bytes.extend_from_slice(&block(1, &[0], &[])); // main
+        bytes.extend_from_slice(&file("good.txt", b"good", 0)); // stored
+                                                                // Method 3 with the solid bit (0x40).
+        bytes.extend_from_slice(&file("solid.txt", b"packed", (3 << 7) | 0x40));
+        // Unknown method 6.
+        bytes.extend_from_slice(&file("odd.txt", b"packed", 6 << 7));
+        bytes.extend_from_slice(&block(5, &[0], &[])); // end
+
+        let doc = ArchiveDoc::open_bytes("refuse.rar".into(), bytes).unwrap();
+        assert_eq!(doc.entries.len(), 3);
+        assert!(
+            doc.entries[1].detail.contains("lists only: rar5 solid"),
+            "{}",
+            doc.entries[1].detail
+        );
+        assert!(
+            doc.entries[2]
+                .detail
+                .contains("lists only: rar5 unknown compression method"),
+            "{}",
+            doc.entries[2].detail
+        );
+        assert_eq!(doc.entries[2].method, "RAR method 6");
+
+        let report = doc.test_integrity();
+        assert_eq!(report.results[0].1, EntryStatus::Ok);
+        for (index, needle) in [(1, "rar5 solid"), (2, "unknown compression method")] {
+            match &report.results[index].1 {
+                EntryStatus::Failed(message) => {
+                    assert!(message.contains(needle), "{message}")
+                }
+                other => panic!("expected Failed naming {needle}, got {other:?}"),
+            }
+        }
+
+        let dir = tempdir("rar-refuse");
+        let dest = dir.join("out");
+        let err = doc.extract_all(&dest, Overwrite::Fail).unwrap_err();
+        assert!(err.to_string().contains("rar5 solid"), "{err}");
+        assert!(!dest.join("good.txt").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
