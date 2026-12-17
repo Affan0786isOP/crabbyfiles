@@ -21,12 +21,13 @@ pub use crabby_suite_ui::png;
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView};
 pub use model::{
     classify, demo_history, looks_sensitive, masked_preview, relative_time, AddOutcome, Entry,
-    EntryKind, History, HistoryStats, RetentionPolicy, Source,
+    EntryKind, History, HistoryStats, RetentionPolicy, Source, DEFAULT_BYTE_BUDGET,
+    MAX_ENTRY_BYTES,
 };
 pub use persist::{
     backup_path, deserialize_history, deserialize_history_with_report, load_history,
-    load_history_with_report, save_history, serialize_history, LoadReport, MAX_STORE_BYTES,
-    MAX_STORE_ENTRIES,
+    load_history_for_session, load_history_with_report, save_history, serialize_history,
+    LoadReport, SessionLoad, MAX_STORE_BYTES, MAX_STORE_ENTRIES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use transform::{apply as apply_transform, apply_text, Transform};

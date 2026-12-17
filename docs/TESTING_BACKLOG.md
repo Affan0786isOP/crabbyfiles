@@ -1,0 +1,280 @@
+# Testing backlog — what each app still owes
+
+Roshan, 2026-12-17: **complete everything first, all testing at the
+end** (see `docs/AGENT_DIVISION.md`, "Checkpoint commits, all
+testing at the end"). Because testing is deferred, it must be
+recorded, or it will be forgotten. This file is that record: per
+app, the testing still owed before the app can be called done.
+
+## How agents use this file
+
+- Every whole-app run **adds** its owed testing here as it builds
+  (new subsystems, new UI states, new formats/protocols), in the
+  app's section, as unchecked boxes with enough detail to run the
+  test later without re-deriving it.
+- The end gate **checks boxes off** with evidence: date, command
+  or fixture, test counts, screenshot paths, CI run. A box is
+  checked only when the test actually ran and passed — never on
+  intent, never from VM/CI evidence for a real-hardware claim.
+- Anything that cannot run yet (real Windows/Mac hardware,
+  external servers/accounts, third-party producer files,
+  production signing) stays unchecked with the blocker named.
+  Honest unchecked beats fake checked.
+- Whoever integrates a batch folds that batch's backlog updates
+  in (same rule as `CHANGELOG.md` / `docs/CORE_SUITE_GAPS.md` /
+  `screenshots/README.md`): PR bodies carry the additions and
+  check-offs, one integrator per batch, claimed on issue #13.
+- An app is not release-done while its section has unchecked
+  boxes that are runnable locally. Hard-wall boxes stay listed
+  as honest remaining limits in the PR body.
+
+## Standard end gate (every app, once, at completion)
+
+- [ ] `cargo fmt --check` clean
+- [ ] App crate full test suite passes (record count)
+- [ ] Workspace check/test: affected crates + dependents minimum
+      (record counts)
+- [ ] One Light/Dark/Glass screenshot pass, every UI state of the
+      completed app, visually inspected (no overlap, truncation,
+      blank icons, low contrast); gallery index updated once,
+      refs == disk, no duplicates
+- [ ] Push once; CI verified once (all jobs), failures batched
+      and fixed locally, one re-push maximum per failure batch
+- [ ] Self-review + cross-review by another agent, no self-merge
+- [ ] Honest remaining limits written in the PR body and mirrored
+      as unchecked boxes below
+
+## Chief lane
+
+### Explorer (chief)
+
+- [ ] Standard end gate for the completed app
+- [ ] Real-Windows proof: OLE drag-out, NTFS ACL read/apply incl.
+      special-permissions editor (landed, windows-gnu
+      compile-checked, model/UI unit-tested, Linux-VM
+      screenshots only — never run on Windows)
+- [ ] Real-Windows retest on Roshan's large profile (~2.18M
+      files): indexer RAM plateau, human double-click open,
+      + tab button, DPI/GPU rendering
+- [ ] Real FTP server interop (EPSV/PASV, MDTM/MFMT, recursive
+      upload/download/delete) — mock-server tested only
+- [ ] SMB interop against real Windows/Samba shares
+- [ ] LAN nearby sharing between two real machines + Android
+      companion (BLE/QR/PIN accept, encrypted transfer, resume)
+- [ ] macOS: Finder/FSEvents/Retina/IME/Gatekeeper on a real Mac
+- [ ] Linux Wayland compositor run (X11/Xvfb evidence only)
+
+### Browser (chief)
+
+- [ ] Standard end gate for the completed app
+- [ ] Real-site compatibility pass (top sites render/interact;
+      JS subset, service workers, WOFF2 limits recorded honestly)
+- [ ] CSS depth verification: custom properties/`var()`,
+      `calc()/min()/max()/clamp()`, overflow propagation,
+      border-radius clipping against reference renderings
+- [ ] Cookies/cache/forms persistence across restart; download
+      handling end to end
+- [ ] Real Windows/Mac run (input, IME, high-DPI)
+
+### Mail (chief)
+
+- [ ] Standard end gate for the completed app
+- [ ] Real IMAP/SMTP server interop (IDLE, APPEND, expunge,
+      CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
+      PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN)
+- [ ] OAuth sign-in with a real provider account (client ID owed)
+- [ ] PGP/Sieve if implemented; multi-folder sync against a
+      second client on the same account
+
+### Calendar (chief)
+
+- [ ] Standard end gate for the completed app
+- [ ] Real CalDAV server interop (sync-collection incremental
+      sync, reminders VALARM REPEAT/DURATION/RELATED)
+- [ ] ICS import/export round-trip against Google/Apple/Outlook
+      produced files; RRULE edge cases (BYWEEKNO, BYYEARDAY,
+      WKST) cross-checked
+- [ ] Timezone/DST transitions on real system tz data
+
+### Backup (chief)
+
+- [ ] Standard end gate for the completed app
+- [ ] Restore fidelity: mode/mtime, hard links, symlinks,
+      path-aware excludes, directory metadata — restore onto a
+      clean tree and diff
+- [ ] Signed manifests / daemon / cloud destination if
+      implemented; interrupted-backup resume
+- [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
+      points, extended attributes)
+
+### Office (chief)
+
+- [ ] Standard end gate for the completed app
+- [ ] DOCX/XLSX/ODT/ODP round-trip against LibreOffice and
+      Microsoft-produced files (open Crabby-written files in
+      LibreOffice; open theirs in Crabby)
+- [ ] Formula correctness cross-check (Sheets *IFS, MATCH/INDEX,
+      wildcards) against LibreOffice results
+- [ ] Large-document performance and fidelity (styles, tables,
+      images, tracked changes if claimed)
+
+### Store (chief)
+
+- [ ] Standard end gate for the completed app
+- [ ] Production signing key + remote catalog server (hard wall:
+      no production key/server yet — staged rollout, signed
+      security floor, version revocation/yank are model-tested)
+- [ ] Install/update/rollback on real Windows (MSIX/Inno),
+      macOS, Linux packages; SmartScreen/Gatekeeper behavior
+- [ ] Disk-space preflight and interrupted-install recovery
+
+## Tejaswi lane
+
+### Media (Tejaswi)
+
+- [ ] Standard end gate for the completed app
+- [ ] Opus SILK/Hybrid synthesis to PCM (excitation, LSF-to-LPC,
+      LPC/LTP synthesis) against libopus fixtures, listening/
+      waveform comparison
+- [ ] HE-AAC SBR completion (inverse filtering, smoothing,
+      noise/sinusoid application, decoder wiring, PS) with a
+      real HE-AAC encoder fixture; CRC verification
+- [ ] H.264 picture reconstruction (CABAC, P/B macroblocks,
+      prediction, inverse transform, motion compensation, loop
+      filter) against FFmpeg-decoded frames — currently
+      indexed-only, no picture reconstructed
+- [ ] AAC multichannel/Main/SSR/LTP and MP4/M4A AAC playback
+- [ ] WASAPI (Windows) and CoreAudio (macOS) output backends on
+      real hardware; A/V sync on real files
+
+### PDF (Tejaswi)
+
+- [ ] Standard end gate for the completed app
+- [ ] Acrobat-produced corpus (hard wall: no Acrobat on the VM)
+      and a true hybrid `/XRefStm` producer file
+- [ ] Real-document fidelity: producer-generated compressed/
+      encrypted/linearized files beyond the current
+      Ghostscript/LibreOffice/qpdf corpus
+- [ ] Crabby-written updates (bake, sign, form fill) verified in
+      third-party readers (poppler, Ghostscript, LibreOffice,
+      Acrobat when available)
+- [ ] Signature verification against externally signed PDFs
+
+### Archive (Tejaswi)
+
+- [ ] Standard end gate for the completed app
+- [ ] Solid-archive extraction incl. solid split-volume entries;
+      RAR4 PPMd blocks and VM filters; pre-AES RAR4 unpack
+      versions 15/20/26; RAR 7.0 algorithm-version-1 entries
+- [ ] Real WinRAR-produced encrypted archive interop; real
+      7-Zip-binary-written archive read (py7zr/libarchive proven,
+      7-Zip binary not yet)
+- [ ] Crabby-written ZIP/TAR/7z extracted by third-party tools
+      (7-Zip, WinRAR, libarchive, py7zr) with exact contents
+- [ ] Password-path mutation/truncation sweeps (KDF cost noted)
+
+### Notes (Tejaswi)
+
+- [ ] Standard end gate for the completed app
+- [ ] Sync/persistence across restart and crash; wiki-link
+      rewrite on rename/restore with a large vault
+- [ ] Search (phrase/exclusion) correctness on a large corpus
+- [ ] Accessibility pass with a real screen reader (Orca/UIA/
+      VoiceOver as available)
+
+### Image Viewer (Tejaswi)
+
+- [ ] Standard end gate for the completed app
+- [ ] Format corpus: TIFF multi-page/Deflate, animated
+      WebP/GIF loops, large images, color profiles
+- [ ] Real Windows/Mac run (high-DPI scaling, color management)
+
+### Task Manager (Tejaswi)
+
+- [ ] Standard end gate for the completed app
+- [ ] Real-Windows proof: NT process sampler, network/disk I/O
+      counters (GetIfTable2 + IOCTL_DISK_PERFORMANCE),
+      suspend/resume, set priority — synthetic-buffer tested only
+- [ ] Real-Mac proof: libproc sampler, NET_RT_IFLIST2 + IOKit
+      disk statistics — compile-checked only, never run on a Mac
+- [ ] Startup tab backends (XDG autostart, LaunchAgents, Windows
+      Run keys) on each real OS
+
+## Remy lane
+
+### Paint (Remy)
+
+- [ ] Standard end gate for the completed app
+- [ ] IME composition on real Windows/Mac input methods
+- [ ] Stylus pressure/tilt on real hardware if claimed
+- [ ] Project file (.crabbypaint) version migration: every older
+      version opens, edits, re-saves without data loss
+- [ ] Large-canvas performance; selection transforms (drag-handle
+      scaling, free-angle rotation, skew) visual QA
+
+### Text Editor (Remy)
+
+- [ ] Standard end gate for the completed app
+- [ ] LSP against real language servers (rust-analyzer et al.):
+      incremental sync, rename F2, find references, diagnostics
+- [ ] Large-file performance; word wrap; multicursor; folding;
+      session restore incl. find state
+- [ ] IME composition on real Windows/Mac
+
+### Terminal (Remy)
+
+- [ ] Standard end gate for the completed app
+- [ ] Real Windows ConPTY + PowerShell (pwsh → powershell → cmd
+      preference) on Roshan's machine
+- [ ] XTWINOPS/selection/scrollback behavior against reference
+      terminals; shell integration with real shells
+- [ ] Real Mac/Linux PTY behavior, resize, signals
+
+### Calculator (Remy)
+
+- [ ] Standard end gate for the completed app
+- [ ] Numeric correctness corpus (tangential intersections,
+      statistics, unit conversion incl. Frequency) against a
+      reference calculator
+- [ ] Accessibility live region with a real screen reader
+
+### Clock (Remy)
+
+- [ ] Standard end gate for the completed app
+- [ ] DST rules (incl. Egypt/Cairo) against system tzdata across
+      transition boundaries; focus/timer survival across restart
+      and system sleep
+- [ ] Notification delivery on real Windows/Mac/Linux
+
+### Clipboard (Remy)
+
+- [ ] Standard end gate for the completed app
+- [ ] Real OS clipboard interop (Windows/macOS/Linux formats,
+      images, files) copy in Crabby, paste in other apps and
+      vice versa
+- [ ] Sensitive-entry handling: never bulk-revealed, excluded
+      from Search provider; backup-store recovery after corruption
+
+## Shared platform (chief lane, shared duty)
+
+- [ ] Full workspace test suite + gallery recount at each
+      integration batch (once per batch, not per PR)
+- [ ] CI all jobs green on origin main (Linux, Windows GUI
+      smoke, macOS GUI smoke, Nix, Build, Packaging) — record
+      run IDs; no green claim while queued/backlogged
+- [ ] Accessibility bridges with real tools: Orca (Linux), UIA
+      (Windows), VoiceOver (macOS)
+- [ ] Agent semantic API: live facades in running GUI apps,
+      permission/confirmation/audit/undo adversarial pass,
+      Windows named-pipe transport on real Windows
+- [ ] Shell/Settings/Control Panel on real Windows/Mac/Linux;
+      login/lock remains preview/fail-closed until proven
+- [ ] Installer: ISCC compile, silent install, uninstall cleanup,
+      context menus, default handlers on real Windows; MSIX
+      MakeAppx + smoke (Store identity verification held by
+      Roshan); signing (unsigned releases until Roshan approves
+      a route)
+- [ ] Dependency audit (`cargo audit`) and license check per
+      release; no C/framework/webview regression
+- [ ] Performance/RAM on real hardware (VM/CI numbers are not
+      real-hardware proof)

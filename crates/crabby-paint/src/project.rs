@@ -23,7 +23,20 @@
 //! Decoding is defensive: dimensions, layer count, name length
 //! and total pixels are capped before allocating, every read is
 //! bounds-checked, and a checksum mismatch or trailing garbage
-//! is an error, never a panic or a half-loaded document.
+//! is an error, never a panic or a half-loaded document. Field
+//! values this build could never have written (unknown blend
+//! index, opacity above 1000 milli-units, non-boolean flag
+//! bytes, non-UTF-8 layer names, duplicate/zero text ids) are
+//! likewise errors rather than silent reinterpretation, and a
+//! future format version is reported as such instead of being
+//! fed to the image decoder as bad magic.
+//!
+//! Saving is the mirror image: [`try_encode_project`] refuses
+//! a document the decoder would reject (or whose mask/text
+//! would be silently dropped), and [`save_project_file`]
+//! writes via a synced temp file + rename in the same
+//! directory, so a failed or interrupted save never truncates
+//! the previous project.
 
 use crate::canvas::Canvas;
 use crate::document::{Adjustment, BlendMode, Document, Layer, TextObject};
@@ -31,8 +44,6 @@ use crate::text_tool::{clamp_text_size, TEXT_MAX_CHARS};
 
 pub const PROJECT_EXTENSION: &str = "crabbypaint";
 const MAGIC: &[u8] = b"CRABBYPAINT3\n";
-const MAGIC_V2: &[u8] = b"CRABBYPAINT2\n";
-const MAGIC_V1: &[u8] = b"CRABBYPAINT1\n";
 const MAX_DIM: u32 = 16_384;
 const MAX_LAYERS: u32 = 64;
 const MAX_NAME: usize = 256;
@@ -43,6 +54,11 @@ const MAX_TOTAL_PIXELS: u64 = 256_000_000;
 /// hand-crafted file cannot make us allocate unboundedly.
 const MAX_TEXT_OBJECTS_PER_LAYER: u32 = 512;
 const MAX_FAMILY_BYTES: usize = 256;
+/// Bound for text geometry / raster origins on decode and in
+/// the checked encoder: far beyond any canvas (MAX_DIM), far
+/// from the i32 overflow a crafted raster origin could cause
+/// when composited.
+const MAX_GEOMETRY: f32 = 1_000_000.0;
 
 fn fnv1a(data: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -53,8 +69,35 @@ fn fnv1a(data: &[u8]) -> u64 {
     hash
 }
 
+/// Parse a `CRABBYPAINT<version>\n` magic, returning the
+/// version and the magic length. Any version matches, so a
+/// project written by a newer build is routed to
+/// [`decode_project`] (which reports the version honestly)
+/// instead of the image decoder.
+fn magic_version(bytes: &[u8]) -> Option<(u32, usize)> {
+    let rest = bytes.strip_prefix(b"CRABBYPAINT")?;
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || rest.get(digits) != Some(&b'\n') {
+        return None;
+    }
+    let version: u32 = std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
+    Some((version, b"CRABBYPAINT".len() + digits + 1))
+}
+
 pub fn is_project(bytes: &[u8]) -> bool {
-    bytes.starts_with(MAGIC) || bytes.starts_with(MAGIC_V2) || bytes.starts_with(MAGIC_V1)
+    magic_version(bytes).is_some()
+}
+
+/// Truncate `s` to at most `max` bytes on a char boundary, so
+/// a stored name/family always decodes as the UTF-8 it was
+/// (a byte-wise cut could split a multibyte character and the
+/// reopened project would carry a mangled name).
+fn truncate_utf8(s: &str, max: usize) -> &[u8] {
+    let mut len = s.len().min(max);
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    &s.as_bytes()[..len]
 }
 
 /// Adjustment <-> (tag, param1, param2) for the v3 layer tail.
@@ -98,6 +141,126 @@ fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, 
     Ok(adjustment.map(|a| a.sanitized()))
 }
 
+/// Checked encoder: refuse a document that [`decode_project`]
+/// would reject on reopen, or whose data the format would
+/// silently drop (a mask whose length no longer matches its
+/// canvas, text on an adjustment layer). Without this, save
+/// could report success for a project that never opens again
+/// — e.g. more than 512 text objects on one layer, which the
+/// GUI happily accumulates. Values the format stores in a
+/// narrower form (long names/families, opacity milli-units,
+/// clamped text size, sanitized adjustment parameters, an
+/// out-of-range active index) are normalized by the encoder
+/// and are not errors here.
+pub fn try_encode_project(doc: &Document) -> Result<Vec<u8>, String> {
+    validate_document(doc)?;
+    Ok(encode_project(doc))
+}
+
+fn validate_document(doc: &Document) -> Result<(), String> {
+    if doc.width == 0 || doc.height == 0 || doc.width > MAX_DIM || doc.height > MAX_DIM {
+        return Err(format!(
+            "document dimensions {}x{} cannot be saved as a project (limit {MAX_DIM} per side)",
+            doc.width, doc.height
+        ));
+    }
+    if doc.layers.is_empty() || doc.layers.len() > MAX_LAYERS as usize {
+        return Err(format!(
+            "document layer count {} cannot be saved as a project (limit {MAX_LAYERS})",
+            doc.layers.len()
+        ));
+    }
+    if doc.next_text_id == u64::MAX {
+        return Err("document text-object id counter is exhausted".into());
+    }
+    let pixels_per_layer = doc.width as u64 * doc.height as u64;
+    let mut total_pixels = pixels_per_layer * doc.layers.len() as u64;
+    if total_pixels > MAX_TOTAL_PIXELS {
+        return Err("document is too large to save as a project safely".into());
+    }
+    let mut seen_ids = std::collections::HashSet::new();
+    for layer in &doc.layers {
+        if layer.canvas.width != doc.width
+            || layer.canvas.height != doc.height
+            || layer.canvas.pixels.len() as u64 != pixels_per_layer
+        {
+            return Err(format!(
+                "layer {:?} canvas does not match the document size",
+                layer.name
+            ));
+        }
+        if !layer.opacity.is_finite() {
+            return Err(format!("layer {:?} opacity is not finite", layer.name));
+        }
+        if let Some(mask) = &layer.mask {
+            if mask.len() as u64 != pixels_per_layer {
+                return Err(format!(
+                    "layer {:?} mask size does not match its canvas; refusing to drop it silently",
+                    layer.name
+                ));
+            }
+        }
+        if layer.adjustment.is_some() && !layer.text_objects.is_empty() {
+            return Err(format!(
+                "adjustment layer {:?} carries text objects, which the format cannot store",
+                layer.name
+            ));
+        }
+        if layer.text_objects.len() > MAX_TEXT_OBJECTS_PER_LAYER as usize {
+            return Err(format!(
+                "layer {:?} has {} text objects; a project stores at most {MAX_TEXT_OBJECTS_PER_LAYER} per layer",
+                layer.name,
+                layer.text_objects.len()
+            ));
+        }
+        for obj in &layer.text_objects {
+            if obj.id == 0 || obj.id == u64::MAX || !seen_ids.insert(obj.id) {
+                return Err(format!(
+                    "text object id {} is zero, exhausted, or duplicated",
+                    obj.id
+                ));
+            }
+            if obj.is_blank() {
+                return Err("a blank text object cannot be saved in a project".into());
+            }
+            if obj.text.chars().count() > TEXT_MAX_CHARS {
+                return Err(format!(
+                    "a text object exceeds {TEXT_MAX_CHARS} characters and cannot be saved"
+                ));
+            }
+            if ![obj.x, obj.y, obj.width, obj.height]
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_GEOMETRY)
+                || obj.width < 0.0
+                || obj.height < 0.0
+                || obj.raster_origin_x.unsigned_abs() > MAX_GEOMETRY as u32
+                || obj.raster_origin_y.unsigned_abs() > MAX_GEOMETRY as u32
+            {
+                return Err("a text object geometry is out of range".into());
+            }
+            let (rw, rh) = (obj.raster.width, obj.raster.height);
+            if rw == 0 || rh == 0 || rw > MAX_DIM || rh > MAX_DIM {
+                return Err("a text object raster dimensions are out of range".into());
+            }
+            let raster_pixels = rw as u64 * rh as u64;
+            if obj.raster.pixels.len() as u64 != raster_pixels {
+                return Err("a text object raster size does not match its dimensions".into());
+            }
+            total_pixels += raster_pixels;
+            if total_pixels > MAX_TOTAL_PIXELS {
+                return Err("document text rasters are too large to save safely".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unchecked encoder kept for compatibility: it normalizes
+/// what it can (char-boundary name/family truncation, clamped
+/// opacity/size/active, sanitized adjustment parameters) but
+/// a document [`try_encode_project`] would refuse may encode
+/// to bytes [`decode_project`] rejects. Save paths should use
+/// [`try_encode_project`] or [`save_project_file`].
 pub fn encode_project(doc: &Document) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
@@ -107,8 +270,7 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
     out.extend_from_slice(&(doc.layers.len() as u32).to_le_bytes());
     out.extend_from_slice(&doc.next_text_id.to_le_bytes());
     for layer in &doc.layers {
-        let name = layer.name.as_bytes();
-        let name = &name[..name.len().min(MAX_NAME)];
+        let name = truncate_utf8(&layer.name, MAX_NAME);
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(name);
         out.push(layer.visible as u8);
@@ -137,13 +299,7 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
             }
             out.push(obj.bold as u8);
             out.extend_from_slice(&obj.color.to_le_bytes());
-            // Truncate on a char boundary so our own file
-            // always decodes as UTF-8.
-            let mut family_len = obj.family.len().min(MAX_FAMILY_BYTES);
-            while family_len > 0 && !obj.family.is_char_boundary(family_len) {
-                family_len -= 1;
-            }
-            let family = &obj.family.as_bytes()[..family_len];
+            let family = truncate_utf8(&obj.family, MAX_FAMILY_BYTES);
             out.extend_from_slice(&(family.len() as u16).to_le_bytes());
             out.extend_from_slice(family);
             let text = obj.text.as_bytes();
@@ -157,7 +313,9 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
                 out.extend_from_slice(&px.to_le_bytes());
             }
         }
-        let (tag, p1, p2) = adjustment_to_tag(layer.adjustment);
+        // Store sanitized parameters so the file round-trips
+        // to exactly what flatten already uses.
+        let (tag, p1, p2) = adjustment_to_tag(layer.adjustment.map(|a| a.sanitized()));
         out.push(tag);
         out.extend_from_slice(&p1.to_le_bytes());
         out.extend_from_slice(&p2.to_le_bytes());
@@ -165,6 +323,80 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
     let sum = fnv1a(&out);
     out.extend_from_slice(&sum.to_le_bytes());
     out
+}
+
+/// Save `doc` to `path` atomically: validate/encode first
+/// (an unsavable document touches nothing on disk), write a
+/// temp file in the same directory, sync it, then rename
+/// over the destination and best-effort sync the directory.
+/// A crash or write failure therefore leaves the previous
+/// project intact instead of a truncated one. Returns the
+/// byte count written. Note the rename replaces the file
+/// (new inode); on Unix the previous file's permissions are
+/// carried over, ownership/ACLs/xattrs are not.
+pub fn save_project_file(path: &std::path::Path, doc: &Document) -> Result<usize, String> {
+    use std::io::Write;
+    let bytes = try_encode_project(doc)?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("cannot save project to {}", path.display()))?
+        .to_string_lossy();
+    // create_new with a pid+counter suffix: never clobber a
+    // temp another save (or a user file) already owns.
+    let mut tmp = None;
+    for attempt in 0..100u32 {
+        let candidate = dir.join(format!(".{file_name}.tmp{}-{attempt}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot create a temp file beside {}: {e}",
+                    path.display()
+                ))
+            }
+        }
+    }
+    let (tmp_path, mut file) = tmp.ok_or_else(|| {
+        format!(
+            "cannot create a temp file beside {}: name collisions",
+            path.display()
+        )
+    })?;
+    let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = file.set_permissions(meta.permissions());
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    let result = write_result
+        .and_then(|()| std::fs::rename(&tmp_path, path))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    } else {
+        // Best-effort directory sync so the rename itself is
+        // durable; not all platforms allow opening a directory.
+        #[cfg(unix)]
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    result.map(|()| bytes.len())
 }
 
 struct Reader<'a> {
@@ -201,13 +433,30 @@ impl<'a> Reader<'a> {
     fn f32(&mut self) -> Result<f32, String> {
         Ok(f32::from_bits(self.u32()?))
     }
+    /// A stored boolean: only 0/1 were ever written, anything
+    /// else means the file was not produced by this format.
+    fn bool(&mut self, what: &str) -> Result<bool, String> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(format!("project {what} flag {other} is not a boolean")),
+        }
+    }
 }
 
 pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
-    if !is_project(bytes) {
+    let Some((version, magic_len)) = magic_version(bytes) else {
         return Err("not a Crabby Paint project (bad magic)".into());
+    };
+    if version > 3 {
+        return Err(format!(
+            "project format version {version} was written by a newer Crabby Paint; this build reads up to version 3"
+        ));
     }
-    if bytes.len() < MAGIC.len() + 8 {
+    if version == 0 {
+        return Err("project format version 0 is not understood by this build".into());
+    }
+    if bytes.len() < magic_len + 8 {
         return Err("project file is truncated".into());
     }
     let (body, sum_bytes) = bytes.split_at(bytes.len() - 8);
@@ -215,11 +464,11 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
     if fnv1a(body) != stored {
         return Err("project file is corrupt (checksum mismatch)".into());
     }
-    let v3 = bytes.starts_with(MAGIC);
-    let v2 = v3 || bytes.starts_with(MAGIC_V2);
+    let v3 = version >= 3;
+    let v2 = version >= 2;
     let mut r = Reader {
         data: body,
-        pos: MAGIC.len(), // all magics are the same length
+        pos: magic_len,
     };
     let width = r.u32()?;
     let height = r.u32()?;
@@ -236,24 +485,44 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
         return Err("project is too large to load safely".into());
     }
     let next_text_id = if v2 { r.u64()?.max(1) } else { 1 };
+    if next_text_id == u64::MAX {
+        // The next assigned id would overflow the counter.
+        return Err("project text-object id counter is exhausted".into());
+    }
     let n = pixels_per_layer as usize;
-    // Remaining raster-pixel budget shared by text objects, so
-    // many objects cannot multiply the allocation cap.
-    let mut raster_budget: u64 = MAX_TOTAL_PIXELS;
+    // Remaining pixel budget shared by text-object rasters:
+    // layer pixels already spent count against the same cap,
+    // so layers + rasters together cannot multiply the
+    // allocation the cap is meant to bound.
+    let mut raster_budget: u64 = MAX_TOTAL_PIXELS - pixels_per_layer * layer_count as u64;
+    let mut seen_text_ids = std::collections::HashSet::new();
     let mut layers = Vec::with_capacity(layer_count as usize);
     for _ in 0..layer_count {
         let name_len = r.u16()? as usize;
         if name_len > MAX_NAME {
             return Err("project layer name too long".into());
         }
-        let name = String::from_utf8_lossy(r.take(name_len)?).into_owned();
-        let visible = r.u8()? != 0;
-        let opacity = (r.u16()? as f32 / 1000.0).clamp(0.0, 1.0);
+        let name = String::from_utf8(r.take(name_len)?.to_vec())
+            .map_err(|_| "project layer name is not UTF-8".to_string())?;
+        let visible = r.bool("layer visibility")?;
+        let opacity_milli = r.u16()?;
+        if opacity_milli > 1000 {
+            return Err(format!(
+                "project layer opacity {opacity_milli} milli-units out of range"
+            ));
+        }
+        let opacity = opacity_milli as f32 / 1000.0;
+        // Unknown blend indices are an error, like unknown
+        // adjustment kinds: silently falling back to Normal
+        // would change the image without saying so.
+        let blend_index = r.u8()?;
         let blend = BlendMode::ALL
-            .get(r.u8()? as usize)
+            .get(blend_index as usize)
             .copied()
-            .unwrap_or(BlendMode::Normal);
-        let mask = if r.u8()? != 0 {
+            .ok_or_else(|| {
+                format!("project blend mode {blend_index} is not understood by this build")
+            })?;
+        let mask = if r.bool("layer mask")? {
             Some(r.take(n)?.to_vec())
         } else {
             None
@@ -275,18 +544,26 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
             }
             for _ in 0..count {
                 let id = r.u64()?;
+                // Ids address objects for selection/re-edit, so
+                // zero (unassigned), exhausted, or duplicated
+                // ids would make that addressing ambiguous.
+                if id == 0 || id == u64::MAX || !seen_text_ids.insert(id) {
+                    return Err(format!(
+                        "project text object id {id} is zero, exhausted, or duplicated"
+                    ));
+                }
                 let (x, y) = (r.f32()?, r.f32()?);
                 let size = clamp_text_size(r.f32()?);
                 let (bw, bh) = (r.f32()?, r.f32()?);
-                if ![x, y, bw, bh].iter().all(|v| v.is_finite())
+                if ![x, y, bw, bh]
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= MAX_GEOMETRY)
                     || bw < 0.0
                     || bh < 0.0
-                    || bw > 1_000_000.0
-                    || bh > 1_000_000.0
                 {
                     return Err("project text object geometry out of range".into());
                 }
-                let bold = r.u8()? != 0;
+                let bold = r.bool("text bold")?;
                 let color = r.u32()?;
                 let family_len = r.u16()? as usize;
                 if family_len > MAX_FAMILY_BYTES {
@@ -304,8 +581,19 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                 if text.trim().is_empty() {
                     return Err("project text object is blank".into());
                 }
+                // The byte cap above is the allocation guard;
+                // the character cap is the model invariant the
+                // editor enforces, so enforce it here too.
+                if text.chars().count() > TEXT_MAX_CHARS {
+                    return Err("project text content too long".into());
+                }
                 let raster_origin_x = r.i32()?;
                 let raster_origin_y = r.i32()?;
+                if raster_origin_x.unsigned_abs() > MAX_GEOMETRY as u32
+                    || raster_origin_y.unsigned_abs() > MAX_GEOMETRY as u32
+                {
+                    return Err("project text raster origin out of range".into());
+                }
                 let (rw, rh) = (r.u32()?, r.u32()?);
                 let raster_pixels = rw as u64 * rh as u64;
                 if rw == 0 || rh == 0 || rw > MAX_DIM || rh > MAX_DIM {
@@ -573,5 +861,185 @@ mod tests {
         assert_eq!(doc.layers.len(), 1);
         assert_eq!(doc.layers[0].adjustment, None);
         assert!(doc.flatten().pixels.iter().all(|px| *px == 0xffff_ffff));
+    }
+
+    fn text_object(id: u64) -> TextObject {
+        TextObject {
+            id,
+            x: 1.0,
+            y: 2.0,
+            text: "Hi".into(),
+            size: 32.0,
+            bold: false,
+            color: 0xff00_0000,
+            family: String::new(),
+            width: 20.0,
+            height: 30.0,
+            raster_origin_x: 1,
+            raster_origin_y: 2,
+            raster: Canvas::new(2, 2, 0xff00_0000),
+        }
+    }
+
+    /// Patch bytes and repair the checksum, so decode reaches
+    /// the field validation instead of the checksum gate.
+    fn patched(mut bytes: Vec<u8>, offset: usize, patch: &[u8]) -> Vec<u8> {
+        bytes[offset..offset + patch.len()].copy_from_slice(patch);
+        let body_len = bytes.len() - 8;
+        let sum = fnv1a(&bytes[..body_len]);
+        bytes[body_len..].copy_from_slice(&sum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn long_unicode_layer_name_truncates_on_char_boundary() {
+        let mut doc = sample();
+        // 255 ASCII bytes + a 3-byte character straddling the
+        // 256-byte cap: a byte-wise cut would split it.
+        doc.layers[0].name = format!("{}\u{2014}tail", "a".repeat(255));
+        let back = decode_project(&try_encode_project(&doc).unwrap()).unwrap();
+        assert_eq!(back.layers[0].name, "a".repeat(255));
+    }
+
+    #[test]
+    fn try_encode_refuses_documents_that_would_not_reopen() {
+        // More text objects than the format stores per layer.
+        let mut doc = Document::new(8, 6, 0xffff_ffff);
+        for id in 1..=(MAX_TEXT_OBJECTS_PER_LAYER as u64 + 1) {
+            doc.layers[0].text_objects.push(text_object(id));
+        }
+        doc.next_text_id = MAX_TEXT_OBJECTS_PER_LAYER as u64 + 2;
+        assert!(try_encode_project(&doc)
+            .unwrap_err()
+            .contains("text objects"));
+        // Exactly at the cap saves and reopens.
+        doc.layers[0].text_objects.pop();
+        assert_eq!(
+            decode_project(&try_encode_project(&doc).unwrap())
+                .unwrap()
+                .text_object_count(),
+            MAX_TEXT_OBJECTS_PER_LAYER as usize
+        );
+
+        let mut doc = sample();
+        doc.layers[1].mask = Some(vec![255; 3]); // wrong length: was silently dropped
+        assert!(try_encode_project(&doc).unwrap_err().contains("mask"));
+
+        let mut doc = sample();
+        doc.layers[0].text_objects.push(text_object(7));
+        doc.layers[0].text_objects.push(text_object(7)); // duplicate id
+        assert!(try_encode_project(&doc).unwrap_err().contains("duplicated"));
+
+        let mut doc = sample();
+        let mut blank = text_object(1);
+        blank.text = "   ".into();
+        doc.layers[0].text_objects.push(blank);
+        assert!(try_encode_project(&doc).unwrap_err().contains("blank"));
+
+        let mut doc = Document::new(8, 6, 0xffff_ffff);
+        doc.add_adjustment_layer(Adjustment::Invert);
+        doc.layers[1].text_objects.push(text_object(1));
+        assert!(try_encode_project(&doc)
+            .unwrap_err()
+            .contains("adjustment layer"));
+
+        let mut doc = sample();
+        doc.width = 9; // layer canvases are 8 wide
+        assert!(try_encode_project(&doc)
+            .unwrap_err()
+            .contains("does not match"));
+    }
+
+    #[test]
+    fn decode_rejects_field_values_the_encoder_never_writes() {
+        let bytes = encode_project(&sample());
+        // Header 37 bytes, then name len + "Background".
+        let visible = 37 + 2 + 10;
+        assert!(decode_project(&patched(bytes.clone(), visible, &[2]))
+            .unwrap_err()
+            .contains("not a boolean"));
+        assert!(
+            decode_project(&patched(bytes.clone(), visible + 1, &1001u16.to_le_bytes()))
+                .unwrap_err()
+                .contains("opacity")
+        );
+        assert!(decode_project(&patched(bytes.clone(), visible + 3, &[99]))
+            .unwrap_err()
+            .contains("blend mode"));
+        assert!(decode_project(&patched(bytes, 39, &[0xff]))
+            .unwrap_err()
+            .contains("not UTF-8"));
+
+        // Duplicate / zero / exhausted text ids, extreme
+        // raster origin, and overlong text (by characters,
+        // within the byte cap) are all refused.
+        for mutate in [
+            (|doc: &mut Document| doc.layers[0].text_objects[1].id = 1) as fn(&mut Document),
+            |doc| doc.layers[0].text_objects[0].id = 0,
+            |doc| doc.layers[0].text_objects[0].id = u64::MAX,
+            |doc| doc.layers[0].text_objects[0].raster_origin_x = i32::MAX,
+            |doc| doc.layers[0].text_objects[0].text = "x".repeat(TEXT_MAX_CHARS + 1),
+        ] {
+            let mut doc = Document::new(8, 6, 0xffff_ffff);
+            doc.layers[0].text_objects = vec![text_object(1), text_object(2)];
+            doc.next_text_id = 3;
+            mutate(&mut doc);
+            assert!(decode_project(&encode_project(&doc)).is_err());
+        }
+    }
+
+    #[test]
+    fn future_project_versions_are_reported_not_misread() {
+        for magic in [&b"CRABBYPAINT4\n"[..], b"CRABBYPAINT10\n"] {
+            let mut bytes = magic.to_vec();
+            bytes.extend_from_slice(&[0u8; 64]);
+            assert!(is_project(&bytes));
+            assert!(decode_project(&bytes)
+                .unwrap_err()
+                .contains("newer Crabby Paint"));
+        }
+        assert!(!is_project(b"CRABBYPAINT\n"));
+        assert!(!is_project(b"CRABBYPAINTX\n"));
+    }
+
+    #[test]
+    fn save_project_file_is_atomic_and_checked() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-paint-project-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("art.crabbypaint");
+
+        let doc = sample();
+        let written = save_project_file(&path, &doc).unwrap();
+        assert_eq!(written, std::fs::metadata(&path).unwrap().len() as usize);
+        let back = decode_project(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back.layers.len(), 2);
+        let before = std::fs::read(&path).unwrap();
+
+        // An unsavable document leaves the previous file
+        // byte-identical and leaves no temp behind.
+        let mut bad = sample();
+        bad.layers[1].mask = Some(vec![0; 1]);
+        assert!(save_project_file(&path, &bad).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("art.crabbypaint")]);
+
+        // Overwrite with a different document works.
+        let mut doc2 = sample();
+        doc2.layers[0].name = "Replaced".into();
+        save_project_file(&path, &doc2).unwrap();
+        assert_eq!(
+            decode_project(&std::fs::read(&path).unwrap())
+                .unwrap()
+                .layers[0]
+                .name,
+            "Replaced"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -38,10 +38,13 @@ pub use graph::{
     analysis_summary, derivative, find_extrema, find_intersections, find_roots, integrate,
     intersection_summary, sample_series, sample_visible, trace_selected, value_table, Extremum,
     ExtremumKind, GraphFunction, GraphState, Intersection, Sample, MAX_GRAPH_FUNCTIONS,
+    MAX_GRAPH_SAMPLES, MAX_TABLE_ROWS,
 };
 pub use persist::{
     deserialize_into, deserialize_with_graph_into, load_into, load_with_graph_into,
     save as save_store, save_with_graph, serialize as serialize_store, serialize_with_graph,
+    MAX_GRAPH_EXPRESSION, MAX_GRAPH_RANGE, MAX_HISTORY_EXPRESSION, MAX_STORE_BYTES,
+    MIN_GRAPH_RANGE,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 

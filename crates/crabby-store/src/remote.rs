@@ -512,6 +512,21 @@ fn existing_len(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+/// Refuse a yanked offered build before any transfer, staging,
+/// or install copy. The entry comes from a signature-verified
+/// manifest, so its `revoked:` lines are publisher-signed; a
+/// staged copy made before the yank is caught again in
+/// [`install_staged`], which re-checks against the new entry.
+fn ensure_not_revoked(entry: &ManifestEntry) -> Result<()> {
+    if let Some(r) = entry.revocation(&entry.version) {
+        return invalid(format!(
+            "{} v{} was revoked by the publisher ({}); refusing",
+            entry.app_id, entry.version, r.reason
+        ));
+    }
+    Ok(())
+}
+
 /// Verify already-downloaded bytes against the signed entry and
 /// stage them. On any mismatch nothing is written. A known
 /// disk-space shortfall for the staged copy also writes nothing.
@@ -521,6 +536,7 @@ pub fn stage_artifact_bytes(
     stage_root: &Path,
     source_label: &str,
 ) -> Result<StagedInstall> {
+    ensure_not_revoked(entry)?;
     if entry.size_bytes > MAX_ARTIFACT_BYTES {
         return invalid(format!("artifact for {} exceeds size cap", entry.app_id));
     }
@@ -605,6 +621,7 @@ pub fn install_staged(
     install_root: &Path,
     entry: &ManifestEntry,
 ) -> Result<InstalledArtifact> {
+    ensure_not_revoked(entry)?;
     let app_id = entry.app_id.as_str();
     let version = &entry.version;
     let staged = pending_staged(stage_root, app_id, version)?.ok_or_else(|| {
@@ -674,6 +691,7 @@ pub fn download_and_stage(
     base_dir: Option<&Path>,
     progress: &mut dyn FnMut(DownloadProgress) -> bool,
 ) -> Result<StagedInstall> {
+    ensure_not_revoked(entry)?;
     // Preflight before any transfer: peak is staged + installed
     // copies on the stage volume (shipped layout keeps both
     // under one home). Refusing here costs no bandwidth and
@@ -805,6 +823,7 @@ pub fn download_delta_and_stage(
     base_dir: Option<&Path>,
     progress: &mut dyn FnMut(DownloadProgress) -> bool,
 ) -> Result<StagedInstall> {
+    ensure_not_revoked(entry)?;
     // Refuse before any network traffic when the installed bytes
     // are not the base this delta was signed for.
     let base_sha = hex_encode(&foundation::crypto::sha256(base_bytes));
@@ -826,6 +845,8 @@ pub fn download_delta_and_stage(
         url: delta_entry.url.clone(),
         release_notes: String::new(),
         deltas: Vec::new(),
+        security_floor: None,
+        revoked: Vec::new(),
     };
     let mut prog = DownloadProgress::new(delta_entry.size_bytes);
     if !progress(prog) {
@@ -1058,6 +1079,8 @@ mod tests {
             url,
             release_notes: "fixture".into(),
             deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
         }
     }
 
@@ -1066,6 +1089,7 @@ mod tests {
             Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-15T00:00:00Z".into(),
+                rollout_percent: None,
                 entries,
             },
             &SEED,
@@ -1277,6 +1301,45 @@ mod tests {
         assert!(require_secure_url("http://example.invalid/m.txt").is_err());
         assert!(require_secure_url("ftp://example.invalid/m.txt").is_err());
         assert!(require_secure_url("https://user:pass@example.invalid/m.txt").is_err());
+    }
+
+    #[test]
+    fn revoked_offered_build_is_never_staged_or_installed() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-remote-revoked-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage = dir.join("stage");
+        let install = dir.join("install");
+        let bytes = b"yanked-artifact-bytes";
+        let mut entry = entry_for("artifacts/files.zip".into(), bytes);
+        entry.revoked = vec![crate::RevokedVersion {
+            version: entry.version.clone(),
+            reason: "compromised artifact".into(),
+        }];
+
+        // Staging refuses before writing anything.
+        let err = stage_artifact_bytes(&entry, bytes, &stage, "test").unwrap_err();
+        assert!(err.to_string().contains("revoked"), "{err}");
+        assert!(!stage.join(&entry.app_id).exists());
+
+        // Download refuses before any transfer: the relative
+        // path does not even exist, yet revocation is the error.
+        let client = HttpClient::default();
+        let err =
+            download_and_stage(&client, &entry, &stage, Some(&dir), &mut |_| true).unwrap_err();
+        assert!(err.to_string().contains("revoked"), "{err}");
+
+        // A copy staged before the yank is caught at install
+        // time against the new (revoking) entry.
+        let mut good = entry.clone();
+        good.revoked.clear();
+        stage_artifact_bytes(&good, bytes, &stage, "test").unwrap();
+        let err = install_staged(&stage, &install, &entry).unwrap_err();
+        assert!(err.to_string().contains("revoked"), "{err}");
+        assert!(!install.join(&entry.app_id).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1596,6 +1659,7 @@ mod tests {
             Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-15T00:00:00Z".into(),
+                rollout_percent: None,
                 entries: vec![entry_for("artifacts/a.bin".into(), b"artifact")],
             },
             &SEED,
@@ -1635,6 +1699,7 @@ mod tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-15T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![entry_for("artifacts/a.bin".into(), b"artifact")],
         };
         let gen = generated_at_epoch(&manifest.generated_at).unwrap();

@@ -31,8 +31,9 @@ pub use model::{
     WorldCity, TIMER_PRESETS, WORLD_CITIES,
 };
 pub use persist::{
-    deserialize_alarms, deserialize_store, load_alarms, load_store, save_alarms, save_store,
-    save_store_full, serialize_alarms, serialize_store, serialize_store_full, ClockPrefs, Store,
+    backup_path, deserialize_alarms, deserialize_store, load_alarms, load_store, save_alarms,
+    save_store, save_store_full, serialize_alarms, serialize_store, serialize_store_full,
+    ClockPrefs, Store, MAX_STORE_BYTES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use time::{

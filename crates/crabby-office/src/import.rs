@@ -2273,9 +2273,10 @@ fn xlsx_sheet(
 /// `None` when it uses a function/reference the evaluator
 /// cannot run (the caller then keeps the cached value and
 /// warns). Excel stores newer functions with the `_xlfn.`
-/// future-function prefix; XLOOKUP is implemented, so its
-/// prefix is stripped (also the `_xlfn._xlws.` dynamic-array
-/// spelling). Any other `_xlfn.` function, or an external
+/// future-function prefix; XLOOKUP and MAXIFS/MINIFS are
+/// implemented, so their prefix is stripped (also the
+/// `_xlfn._xlws.` dynamic-array spelling). Any other
+/// `_xlfn.` function, or an external
 /// `[Book]` reference outside a string literal, refuses.
 /// Prefix-looking text inside a string literal is data.
 fn normalize_xlsx_formula(formula: &str) -> Option<String> {
@@ -2315,9 +2316,12 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                 if starts_ci(j, "_xlws.") {
                     j += "_xlws.".len();
                 }
-                if starts_ci(j, "XLOOKUP") && chars.get(j + 7) == Some(&'(') {
-                    out.push_str("XLOOKUP");
-                    i = j + 7;
+                let implemented = ["XLOOKUP", "MAXIFS", "MINIFS"]
+                    .into_iter()
+                    .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
+                if let Some(name) = implemented {
+                    out.push_str(name);
+                    i = j + name.len();
                 } else {
                     return None;
                 }
@@ -3343,6 +3347,29 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                 out.push(',');
                 i += 1;
             }
+            c if c.is_ascii_alphabetic() => {
+                // Bare identifier: a function name (refs are
+                // bracketed). LibreOffice writes MAXIFS/MINIFS
+                // with the COM.MICROSOFT. prefix; map those two
+                // back, copy everything else verbatim.
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '.'))
+                {
+                    i += 1;
+                }
+                let ident: String = chars[start..i].iter().collect();
+                if chars.get(i) == Some(&'(') && ident.eq_ignore_ascii_case("COM.MICROSOFT.MAXIFS")
+                {
+                    out.push_str("MAXIFS");
+                } else if chars.get(i) == Some(&'(')
+                    && ident.eq_ignore_ascii_case("COM.MICROSOFT.MINIFS")
+                {
+                    out.push_str("MINIFS");
+                } else {
+                    out.push_str(&ident);
+                }
+            }
             '{' | '}' => return None, // array constants
             c => {
                 // A '!' outside a string literal is a sheet
@@ -3404,6 +3431,25 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
     let content = pkg.xml_required("content.xml")?;
     let styles = odf_styles(pkg, &content)?;
     let body = odf_body(&content, "spreadsheet")?;
+    // Criteria semantics the evaluator does not reproduce:
+    // regular-expression search criteria and case-sensitive
+    // matching. Crabby evaluates COUNTIF-family patterns as
+    // case-insensitive wildcards, so say so instead of
+    // silently miscomputing a regex-pattern workbook.
+    for settings in body.children_named("calculation-settings") {
+        if settings.attr("use-regular-expressions") == Some("true") {
+            w.push(
+                "workbook uses regular-expression search criteria; \
+                 COUNTIF-family patterns are evaluated as wildcards",
+            );
+        }
+        if settings.attr("case-sensitive") == Some("true") {
+            w.push(
+                "workbook search criteria are case-sensitive; \
+                 Crabby criteria matching is case-insensitive",
+            );
+        }
+    }
     let mut sheets = Vec::new();
     let mut total_cells = 0usize;
     for table in body.children_named("table") {
@@ -4202,8 +4248,30 @@ mod tests {
         );
         // Other future functions and external references refuse
         // (caller keeps the cached value and warns).
+        // MAXIFS/MINIFS are implemented too; COUNTIFS/SUMIFS
+        // arrive bare (native to the format).
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.MAXIFS(B1:B3,A1:A3,\"x\")").as_deref(),
+            Some("MAXIFS(B1:B3,A1:A3,\"x\")")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.MINIFS(B1:B3,A1:A3,\"x\")").as_deref(),
+            Some("MINIFS(B1:B3,A1:A3,\"x\")")
+        );
         assert_eq!(normalize_xlsx_formula("_xlfn.SORT(A1:A3)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.XLOOKUPX(A1)"), None);
+        assert_eq!(normalize_xlsx_formula("_xlfn.MAXIFSX(A1)"), None);
+        // LibreOffice ODS spelling maps back; the prefix text
+        // inside a string literal is data.
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.MAXIFS([.B1:.B3];[.A1:.A3];\"ap*\")")
+                .as_deref(),
+            Some("MAXIFS(B1:B3,A1:A3,\"ap*\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=CONCAT(\"COM.MICROSOFT.MAXIFS(\")").as_deref(),
+            Some("CONCAT(\"COM.MICROSOFT.MAXIFS(\")")
+        );
         assert_eq!(normalize_xlsx_formula("[Book1]Sheet1!A1"), None);
         assert_eq!(
             normalize_xlsx_formula("_xlfn.XLOOKUP(A1,B1:B3,C1:C3)+_xlfn.SORT(A1:A3)"),
