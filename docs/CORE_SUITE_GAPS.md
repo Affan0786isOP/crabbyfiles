@@ -940,8 +940,9 @@ nothing here claims real-Windows/Mac proof.
   pinned as `rar5_fixture_{entry,header}_crypt.hex`; no
   rar/unrar/WinRAR-produced archive was available on the VM,
   so real-producer interop is still owed. Limits: encrypted
-  compressed RAR and RAR4 AES-128 remain list-only
-  Unsupported; BLAKE2sp hash records not verified; Explorer
+  compressed RAR remains list-only Unsupported (RAR4 AES-128
+  landed round 6, below); BLAKE2sp hash records not verified;
+  Explorer
   archive browsing has no password prompt; no UI surface
   changed, so no new screenshots.
 
@@ -972,61 +973,97 @@ nothing here claims real-Windows/Mac proof.
   decoders and after seek). No UI surface changed, so no
   new screenshots.
 
+## Closed 2026-12-17 (core-suite round 6 + worker PRs #32-40)
+
+- Archive: RAR4 unpack-version-29 compressed entry decoding
+  (LZSS + Huffman, 404 code lengths, distance cache,
+  low-distance repeat-16; behaviour follows libarchive's
+  BSD-licensed RAR reader, UnRAR not used), incl. split
+  compressed entries once fragments merge. PPMd blocks,
+  VM filters, solid and unpack versions 15/20/26 stay
+  honest Unsupported.
+- Archive: RAR4 AES-128 encrypted stored entries and
+  encrypted headers (PR #36) — RAR 3.x SHA-1 KDF (262144
+  rounds, UTF-16LE password, per-file/per-header salts),
+  AES-128-CBC over audited pure-Rust crates, CRC-verified,
+  wrong password is wrong-password-or-corrupt (no check
+  value); split encrypted stored entries reassemble
+  ciphertext then decrypt. Fixtures spec-crafted (Python
+  hashlib + OpenSSL), KDF cross-checked against hashcat
+  mode-12500; no WinRAR-produced archive tested yet.
+- Backup: file mode + mtime recorded and restored, with
+  metadata-only repair (round 6).
+- Browser: Promise combinators (all/race/allSettled/any),
+  adoption/thenables, finally and queueMicrotask (round 6),
+  with Light/Dark/Glass Promise screenshots.
+- Calendar: RFC 6578 CalDAV sync-collection incremental
+  sync (round 6), with Light/Dark/Glass screenshots.
+  Real-server proof still owed (see Remaining #7).
+- Explorer: FTP recursive folder download and delete end
+  to end (round 6), with Light/Dark/Glass network
+  screenshots. Real-server proof still owed.
+- Mail: DSN (RFC 3461) + SMTPUTF8 (RFC 6531) at the
+  protocol layer (round 6).
+- Media: AAC TNS filtering (round 6, profile-aware
+  TNS_MAX_BANDS/ORDER, applied-vs-present census) merged
+  with worker PR #35 PNS/intensity application + AAC-LC
+  ADTS playback wiring (see round-5 Closed AAC entry,
+  which this completes). H.264 stage-1 structure parsing
+  (PR #38): Annex B/AVCC NAL splitting, avcC, SPS/PPS and
+  slice headers verified against libx264 High/Baseline
+  fixtures; no macroblock decoding yet.
+- Office: Writer .odt export (ODF package, importer
+  round-trip, LibreOffice-checked; round 6), with
+  Light/Dark/Glass screenshots.
+- Task Manager: macOS network/disk I/O counter source
+  (PR #37, NET_RT_IFLIST2 + IOKit IOBlockStorageDriver;
+  compile-checked apple-darwin, synthetic-buffer parser
+  tests, never run on a real Mac).
+- Screenshot states: Notes tag/pinned/trash 36 to 45
+  (PR #32), Clock world-sorted/timer-finished/
+  focus-finished 27 to 36 (PR #33), Terminal
+  scrollback/zoom/profile-missing 27 to 36 (PR #34),
+  Clipboard a11y-focus (PR #40, with keyboard + AT-SPI
+  wiring). Gallery 1126 to 1168 PNGs with round-6 shots;
+  index recounted against disk, all PNGs referenced,
+  sha256 audit finds no new exact duplicates (only the
+  pre-existing media-aac-huffman trio byte-identical to
+  media-aac-synth). Duplicate worker PRs #31
+  (clipboard-screenshots-r5, already in main) and #39
+  (rar5-encrypted-r5, already in main as PR #25) were
+  verified equivalent and skipped, not double-applied.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
    stage-1 parsing landed PR #30: header/LBRR/stereo
    weights/frame type/gains/LSF stage-1 on libopus
    fixtures; LSF stage-2, pitch/LTP, excitation, LPC
-   synthesis still missing), AAC TNS/PNS/intensity-stereo
-   application + playback wiring (ADTS index, config
-   parsing, dequantizer, IMDCT/filterbank and Huffman
-   spectral/scalefactor decoding landed rounds 4-5; still
-   indexed-only until those tools are applied),
-   video frame decoding, WASAPI/CoreAudio output backends.
-1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
-   intensity-stereo application + playback wiring (ADTS
-   index, config parsing, dequantizer, IMDCT/filterbank and
-   Huffman spectral/scalefactor decoding landed rounds 4-5;
-   still indexed-only until those tools are applied),
-   video frame decoding (H.264 stage-1 structure parsing
-   landed: Annex B/AVCC NAL splitting, avcC, SPS/PPS and
-   slice headers verified against libx264 High/Baseline
-   fixtures; macroblock layer — CAVLC/CABAC residual,
-   prediction, motion compensation, loop filter — still
-   missing, H.264 stays indexed-only), WASAPI/CoreAudio
-   output backends.
-1. Media decode depth: SILK/Hybrid Opus, video frame
-   decoding, WASAPI/CoreAudio output backends. (AAC-LC
-   mono/stereo ADTS playback landed — TNS/PNS/intensity
-   applied and wired; HE-AAC SBR/PS, multichannel/Main/
-   SSR/LTP AAC and MP4/M4A AAC remain indexed-only.)
-   Largest honest-stub surface in the suite. (CEA-708
-   decoding and ALAC synthesis landed; see Closed.)
-2. Archive: RAR4 compressed, solid-archive and encrypted
-   compressed RAR extraction, RAR4 AES-128 decryption, and a
-   real WinRAR-produced encrypted-archive interop check
-   (stored RAR4/RAR5 landed, split-volume stored landed
-   round 3, compressed RAR5 landed round 5, RAR5 AES-256
-   stored/header decryption landed PR #25).
-2. Archive: RAR4 compressed and solid-archive extraction,
-   RAR5 encrypted extraction, and compressed split-volume
-   entries (stored RAR4/RAR5 landed, split-volume stored
-   landed round 3, compressed RAR5 landed round 5,
-   AES-128-encrypted RAR4 stored entries + encrypted RAR4
-   headers landed on agent/rar4-encrypted: RAR 3.x SHA-1
-   KDF, 262144 rounds, password UTF-16LE, per-file/per-header
-   salts, CRC-verified, no password-check value so wrong
-   password is wrong-password-or-corrupt; fixtures
-   spec-crafted with Python hashlib + OpenSSL AES-128-CBC,
-   KDF cross-checked against the published hashcat
-   mode-12500 example, non-ASCII password; split encrypted
-   stored entries reassemble ciphertext then decrypt).
-   Still honest Unsupported: compressed/solid encrypted
-   RAR4 (decryption cannot unpack the unpublished codec),
-   pre-AES unpack versions 15/20/26, RAR5 encryption, and
-   a real WinRAR-produced RAR4 encrypted archive is still
-   untested (no WinRAR available).
+   synthesis still missing), video frame decoding (H.264
+   stage-1 structure parsing landed PR #38: Annex B/AVCC
+   NAL splitting, avcC, SPS/PPS and slice headers verified
+   against libx264 High/Baseline fixtures; macroblock
+   layer — CAVLC/CABAC residual, prediction, motion
+   compensation, loop filter — still missing, H.264 stays
+   indexed-only), WASAPI/CoreAudio output backends.
+   (AAC-LC mono/stereo ADTS playback landed round 6 —
+   TNS/PNS/intensity applied and wired; HE-AAC SBR/PS,
+   multichannel/Main/SSR/LTP AAC and MP4/M4A AAC remain
+   indexed-only.) Largest honest-stub surface in the
+   suite. (CEA-708 decoding and ALAC synthesis landed;
+   see Closed.)
+2. Archive: solid-archive extraction, encrypted
+   compressed RAR extraction (decrypt-then-unpack for
+   RAR4/RAR5), RAR4 PPMd blocks and VM filters, pre-AES
+   RAR4 unpack versions 15/20/26, RAR 7.0
+   algorithm-version-1 entries, BLAKE2sp hash-record
+   verification, an Explorer archive-browsing password
+   prompt, and a real WinRAR-produced encrypted-archive
+   interop check (stored RAR4/RAR5 landed, split-volume
+   stored landed round 3, compressed RAR5 landed round 5,
+   RAR5 AES-256 stored/header decryption landed PR #25,
+   RAR4 unpack-version-29 compressed and RAR4 AES-128
+   stored/header decryption landed round 6 / PR #36).
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real
@@ -1058,28 +1095,18 @@ nothing here claims real-Windows/Mac proof.
    agent/macos-io-counters, compile-checked apple-darwin,
    parsers unit-tested with synthetic buffers, never run
    on a Mac; macOS process sampler still unsupported).
-6. Screenshot coverage: Notes 36 (incl. issue #11 display-
-   scale set), Clock 27, Clipboard 33 (pinned/watch/revealed
-   states, agent/clipboard-screenshots), Terminal 27, Task
-   Manager 30, Paint 30, Text Editor 28; gallery 1126 PNGs,
-   index counts verified against disk, all PNGs referenced
-   in the index; sha256 audit finds only the round-5
 6. Screenshot coverage: Notes 45 (incl. issue #11 display-
    scale set: 100%/125%/150% x Light/Dark/Glass via
-   tools/render-scale-screenshots.sh, visually inspected;
-   fixed Notes markdown spacing/card/button clipping at
-   scale), Clock 36, Clipboard 24, Terminal 27, Task
-   scale), Clock 27, Clipboard 24, Terminal 36, Task
-   Manager 21, Paint 21, Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y; gallery 1099 PNGs, index
-   scale), Clock 27, Clipboard 27, Terminal 27, Task
-   Manager 21, Paint 21, Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y + Clipboard a11y; gallery
-   1093 PNGs, index
-   counts verified against disk, all PNGs referenced in
-   the index; sha256 audit finds only the round-5
-   media-aac-huffman trio byte-identical to media-aac-synth.
-   Scale refresh of other surfaces still owed.
+   tools/render-scale-screenshots.sh, visually inspected),
+   Clock 36, Clipboard 36 (pinned/watch/revealed +
+   a11y-focus states), Terminal 36, Task Manager 30,
+   Paint 30, Text Editor 28, Browser 77, Calendar 39,
+   Office 48, Media 40; gallery 1168 PNGs, index counts
+   verified against disk, all PNGs referenced in the
+   index; sha256 audit finds only the round-5
+   media-aac-huffman trio byte-identical to
+   media-aac-synth, no new exact duplicates. Scale
+   refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.

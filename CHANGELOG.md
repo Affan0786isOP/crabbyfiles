@@ -7,6 +7,48 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (core-suite round 6 + worker PRs #32-40, 2026-12-17)
+- **Archive**: RAR4 unpack-version-29 compressed entry
+  decoding (LZSS + Huffman; PPMd/VM-filter/solid and older
+  unpack versions stay honest Unsupported), complementing
+  worker PR #36 RAR4 AES-128 encrypted stored + header
+  decryption below. Together with RAR5 compressed (round
+  5) and RAR5 AES-256 (PR #25), RAR reading now covers
+  stored/compressed/encrypted-stored for both generations;
+  encrypted compressed (decrypt-then-unpack) and solid
+  archives remain Unsupported. No WinRAR-produced archive
+  was available; fixtures are spec-crafted / hashcat-
+  cross-checked as noted per entry.
+- **Backup**: file mode + mtime recorded and restored,
+  metadata-only repair.
+- **Browser**: Promise combinators (all/race/allSettled/
+  any), adoption/thenables, finally, queueMicrotask, with
+  Light/Dark/Glass screenshots (Browser 74 to 77).
+- **Calendar**: RFC 6578 CalDAV sync-collection
+  incremental sync, with screenshots (Calendar 36 to 39).
+  Real-server proof still owed.
+- **Explorer**: FTP recursive folder download and delete
+  end to end, with network screenshots (network 3 to 6).
+  Real-server proof still owed.
+- **Mail**: DSN (RFC 3461) + SMTPUTF8 (RFC 6531) at the
+  protocol layer.
+- **Media**: AAC TNS filtering (profile-aware band/order
+  limits) integrated as the TNS stage of worker PR #35
+  (PNS/intensity + AAC-LC ADTS playback, below); H.264
+  stage-1 structure parsing (PR #38, below).
+- **Office**: Writer .odt export (ODF package, importer
+  round-trip, LibreOffice-checked), with screenshots
+  (Office 45 to 48).
+- **Screenshots**: Notes 36 to 45 (PR #32), Clock 27 to 36
+  (PR #33), Terminal 27 to 36 (PR #34), Clipboard 33 to 36
+  a11y-focus (PR #40); with round-6 shots the gallery goes
+  1126 to 1168 PNGs, index recounted against disk, sha256
+  audit finds no new exact duplicates. (Per-PR gallery
+  counts below were written against the parallel 1090
+  base and reconcile here.) Duplicate PRs #31/#39 were
+  verified already-in-main and skipped.
+- No new dependencies, no telemetry, no spending.
+
 ### Added (Clipboard screenshot states, 2026-12-17)
 - **Clipboard**: three new QA render states
   (`CRABBY_CLIPBOARD_RENDER_STATE=pinned|watch|revealed`)
@@ -87,8 +129,8 @@ version (currently 0.2.0, pre-release; packaging prep on
   password prompting only for decryptable entries. Fixtures
   generated independently with Python hashlib + openssl and
   pinned in core; no WinRAR-produced archive was available on
-  the VM. Compressed RAR and RAR4 encryption remain honest
-  list-only Unsupported. No UI surface changed, so no new
+  the VM. (Compressed RAR4 and RAR4 AES-128 landed round 6;
+  encrypted compressed remains list-only Unsupported.) No UI surface changed, so no new
   screenshots; no new dependencies.
 ### Added (Task Manager macOS I/O counters)
 - **Task Manager**: macOS network/disk I/O counter source
@@ -157,9 +199,9 @@ version (currently 0.2.0, pre-release; packaging prep on
   Python hashlib + OpenSSL (non-ASCII password) and the KDF
   is cross-checked against the published hashcat
   mode-12500 example; no WinRAR-produced archive was
-  available to test. Compressed/solid encrypted RAR4,
-  pre-AES cipher generations, and RAR5 encryption remain
-  honest Unsupported. No UI surface changed, so no new
+  available to test. Compressed/solid encrypted RAR4 and
+  pre-AES cipher generations remain honest Unsupported
+  (RAR5 AES-256 landed separately as PR #25). No UI surface changed, so no new
   screenshots.
 ### Added / Fixed (Media AAC tools + playback)
 - **Media**: AAC TNS/PNS/intensity-stereo tools are now
