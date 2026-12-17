@@ -970,6 +970,83 @@ pub struct SilkLsfHalves {
     pub effective_w_q2: usize,
 }
 
+/// Stateless form of the RFC 6716 §4.2.7.5.5 halves rule
+/// (worker PR #66), for callers that track the previous
+/// vector themselves instead of using [`SilkLsfState`]:
+/// given the previous coded frame's stabilized LSFs (`None`
+/// after a reset / first frame, when the decoded factor is
+/// ignored and the current LSFs are used throughout), the
+/// current frame's stabilized LSFs, the decoded factor
+/// (`Some` for 20 ms frames, `None` for 10 ms) and the
+/// subframe count (2 for 10 ms, 4 for 20 ms), resolve both
+/// halves. Frame-shape combinations the bitstream cannot
+/// produce, a factor past 4, an order mismatch, or a
+/// non-stabilized vector are honest `Invalid` errors,
+/// never clamped.
+pub fn silk_lsf_halves(
+    prev_q15: Option<&[i32]>,
+    curr_q15: &[i32],
+    interp_q2: Option<usize>,
+    subframes: usize,
+) -> DecodeResult<SilkLsfHalves> {
+    if !valid_stabilized_lsf_q15(curr_q15) {
+        return Err(DecodeError::Invalid(
+            "current LSF vector is not a stabilized order-10/16 Q15 vector".into(),
+        ));
+    }
+    if let Some(prev) = prev_q15 {
+        if !valid_stabilized_lsf_q15(prev) {
+            return Err(DecodeError::Invalid(
+                "previous LSF vector is not a stabilized order-10/16 Q15 vector".into(),
+            ));
+        }
+        if prev.len() != curr_q15.len() {
+            return Err(DecodeError::Invalid(format!(
+                "LSF order mismatch: previous {} vs current {}",
+                prev.len(),
+                curr_q15.len()
+            )));
+        }
+    }
+    let (first_half_q15, effective_w_q2) = match (subframes, interp_q2) {
+        (2, None) => (curr_q15.to_vec(), 4),
+        (2, Some(_)) => {
+            return Err(DecodeError::Invalid(
+                "10 ms SILK frames carry no LSF interpolation factor".into(),
+            ))
+        }
+        (4, None) => {
+            return Err(DecodeError::Invalid(
+                "20 ms SILK frames require an LSF interpolation factor".into(),
+            ))
+        }
+        (4, Some(w_q2)) => {
+            if w_q2 > 4 {
+                return Err(DecodeError::Invalid(format!(
+                    "LSF interpolation factor {w_q2} is not in 0..=4"
+                )));
+            }
+            match prev_q15 {
+                None => (curr_q15.to_vec(), 4),
+                Some(prev) => (
+                    interpolate_lsf_q15(prev, curr_q15, w_q2).expect("validated LSF inputs"),
+                    w_q2,
+                ),
+            }
+        }
+        _ => {
+            return Err(DecodeError::Invalid(format!(
+                "SILK subframe count {subframes} is not 2 or 4"
+            )))
+        }
+    };
+    Ok(SilkLsfHalves {
+        first_half_q15,
+        second_half_q15: curr_q15.to_vec(),
+        effective_w_q2,
+    })
+}
+
 /// Cross-frame normalized-LSF state for one channel
 /// (RFC 6716 §4.2.7.5.5): the most recent coded frame's
 /// stabilized vector, against which the next 20 ms frame's
@@ -1864,6 +1941,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lsf_halves_stateless_frame_semantics() {
+        // Worker PR #66 semantics on synthetic stabilized
+        // vectors (strictly increasing Q15, Table 25 gaps).
+        const PREV10: [i32; 10] = [
+            1000, 3000, 5000, 7000, 9000, 11000, 13000, 15000, 17000, 19000,
+        ];
+        const CURR10: [i32; 10] = [
+            2000, 3200, 5600, 6800, 9800, 10400, 14200, 14800, 17800, 18600,
+        ];
+        let halves = silk_lsf_halves(Some(&PREV10), &CURR10, Some(2), 4).unwrap();
+        assert_eq!(
+            halves.first_half_q15,
+            [1500, 3100, 5300, 6900, 9400, 10700, 13600, 14900, 17400, 18800]
+        );
+        assert_eq!(halves.second_half_q15, CURR10);
+        assert_eq!(halves.effective_w_q2, 2);
+        for w in 0..=4 {
+            let halves = silk_lsf_halves(None, &CURR10, Some(w), 4).unwrap();
+            assert_eq!(halves.first_half_q15, CURR10);
+            assert_eq!(halves.effective_w_q2, 4);
+        }
+        for prev in [None, Some(&PREV10[..])] {
+            let halves = silk_lsf_halves(prev, &CURR10, None, 2).unwrap();
+            assert_eq!(halves.first_half_q15, CURR10);
+            assert_eq!(halves.second_half_q15, CURR10);
+        }
+        // Invalid inputs refuse, never clamp.
+        assert!(silk_lsf_halves(Some(&PREV10), &CURR10, Some(5), 4).is_err());
+        assert!(silk_lsf_halves(None, &CURR10, Some(5), 4).is_err());
+        assert!(silk_lsf_halves(Some(&PREV10), &CURR10, None, 4).is_err());
+        assert!(silk_lsf_halves(Some(&PREV10), &CURR10, Some(2), 2).is_err());
+        assert!(silk_lsf_halves(Some(&PREV10), &CURR10, Some(2), 3).is_err());
+        let curr16: Vec<i32> = (0..16).map(|k| 1000 + k * 1900).collect();
+        assert!(silk_lsf_halves(Some(&curr16), &CURR10, Some(2), 4).is_err());
+        let mut bad = CURR10;
+        bad[3] = bad[2];
+        assert!(silk_lsf_halves(Some(&PREV10), &bad, Some(2), 4).is_err());
     }
 
     #[test]

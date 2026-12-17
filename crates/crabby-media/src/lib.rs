@@ -188,8 +188,8 @@ pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, 
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use resample::Resampler;
 pub use silk::{
-    interpolate_lsf_q15, parse_silk_frame, reconstruct_lsf_q15, silk_config, SilkConfig,
-    SilkFirstFrame, SilkFrame, SilkLsfHalves, SilkLsfState, SilkSignalType,
+    interpolate_lsf_q15, parse_silk_frame, reconstruct_lsf_q15, silk_config, silk_lsf_halves,
+    SilkConfig, SilkFirstFrame, SilkFrame, SilkLsfHalves, SilkLsfState, SilkSignalType,
 };
 pub use smart::{
     presets as smart_presets, stats_from_recent, MatchMode, Rule, RuleField, RuleOp, RuleValue,
