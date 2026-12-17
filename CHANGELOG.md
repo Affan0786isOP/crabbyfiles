@@ -19,6 +19,12 @@ version (currently 0.2.0, pre-release; packaging prep on
   Open/Find/Replace/unsaved prompt statuses in en/es/de/fr;
   long action-result statuses remain English (honest limit).
   French locale Light/Dark/Glass screenshot trio added.
+### Viewer Leap 1 finalization (2026-12-17)
+- **Image Viewer**: ICC A2B0 LUT profiles (lut8/lut16, XYZ/Lab
+  PCS) now convert to sRGB; chrome i18n en/fr/de/es
+  (`--locale`); AVIF/HEIC explicit open is a named refusal;
+  `apps/viewer/app.toml` finalized (associations, honest
+  limits, hand-written long description in crate README).
 
 ### Tasks Leap-1 finalization (2026-12-17)
 - **Task Manager i18n depth**: actions, confirmations, column

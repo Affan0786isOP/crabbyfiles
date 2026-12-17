@@ -36,9 +36,15 @@ decodes it), and QOI joins PNG/JPEG/PPM/BMP as a lossless
 export format. Embedded ICC profiles (PNG iCCP, JPEG APP2,
 WebP ICCP, TIFF 34675) are colour-managed: matrix/TRC profiles
 convert to sRGB for display (canvas, thumbnails, animation
-frames and exports agree), sRGB passes through, LUT/non-RGB
-profiles are named in Info and left unconverted; QOI-linear
-converts too. Multi-page files page through every IFD with `[` / `]`
+frames and exports agree), sRGB passes through, A2B0 LUT
+profiles (lut8/lut16, XYZ or Lab PCS) convert via matrix ->
+input tables -> trilinear CLUT -> output tables, and
+mAB/mBA/non-RGB profiles are named in Info and left
+unconverted; QOI-linear converts too. AVIF/HEIC are not
+decoded (no AV1/HEVC decoder): the gallery never lists them
+and an explicit open is a named refusal. Chrome labels are
+localized en/fr/de/es (`--locale`, `CRABBY_VIEWER_LOCALE`);
+status/panel prose remains English. Multi-page files page through every IFD with `[` / `]`
 (clamped, canvas chip + Pages row in Info, `--info` lists
 every page); thumbnails and edit sidecars stay on page 0, and
 EXIF orientation is honoured on page 0 only. BigTIFF,
@@ -71,3 +77,13 @@ details), and GPS coordinates additionally need
 rotation never writes the file. No delete/rename/edit/
 clipboard/wallpaper/pixel-read verbs — see `actions()` for
 the full catalog.
+
+## Listing long description (apps/viewer/app.toml)
+
+Crabby Viewer opens photos fast and keeps them honest: gallery
+and albums over your folders, zoom/pan/rotate, EXIF and ICC
+colour management (matrix/TRC and A2B0 LUT profiles converted
+to sRGB), animated GIF/WebP/APNG, multi-page TIFF,
+QOI/TGA/SVG, non-destructive edits with sidecar undo,
+slideshow, recents, and Light/Dark/Glass themes. Pure Rust on
+the Crabby engine — no frameworks, no webview, no telemetry.

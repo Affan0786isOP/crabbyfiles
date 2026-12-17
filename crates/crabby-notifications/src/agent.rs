@@ -12,7 +12,14 @@
 //!
 //! Library facade only, not a network service; see README.
 
-use crate::model::{Center, FocusMode, HistoryEntry, NewNotification, Notification, PostOutcome};
+use crate::model::{
+    sanitize_text, Center, FocusMode, HistoryEntry, NewNotification, Notification, PostOutcome,
+    Urgency, MAX_TITLE_CHARS,
+};
+
+/// Agent posting rate cap: at most this many accepted posts
+/// per rolling minute, however the caller is granted.
+pub const MAX_AGENT_POSTS_PER_MINUTE: usize = 10;
 use crate::schedule::FocusSchedule;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +95,7 @@ pub struct AgentApi {
     pub center: Center,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    post_times: Vec<i64>,
 }
 
 impl AgentApi {
@@ -96,6 +104,7 @@ impl AgentApi {
             center,
             permissions,
             audit: Vec::new(),
+            post_times: Vec::new(),
         }
     }
 
@@ -104,6 +113,10 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        // Bounded audit: keep the most recent 1000 entries.
+        if self.audit.len() >= 1000 {
+            self.audit.drain(..self.audit.len() - 999);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -188,14 +201,62 @@ impl AgentApi {
         })
     }
 
-    /// Post a notification as an agent (deny-by-default;
-    /// delivery still obeys per-app prefs and focus/DND).
-    pub fn post(&mut self, new: NewNotification, now: i64) -> Result<PostOutcome, String> {
-        self.gate("post", self.permissions.can_post, "post", false, false, now)?;
-        let title = new.title.clone();
-        let outcome = crate::post::post_coalescing(&mut self.center, new, now)?;
-        self.log(now, "post", title, true, "dismiss the posted id");
-        Ok(outcome)
+    /// Post a notification as an agent (deny-by-default,
+    /// confirmation required, rate-capped). Attribution is
+    /// forced to the agent itself — a caller may not impersonate
+    /// another app (e.g. a fake security alert) — urgency is
+    /// capped below Critical so agents cannot bypass DND, and
+    /// actions/replacement of other items are stripped.
+    pub fn post(
+        &mut self,
+        mut new: NewNotification,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<PostOutcome, String> {
+        self.gate(
+            "post",
+            self.permissions.can_post,
+            "post",
+            true,
+            confirmed,
+            now,
+        )?;
+        self.post_times.retain(|t| now - *t < 60 && *t <= now);
+        if self.post_times.len() >= MAX_AGENT_POSTS_PER_MINUTE {
+            self.log(
+                now,
+                "post",
+                "refused: rate limit".into(),
+                false,
+                "no state changed",
+            );
+            return Err("rate limit: too many agent posts in the last minute".into());
+        }
+        new.app_id = "crabby-agent".into();
+        new.app_name = "Crabby Agent".into();
+        if new.urgency == Urgency::Critical {
+            new.urgency = Urgency::Normal;
+        }
+        new.actions.clear();
+        new.replaces_id = None;
+        let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
+        match crate::post::post_coalescing(&mut self.center, new, now) {
+            Ok(outcome) => {
+                self.post_times.push(now);
+                self.log(now, "post", title, true, "dismiss the posted id");
+                Ok(outcome)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "post",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
     }
 
     /// Health probe: counts + focus only, no bodies. Still
@@ -481,9 +542,9 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "post",
-                description: "Post a notification (delivery obeys per-app prefs and focus/DND)",
+                description: "Post a notification as Crabby Agent (confirmation required, rate-capped, never critical; delivery obeys per-app prefs and focus/DND)",
                 allowed: p.can_post,
-                requires_confirmation: false,
+                requires_confirmation: p.require_confirmation,
                 reason: reason(p.can_post, "post"),
             },
             ActionInfo {
@@ -686,5 +747,42 @@ mod tests {
         api.set_app_permission("crabby-mail", "Crabby Mail", "banners", false, true, NOW)
             .unwrap();
         assert!(!api.center.permission("crabby-mail").unwrap().banners);
+    }
+    #[test]
+    fn agent_post_forces_attribution_confirmation_and_rate_cap() {
+        let perms = AgentPermissions {
+            can_post: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(Center::default(), perms);
+        let fake = || {
+            NewNotification::new("crabby-security", "Crabby Security", "Sign-in alert", "act")
+                .urgency(Urgency::Critical)
+                .action("open", "Open")
+        };
+        // Unconfirmed refused; confirmed lands as Crabby Agent,
+        // never critical, no actions.
+        assert!(api.post(fake(), false, NOW).is_err());
+        let out = api.post(fake(), true, NOW).unwrap();
+        let item = api.center.get(out.id.unwrap()).unwrap().clone();
+        assert_eq!(item.app_id, "crabby-agent");
+        assert_eq!(item.app_name, "Crabby Agent");
+        assert_eq!(item.urgency, Urgency::Normal);
+        assert!(item.actions.is_empty());
+        // Rate cap: 10 accepted/minute.
+        for i in 0..(MAX_AGENT_POSTS_PER_MINUTE - 1) {
+            api.post(
+                NewNotification::new("x", "y", format!("n{i}"), ""),
+                true,
+                NOW + 1,
+            )
+            .unwrap();
+        }
+        assert!(api
+            .post(NewNotification::new("x", "y", "spam", ""), true, NOW + 2)
+            .is_err());
+        assert!(api.audit().iter().any(|a| !a.ok));
+        // Health is read-gated.
+        assert!(api.health(NOW).is_err());
     }
 }

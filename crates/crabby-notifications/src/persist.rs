@@ -8,9 +8,14 @@
 use std::path::Path;
 
 use crate::model::{
-    AppPermission, Center, CloseReason, FocusMode, HistoryEntry, Notification, NotificationAction,
-    QuietHours, Source, Urgency,
+    sanitize_text, AppPermission, Center, CloseReason, FocusMode, HistoryEntry, Notification,
+    NotificationAction, QuietHours, Source, Urgency, DEFAULT_MAX_HISTORY, DEFAULT_MAX_ITEMS,
+    MAX_ACTIONS, MAX_BODY_CHARS, MAX_TITLE_CHARS,
 };
+
+/// Hard cap on the shared store file; a hostile/corrupt store
+/// must not be slurped unbounded into every poster/GUI.
+pub const MAX_STORE_BYTES: u64 = 4 * 1024 * 1024;
 use crate::schedule::{days_tag, parse_days, FocusSchedule, ScheduleSet};
 
 const HEADER: &str = "crabby-notifications 1";
@@ -180,8 +185,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
             Some("focus") if f.len() >= 5 => {
                 focus = FocusMode::parse(f[1]).unwrap_or(FocusMode::Off);
                 quiet = QuietHours {
-                    start_min: f[2].parse().unwrap_or(22 * 60),
-                    end_min: f[3].parse().unwrap_or(7 * 60),
+                    start_min: f[2].parse::<u16>().unwrap_or(22 * 60) % 1440,
+                    end_min: f[3].parse::<u16>().unwrap_or(7 * 60) % 1440,
                     enabled: f[4] == "1",
                 };
             }
@@ -203,35 +208,48 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     let _ = schedules.add(schedule);
                 }
             }
-            Some("app") if f.len() >= 7 => permissions.push(AppPermission {
-                app_id: unesc(f[1]),
-                app_name: unesc(f[2]),
-                allowed: f[3] == "1",
-                banners: f[4] == "1",
-                allow_in_focus: f[5] == "1",
-                keep_history: f[6] == "1",
-            }),
-            Some("item") if f.len() >= 15 => {
+            Some("app") if f.len() >= 7 && permissions.len() < 512 => {
+                permissions.push(AppPermission {
+                    app_id: sanitize_text(&unesc(f[1]), 128, false),
+                    app_name: sanitize_text(&unesc(f[2]), 60, false),
+                    allowed: f[3] == "1",
+                    banners: f[4] == "1",
+                    allow_in_focus: f[5] == "1",
+                    keep_history: f[6] == "1",
+                })
+            }
+            Some("item") if f.len() >= 15 && items.len() < DEFAULT_MAX_ITEMS => {
                 let actions = if f[9].is_empty() {
                     Vec::new()
                 } else {
                     f[9].split(',')
                         .filter_map(|pair| {
                             let (id, label) = pair.split_once('=')?;
-                            Some(NotificationAction::new(unesc(id), unesc(label)))
+                            Some(NotificationAction::new(
+                                sanitize_text(&unesc(id), 64, false),
+                                sanitize_text(&unesc(label), 40, false),
+                            ))
                         })
+                        .take(MAX_ACTIONS)
                         .collect()
                 };
                 if let Ok(id) = f[1].parse::<u64>() {
+                    if id >= (1 << 63) || items.iter().any(|n: &Notification| n.id == id) {
+                        continue;
+                    }
                     items.push(Notification {
                         id,
-                        app_id: unesc(f[2]),
-                        app_name: unesc(f[3]),
-                        title: unesc(f[4]),
-                        body: unesc(f[5]),
+                        app_id: sanitize_text(&unesc(f[2]), 128, false),
+                        app_name: sanitize_text(&unesc(f[3]), 60, false),
+                        title: sanitize_text(&unesc(f[4]), MAX_TITLE_CHARS, false),
+                        body: sanitize_text(&unesc(f[5]), MAX_BODY_CHARS, true),
                         urgency: Urgency::from_dbus_byte(f[6].parse().unwrap_or(1)),
-                        category: parse_opt(f[7]),
-                        group_key: parse_opt(f[8]),
+                        category: parse_opt(f[7])
+                            .map(|v| sanitize_text(&v, 128, false))
+                            .filter(|v| !v.is_empty()),
+                        group_key: parse_opt(f[8])
+                            .map(|v| sanitize_text(&v, 128, false))
+                            .filter(|v| !v.is_empty()),
                         actions,
                         created_unix: f[10].parse().unwrap_or(0),
                         expires_unix: f[11].parse().ok(),
@@ -241,14 +259,14 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     });
                 }
             }
-            Some("hist") if f.len() >= 11 => {
+            Some("hist") if f.len() >= 11 && history.len() < DEFAULT_MAX_HISTORY => {
                 if let Ok(id) = f[1].parse::<u64>() {
                     history.push(HistoryEntry {
                         id,
-                        app_id: unesc(f[2]),
-                        app_name: unesc(f[3]),
-                        title: unesc(f[4]),
-                        body: unesc(f[5]),
+                        app_id: sanitize_text(&unesc(f[2]), 128, false),
+                        app_name: sanitize_text(&unesc(f[3]), 60, false),
+                        title: sanitize_text(&unesc(f[4]), MAX_TITLE_CHARS, false),
+                        body: sanitize_text(&unesc(f[5]), MAX_BODY_CHARS, true),
                         urgency: Urgency::from_dbus_byte(f[6].parse().unwrap_or(1)),
                         created_unix: f[7].parse().unwrap_or(0),
                         closed_unix: f[8].parse().unwrap_or(0),
@@ -267,14 +285,75 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
 }
 
 pub fn save(center: &Center, path: &Path) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serialize(center)).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))
+    use std::io::Write;
+    // Unique create_new temp (0600 on Unix) so a pre-planted
+    // symlink at a predictable .tmp path cannot redirect the
+    // write; rename replaces the store path itself.
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "notifications".into());
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut last_err = String::new();
+    for attempt in 0..16u32 {
+        let tmp_name = format!(".{stem}.tmp-{}-{nonce}-{attempt}", std::process::id());
+        let tmp = parent
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| tmp_name.into());
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let write = file
+                    .write_all(serialize(center).as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(e) = write {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("write {}: {e}", tmp.display()));
+                }
+                std::fs::rename(&tmp, path)
+                    .map_err(|e| format!("rename to {}: {e}", path.display()))?;
+                #[cfg(unix)]
+                if let Some(dir) = parent {
+                    if let Ok(d) = std::fs::File::open(dir) {
+                        let _ = d.sync_all();
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+                continue;
+            }
+            Err(e) => return Err(format!("write {}: {e}", tmp.display())),
+        }
+    }
+    Err(format!("could not create temp store file: {last_err}"))
 }
 
 pub fn load(path: &Path) -> Result<Center, String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut text = String::new();
+    file.take(MAX_STORE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "store {} exceeds {MAX_STORE_BYTES} byte cap",
+            path.display()
+        ));
+    }
     deserialize(&text)
 }
 
@@ -348,7 +427,8 @@ mod tests {
         )
         .unwrap();
         let back = deserialize(&serialize(&c)).unwrap();
-        assert_eq!(back.items()[0].title, "a\tb");
+        // Titles are single-line: tab sanitised to a space.
+        assert_eq!(back.items()[0].title, "a b");
         assert_eq!(back.items()[0].body, "line1\nline2 \\ end");
     }
 
@@ -359,5 +439,40 @@ mod tests {
         let c = deserialize(&text).unwrap();
         assert_eq!(c.focus, FocusMode::DoNotDisturb);
         assert!(c.items().is_empty());
+    }
+    #[test]
+    fn load_caps_counts_and_text_and_save_is_0600() {
+        let mut text = format!("{HEADER}\n");
+        for i in 0..(DEFAULT_MAX_ITEMS + 50) {
+            text.push_str(&format!(
+                "item\t{}\tapp\tApp\t{}\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n",
+                i + 1,
+                "t".repeat(500)
+            ));
+        }
+        let c = deserialize(&text).unwrap();
+        assert_eq!(c.items().len(), DEFAULT_MAX_ITEMS);
+        assert!(c.items()[0].title.chars().count() <= MAX_TITLE_CHARS);
+
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notify-persist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        // Pre-planted predictable temp symlink must not be followed.
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, "keep").unwrap();
+            let _ = std::os::unix::fs::symlink(&victim, store.with_extension("tmp"));
+            save(&c, &store).unwrap();
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&store).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        #[cfg(not(unix))]
+        save(&c, &store).unwrap();
+        assert_eq!(load(&store).unwrap().items().len(), DEFAULT_MAX_ITEMS);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

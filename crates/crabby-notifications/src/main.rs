@@ -74,6 +74,7 @@ impl App {
     ) -> Self {
         let mut center = Center::default();
         let mut status: String;
+        let mut store_path = store_path;
         if demo {
             seed_demo(&mut center, DEMO_NOW_UNIX);
             status =
@@ -83,6 +84,12 @@ impl App {
                 Ok(loaded) => {
                     center = loaded;
                     status = format!("Loaded from {}.", path.display());
+                }
+                Err(e) if path.exists() => {
+                    // Never clobber a corrupt/oversized store:
+                    // run session-only until it is repaired.
+                    status = format!("Store unreadable ({e}); not overwriting it.");
+                    store_path = None;
                 }
                 Err(_) => {
                     status = "No store yet; notifications you receive will be saved.".into();
@@ -2112,7 +2119,14 @@ fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
         }
     });
     let store = store.unwrap_or_else(crabby_notifications::default_store_path);
-    let center = crabby_notifications::load(&store).unwrap_or_default();
+    let center = match crabby_notifications::load(&store) {
+        Ok(center) => center,
+        Err(e) if store.exists() => {
+            eprintln!("crabby-notifications: refusing to overwrite unreadable store: {e}");
+            return 1;
+        }
+        Err(_) => Center::default(),
+    };
     let mut server = crabby_notifications::NotificationServer::new(center);
     let save_store = |server: &crabby_notifications::NotificationServer| {
         if let Some(parent) = store.parent() {
@@ -2272,7 +2286,14 @@ fn main() {
         }
     }
     if args.dump_a11y {
-        let center = crabby_notifications::load(&shared_store).unwrap_or_default();
+        let center = match crabby_notifications::load(&shared_store) {
+            Ok(center) => center,
+            Err(e) if shared_store.exists() => {
+                eprintln!("crabby-notifications: {e}");
+                std::process::exit(1);
+            }
+            Err(_) => Center::default(),
+        };
         for line in crabby_notifications::inbox_lines(
             &center,
             crabby_notifications::now_unix(),
@@ -2295,12 +2316,12 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_NOTIFICATIONS_RENDER").ok());
     let demo = args.demo || render.is_some();
+    // GUI shares the default store with --post/--serve-dbus
+    // unless demo/render (seeded, never persisted).
     let store = if demo {
         None
     } else {
-        args.store
-            .clone()
-            .or_else(|| std::env::var_os("CRABBY_NOTIFICATIONS_STORE").map(PathBuf::from))
+        Some(shared_store.clone())
     };
     let mut app = App::new(kind, demo, store, args.focus);
     if let Some(locale) = args.locale {
