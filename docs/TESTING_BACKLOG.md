@@ -110,6 +110,12 @@ app, the testing still owed before the app can be called done.
 ### Office (chief)
 
 - [ ] Standard end gate for the completed app
+- [ ] Whole-app run (2026-12-17) owed: real screen-reader pass
+      over the new SuiteA11y semantics/focus/AT commands;
+      presenter view on real hardware/second display;
+      .crabworkbook reopen after real multi-tab import;
+      agent facade host integration (capability grant UX);
+      es/de/fr chrome review by native speakers
 - [ ] DOCX/XLSX/ODT/ODP round-trip against LibreOffice and
       Microsoft-produced files (open Crabby-written files in
       LibreOffice; open theirs in Crabby)
@@ -277,7 +283,7 @@ app, the testing still owed before the app can be called done.
 - [x] Standard end gate for the completed app (whole-app run:
       fmt clean, 65 lib + 14 bin tests, insights Light/Dark/
       Glass recaptured and visually verified, gallery exact
-      1696 after merging main; affected crabby-search 28 +
+      1702 after merging main; affected crabby-search 28 +
       crabby-agent 68 tests)
 - [ ] Real OS clipboard interop (Windows/macOS/Linux formats,
       images, files) copy in Crabby, paste in other apps and
