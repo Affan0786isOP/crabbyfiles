@@ -1,0 +1,30 @@
+{
+  "generated_from": "apps/tasks/app.toml",
+  "name": "Crabby Tasks",
+  "slug": "tasks",
+  "tier": 2,
+  "pitch": "CPU, memory and process management in one small pure-Rust task manager.",
+  "category": "system-monitor",
+  "accent": "#64748B",
+  "icon_master": "assets/icons/suite/crabby-task-manager.svg",
+  "path": "/apps/tasks",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/task-manager",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-tasks",
+  "honest_limits": [
+    "Crate/package id is crabby-task-manager today; crabby-tasks is the target id.",
+    "Not yet released as a standalone download.",
+    "Windows sampler/startup implemented and compile-checked with synthetic-buffer parser tests; not yet verified on real Windows hardware. Registry Run keys and StartupApproved are not read; .lnk targets are not resolved.",
+    "macOS sampler/startup compile-checked only; not yet verified on a real Mac.",
+    "UI labels, actions, confirmations, headers and search prompts are translated En/Fr/De/Es; longer status sentences and OS error text remain English."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Tasks shows live CPU, memory, swap, network and disk activity with per-process search, sorting, tree view, details and CSV/JSON export. End, force-kill, suspend/resume and priority changes are confirmation-gated and refuse PID 1, itself and its ancestors. The Startup tab lists login autostart apps per platform and toggles only the user's own entries. Pure Rust on the Crabby UI engine, no frameworks."
+}

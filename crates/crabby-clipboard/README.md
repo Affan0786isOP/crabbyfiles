@@ -28,13 +28,18 @@ supports words (AND, Unicode case-insensitive),
 `"quoted phrases"`, `-exclude`, `kind:url` (also
 `kind:color`), `source:manual` and `#pin`; the GUI's
 ranked search adds fuzzy subsequence matching. Ctrl+F search,
-Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
+Up/Down select, Enter copy, Ctrl+P pin, Ctrl+T /
+Ctrl+Shift+T cycle transforms, Ctrl+U apply, Delete
+removes. Revealing a sensitive entry auto-hides after
+30 seconds.
 The detail pane previews the selected transform (case and
 line operations, extraction, JSON pretty-print/minify,
 Base64/hex/URL encode-decode, and more; or its refusal for
 sensitive entries) before Apply adds a new entry; Insights
-shows the kind breakdown, most-copied entries and retention
-with a prune-now action. Headless screenshot states:
+shows the kind breakdown, most-copied entries, storage
+(store path or memory-only, unpinned byte-budget use) and
+retention, with prune-now and a two-step-confirm clear-all
+(pinned included). Headless screenshot states:
 `CRABBY_CLIPBOARD_RENDER_STATE=empty|code-filter|url-detail`
 (plus the earlier insights/search/sensitive/pinned/watch/
 revealed/a11y-focus/no-matches/manual-entry/color-detail/
@@ -45,7 +50,10 @@ transform-preview states).
 - Entries that look like secrets (known token prefixes,
   JWTs, private keys, Luhn-valid card numbers and SSNs
   embedded in text, embedded-password URLs, high-entropy
-  tokens, `api_key = ...` shapes) are masked in lists,
+  tokens, `api_key = ...` shapes including env-style
+  `DB_PASSWORD=...` / `oauth_client_secret=...`,
+  `X-Api-Key:` / `Authorization:` headers, and long
+  pure-alpha bearer tokens) are masked in lists,
   excluded from search content matching, and **never
   written to the store file**. Reveal is explicit per entry.
   Sensitivity is re-detected from the text wherever the
@@ -81,7 +89,11 @@ transform-preview states).
   than trusted from the stored flag, search cannot probe
   secret contents, and agents cannot add sensitive-looking
   text at all (so `add` cannot plant a secret or confirm
-  one is already present via dedupe). The only reveal is
+  one is already present via dedupe, including a
+  hand-built flagged entry whose text evades detection).
+  Agent `list` uses the full search grammar; `pin`,
+  confirmation-gated `clear_sensitive`, and content-free
+  `stats` complete the facade. The only reveal is
   an audited `get` with the sensitive permission. Masked
   views still expose metadata: kind, pinned state,
   creation time, and character count. Audit details never
@@ -141,14 +153,23 @@ transform-preview states).
   padding/alphabet validation, quoting, Markdown link,
   line-ending normalisation). Sensitive entries are refused,
   re-detected from the text rather than trusting the stored
-  flag; input/output caps bound expansion. Results are added
+  flag; input/output caps bound expansion and are enforced
+  during generation (deep JSON pretty-printing cannot
+  allocate past the cap before refusing). Results are added
   as new entries, the original is never destroyed.
-- `agent` — semantic facade: masked list/search with
-  re-detected sensitivity, audited sensitive reads,
-  sensitive-add refusal, add/delete/clear behind
-  permissions + confirmation, bounded audit with
-  dedupe/eviction/sensitive-delete notes.
+- `agent` — semantic facade: masked list/search (full
+  search grammar) with re-detected sensitivity, audited
+  sensitive reads, sensitive-add refusal,
+  add/pin/delete/clear/clear-sensitive behind permissions
+  (+ confirmation for destructive actions), content-free
+  stats, bounded audit with dedupe/eviction notes.
 - `png` — dependency-free PNG writer for screenshot QA.
+
+- No localisation yet: the suite has no i18n framework to
+  plug into, so UI strings are English (kind labels, status
+  lines, accessible names). Store tokens are stable and
+  never localised. This is a shared-platform gap, not a
+  Clipboard-only one.
 
 ## Tests
 

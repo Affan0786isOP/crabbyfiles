@@ -230,13 +230,22 @@ external dependencies, no telemetry):
   paragraph/slide, replace-all, notes), deny-by-default
   read-only until the host grants write, bounded text, every
   attempt audited in-memory, and deliberately no file,
-  network or shell action.
+  network or shell action. Registered on the crabby-agent bus
+  as 11 `office.*` verbs (catalog 392 after Store union) over in-process models
+  (demo documents in `register_suite`); writes are
+  confirmation-gated and not undoable through the bus. Live
+  host-state wiring (the running window's documents) and the
+  capability-grant UX are still owed.
 - **i18n** (`src/i18n.rs`): chrome message catalog in
   English/Spanish/German/French with English fallback
-  (`CRABBY_OFFICE_LOCALE`, else `LANG`); wired strings are
-  the app subtitles, demo/new status and presenter status.
-  Most ribbon/status text is still English-only, and document
-  content is never translated.
+  (`CRABBY_OFFICE_LOCALE`, else `LC_ALL`, else `LANG`); wired strings are
+  the app subtitles, demo/new status, presenter status,
+  ribbon tabs/groups/buttons/badges (69 chrome labels,
+  incl. a11y semantic labels) and the Open/Find/Replace/
+  unsaved-changes prompt and result statuses (Leap-1).
+  Long action-result statuses (save/export/sort/merge
+  details) are still English-only, and document content is
+  never translated.
 
 What does **not** exist — no compatibility is claimed:
 
