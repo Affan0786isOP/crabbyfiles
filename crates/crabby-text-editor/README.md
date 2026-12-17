@@ -25,12 +25,25 @@ cargo run -p crabby-text-editor -- [FILE...]
 - Themes cycle Light → Dark → Glass (`Theme` button,
   `CRABBY_EDIT_THEME=light|dark|glass`).
 - **Multi-cursor** (`src/multicursor.rs`): Ctrl+Shift+D adds the
-  next occurrence of the selection/word, Ctrl+Shift+L selects all
-  occurrences, Ctrl+Alt+Up/Down adds a cursor above/below,
-  Alt+click adds a caret, Esc collapses. Typing, Enter,
-  Backspace/Delete and Left/Right apply at every cursor as one
-  undo step; extra selections/carets are painted and the status
-  bar shows the cursor count.
+  next occurrence of the selection/word (wrapping; occurrences
+  overlapping an existing selection are skipped), Ctrl+Shift+L
+  selects all occurrences (adjacent occurrences stay separate
+  selections), Ctrl+Alt+Up/Down adds a cursor above/below (a
+  single-line selection spawns one over the same columns),
+  Alt+click adds a caret (on a selection edge it merges into
+  that selection), Esc collapses to the primary selection.
+  Typing, Enter, Backspace/Delete and Left/Right/Up/Down apply
+  at every cursor as one undo step — typed characters coalesce
+  like single-cursor typing, vertical movement keeps per-cursor
+  goal columns and steps over collapsed folds, and the primary
+  cursor keeps its identity across edits. Extra
+  selections/carets are painted and the status bar shows the
+  cursor count. Limits: occurrence search is single-line only
+  (a multi-line selection is refused, not mangled), movement is
+  char-wise rather than grapheme-cluster-wise, Enter inserts a
+  bare newline at each cursor without copying indent, and
+  primary-only jumps (Home/End, word move, PageUp/Down, Ctrl+A)
+  drop the extra cursors instead of editing at stale offsets.
 - **Code folding** (`src/folding.rs`): bracket blocks (`{}`,
   `[]`, `()`; strings/comments skipped, mismatched closers
   recover), Python/YAML/plain-text indentation, Markdown
