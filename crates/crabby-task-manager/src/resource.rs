@@ -1,15 +1,18 @@
 //! Resource Monitor model: network / disk I/O / pressure sampling
-//! from `/proc` (Linux), fixed-capacity history ring buffers, rate
-//! deltas, and sortable/filterable rows. Pure std, read-only: this
-//! module never writes to `/proc` or signals anything.
+//! (Linux `/proc`, Windows IP Helper + disk performance counters
+//! via `platform::system_io`), fixed-capacity history ring
+//! buffers, rate deltas, and sortable/filterable rows. Read-only:
+//! this module never writes to `/proc` or signals anything.
 //!
 //! Honesty rule: a rate is `Option<f64>` end to end. `None` means
 //! "not measured" — first sample for a device, a counter reset, an
 //! unusable interval, or no counter source on this platform — and
 //! the UI renders it as an explicit unavailable/sampling state,
-//! never as `0 B/s`. A measured idle device is `Some(0.0)`. Off
-//! Linux (or when a `/proc` file is unreadable) the snapshot says
-//! which, per source, so one missing source cannot zero the other.
+//! never as `0 B/s`. A measured idle device is `Some(0.0)`. When
+//! a source cannot be read (unreadable `/proc` file, a Windows
+//! API failure, no sampler on this platform yet) the snapshot
+//! says which, per source and with the reason, so one missing
+//! source cannot zero the other.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -82,6 +85,10 @@ impl Default for RingBuffer {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetDev {
     pub name: String,
+    /// Loopback interface (Linux `lo`, Windows
+    /// `IF_TYPE_SOFTWARE_LOOPBACK`): listed as a row, excluded
+    /// from headline totals.
+    pub loopback: bool,
     pub rx_bytes: u64,
     pub rx_packets: u64,
     pub rx_errors: u64,
@@ -93,7 +100,7 @@ pub struct NetDev {
 }
 impl NetDev {
     pub fn is_loopback(&self) -> bool {
-        self.name == "lo"
+        self.loopback || self.name == "lo"
     }
 }
 
@@ -131,6 +138,7 @@ pub fn parse_net_dev(text: &str) -> Vec<NetDev> {
         }
         out.push(NetDev {
             name: name.to_string(),
+            loopback: name == "lo",
             rx_bytes: f[0],
             rx_packets: f[1],
             rx_errors: f[2],
@@ -149,6 +157,10 @@ pub fn parse_net_dev(text: &str) -> Vec<NetDev> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiskStat {
     pub name: String,
+    /// Whole physical device (not a partition / virtual layer):
+    /// the rows headline totals sum. Set by the sampler (Linux
+    /// name classification, Windows `PhysicalDriveN`).
+    pub whole_disk: bool,
     pub reads: u64,
     pub sectors_read: u64,
     pub read_ms: u64,
@@ -156,20 +168,31 @@ pub struct DiskStat {
     pub sectors_written: u64,
     pub write_ms: u64,
     pub io_in_progress: u64,
+    /// Cumulative busy milliseconds. Linux: time with I/O in
+    /// flight (`io_ms`). Windows: read + write service time,
+    /// the basis of "% Disk Time" (can exceed wall time under
+    /// queued parallelism; the percent is capped at 100).
     pub io_ms: u64,
+    /// Exact cumulative byte totals when the source reports
+    /// bytes directly (Windows `DISK_PERFORMANCE`); `None` on
+    /// Linux, where bytes derive from 512-byte sectors.
+    pub read_bytes_total: Option<u64>,
+    pub write_bytes_total: Option<u64>,
 }
 impl DiskStat {
     pub fn read_bytes(&self) -> u64 {
-        self.sectors_read.saturating_mul(512)
+        self.read_bytes_total
+            .unwrap_or_else(|| self.sectors_read.saturating_mul(512))
     }
     pub fn write_bytes(&self) -> u64 {
-        self.sectors_written.saturating_mul(512)
+        self.write_bytes_total
+            .unwrap_or_else(|| self.sectors_written.saturating_mul(512))
     }
     /// Whole disks only (not partitions / loop / ram / device-mapper
     /// / RAID): the rows a Resource Monitor disk graph should sum to
     /// avoid double counting the same bytes at two layers.
     pub fn is_whole_disk(&self) -> bool {
-        is_whole_disk_name(&self.name)
+        self.whole_disk || is_whole_disk_name(&self.name)
     }
 }
 
@@ -251,6 +274,7 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskStat> {
         }
         out.push(DiskStat {
             name: f[2].to_string(),
+            whole_disk: is_whole_disk_name(f[2]),
             reads: c[0],
             sectors_read: c[2],
             read_ms: c[3],
@@ -259,6 +283,8 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskStat> {
             write_ms: c[7],
             io_in_progress: c[8],
             io_ms: c[9],
+            read_bytes_total: None,
+            write_bytes_total: None,
         });
     }
     out
@@ -335,10 +361,12 @@ pub fn parse_proc_io(text: &str) -> ProcIo {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CounterSource {
     Available,
-    /// No sampler exists for this platform yet (Windows/macOS).
+    /// No sampler exists for this platform yet (macOS and others;
+    /// Linux and Windows have one).
     UnsupportedPlatform,
     /// The platform could report counters, but none were readable
-    /// (missing/unreadable file, or no parseable rows).
+    /// (missing/unreadable file, no parseable rows, or a Windows
+    /// API failure). The snapshot's reason fields say why.
     #[default]
     Unreadable,
 }
@@ -366,6 +394,12 @@ pub struct ResourceSnapshot {
     pub disks: Vec<DiskStat>,
     pub net_source: CounterSource,
     pub disk_source: CounterSource,
+    /// Why the network source is unavailable, when it is
+    /// (unreadable file / API error). Shown to the user instead
+    /// of a bare "unavailable".
+    pub net_reason: Option<String>,
+    /// Same, for the disk source.
+    pub disk_reason: Option<String>,
     /// `None` = PSI file absent/unreadable/garbled, not 0% stall.
     pub cpu_pressure: Option<Pressure>,
     pub mem_pressure: Option<Pressure>,
@@ -377,21 +411,32 @@ pub struct ResourceSnapshot {
 pub fn sample_resources() -> ResourceSnapshot {
     #[cfg(target_os = "linux")]
     {
-        fn read_rows<T>(path: &str, parse: fn(&str) -> Vec<T>) -> (Vec<T>, CounterSource) {
+        fn read_rows<T>(
+            path: &str,
+            parse: fn(&str) -> Vec<T>,
+        ) -> (Vec<T>, CounterSource, Option<String>) {
             match std::fs::read_to_string(path) {
                 Ok(text) => {
                     let rows = parse(&text);
                     if rows.is_empty() {
-                        (rows, CounterSource::Unreadable)
+                        (
+                            rows,
+                            CounterSource::Unreadable,
+                            Some(format!("no parseable rows in {path}")),
+                        )
                     } else {
-                        (rows, CounterSource::Available)
+                        (rows, CounterSource::Available, None)
                     }
                 }
-                Err(_) => (Vec::new(), CounterSource::Unreadable),
+                Err(e) => (
+                    Vec::new(),
+                    CounterSource::Unreadable,
+                    Some(format!("{path}: {e}")),
+                ),
             }
         }
-        let (net, net_source) = read_rows("/proc/net/dev", parse_net_dev);
-        let (disks, disk_source) = read_rows("/proc/diskstats", parse_diskstats);
+        let (net, net_source, net_reason) = read_rows("/proc/net/dev", parse_net_dev);
+        let (disks, disk_source, disk_reason) = read_rows("/proc/diskstats", parse_diskstats);
         let psi = |n: &str| {
             std::fs::read_to_string(format!("/proc/pressure/{n}"))
                 .ok()
@@ -403,18 +448,111 @@ pub fn sample_resources() -> ResourceSnapshot {
             disks,
             net_source,
             disk_source,
+            net_reason,
+            disk_reason,
             cpu_pressure: psi("cpu"),
             mem_pressure: psi("memory"),
             io_pressure: psi("io"),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
+        windows_resource_snapshot(
+            platform::system_io::sample_windows_network(),
+            platform::system_io::sample_windows_disks(),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        // macOS and others: no counter sampler yet (network would
+        // need getifaddrs/NET_RT_IFLIST2, disk IOKit block-storage
+        // statistics). Say so per source; invent nothing.
         ResourceSnapshot {
             net_source: CounterSource::UnsupportedPlatform,
             disk_source: CounterSource::UnsupportedPlatform,
             ..Default::default()
         }
+    }
+}
+
+/// Convert Windows counter samples into the cross-platform
+/// model. Pure and compiled everywhere, so the mapping is
+/// unit-tested on Linux with synthetic samples; only filling
+/// the samples needs Windows (`platform::system_io`). Each
+/// source converts independently: a `GetIfTable2` failure does
+/// not zero the disks and vice versa, and an empty-but-OK
+/// sample (no connected interfaces, no physical drives) is
+/// unavailable with that reason, never an "available" source
+/// with no rows. Windows has no PSI, so pressure stays `None`.
+pub fn windows_resource_snapshot(
+    net: Result<Vec<platform::system_io::WindowsNetInterface>, String>,
+    disks: Result<Vec<platform::system_io::WindowsDiskCounters>, String>,
+) -> ResourceSnapshot {
+    let (net, net_source, net_reason) = match net {
+        Ok(rows) if !rows.is_empty() => (
+            rows.into_iter()
+                .map(|i| NetDev {
+                    name: i.name,
+                    loopback: i.loopback,
+                    rx_bytes: i.rx_bytes,
+                    rx_packets: i.rx_packets,
+                    rx_errors: i.rx_errors,
+                    rx_drops: i.rx_drops,
+                    tx_bytes: i.tx_bytes,
+                    tx_packets: i.tx_packets,
+                    tx_errors: i.tx_errors,
+                    tx_drops: i.tx_drops,
+                })
+                .collect(),
+            CounterSource::Available,
+            None,
+        ),
+        Ok(_) => (
+            Vec::new(),
+            CounterSource::Unreadable,
+            Some("GetIfTable2 reported no connected interfaces".to_string()),
+        ),
+        Err(e) => (Vec::new(), CounterSource::Unreadable, Some(e)),
+    };
+    let (disks, disk_source, disk_reason) = match disks {
+        Ok(rows) if !rows.is_empty() => (
+            rows.into_iter()
+                .map(|d| DiskStat {
+                    name: d.name.clone(),
+                    whole_disk: true,
+                    reads: d.read_count,
+                    // Floor sectors for sector-based consumers;
+                    // read_bytes() prefers the exact totals.
+                    sectors_read: d.read_bytes / 512,
+                    read_ms: d.read_ms(),
+                    writes: d.write_count,
+                    sectors_written: d.write_bytes / 512,
+                    write_ms: d.write_ms(),
+                    io_in_progress: d.queue_depth,
+                    io_ms: d.busy_ms(),
+                    read_bytes_total: Some(d.read_bytes),
+                    write_bytes_total: Some(d.write_bytes),
+                })
+                .collect(),
+            CounterSource::Available,
+            None,
+        ),
+        Ok(_) => (
+            Vec::new(),
+            CounterSource::Unreadable,
+            Some("no physical drives reported counters".to_string()),
+        ),
+        Err(e) => (Vec::new(), CounterSource::Unreadable, Some(e)),
+    };
+    ResourceSnapshot {
+        available: net_source.is_available() || disk_source.is_available(),
+        net,
+        disks,
+        net_source,
+        disk_source,
+        net_reason,
+        disk_reason,
+        ..Default::default()
     }
 }
 
@@ -425,6 +563,7 @@ pub fn sample_resources() -> ResourceSnapshot {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetRate {
     pub name: String,
+    pub loopback: bool,
     pub rx_bps: Option<f64>,
     pub tx_bps: Option<f64>,
     pub rx_bytes: u64,
@@ -436,6 +575,7 @@ pub struct NetRate {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DiskRate {
     pub name: String,
+    pub whole_disk: bool,
     pub read_bps: Option<f64>,
     pub write_bps: Option<f64>,
     pub reads_per_sec: Option<f64>,
@@ -481,6 +621,9 @@ pub struct ResourceTracker {
     pub cpu_pressure_history: RingBuffer,
     pub net_source: CounterSource,
     pub disk_source: CounterSource,
+    /// Unavailable reasons from the latest snapshot, for display.
+    pub net_reason: Option<String>,
+    pub disk_reason: Option<String>,
     pub available: bool,
 }
 impl Default for ResourceTracker {
@@ -497,6 +640,8 @@ impl Default for ResourceTracker {
             cpu_pressure_history: RingBuffer::new(60),
             net_source: CounterSource::Unreadable,
             disk_source: CounterSource::Unreadable,
+            net_reason: None,
+            disk_reason: None,
             available: false,
         }
     }
@@ -519,6 +664,16 @@ impl ResourceTracker {
         } else {
             CounterSource::Available
         };
+        self.net_reason = if self.net_source.is_available() {
+            None
+        } else {
+            snap.net_reason.clone()
+        };
+        self.disk_reason = if self.disk_source.is_available() {
+            None
+        } else {
+            snap.disk_reason.clone()
+        };
         self.available = self.net_source.is_available() || self.disk_source.is_available();
         self.net_rates = snap
             .net
@@ -527,6 +682,7 @@ impl ResourceTracker {
                 let p = self.prev_net.get(&n.name);
                 NetRate {
                     name: n.name.clone(),
+                    loopback: n.is_loopback(),
                     rx_bps: p.and_then(|p| rate(n.rx_bytes, p.rx_bytes, dt)),
                     tx_bps: p.and_then(|p| rate(n.tx_bytes, p.tx_bytes, dt)),
                     rx_bytes: n.rx_bytes,
@@ -548,6 +704,7 @@ impl ResourceTracker {
                 let p = self.prev_disks.get(&d.name);
                 DiskRate {
                     name: d.name.clone(),
+                    whole_disk: d.is_whole_disk(),
                     read_bps: p.and_then(|p| rate(d.read_bytes(), p.read_bytes(), dt)),
                     write_bps: p.and_then(|p| rate(d.write_bytes(), p.write_bytes(), dt)),
                     reads_per_sec: p.and_then(|p| rate(d.reads, p.reads, dt)),
@@ -596,7 +753,7 @@ impl ResourceTracker {
         }
         let mut sum = 0.0;
         let mut eligible = 0usize;
-        for r in self.net_rates.iter().filter(|r| r.name != "lo") {
+        for r in self.net_rates.iter().filter(|r| !r.loopback) {
             eligible += 1;
             sum += pick(r)?;
         }
@@ -608,11 +765,7 @@ impl ResourceTracker {
         }
         let mut sum = 0.0;
         let mut eligible = 0usize;
-        for r in self
-            .disk_rates
-            .iter()
-            .filter(|r| is_whole_disk_name(&r.name))
-        {
+        for r in self.disk_rates.iter().filter(|r| r.whole_disk) {
             eligible += 1;
             sum += pick(r)?;
         }
@@ -635,13 +788,23 @@ impl ResourceTracker {
     /// rates, an explicit sampling state while counters prime, or
     /// the unavailable reason per source. Never a fake `0 B/s`.
     pub fn summary_label(&self) -> String {
+        fn with_reason(base: &str, reason: &Option<String>) -> String {
+            match reason {
+                Some(r) => format!("{base} ({r})"),
+                None => base.to_string(),
+            }
+        }
         let net = if !self.net_source.is_available() {
             match self.net_source {
                 CounterSource::UnsupportedPlatform => {
                     "net counters unavailable on this platform".to_string()
                 }
-                _ => "net counters unreadable".to_string(),
+                _ => with_reason("net counters unreadable", &self.net_reason),
             }
+        } else if !self.net_rates.is_empty() && self.net_rates.iter().all(|r| r.loopback) {
+            // Rows exist but every one is loopback: there is no
+            // external total to measure, which is not "sampling".
+            "net loopback only (no external interface)".to_string()
         } else if self.total_rx_bps().is_none() && self.total_tx_bps().is_none() {
             "net sampling\u{2026}".to_string()
         } else {
@@ -656,8 +819,10 @@ impl ResourceTracker {
                 CounterSource::UnsupportedPlatform => {
                     "disk counters unavailable on this platform".to_string()
                 }
-                _ => "disk counters unreadable".to_string(),
+                _ => with_reason("disk counters unreadable", &self.disk_reason),
             }
+        } else if !self.disk_rates.is_empty() && self.disk_rates.iter().all(|r| !r.whole_disk) {
+            "disk: no whole-device counters".to_string()
         } else if self.total_read_bps().is_none() && self.total_write_bps().is_none() {
             "disk sampling\u{2026}".to_string()
         } else {
@@ -687,7 +852,7 @@ pub fn sort_net_rates(rows: &mut [NetRate]) {
         opt_sum(b.rx_bps, b.tx_bps)
             .partial_cmp(&opt_sum(a.rx_bps, a.tx_bps))
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| (a.name == "lo").cmp(&(b.name == "lo")))
+            .then_with(|| (a.loopback || a.name == "lo").cmp(&(b.loopback || b.name == "lo")))
             .then_with(|| {
                 b.rx_bytes
                     .saturating_add(b.tx_bytes)
@@ -704,7 +869,10 @@ pub fn sort_disk_rates(rows: &mut [DiskRate]) {
         opt_sum(b.read_bps, b.write_bps)
             .partial_cmp(&opt_sum(a.read_bps, a.write_bps))
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| is_whole_disk_name(&b.name).cmp(&is_whole_disk_name(&a.name)))
+            .then_with(|| {
+                (b.whole_disk || is_whole_disk_name(&b.name))
+                    .cmp(&(a.whole_disk || is_whole_disk_name(&a.name)))
+            })
             .then_with(|| {
                 b.read_bytes
                     .saturating_add(b.write_bytes)
@@ -985,6 +1153,12 @@ mod tests {
         t.update(&s, 1.0);
         assert_eq!(t.total_rx_bps(), None);
         assert_eq!(t.total_read_bps(), None);
+        // Available rows but nothing eligible is its own state,
+        // not an eternal "sampling…".
+        assert_eq!(
+            t.summary_label(),
+            "net loopback only (no external interface) \u{b7} disk: no whole-device counters"
+        );
     }
     #[test]
     fn unavailable_sources_are_explicit_per_source() {
@@ -1115,6 +1289,135 @@ mod tests {
         assert_eq!(filter_net(&rows, "ETH").len(), 1);
         assert_eq!(filter_net(&rows, "").len(), 4);
     }
+    fn win_net(
+        name: &str,
+        loopback: bool,
+        rx: u64,
+        tx: u64,
+    ) -> platform::system_io::WindowsNetInterface {
+        platform::system_io::WindowsNetInterface {
+            name: name.into(),
+            loopback,
+            rx_bytes: rx,
+            tx_bytes: tx,
+            ..Default::default()
+        }
+    }
+    fn win_disk(n: u32, read: u64, write: u64) -> platform::system_io::WindowsDiskCounters {
+        platform::system_io::WindowsDiskCounters {
+            name: format!("PhysicalDrive{n}"),
+            device_number: n,
+            read_bytes: read,
+            write_bytes: write,
+            read_count: 10,
+            write_count: 20,
+            queue_depth: 1,
+            // 500ms read + 500ms write service time.
+            read_time_100ns: 5_000_000,
+            write_time_100ns: 5_000_000,
+            idle_time_100ns: 0,
+        }
+    }
+
+    #[test]
+    fn windows_snapshot_maps_counters_and_excludes_loopback() {
+        let snap = windows_resource_snapshot(
+            Ok(vec![
+                win_net("Ethernet", false, 5_000_000, 2_000_000),
+                win_net("Loopback Pseudo-Interface 1", true, 9_000_000, 9_000_000),
+            ]),
+            Ok(vec![win_disk(0, 40_960_001, 81_920_000)]),
+        );
+        assert!(snap.available);
+        assert_eq!(snap.net_source, CounterSource::Available);
+        assert_eq!(snap.disk_source, CounterSource::Available);
+        assert!(snap.net[1].is_loopback());
+        // Exact byte totals win over floored sectors.
+        assert_eq!(snap.disks[0].read_bytes(), 40_960_001);
+        assert!(snap.disks[0].is_whole_disk());
+        assert_eq!(snap.disks[0].io_ms, 1000);
+
+        let mut t = ResourceTracker::new();
+        t.update(&snap, 1.0);
+        assert_eq!(t.total_rx_bps(), None, "first sample primes");
+        let snap2 = windows_resource_snapshot(
+            Ok(vec![
+                win_net("Ethernet", false, 7_000_000, 3_000_000),
+                // Loopback traffic must not enter the total.
+                win_net("Loopback Pseudo-Interface 1", true, 99_000_000, 99_000_000),
+            ]),
+            Ok(vec![win_disk(0, 42_008_577, 81_920_000)]),
+        );
+        t.update(&snap2, 2.0);
+        assert_eq!(t.total_rx_bps(), Some(1_000_000.0));
+        assert_eq!(t.total_tx_bps(), Some(500_000.0));
+        // (42_008_577 - 40_960_001) / 2s, exact bytes not sectors.
+        assert_eq!(t.total_read_bps(), Some(524_288.0));
+        assert_eq!(t.total_write_bps(), Some(0.0), "measured idle disk");
+        // Busy from service-time delta: io_ms unchanged here.
+        assert_eq!(t.disk_rates[0].busy_pct, Some(0.0));
+    }
+
+    #[test]
+    fn windows_snapshot_failures_are_per_source_with_reasons() {
+        let snap = windows_resource_snapshot(
+            Err("GetIfTable2 failed: Windows error 8".into()),
+            Ok(vec![win_disk(0, 1000, 2000)]),
+        );
+        assert!(snap.available, "disk half still live");
+        assert_eq!(snap.net_source, CounterSource::Unreadable);
+        assert_eq!(
+            snap.net_reason.as_deref(),
+            Some("GetIfTable2 failed: Windows error 8")
+        );
+        assert_eq!(snap.disk_reason, None);
+
+        let mut t = ResourceTracker::new();
+        t.update(&snap, 1.0);
+        t.update(&snap, 1.0);
+        assert_eq!(t.total_rx_bps(), None);
+        assert_eq!(t.total_read_bps(), Some(0.0));
+        assert!(
+            t.summary_label()
+                .contains("net counters unreadable (GetIfTable2 failed: Windows error 8)"),
+            "{}",
+            t.summary_label()
+        );
+
+        // Empty-but-OK is unavailable with a reason, not an
+        // available source with no rows.
+        let snap = windows_resource_snapshot(Ok(vec![]), Ok(vec![]));
+        assert!(!snap.available);
+        assert_eq!(snap.net_source, CounterSource::Unreadable);
+        assert!(snap.net_reason.unwrap().contains("no connected interfaces"));
+        assert!(snap.disk_reason.unwrap().contains("no physical drives"));
+    }
+
+    #[test]
+    fn windows_counter_reset_is_unmeasured_then_reprimes() {
+        let mut t = ResourceTracker::new();
+        let s1 = windows_resource_snapshot(
+            Ok(vec![win_net("Ethernet", false, 5_000_000, 0)]),
+            Ok(vec![win_disk(0, 5_000_000, 0)]),
+        );
+        t.update(&s1, 1.0);
+        // Adapter bounce / driver reload: counters restart.
+        let s2 = windows_resource_snapshot(
+            Ok(vec![win_net("Ethernet", false, 10, 0)]),
+            Ok(vec![win_disk(0, 10, 0)]),
+        );
+        t.update(&s2, 1.0);
+        assert_eq!(t.total_rx_bps(), None);
+        assert_eq!(t.total_read_bps(), None);
+        let s3 = windows_resource_snapshot(
+            Ok(vec![win_net("Ethernet", false, 2010, 0)]),
+            Ok(vec![win_disk(0, 4010, 0)]),
+        );
+        t.update(&s3, 1.0);
+        assert_eq!(t.total_rx_bps(), Some(2000.0));
+        assert_eq!(t.total_read_bps(), Some(4000.0));
+    }
+
     #[test]
     fn group_by_name_rolls_up() {
         let mk = |pid: u32, name: &str, cpu: f32, rss: u64| crate::ProcRow {
