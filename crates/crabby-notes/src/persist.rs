@@ -827,11 +827,30 @@ pub fn export_all_markdown_with_attachments(
     dir: &Path,
     source_root: Option<&Path>,
 ) -> Result<ExportReport> {
+    export_notes_with_attachments(
+        store,
+        dir,
+        store.notes.iter().filter(|n| !n.trashed),
+        source_root,
+    )
+}
+
+/// Shared core of the attachment-copying exports: write each
+/// note to `<dir>/<slug>.md` (slug-collision suffixed) and, when
+/// `source_root` is given, copy its attachment files to the same
+/// relative path inside `dir` under the safety rules documented
+/// on [`export_all_markdown_with_attachments`].
+fn export_notes_with_attachments<'a>(
+    store: &Store,
+    dir: &Path,
+    notes: impl Iterator<Item = &'a Note>,
+    source_root: Option<&Path>,
+) -> Result<ExportReport> {
     std::fs::create_dir_all(dir)?;
     let mut report = ExportReport::default();
     let mut used: HashSet<String> = HashSet::new();
     let mut copied: HashSet<PathBuf> = HashSet::new();
-    for note in store.notes.iter().filter(|n| !n.trashed) {
+    for note in notes {
         let base = slugify(note.display_title());
         let mut name = format!("{base}.md");
         let mut n = 2;
@@ -898,6 +917,36 @@ pub fn export_notebook_markdown(
             .notes
             .iter()
             .filter(|n| n.notebook_id == Some(notebook_id) && !n.trashed && !n.archived),
+    )
+}
+
+/// Like [`export_notebook_markdown`] (live notes of one notebook;
+/// unknown id exports nothing and writes no directory), and when
+/// `source_root` is given, also copy each exported note's
+/// attachment files alongside the markdown under the same safety
+/// rules as [`export_all_markdown_with_attachments`]: shared
+/// files copied once, existing destinations never overwritten,
+/// missing or unsafe recorded paths reported by name in the
+/// [`ExportReport`], never followed and never fatal. Notes in
+/// other notebooks, and archived/trashed notes in this one,
+/// contribute no attachments.
+pub fn export_notebook_markdown_with_attachments(
+    store: &Store,
+    notebook_id: Id,
+    dir: &Path,
+    source_root: Option<&Path>,
+) -> Result<ExportReport> {
+    if store.notebook(notebook_id).is_none() {
+        return Ok(ExportReport::default());
+    }
+    export_notes_with_attachments(
+        store,
+        dir,
+        store
+            .notes
+            .iter()
+            .filter(|n| n.notebook_id == Some(notebook_id) && !n.trashed && !n.archived),
+        source_root,
     )
 }
 
@@ -1241,6 +1290,72 @@ mod tests {
             std::fs::read(export_dir.join("attachments/chart.png")).unwrap(),
             b"keep me"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn notebook_export_copies_attachments_and_reports_missing() {
+        let root = std::env::temp_dir().join(format!("crabby-notes-nb-att-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store_dir = root.join("store");
+        let export_dir = root.join("export");
+        std::fs::create_dir_all(store_dir.join("attachments")).unwrap();
+        std::fs::write(store_dir.join("attachments/chart.png"), b"png-bytes").unwrap();
+        std::fs::write(store_dir.join("attachments/other.png"), b"other").unwrap();
+
+        let mut store = Store::new();
+        let work = store.create_notebook("Work", 0x2f6fed);
+        let home = store.create_notebook("Home", 0x00aa00);
+        let a = store.create_note(
+            "With chart",
+            "![c](attachments/chart.png)\n",
+            Some(work),
+            10,
+        );
+        store.add_attachment(a, "chart.png", 9, None, "attachments/chart.png", 10);
+        store.add_attachment(a, "gone.pdf", 3, None, "attachments/gone.pdf", 10);
+        store.add_attachment(a, "evil", 3, None, "../evil.txt", 10);
+        // Archived in the same notebook and live in another
+        // notebook: neither exports, attachments included.
+        let b = store.create_note("Archived", "x\n", Some(work), 11);
+        store.add_attachment(b, "other.png", 5, None, "attachments/other.png", 11);
+        store.set_archived(b, true, 12);
+        let c = store.create_note("Elsewhere", "x\n", Some(home), 13);
+        store.add_attachment(c, "other.png", 5, None, "attachments/other.png", 13);
+
+        let report =
+            export_notebook_markdown_with_attachments(&store, work, &export_dir, Some(&store_dir))
+                .unwrap();
+        assert_eq!(report.notes.len(), 1);
+        assert_eq!(
+            report.attachments_copied,
+            vec![export_dir.join("attachments/chart.png")]
+        );
+        assert_eq!(
+            std::fs::read(export_dir.join("attachments/chart.png")).unwrap(),
+            b"png-bytes"
+        );
+        assert!(!export_dir.join("attachments/other.png").exists());
+        assert_eq!(
+            report.attachments_missing,
+            vec![
+                "attachments/gone.pdf".to_string(),
+                "../evil.txt".to_string()
+            ]
+        );
+        assert!(!root.join("evil.txt").exists());
+
+        // Unknown notebook: empty report, no directory created.
+        let missing_dir = root.join("nope");
+        let report = export_notebook_markdown_with_attachments(
+            &store,
+            999_999,
+            &missing_dir,
+            Some(&store_dir),
+        )
+        .unwrap();
+        assert_eq!(report, ExportReport::default());
+        assert!(!missing_dir.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
