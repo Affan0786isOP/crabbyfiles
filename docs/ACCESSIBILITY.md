@@ -535,6 +535,45 @@ NSAccessibility wiring in suite apps yet), and the remaining
 suite apps still need per-app `push_semantic` + key-routing
 adoption.
 
+## Update 2026-12-17 (Paint adoption, issue #9)
+
+- **Crabby Paint** adopted `SuiteA11y` following the
+  Clock/Notes pattern: all controls register via
+  `push_semantic` (toolbar, 15 tools as a radio group,
+  brush-size/palette radio groups, harmony/recent colours,
+  layer list items with visibility toggles, mask/adjustment
+  buttons with disabled states, text/font controls, dynamics
+  presets and sliders named with their values, zoom, and the
+  canvas as a named image with size/tool/layer). Tab/Shift+Tab
+  traverse with a visible ring, arrows rove within groups
+  (selection follows focus), Alt+letter access keys and
+  Enter/Space activate through the same path as pointer
+  clicks, arrows move a canvas cursor (Shift = 1 px) and
+  Enter applies the current tool there, and Left/Right adjust
+  a focused slider. The font picker is modal for keyboard/AT
+  (only dialog controls are registered while it is open, via
+  the new `Hits::retain_id_prefix`). The audited tree is
+  published to the Unix AT-SPI bridge (`CRABBY_A11Y_DISABLE`
+  opts out); Action/Focus/EditableText (path, hex, font
+  search)/Selection (tools, palette, layers)/Value (sliders)
+  commands route through the same activation paths.
+  Range/caret/multi-selection commands are honestly
+  unhandled. Evidence: Paint tests cover traversal with
+  redraws, roving tool selection, canvas-cursor drawing,
+  AT-SPI role names + clean audit + unique named controls,
+  AT command routing, and font-picker modal containment;
+  screenshots `screenshots/apps/paint/
+  paint-a11y-focus-{light,dark,glass}.png` show the focus ring
+  on the Brush tool.
+
+Honest limits: **no real Orca/Accerciser or AT-SPI desktop
+session has verified Paint** (nor Narrator/VoiceOver); the
+bridge is AT-SPI-only. Canvas pixels, layer contents and
+text-object contents are not exposed beyond the named canvas
+and control names — there is no rich image/text object model
+for the artwork yet. Remaining suite apps still need per-app
+adoption.
+
 ## Update 2026-12-17 (Terminal adoption, issue #9)
 
 - **Crabby Terminal** adopts `SuiteA11y` following the

@@ -1759,6 +1759,15 @@ Apps Office screenshots.
 
 Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh paint`.
 
+### paint-a11y-focus-dark.png
+<img src="apps/paint/paint-a11y-focus-dark.png" width="720" alt="paint-a11y-focus-dark.png">
+
+### paint-a11y-focus-glass.png
+<img src="apps/paint/paint-a11y-focus-glass.png" width="720" alt="paint-a11y-focus-glass.png">
+
+### paint-a11y-focus-light.png
+<img src="apps/paint/paint-a11y-focus-light.png" width="720" alt="paint-a11y-focus-light.png">
+
 ### paint-dark.png
 <img src="apps/paint/paint-dark.png" width="720" alt="paint-dark.png">
 

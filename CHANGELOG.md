@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Accessibility (Paint keyboard + AT-SPI, issue #9)
+- **Paint**: adopted `SuiteA11y` — every control registers
+  semantically (tools/palette/brush size as radio groups,
+  layers/font families as list items, toggles with checked
+  state, path/hex/font-search as text fields, sliders named
+  with values, canvas as a named image), Tab/Shift+Tab +
+  roving arrows + Alt access keys + Enter/Space work, arrows
+  move a canvas cursor and Enter applies the current tool,
+  the font picker is modal for keyboard/AT, and the audited
+  tree is published to the Unix AT-SPI bridge with
+  Action/Focus/EditableText/Selection/Value commands routed
+  through the same activation paths. Layer eye toggles are
+  now actually hit-testable (row/eye push order fixed).
+  Light/Dark/Glass focus shots added (gallery 1093). Honest
+  limit: no real Orca/AT-SPI desktop verification; canvas
+  pixels and text-object contents are not exposed beyond the
+  named canvas.
+
 ### Added / Fixed (Terminal keyboard + AT-SPI accessibility, issue #9)
 - **Terminal**: adopts `SuiteA11y` (Clock/Notes pattern).
   Tabs/close/new-tab, split toggles, profile launchers, panes,
