@@ -28,7 +28,10 @@
 //! `APPENDUID` (RFC 3501/4315), EXPUNGE / UID EXPUNGE, untagged
 //! mailbox events (EXISTS/RECENT/EXPUNGE/flag FETCH/VANISHED) and
 //! the CONDSTORE read side (`SELECT (CONDSTORE)`, HIGHESTMODSEQ,
-//! `CHANGEDSINCE` flag fetch, RFC 4551) are implemented and
+//! `CHANGEDSINCE` flag fetch, RFC 4551) and QRESYNC (RFC 7162:
+//! `ENABLE QRESYNC`, `SELECT (QRESYNC (...))` with
+//! `VANISHED (EARLIER)` + changed-flag FETCH, and
+//! `CHANGEDSINCE ... VANISHED`) are implemented and
 //! mock-server tested below, and wired in `crate::wiring`
 //! (persistent IDLE session, incremental sync with CONDSTORE
 //! flag refresh + expunge reconciliation + UIDVALIDITY
@@ -38,8 +41,10 @@
 //! which completes with a configured client id until Crabby
 //! registers its own.
 //!
-//! Honest limits: no QRESYNC (VANISHED is parsed/applied if a
-//! server sends it, but QRESYNC is never requested), no SASL-IR,
+//! Honest limits: QRESYNC seq-match-data is never sent (the
+//! known-UIDs form is used; omitted when it would exceed the
+//! UID-set cap, in which case the server reports every
+//! expunge since the modseq), no SASL-IR,
 //! no CRAM-MD5, no LITERAL+ (APPEND always uses a synchronizing
 //! literal), and TLS is the foundation TLS
 //! 1.3-only client (servers requiring TLS 1.2 will fail the
@@ -602,6 +607,104 @@ pub struct SelectInfo {
 /// that point so the caller can immediately re-IDLE.
 pub const IDLE_REISSUE_SECS: u64 = 29 * 60;
 
+/// QRESYNC (RFC 7162) quick-resynchronisation parameters for
+/// [`ImapClient::select_qresync`]: the UIDVALIDITY and
+/// HIGHESTMODSEQ from the previous sync of the same folder,
+/// plus optionally the UIDs held locally (`known-uids`, a
+/// concrete UID set without `*`). The server answers with
+/// `VANISHED (EARLIER)` for known UIDs expunged since
+/// `modseq` and flag FETCH records for messages changed since
+/// then, instead of the client diffing a full UID SEARCH.
+/// Seq-match-data is not sent (see module docs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QresyncParams {
+    pub uid_validity: u64,
+    pub modseq: u64,
+    pub known_uids: Option<String>,
+}
+
+impl QresyncParams {
+    fn validate(&self) -> MailResult<()> {
+        if self.uid_validity == 0 || self.modseq == 0 {
+            return invalid("QRESYNC needs a non-zero UIDVALIDITY and modseq");
+        }
+        if let Some(known) = &self.known_uids {
+            validate_uid_set(known)?;
+            if known.contains('*') {
+                return invalid("QRESYNC known-uids must be concrete UIDs, not *");
+            }
+        }
+        Ok(())
+    }
+    fn select_param(&self) -> String {
+        match &self.known_uids {
+            Some(known) => format!(
+                " (QRESYNC ({} {} {}))",
+                self.uid_validity, self.modseq, known
+            ),
+            None => format!(" (QRESYNC ({} {}))", self.uid_validity, self.modseq),
+        }
+    }
+}
+
+/// Result of a QRESYNC SELECT: the usual [`SelectInfo`] plus
+/// what changed since the supplied modseq. `vanished_earlier`
+/// is only trustworthy when `info.uid_validity` still equals
+/// the requested validity (a conforming server sends no
+/// VANISHED at all on a validity mismatch; callers check
+/// anyway before deleting local mail).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QresyncSelect {
+    pub info: SelectInfo,
+    pub vanished_earlier: Vec<u64>,
+    pub flag_changes: Vec<(u64, Flags, Option<u64>)>,
+}
+
+/// Result of `UID FETCH ... (CHANGEDSINCE m VANISHED)`
+/// (RFC 7162): flag changes plus the UIDs from the requested
+/// set that were expunged since `m`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangedSinceVanished {
+    pub changed: Vec<(u64, Flags, Option<u64>)>,
+    pub vanished: Vec<u64>,
+}
+
+/// Compact a UID list into range form (`1,2,3,5` -> `1:3,5`)
+/// for a QRESYNC known-uids parameter. Input need not be
+/// sorted or unique. Returns `None` for an empty list or a
+/// result over the 4096-byte UID-set cap, so the caller omits
+/// known-uids rather than sending an over-long command line.
+pub fn compact_uid_set(uids: &[u64]) -> Option<String> {
+    let mut sorted: Vec<u64> = uids.iter().copied().filter(|u| *u > 0).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let (mut start, mut prev) = (sorted[0], sorted[0]);
+    for uid in sorted.into_iter().skip(1) {
+        if uid == prev + 1 {
+            prev = uid;
+        } else {
+            parts.push(if start == prev {
+                start.to_string()
+            } else {
+                format!("{start}:{prev}")
+            });
+            start = uid;
+            prev = uid;
+        }
+    }
+    parts.push(if start == prev {
+        start.to_string()
+    } else {
+        format!("{start}:{prev}")
+    });
+    let joined = parts.join(",");
+    (joined.len() <= 4096).then_some(joined)
+}
+
 /// An untagged mailbox update, as delivered during IDLE and
 /// collected during any other command (see
 /// [`ImapClient::take_events`]). Sequence numbers are only valid
@@ -629,7 +732,6 @@ pub enum MailboxEvent {
         modseq: Option<u64>,
     },
     /// `* VANISHED [(EARLIER)] uid-set` (QRESYNC, RFC 7162).
-    /// Parsed and applied if sent; never requested.
     Vanished {
         uid_set: String,
         earlier: bool,
@@ -761,6 +863,10 @@ pub enum IdleEvent {
     Expunge(u32),
     /// `* n FETCH (...)` flag/content update (raw line kept).
     Fetch(String),
+    /// `* VANISHED [(EARLIER)] uid-set` (QRESYNC, RFC 7162):
+    /// replaces EXPUNGE once QRESYNC is enabled on the IDLE
+    /// connection. Carries the raw UID set.
+    Vanished(String),
     Bye(String),
     Timeout,
     Other(String),
@@ -775,6 +881,7 @@ impl IdleEvent {
                 | IdleEvent::Recent(_)
                 | IdleEvent::Expunge(_)
                 | IdleEvent::Fetch(_)
+                | IdleEvent::Vanished(_)
         )
     }
 }
@@ -783,6 +890,9 @@ fn parse_idle_event(text: &str) -> IdleEvent {
     let upper = text.to_ascii_uppercase();
     if upper.starts_with("* BYE") {
         return IdleEvent::Bye(scrub(text, None));
+    }
+    if let Some(MailboxEvent::Vanished { uid_set, .. }) = parse_untagged_event(text) {
+        return IdleEvent::Vanished(uid_set);
     }
     let mut parts = text.split_whitespace();
     if parts.next() == Some("*") {
@@ -807,6 +917,8 @@ pub struct ImapClient<T: Transport> {
     selected: Option<String>,
     pending_events: Vec<MailboxEvent>,
     idle_tag: Option<String>,
+    /// Extensions turned on with ENABLE (RFC 5161), e.g. QRESYNC.
+    enabled: Vec<String>,
 }
 
 impl ImapClient<RealTransport> {
@@ -833,6 +945,7 @@ impl<T: Transport> ImapClient<T> {
             selected: None,
             pending_events: Vec::new(),
             idle_tag: None,
+            enabled: Vec::new(),
         };
         let greeting = client.read_line()?;
         let upper = greeting.text.to_ascii_uppercase();
@@ -961,6 +1074,16 @@ impl<T: Transport> ImapClient<T> {
     pub fn supports_condstore(&self) -> bool {
         self.has_cap("CONDSTORE")
     }
+    pub fn supports_qresync(&self) -> bool {
+        self.has_cap("QRESYNC")
+    }
+    pub fn supports_enable(&self) -> bool {
+        self.has_cap("ENABLE")
+    }
+    /// True once `ENABLE QRESYNC` succeeded on this connection.
+    pub fn qresync_enabled(&self) -> bool {
+        self.enabled.iter().any(|c| c == "QRESYNC")
+    }
     /// Folder currently SELECTed/EXAMINEd, if any.
     pub fn selected_folder(&self) -> Option<&str> {
         self.selected.as_deref()
@@ -984,6 +1107,8 @@ impl<T: Transport> ImapClient<T> {
                 "IDLE" => "server does not advertise IMAP IDLE",
                 "CONDSTORE" => "server does not advertise CONDSTORE",
                 "UIDPLUS" => "server does not advertise UIDPLUS",
+                "QRESYNC" => "server does not advertise QRESYNC",
+                "ENABLE" => "server does not advertise ENABLE",
                 _ => "server does not advertise a required IMAP extension",
             }));
         }
@@ -1064,10 +1189,10 @@ impl<T: Transport> ImapClient<T> {
     }
 
     pub fn select(&mut self, folder: &str) -> MailResult<SelectInfo> {
-        self.select_inner(folder, false, false)
+        Ok(self.select_inner(folder, false, "")?.0)
     }
     pub fn examine(&mut self, folder: &str) -> MailResult<SelectInfo> {
-        self.select_inner(folder, true, false)
+        Ok(self.select_inner(folder, true, "")?.0)
     }
 
     /// SELECT with the CONDSTORE parameter (RFC 4551): asks the
@@ -1078,17 +1203,90 @@ impl<T: Transport> ImapClient<T> {
     /// it would reject as BAD.
     pub fn select_condstore(&mut self, folder: &str) -> MailResult<SelectInfo> {
         self.require_cap("CONDSTORE")?;
-        self.select_inner(folder, false, true)
+        Ok(self.select_inner(folder, false, " (CONDSTORE)")?.0)
+    }
+
+    /// `ENABLE QRESYNC` (RFC 5161 + RFC 7162): must precede a
+    /// QRESYNC SELECT, and switches expunge reporting on this
+    /// connection from `* n EXPUNGE` to `* VANISHED uid-set`
+    /// (including during IDLE). Idempotent. Refused locally
+    /// when the server is known not to advertise QRESYNC or
+    /// ENABLE; a tagged OK whose `* ENABLED` omits QRESYNC is
+    /// surfaced as unsupported, never silently assumed on.
+    pub fn enable_qresync(&mut self) -> MailResult<()> {
+        if self.qresync_enabled() {
+            return Ok(());
+        }
+        self.require_cap("QRESYNC")?;
+        self.require_cap("ENABLE")?;
+        let lines = self.command("ENABLE QRESYNC", None)?;
+        let mut enabled: Vec<String> = Vec::new();
+        for line in &lines {
+            let upper = line.text.to_ascii_uppercase();
+            if let Some(i) = upper.find("* ENABLED") {
+                enabled = line.text[i + 9..]
+                    .split_whitespace()
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+            }
+        }
+        if !enabled.iter().any(|c| c == "QRESYNC") {
+            return Err(MailError::Unsupported(
+                "server did not confirm ENABLE QRESYNC".into(),
+            ));
+        }
+        self.enabled = enabled;
+        Ok(())
+    }
+
+    /// SELECT with QRESYNC quick resynchronisation (RFC 7162):
+    /// enables QRESYNC first, then asks what was expunged or
+    /// flag-changed since `params.modseq`. The VANISHED /
+    /// flag-FETCH records are returned in [`QresyncSelect`]
+    /// and not also queued for [`ImapClient::take_events`].
+    pub fn select_qresync(
+        &mut self,
+        folder: &str,
+        params: &QresyncParams,
+    ) -> MailResult<QresyncSelect> {
+        params.validate()?;
+        self.enable_qresync()?;
+        let queued_before = self.pending_events.len();
+        let (info, lines) = self.select_inner(folder, false, &params.select_param())?;
+        self.pending_events.truncate(queued_before);
+        let mut out = QresyncSelect {
+            info,
+            ..QresyncSelect::default()
+        };
+        for line in &lines {
+            match parse_untagged_event(&line.text) {
+                Some(MailboxEvent::Vanished {
+                    uid_set,
+                    earlier: true,
+                }) => {
+                    out.vanished_earlier.extend(parse_uid_set(&uid_set));
+                }
+                Some(MailboxEvent::FlagsChanged {
+                    uid: Some(uid),
+                    flags,
+                    modseq,
+                    ..
+                }) => out.flag_changes.push((uid, flags, modseq)),
+                _ => {}
+            }
+        }
+        out.vanished_earlier.sort_unstable();
+        out.vanished_earlier.dedup();
+        Ok(out)
     }
 
     fn select_inner(
         &mut self,
         folder: &str,
         read_only: bool,
-        condstore: bool,
-    ) -> MailResult<SelectInfo> {
+        param: &str,
+    ) -> MailResult<(SelectInfo, Vec<ImapLine>)> {
         let verb = if read_only { "EXAMINE" } else { "SELECT" };
-        let param = if condstore { " (CONDSTORE)" } else { "" };
         let lines = self.command(&format!("{verb} {}{param}", imap_quote(folder)?), None)?;
         let mut info = SelectInfo {
             read_only,
@@ -1114,7 +1312,7 @@ impl<T: Transport> ImapClient<T> {
         }
         self.selected = Some(folder.to_string());
         self.state = ConnectionState::Selected(folder.to_string());
-        Ok(info)
+        Ok((info, lines))
     }
 
     /// UID SEARCH in the selected folder.
@@ -1785,8 +1983,9 @@ impl<T: Transport> ImapClient<T> {
     /// whose flags changed after `modseq` (from a previous
     /// [`SelectInfo::highest_modseq`]). Returns
     /// (uid, flags, modseq) triples. Messages expunged since
-    /// then are not reported by CONDSTORE alone; that needs
-    /// QRESYNC, which is not requested (see module docs).
+    /// then are not reported by CONDSTORE alone; use
+    /// [`ImapClient::fetch_changed_since_vanished`] (QRESYNC)
+    /// or a QRESYNC SELECT for those.
     pub fn fetch_changed_since(
         &mut self,
         uid_set: &str,
@@ -1810,6 +2009,53 @@ impl<T: Transport> ImapClient<T> {
                 out.push((uid, flags, modseq));
             }
         }
+        Ok(out)
+    }
+
+    /// QRESYNC flag sync (RFC 7162): like
+    /// [`ImapClient::fetch_changed_since`] plus the `VANISHED`
+    /// modifier, so UIDs from `uid_set` expunged since
+    /// `modseq` are reported too instead of needing a full
+    /// SEARCH diff. QRESYNC must already be enabled on this
+    /// connection (before SELECT, per RFC 7162); this never
+    /// enables it mid-folder behind the caller's back.
+    pub fn fetch_changed_since_vanished(
+        &mut self,
+        uid_set: &str,
+        modseq: u64,
+    ) -> MailResult<ChangedSinceVanished> {
+        validate_uid_set(uid_set)?;
+        if modseq == 0 {
+            return invalid("CHANGEDSINCE needs a non-zero modseq");
+        }
+        if !self.qresync_enabled() {
+            return Err(MailError::Unsupported(
+                "QRESYNC is not enabled on this connection; enable it before SELECT".into(),
+            ));
+        }
+        let queued_before = self.pending_events.len();
+        let lines = self.command(
+            &format!("UID FETCH {uid_set} (UID FLAGS MODSEQ) (CHANGEDSINCE {modseq} VANISHED)"),
+            None,
+        )?;
+        self.pending_events.truncate(queued_before);
+        let mut out = ChangedSinceVanished::default();
+        for line in &lines {
+            match parse_untagged_event(&line.text) {
+                Some(MailboxEvent::Vanished { uid_set, .. }) => {
+                    out.vanished.extend(parse_uid_set(&uid_set));
+                }
+                Some(MailboxEvent::FlagsChanged {
+                    uid: Some(uid),
+                    flags,
+                    modseq,
+                    ..
+                }) => out.changed.push((uid, flags, modseq)),
+                _ => {}
+            }
+        }
+        out.vanished.sort_unstable();
+        out.vanished.dedup();
         Ok(out)
     }
 
@@ -2973,6 +3219,9 @@ pub struct SyncReport {
     /// Folders whose UIDVALIDITY changed since the last sync
     /// (labels stripped, messages re-matched by Message-ID).
     pub validity_changed_folders: usize,
+    /// Folders resynchronised with QRESYNC (RFC 7162) instead
+    /// of CONDSTORE/plain SELECT on this cycle.
+    pub qresync_folders: usize,
 }
 
 /// Log in over an already-connected IMAP client, mirror the
@@ -3217,9 +3466,17 @@ pub fn parse_imap_label(label: &str, remote: &RemoteFolder) -> Option<(String, u
 ///   another client and is removed locally. Messages without a
 ///   label for this folder (locally filed Sent copies, drafts)
 ///   are never touched.
-/// - Flag refresh: CONDSTORE `CHANGEDSINCE` when the server
-///   supports it and a modseq is on file, otherwise one batched
-///   header FETCH per 50 known UIDs (not one round trip each).
+/// - Flag refresh: QRESYNC (RFC 7162) SELECT when the server
+///   supports it and a UIDVALIDITY + modseq are on file (its
+///   `VANISHED (EARLIER)` also removes expunged local copies,
+///   and its flag FETCH replaces the refresh below), else
+///   CONDSTORE `CHANGEDSINCE`, else one batched header FETCH
+///   per 50 known UIDs (not one round trip each). A QRESYNC
+///   refusal falls back to CONDSTORE/plain SELECT; a network
+///   failure does not (connection state would be unknown).
+///   The UID SEARCH below still runs for the new-mail window
+///   and as expunge reconciliation for anything QRESYNC did
+///   not cover (e.g. UIDs never labelled locally).
 /// - New UIDs in the window are fetched in full; Message-ID
 ///   dedupe attaches the label to the existing copy.
 #[allow(clippy::too_many_arguments)]
@@ -3233,21 +3490,77 @@ fn sync_one_folder<T: Transport>(
     limit: usize,
     report: &mut SyncReport,
 ) -> MailResult<()> {
-    let info = if client.supports_condstore() {
-        client.select_condstore(&remote.name)?
-    } else {
-        client.select(&remote.name)?
+    let prior = store
+        .folder_sync
+        .iter()
+        .find(|f| f.account_id == account_id && f.remote_folder.eq_ignore_ascii_case(&remote.name))
+        .cloned();
+    // QRESYNC needs the prior validity + modseq and the UIDs
+    // held locally under that validity, all before SELECT.
+    let qresync_params = match (
+        client.supports_qresync(),
+        prior.as_ref().and_then(|f| f.uid_validity),
+        prior.as_ref().and_then(|f| f.highest_modseq),
+    ) {
+        (true, Some(uid_validity), Some(modseq)) if uid_validity > 0 && modseq > 0 => {
+            let validity = uid_validity.to_string();
+            let held: Vec<u64> = store
+                .messages
+                .iter()
+                .filter(|m| m.account_id == account_id && m.folder_id == local_id)
+                .flat_map(|m| m.labels.iter())
+                .filter_map(|label| parse_imap_label(label, remote))
+                .filter(|(label_validity, _)| *label_validity == validity)
+                .map(|(_, uid)| uid)
+                .collect();
+            Some(QresyncParams {
+                uid_validity,
+                modseq,
+                known_uids: compact_uid_set(&held),
+            })
+        }
+        _ => None,
+    };
+    let mut qresync: Option<QresyncSelect> = None;
+    let info = match &qresync_params {
+        Some(params) => match client.select_qresync(&remote.name, params) {
+            Ok(selected) => {
+                let info = selected.info.clone();
+                qresync = Some(selected);
+                report.qresync_folders += 1;
+                info
+            }
+            // Server-side refusal (ENABLE/SELECT NO or BAD, or
+            // QRESYNC not actually offered): the connection is
+            // still usable, so fall back honestly. Io/Protocol
+            // errors propagate: retrying on a dead or desynced
+            // connection would only mask the failure.
+            Err(MailError::Server(_) | MailError::Unsupported(_) | MailError::NotConfigured(_)) => {
+                if client.supports_condstore() {
+                    client.select_condstore(&remote.name)?
+                } else {
+                    client.select(&remote.name)?
+                }
+            }
+            Err(e) => return Err(e),
+        },
+        None if client.supports_condstore() => client.select_condstore(&remote.name)?,
+        None => client.select(&remote.name)?,
     };
     if remote.kind == FolderKind::Inbox {
         report.inbox_exists = info.exists;
         report.uid_validity = info.uid_validity;
     }
     let validity = info.uid_validity.map(|v| v.to_string()).unwrap_or_default();
-    let prior = store
-        .folder_sync
-        .iter()
-        .find(|f| f.account_id == account_id && f.remote_folder.eq_ignore_ascii_case(&remote.name))
-        .cloned();
+    // VANISHED/flag records are only trusted when the validity
+    // the server just reported is the one QRESYNC was asked
+    // about; on a mismatch they are dropped and the SEARCH
+    // reconciliation below does the work.
+    let qresync = qresync.filter(|_| {
+        qresync_params
+            .as_ref()
+            .is_some_and(|params| info.uid_validity == Some(params.uid_validity))
+    });
 
     // UIDVALIDITY changed since the labels were written (or a
     // legacy store has labels from another validity): strip the
@@ -3292,6 +3605,47 @@ fn sync_one_folder<T: Transport>(
         }
     }
 
+    // QRESYNC VANISHED (EARLIER): remove those local copies by
+    // stable UID now; the SEARCH reconciliation below then
+    // only catches anything QRESYNC did not cover, so nothing
+    // is double-counted.
+    if let Some(selected) = &qresync {
+        if !selected.vanished_earlier.is_empty() {
+            let gone: std::collections::HashSet<String> = selected
+                .vanished_earlier
+                .iter()
+                .filter_map(|uid| known.get(uid))
+                .map(|pos| store.messages[*pos].id.clone())
+                .collect();
+            if !gone.is_empty() {
+                let before = store.messages.len();
+                store.messages.retain(|m| !gone.contains(&m.id));
+                report.removed += before - store.messages.len();
+                known.clear();
+                for (pos, msg) in store.messages.iter().enumerate() {
+                    if msg.account_id != account_id || msg.folder_id != local_id {
+                        continue;
+                    }
+                    for label in &msg.labels {
+                        if let Some((_, uid)) = parse_imap_label(label, remote) {
+                            known.insert(uid, pos);
+                        }
+                    }
+                }
+            }
+        }
+        // QRESYNC flag FETCH records are the flag refresh for
+        // this cycle (see the skip below).
+        for (uid, flags, _) in &selected.flag_changes {
+            if let Some(pos) = known.get(uid) {
+                if store.messages[*pos].flags != *flags {
+                    store.messages[*pos].flags = *flags;
+                    report.flags_refreshed += 1;
+                }
+            }
+        }
+    }
+
     // Expunge reconciliation: labelled UIDs the server no
     // longer has are gone. Collect message ids first; indices
     // shift on removal.
@@ -3325,8 +3679,10 @@ fn sync_one_folder<T: Transport>(
         .collect();
     report.already_present += existing_window.len();
 
-    // Flag refresh for the known window.
-    if !existing_window.is_empty() {
+    // Flag refresh for the known window. Skipped when QRESYNC
+    // already delivered every flag change since the prior
+    // modseq during SELECT.
+    if qresync.is_none() && !existing_window.is_empty() {
         let prior_modseq = prior.as_ref().and_then(|p| p.highest_modseq);
         let condstore_done = match (client.supports_condstore(), prior_modseq) {
             (true, Some(modseq)) => {
@@ -5212,6 +5568,193 @@ mod tests {
         assert!(report.needs_resync);
     }
 
+    /// Mock advertising ENABLE/QRESYNC: QRESYNC SELECT answers
+    /// VANISHED (EARLIER) + a flag FETCH, CHANGEDSINCE VANISHED
+    /// answers VANISHED + FETCH, IDLE delivers VANISHED.
+    fn qresync_handler() -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(
+                w,
+                "* OK [CAPABILITY IMAP4rev1 IDLE UIDPLUS CONDSTORE ENABLE QRESYNC] mock\r\n",
+            );
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(
+                        w,
+                        "* CAPABILITY IMAP4rev1 IDLE UIDPLUS CONDSTORE ENABLE QRESYNC\r\n",
+                    );
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" ENABLE") {
+                    send(w, "* ENABLED QRESYNC\r\n");
+                    send(w, &format!("{tag} OK enabled\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 2 EXISTS\r\n* 0 RECENT\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, "* OK [UIDNEXT 45] next\r\n");
+                    send(w, "* OK [HIGHESTMODSEQ 902] modseq\r\n");
+                    if upper.contains("QRESYNC") {
+                        send(w, "* VANISHED (EARLIER) 41\r\n");
+                        send(
+                            w,
+                            "* 2 FETCH (UID 42 FLAGS (\\Seen \\Flagged) MODSEQ (901))\r\n",
+                        );
+                    }
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("CHANGEDSINCE") && upper.contains("VANISHED") {
+                    send(w, "* VANISHED 43\r\n");
+                    send(w, "* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (902))\r\n");
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains(" IDLE") {
+                    send(w, "+ idling\r\n");
+                    send(w, "* VANISHED 44\r\n");
+                    let done = recv(r, t);
+                    assert_eq!(done, "DONE");
+                    send(w, &format!("{tag} OK idle done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qresync_enable_select_changed_since_vanished_and_idle() {
+        let (port, transcript, server) = mock_server(qresync_handler());
+        let mut client = push_client(port);
+        assert!(client.supports_qresync());
+        assert!(client.supports_enable());
+        assert!(!client.qresync_enabled());
+        // VANISHED fetch before ENABLE is refused locally.
+        assert!(matches!(
+            client.fetch_changed_since_vanished("41:44", 900),
+            Err(MailError::Unsupported(_))
+        ));
+        let selected = client
+            .select_qresync(
+                "INBOX",
+                &QresyncParams {
+                    uid_validity: 777,
+                    modseq: 900,
+                    known_uids: Some("41:43".into()),
+                },
+            )
+            .unwrap();
+        assert!(client.qresync_enabled());
+        assert_eq!(selected.info.uid_validity, Some(777));
+        assert_eq!(selected.info.highest_modseq, Some(902));
+        assert_eq!(selected.vanished_earlier, vec![41]);
+        assert_eq!(selected.flag_changes.len(), 1);
+        assert_eq!(selected.flag_changes[0].0, 42);
+        assert!(selected.flag_changes[0].1.read && selected.flag_changes[0].1.flagged);
+        assert_eq!(selected.flag_changes[0].2, Some(901));
+        // Returned in QresyncSelect, not double-queued as events
+        // (only the SELECT EXISTS/RECENT remain queued).
+        assert!(client
+            .take_events()
+            .iter()
+            .all(|e| !matches!(e, MailboxEvent::Vanished { .. })));
+        // ENABLE is idempotent: a second select sends no ENABLE.
+        client.enable_qresync().unwrap();
+        let changed = client.fetch_changed_since_vanished("41:44", 900).unwrap();
+        assert_eq!(changed.vanished, vec![43]);
+        assert_eq!(changed.changed.len(), 1);
+        assert_eq!(changed.changed[0].0, 42);
+        assert!(changed.changed[0].1.read);
+        // IDLE on a QRESYNC connection delivers VANISHED, which
+        // must count as a resync-worthy update, not Other.
+        let events = client.idle_wait(Duration::from_secs(5)).unwrap();
+        assert_eq!(events, vec![IdleEvent::Vanished("44".into())]);
+        assert!(events[0].needs_resync());
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert_eq!(
+            sent.iter().filter(|l| l.contains(" ENABLE ")).count(),
+            1,
+            "{sent:?}"
+        );
+        assert!(sent
+            .iter()
+            .any(|l| l.contains("SELECT \"INBOX\" (QRESYNC (777 900 41:43))")));
+        assert!(sent.iter().any(|l| {
+            l.contains("UID FETCH 41:44 (UID FLAGS MODSEQ) (CHANGEDSINCE 900 VANISHED)")
+        }));
+    }
+
+    #[test]
+    fn qresync_refused_without_capability_or_bad_params() {
+        // push_handler advertises no QRESYNC/ENABLE.
+        let (port, transcript, server) = mock_server(push_handler());
+        let mut client = push_client(port);
+        assert!(!client.supports_qresync());
+        assert!(matches!(
+            client.enable_qresync(),
+            Err(MailError::NotConfigured(_))
+        ));
+        assert!(matches!(
+            client.select_qresync(
+                "INBOX",
+                &QresyncParams {
+                    uid_validity: 777,
+                    modseq: 900,
+                    known_uids: None,
+                },
+            ),
+            Err(MailError::NotConfigured(_))
+        ));
+        // Bad params are refused before any bytes are sent.
+        for params in [
+            QresyncParams {
+                uid_validity: 0,
+                modseq: 900,
+                known_uids: None,
+            },
+            QresyncParams {
+                uid_validity: 777,
+                modseq: 0,
+                known_uids: None,
+            },
+            QresyncParams {
+                uid_validity: 777,
+                modseq: 900,
+                known_uids: Some("41:*".into()),
+            },
+            QresyncParams {
+                uid_validity: 777,
+                modseq: 900,
+                known_uids: Some("41,,42".into()),
+            },
+        ] {
+            assert!(matches!(
+                client.select_qresync("INBOX", &params),
+                Err(MailError::InvalidInput(_))
+            ));
+        }
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("ENABLE"), "{sent}");
+        assert!(!sent.contains("QRESYNC"), "{sent}");
+        // compact_uid_set: ranges, dedupe, empty, over-cap.
+        assert_eq!(compact_uid_set(&[5, 1, 2, 3, 3]).as_deref(), Some("1:3,5"));
+        assert_eq!(compact_uid_set(&[]), None);
+        assert_eq!(compact_uid_set(&[0]), None);
+        let sparse: Vec<u64> = (0..3000).map(|i| i * 2 + 1).collect();
+        assert_eq!(compact_uid_set(&sparse), None, "over the UID-set cap");
+    }
+
     // ---------------- incremental sync mock ----------------
 
     #[derive(Clone)]
@@ -5221,6 +5764,12 @@ mod tests {
         modseq: u64,
         /// UID whose flags flipped to \Seen via CHANGEDSINCE.
         seen_uid: Option<u64>,
+        /// Advertise ENABLE/QRESYNC and answer QRESYNC SELECTs.
+        qresync: bool,
+        /// Refuse ENABLE with NO (fallback test).
+        enable_fails: bool,
+        /// UIDs reported as VANISHED (EARLIER) on QRESYNC SELECT.
+        vanished: Vec<u64>,
     }
 
     /// Stateful single-folder IMAP mock with CONDSTORE, so a
@@ -5239,11 +5788,20 @@ mod tests {
                 let upper = line.to_ascii_uppercase();
                 let snapshot = state.lock().unwrap().clone();
                 if upper.contains(" CAPABILITY") {
-                    send(
-                        w,
-                        "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 IDLE UIDPLUS CONDSTORE\r\n",
-                    );
+                    let caps = if snapshot.qresync {
+                        "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 IDLE UIDPLUS CONDSTORE ENABLE QRESYNC\r\n"
+                    } else {
+                        "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 IDLE UIDPLUS CONDSTORE\r\n"
+                    };
+                    send(w, caps);
                     send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" ENABLE") {
+                    if snapshot.enable_fails {
+                        send(w, &format!("{tag} NO enable refused\r\n"));
+                    } else {
+                        send(w, "* ENABLED QRESYNC\r\n");
+                        send(w, &format!("{tag} OK enabled\r\n"));
+                    }
                 } else if upper.contains(" LOGIN") || upper.contains("AUTHENTICATE XOAUTH2") {
                     send(w, &format!("{tag} OK authenticated\r\n"));
                 } else if upper.contains(" LIST") {
@@ -5259,6 +5817,26 @@ mod tests {
                         w,
                         &format!("* OK [HIGHESTMODSEQ {}] modseq\r\n", snapshot.modseq),
                     );
+                    if upper.contains("QRESYNC") {
+                        if !snapshot.vanished.is_empty() {
+                            let set = snapshot
+                                .vanished
+                                .iter()
+                                .map(|u| u.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            send(w, &format!("* VANISHED (EARLIER) {set}\r\n"));
+                        }
+                        if let Some(uid) = snapshot.seen_uid {
+                            send(
+                                w,
+                                &format!(
+                                    "* 1 FETCH (UID {uid} FLAGS (\\Seen) MODSEQ {})\r\n",
+                                    snapshot.modseq
+                                ),
+                            );
+                        }
+                    }
                     send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
                 } else if upper.contains("UID SEARCH") {
                     let list = snapshot
@@ -5354,6 +5932,9 @@ mod tests {
             uid_validity: 777,
             modseq: 10,
             seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
         }));
         let (port, transcript, server) = mock_server(stateful_imap_handler(state.clone()));
         let (mut store, acc) = incremental_store();
@@ -5407,12 +5988,124 @@ mod tests {
     }
 
     #[test]
+    fn incremental_sync_uses_qresync_vanished_and_flags() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: true,
+            enable_fails: false,
+            vanished: Vec::new(),
+        }));
+        let (port, transcript, server) = mock_server(stateful_imap_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        // First cycle has no prior modseq: plain CONDSTORE sync.
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        assert_eq!(report.imported, 2);
+        assert_eq!(report.qresync_folders, 0);
+        // Another client expunges UID 1, marks UID 2 read, UID 3
+        // arrives. QRESYNC SELECT must report both changes.
+        {
+            let mut s = state.lock().unwrap();
+            s.uids = vec![2, 3];
+            s.modseq = 11;
+            s.seen_uid = Some(2);
+            s.vanished = vec![1];
+        }
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.qresync_folders, 1);
+        assert_eq!(report.imported, 1, "only UID 3 is new");
+        assert_eq!(
+            report.removed, 1,
+            "UID 1 via VANISHED (EARLIER), not double-counted"
+        );
+        assert_eq!(
+            report.flags_refreshed, 1,
+            "UID 2 read via QRESYNC flag FETCH"
+        );
+        assert_eq!(store.folder_sync[0].highest_modseq, Some(11));
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let msgs = store.folder_messages(&inbox);
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs.iter().any(|m| m.subject == "Message 3"));
+        assert!(
+            msgs.iter()
+                .find(|m| m.subject == "Message 2")
+                .unwrap()
+                .flags
+                .read
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains(" ENABLE QRESYNC"), "{sent}");
+        assert!(
+            sent.contains("SELECT \"INBOX\" (QRESYNC (777 10 1:2))"),
+            "{sent}"
+        );
+        // QRESYNC replaced the CHANGEDSINCE flag fetch.
+        assert!(!sent.contains("CHANGEDSINCE"), "{sent}");
+    }
+
+    #[test]
+    fn incremental_sync_falls_back_when_enable_refused() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: true,
+            enable_fails: true,
+            vanished: Vec::new(),
+        }));
+        let (port, transcript, server) = mock_server(stateful_imap_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        {
+            let mut s = state.lock().unwrap();
+            s.uids = vec![2, 3];
+            s.modseq = 11;
+            s.seen_uid = Some(2);
+            s.vanished = vec![1];
+        }
+        // ENABLE is refused: sync must still succeed via the
+        // CONDSTORE + SEARCH-diff path, honestly reporting no
+        // QRESYNC folder.
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.qresync_folders, 0);
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.flags_refreshed, 1);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains(" ENABLE QRESYNC"), "{sent}");
+        assert!(sent.contains("SELECT \"INBOX\" (CONDSTORE)"), "{sent}");
+        assert!(sent.contains("CHANGEDSINCE 10"), "{sent}");
+    }
+
+    #[test]
     fn uidvalidity_change_relabels_without_duplicates_or_deletes() {
         let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
             uids: vec![1, 2],
             uid_validity: 777,
             modseq: 10,
             seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
         }));
         let (port, _t, server) = mock_server(stateful_imap_handler(state.clone()));
         let (mut store, acc) = incremental_store();
@@ -5451,6 +6144,9 @@ mod tests {
             uid_validity: 777,
             modseq: 10,
             seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
         }));
         let (port, transcript, server) = mock_server(stateful_imap_handler(state));
         let (mut store, acc) = incremental_store();

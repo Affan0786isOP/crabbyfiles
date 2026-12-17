@@ -1906,6 +1906,12 @@ pub fn idle_round<T: Transport>(
             "server does not advertise IDLE; fall back to polling".into(),
         ));
     }
+    // Best-effort QRESYNC so expunges arrive as VANISHED
+    // (stable UIDs) instead of EXPUNGE (shifting sequence
+    // numbers) during IDLE; a refusal just keeps EXPUNGE.
+    if client.supports_qresync() {
+        let _ = client.enable_qresync();
+    }
     client.select(folder)?;
     client.idle_wait(timeout)
 }
@@ -1977,6 +1983,10 @@ pub fn run_idle_session<T: Transport>(
     use std::sync::atomic::Ordering;
     if !client.capabilities().is_empty() && !client.supports_idle() {
         return IdleSessionOutcome::Unsupported;
+    }
+    // Best-effort QRESYNC before SELECT (see idle_round).
+    if client.supports_qresync() {
+        let _ = client.enable_qresync();
     }
     if let Err(e) = client.select(folder) {
         return IdleSessionOutcome::Failed(e);
