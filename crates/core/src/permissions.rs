@@ -499,7 +499,15 @@ mod tests {
         // Sticky and setuid on an owned file stick on Linux; setgid
         // may be dropped by the kernel when the group is foreign, so
         // only assert the readback is a subset of what was asked.
-        assert_eq!(set_unix_mode(&file, 0o4755).unwrap(), 0o4755);
+        // Sandboxed builders (Nix) refuse special-bit chmod with
+        // EPERM; that is an environment limit, not a code failure.
+        match set_unix_mode(&file, 0o4755) {
+            Ok(mode) => assert_eq!(mode, 0o4755),
+            Err(PermissionsError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return;
+            }
+            Err(e) => panic!("setuid chmod failed: {e:?}"),
+        }
         assert_eq!(set_unix_mode(&file, 0o1755).unwrap(), 0o1755);
         let actual = set_unix_mode(&file, 0o2755).unwrap();
         assert_eq!(actual & !0o2755, 0, "no bits invented: {actual:04o}");
