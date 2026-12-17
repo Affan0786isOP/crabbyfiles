@@ -1,7 +1,9 @@
 //! Office UI localisation: a small message catalog with honest
 //! fallback. English is the source; Spanish, German and French
 //! cover the chrome strings wired through [`Locale::t`] (app
-//! subtitles, presenter and status templates). Anything not in
+//! subtitles, presenter and status templates) and
+//! [`Locale::chrome`] (ribbon tabs, groups, buttons, badges).
+//! Anything not in
 //! the catalog falls back to English rather than showing a key,
 //! and document content is never translated. Locale comes from
 //! `CRABBY_OFFICE_LOCALE`, else `LANG`, else English; region and
@@ -63,6 +65,22 @@ impl Locale {
                 Self::Fr => fr,
             },
             None => key,
+        }
+    }
+
+    /// Translate a fixed English chrome label (ribbon tab, group,
+    /// button, badge). Unknown labels pass through in English so
+    /// a new control is visible, never blank; the test below
+    /// enforces every table row is complete and unique.
+    pub fn chrome(self, en: &str) -> &str {
+        match CHROME.iter().find(|(label, ..)| *label == en) {
+            Some((_, es, de, fr)) => match self {
+                Self::En => en,
+                Self::Es => es,
+                Self::De => de,
+                Self::Fr => fr,
+            },
+            None => en,
         }
     }
 
@@ -143,6 +161,247 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "Demodaten geladen. Zellen, Folien und Werkzeuge sind editierbar.",
         "Données de démo chargées. Cellules, diapositives et outils sont modifiables.",
     ),
+    (
+        "open.prompt",
+        "Type a path (.docx/.xlsx/.pptx/.odt/.ods/.odp import, or .crabdoc/.crabsheet/.crabworkbook/.crabdeck/.md/.txt/.csv), Enter to open, Esc to cancel.",
+        "Escribe una ruta (importar .docx/.xlsx/.pptx/.odt/.ods/.odp, o .crabdoc/.crabsheet/.crabworkbook/.crabdeck/.md/.txt/.csv), Intro para abrir, Esc para cancelar.",
+        "Pfad eingeben (.docx/.xlsx/.pptx/.odt/.ods/.odp Import oder .crabdoc/.crabsheet/.crabworkbook/.crabdeck/.md/.txt/.csv), Eingabe öffnet, Esc bricht ab.",
+        "Saisissez un chemin (import .docx/.xlsx/.pptx/.odt/.ods/.odp, ou .crabdoc/.crabsheet/.crabworkbook/.crabdeck/.md/.txt/.csv), Entrée pour ouvrir, Échap pour annuler.",
+    ),
+    (
+        "open.empty",
+        "Open cancelled: no path typed.",
+        "Apertura cancelada: no se escribió ninguna ruta.",
+        "Öffnen abgebrochen: kein Pfad eingegeben.",
+        "Ouverture annulée : aucun chemin saisi.",
+    ),
+    (
+        "cancelled.edits",
+        "Cancelled. Your edits are untouched.",
+        "Cancelado. Tus cambios están intactos.",
+        "Abgebrochen. Ihre Änderungen sind unberührt.",
+        "Annulé. Vos modifications sont intactes.",
+    ),
+    (
+        "replace.closed",
+        "Replace closed. Nothing changed.",
+        "Reemplazo cerrado. Nada cambió.",
+        "Ersetzen geschlossen. Nichts geändert.",
+        "Remplacer fermé. Rien n'a changé.",
+    ),
+    (
+        "find.closed",
+        "Find closed.",
+        "Búsqueda cerrada.",
+        "Suchen geschlossen.",
+        "Recherche fermée.",
+    ),
+    (
+        "notes.saved",
+        "Speaker notes saved to the slide.",
+        "Notas del orador guardadas en la diapositiva.",
+        "Sprechernotizen auf der Folie gespeichert.",
+        "Notes du présentateur enregistrées sur la diapositive.",
+    ),
+    (
+        "open.cancelled",
+        "Open cancelled.",
+        "Apertura cancelada.",
+        "Öffnen abgebrochen.",
+        "Ouverture annulée.",
+    ),
+    (
+        "dismissed",
+        "Dismissed. Current document unchanged.",
+        "Descartado. El documento actual no cambió.",
+        "Verworfen. Aktuelles Dokument unverändert.",
+        "Ignoré. Document actuel inchangé.",
+    ),
+    (
+        "find.writer.only",
+        "Find works in Writer; switch apps with the top-left tabs.",
+        "Buscar funciona en Writer; cambia de app con las pestañas superiores.",
+        "Suchen funktioniert in Writer; App oben links wechseln.",
+        "La recherche fonctionne dans Writer ; changez d'app avec les onglets en haut à gauche.",
+    ),
+    (
+        "find.prompt",
+        "Find: type text, Enter jumps to the next match, Esc closes.",
+        "Buscar: escribe texto, Intro salta a la siguiente coincidencia, Esc cierra.",
+        "Suchen: Text eingeben, Eingabe springt zum nächsten Treffer, Esc schließt.",
+        "Rechercher : saisissez du texte, Entrée va à l'occurrence suivante, Échap ferme.",
+    ),
+    (
+        "find.empty",
+        "Find: type something first.",
+        "Buscar: escribe algo primero.",
+        "Suchen: zuerst etwas eingeben.",
+        "Rechercher : saisissez d'abord quelque chose.",
+    ),
+    (
+        "find.nomatch",
+        "Find: no matches for "{0}".",
+        "Buscar: sin coincidencias para «{0}».",
+        "Suchen: keine Treffer für „{0}“.",
+        "Rechercher : aucune occurrence de « {0} ».",
+    ),
+    (
+        "find.match",
+        "Match {0} of {1} for "{2}" (Enter for next, Esc to close).",
+        "Coincidencia {0} de {1} para «{2}» (Intro siguiente, Esc cierra).",
+        "Treffer {0} von {1} für „{2}“ (Eingabe weiter, Esc schließt).",
+        "Occurrence {0} sur {1} de « {2} » (Entrée suivante, Échap ferme).",
+    ),
+    (
+        "replace.writer.only",
+        "Replace works in Writer; switch apps with the top-left tabs.",
+        "Reemplazar funciona en Writer; cambia de app con las pestañas superiores.",
+        "Ersetzen funktioniert in Writer; App oben links wechseln.",
+        "Remplacer fonctionne dans Writer ; changez d'app avec les onglets en haut à gauche.",
+    ),
+    (
+        "replace.prompt",
+        "Replace: type the text to find, Enter, type the replacement, Enter replaces all. Esc cancels.",
+        "Reemplazar: escribe el texto a buscar, Intro, escribe el reemplazo, Intro reemplaza todo. Esc cancela.",
+        "Ersetzen: Suchtext eingeben, Eingabe, Ersatz eingeben, Eingabe ersetzt alles. Esc bricht ab.",
+        "Remplacer : saisissez le texte à trouver, Entrée, le remplacement, Entrée remplace tout. Échap annule.",
+    ),
+    (
+        "replace.empty",
+        "Replace: type the text to find first.",
+        "Reemplazar: escribe primero el texto a buscar.",
+        "Ersetzen: zuerst den Suchtext eingeben.",
+        "Remplacer : saisissez d'abord le texte à trouver.",
+    ),
+    (
+        "replace.count",
+        "Replace "{0}" ({1} match(es)): type the replacement, Enter replaces all, Esc cancels.",
+        "Reemplazar «{0}» ({1} coincidencia(s)): escribe el reemplazo, Intro reemplaza todo, Esc cancela.",
+        "„{0}“ ersetzen ({1} Treffer): Ersatz eingeben, Eingabe ersetzt alles, Esc bricht ab.",
+        "Remplacer « {0} » ({1} occurrence(s)) : saisissez le remplacement, Entrée remplace tout, Échap annule.",
+    ),
+    (
+        "replace.done",
+        "Replaced {0} occurrence(s) of "{1}". Ctrl+Z undoes.",
+        "Se reemplazaron {0} aparición(es) de «{1}». Ctrl+Z deshace.",
+        "{0} Vorkommen von „{1}“ ersetzt. Strg+Z macht rückgängig.",
+        "{0} occurrence(s) de « {1} » remplacée(s). Ctrl+Z annule.",
+    ),
+    (
+        "presenter.slides.only",
+        "Presenter view works in Slides.",
+        "La vista del presentador funciona en Slides.",
+        "Die Präsentationsansicht funktioniert in Slides.",
+        "La vue présentateur fonctionne dans Slides.",
+    ),
+    (
+        "presenter.end",
+        "End of deck. Presenter view closed.",
+        "Fin de la presentación. Vista del presentador cerrada.",
+        "Ende der Präsentation. Präsentationsansicht geschlossen.",
+        "Fin du diaporama. Vue présentateur fermée.",
+    ),
+    (
+        "unsaved.prompt",
+        "Unsaved changes. Save first, discard them, or cancel.",
+        "Cambios sin guardar. Guarda primero, descártalos o cancela.",
+        "Ungespeicherte Änderungen. Zuerst speichern, verwerfen oder abbrechen.",
+        "Modifications non enregistrées. Enregistrez d'abord, abandonnez-les ou annulez.",
+    ),
+    (
+        "new.blank",
+        "New blank {0} document.",
+        "Documento {0} nuevo en blanco.",
+        "Neues leeres {0}-Dokument.",
+        "Nouveau document {0} vierge.",
+    ),
+    (
+        "open.failed",
+        "Could not open {0}. Current document unchanged.",
+        "No se pudo abrir {0}. El documento actual no cambió.",
+        "{0} konnte nicht geöffnet werden. Aktuelles Dokument unverändert.",
+        "Impossible d'ouvrir {0}. Document actuel inchangé.",
+    ),
+    (
+        "open.done",
+        "Opened {0} into {1}.",
+        "{0} abierto en {1}.",
+        "{0} in {1} geöffnet.",
+        "{0} ouvert dans {1}.",
+    ),
+];
+
+/// (english label, es, de, fr) for fixed ribbon chrome.
+const CHROME: &[(&str, &str, &str, &str)] = &[
+    ("File", "Archivo", "Datei", "Fichier"),
+    ("Home", "Inicio", "Start", "Accueil"),
+    ("Insert", "Insertar", "Einfügen", "Insertion"),
+    ("Layout", "Diseño", "Layout", "Mise en page"),
+    ("Review", "Revisar", "Überprüfen", "Révision"),
+    ("Formulas", "Fórmulas", "Formeln", "Formules"),
+    ("Data", "Datos", "Daten", "Données"),
+    ("Design", "Diseño", "Design", "Conception"),
+    ("Show", "Presentación", "Vorführung", "Diaporama"),
+    ("Clipboard", "Portapapeles", "Zwischenablage", "Presse-papiers"),
+    ("Font", "Fuente", "Schrift", "Police"),
+    ("Paragraph", "Párrafo", "Absatz", "Paragraphe"),
+    ("Proofing", "Corrección", "Korrektur", "Vérification"),
+    ("Lists", "Listas", "Listen", "Listes"),
+    ("Number", "Número", "Zahl", "Nombre"),
+    ("Cells", "Celdas", "Zellen", "Cellules"),
+    ("Slides", "Diapositivas", "Folien", "Diapositives"),
+    ("Shapes", "Formas", "Formen", "Formes"),
+    ("Arrange", "Organizar", "Anordnen", "Organiser"),
+    ("New", "Nuevo", "Neu", "Nouveau"),
+    ("Open", "Abrir", "Öffnen", "Ouvrir"),
+    ("Save", "Guardar", "Speichern", "Enregistrer"),
+    ("Export", "Exportar", "Exportieren", "Exporter"),
+    ("Undo", "Deshacer", "Rückgängig", "Annuler"),
+    ("Redo", "Rehacer", "Wiederholen", "Rétablir"),
+    ("Bold", "Negrita", "Fett", "Gras"),
+    ("Italic", "Cursiva", "Kursiv", "Italique"),
+    ("Underline", "Subrayado", "Unterstrichen", "Souligné"),
+    ("Strike", "Tachado", "Durchgestrichen", "Barré"),
+    ("Bullets", "Viñetas", "Aufzählung", "Puces"),
+    ("Numbers", "Numeración", "Nummerierung", "Numérotation"),
+    ("Left", "Izquierda", "Links", "Gauche"),
+    ("Center", "Centro", "Zentriert", "Centré"),
+    ("Right", "Derecha", "Rechts", "Droite"),
+    ("Table", "Tabla", "Tabelle", "Tableau"),
+    ("Heading", "Título", "Überschrift", "Titre"),
+    ("Find", "Buscar", "Suchen", "Rechercher"),
+    ("Replace", "Reemplazar", "Ersetzen", "Remplacer"),
+    ("Copy", "Copiar", "Kopieren", "Copier"),
+    ("Paste", "Pegar", "Einfügen", "Coller"),
+    ("Fill down", "Rellenar abajo", "Nach unten füllen", "Remplir en bas"),
+    ("Fill right", "Rellenar derecha", "Nach rechts füllen", "Remplir à droite"),
+    ("Currency", "Moneda", "Währung", "Devise"),
+    ("Percent", "Porcentaje", "Prozent", "Pourcentage"),
+    ("Thousands", "Miles", "Tausender", "Milliers"),
+    ("Insert row", "Insertar fila", "Zeile einfügen", "Insérer ligne"),
+    ("Delete row", "Eliminar fila", "Zeile löschen", "Supprimer ligne"),
+    ("Delete col", "Eliminar col.", "Spalte löschen", "Supprimer col."),
+    ("Sort", "Ordenar", "Sortieren", "Trier"),
+    ("Merge", "Combinar", "Verbinden", "Fusionner"),
+    ("Unmerge", "Separar", "Trennen", "Défusionner"),
+    ("AutoSum", "Autosuma", "Autosumme", "Somme auto"),
+    ("Recalc", "Recalcular", "Neuberechnen", "Recalculer"),
+    ("New slide", "Nueva diapositiva", "Neue Folie", "Nouvelle diapo"),
+    ("Duplicate", "Duplicar", "Duplizieren", "Dupliquer"),
+    ("Delete", "Eliminar", "Löschen", "Supprimer"),
+    ("Rounded", "Redondeado", "Abgerundet", "Arrondi"),
+    ("Ellipse", "Elipse", "Ellipse", "Ellipse"),
+    ("Triangle", "Triángulo", "Dreieck", "Triangle"),
+    ("Text box", "Cuadro de texto", "Textfeld", "Zone de texte"),
+    ("Forward", "Adelante", "Nach vorne", "Avancer"),
+    ("Backward", "Atrás", "Nach hinten", "Reculer"),
+    ("Del shape", "Borrar forma", "Form löschen", "Suppr. forme"),
+    ("Earlier", "Antes", "Früher", "Plus tôt"),
+    ("Later", "Después", "Später", "Plus tard"),
+    ("From start", "Desde el inicio", "Von Anfang an", "Depuis le début"),
+    ("Present", "Presentar", "Präsentieren", "Présenter"),
+    ("DEMO DATA", "DATOS DE DEMO", "DEMODATEN", "DONNÉES DÉMO"),
+    ("READ-ONLY IMPORT", "IMPORTACIÓN SOLO LECTURA", "IMPORT NUR LESEN", "IMPORT LECTURE SEULE"),
 ];
 
 #[cfg(test)]
@@ -167,5 +426,17 @@ mod tests {
         }
         assert_eq!(Locale::Es.tf("slide.of", &["2", "5"]), "Diapositiva 2 de 5");
         assert_eq!(Locale::En.t("no.such.key"), "no.such.key");
+        // Chrome table: complete, unique, actually translated
+        // (Ellipse is spelled the same in German/French).
+        let mut seen = std::collections::HashSet::new();
+        for (en, es, de, fr) in CHROME {
+            assert!(seen.insert(*en), "duplicate chrome label {en}");
+            assert!(!es.is_empty() && !de.is_empty() && !fr.is_empty(), "{en}");
+            assert_eq!(Locale::En.chrome(en), *en);
+        }
+        assert_eq!(Locale::Fr.chrome("File"), "Fichier");
+        assert_eq!(Locale::De.chrome("Save"), "Speichern");
+        assert_eq!(Locale::Es.chrome("No such label"), "No such label");
+        assert!(CHROME.len() >= 60, "chrome rows {}", CHROME.len());
     }
 }

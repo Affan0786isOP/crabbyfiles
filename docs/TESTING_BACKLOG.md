@@ -190,7 +190,9 @@ app, the testing still owed before the app can be called done.
       capability-grant UX owed; manifest generated JSON drift
       is checked by app_manifest.py check (CI wiring owed if
       absent); accent color + file-association defaults await
-      owner confirmation; long description owner-fill-in
+      owner confirmation; long description owner-fill-in;
+      native-speaker review of es/de/fr chrome strings and
+      real screen-reader pass over localized a11y labels owed
 - [ ] Standard end gate for the completed app
 - [ ] Whole-app run (2026-12-17) owed: real screen-reader pass
       over the new SuiteA11y semantics/focus/AT commands;
