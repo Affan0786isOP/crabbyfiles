@@ -1630,7 +1630,11 @@ impl SemanticApp for PaintApp {
 /// exporting stay host/user actions. Bus grants are
 /// deny-by-default and every write verb requires confirmation;
 /// the facade capability is granted read-write here because the
-/// bus gate is the deciding layer (same stance as calculator),
+/// bus gate is the deciding layer (same stance as calculator);
+/// the six read verbs are sensitive (document titles/headings,
+/// cell inputs/values, speaker notes are personal content, like
+/// text_editor.read_document/search), so `readonly` cannot read
+/// them and bus audit detail is redacted,
 /// and the facade still bounds text and audits every attempt.
 pub struct OfficeApp {
     agent: crabby_office::OfficeAgent,
@@ -1694,20 +1698,16 @@ impl SemanticApp for OfficeApp {
     }
     fn descriptors(&self) -> Vec<ActionDescriptor> {
         vec![
-            desc(
+            desc_sensitive(
                 "office",
                 "writer_summary",
-                "Writer document title, word/block counts and headings (in-process state)",
-                false,
-                false,
+                "Writer document title, word/block counts and headings (in-process state) (sensitive: document content, explicit grant)",
                 schema(&[]),
             ),
-            desc(
+            desc_sensitive(
                 "office",
                 "writer_find",
-                "Case-insensitive find in the Writer document: match count + block indexes",
-                false,
-                false,
+                "Case-insensitive find in the Writer document: match count + block indexes (sensitive: document content, explicit grant)",
                 schema(&[("needle", "string", true)]),
             ),
             desc(
@@ -1726,20 +1726,16 @@ impl SemanticApp for OfficeApp {
                 true,
                 schema(&[("needle", "string", true), ("replacement", "string", true)]),
             ),
-            desc(
+            desc_sensitive(
                 "office",
                 "sheets_summary",
-                "Workbook sheet names, used ranges and active sheet (in-process state)",
-                false,
-                false,
+                "Workbook sheet names, used ranges and active sheet (in-process state) (sensitive: document content, explicit grant)",
                 schema(&[]),
             ),
-            desc(
+            desc_sensitive(
                 "office",
                 "sheets_get_cell",
-                "Input + displayed value of one cell, e.g. B2 (sheet is a 0-based tab index)",
-                false,
-                false,
+                "Input + displayed value of one cell, e.g. B2 (sheet is a 0-based tab index) (sensitive: document content, explicit grant)",
                 schema(&[("sheet", "integer", true), ("addr", "string", true)]),
             ),
             desc(
@@ -1754,20 +1750,16 @@ impl SemanticApp for OfficeApp {
                     ("input", "string", true),
                 ]),
             ),
-            desc(
+            desc_sensitive(
                 "office",
                 "slides_summary",
-                "Deck title, slide count and slide titles (in-process state)",
-                false,
-                false,
+                "Deck title, slide count and slide titles (in-process state) (sensitive: document content, explicit grant)",
                 schema(&[]),
             ),
-            desc(
+            desc_sensitive(
                 "office",
                 "slides_notes",
-                "Speaker notes of one slide (0-based index)",
-                false,
-                false,
+                "Speaker notes of one slide (0-based index) (sensitive: document content, explicit grant)",
                 schema(&[("slide", "integer", true)]),
             ),
             desc(

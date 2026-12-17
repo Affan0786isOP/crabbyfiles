@@ -238,7 +238,7 @@ external dependencies, no telemetry):
   capability-grant UX are still owed.
 - **i18n** (`src/i18n.rs`): chrome message catalog in
   English/Spanish/German/French with English fallback
-  (`CRABBY_OFFICE_LOCALE`, else `LANG`); wired strings are
+  (`CRABBY_OFFICE_LOCALE`, else `LC_ALL`, else `LANG`); wired strings are
   the app subtitles, demo/new status, presenter status,
   ribbon tabs/groups/buttons/badges (69 chrome labels,
   incl. a11y semantic labels) and the Open/Find/Replace/

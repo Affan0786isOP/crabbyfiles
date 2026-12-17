@@ -10,3 +10,4 @@ Terminal=false
 Categories=Office;
 Keywords=crabby;office;writer;sheets;slides;documents;spreadsheet;presentation;docx;xlsx;pptx;odt;ods;odp;word;excel;powerpoint;
 StartupNotify=true
+MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.spreadsheet;application/vnd.oasis.opendocument.presentation;text/csv;

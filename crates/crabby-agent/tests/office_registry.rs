@@ -1,6 +1,7 @@
-//! Office adapter on the agent bus: deny-by-default, read
-//! summaries under `readonly`, confirmation-gated writes over
-//! in-process models, and honest unknown-action errors.
+//! Office adapter on the agent bus: deny-by-default, sensitive
+//! content reads (explicit grant, never `readonly`),
+//! confirmation-gated writes over in-process models, and
+//! honest unknown-action errors.
 
 use crabby_agent::bus::CallOptions;
 use crabby_agent::{HostOptions, Json, Registry};
@@ -39,6 +40,11 @@ fn office_verbs_registered_and_deny_by_default() {
         .iter()
         .filter(|(d, _, _)| d.mutates)
         .all(|(d, _, _)| d.requires_confirmation));
+    assert_eq!(
+        office.iter().filter(|(d, _, _)| d.sensitive).count(),
+        6,
+        "six content reads are sensitive, excluded from readonly"
+    );
 
     let err = reg
         .call(
@@ -53,8 +59,33 @@ fn office_verbs_registered_and_deny_by_default() {
 }
 
 #[test]
-fn office_reads_under_readonly_writes_need_grant_and_confirmation() {
+fn office_content_reads_are_sensitive_writes_need_grant_and_confirmation() {
+    // Document content (titles/headings/cells/notes) is
+    // sensitive like text_editor.read_document: `readonly`
+    // cannot read it, an explicit grant can.
     let mut reg = registry(&["readonly"]);
+    let err = reg
+        .call(
+            "test",
+            "office.writer_summary",
+            &args(vec![]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    let err = reg
+        .call(
+            "test",
+            "office.slides_notes",
+            &args(vec![("slide", Json::Num(0.0))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+
+    let mut reg = registry(&["office.writer_summary"]);
     let out = reg
         .call(
             "test",
@@ -73,6 +104,7 @@ fn office_reads_under_readonly_writes_need_grant_and_confirmation() {
     assert!(summary.contains("words"), "{summary}");
 
     // Readonly cannot write even when confirmed.
+    let mut reg = registry(&["readonly"]);
     let err = reg
         .call(
             "test",

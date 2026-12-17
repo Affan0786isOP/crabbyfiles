@@ -6,7 +6,8 @@
 //! Anything not in
 //! the catalog falls back to English rather than showing a key,
 //! and document content is never translated. Locale comes from
-//! `CRABBY_OFFICE_LOCALE`, else `LANG`, else English; region and
+//! `CRABBY_OFFICE_LOCALE`, else `LC_ALL`, else `LANG`, else
+//! English; region and
 //! encoding suffixes (`es_MX.UTF-8`) are accepted.
 
 /// Supported UI locales.
@@ -35,9 +36,11 @@ impl Locale {
         }
     }
 
-    /// `CRABBY_OFFICE_LOCALE`, else `LANG`, else English.
+    /// `CRABBY_OFFICE_LOCALE`, else `LC_ALL`, else `LANG`, else
+    /// English (POSIX precedence, matching sibling apps).
     pub fn from_env() -> Self {
         std::env::var("CRABBY_OFFICE_LOCALE")
+            .or_else(|_| std::env::var("LC_ALL"))
             .or_else(|_| std::env::var("LANG"))
             .map(|v| Self::from_tag(&v))
             .unwrap_or_default()
