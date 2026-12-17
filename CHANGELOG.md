@@ -7,6 +7,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (PDF qpdf producer corpus, 2026-12-17)
+- **PDF**: qpdf 12.4.2 producer corpus pinned (pikepdf
+  10.18.4 rewrites of the LibreOffice fixture, fixture tool
+  only): linearized, AES-256 R6 (user/owner passwords),
+  object-stream, and linearized+R6 shapes open, decrypt,
+  extract text, and validate hint tables clean, cross-checked
+  with poppler. The corpus exposed over-strict hint
+  validation: `/Linearized 1` (integer form) is accepted,
+  and Contents-length / shared-reference-id cross-checks
+  were dropped because qpdf writes placeholder values there
+  that would flag every qpdf-linearized file. Acrobat-produced
+  and true hybrid /XRefStm producer files remain owed. No UI
+  change, no new dependencies.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
