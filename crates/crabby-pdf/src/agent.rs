@@ -663,7 +663,7 @@ mod tests {
             AgentPermissions::default(),
         );
         let listed = api.list_attachments().unwrap();
-        assert_eq!(listed.len(), 2);
+        assert_eq!(listed.len(), 3);
         assert!(listed.iter().all(|a| a.error.is_none() && a.size > 0));
         // Bytes are content: refused without can_read_text.
         assert!(api.extract_attachment(0, 100).is_err());
