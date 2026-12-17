@@ -49,8 +49,21 @@
 //! are not applied to on-screen extraction/rendering and are
 //! warned about; alternate `/Configs` configurations are
 //! parsed for presence only — the default `/D` is what a
-//! reader applies on open, and there is no layer-toggle UI
-//! yet to select another.
+//! reader applies on open, and selecting another
+//! configuration is not supported yet.
+//!
+//! The Layers panel toggles groups through session-only
+//! overrides ([`OptionalContent::set_override`]): an override
+//! replaces the default-configuration ON/OFF state for
+//! extraction and rendering until reset or document close --
+//! it is never written back to the file. Groups listed in
+//! the default configuration's `/Locked` array refuse
+//! overrides, intent-exempt groups (no matching `/Intent`)
+//! cannot be hidden in this viewing context, and turning a
+//! `/RBGroups` member ON turns its radio siblings OFF. The
+//! panel lists groups in `/OCGs` registration order; the
+//! configuration `/Order` display tree (nested headings) is
+//! not honoured yet.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -82,6 +95,9 @@ pub struct OptionalContentGroup {
     pub visible: bool,
     /// `/Intent` names (default `["View"]`).
     pub intents: Vec<String>,
+    /// Listed in the default configuration's `/Locked`
+    /// array: the reader must not let the user toggle it.
+    pub locked: bool,
 }
 
 /// The document's optional-content model: registered groups
@@ -98,6 +114,11 @@ pub struct OptionalContent {
     states: HashMap<u32, bool>,
     config_intents: Vec<String>,
     alternate_configs: usize,
+    /// Session-only user toggles by group object number,
+    /// replacing the default-configuration state.
+    overrides: HashMap<u32, bool>,
+    /// `/RBGroups` radio-button sets, for toggle exclusivity.
+    rb_groups: Vec<Vec<u32>>,
     warnings: RefCell<Vec<String>>,
 }
 
@@ -319,6 +340,85 @@ impl OptionalContent {
         self.warnings.borrow().clone()
     }
 
+    /// Effective on-screen visibility of a group right now:
+    /// the session override when one is set and the group's
+    /// intent matches this viewing context, else the
+    /// default-configuration visibility.
+    pub fn effective_visible(&self, group: &OptionalContentGroup) -> bool {
+        match self.overrides.get(&group.object) {
+            Some(on) if self.intent_matches(&group.intents) => *on,
+            _ => group.visible,
+        }
+    }
+
+    /// True when the Layers panel may toggle this group:
+    /// registered, not `/Locked`, and its intent matches the
+    /// viewing context (an intent-exempt group cannot be
+    /// hidden here, so offering a toggle would lie).
+    pub fn is_toggleable(&self, group: &OptionalContentGroup) -> bool {
+        !group.locked && self.intent_matches(&group.intents)
+    }
+
+    /// The session override for a group, when toggled.
+    pub fn override_for(&self, object: u32) -> Option<bool> {
+        self.overrides.get(&object).copied()
+    }
+
+    /// True when any group carries a session override.
+    pub fn has_overrides(&self) -> bool {
+        !self.overrides.is_empty()
+    }
+
+    /// Set (`Some(on)`) or clear (`None`) a group's session
+    /// override. Returns false -- changing nothing -- for an
+    /// unregistered, `/Locked` or intent-exempt group.
+    /// Turning a radio-button member ON also overrides its
+    /// unlocked siblings OFF, matching reader behaviour.
+    pub fn set_override(&mut self, object: u32, on: Option<bool>) -> bool {
+        let Some(group) = self.groups.iter().find(|g| g.object == object) else {
+            return false;
+        };
+        if !self.is_toggleable(group) {
+            return false;
+        }
+        match on {
+            Some(on) => {
+                self.overrides.insert(object, on);
+                if on {
+                    let siblings: Vec<u32> = self
+                        .rb_groups
+                        .iter()
+                        .filter(|members| members.contains(&object))
+                        .flat_map(|members| members.iter().copied())
+                        .filter(|member| *member != object)
+                        .collect();
+                    for sibling in siblings {
+                        let toggleable = self
+                            .groups
+                            .iter()
+                            .find(|g| g.object == sibling)
+                            .is_some_and(|g| self.is_toggleable(g));
+                        if toggleable {
+                            self.overrides.insert(sibling, false);
+                        }
+                    }
+                }
+            }
+            None => {
+                self.overrides.remove(&object);
+            }
+        }
+        true
+    }
+
+    /// Drop every session override, back to the default
+    /// configuration. Returns true when any were set.
+    pub fn clear_overrides(&mut self) -> bool {
+        let had = !self.overrides.is_empty();
+        self.overrides.clear();
+        had
+    }
+
     pub(crate) fn warn(&self, message: String) {
         let mut warnings = self.warnings.borrow_mut();
         if warnings.len() < MAX_WARNINGS && !warnings.contains(&message) {
@@ -466,6 +566,12 @@ impl OptionalContent {
             }
         }
 
+        // /Locked groups refuse user toggles in the panel.
+        let locked: HashSet<u32> = oc
+            .ref_list(&config, "Locked", resolve)
+            .into_iter()
+            .collect();
+
         // /RBGroups radio-button exclusivity.
         if let Some(Value::Array(rb_groups)) = dict_get(&config, "RBGroups") {
             for rb in rb_groups {
@@ -479,6 +585,7 @@ impl OptionalContent {
                         .collect::<Vec<_>>(),
                     _ => continue,
                 };
+                oc.rb_groups.push(members.clone());
                 let mut kept_on = false;
                 for num in members {
                     if on_state.get(&num) == Some(&true) {
@@ -523,6 +630,7 @@ impl OptionalContent {
                 on,
                 visible,
                 intents,
+                locked: locked.contains(num),
             });
         }
         oc
@@ -765,6 +873,9 @@ impl OptionalContent {
         match value {
             Value::Null => None,
             Value::Ref(num) => {
+                if let Some(group) = self.groups.iter().find(|g| g.object == *num) {
+                    return Some(self.effective_visible(group));
+                }
                 if let Some(visible) = self.states.get(num) {
                     return Some(*visible);
                 }
@@ -1059,6 +1170,65 @@ mod tests {
             warnings.iter().any(|w| w.contains("/Sometimes")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn overrides_locked_intent_and_radio_toggles() {
+        let objects = [
+            (6, "<< /Type /OCG /Name (Base) >>"),
+            (7, "<< /Type /OCG /Name (Draft) >>"),
+            (8, "<< /Type /OCG /Name (Frame) >>"),
+            (9, "<< /Type /OCG /Name (Design) /Intent /Design >>"),
+            (10, "<< /Type /OCG /Name (Radio A) >>"),
+            (11, "<< /Type /OCG /Name (Radio B) >>"),
+            (12, "<< /Type /OCMD /OCGs [6 0 R 7 0 R] /P /AllOn >>"),
+        ];
+        let catalog = "<< /OCProperties << /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R] \
+                       /D << /BaseState /ON /OFF [7 0 R 9 0 R 11 0 R] /Locked [8 0 R] \
+                       /RBGroups [[10 0 R 11 0 R]] >> >> >>";
+        let mut oc = model(&objects, catalog);
+        let map: HashMap<u32, String> = objects
+            .iter()
+            .map(|(n, text)| (*n, text.to_string()))
+            .collect();
+        let resolve = |num: u32| map.get(&num).cloned();
+        let eff = |oc: &OptionalContent| -> Vec<bool> {
+            oc.groups()
+                .iter()
+                .map(|g| oc.effective_visible(g))
+                .collect()
+        };
+        assert_eq!(eff(&oc), [true, false, true, true, true, false]);
+        assert!(oc.groups()[2].locked);
+        assert!(
+            !oc.visibility_of_value(&Value::Ref(12), &resolve),
+            "AllOn draft off"
+        );
+
+        // Toggle the hidden draft on: membership follows.
+        assert!(oc.set_override(7, Some(true)));
+        assert_eq!(eff(&oc), [true, true, true, true, true, false]);
+        assert!(oc.visibility_of_value(&Value::Ref(12), &resolve));
+        assert_eq!(oc.override_for(7), Some(true));
+        assert!(oc.has_overrides());
+
+        // Locked and intent-exempt groups refuse; unknown too.
+        assert!(!oc.set_override(8, Some(false)), "locked");
+        assert!(!oc.set_override(9, Some(false)), "intent-exempt");
+        assert!(!oc.set_override(99, Some(true)), "unregistered");
+        assert_eq!(eff(&oc), [true, true, true, true, true, false]);
+
+        // Radio exclusivity: B on turns A off.
+        assert!(oc.set_override(11, Some(true)));
+        assert_eq!(eff(&oc), [true, true, true, true, false, true]);
+
+        // Clearing one override, then all, restores defaults.
+        assert!(oc.set_override(7, None));
+        assert_eq!(oc.override_for(7), None);
+        assert!(oc.clear_overrides());
+        assert!(!oc.has_overrides());
+        assert_eq!(eff(&oc), [true, false, true, true, true, false]);
+        assert!(!oc.clear_overrides(), "nothing left to clear");
     }
 
     #[test]
