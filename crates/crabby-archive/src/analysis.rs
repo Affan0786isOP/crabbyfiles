@@ -326,6 +326,7 @@ mod tests {
             crc32: None,
             solid: false,
             split: false,
+            decryptable: false,
             detail: String::new(),
         }
     }

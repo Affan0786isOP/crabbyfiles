@@ -5,14 +5,16 @@
 //! and RAR5 (stored) via crabby-core; create ZIP/TAR/TAR.GZ/7Z from
 //! a drag-and-drop queue (the Format button cycles all four).
 //! Password-protected entries are detected and flagged; ZIP
-//! password decryption (traditional ZipCrypto and WinZip AES)
-//! and 7z AES-256 decryption are supported in the model, and
+//! password decryption (traditional ZipCrypto and WinZip AES),
+//! 7z AES-256, and RAR4 AES-128 stored/header decryption are
+//! supported in the model, and
 //! this window prompts for the password (masked input, wrong-
 //! password retry, cancel) when opening a header-encrypted
 //! archive or previewing / extracting / testing encrypted
 //! entries. The password is used for that one operation only:
 //! never retained, logged, or persisted, so the next encrypted
-//! operation prompts again. ZIP strong/RAR encryption is
+//! operation prompts again. ZIP strong / RAR5 / compressed
+//! RAR4 encryption is
 //! refused with the reason and never prompts or fakes success.
 //!
 //! Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]
@@ -419,7 +421,7 @@ impl App {
     fn test(&mut self) {
         // Encrypted entries the model can decrypt get a prompt
         // so they are verified, not skipped. Undecryptable
-        // encryption (ZIP strong/RAR) never prompts.
+        // encryption (ZIP strong/RAR5/compressed RAR4) never prompts.
         if self.doc.has_decryptable_encrypted() {
             let detail = format!(
                 "{} password-protected {} in {} will be decrypted and verified. Enter the archive password to test them.",
@@ -612,7 +614,7 @@ impl App {
                 lines.push("Multi-disk archive: other volumes are required.".into());
             }
             if let Some(n) = z.encrypted_entries {
-                lines.push(format!("Encrypted entries: {n} (traditional ZIP password, WinZip AES and 7z AES-256 supported; ZIP strong/RAR not)"));
+                lines.push(format!("Encrypted entries: {n} (traditional ZIP password, WinZip AES, 7z AES-256 and RAR4 AES-128 stored supported; ZIP strong/RAR5/compressed RAR4 not)"));
             }
         }
         if let Some(t) = &probe.tar {
