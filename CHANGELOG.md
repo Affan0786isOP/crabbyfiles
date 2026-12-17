@@ -7,6 +7,15 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Text Editor find-state session restore (issue #13)
+- **Text Editor**: global find-bar state (open, query,
+  replacement, case/whole-word options, current match when
+  still valid) now persists in the session file as an
+  additive v1 `find` record (old builds skip it; query and
+  replacement capped at 1 KiB each, skipped never truncated;
+  `CRABBY_EDIT_SESSION=off` disables). Undo history still
+  not restored.
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries

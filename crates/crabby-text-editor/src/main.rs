@@ -67,7 +67,8 @@ use crabby_text_editor::lsp::{
     Range as LspTextRange,
 };
 use crabby_text_editor::session::{
-    default_session_path, SessionState, TabState, ThemeChoice, MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
+    default_session_path, validated_match_start, FindState, SessionState, TabState, ThemeChoice,
+    MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
 };
 use crabby_text_editor::snippets::{by_prefix, TabStopSession};
 use crabby_text_editor::{
@@ -431,6 +432,25 @@ impl App {
                 merged.truncate(MAX_FILE_FOLDS);
                 merged
             },
+            find: FindState {
+                open: self.find_open,
+                query: self.find_query.clone(),
+                replace: self.replace_text.clone(),
+                case_sensitive: self.case_sensitive,
+                whole_word: self.whole_word,
+                // Current match = the selection sitting exactly
+                // on a match (find_next's anchor=start,
+                // cursor=end convention); anything else is not
+                // a current match worth restoring.
+                current_match_start: {
+                    let doc = self.editor.doc();
+                    let selection = doc.selection();
+                    doc.find_all(&self.find_query, self.case_sensitive, self.whole_word)
+                        .iter()
+                        .find(|&&m| m == selection)
+                        .map(|&(start, _)| start)
+                },
+            },
         }
     }
 
@@ -466,6 +486,15 @@ impl App {
         self.outline_open = state.outline_open;
         self.recent = state.recent.clone();
         self.file_folds = state.file_folds.clone();
+        // Find-bar settings restore always, like theme/font;
+        // focus stays in the editor so relaunch does not steal
+        // typing into the find field.
+        self.find_open = state.find.open;
+        self.find_query = state.find.query.clone();
+        self.replace_text = state.find.replace.clone();
+        self.case_sensitive = state.find.case_sensitive;
+        self.whole_word = state.find.whole_word;
+        self.focus = Focus::Editor;
         if !restore_tabs || state.tabs.is_empty() {
             return "Ready".into();
         }
@@ -535,6 +564,19 @@ impl App {
         }
         self.editor.tabs = tabs;
         self.editor.active = state.active.min(self.editor.tabs.len() - 1);
+        // Re-select the saved current match only if its offset
+        // is still exactly a match start in the restored active
+        // tab; never jump/scroll to another match on restore.
+        let matches =
+            self.editor
+                .doc()
+                .find_all(&self.find_query, self.case_sensitive, self.whole_word);
+        if let Some((start, end)) = validated_match_start(&matches, state.find.current_match_start)
+        {
+            let doc = self.editor.doc_mut();
+            doc.anchor = start;
+            doc.cursor = end;
+        }
         let paths: Vec<PathBuf> = self
             .editor
             .tabs
