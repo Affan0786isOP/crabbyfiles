@@ -31,7 +31,9 @@
 //! encrypted; a dummy masked value / rejected attempt is shown
 //! for screenshot QA only), CRABBY_ARCHIVE_FILTER=text,
 //! CRABBY_ARCHIVE_SORT=name|size|modified,
-//! CRABBY_ARCHIVE_FORMAT=zip|tar|tar.gz|7z preselects the create format.
+//! CRABBY_ARCHIVE_FORMAT=zip|tar|tar.gz|7z preselects the create format,
+//! CRABBY_ARCHIVE_RENDER_STATE=filtered|multi-select|no-matches
+//! drives the sample into those listing states for screenshot QA.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1771,6 +1773,43 @@ fn parse_args() -> (Theme, Option<PathBuf>) {
     (theme, path)
 }
 
+/// Screenshot-QA listing states (issue #11), driving the same
+/// fields the filter box, Sort cycle, Ctrl+click multi-select
+/// and overwrite cycle set. Unknown names change nothing.
+fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
+    match state {
+        Some("filtered") => {
+            app.inspect = false;
+            app.filter = "Documents".into();
+            app.filter_focused = true;
+            app.sort = SortKey::SizeDesc;
+            app.status = format!("Sorted by {}.", app.sort_label());
+            true
+        }
+        Some("multi-select") => {
+            app.inspect = false;
+            app.selected = app
+                .doc
+                .entries
+                .iter()
+                .filter(|e| !e.is_dir)
+                .take(3)
+                .map(|e| e.index)
+                .collect();
+            app.overwrite = Overwrite::Replace;
+            app.status = format!("{} entries selected for extraction.", app.selected.len());
+            true
+        }
+        Some("no-matches") => {
+            app.inspect = false;
+            app.filter = "no-such-entry".into();
+            app.filter_focused = true;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn main() {
     let (theme, path) = parse_args();
     let text = Text::load();
@@ -1841,6 +1880,10 @@ fn main() {
         Ok("none") => app.inspect = false,
         _ => {}
     }
+    apply_render_state(
+        &mut app,
+        std::env::var("CRABBY_ARCHIVE_RENDER_STATE").ok().as_deref(),
+    );
 
     if let Ok(path) = std::env::var("CRABBY_ARCHIVE_RENDER") {
         let (w, h) = (1280u32, 800u32);
@@ -2220,5 +2263,34 @@ mod gui_wiring_tests {
         let (name, lines) = app.preview.clone().unwrap();
         assert!(name.ends_with("readme.txt"));
         assert!(lines.iter().any(|l| l.contains("Crabby Archive sample")));
+    }
+
+    #[test]
+    fn render_states_drive_real_listing_fields() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(apply_render_state(&mut app, Some("filtered")));
+        assert_eq!(app.filter, "Documents");
+        assert!(app.filter_focused);
+        assert_eq!(app.sort, SortKey::SizeDesc);
+        let visible = app.visible();
+        assert_eq!(visible.len(), 3, "{visible:?}");
+        assert!(visible.iter().all(|e| e.name.contains("Documents")));
+        assert!(visible.windows(2).all(|w| w[0].size >= w[1].size));
+
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(apply_render_state(&mut app, Some("multi-select")));
+        assert_eq!(app.selected.len(), 3);
+        assert!(app.selected.iter().all(|&i| !app.doc.entries[i].is_dir));
+        assert_eq!(app.overwrite, Overwrite::Replace);
+        assert!(app.status.contains("3 entries selected"), "{}", app.status);
+
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(apply_render_state(&mut app, Some("no-matches")));
+        assert!(app.visible().is_empty());
+
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(!apply_render_state(&mut app, Some("bogus")));
+        assert!(!apply_render_state(&mut app, None));
+        assert!(app.filter.is_empty());
     }
 }
