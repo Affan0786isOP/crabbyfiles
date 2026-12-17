@@ -9,7 +9,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::bundle::sanitize_text;
 use crate::{Backend, Service, ServiceDetail, ServiceState, Startup};
+
+pub(crate) const MAX_UNIT_FILE_BYTES: u64 = 256 * 1024;
+const MAX_UNITS: usize = 4096;
+const MAX_DEPS: usize = 256;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnitFile {
@@ -79,7 +84,59 @@ impl UnitFile {
 }
 
 fn split_list(v: &str) -> Vec<String> {
-    v.split_whitespace().map(str::to_string).collect()
+    v.split_whitespace()
+        .filter(|s| {
+            s.len() <= 255
+                && s.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | ':' | '\\' | '-')
+                })
+        })
+        .take(MAX_DEPS)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Redact credential-looking ExecStart arguments before display:
+/// unit files routinely carry `--password=...` / `--token ...`.
+/// Environment= lines are never parsed at all.
+pub(crate) fn redact_exec(exec: &str) -> String {
+    const KEYS: [&str; 8] = [
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "api-key",
+        "apikey",
+        "auth",
+        "credential",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for arg in exec.split_whitespace() {
+        if redact_next {
+            out.push("[redacted]".into());
+            redact_next = false;
+            continue;
+        }
+        let lower = arg.to_ascii_lowercase();
+        let key = lower.trim_start_matches('-');
+        if let Some((k, _)) = key.split_once('=') {
+            if KEYS.iter().any(|s| k.contains(s)) {
+                out.push(format!(
+                    "{}=[redacted]",
+                    &arg[..arg.len() - arg.split_once('=').unwrap().1.len() - 1]
+                ));
+                continue;
+            }
+        } else if KEYS
+            .iter()
+            .any(|s| key == *s || key.ends_with(&format!("-{s}")))
+        {
+            redact_next = true;
+        }
+        out.push(arg.to_string());
+    }
+    sanitize_text(&out.join(" "), 512)
 }
 
 /// Parse one `.service` unit file. Repeated list keys accumulate
@@ -92,6 +149,11 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
         path: path.into(),
         ..Default::default()
     };
+    let mut end = text.len().min(MAX_UNIT_FILE_BYTES as usize);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &text[..end];
     let joined = text.replace("\\\n", " ");
     let mut section = String::new();
     for raw in joined.lines() {
@@ -123,20 +185,19 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             if value.is_empty() {
                 slot.clear();
             } else {
-                slot.extend(split_list(value));
+                let room = MAX_DEPS.saturating_sub(slot.len());
+                slot.extend(split_list(value).into_iter().take(room));
             }
             continue;
         }
         match (section.as_str(), key) {
-            ("Unit", "Description") => u.description = value.into(),
+            ("Unit", "Description") => u.description = sanitize_text(value, 300),
             ("Service", "ExecStart") => {
-                u.exec_start = value
-                    .trim_start_matches(['-', '+', '!', '@', ':'])
-                    .to_string()
+                u.exec_start = redact_exec(value.trim_start_matches(['-', '+', '!', '@', ':']))
             }
-            ("Service", "User") => u.user = value.into(),
-            ("Service", "Type") => u.service_type = value.into(),
-            ("Service", "Restart") => u.restart = value.into(),
+            ("Service", "User") => u.user = sanitize_text(value, 64),
+            ("Service", "Type") => u.service_type = sanitize_text(value, 64),
+            ("Service", "Restart") => u.restart = sanitize_text(value, 64),
             _ => {}
         }
     }
@@ -160,12 +221,14 @@ pub fn enumerate_unit_files_in(dirs: &[PathBuf]) -> Vec<UnitFile> {
     let mut enabled: HashSet<String> = HashSet::new();
     for dir in dirs {
         if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
+            for e in rd.flatten().take(MAX_UNITS) {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name.ends_with(".wants") || name.ends_with(".requires") {
                     if let Ok(inner) = std::fs::read_dir(e.path()) {
-                        for link in inner.flatten() {
-                            enabled.insert(link.file_name().to_string_lossy().into_owned());
+                        for link in inner.flatten().take(MAX_UNITS) {
+                            if enabled.len() < MAX_UNITS {
+                                enabled.insert(link.file_name().to_string_lossy().into_owned());
+                            }
                         }
                     }
                 }
@@ -177,11 +240,16 @@ pub fn enumerate_unit_files_in(dirs: &[PathBuf]) -> Vec<UnitFile> {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
-        let mut entries: Vec<_> = rd.flatten().collect();
+        let mut entries: Vec<_> = rd.flatten().take(MAX_UNITS).collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".service") || name.contains('@') || seen.contains_key(&name) {
+            if !name.ends_with(".service")
+                || name.contains('@')
+                || seen.contains_key(&name)
+                || seen.len() >= MAX_UNITS
+                || crate::validate_service_id(&name).is_err()
+            {
                 continue;
             }
             let path = e.path();
@@ -196,9 +264,23 @@ pub fn enumerate_unit_files_in(dirs: &[PathBuf]) -> Vec<UnitFile> {
                     ..Default::default()
                 }
             } else {
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => parse_unit_file(&name, &path.display().to_string(), &text),
-                    Err(_) => continue,
+                // Bounded regular-file read only: a symlinked FIFO /
+                // device / huge file in a unit dir must not block or
+                // exhaust memory. Metadata first, then capped read.
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.is_file() && m.len() <= MAX_UNIT_FILE_BYTES => {
+                        match std::fs::read(&path) {
+                            Ok(bytes) if bytes.len() as u64 <= MAX_UNIT_FILE_BYTES => {
+                                parse_unit_file(
+                                    &name,
+                                    &path.display().to_string(),
+                                    &String::from_utf8_lossy(&bytes),
+                                )
+                            }
+                            _ => continue,
+                        }
+                    }
+                    _ => continue,
                 }
             };
             u.enabled_link = enabled.contains(&name);
@@ -219,7 +301,8 @@ pub fn parse_proc_cmdline(bytes: &[u8]) -> Vec<String> {
     bytes
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
-        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .take(64)
+        .map(|p| sanitize_text(&String::from_utf8_lossy(p), 512))
         .collect()
 }
 
@@ -273,10 +356,15 @@ pub fn apply_proc_evidence(
 pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
-        for e in rd.flatten() {
+        for e in rd.flatten().take(8192) {
             let name = e.file_name().to_string_lossy().into_owned();
             if let Ok(pid) = name.parse::<u32>() {
-                if let Ok(bytes) = std::fs::read(e.path().join("cmdline")) {
+                use std::io::Read;
+                let bytes = std::fs::File::open(e.path().join("cmdline")).and_then(|mut f| {
+                    let mut b = Vec::new();
+                    f.by_ref().take(64 * 1024).read_to_end(&mut b).map(|_| b)
+                });
+                if let Ok(bytes) = bytes {
                     let argv = parse_proc_cmdline(&bytes);
                     if !argv.is_empty() {
                         out.push((pid, argv));
@@ -411,6 +499,20 @@ mod tests {
         assert_eq!(svcs2[0].state, ServiceState::Running);
         assert_eq!(svcs2[0].main_pid, Some(100));
         assert_eq!(svcs2[0].sub_state, "proc-match");
+    }
+
+    #[test]
+    fn hostile_unit_file_sanitised_and_redacted() {
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Unit]\nDescription=evil\u{202e}name\nAfter=ok.target bad;rm ../../etc\n[Service]\nExecStart=/bin/app --password=hunter2 --token abc123 --port 8080\nEnvironment=SECRET=leak\n",
+        );
+        assert!(!u.description.contains('\u{202e}'));
+        assert_eq!(u.after, vec!["ok.target"]);
+        assert!(!u.exec_start.contains("hunter2") && !u.exec_start.contains("abc123"));
+        assert!(u.exec_start.contains("--port 8080"));
+        assert!(!format!("{u:?}").contains("leak"));
     }
 
     #[test]

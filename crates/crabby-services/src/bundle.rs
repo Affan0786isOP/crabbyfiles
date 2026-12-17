@@ -150,6 +150,16 @@ pub fn parse_filter(s: &str) -> Option<StateFilter> {
     StateFilter::ALL.into_iter().find(|f| filter_name(*f) == s)
 }
 
+pub(crate) fn sanitize_text(s: &str, cap: usize) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        .take(cap)
+        .collect()
+}
+
 pub fn serialize_prefs(p: &Prefs) -> String {
     let theme = match p.theme {
         Some(ThemeChoice::Light) => "light",
@@ -161,8 +171,8 @@ pub fn serialize_prefs(p: &Prefs) -> String {
         "# crabby-services preferences\ntheme={theme}\nfilter={}\nlocale={}\nquery={}\nselected={}\n",
         filter_name(p.filter),
         p.locale.code(),
-        p.query.replace('\n', " "),
-        p.selected.as_deref().unwrap_or(""),
+        sanitize_text(&p.query, 200),
+        &sanitize_text(p.selected.as_deref().unwrap_or(""), 255),
     )
 }
 
@@ -184,8 +194,13 @@ pub fn parse_prefs(text: &str) -> Prefs {
                     p.locale = l;
                 }
             }
-            "query" => p.query = v.trim().chars().take(200).collect(),
-            "selected" if !v.trim().is_empty() => p.selected = Some(v.trim().to_string()),
+            "query" => p.query = sanitize_text(v.trim(), 200),
+            "selected" if !v.trim().is_empty() => {
+                let s = sanitize_text(v.trim(), 255);
+                if !s.is_empty() {
+                    p.selected = Some(s);
+                }
+            }
             _ => {}
         }
     }
@@ -196,15 +211,37 @@ pub fn prefs_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("CRABBY_SERVICES_PREFS") {
         return Some(p.into());
     }
-    let home = std::env::var("HOME").ok()?;
-    Some(std::path::PathBuf::from(home).join(".config/crabby-services/prefs.txt"))
+    let home = std::path::PathBuf::from(std::env::var("HOME").ok()?);
+    if !home.is_absolute() {
+        return None;
+    }
+    Some(home.join(".config/crabby-services/prefs.txt"))
 }
 
 pub fn load_prefs() -> Prefs {
-    prefs_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| parse_prefs(&t))
-        .unwrap_or_default()
+    use std::io::Read;
+    let Some(path) = prefs_path() else {
+        return Prefs::default();
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Prefs::default();
+    };
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return Prefs::default();
+    }
+    let Ok(mut f) = std::fs::File::open(&path) else {
+        return Prefs::default();
+    };
+    let mut buf = Vec::new();
+    if f.by_ref()
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() > 64 * 1024
+    {
+        return Prefs::default();
+    }
+    parse_prefs(&String::from_utf8_lossy(&buf))
 }
 
 pub fn save_prefs(p: &Prefs) -> Result<(), String> {
@@ -212,14 +249,54 @@ pub fn save_prefs(p: &Prefs) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, serialize_prefs(p)).map_err(|e| e.to_string())
+    // Atomic save via unique create_new temp (0600 on Unix) + fsync +
+    // rename: never follows a symlink at the prefs path.
+    use std::io::Write;
+    let parent = path.parent().ok_or("prefs path has no parent")?;
+    let mut last_err = String::new();
+    for attempt in 0..16u32 {
+        let tmp = parent.join(format!(".prefs.tmp-{}-{attempt}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut f) => {
+                let write = f
+                    .write_all(serialize_prefs(p).as_bytes())
+                    .and_then(|_| f.sync_all());
+                drop(f);
+                if let Err(e) = write {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.to_string());
+                }
+                return std::fs::rename(&tmp, &path).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    e.to_string()
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = e.to_string(),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!("could not create prefs temp file: {last_err}"))
 }
 
 fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    // Formula-injection guard: spreadsheet apps execute leading
+    // = + - @ (after optional tab/CR) as formulas.
+    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{s}")
     } else {
         s.to_string()
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
     }
 }
 
@@ -312,6 +389,8 @@ mod tests {
         let csv = export_csv(&svcs);
         assert!(csv.starts_with("id,name,"));
         assert!(csv.contains("\"a, \"\"quoted\"\" desc\""));
+        svcs[1].description = "=2+2".into();
+        assert!(export_csv(&svcs).contains("'=2+2"));
         let h = health(&svcs);
         assert_eq!(h.counts.total, svcs.len());
         assert!(h.verdict.contains("failed"));

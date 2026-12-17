@@ -171,10 +171,12 @@ struct App {
     demo: bool,
     locale: Locale,
     focus_action: Option<usize>,
+    theme_choice: Option<ThemeChoice>,
+    no_persist: bool,
 }
 
 impl App {
-    fn new(theme: Theme, demo: bool) -> Self {
+    fn new(theme: Theme, demo: bool, theme_choice: Option<ThemeChoice>) -> Self {
         let prefs = if demo { Prefs::default() } else { load_prefs() };
         let mut app = Self {
             theme,
@@ -192,6 +194,8 @@ impl App {
             demo,
             locale: prefs.locale,
             focus_action: None,
+            theme_choice,
+            no_persist: true,
         };
         app.refresh();
         if app.selected.is_none() {
@@ -231,11 +235,11 @@ impl App {
     }
 
     fn persist(&self) {
-        if self.demo {
+        if self.demo || self.no_persist {
             return;
         }
         let _ = save_prefs(&Prefs {
-            theme: None,
+            theme: self.theme_choice,
             filter: self.filter,
             query: self.query.clone(),
             selected: self.selected.clone(),
@@ -270,6 +274,7 @@ impl App {
         } else {
             service_detail(self.backend, id).ok()
         };
+        self.persist();
     }
 
     fn move_selection(&mut self, delta: i32, page: usize) {
@@ -1385,8 +1390,11 @@ fn main() {
                 .ok()
                 .and_then(|v| parse_theme(&v))
         })
+        .or_else(|| if args.demo { None } else { load_prefs().theme })
         .unwrap_or(ThemeChoice::Glass);
-    let mut app = App::new(theme_from(choice), args.demo);
+    let mut app = App::new(theme_from(choice), args.demo, Some(choice));
+    app.no_persist =
+        args.demo || args.render.is_some() || std::env::var_os("CRABBY_SERVICES_RENDER").is_some();
     if let Some(loc) = args.locale.or_else(|| {
         std::env::var("CRABBY_SERVICES_LOCALE")
             .ok()
@@ -1474,7 +1482,9 @@ fn main() {
             Some(Event::Text(s)) => {
                 if app.gate.pending.is_none() {
                     app.query.push_str(&s);
+                    app.query = app.query.chars().take(200).collect();
                     app.scroll = 0;
+                    app.persist();
                 }
             }
             Some(Event::Key {
@@ -1498,10 +1508,12 @@ fn main() {
                             app.query.clear();
                             app.filter = StateFilter::All;
                             app.scroll = 0;
+                            app.persist();
                         }
                         Key::Backspace => {
                             app.query.pop();
                             app.scroll = 0;
+                            app.persist();
                         }
                         Key::Down => app.move_selection(1, page),
                         Key::Up => app.move_selection(-1, page),

@@ -357,11 +357,46 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
             "TasksCurrent" => d.tasks_current = value.parse().ok(),
             "ActiveEnterTimestamp" => d.active_since = value.into(),
             "ExecStart" => d.exec_start = parse_exec_start(value),
-            "Requires" => d.requires = value.split_whitespace().map(str::to_string).collect(),
-            "Wants" => d.wants = value.split_whitespace().map(str::to_string).collect(),
-            "After" => d.after = value.split_whitespace().map(str::to_string).collect(),
-            "Before" => d.before = value.split_whitespace().map(str::to_string).collect(),
-            "Conflicts" => d.conflicts = value.split_whitespace().map(str::to_string).collect(),
+            "Requires" => {
+                d.requires = value
+                    .split_whitespace()
+                    .filter(|s| s.len() <= 255)
+                    .take(256)
+                    .map(str::to_string)
+                    .collect()
+            }
+            "Wants" => {
+                d.wants = value
+                    .split_whitespace()
+                    .filter(|s| s.len() <= 255)
+                    .take(256)
+                    .map(str::to_string)
+                    .collect()
+            }
+            "After" => {
+                d.after = value
+                    .split_whitespace()
+                    .filter(|s| s.len() <= 255)
+                    .take(256)
+                    .map(str::to_string)
+                    .collect()
+            }
+            "Before" => {
+                d.before = value
+                    .split_whitespace()
+                    .filter(|s| s.len() <= 255)
+                    .take(256)
+                    .map(str::to_string)
+                    .collect()
+            }
+            "Conflicts" => {
+                d.conflicts = value
+                    .split_whitespace()
+                    .filter(|s| s.len() <= 255)
+                    .take(256)
+                    .map(str::to_string)
+                    .collect()
+            }
             _ => {}
         }
     }
@@ -373,14 +408,14 @@ fn parse_exec_start(value: &str) -> String {
     if let Some(start) = value.find("argv[]=") {
         let rest = &value[start + "argv[]=".len()..];
         let end = rest.find(';').unwrap_or(rest.len());
-        return rest[..end].trim().to_string();
+        return unitfiles::redact_exec(rest[..end].trim());
     }
     if let Some(start) = value.find("path=") {
         let rest = &value[start + "path=".len()..];
         let end = rest.find(|c| c == ';' || c == ' ').unwrap_or(rest.len());
-        return rest[..end].trim().to_string();
+        return unitfiles::redact_exec(rest[..end].trim());
     }
-    value.to_string()
+    unitfiles::redact_exec(value)
 }
 
 // ---------- SysV init fallback ----------

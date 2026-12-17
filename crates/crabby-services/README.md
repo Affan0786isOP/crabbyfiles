@@ -32,7 +32,7 @@ exec, unit file, Requires/Wants/After/Conflicts), Tab focus ring over
 action buttons with Enter/Space to request (confirmation still
 required), Light/Dark/Glass, labels in en/fr/de/es
 (`--locale`, `CRABBY_SERVICES_LOCALE`), preferences persisted to
-`~/.config/crabby-services/prefs.txt` (filter/query/selection/locale).
+`~/.config/crabby-services/prefs.txt` (theme/filter/query/selection/locale; bounded load, atomic 0600 save). Unit-file parsing is bounded/sanitised, `Environment=` is never read, and credential-looking `ExecStart` arguments are redacted before display.
 
 ```
 crabby-services [--theme light|dark|glass] [--locale en|fr|de|es]
