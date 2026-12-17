@@ -154,7 +154,7 @@ pub fn filter_bar_layout(
     // layout must agree between draw and hit-test without a
     // text measurer) so longer languages never overlap.
     fn est_w(label: &str, min: f32) -> f32 {
-        (label.chars().count() as f32 * 7.4 + 26.0).max(min)
+        (label.chars().count() as f32 * 6.4 + 20.0).max(min)
     }
     let mut chips = Vec::new();
     let mut labels = Vec::new();
@@ -166,7 +166,7 @@ pub fn filter_bar_layout(
         for (group_key, items) in groups {
             let group = crate::i18n::t(group_key);
             labels.push((group.clone(), x, y + 20.0));
-            x += (group.chars().count() as f32 * 7.0 + 14.0).max(40.0);
+            x += (group.chars().count() as f32 * 6.4 + 12.0).max(38.0);
             for (label_key, min_w, action, active) in *items {
                 let label = if label_key.starts_with("filter.") {
                     crate::i18n::t(label_key)
@@ -279,13 +279,13 @@ pub fn filter_bar_layout(
                     ),
                     (
                         "1\u{2013}100 MB",
-                        84.0,
+                        76.0,
                         FilterAction::Size(SizeBucket::Medium),
                         f.size == SizeBucket::Medium,
                     ),
                     (
                         "> 100 MB",
-                        80.0,
+                        72.0,
                         FilterAction::Size(SizeBucket::Large),
                         f.size == SizeBucket::Large,
                     ),
@@ -302,25 +302,25 @@ pub fn filter_bar_layout(
                     ),
                     (
                         "filter.today",
-                        62.0,
+                        56.0,
                         FilterAction::Modified(ModifiedBucket::Today),
                         f.modified == ModifiedBucket::Today,
                     ),
                     (
                         "filter.week",
-                        66.0,
+                        60.0,
                         FilterAction::Modified(ModifiedBucket::Week),
                         f.modified == ModifiedBucket::Week,
                     ),
                     (
                         "filter.month",
-                        72.0,
+                        66.0,
                         FilterAction::Modified(ModifiedBucket::Month),
                         f.modified == ModifiedBucket::Month,
                     ),
                     (
                         "filter.year",
-                        54.0,
+                        50.0,
                         FilterAction::Modified(ModifiedBucket::Year),
                         f.modified == ModifiedBucket::Year,
                     ),
@@ -1015,6 +1015,16 @@ mod tests {
             assert!(chip.rect.left() >= r.left() + 16.0, "{chip:?}");
             assert!(chip.rect.right() <= r.right() - 16.0, "{chip:?}");
             assert!(chip.rect.height() >= 28.0);
+        }
+        // No two chips overlap (Clear-all included).
+        for (i, a) in chips.iter().enumerate() {
+            for b in &chips[i + 1..] {
+                let overlap = a.rect.left() < b.rect.right()
+                    && b.rect.left() < a.rect.right()
+                    && a.rect.top() < b.rect.bottom()
+                    && b.rect.top() < a.rect.bottom();
+                assert!(!overlap, "{a:?} vs {b:?}");
+            }
         }
         assert!(chips.iter().any(|c| c.action == FilterAction::Clear));
         // Clicking the active facet toggles it off; Clear resets.
