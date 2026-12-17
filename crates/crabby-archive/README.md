@@ -86,6 +86,11 @@ new dependencies). Container/codec work is reused read-only from
   remove (removing the first of two same-name items promotes
   the duplicate back to Ready; queued symlinks are marked and
   never followed).
+- En/Fr/De/Es chrome i18n (`--locale`/`CRABBY_ARCHIVE_LOCALE`/
+  `LANG`; entry names/model errors verbatim). Standalone
+  identity: `apps/archive/app.toml` (tier 1) with generated
+  website/listing JSON; packaging prep only — unsigned, no
+  default-handler claim, no distribution yet.
 - Light / Dark / Glass themes, Windows-familiar toolbar + table +
   sidebar layout, drop an archive to open it, drop files to queue.
 - Containment: open is size-capped (512 MiB) with a listed-entry
@@ -100,7 +105,7 @@ new dependencies). Container/codec work is reused read-only from
 ## Use
 
 ```sh
-cargo run --manifest-path crates/crabby-archive/Cargo.toml -- [--theme light|dark|glass] [ARCHIVE]
+cargo run --manifest-path crates/crabby-archive/Cargo.toml -- [--theme light|dark|glass] [--locale en|fr|de|es] [ARCHIVE]
 ```
 
 Keys: `E` extract all, `T` test, `I` inspect, `P` preview,
