@@ -1537,8 +1537,8 @@ pub enum ArchiveFormat {
     /// zstd stream; may wrap a tar archive or a single file.
     Zstd,
     SevenZip,
-    /// RAR5 (stored entries readable; compressed entries list only)
-    /// or RAR4 (detected, unsupported).
+    /// RAR5 or RAR4 (stored entries readable; compressed entries
+    /// list only).
     Rar,
 }
 
