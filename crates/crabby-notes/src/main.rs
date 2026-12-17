@@ -885,6 +885,87 @@ impl App {
         }
     }
 
+    /// Drive the app into a named headless-render state for
+    /// screenshots (`CRABBY_NOTES_RENDER_STATE`). Every state
+    /// goes through the same view/query/selection fields the
+    /// window controls set; unknown names change nothing.
+    fn apply_render_state(&mut self, state: Option<&str>) {
+        match state {
+            Some("edit") => {
+                self.focus = Focus::Body;
+                let mid = self.body_buf.text().len() / 2;
+                self.body_buf.set_cursor(mid);
+                self.status = if self.demo {
+                    "Editing demo note — changes are not saved.".into()
+                } else {
+                    "Editing — autosaves in a moment (Ctrl+S saves now).".into()
+                };
+            }
+            Some("history") => {
+                self.panel = Some(Panel::History);
+                self.status = "Revision history: restore, restore a copy, or pin a draft.".into();
+            }
+            Some("links") => {
+                self.panel = Some(Panel::Links);
+                self.status = "Outgoing, backlinks, related notes and link health.".into();
+            }
+            Some("library") => {
+                self.panel = Some(Panel::Library);
+                self.status = "Library totals, attachment audit and markdown export.".into();
+            }
+            Some("search") => {
+                self.query = "markdown #demo".into();
+                self.focus = Focus::Search;
+                let ids = self.visible_ids();
+                self.selected = ids.first().copied();
+                self.sync_buffers();
+                self.status = "Ranked search: snippet and score on each card.".into();
+            }
+            Some("tag") => {
+                self.focus = Focus::Tag;
+                self.tag_input = "release".into();
+                self.status = "Type a tag, Enter adds it, Esc cancels.".into();
+            }
+            Some("archived") => {
+                self.view = View::Archived;
+                self.query.clear();
+                self.selected = self.visible_ids().first().copied();
+                self.sync_buffers();
+                self.status = "Archived notes stay out of All Notes until restored.".into();
+            }
+            Some("notebook") => {
+                // The demo store's Work notebook; fall back to
+                // the first notebook in a real store.
+                let notebook = self
+                    .store
+                    .notebooks
+                    .iter()
+                    .find(|nb| nb.name == "Work")
+                    .or_else(|| self.store.notebooks.first())
+                    .map(|nb| (nb.id, nb.name.clone()));
+                if let Some((id, name)) = notebook {
+                    self.view = View::Notebook(id);
+                    self.query.clear();
+                    self.selected = self.visible_ids().first().copied();
+                    self.sync_buffers();
+                    self.status = format!("{name} notebook: notes filed under {name}.");
+                }
+            }
+            Some("no-matches") => {
+                self.query = "atlantis".into();
+                self.focus = Focus::Search;
+                self.selected = None;
+                self.sync_buffers();
+                self.status = "No notes match that search. Clear it to see every note.".into();
+            }
+            Some("a11y-focus") => {
+                self.status =
+                    "Keyboard focus on Search. Tab moves, Enter or Space activates.".into();
+            }
+            _ => {}
+        }
+    }
+
     fn editor_action(&mut self, i: usize) {
         let Some(id) = self.selected else { return };
         let Some(note) = self.store.note(id).cloned() else {
@@ -3680,7 +3761,8 @@ Ctrl+Y undo/redo, Ctrl+Backspace deletes a word); the body shows
 markdown source while editing, Esc returns to the preview.
 Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|
-library|search|a11y-focus renders those states for screenshots.
+library|search|archived|notebook|no-matches|a11y-focus renders
+those states for screenshots.
 History / Links / Library chips open inspector panels
 (revision restore/copy/pin, link health, export all).
 Keyboard: Tab/Shift+Tab move focus through every control,
@@ -3748,48 +3830,7 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_NOTES_RENDER").ok())
     {
-        match std::env::var("CRABBY_NOTES_RENDER_STATE").as_deref() {
-            Ok("edit") => {
-                app.focus = Focus::Body;
-                let mid = app.body_buf.text().len() / 2;
-                app.body_buf.set_cursor(mid);
-                app.status = if app.demo {
-                    "Editing demo note — changes are not saved.".into()
-                } else {
-                    "Editing — autosaves in a moment (Ctrl+S saves now).".into()
-                };
-            }
-            Ok("history") => {
-                app.panel = Some(Panel::History);
-                app.status = "Revision history: restore, restore a copy, or pin a draft.".into();
-            }
-            Ok("links") => {
-                app.panel = Some(Panel::Links);
-                app.status = "Outgoing, backlinks, related notes and link health.".into();
-            }
-            Ok("library") => {
-                app.panel = Some(Panel::Library);
-                app.status = "Library totals, attachment audit and markdown export.".into();
-            }
-            Ok("search") => {
-                app.query = "markdown #demo".into();
-                app.focus = Focus::Search;
-                let ids = app.visible_ids();
-                app.selected = ids.first().copied();
-                app.sync_buffers();
-                app.status = "Ranked search: snippet and score on each card.".into();
-            }
-            Ok("tag") => {
-                app.focus = Focus::Tag;
-                app.tag_input = "release".into();
-                app.status = "Type a tag, Enter adds it, Esc cancels.".into();
-            }
-            Ok("a11y-focus") => {
-                app.status =
-                    "Keyboard focus on Search. Tab moves, Enter or Space activates.".into();
-            }
-            _ => {}
-        }
+        app.apply_render_state(std::env::var("CRABBY_NOTES_RENDER_STATE").ok().as_deref());
         let (w, h) = (1440u32, 900u32);
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_NOTES_RENDER_STATE").as_deref() == Ok("a11y-focus") {
@@ -4356,5 +4397,52 @@ mod gui_wiring_tests {
         app.click(Point::new(bg.x() + 6.0, bg.y() + 6.0), 1440.0, 900.0);
         assert_eq!(app.focus, Focus::None, "no fall-through to body");
         assert_eq!(app.panel, Some(Panel::Library));
+    }
+
+    #[test]
+    fn render_states_drive_real_views() {
+        // Archived: the demo packing list, out of All Notes.
+        let mut app = demo_app();
+        app.apply_render_state(Some("archived"));
+        assert_eq!(app.view, View::Archived);
+        assert!(app.query.is_empty());
+        assert_eq!(app.visible_ids().len(), 1);
+        let selected = app.store.note(app.selected.unwrap()).unwrap();
+        assert!(selected.archived);
+        assert_eq!(selected.title, "Old packing list (demo)");
+
+        // Notebook: the demo Work notebook and its one note.
+        let mut app = demo_app();
+        app.apply_render_state(Some("notebook"));
+        let work = app
+            .store
+            .notebooks
+            .iter()
+            .find(|nb| nb.name == "Work")
+            .unwrap()
+            .id;
+        assert_eq!(app.view, View::Notebook(work));
+        assert_eq!(app.visible_ids().len(), 1);
+        assert_eq!(
+            app.store.note(app.selected.unwrap()).unwrap().title,
+            "Release checklist (demo)"
+        );
+
+        // No-matches: honest empty search, nothing selected.
+        let mut app = demo_app();
+        app.apply_render_state(Some("no-matches"));
+        assert_eq!(app.query, "atlantis");
+        assert_eq!(app.focus, Focus::Search);
+        assert!(app.visible_ids().is_empty());
+        assert_eq!(app.selected, None);
+
+        // Unknown / absent states change nothing.
+        let mut app = demo_app();
+        let before = app.selected;
+        app.apply_render_state(Some("bogus"));
+        app.apply_render_state(None);
+        assert_eq!(app.view, View::All);
+        assert!(app.query.is_empty());
+        assert_eq!(app.selected, before);
     }
 }
