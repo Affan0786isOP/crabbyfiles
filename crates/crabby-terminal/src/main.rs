@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 use crabby_suite_ui::chrome::{self as suite, HitMeta, Hits};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
 use crabby_terminal::links::{find_links, link_at, LinkKind};
-use crabby_terminal::panes::{PaneFocus, SplitLayout, SplitOrientation};
+use crabby_terminal::panes::{PaneDirection, PaneFocus, SplitLayout, SplitOrientation};
 use crabby_terminal::persistence::{
     clamp_font_size, default_session_path, SessionState, SplitState, TabState, MAX_FONT_SIZE,
     MIN_FONT_SIZE,
@@ -3333,8 +3333,16 @@ fn main() {
                             }
                         }
                         Key::Left | Key::Right | Key::Up | Key::Down if modifiers.alt => {
+                            // Directional: only moves along the split
+                            // axis, never wraps past the edge pane.
+                            let direction = match key {
+                                Key::Left => PaneDirection::Left,
+                                Key::Right => PaneDirection::Right,
+                                Key::Up => PaneDirection::Up,
+                                _ => PaneDirection::Down,
+                            };
                             if let Some((layout, _)) = &mut app.split {
-                                layout.focus = layout.focus.toggled();
+                                layout.focus_direction(direction);
                             }
                         }
                         Key::Char(c) if modifiers.alt && c.is_ascii_digit() && c != '0' => {
