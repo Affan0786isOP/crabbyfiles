@@ -7,6 +7,16 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Notes screenshot states, issue #11)
+- **Notes**: archived / Work-notebook / no-matches-search
+  screenshot states in Light/Dark/Glass
+  (`screenshots/apps/notes/notes-{archived,notebook,no-matches}-*.png`,
+  Notes 36 to 45 shots, gallery 1090 to 1099), distinct from
+  the tag/pinned/trash set. Render-state selection refactored
+  into a tested `apply_render_state` driving the same
+  view/query/selection fields as the window; unknown names
+  inert. Demo data only, labelled in-shot.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
