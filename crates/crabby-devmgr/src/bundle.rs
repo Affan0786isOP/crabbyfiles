@@ -287,19 +287,25 @@ pub fn problem_devices(devices: &[Device]) -> Vec<&Device> {
 
 // ---------- export ----------
 fn csv_field(s: &str) -> String {
-    // Spreadsheet formula injection: device/manufacturer names are OS data;
-    // a leading =, +, -, @, tab or CR must not execute as a formula.
-    let guarded;
-    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        guarded = format!("'{s}");
-        &guarded
-    } else {
-        s
-    };
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    // Spreadsheet formula injection: device/manufacturer names are OS
+    // data. Importers may trim leading whitespace (spaces, tabs, CR)
+    // before deciding a cell is a formula, so look past it:
+    // `" =cmd"`, `"\t=cmd"` and `"\r=cmd"` are guarded like `"=cmd"`.
+    let guarded = if s.trim_start().starts_with(['=', '+', '-', '@']) {
+        format!("'{s}")
     } else {
         s.to_string()
+    };
+    // RFC 4180 quoting; leading/trailing whitespace is quoted too so
+    // it survives parsers that trim unquoted fields, and a bare CR
+    // can never split the record.
+    if guarded.contains([',', '"', '\n', '\r'])
+        || s.starts_with(char::is_whitespace)
+        || s.ends_with(char::is_whitespace)
+    {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
     }
 }
 pub fn export_csv(devices: &[Device]) -> String {
@@ -469,6 +475,16 @@ mod tests {
         assert!(csv.contains("'=2+5"), "{csv}");
         assert!(csv.contains("'@SUM(A1)"), "{csv}");
         assert!(csv.contains("\"a\rb\""), "{csv}");
+        // Whitespace-prefixed formulas are guarded too.
+        for evil_name in [" =cmd", "\t=cmd", "\r=cmd"] {
+            let mut evil = dev("pci:4", Status::Working);
+            evil.name = evil_name.into();
+            let csv = export_csv(&[evil]);
+            assert!(
+                csv.contains(&format!("\"'{evil_name}\"")),
+                "{evil_name:?} in {csv:?}"
+            );
+        }
     }
     #[test]
     fn problems_and_a11y_tree() {

@@ -362,43 +362,91 @@ impl Default for PersistedState {
     }
 }
 
-fn write_atomic_private(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+/// Per-file load caps. Privacy/policy are a handful of lines;
+/// the quarantine registry and audit log get generous but finite
+/// room. A file over its cap is a load error, never a silent
+/// reset — and because the app runs session-only on a load
+/// error, an oversized/corrupt file is never overwritten.
+const MAX_PRIVACY_BYTES: u64 = 64 * 1024;
+const MAX_POLICY_BYTES: u64 = 64 * 1024;
+const MAX_QUARANTINE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_AUDIT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_state_text(dir: &Path, name: &str, cap: u64) -> Result<Option<String>, String> {
+    match crate::read_bounded(&dir.join(name), cap)? {
+        None => Ok(None),
+        Some(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| {
+            format!(
+                "{name} in {} is not valid UTF-8; refusing to load or overwrite it",
+                dir.display()
+            )
+        }),
+    }
+}
+
+/// Strict privacy-file validation for load. `apply_serialized`
+/// stays lenient for in-memory use, but a persisted file with a
+/// malformed line, an unknown toggle id, a bad value, or an
+/// attempt to flip a locked toggle is corrupt/tampered:
+/// loading it leniently and saving later would silently destroy
+/// the original. Refuse instead (the app then runs
+/// session-only and overwrites nothing).
+fn validate_privacy_text(state: &PersistedState, text: &str) -> Result<(), String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (id, v) = line.split_once('=').ok_or_else(|| {
+            format!("corrupt privacy line {line:?}; refusing to load or overwrite privacy.txt")
+        })?;
+        let toggle = state.privacy.get(id.trim()).ok_or_else(|| {
+            format!(
+                "unknown privacy toggle {id:?} in privacy.txt; refusing to load or overwrite it"
+            )
+        })?;
+        let enabled = match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => {
+                return Err(format!(
+                "bad privacy value {other:?} for {id}; refusing to load or overwrite privacy.txt"
+            ))
+            }
+        };
+        if toggle.locked && enabled != toggle.enabled {
+            return Err(format!(
+                "privacy.txt tries to flip locked toggle {id:?}; refusing to load or overwrite it"
+            ));
         }
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+    Ok(())
 }
 
 impl PersistedState {
     /// Load state from `dir`. Missing files = defaults for that
-    /// piece. A present-but-corrupt audit/quarantine/policy file
-    /// is an error (never silently reset); privacy values are
-    /// applied leniently onto defaults (locked toggles win).
+    /// piece. A present file that is oversized, a symlink, not
+    /// UTF-8, or corrupt (audit chain, quarantine registry,
+    /// agent policy, or privacy — including unknown toggles and
+    /// locked-toggle flips) is an error, never a silent reset:
+    /// the caller runs session-only and overwrites nothing.
     pub fn load(dir: &Path) -> Result<Self, String> {
         let mut state = Self::default();
-        if let Ok(text) = std::fs::read_to_string(dir.join("privacy.txt")) {
+        if let Some(text) = read_state_text(dir, "privacy.txt", MAX_PRIVACY_BYTES)? {
+            validate_privacy_text(&state, &text)?;
             state.privacy.apply_serialized(&text);
         }
-        if let Ok(text) = std::fs::read_to_string(dir.join("agent-policy.txt")) {
+        if let Some(text) = read_state_text(dir, "agent-policy.txt", MAX_POLICY_BYTES)? {
             state.policy = AgentPolicy::parse_serialized(&text)?;
         }
-        if let Ok(text) = std::fs::read_to_string(dir.join("quarantine.txt")) {
+        if let Some(text) = read_state_text(dir, "quarantine.txt", MAX_QUARANTINE_BYTES)? {
             state.quarantine = QuarantineStore::parse(&text)?;
         }
-        if let Ok(text) = std::fs::read_to_string(dir.join("audit.txt")) {
+        // Remember where held bytes must live so
+        // restore/delete/verify can refuse registry entries
+        // pointing outside the quarantine directory.
+        state.quarantine.quarantine_dir = Some(Self::quarantine_dir(dir));
+        if let Some(text) = read_state_text(dir, "audit.txt", MAX_AUDIT_BYTES)? {
             // AuditLog::parse verifies the hash chain.
             state.audit = AuditLog::parse(&text)
                 .map_err(|e| format!("audit log in {} failed verification: {e}", dir.display()))?;
@@ -406,12 +454,65 @@ impl PersistedState {
         Ok(state)
     }
 
+    /// Save all four state files. Every file is first staged to
+    /// a unique `create_new` `0600` temp (written + fsynced);
+    /// only when all four staged successfully are they renamed
+    /// over the live files, then the directory is fsynced. A
+    /// staging failure therefore changes nothing on disk. The
+    /// rename phase itself is still sequential — a failure
+    /// part-way through it can leave a mixed generation — but
+    /// each individual file is always whole, and the audit
+    /// chain / parsers verify on next load rather than trusting
+    /// a torn set. There is no multi-file transaction here and
+    /// none is claimed.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
-        write_atomic_private(&dir.join("privacy.txt"), &self.privacy.serialize())?;
-        write_atomic_private(&dir.join("agent-policy.txt"), &self.policy.serialize())?;
-        write_atomic_private(&dir.join("quarantine.txt"), &self.quarantine.serialize())?;
-        write_atomic_private(&dir.join("audit.txt"), &self.audit.serialize())?;
-        Ok(())
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            // Only chmod a real directory: following a symlinked
+            // state dir to chmod its target would be a surprise.
+            let is_real_dir = std::fs::symlink_metadata(dir)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_real_dir {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let files: [(PathBuf, String); 4] = [
+            (dir.join("privacy.txt"), self.privacy.serialize()),
+            (dir.join("agent-policy.txt"), self.policy.serialize()),
+            (dir.join("quarantine.txt"), self.quarantine.serialize()),
+            (dir.join("audit.txt"), self.audit.serialize()),
+        ];
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (path, text) in &files {
+            match crate::stage_private_temp(path, text.as_bytes()) {
+                Ok(tmp) => staged.push((tmp, path.clone())),
+                Err(e) => {
+                    for (tmp, _) in &staged {
+                        let _ = std::fs::remove_file(tmp);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let mut renamed = 0usize;
+        for (tmp, path) in &staged {
+            if let Err(e) = std::fs::rename(tmp, path) {
+                for (tmp, _) in &staged[renamed..] {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return Err(format!(
+                    "cannot replace {}: {e} ({renamed} of {} state files already updated; each file is whole, next load verifies)",
+                    path.display(),
+                    staged.len()
+                ));
+            }
+            renamed += 1;
+        }
+        crate::sync_parent_dir(&dir.join("privacy.txt"))
     }
 
     /// Where quarantined bytes live: inside the state dir, not a
@@ -548,6 +649,111 @@ mod tests {
         )
         .unwrap();
         assert!(PersistedState::load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_state_planted_temp_symlinks_not_followed() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-security-depth-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"important").unwrap();
+        // Plant symlinks at every predictable temp name the old
+        // writer used, plus the destination names.
+        for name in [
+            "privacy.tmp",
+            "agent-policy.tmp",
+            "quarantine.tmp",
+            "audit.tmp",
+        ] {
+            std::os::unix::fs::symlink(&victim, dir.join(name)).unwrap();
+        }
+        let mut state = PersistedState::default();
+        state.privacy.set("agent-api", true).unwrap();
+        state.save(&dir).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"important");
+        for name in [
+            "privacy.txt",
+            "agent-policy.txt",
+            "quarantine.txt",
+            "audit.txt",
+        ] {
+            let md = std::fs::symlink_metadata(dir.join(name)).unwrap();
+            assert!(md.is_file() && !md.file_type().is_symlink(), "{name}");
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(md.permissions().mode() & 0o777, 0o600, "{name}");
+        }
+        let loaded = PersistedState::load(&dir).unwrap();
+        assert!(loaded.privacy.get("agent-api").unwrap().enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_state_oversized_and_corrupt_refused_not_clobbered() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-security-depth-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Oversized privacy file: load error, bytes untouched.
+        let big = vec![b'x'; (MAX_PRIVACY_BYTES + 1) as usize];
+        std::fs::write(dir.join("privacy.txt"), &big).unwrap();
+        assert!(PersistedState::load(&dir).is_err());
+        assert_eq!(std::fs::read(dir.join("privacy.txt")).unwrap(), big);
+        std::fs::remove_file(dir.join("privacy.txt")).unwrap();
+
+        // Corrupt privacy variants: malformed, unknown toggle,
+        // bad value, locked-toggle flip. Each is a load error
+        // and the file is left exactly as found.
+        for text in [
+            "not-a-setting\n",
+            "future-toggle=1\n",
+            "agent-api=maybe\n",
+            "telemetry=1\n",
+            "audit-logging=0\n",
+        ] {
+            std::fs::write(dir.join("privacy.txt"), text).unwrap();
+            assert!(PersistedState::load(&dir).is_err(), "{text:?}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("privacy.txt")).unwrap(),
+                text
+            );
+        }
+        std::fs::remove_file(dir.join("privacy.txt")).unwrap();
+
+        // Oversized audit/quarantine/policy files likewise.
+        for (name, cap) in [
+            ("audit.txt", MAX_AUDIT_BYTES),
+            ("quarantine.txt", MAX_QUARANTINE_BYTES),
+            ("agent-policy.txt", MAX_POLICY_BYTES),
+        ] {
+            let big = vec![b'y'; (cap + 1) as usize];
+            std::fs::write(dir.join(name), &big).unwrap();
+            assert!(PersistedState::load(&dir).is_err(), "{name}");
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), big, "{name}");
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_state_symlink_state_file_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-security-depth-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let elsewhere = dir.join("elsewhere.txt");
+        std::fs::write(&elsewhere, "agent-api=1\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("privacy.txt")).unwrap();
+        assert!(PersistedState::load(&dir).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).unwrap(),
+            "agent-api=1\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

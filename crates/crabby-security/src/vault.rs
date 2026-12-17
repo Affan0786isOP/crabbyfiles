@@ -1146,42 +1146,19 @@ pub struct VaultHealth {
 
 // ------------------------------------------------------------ file I/O
 
-/// Atomically write sealed vault bytes: temp file in the same
-/// directory, `0600` on Unix, fsync, rename over the target. A
-/// crash mid-write leaves the previous vault intact.
+/// Atomically write sealed vault bytes: unique `create_new`
+/// temp file in the same directory (`0600` at creation on
+/// Unix), fsync, rename over the target, parent-directory
+/// fsync. A crash mid-write leaves the previous vault intact,
+/// and a symlink planted at a guessed temp path is never
+/// followed (the temp name is unpredictable and `create_new`
+/// refuses pre-existing paths).
 pub fn save_sealed(path: &Path, sealed: &[u8]) -> VaultResult<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| VaultError::Io(format!("create {}: {e}", parent.display())))?;
-        }
-    }
-    let tmp = path.with_extension("crabvault.tmp");
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| VaultError::Io(format!("create {}: {e}", tmp.display())))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
-        file.write_all(sealed)
-            .map_err(|e| VaultError::Io(format!("write {}: {e}", tmp.display())))?;
-        file.sync_all()
-            .map_err(|e| VaultError::Io(format!("sync {}: {e}", tmp.display())))?;
-    }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| VaultError::Io(format!("rename to {}: {e}", path.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::write_atomic_private(path, sealed).map_err(VaultError::Io)
 }
 
 pub fn load_sealed(path: &Path) -> VaultResult<Vec<u8>> {
+    use std::io::Read;
     let meta = std::fs::metadata(path)
         .map_err(|e| VaultError::Io(format!("stat {}: {e}", path.display())))?;
     if meta.len() as usize > MAX_VAULT_FILE_LEN {
@@ -1189,7 +1166,20 @@ pub fn load_sealed(path: &Path) -> VaultResult<Vec<u8>> {
             "vault file exceeds {MAX_VAULT_FILE_LEN} bytes"
         )));
     }
-    std::fs::read(path).map_err(|e| VaultError::Io(format!("read {}: {e}", path.display())))
+    // Bounded read: memory stays capped even if the file grows
+    // between the stat and the read.
+    let file = std::fs::File::open(path)
+        .map_err(|e| VaultError::Io(format!("open {}: {e}", path.display())))?;
+    let mut buf = Vec::new();
+    file.take(MAX_VAULT_FILE_LEN as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| VaultError::Io(format!("read {}: {e}", path.display())))?;
+    if buf.len() > MAX_VAULT_FILE_LEN {
+        return Err(VaultError::Malformed(format!(
+            "vault file exceeds {MAX_VAULT_FILE_LEN} bytes"
+        )));
+    }
+    Ok(buf)
 }
 
 // ------------------------------------------------------------ generator + strength
@@ -1929,6 +1919,30 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "vault file must be owner-only");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_sealed_planted_temp_symlink_not_followed() {
+        let vault = sample_vault();
+        let mut rng = SeqRandom(7);
+        let sealed = vault.seal(&mut rng).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("crabby-vault-tmp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"important").unwrap();
+        // The old writer's predictable temp name, planted as a
+        // symlink to the victim.
+        std::os::unix::fs::symlink(&victim, dir.join("vault.crabvault.tmp")).unwrap();
+        let path = dir.join("vault.crabvault");
+        save_sealed(&path, &sealed).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"important");
+        let md = std::fs::symlink_metadata(&path).unwrap();
+        assert!(md.is_file() && !md.file_type().is_symlink());
+        assert_eq!(load_sealed(&path).unwrap(), sealed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
