@@ -45,6 +45,18 @@ not an image or emoji.
 - Pin / Archive / Trash / Export (markdown) from the editor
   toolbar; Ctrl+N new note, Ctrl+F search, Ctrl+S save,
   Up/Down move in the list, Delete trashes the selected note.
+- Keyboard / assistive tech: Tab and Shift+Tab move through
+  every control (theme radios, sidebar views, New Notebook,
+  New Note, search, note list, title, editor actions, Add Tag,
+  inspector tabs, body, checklist boxes, open panel controls)
+  with a visible focus ring; arrows move within the view /
+  note / theme / panel-tab groups with selection following
+  focus; Enter/Space activates through the same paths as a
+  click. Controls register names/roles/states via
+  `push_semantic`; the semantics tree is published to the
+  AT-SPI bridge on Unix (Action / EditableText / Selection
+  commands route back through the same activation paths).
+  Not yet verified with a real screen reader (Orca).
 - Click the title or body to edit. This P1 editor is
   append-style (typing adds at the end); full cursor editing is
   the next slice.

@@ -933,7 +933,8 @@ pub fn draw_window_controls(
                 );
             }
         }
-        hits.push(r, *id);
+        let label = ["Minimize", "Maximize", "Close"][i];
+        hits.push_semantic(r, *id, HitMeta::button(label));
     }
 }
 
@@ -1116,7 +1117,15 @@ pub fn draw_titlebar(
             },
             active,
         );
-        hits.push(r, format!("theme:{}", label.to_ascii_lowercase()));
+        hits.push_semantic(
+            r,
+            format!("theme:{}", label.to_ascii_lowercase()),
+            HitMeta::button(format!("{label} theme"))
+                .role(ui::Role::RadioButton)
+                .selected(active)
+                .checked(active)
+                .group("Theme"),
+        );
         x += bw;
     }
 }
@@ -1735,7 +1744,14 @@ pub fn tab_strip(
             if is_active { pal.ink } else { pal.muted },
             is_active,
         );
-        hits.push(r, format!("tab:{i}"));
+        hits.push_semantic(
+            r,
+            format!("tab:{i}"),
+            HitMeta::button(*label)
+                .role(ui::Role::Tab)
+                .selected(is_active)
+                .group("Tabs"),
+        );
         cx += w + m.space_sm;
     }
     m.tab_h

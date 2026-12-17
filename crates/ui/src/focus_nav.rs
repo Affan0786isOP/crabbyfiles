@@ -109,6 +109,10 @@ pub struct FocusEntry {
     pub bounds: Rect,
     /// Roving group this entry belongs to, if any.
     pub group: Option<GroupId>,
+    /// Selected member of its roving group (active tab, checked
+    /// radio, selected list row): the group's Tab stop lands
+    /// here until arrows move the active member elsewhere.
+    pub selected: bool,
     /// Alt+letter mnemonic (case-insensitive).
     pub access_key: Option<char>,
     /// Stable semantic id shared with the accessibility tree
@@ -127,6 +131,7 @@ impl FocusEntry {
             visible: true,
             bounds,
             group: None,
+            selected: false,
             access_key: None,
             action_id: None,
         }
@@ -149,6 +154,10 @@ impl FocusEntry {
     }
     pub fn group(mut self, group: GroupId) -> Self {
         self.group = Some(group);
+        self
+    }
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
         self
     }
     pub fn access_key(mut self, key: char) -> Self {
@@ -304,7 +313,8 @@ impl FocusRegistry {
         let mut reg = Self::new();
         fn walk(node: &A11yNode, reg: &mut FocusRegistry) {
             if node.is_focusable() {
-                let mut entry = FocusEntry::new(WidgetId(node.id as u32), node.bounds);
+                let mut entry = FocusEntry::new(WidgetId(node.id as u32), node.bounds)
+                    .selected(node.state.selected);
                 if let Some(action_id) = &node.action_id {
                     entry = entry.action_id(action_id.clone());
                 }
@@ -502,7 +512,9 @@ impl FocusRegistry {
                 }
                 seen_groups.push(group);
                 // The group's stop is its active member when that
-                // member is still reachable, else its first member.
+                // member is still reachable, else the selected
+                // member (active tab / checked radio), else its
+                // first member.
                 let active = self
                     .group_active
                     .get(&group)
@@ -510,6 +522,12 @@ impl FocusRegistry {
                     .filter(|id| {
                         self.entry(*id)
                             .is_some_and(|a| a.is_reachable() && a.group == Some(group))
+                    })
+                    .or_else(|| {
+                        self.entries
+                            .iter()
+                            .find(|a| a.group == Some(group) && a.selected && a.is_reachable())
+                            .map(|a| a.id)
                     })
                     .unwrap_or(e.id);
                 stops.push((e.tab_index, idx, active));
@@ -1081,5 +1099,28 @@ mod tests {
         assert_eq!(reg.focused(), Some(WidgetId(5)));
         assert!(reg.focus_by_action_id("edit.delete").is_none());
         assert!(reg.focus_by_action_id("nope").is_none());
+    }
+
+    #[test]
+    fn roving_group_tab_stop_lands_on_selected_member() {
+        // Active tab / checked radio is the group's Tab stop
+        // until arrows move the active member elsewhere.
+        let mut reg = FocusRegistry::new();
+        reg.register(entry(1, 0.0, 0.0));
+        for i in 0..3u32 {
+            reg.register(
+                entry(10 + i, 100.0 + i as f32 * 100.0, 0.0)
+                    .group(GroupId(7))
+                    .selected(i == 2),
+            );
+        }
+        reg.register(entry(2, 500.0, 0.0));
+        assert_eq!(
+            reg.tab_order(),
+            vec![WidgetId(1), WidgetId(12), WidgetId(2)]
+        );
+        reg.handle_key(NavKey::Tab, false);
+        reg.handle_key(NavKey::Tab, false);
+        assert_eq!(reg.focused(), Some(WidgetId(12)));
     }
 }

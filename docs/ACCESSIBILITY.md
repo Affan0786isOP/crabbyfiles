@@ -247,6 +247,22 @@ wired into the surfaces instead of sitting beside them:
   `push_semantic` + key routing per app — the shared path
   exists and is tested, per-app adoption is the remaining
   work, and plain `push` controls are flagged by the audit.
+- **Crabby Notes** (release/notes-a11y, following the Clock
+  pattern): adopted `SuiteA11y` over a semantic hit registry
+  rebuilt each frame in Tab order — theme radios, sidebar
+  views, New Notebook, New Note, search, note cards, title,
+  Pin/Archive/Trash/Export, Add Tag, inspector tabs, body,
+  checklist boxes and open-panel controls, with
+  name/role/selected/checked state. Tab/Shift+Tab traverse
+  with a visible ring, arrows move within the roving groups
+  (selection follows focus), Enter/Space and AT
+  Action/EditableText/Selection commands activate through the
+  same `activate` path as pointer clicks, and the tree is
+  published to the AT-SPI bridge on Unix. Honest limits: the
+  body/title/search expose names (search/title include their
+  text) but no caret/selection interface, an open inspector
+  panel is not focus-trapped, and no real screen reader has
+  verified any of it.
 
 Still owed, unchanged: **no verification with a real screen
 reader** (Orca/Accerciser, Narrator, VoiceOver). Nothing here
