@@ -1199,6 +1199,26 @@ nothing here claims real-Windows/Mac proof.
   days/events are in the tree. Light/Dark/Glass
   `apps/calendar/calendar-a11y-focus-*.png`.
 
+## Closed 2026-12-17 (worker a11y round)
+
+- Archive: keyboard + AT-SPI accessibility wiring (issue
+  #9), on the Clock/Notes pattern (SuiteA11y): semantic hit
+  registry in Tab order with name/role/selected/disabled
+  state, Tab/Shift+Tab traversal with visible focus ring,
+  roving entry list with selection following focus and
+  scroll-follow paging, Alt+E/T/I/P/F mnemonics, Enter/Space
+  plus AT Action/EditableText/Selection commands routed
+  through the same activate path as pointer clicks, tree
+  published to the AT-SPI bridge on Unix, high-contrast
+  palette honoured. Inspect/preview/password dialogs are
+  modal in the registry with focus-in/return; the password
+  field's accessible name carries only a character count
+  (password never in tree/status/log, test-asserted). Not
+  verified with a real screen reader; only visible rows are
+  in the tree and multi-select stays pointer-only.
+  Light/Dark/Glass `apps/archive/archive-a11y-focus-*.png`
+  (gallery 1090 to 1093, Archive 28 to 31).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer

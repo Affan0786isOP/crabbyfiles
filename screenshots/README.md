@@ -9,7 +9,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [accessibility-i18n](#accessibilityi18n) — 23 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
 - [apps/agent](#appsagent) — 6 shots. Apps Agent screenshots (Light/Dark/Glass where captured)
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
-- [apps/archive](#appsarchive) — 28 shots. Crabby Archive manager
+- [apps/archive](#appsarchive) — 31 shots. Crabby Archive manager
 - [apps/backup](#appsbackup) — 18 shots. Crabby Backup
 - [apps/browser](#appsbrowser) — 77 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/calculator](#appscalculator) — 18 shots. Crabby Calculator
@@ -189,6 +189,15 @@ Crabby Agent Host approval window (Light/Dark/Glass, demo data).
 ## apps/archive
 
 Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh archive`.
+
+### archive-a11y-focus-dark.png
+<img src="apps/archive/archive-a11y-focus-dark.png" width="720" alt="archive-a11y-focus-dark.png">
+
+### archive-a11y-focus-glass.png
+<img src="apps/archive/archive-a11y-focus-glass.png" width="720" alt="archive-a11y-focus-glass.png">
+
+### archive-a11y-focus-light.png
+<img src="apps/archive/archive-a11y-focus-light.png" width="720" alt="archive-a11y-focus-light.png">
 
 ### archive-aes-7z-dark.png
 <img src="apps/archive/archive-aes-7z-dark.png" width="720" alt="archive-aes-7z-dark.png">

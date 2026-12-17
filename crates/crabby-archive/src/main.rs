@@ -29,8 +29,29 @@
 //! explicit, Ctrl+click multi-selects, queue rows have a remove
 //! control. Keys: E extract all, T test, I inspect, P preview,
 //! arrows move selection, Ctrl+F focuses the filter.
+//! Keyboard / assistive tech (issue #9): Tab and Shift+Tab move
+//! through every control (command bar, create-queue remove
+//! controls, filter/sort/preview/overwrite, then the visible
+//! entry rows as a roving group) with a visible focus ring;
+//! arrows/Home/End/PageUp/PageDown move within groups and
+//! selection follows focus in the entry list; Alt+E/T/I/P/F
+//! mnemonics focus Extract All/Test/Inspect/Preview/Filter;
+//! Enter or Space activates the focused control. Controls
+//! register accessible names/roles/states via `push_semantic`,
+//! so the same registry serves pointer, keyboard and the
+//! semantics tree published to the AT-SPI bridge on Unix.
+//! Dialogs (inspect/preview/password) are modal in the
+//! registry: only their own controls are reachable while open,
+//! focus lands inside on open and returns on close. The
+//! password field's accessible name carries only a character
+//! count — the password itself never reaches the tree, a
+//! status string, or a log. Not yet verified with a real
+//! screen reader (Orca/Accerciser pass still owed).
+//!
 //! QA hooks: CRABBY_ARCHIVE_RENDER=/path/out.ppm renders headless
-//! and exits; CRABBY_ARCHIVE_DEMO=1 loads the labeled sample,
+//! and exits; CRABBY_ARCHIVE_RENDER_STATE=a11y-focus renders the
+//! keyboard-focus state for screenshots; CRABBY_ARCHIVE_DEMO=1
+//! loads the labeled sample,
 //! queues two sample files, and runs the integrity test;
 //! CRABBY_ARCHIVE_DIALOG=preview|inspect|password|password-error|none
 //! (password states preview the first entry, prompting if it is
@@ -54,9 +75,10 @@ use crabby_archive::{
     QueueState, Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -192,10 +214,28 @@ struct App {
     /// Modal password prompt, when an encrypted operation is
     /// waiting on one. While set, it owns keyboard/clicks.
     prompt: Option<PasswordPrompt<Pending>>,
+    /// Semantic hit registry rebuilt each frame in Tab order:
+    /// the single source for pointer, keyboard and AT.
+    hits: Hits,
+    /// Keyboard focus / semantics / high-contrast wiring over
+    /// the shared hit registry (see `crabby_suite_ui::a11y`).
+    a11y: SuiteA11y,
+    /// Bridge rendezvous: published tree snapshot + AT command
+    /// queue (AT-SPI on Unix; see issue #9).
+    a11y_shared: ui::A11yShared,
+    /// Focus to restore when a modal dialog closes, and focus
+    /// to apply after the next draw registers its control
+    /// (scroll-follow into rows not yet in the registry).
+    return_focus: Option<String>,
+    pending_focus: Option<String>,
 }
 
 impl App {
     fn new(theme: Theme) -> Self {
+        let a11y = SuiteA11y::load();
+        // Accessibility settings (high contrast, reduced
+        // transparency) resolve through SuiteA11y, not beside it.
+        let theme = a11y.theme(theme.kind);
         Self {
             theme,
             doc: sample_archive(),
@@ -214,6 +254,11 @@ impl App {
             overwrite: Overwrite::Skip,
             preview: None,
             prompt: None,
+            hits: Hits::default(),
+            a11y,
+            a11y_shared: ui::A11yShared::new(),
+            return_focus: None,
+            pending_focus: None,
         }
     }
     fn open(&mut self, path: PathBuf) {
@@ -251,6 +296,9 @@ impl App {
     /// password is used for that one operation only and is
     /// never retained, logged, or persisted.
     fn show_prompt(&mut self, pending: Pending, detail: String) {
+        if self.return_focus.is_none() {
+            self.return_focus = self.a11y.focused_id().map(str::to_string);
+        }
         self.inspect = false;
         self.preview = None;
         self.filter_focused = false;
@@ -537,6 +585,9 @@ impl App {
     /// line-wrapped by the dialog; binary shows a hex head and
     /// says so; encrypted/link entries surface the refusal.
     fn open_preview(&mut self) {
+        if self.preview.is_none() && self.prompt.is_none() && self.return_focus.is_none() {
+            self.return_focus = self.a11y.focused_id().map(str::to_string);
+        }
         let Some(&index) = self.selected.first() else {
             self.status = "Select an entry first, then Preview.".into();
             return;
@@ -671,17 +722,461 @@ impl App {
         lines
     }
     fn cycle_theme(&mut self) {
-        self.theme = match self.theme.kind {
-            ThemeKind::Light => suite::theme_for(ThemeKind::Dark),
-            ThemeKind::Dark => suite::theme_for(ThemeKind::Glass),
-            ThemeKind::Glass => suite::theme_for(ThemeKind::Light),
+        let next = match self.theme.kind {
+            ThemeKind::Light => ThemeKind::Dark,
+            ThemeKind::Dark => ThemeKind::Glass,
+            ThemeKind::Glass => ThemeKind::Light,
         };
+        self.theme = self.a11y.theme(next);
+        self.status = format!("{} theme.", self.theme_label());
     }
     fn theme_label(&self) -> &'static str {
         match self.theme.kind {
             ThemeKind::Light => "Light",
             ThemeKind::Dark => "Dark",
             ThemeKind::Glass => "Glass",
+        }
+    }
+
+    /// Select one entry (single-select) and describe it in the
+    /// status bar, exactly as a row click always has.
+    fn select_entry(&mut self, index: usize) {
+        let Some(entry) = self.doc.entries.get(index) else {
+            return;
+        };
+        self.selected = vec![index];
+        self.status = format!(
+            "{} — {} · {}{}{}",
+            entry.name,
+            format_size(entry.size),
+            entry.method,
+            if entry.detail.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", entry.detail)
+            },
+            if entry.encryption.is_encrypted() {
+                " — password-protected; Preview, Extract and Test will prompt for its password"
+            } else {
+                ""
+            }
+        );
+    }
+
+    fn open_inspect(&mut self) {
+        if self.return_focus.is_none() {
+            self.return_focus = self.a11y.focused_id().map(str::to_string);
+        }
+        self.inspect = true;
+        self.status = "Inspect: probe, listing health and create preflight. Esc closes.".into();
+    }
+
+    /// The one activation path: pointer clicks, keyboard
+    /// Enter/Space and AT commands all land here, so the three
+    /// input paths cannot diverge.
+    fn activate(&mut self, id: &str) {
+        if let Some(n) = id.strip_prefix("entry:") {
+            if let Ok(index) = n.parse::<usize>() {
+                self.select_entry(index);
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("queue-remove:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if i < self.queue.items.len() {
+                    let name = self.queue.items[i].archive_name.clone();
+                    self.queue.remove(i);
+                    self.status = format!("Removed {name} from the create queue.");
+                }
+            }
+            return;
+        }
+        match id {
+            "extract-all" => self.extract(false),
+            "extract-selected" => self.extract(true),
+            "test" => self.test(),
+            "inspect" => self.open_inspect(),
+            "format" => {
+                self.spec.format = self.spec.format.next();
+                self.status = format!("New archives will be {}.", self.spec.format.label());
+            }
+            "level" => {
+                self.spec.level = self.spec.level.next();
+                self.status = format!("Compression level: {}.", self.spec.level.label());
+            }
+            "create" => self.create(),
+            "clear-queue" => {
+                self.queue.clear();
+                self.status = "Create queue cleared.".into();
+            }
+            "theme" => self.cycle_theme(),
+            "filter" => {
+                self.filter_focused = true;
+                self.status = "Filter entries: type to narrow the listing, Esc clears.".into();
+            }
+            "sort" => self.cycle_sort(),
+            "preview" => self.open_preview(),
+            "overwrite" => self.cycle_overwrite(),
+            "inspect-close" => self.inspect = false,
+            "preview-close" => self.preview = None,
+            "password-field" => {}
+            "password-unlock" => self.submit_prompt(),
+            "password-cancel" => self.cancel_prompt(),
+            _ => {}
+        }
+    }
+
+    /// After keyboard/AT focus moves: selection follows focus
+    /// in the entry list, and the filter field's typing focus
+    /// tracks a11y focus.
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            self.filter_focused = id == "filter";
+            if let Some(n) = id.strip_prefix("entry:") {
+                if let Ok(index) = n.parse::<usize>() {
+                    self.select_entry(index);
+                }
+            }
+        }
+    }
+
+    /// Move entry selection by `delta` visible rows (legacy
+    /// arrows / paging past the registered window), scrolling
+    /// so the row registers next frame and focus follows it.
+    fn move_selection(&mut self, delta: isize) {
+        let entries = self.visible();
+        if entries.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected
+            .first()
+            .and_then(|sel| entries.iter().position(|e| e.index == *sel))
+            .unwrap_or(0);
+        let next = (cur as isize + delta).clamp(0, entries.len() as isize - 1) as usize;
+        let index = entries[next].index;
+        self.select_entry(index);
+        if next < self.scroll {
+            self.scroll = next;
+        } else if next >= self.scroll + 12 {
+            self.scroll = next - 11;
+        }
+        self.pending_focus = Some(format!("entry:{index}"));
+    }
+
+    /// Drain AT commands queued by the bridge (AT-SPI Action /
+    /// EditableText / Selection, issue #9) through the same
+    /// activation paths as keyboard input. The password field
+    /// accepts SetText into the masked prompt buffer only; its
+    /// contents are never published back. Returns true when
+    /// anything changed.
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    let disabled = self
+                        .hits
+                        .entries()
+                        .find(|(_, id, _)| *id == action_id)
+                        .map(|(_, _, meta)| meta.disabled)
+                        .unwrap_or(true);
+                    if !disabled {
+                        self.a11y.pointer_focus(&action_id);
+                        self.activate(&action_id);
+                    }
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y.focus(&action_id) {
+                        self.after_focus_move(A11yKeyOutcome::Focused(action_id));
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                    "filter" => {
+                        self.filter = text.chars().take(128).collect();
+                        self.scroll = 0;
+                    }
+                    "password-field" => {
+                        if let Some(prompt) = &mut self.prompt {
+                            prompt.replace(&text);
+                        }
+                    }
+                    _ => {}
+                },
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    // Selection containers are the semantic
+                    // groups (Archive entries, Create queue):
+                    // resolve child index through the tree.
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Archive", Rect::new(0.0, 0.0, 1280.0, 800.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        self.a11y.pointer_focus(&id);
+                        self.activate(&id);
+                    }
+                }
+                // No range values, multi-selection or caret
+                // control in Archive: honestly unhandled.
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
+    }
+
+    /// Keyboard routing: Tab/Shift+Tab/arrows/Home/End/
+    /// PageUp/PageDown move focus through the registered
+    /// controls, Alt+letter mnemonics jump, Enter/Space
+    /// activates. Legacy shortcuts (E/T/I/P, Ctrl+F, arrows
+    /// moving selection when nothing is focused, Esc closing
+    /// dialogs / clearing the filter) are preserved. Modal
+    /// dialogs trap traversal to their own controls because
+    /// only those are registered while open.
+    /// Returns true when the key was consumed.
+    fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> bool {
+        // Modal password prompt owns the keyboard.
+        if self.prompt.is_some() {
+            match key {
+                Key::Escape => {
+                    self.cancel_prompt();
+                    return true;
+                }
+                Key::Backspace => {
+                    if let Some(prompt) = &mut self.prompt {
+                        prompt.backspace();
+                    }
+                    return true;
+                }
+                Key::Tab => {
+                    let outcome = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    self.after_focus_move(outcome);
+                    return true;
+                }
+                Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+                    let nav = match key {
+                        Key::Left => A11yKey::Left,
+                        Key::Right => A11yKey::Right,
+                        Key::Up => A11yKey::Up,
+                        Key::Down => A11yKey::Down,
+                        Key::Home => A11yKey::Home,
+                        _ => A11yKey::End,
+                    };
+                    let outcome = self.a11y.handle_key(nav);
+                    self.after_focus_move(outcome);
+                    return true;
+                }
+                Key::Enter | Key::Space => {
+                    // Enter on the field (or unfocused) unlocks,
+                    // as before; Enter/Space on Cancel cancels.
+                    // Space in the field is password text and
+                    // arrives as a Text event, never activation.
+                    match self.a11y.focused_id() {
+                        Some("password-cancel") => self.cancel_prompt(),
+                        Some("password-unlock") => self.submit_prompt(),
+                        _ if key == Key::Enter => self.submit_prompt(),
+                        _ => {}
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        if self.preview.is_some() || self.inspect {
+            match key {
+                Key::Escape => {
+                    self.preview = None;
+                    self.inspect = false;
+                    return true;
+                }
+                Key::Tab => {
+                    let outcome = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    self.after_focus_move(outcome);
+                    return true;
+                }
+                Key::Enter | Key::Space => {
+                    if let A11yKeyOutcome::Activate(id) =
+                        self.a11y.handle_key(if key == Key::Enter {
+                            A11yKey::Enter
+                        } else {
+                            A11yKey::Space
+                        })
+                    {
+                        self.activate(&id);
+                    }
+                    return true;
+                }
+                Key::Char(c) if !modifiers.ctrl && !modifiers.alt => {
+                    // Legacy: I toggles inspect closed, P
+                    // re-previews; other letters stay inert
+                    // behind the dialog.
+                    match c.to_ascii_lowercase() {
+                        'i' if self.inspect && self.preview.is_none() => {
+                            self.inspect = false;
+                            return true;
+                        }
+                        'p' if !self.inspect => {
+                            self.open_preview();
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        match key {
+            Key::Escape if self.filter_focused => {
+                self.filter_focused = false;
+                self.filter.clear();
+                self.scroll = 0;
+                true
+            }
+            Key::Backspace if self.filter_focused => {
+                self.filter.pop();
+                self.scroll = 0;
+                true
+            }
+            Key::Tab => {
+                let outcome = self.a11y.handle_key(if modifiers.shift {
+                    A11yKey::ShiftTab
+                } else {
+                    A11yKey::Tab
+                });
+                self.after_focus_move(outcome);
+                true
+            }
+            Key::Left
+            | Key::Right
+            | Key::Up
+            | Key::Down
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown => {
+                let focused = self.a11y.focused_id().map(str::to_string);
+                let in_entries = focused
+                    .as_deref()
+                    .map(|id| id.starts_with("entry:"))
+                    .unwrap_or(false);
+                // Paging in the entry list moves selection by
+                // a screenful and scrolls, registered or not.
+                if in_entries && matches!(key, Key::PageUp | Key::PageDown) {
+                    self.move_selection(if key == Key::PageDown { 12 } else { -12 });
+                    return true;
+                }
+                if focused.is_none() {
+                    // Legacy: arrows move the selection.
+                    match key {
+                        Key::Down => self.move_selection(1),
+                        Key::Up => self.move_selection(-1),
+                        Key::PageDown => self.move_selection(12),
+                        Key::PageUp => self.move_selection(-12),
+                        _ => return false,
+                    }
+                    return true;
+                }
+                let nav = match key {
+                    Key::Left => A11yKey::Left,
+                    Key::Right => A11yKey::Right,
+                    Key::Up => A11yKey::Up,
+                    Key::Down => A11yKey::Down,
+                    Key::Home => A11yKey::Home,
+                    Key::End => A11yKey::End,
+                    Key::PageUp => A11yKey::PageUp,
+                    _ => A11yKey::PageDown,
+                };
+                let outcome = self.a11y.handle_key(nav);
+                match outcome {
+                    A11yKeyOutcome::Focused(_) => self.after_focus_move(outcome),
+                    // At the edge of the registered entry
+                    // window: scroll one row further so
+                    // keyboard users can reach every entry.
+                    A11yKeyOutcome::Trapped | A11yKeyOutcome::Unhandled if in_entries => {
+                        match key {
+                            Key::Down => self.move_selection(1),
+                            Key::Up => self.move_selection(-1),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Key::Enter | Key::Space => {
+                // Space/Enter in the filter field is text /
+                // inert, never activation of another control.
+                if self.filter_focused {
+                    return key == Key::Enter;
+                }
+                match self.a11y.handle_key(if key == Key::Enter {
+                    A11yKey::Enter
+                } else {
+                    A11yKey::Space
+                }) {
+                    A11yKeyOutcome::Activate(id) => {
+                        self.activate(&id);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Key::Char(c) if modifiers.alt && !modifiers.ctrl => {
+                let outcome = self.a11y.handle_key(A11yKey::AccessKey(c));
+                let moved = matches!(outcome, A11yKeyOutcome::Focused(_));
+                self.after_focus_move(outcome);
+                moved
+            }
+            Key::Char(c) if modifiers.ctrl && c.eq_ignore_ascii_case(&'f') => {
+                self.filter_focused = true;
+                self.a11y.focus("filter");
+                true
+            }
+            Key::Char(c) if !self.filter_focused && !modifiers.ctrl && !modifiers.alt => {
+                match c.to_ascii_lowercase() {
+                    'e' => {
+                        self.extract(false);
+                        true
+                    }
+                    't' => {
+                        self.test();
+                        true
+                    }
+                    'i' => {
+                        self.open_inspect();
+                        true
+                    }
+                    'p' => {
+                        self.open_preview();
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
         }
     }
 }
@@ -879,14 +1374,252 @@ fn draw_lock(p: &mut Painter, cx: f32, cy: f32, color: Color) {
     p.fill_rect(Rect::new(cx - 1.2, cy + 5.0, 2.4, 5.0), Color::WHITE);
 }
 
-fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+/// Inspect dialog geometry shared by draw + registry.
+fn inspect_rect(app: &App, w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(640.0);
+    let dh = (92.0 + app.inspect_lines().len() as f32 * 24.0).min(h - 120.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+/// Preview dialog geometry shared by draw + registry.
+fn preview_rect(lines: usize, w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(760.0);
+    let dh = (120.0 + lines as f32 * 20.0).min(h - 120.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+/// Visible Close button in inspect/preview dialogs.
+fn dialog_close_rect(d: Rect) -> Rect {
+    Rect::new(d.right() - 110.0, d.y() + 16.0, 86.0, 30.0)
+}
+
+/// Paint the visible Close button shared by inspect/preview.
+fn draw_dialog_close(app: &App, text: &Text, p: &mut Painter, d: Rect, pal: &suite::Pal) {
+    let r = dialog_close_rect(d);
+    let (fg, _) = suite::button_surface(
+        p,
+        r,
+        suite::Btn::Normal,
+        pal,
+        suite::BtnState {
+            hover: r.contains(app.hover),
+            ..Default::default()
+        },
+    );
+    let lw = text.width("Close", 12.5);
+    text.draw(
+        p,
+        "Close",
+        r.center().x - lw / 2.0,
+        r.center().y + 4.5,
+        12.5,
+        fg,
+    );
+}
+
+/// Rebuild the semantic hit registry for this frame, in Tab
+/// order. Modal dialogs register only their own controls, so
+/// keyboard traversal and AT browse are contained while open;
+/// the background is represented by the disabled dialog node.
+fn build_hits(app: &mut App, w: f32, h: f32) {
+    app.hits.clear();
+    if let Some(prompt) = &app.prompt {
+        let (d, field, unlock, cancel) = prompt_rects(w, h, prompt.error().is_some());
+        let mut label = format!("{}: {}", prompt.title, prompt.detail);
+        if let Some(error) = prompt.error() {
+            label.push_str(&format!(" {error}"));
+        }
+        if prompt.attempts() > 0 {
+            label.push_str(&format!(" Attempt {}.", prompt.attempts() + 1));
+        }
+        app.hits.push_semantic(
+            d,
+            "password-dialog",
+            HitMeta::button(label).role(ui::Role::Dialog).disabled(true),
+        );
+        // Name carries only a character count: the password
+        // itself never reaches the semantics tree.
+        app.hits.push_semantic(
+            field,
+            "password-field",
+            HitMeta::button(format!(
+                "Archive password, {} characters entered",
+                prompt.char_count()
+            ))
+            .role(ui::Role::TextField),
+        );
+        app.hits
+            .push_semantic(cancel, "password-cancel", HitMeta::button("Cancel"));
+        app.hits
+            .push_semantic(unlock, "password-unlock", HitMeta::button("Unlock"));
+        return;
+    }
+    if let Some((name, lines)) = &app.preview {
+        let d = preview_rect(lines.len(), w, h);
+        app.hits.push_semantic(
+            d,
+            "preview-dialog",
+            HitMeta::button(format!("Preview: {name}"))
+                .role(ui::Role::Dialog)
+                .disabled(true),
+        );
+        app.hits.push_semantic(
+            dialog_close_rect(d),
+            "preview-close",
+            HitMeta::button("Close preview"),
+        );
+        return;
+    }
+    if app.inspect {
+        let d = inspect_rect(app, w, h);
+        app.hits.push_semantic(
+            d,
+            "inspect-dialog",
+            HitMeta::button("Inspect archive")
+                .role(ui::Role::Dialog)
+                .disabled(true),
+        );
+        app.hits.push_semantic(
+            dialog_close_rect(d),
+            "inspect-close",
+            HitMeta::button("Close inspect dialog"),
+        );
+        return;
+    }
+    // Command bar, left to right, theme last (as painted).
+    for (btn, r, label, _) in buttons(w, app) {
+        let (id, meta) = match btn {
+            Btn::ExtractAll => (
+                "extract-all",
+                HitMeta::button(label).access_key('e').shortcut("E"),
+            ),
+            Btn::ExtractSelected => (
+                "extract-selected",
+                HitMeta::button(label).disabled(app.selected.is_empty()),
+            ),
+            Btn::Test => ("test", HitMeta::button(label).access_key('t').shortcut("T")),
+            Btn::Inspect => (
+                "inspect",
+                HitMeta::button(label).access_key('i').shortcut("I"),
+            ),
+            Btn::Format => ("format", HitMeta::button(label)),
+            Btn::Level => ("level", HitMeta::button(label)),
+            Btn::Create => (
+                "create",
+                HitMeta::button(format!("Create Archive, {} ready", app.queue.ready_count()))
+                    .disabled(app.queue.ready_count() == 0),
+            ),
+            Btn::ClearQueue => (
+                "clear-queue",
+                HitMeta::button(label).disabled(app.queue.items.is_empty()),
+            ),
+            Btn::Theme => ("theme", HitMeta::button(label)),
+        };
+        app.hits.push_semantic(r, id, meta);
+    }
+    // Create-queue remove controls (visible rows only).
+    {
+        let side = sidebar_rect(h);
+        let first = queue_first_baseline(h);
+        for (i, item) in app.queue.items.iter().take(9).enumerate() {
+            let baseline = first + i as f32 * 24.0;
+            let remove = Rect::new(side.right() - 32.0, baseline - 16.0, 20.0, 20.0);
+            app.hits.push_semantic(
+                remove,
+                format!("queue-remove:{i}"),
+                HitMeta::button(format!(
+                    "Remove {} from the create queue",
+                    item.archive_name
+                ))
+                .group("Create queue"),
+            );
+        }
+    }
+    // Listing controls.
+    {
+        let (filter, sort_b, preview_b, overwrite_b) = listing_controls(w);
+        let filter_label = if app.filter.is_empty() {
+            "Filter entries".to_string()
+        } else {
+            format!("Filter entries: {}", app.filter)
+        };
+        app.hits.push_semantic(
+            filter,
+            "filter",
+            HitMeta::button(filter_label)
+                .role(ui::Role::TextField)
+                .access_key('f')
+                .shortcut("Ctrl+F"),
+        );
+        app.hits.push_semantic(
+            sort_b,
+            "sort",
+            HitMeta::button(format!("Sort: {}", app.sort_label())),
+        );
+        app.hits.push_semantic(
+            preview_b,
+            "preview",
+            HitMeta::button("Preview")
+                .access_key('p')
+                .shortcut("P")
+                .disabled(app.selected.is_empty()),
+        );
+        app.hits.push_semantic(
+            overwrite_b,
+            "overwrite",
+            HitMeta::button(format!("Extract: {}", app.overwrite_label())),
+        );
+    }
+    // Visible entry rows as a roving list; selection state
+    // mirrors the painted selection (multi-select included).
+    {
+        let table = table_rect(w, h);
+        let entries = app.visible();
+        let visible = ((table.height() - 48.0) / row_h()).floor().max(1.0) as usize;
+        let start = app.scroll.min(entries.len().saturating_sub(1));
+        for (vi, entry) in entries.iter().skip(start).take(visible).enumerate() {
+            let ry = table.y() + 42.0 + vi as f32 * row_h();
+            let row = Rect::new(table.x() + 8.0, ry, table.width() - 16.0, row_h() - 2.0);
+            let label = if entry.is_dir {
+                format!("{}, folder", entry.name)
+            } else {
+                format!(
+                    "{}, {}, {}, {}",
+                    entry.name,
+                    format_size(entry.size),
+                    entry.method,
+                    entry.encryption.label()
+                )
+            };
+            app.hits.push_semantic(
+                row,
+                format!("entry:{}", entry.index),
+                HitMeta::button(label)
+                    .role(ui::Role::ListItem)
+                    .group("Archive entries")
+                    .selected(app.selected.contains(&entry.index)),
+            );
+        }
+    }
+    // Status bar: announced, never a Tab stop.
+    app.hits.push_semantic(
+        Rect::new(0.0, h - status_h(), w, status_h()),
+        "status",
+        HitMeta::button(app.status.clone())
+            .role(ui::Role::StatusBar)
+            .disabled(true),
+    );
+}
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    build_hits(app, w, h);
     let t = &app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
+    suite::draw_background(&mut p, w, h, t.kind, &app.a11y.palette(t.kind));
 
     // Title bar: navy chrome in every theme (suite identity).
-    let pal = suite::palette(t.kind);
+    let pal = app.a11y.palette(t.kind);
     suite::panel_gradient(
         &mut p,
         Rect::new(0.0, 0.0, w, title_h()),
@@ -924,7 +1657,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     // Command bar buttons.
     for (_, r, label, primary) in buttons(w, app) {
         let hov = r.contains(app.hover);
-        let pal = suite::palette(t.kind);
+        let pal = app.a11y.palette(t.kind);
         let style = if primary {
             suite::Btn::Accent
         } else {
@@ -1252,7 +1985,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         suite::list_row(
             &mut p,
             row,
-            &suite::palette(t.kind),
+            &app.a11y.palette(t.kind),
             row.contains(app.hover),
             app.selected.contains(&entry.index),
         );
@@ -1335,10 +2068,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.inspect {
         // Opaque dialog over a dim backdrop (Glass included).
         p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
-        let dw = (w - 160.0).min(640.0);
         let lines = app.inspect_lines();
-        let dh = (92.0 + lines.len() as f32 * 24.0).min(h - 120.0);
-        let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+        let d = inspect_rect(app, w, h);
+        let dw = d.width();
         p.shadow(
             d,
             16.0,
@@ -1356,14 +2088,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             19.0,
             pal.ink,
         );
-        text.draw_right(
-            &mut p,
-            "Esc to close",
-            d.right() - 24.0,
-            d.y() + 38.0,
-            12.0,
-            pal.muted,
-        );
+        draw_dialog_close(app, text, &mut p, d, &pal);
         let mut ly = d.y() + 72.0;
         for line in &lines {
             if ly > d.bottom() - 20.0 {
@@ -1384,9 +2109,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if let Some((name, lines)) = &app.preview {
         // Opaque preview dialog (Glass included).
         p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
-        let dw = (w - 160.0).min(760.0);
-        let dh = (120.0 + lines.len() as f32 * 20.0).min(h - 120.0);
-        let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+        let d = preview_rect(lines.len(), w, h);
+        let dw = d.width();
         p.shadow(
             d,
             16.0,
@@ -1405,14 +2129,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             17.0,
             pal.ink,
         );
-        text.draw_right(
-            &mut p,
-            "Esc to close",
-            d.right() - 24.0,
-            d.y() + 38.0,
-            12.0,
-            pal.muted,
-        );
+        draw_dialog_close(app, text, &mut p, d, &pal);
         let mut ly = d.y() + 70.0;
         for line in lines {
             if ly > d.bottom() - 18.0 {
@@ -1599,7 +2316,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
 
     // Status bar: navy chrome matching the title band.
-    let pal = suite::palette(t.kind);
+    let pal = app.a11y.palette(t.kind);
     p.rounded_rect_gradient(
         Rect::new(0.0, h - status_h(), w, status_h()),
         0.0,
@@ -1614,135 +2331,116 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     text.draw(&mut p, &status, 14.0, h - 10.0, 12.0, pal.on_chrome);
     text.draw_right(
         &mut p,
-        "E extract  ·  T test  ·  I inspect  ·  P preview  ·  Ctrl+F filter  ·  drop archive/files",
+        "Tab focus  ·  E extract  ·  T test  ·  I inspect  ·  P preview  ·  Ctrl+F filter",
         w - 14.0,
         h - 10.0,
         12.0,
         pal.on_chrome_muted,
     );
+    // One registry for pointer, keyboard and AT: sync this
+    // frame's controls, fix modal/return focus, paint the ring
+    // on top, publish the audited snapshot for the AT-SPI
+    // bridge (issue #9). Publishing never blocks drawing.
+    app.a11y.sync_hits(&app.hits);
+    if let Some(id) = app.pending_focus.take() {
+        app.a11y.focus(&id);
+    }
+    let modal_focus = if app.prompt.is_some() {
+        Some("password-field")
+    } else if app.preview.is_some() {
+        Some("preview-close")
+    } else if app.inspect {
+        Some("inspect-close")
+    } else {
+        None
+    };
+    match modal_focus {
+        Some(first) => {
+            let inside = app
+                .a11y
+                .focused_id()
+                .map(|id| app.hits.entries().any(|(_, hid, _)| hid == id))
+                .unwrap_or(false);
+            if !inside {
+                app.a11y.focus(first);
+            }
+        }
+        None => {
+            if app.a11y.focused_id().is_none() {
+                if let Some(id) = app.return_focus.take() {
+                    app.a11y.focus(&id);
+                }
+            } else {
+                app.return_focus = None;
+            }
+        }
+    }
+    app.a11y.draw_focus_ring(&mut p, &pal);
+    if let (Some(node), _issues) = app
+        .a11y
+        .publish("Crabby Archive", Rect::new(0.0, 0.0, w, h))
+    {
+        app.a11y_shared.set(node);
+    }
 }
 
-fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, ctrl: bool) {
+fn click(app: &mut App, x: f32, y: f32, _w: f32, _h: f32, ctrl: bool) {
     let pt = Point::new(x, y);
-    if let Some(prompt) = &app.prompt {
-        // Modal: only Unlock/Cancel respond; clicks elsewhere
-        // (including the backdrop) never dismiss or leak through.
-        let (_, _, unlock, cancel) = prompt_rects(w, h, prompt.error().is_some());
-        if unlock.contains(pt) {
-            app.submit_prompt();
-        } else if cancel.contains(pt) {
-            app.cancel_prompt();
+    // The registry from the last drawn frame is the single
+    // source: topmost hit wins, disabled controls ignore
+    // pointer clicks (announced disabled to AT instead).
+    let hit = app.hits.hit(pt).map(str::to_string).filter(|id| {
+        !app.hits
+            .entries()
+            .find(|(_, hid, _)| hid == id)
+            .map(|(_, _, meta)| meta.disabled)
+            .unwrap_or(true)
+    });
+    if app.prompt.is_some() {
+        // Modal: only the prompt's own controls respond;
+        // backdrop clicks never dismiss or leak through.
+        if let Some(id) = hit {
+            app.a11y.pointer_focus(&id);
+            app.activate(&id);
         }
         return;
     }
-    if app.preview.is_some() {
+    if app.preview.is_some() || app.inspect {
+        // Legacy: clicking anywhere dismisses; the Close
+        // button is the keyboard/AT path to the same action.
         app.preview = None;
-        return;
-    }
-    if app.inspect {
         app.inspect = false;
         return;
     }
-    // Listing controls.
-    {
-        let (filter, sort_b, preview_b, overwrite_b) = listing_controls(w);
-        if filter.contains(pt) {
-            app.filter_focused = true;
-            return;
-        }
+    let Some(id) = hit else {
         app.filter_focused = false;
-        if sort_b.contains(pt) {
-            app.cycle_sort();
-            return;
-        }
-        if preview_b.contains(pt) {
-            app.open_preview();
-            return;
-        }
-        if overwrite_b.contains(pt) {
-            app.cycle_overwrite();
-            return;
-        }
-    }
-    // Queue row remove controls.
-    {
-        let side = sidebar_rect(h);
-        let first = queue_first_baseline(h);
-        for i in 0..app.queue.items.len().min(9) {
-            let baseline = first + i as f32 * 24.0;
-            let remove = Rect::new(side.right() - 32.0, baseline - 16.0, 20.0, 20.0);
-            if remove.contains(pt) {
-                let name = app.queue.items[i].archive_name.clone();
-                app.queue.remove(i);
-                app.status = format!("Removed {name} from the create queue.");
+        return;
+    };
+    // Focus follows the pointer so a following Tab continues
+    // from the clicked control.
+    app.a11y.pointer_focus(&id);
+    app.filter_focused = id == "filter";
+    if ctrl {
+        if let Some(n) = id.strip_prefix("entry:") {
+            if let Ok(index) = n.parse::<usize>() {
+                if let Some(pos) = app.selected.iter().position(|i| *i == index) {
+                    app.selected.remove(pos);
+                } else {
+                    app.selected.push(index);
+                }
+                if app.selected.len() > 1 {
+                    app.status = format!("{} entries selected for extraction.", app.selected.len());
+                } else if app.selected.len() == 1 {
+                    let only = app.selected[0];
+                    app.select_entry(only);
+                } else {
+                    app.status = "No entries selected.".into();
+                }
                 return;
             }
         }
     }
-    for (id, r, _, _) in buttons(w, app) {
-        if r.contains(pt) {
-            match id {
-                Btn::ExtractAll => app.extract(false),
-                Btn::ExtractSelected => app.extract(true),
-                Btn::Test => app.test(),
-                Btn::Inspect => {
-                    app.inspect = true;
-                    app.status =
-                        "Inspect: probe, listing health and create preflight. Esc closes.".into();
-                }
-                Btn::Format => {
-                    app.spec.format = app.spec.format.next();
-                    app.status = format!("New archives will be {}.", app.spec.format.label());
-                }
-                Btn::Level => {
-                    app.spec.level = app.spec.level.next();
-                    app.status = format!("Compression level: {}.", app.spec.level.label());
-                }
-                Btn::Create => app.create(),
-                Btn::ClearQueue => {
-                    app.queue.clear();
-                    app.status = "Create queue cleared.".into();
-                }
-                Btn::Theme => app.cycle_theme(),
-            }
-            return;
-        }
-    }
-    let table = table_rect(w, h);
-    if table.contains(pt) && y > table.y() + 42.0 {
-        let vi = ((y - table.y() - 42.0) / row_h()).floor() as usize;
-        let entries = app.visible();
-        if let Some(entry) = entries.get(app.scroll + vi) {
-            if ctrl {
-                if let Some(pos) = app.selected.iter().position(|i| *i == entry.index) {
-                    app.selected.remove(pos);
-                } else {
-                    app.selected.push(entry.index);
-                }
-            } else {
-                app.selected = vec![entry.index];
-            }
-            app.status = format!(
-                "{} — {} · {}{}{}",
-                entry.name,
-                format_size(entry.size),
-                entry.method,
-                if entry.detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {}", entry.detail)
-                },
-                if entry.encryption.is_encrypted() {
-                    " — password-protected; Preview, Extract and Test will prompt for its password"
-                } else {
-                    ""
-                }
-            );
-            if app.selected.len() > 1 {
-                app.status = format!("{} entries selected for extraction.", app.selected.len());
-            }
-        }
-    }
+    app.activate(&id);
 }
 
 fn parse_args() -> (Theme, Option<PathBuf>) {
@@ -1754,7 +2452,10 @@ fn parse_args() -> (Theme, Option<PathBuf>) {
             "--help" | "-h" => {
                 println!(
                     "Crabby Archive — archive manager on the Crabby engine\n\
-                     Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]"
+                     Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]\n\
+                     Keys: Tab/Shift+Tab focus, arrows in lists, Enter/Space activate,\n\
+                     Alt+E/T/I/P/F mnemonics, E extract, T test, I inspect, P preview,\n\
+                     Ctrl+F filter, Esc closes dialogs / clears filter."
                 );
                 std::process::exit(0);
             }
@@ -1851,7 +2552,21 @@ fn main() {
     if let Ok(path) = std::env::var("CRABBY_ARCHIVE_RENDER") {
         let (w, h) = (1280u32, 800u32);
         let mut fb = Framebuffer::new(w, h);
-        draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
+        if std::env::var("CRABBY_ARCHIVE_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+            app.inspect = false;
+            app.status =
+                "Keyboard focus on Extract All. Tab moves, Enter or Space activates.".into();
+            // Warm draw registers the controls; Tab to Extract
+            // All so the focus ring is visible in the shot.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            for _ in 0..24 {
+                if app.a11y.focused_id() == Some("extract-all") {
+                    break;
+                }
+                app.handle_key(Key::Tab, Modifiers::NONE);
+            }
+        }
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
@@ -1878,6 +2593,23 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge (issue #9): serves the published tree and
+    // queues Action/EditableText/Selection commands back to
+    // the app. Graceful when no a11y bus is present;
+    // CRABBY_A11Y_DISABLE=1 opts out, as in Explorer.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Archive"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
+    // Register controls before the first event so an early
+    // click/keyboard/AT command already has a registry.
+    build_hits(&mut app, w as f32, h as f32);
+    app.a11y.sync_hits(&app.hits);
     let mut dirty = true;
     loop {
         match window.next_event(Duration::from_millis(50)) {
@@ -1952,83 +2684,19 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
-                match key {
-                    Key::Escape if app.prompt.is_some() => app.cancel_prompt(),
-                    Key::Enter if app.prompt.is_some() => app.submit_prompt(),
-                    Key::Backspace if app.prompt.is_some() => {
-                        if let Some(prompt) = &mut app.prompt {
-                            prompt.backspace();
-                        }
-                    }
-                    Key::Escape if app.preview.is_some() => app.preview = None,
-                    Key::Escape if app.inspect => app.inspect = false,
-                    Key::Escape if app.filter_focused => {
-                        app.filter_focused = false;
-                        app.filter.clear();
-                        app.scroll = 0;
-                    }
-                    Key::Backspace if app.filter_focused => {
-                        app.filter.pop();
-                        app.scroll = 0;
-                    }
-                    Key::Down | Key::Up
-                        if !app.filter_focused
-                            && app.preview.is_none()
-                            && !app.inspect
-                            && app.prompt.is_none() =>
-                    {
-                        let entries = app.visible();
-                        if !entries.is_empty() {
-                            let cur = app
-                                .selected
-                                .first()
-                                .and_then(|sel| entries.iter().position(|e| e.index == *sel))
-                                .unwrap_or(0);
-                            let next = if key == Key::Down {
-                                (cur + 1).min(entries.len() - 1)
-                            } else {
-                                cur.saturating_sub(1)
-                            };
-                            app.selected = vec![entries[next].index];
-                            if next < app.scroll {
-                                app.scroll = next;
-                            } else if next >= app.scroll + 12 {
-                                app.scroll = next - 11;
-                            }
-                            app.status = format!(
-                                "{} — {}",
-                                entries[next].name,
-                                format_size(entries[next].size)
-                            );
-                        }
-                    }
-                    Key::Char(c)
-                        if modifiers.ctrl
-                            && c.eq_ignore_ascii_case(&'f')
-                            && app.prompt.is_none() =>
-                    {
-                        app.filter_focused = true;
-                    }
-                    Key::Char(c) if !app.filter_focused && app.prompt.is_none() => {
-                        match c.to_ascii_lowercase() {
-                            'e' if !app.inspect && app.preview.is_none() => app.extract(false),
-                            't' if !app.inspect && app.preview.is_none() => app.test(),
-                            'i' if app.preview.is_none() => app.inspect = !app.inspect,
-                            'p' if !app.inspect => app.open_preview(),
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
+                app.handle_key(key, modifiers);
                 dirty = true;
             }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         if dirty {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
@@ -2190,6 +2858,7 @@ mod gui_wiring_tests {
         let mut app = encrypted_app();
         app.open_preview();
         assert!(app.prompt.is_some());
+        draw_frame(&mut app);
         // Backdrop / unrelated clicks do not dismiss.
         click(&mut app, 20.0, 20.0, 1280.0, 800.0, false);
         assert!(app.prompt.is_some());
@@ -2226,5 +2895,248 @@ mod gui_wiring_tests {
         let (name, lines) = app.preview.clone().unwrap();
         assert!(name.ends_with("readme.txt"));
         assert!(lines.iter().any(|l| l.contains("Crabby Archive sample")));
+    }
+
+    /// One drawn frame at screenshot size: registers controls,
+    /// syncs focus, publishes the AT tree.
+    fn draw_frame(app: &mut App) {
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 800);
+        draw(app, &text, &mut fb, 1280.0, 800.0, 1.0);
+    }
+
+    fn drawn_app() -> App {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        draw_frame(&mut app);
+        app
+    }
+
+    #[test]
+    fn tab_traversal_activation_and_mnemonics() {
+        let mut app = drawn_app();
+        // Tab walks the command bar first, in painted order.
+        assert!(app.handle_key(Key::Tab, Modifiers::NONE));
+        assert_eq!(app.a11y.focused_id(), Some("extract-all"));
+        app.handle_key(Key::Tab, Modifiers::NONE);
+        assert_eq!(app.a11y.focused_id(), Some("extract-selected"));
+        // Shift+Tab moves backwards.
+        app.handle_key(
+            Key::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        );
+        assert_eq!(app.a11y.focused_id(), Some("extract-all"));
+        // Alt+F mnemonic jumps to the filter and typing focus
+        // follows; legacy letters stay inert while filtering.
+        app.handle_key(
+            Key::Char('f'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+        );
+        assert_eq!(app.a11y.focused_id(), Some("filter"));
+        assert!(app.filter_focused);
+        // Tab onward reaches the entry list; arrows move
+        // selection with focus.
+        for _ in 0..8 {
+            if app
+                .a11y
+                .focused_id()
+                .map(|id| id.starts_with("entry:"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            app.handle_key(Key::Tab, Modifiers::NONE);
+            draw_frame(&mut app);
+        }
+        let first = app.a11y.focused_id().unwrap().to_string();
+        assert!(first.starts_with("entry:"), "{first}");
+        app.handle_key(Key::Down, Modifiers::NONE);
+        let second = app.a11y.focused_id().unwrap().to_string();
+        assert_ne!(first, second);
+        let index: usize = second.strip_prefix("entry:").unwrap().parse().unwrap();
+        assert_eq!(app.selected, vec![index], "selection follows focus");
+        // Enter on Sort cycles it through the activate path.
+        app.a11y.focus("sort");
+        let before = app.sort;
+        assert!(app.handle_key(Key::Enter, Modifiers::NONE));
+        assert_ne!(app.sort, before);
+        // Legacy E/T/I/P still work unfocused-by-filter.
+        let mut fresh = drawn_app();
+        assert!(fresh.handle_key(Key::Char('i'), Modifiers::NONE));
+        assert!(fresh.inspect);
+        assert!(fresh.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!fresh.inspect);
+    }
+
+    #[test]
+    fn atspi_tree_roles_names_audit_and_password_nonleak() {
+        let app = drawn_app();
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Archive", Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "{issues:?}"
+        );
+        let node = node.expect("published tree");
+        let role_name = |id: &str| {
+            let n = node
+                .find_by_action_id(id)
+                .unwrap_or_else(|| panic!("missing node {id}"));
+            (
+                ui::atspi::AtspiRole::from_role(n.role).name(),
+                n.name.clone(),
+                n.state.selected,
+                n.state.disabled,
+            )
+        };
+        assert_eq!(role_name("extract-all").0, "push button");
+        assert_eq!(role_name("filter").0, "entry");
+        assert_eq!(role_name("status").0, "status bar");
+        assert!(role_name("status").3, "status is not a Tab stop");
+        assert!(role_name("create").3, "empty queue disables Create");
+        let entry = role_name("entry:1");
+        assert_eq!(entry.0, "list item");
+        assert!(entry.2, "sample selection announced selected");
+
+        // Password prompt: modal containment + non-leak. The
+        // typed password must appear nowhere in the tree.
+        let mut app = encrypted_app();
+        app.open_preview();
+        app.prompt
+            .as_mut()
+            .unwrap()
+            .push_str("crabby-test-password");
+        draw_frame(&mut app);
+        assert_eq!(
+            app.a11y.focused_id(),
+            Some("password-field"),
+            "focus lands in the dialog"
+        );
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Archive", Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "{issues:?}"
+        );
+        let node = node.expect("published tree");
+        assert!(node.find_by_action_id("extract-all").is_none(), "modal");
+        let field = node.find_by_action_id("password-field").unwrap();
+        assert_eq!(ui::atspi::AtspiRole::from_role(field.role).name(), "entry");
+        assert!(field.name.contains("20 characters"), "{}", field.name);
+        let mut stack = vec![&node];
+        while let Some(n) = stack.pop() {
+            assert!(
+                !n.name.contains("crabby-test-password"),
+                "password leaked into tree node {}",
+                n.name
+            );
+            stack.extend(n.children.iter());
+        }
+        // Tab cycles only inside the dialog.
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            app.handle_key(Key::Tab, Modifiers::NONE);
+            seen.push(app.a11y.focused_id().unwrap_or("").to_string());
+        }
+        assert!(
+            seen.iter()
+                .all(|id| id.starts_with("password-") && id != "password-dialog"),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        let mut app = drawn_app();
+        // SetText on the filter narrows the listing.
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "filter".into(),
+            text: "readme".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.visible().len(), 1);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "filter".into(),
+            text: String::new(),
+        });
+        assert!(app.poll_a11y_commands());
+        // Selection on the entries group selects that entry.
+        draw_frame(&mut app);
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Archive entries".into(),
+            index: 0,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.selected.len(), 1);
+        // Activate on a disabled control is refused.
+        let status = app.status.clone();
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "create".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.status, status, "disabled Create must not run");
+        // Password SetText lands in the masked buffer only and
+        // Unlock via AT decrypts the preview.
+        let mut app = encrypted_app();
+        app.open_preview();
+        draw_frame(&mut app);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "password-field".into(),
+            text: "crabby-test-password".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.prompt.as_ref().unwrap().char_count(), 20);
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "password-unlock".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(app.prompt.is_none());
+        assert!(app.preview.is_some());
+        assert!(!app.poll_a11y_commands(), "queue drained");
+    }
+
+    #[test]
+    fn every_control_named_unique_and_audited() {
+        // Normal, inspect, preview and password states: no
+        // plain-push controls, unique ids, clean audit.
+        let mut states: Vec<App> = Vec::new();
+        states.push(drawn_app());
+        let mut inspect = drawn_app();
+        inspect.open_inspect();
+        draw_frame(&mut inspect);
+        states.push(inspect);
+        let mut preview = drawn_app();
+        preview.open_preview();
+        draw_frame(&mut preview);
+        states.push(preview);
+        let mut prompt = encrypted_app();
+        prompt.open_preview();
+        draw_frame(&mut prompt);
+        states.push(prompt);
+        for app in &states {
+            let mut ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+            for (_rect, id, meta) in app.hits.entries() {
+                assert_ne!(meta.label, id, "unnamed control {id}");
+                assert!(!meta.label.trim().is_empty(), "{id}");
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), app.hits.len(), "duplicate control ids");
+            let (_node, issues) = app
+                .a11y
+                .publish("Crabby Archive", Rect::new(0.0, 0.0, 1280.0, 800.0));
+            assert!(
+                issues.iter().all(|i| i.severity != ui::Severity::Error),
+                "{issues:?}"
+            );
+        }
     }
 }
