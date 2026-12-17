@@ -1,7 +1,9 @@
 //! Crabby Paint core: layered raster document (visibility,
 //! opacity, blend modes, merge) with brush/spray, shapes,
 //! flood fill, selection copy/cut/paste/crop and content
-//! transforms (flip/rotate/scale/nudge), adjustments,
+//! transforms (flip/rotate/scale/nudge, carrying the layer
+//! mask and fully-enclosed text objects with the pixels),
+//! adjustments,
 //! bounded undo history, PNG/BMP export,
 //! engine-decoder image import, and a semantic agent API
 //! with permissions and audit.

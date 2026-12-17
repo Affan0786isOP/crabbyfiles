@@ -76,13 +76,20 @@ tool shortcuts.
   apply destructively to the active layer (undoable). Mouse pressure is 1.0 (the platform layer
   reports no stylus pressure), so pressure dynamics are not
   claimed — velocity thinning, taper and stabilizer are live.
-- Selection transforms act on the active layer's pixels
-  only: text objects and the layer mask do not move with
-  them, the transformed bounding box replaces what was
-  under it (flips/rotations/moves are pixel-exact), and a
+- Selection transforms act on the active layer as a unit:
+  pixels, the layer mask, and text objects lying fully
+  inside the selection move together (mask cleared to
+  reveal at the origin; text repositioned with glyphs
+  upright on flip/rotate, rescaled with its raster on
+  scale — a size scaled past the 12-96 editor range is
+  clamped again on re-edit). Text only partly inside the
+  selection stays put rather than being split. The
+  transformed bounding box replaces what was under it
+  (flips/rotations/moves are pixel-exact), and a
   transform whose result would leave the canvas is
-  refused outright rather than clipped. There is no
-  free-angle rotate, skew, or drag-handle scaling yet.
+  refused outright, mutating nothing, rather than
+  clipped. There is no free-angle rotate, skew, or
+  drag-handle scaling yet.
 - PNG/BMP export flattens layers (text included); use
   Save Project (`.crabbypaint`, uncompressed v2 with
   checksum; v1 files still open) to keep layers/masks/
