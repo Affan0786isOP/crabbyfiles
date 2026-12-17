@@ -9,11 +9,11 @@
 //! encrypted or structurally corrupt file surfaces the scan
 //! error rather than a fake empty form.
 //! XFA forms are detected (`/XFA`) and reported, not filled.
-//! Writing filled values back into the PDF bytes is a later slice
-//! (it needs appearance-stream regeneration to look right in other
-//! readers); XFDF/FDF export is the interoperable hand-off today,
-//! and the in-memory fill model validates exactly what would be
-//! written.
+//! [`write_form_values`] writes filled values back into the PDF
+//! bytes as an incremental update with regenerated appearance
+//! streams (see its docs for the honest scope); XFDF/FDF export
+//! remains the interoperable hand-off, and the in-memory fill
+//! model validates exactly what would be written.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -808,6 +808,465 @@ fn collect_field(
     }
 }
 
+// ------------------------------------------------------------- write-back
+
+/// One terminal field located in the object map for write-back:
+/// its own object, its widget kid objects (empty when the field
+/// dict is itself the widget), and the widget rectangle size.
+struct LocatedField {
+    name: String,
+    obj: u32,
+    widgets: Vec<(u32, f32, f32)>,
+    self_rect: Option<(f32, f32)>,
+}
+
+fn rect_size(dict: &str) -> Option<(f32, f32)> {
+    let nums: Vec<f32> = dict_value(dict, "Rect")?
+        .trim_matches(['[', ']'])
+        .split_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    (nums.len() == 4).then(|| ((nums[2] - nums[0]).abs(), (nums[3] - nums[1]).abs()))
+}
+
+fn locate_fields(
+    obj: u32,
+    parent_name: &str,
+    objects: &BTreeMap<u32, String>,
+    out: &mut Vec<LocatedField>,
+) {
+    let Some(dict) = objects.get(&obj) else {
+        return;
+    };
+    let local_name = dict_value(dict, "T").and_then(parse_pdf_string);
+    let name = match (&local_name, parent_name.is_empty()) {
+        (Some(local), true) => local.clone(),
+        (Some(local), false) => format!("{parent_name}.{local}"),
+        (None, _) => parent_name.to_string(),
+    };
+    let kids = dict_value(dict, "Kids").map(parse_refs).unwrap_or_default();
+    let mut widgets = Vec::new();
+    let mut subfields = Vec::new();
+    for kid in &kids {
+        match objects.get(kid) {
+            Some(kdict) if dict_value(kdict, "T").is_some() => subfields.push(*kid),
+            Some(kdict) => {
+                let (w, h) = rect_size(kdict).unwrap_or((0.0, 0.0));
+                widgets.push((*kid, w, h));
+            }
+            None => {}
+        }
+    }
+    if subfields.is_empty() && dict_value(dict, "FT").is_some() {
+        out.push(LocatedField {
+            name: name.clone(),
+            obj,
+            self_rect: rect_size(dict),
+            widgets,
+        });
+    }
+    for kid in subfields {
+        locate_fields(kid, &name, objects, out);
+    }
+}
+
+/// Remove `/Key value` from a dict string. The value span is
+/// found with the same nesting-aware scan [`dict_value`] uses,
+/// so strings/arrays/nested dicts are removed whole. Only the
+/// first (top-level in practice) occurrence is removed.
+fn strip_dict_key(dict: &str, key: &str) -> String {
+    let needle = format!("/{key}");
+    let mut search = 0;
+    loop {
+        let Some(at) = dict[search..].find(&needle).map(|i| i + search) else {
+            return dict.to_string();
+        };
+        let after = &dict[at + needle.len()..];
+        if after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            search = at + needle.len();
+            continue;
+        }
+        let Some(value) = dict_value(&dict[at..], key) else {
+            return dict.to_string();
+        };
+        // dict_value returns the trimmed value; locate its end.
+        let value_start = dict[at + needle.len()..]
+            .find(value)
+            .map(|i| at + needle.len() + i)
+            .unwrap_or(at + needle.len());
+        let value_end = value_start + value.len();
+        return format!("{}{}", &dict[..at], &dict[value_end..]);
+    }
+}
+
+/// Insert entries before the dict's closing `>>`.
+fn dict_with(dict: &str, entries: &str) -> Option<String> {
+    let at = dict.rfind(">>")?;
+    Some(format!(
+        "{} {} {}",
+        dict[..at].trim_end(),
+        entries,
+        &dict[at..]
+    ))
+}
+
+/// Escape a name for use as a PDF name object (`/Yes`).
+fn pdf_name(name: &str) -> String {
+    let mut out = String::from("/");
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b"_-+.".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("#{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Appearance stream body for one widget of `field`, drawn in
+/// widget-local coordinates (`/BBox [0 0 w h]`): white ground,
+/// thin border, Helvetica text (masked for password fields,
+/// wrapped for multiline), or a check mark / radio dot for an
+/// on button. This is a faithful rendering of the value, not
+/// the document's own /DA styling — font size fits the widget
+/// height, capped at 12pt.
+fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
+    let w = w.max(1.0);
+    let h = h.max(1.0);
+    let mut content = format!(
+        "q 1 1 1 rg 0 0 {} {} re f 0.45 0.45 0.45 RG 0.75 w 0.5 0.5 {} {} re S\n",
+        crate::bake::fmt_num(w),
+        crate::bake::fmt_num(h),
+        crate::bake::fmt_num((w - 1.0).max(0.0)),
+        crate::bake::fmt_num((h - 1.0).max(0.0))
+    );
+    match field.kind {
+        FieldKind::Button => {
+            if on {
+                if field.radio {
+                    let r = (w.min(h) / 2.0 - 3.0).max(1.0);
+                    content.push_str(&format!(
+                        "0 0 0 rg {} {} {} {} re f\n",
+                        crate::bake::fmt_num(w / 2.0 - r * 0.7),
+                        crate::bake::fmt_num(h / 2.0 - r * 0.7),
+                        crate::bake::fmt_num(r * 1.4),
+                        crate::bake::fmt_num(r * 1.4)
+                    ));
+                } else {
+                    content.push_str(&format!(
+                        "0 0 0 RG 1.8 w {} {} m {} {} l {} {} l S\n",
+                        crate::bake::fmt_num(w * 0.22),
+                        crate::bake::fmt_num(h * 0.5),
+                        crate::bake::fmt_num(w * 0.42),
+                        crate::bake::fmt_num(h * 0.24),
+                        crate::bake::fmt_num(w * 0.8),
+                        crate::bake::fmt_num(h * 0.78)
+                    ));
+                }
+            }
+        }
+        _ => {
+            let raw = field.value.as_text();
+            let shown = if field.password && !raw.is_empty() {
+                "*".repeat(raw.chars().count())
+            } else {
+                raw
+            };
+            if !shown.is_empty() {
+                let size = (h * 0.62).clamp(6.0, 12.0);
+                let max_chars = (((w - 6.0) / (size * 0.5)) as usize).max(1);
+                let mut lines: Vec<String> = Vec::new();
+                if field.multiline {
+                    for para in shown.lines() {
+                        let mut line = String::new();
+                        for word in para.split_whitespace() {
+                            if !line.is_empty()
+                                && line.chars().count() + 1 + word.chars().count() > max_chars
+                            {
+                                lines.push(std::mem::take(&mut line));
+                            }
+                            if !line.is_empty() {
+                                line.push(' ');
+                            }
+                            line.push_str(word);
+                        }
+                        lines.push(line);
+                    }
+                } else {
+                    lines.push(shown.chars().take(max_chars).collect());
+                }
+                let leading = size * 1.25;
+                let first_baseline = if field.multiline {
+                    h - size - 3.0
+                } else {
+                    (h - size) / 2.0 + size * 0.22
+                };
+                content.push_str(&format!(
+                    "BT /Helv {} Tf 0 0 0 rg 3 {} Td {} TL\n",
+                    crate::bake::fmt_num(size),
+                    crate::bake::fmt_num(first_baseline),
+                    crate::bake::fmt_num(leading)
+                ));
+                for (i, line) in lines.iter().enumerate() {
+                    if i > 0 {
+                        content.push_str("T*\n");
+                    }
+                    content.push_str(&format!("{} Tj\n", crate::bake::pdf_string(line)));
+                }
+                content.push_str("ET\n");
+            }
+        }
+    }
+    content.push_str("Q\n");
+    content
+}
+
+fn appearance_object(field: &FormField, w: f32, h: f32, on: bool) -> String {
+    let content = widget_appearance(field, w, h, on);
+    format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 {} {}] \
+         /Resources << /Font << /Helv << /Type /Font /Subtype /Type1 \
+         /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> \
+         /Length {} >>\nstream\n{}\nendstream",
+        crate::bake::fmt_num(w.max(1.0)),
+        crate::bake::fmt_num(h.max(1.0)),
+        content.len(),
+        content.trim_end()
+    )
+}
+
+/// Write the filled `form` values back into the PDF bytes as an
+/// incremental update (ISO 32000 §7.5.6, same machinery as
+/// annotation bake): the original bytes are a strict prefix,
+/// field dictionaries are rewritten with the new `/V` (choice
+/// `/I` indices updated too), every widget gets a regenerated
+/// `/AP` normal appearance (buttons get on/off appearance
+/// states plus `/AS`), and a referenced AcroForm dict is
+/// rewritten with `/NeedAppearances false` since appearances
+/// are now present. Signature and push-button fields are left
+/// untouched. The returned bytes are a new document; the
+/// caller decides where they go (the GUI writes
+/// `<name>.filled.pdf`, original untouched).
+///
+/// Refused loudly rather than guessed: encrypted PDFs, XFA
+/// forms, a form field that cannot be located in the document,
+/// and documents without a recoverable trailer. Honest scope:
+/// appearance text is Helvetica sized to the widget (the
+/// document's `/DA` font/colour and `/Q` alignment are not
+/// reproduced), comb fields render as plain text, and an
+/// inline (non-referenced) AcroForm dict keeps its
+/// `/NeedAppearances` value.
+pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
+    if !data.starts_with(b"%PDF-") {
+        return err("not a PDF file");
+    }
+    if form.has_xfa {
+        return err("XFA form: detected, not filled or written");
+    }
+    if crate::bake::trailer_value(data, "Encrypt").is_some() {
+        return err("encrypted PDF: refusing to write form values");
+    }
+    let text = String::from_utf8_lossy(data);
+    let prev_xref: u64 = text
+        .rfind("startxref")
+        .and_then(|at| {
+            text[at + "startxref".len()..]
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse().ok())
+        })
+        .ok_or_else(|| FormError("no startxref found".into()))?;
+    let root = crate::bake::trailer_value(data, "Root")
+        .and_then(|v| crate::bake::parse_ref(&v))
+        .ok_or_else(|| FormError("no /Root in trailer".into()))?;
+    let set = object_set(data);
+    let objects = &set.dicts;
+    let catalog = set
+        .root
+        .and_then(|r| objects.get(&r))
+        .ok_or_else(|| FormError("catalog not readable".into()))?;
+    let acro_value = dict_value(catalog, "AcroForm")
+        .ok_or_else(|| FormError("document has no AcroForm".into()))?;
+    let (acro_obj, acro_dict) = match parse_refs(acro_value).first() {
+        Some(r) => (
+            Some(*r),
+            objects
+                .get(r)
+                .cloned()
+                .ok_or_else(|| FormError("AcroForm object not readable".into()))?,
+        ),
+        None => (None, acro_value.to_string()),
+    };
+    let mut located = Vec::new();
+    for field_root in dict_value(&acro_dict, "Fields")
+        .map(parse_refs)
+        .unwrap_or_default()
+    {
+        locate_fields(field_root, "", objects, &mut located);
+    }
+    let size: u32 = crate::bake::trailer_value(data, "Size")
+        .and_then(|v| v.split_whitespace().next().and_then(|n| n.parse().ok()))
+        .unwrap_or_else(|| objects.keys().max().copied().unwrap_or(0) + 1);
+    let mut next_obj = size.max(objects.keys().max().copied().unwrap_or(0) + 1);
+
+    let mut out = data.to_vec();
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    let mut written: Vec<(u32, usize)> = Vec::new();
+    let mut write_obj = |out: &mut Vec<u8>, num: u32, body: &str| {
+        written.push((num, out.len()));
+        out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+    };
+
+    let mut wrote_any = false;
+    for field in &form.fields {
+        if matches!(field.kind, FieldKind::Signature | FieldKind::PushButton) {
+            continue;
+        }
+        let Some(loc) = located.iter().find(|l| l.name == field.name) else {
+            return err(format!(
+                "field {:?} not found in the document; refusing a partial write",
+                field.name
+            ));
+        };
+        let dict = objects
+            .get(&loc.obj)
+            .ok_or_else(|| FormError(format!("field {:?} object not readable", field.name)))?
+            .clone();
+        // New /V (and /I for choices).
+        let (value_entry, on_state) = match (&field.kind, &field.value) {
+            (FieldKind::Button, FieldValue::Button(state)) => {
+                let name = state.clone().unwrap_or_else(|| "Off".into());
+                (format!("/V {}", pdf_name(&name)), Some(name))
+            }
+            (FieldKind::Choice, FieldValue::Choice(values)) => {
+                let indices: Vec<String> = values
+                    .iter()
+                    .filter_map(|v| field.options.iter().position(|o| o == v))
+                    .map(|i| i.to_string())
+                    .collect();
+                let v = if values.len() == 1 {
+                    format!("/V {}", crate::bake::pdf_string(&values[0]))
+                } else {
+                    format!(
+                        "/V [{}]",
+                        values
+                            .iter()
+                            .map(|v| crate::bake::pdf_string(v))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                };
+                let v = if indices.is_empty() {
+                    v
+                } else {
+                    format!("{v} /I [{}]", indices.join(" "))
+                };
+                (v, None)
+            }
+            (_, FieldValue::Text(t)) => (format!("/V {}", crate::bake::pdf_string(t)), None),
+            _ => ("/V ()".to_string(), None),
+        };
+        // Widget appearances. A field with widget kids writes
+        // /AP+/AS on each kid; a merged field-widget carries
+        // them itself.
+        let mut self_entries = value_entry;
+        let targets: Vec<(u32, f32, f32)> = if loc.widgets.is_empty() {
+            match loc.self_rect {
+                Some((w, h)) => vec![(loc.obj, w, h)],
+                None => Vec::new(),
+            }
+        } else {
+            loc.widgets.clone()
+        };
+        for (target, w, h) in targets {
+            let ap_entry = if field.kind == FieldKind::Button {
+                let on_name = on_state.clone().unwrap_or_else(|| "Off".into());
+                let on_ap = next_obj;
+                next_obj += 1;
+                write_obj(&mut out, on_ap, &appearance_object(field, w, h, true));
+                let off_ap = next_obj;
+                next_obj += 1;
+                write_obj(&mut out, off_ap, &appearance_object(field, w, h, false));
+                // The on-state key must be the field's real
+                // on-state; when currently off we only know
+                // /Off, so key the checked appearance /Yes
+                // (the state set_value toggles to).
+                let checked_key = if on_name == "Off" { "Yes" } else { &on_name };
+                format!(
+                    "/AP << /N << {} {on_ap} 0 R /Off {off_ap} 0 R >> >> /AS {}",
+                    pdf_name(checked_key),
+                    pdf_name(&on_name)
+                )
+            } else {
+                let ap = next_obj;
+                next_obj += 1;
+                write_obj(&mut out, ap, &appearance_object(field, w, h, false));
+                format!("/AP << /N {ap} 0 R >>")
+            };
+            if target == loc.obj {
+                self_entries = format!("{self_entries} {ap_entry}");
+            } else {
+                let wdict = objects
+                    .get(&target)
+                    .ok_or_else(|| {
+                        FormError(format!("widget of field {:?} not readable", field.name))
+                    })?
+                    .clone();
+                let stripped = strip_dict_key(&strip_dict_key(&wdict, "AP"), "AS");
+                let new_dict = dict_with(&stripped, &ap_entry).ok_or_else(|| {
+                    FormError(format!("widget of field {:?} is not a dict", field.name))
+                })?;
+                write_obj(&mut out, target, &new_dict);
+            }
+        }
+        let stripped = strip_dict_key(&strip_dict_key(&strip_dict_key(&dict, "V"), "I"), "AP");
+        let stripped = strip_dict_key(&stripped, "AS");
+        let new_dict = dict_with(&stripped, &self_entries)
+            .ok_or_else(|| FormError(format!("field {:?} is not a dict", field.name)))?;
+        write_obj(&mut out, loc.obj, &new_dict);
+        wrote_any = true;
+    }
+    if !wrote_any {
+        return err("no writable fields (only signature/push-button fields present)");
+    }
+    if let Some(acro_obj) = acro_obj {
+        let stripped = strip_dict_key(&acro_dict, "NeedAppearances");
+        if let Some(new_dict) = dict_with(&stripped, "/NeedAppearances false") {
+            write_obj(&mut out, acro_obj, &new_dict);
+        }
+    }
+
+    written.sort_by_key(|(n, _)| *n);
+    let xref_at = out.len();
+    let mut xref = String::from("xref\n");
+    let mut i = 0;
+    while i < written.len() {
+        let start = written[i].0;
+        let mut j = i;
+        while j + 1 < written.len() && written[j + 1].0 == written[j].0 + 1 {
+            j += 1;
+        }
+        xref.push_str(&format!("{} {}\n", start, j - i + 1));
+        for (_, offset) in &written[i..=j] {
+            xref.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        i = j + 1;
+    }
+    let new_size = next_obj.max(size);
+    xref.push_str(&format!(
+        "trailer\n<< /Size {new_size} /Root {root} 0 R /Prev {prev_xref}{} >>\nstartxref\n{xref_at}\n%%EOF\n",
+        crate::bake::trailer_carry_forward(data)
+    ));
+    out.extend_from_slice(xref.as_bytes());
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,6 +1418,77 @@ mod tests {
         assert!(fdf.starts_with("%FDF-1.2"));
         assert!(fdf.contains("/T (full_name)"));
         assert!(fdf.contains("/V /Yes"));
+    }
+
+    #[test]
+    fn write_back_round_trips_values_and_appearances() {
+        let pdf = form_pdf();
+        let mut form = parse_form(&pdf).unwrap();
+        form.set_value("full_name", "Roshan").unwrap();
+        form.set_value("agree", "Off").unwrap();
+        form.set_value("color", "blue").unwrap();
+        form.set_value("address.city", "Line one").unwrap();
+        let out = write_form_values(&pdf, &form).unwrap();
+        // Incremental update: original is a strict prefix.
+        assert!(out.starts_with(&pdf));
+        assert!(out.len() > pdf.len());
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("/NeedAppearances false"), "{text}");
+        assert!(text.contains("/AP << /N"), "appearance written");
+        assert!(text.contains("/AS /Off"), "button state written");
+        assert!(text.contains("(Roshan) Tj"), "text appearance drawn");
+        // Re-parse sees exactly the filled values.
+        let back = parse_form(&out).unwrap();
+        assert_eq!(back.field("full_name").unwrap().value.as_text(), "Roshan");
+        assert_eq!(back.field("agree").unwrap().value, FieldValue::Button(None));
+        assert_eq!(back.field("color").unwrap().value.as_text(), "blue");
+        assert_eq!(
+            back.field("address.city").unwrap().value.as_text(),
+            "Line one"
+        );
+        assert!(!back.need_appearances);
+        // Writing again from the updated bytes stacks cleanly.
+        let mut form2 = back;
+        form2.set_value("agree", "Yes").unwrap();
+        let out2 = write_form_values(&out, &form2).unwrap();
+        assert!(out2.starts_with(&out));
+        let back2 = parse_form(&out2).unwrap();
+        assert_eq!(
+            back2.field("agree").unwrap().value,
+            FieldValue::Button(Some("Yes".into()))
+        );
+    }
+
+    #[test]
+    fn write_back_refusals_are_loud() {
+        let pdf = form_pdf();
+        let mut form = parse_form(&pdf).unwrap();
+        form.has_xfa = true;
+        assert!(write_form_values(&pdf, &form)
+            .unwrap_err()
+            .0
+            .contains("XFA"));
+        form.has_xfa = false;
+        form.fields.push(FormField {
+            name: "ghost".into(),
+            kind: FieldKind::Text,
+            value: FieldValue::Text("x".into()),
+            default_value: None,
+            tooltip: None,
+            read_only: false,
+            required: false,
+            multiline: false,
+            password: false,
+            comb: false,
+            max_len: None,
+            options: Vec::new(),
+            editable_choice: false,
+            radio: false,
+            widgets: Vec::new(),
+        });
+        let e = write_form_values(&pdf, &form).unwrap_err();
+        assert!(e.0.contains("ghost"), "{e}");
+        assert!(write_form_values(b"junk", &form).is_err());
     }
 
     #[test]

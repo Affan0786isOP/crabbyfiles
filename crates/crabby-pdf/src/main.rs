@@ -11,7 +11,9 @@
 //! Ctrl+plus/minus/0 zoom, Ctrl+P print setup, Ctrl+S save
 //! annotations sidecar, Ctrl+B bake annotations into a copy of
 //! the PDF (<name>.annotated.pdf, original untouched),
-//! Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate, Ctrl+L
+//! Ctrl+Z / Ctrl+Y annotation undo/redo, Ctrl+H/U/K/T
+//! highlight/underline/strikeout/free-text tools (also in the
+//! Notes tab tool row), R rotate, Ctrl+L
 //! Layers tab (Tab cycles sidebar tabs; in Layers, Up/Down
 //! move between layer toggles in the selected
 //! configuration's /Order display-tree order -- headings
@@ -21,7 +23,8 @@
 //! only, and Left/Right on a layer switch between the
 //! default configuration and any alternate /Configs
 //! configurations). The sidebar
-//! Document tools card wires Forms (fill + XFDF export), text
+//! Document tools card wires Forms (fill, save filled copy +
+//! XFDF export), text
 //! and notes export, rotate and undo/redo.
 //! Password-protected PDFs (non-empty user password) raise a
 //! masked modal prompt: wrong passwords retry in place with
@@ -38,7 +41,7 @@
 //! the real prompt shows, with a dummy masked value / a real
 //! rejected attempt, for screenshot QA only);
 //! CRABBY_PDF_THEME=light|dark|glass;
-//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers|context
+//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers|context|outline
 //! opens the object-stream/xref-stream, hybrid-reference
 //! (table + /XRefStm stream), owner-restricted encrypted,
 //! password-protected (prompt), linearized, layered
@@ -61,6 +64,11 @@
 //! locale tag or identity, Tab cycles the document's own
 //! choices into the draft, Enter applies, Esc cancels,
 //! empty clears to document default / no identity);
+//! CRABBY_PDF_TOOL=highlight|underline|strikeout|freetext|note
+//! picks the annotation tool and opens the Notes tab (with
+//! CRABBY_PDF_DEMO=1 the seeded markup shows; search closes);
+//! CRABBY_PDF_OUTLINE_COLLAPSE=<title> collapses that outline
+//! parent through the real toggle path (outline sample);
 //! CRABBY_PDF_TAB=outline|pages|notes|layers picks the
 //! sidebar tab; CRABBY_PDF_LAYERS_DEMO=1 opens the layered
 //! sample with the Layers tab up and the draft layer toggled
@@ -80,9 +88,10 @@ use crabby_pdf::password_prompt::{
 use crabby_pdf::print::{ColorMode, Duplex, PageRange, PaperSize};
 use crabby_pdf::recent::default_recent_path;
 use crabby_pdf::{
-    atomic_write, bake_annotations, breadcrumb, outline_rows, section_progress, AnnotationStore,
-    BakeMode, Document, EditHistory, FieldKind, HighlightColor, PageRect, PrintSettings,
-    RecentFiles, SearchOptions, SearchSession, ViewState, ZoomMode, MAX_PDF_BYTES,
+    atomic_write, bake_annotations, breadcrumb, collapse_key, outline_rows, section_progress,
+    visible_rows, write_form_values, AnnotationStore, BakeMode, Document, EditHistory, FieldKind,
+    HighlightColor, PageRect, PrintSettings, RecentFiles, SearchOptions, SearchSession, ViewState,
+    ZoomMode, MAX_PDF_BYTES,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -192,14 +201,30 @@ enum SidebarTab {
     Layers,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tool {
     Select,
     Highlight,
+    Underline,
+    Strikeout,
+    FreeText,
     Note,
 }
 
-#[derive(Clone, PartialEq)]
+impl Tool {
+    fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Highlight => "Highlight",
+            Tool::Underline => "Underline",
+            Tool::Strikeout => "Strikeout",
+            Tool::FreeText => "Free text",
+            Tool::Note => "Note",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum Dialog {
     None,
     Print,
@@ -292,6 +317,12 @@ struct App {
     /// to open. While set, it owns keyboard/clicks/drops.
     prompt: Option<PasswordPrompt<PendingOpen>>,
     sidebar_scroll: f32,
+    /// Focused row in the Outline tab (index into visible
+    /// outline rows; keyboard navigation target).
+    outline_focus: usize,
+    /// Collapsed outline parents by collapse key (session
+    /// only; cleared on open).
+    collapsed_outline: std::collections::BTreeSet<String>,
     /// Focused row in the Layers tab (keyboard toggle target).
     layer_focus: usize,
     /// Focused /Order heading (collapse target), when the
@@ -363,6 +394,8 @@ impl App {
             status: String::new(),
             prompt: None,
             sidebar_scroll: 0.0,
+            outline_focus: 0,
+            collapsed_outline: std::collections::BTreeSet::new(),
             layer_focus,
             layer_heading_focus: None,
             collapsed_layer_headings: std::collections::HashSet::new(),
@@ -408,6 +441,8 @@ impl App {
         self.annotations_dirty = false;
         self.history = EditHistory::new();
         self.form_selected = 0;
+        self.outline_focus = 0;
+        self.collapsed_outline.clear();
         self.sidebar_scroll = 0.0;
         self.layer_heading_focus = None;
         self.collapsed_layer_headings.clear();
@@ -733,6 +768,55 @@ impl App {
                 missing.join(", ")
             ),
             Err(e) => format!("XFDF export failed: {e}"),
+        };
+    }
+
+    /// Write filled form values into `<name>.filled.pdf` next
+    /// to the original (incremental update with regenerated
+    /// appearances; original bytes untouched).
+    fn save_filled_form(&mut self) {
+        let Some(path) = self.doc.path.clone() else {
+            self.status = "Sample document: open a PDF file to save a filled copy.".into();
+            return;
+        };
+        if self.doc.form.fields.is_empty() {
+            self.status = "This document has no fillable form fields.".into();
+            return;
+        }
+        let missing = self.doc.form.missing_required();
+        let result = std::fs::metadata(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|meta| {
+                if meta.len() > MAX_PDF_BYTES {
+                    return Err("PDF exceeds the in-memory limit".to_string());
+                }
+                std::fs::read(&path).map_err(|e| e.to_string())
+            })
+            .and_then(|bytes| write_form_values(&bytes, &self.doc.form).map_err(|e| e.to_string()))
+            .and_then(|filled| {
+                let stem = path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".into());
+                let out = path.with_file_name(format!("{stem}.filled.pdf"));
+                atomic_write(&out, &filled).map_err(|e| e.to_string())?;
+                Ok(out)
+            });
+        self.status = match result {
+            Ok(out) if missing.is_empty() => format!(
+                "Saved filled form to {} (original untouched)",
+                out.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            Ok(out) => format!(
+                "Saved filled form to {} - still missing required: {}",
+                out.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                missing.join(", ")
+            ),
+            Err(e) => format!("Save filled form failed: {e}"),
         };
     }
 
@@ -1711,6 +1795,152 @@ fn layer_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
 
 /// Document-tools card pinned to the sidebar bottom: Forms,
 /// exports, rotate, undo/redo in a 2x3 grid.
+/// Visible outline rows (collapsed parents hide their
+/// descendants), shared by drawing, pointer, keyboard and
+/// semantics so all four see the same tree.
+fn outline_visible_rows(app: &App) -> Vec<crabby_pdf::OutlineRow> {
+    let rows = outline_rows(app.doc.outline(), app.doc.page_count());
+    visible_rows(&rows, &app.collapsed_outline)
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+fn outline_row_rect(index: usize, scroll: f32) -> Rect {
+    let top = toolbar_h() + 50.0;
+    Rect::new(
+        8.0,
+        top + 4.0 + index as f32 * 34.0 - scroll,
+        SIDEBAR_W - 16.0,
+        32.0,
+    )
+}
+
+/// Semantic registry entries for the Outline tab: TreeItems
+/// naming level, expanded/collapsed state and destination
+/// page, selected = current page section.
+fn outline_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
+    outline_visible_rows(app)
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let collapsed = app.collapsed_outline.contains(&collapse_key(row));
+            let state = if row.has_children {
+                if collapsed {
+                    ", collapsed"
+                } else {
+                    ", expanded"
+                }
+            } else {
+                ""
+            };
+            let dest = match row.page {
+                Some(page) => format!(", page {}", page + 1),
+                None => ", no destination".to_string(),
+            };
+            let meta = suite::HitMeta::button(format!(
+                "{}, level {}{}{}",
+                row.path.join(" > "),
+                row.depth + 1,
+                state,
+                dest
+            ))
+            .role(Role::TreeItem)
+            .checked(row.has_children && !collapsed)
+            .selected(row.page == Some(app.view.page))
+            .group("Outline");
+            (
+                outline_row_rect(i, app.sidebar_scroll),
+                format!("outline-{i}"),
+                meta,
+            )
+        })
+        .collect()
+}
+
+fn toggle_outline_row(app: &mut App, row: &crabby_pdf::OutlineRow) {
+    if !row.has_children {
+        return;
+    }
+    let key = collapse_key(row);
+    if app.collapsed_outline.remove(&key) {
+        app.status = format!("Outline: {} expanded", row.title);
+    } else {
+        app.collapsed_outline.insert(key);
+        app.status = format!("Outline: {} collapsed", row.title);
+    }
+}
+
+/// Annotation tool row at the top of the Notes tab: every
+/// markup kind the model/bake layer supports is creatable
+/// from the GUI, not just highlight + note. Shared by
+/// drawing, pointer clicks and the semantic registry.
+fn note_tool_buttons() -> Vec<(Rect, Tool, &'static str)> {
+    let top = toolbar_h() + 50.0;
+    // Two rows so full labels fit the sidebar width.
+    let rows: [[(Tool, &'static str); 3]; 2] = [
+        [
+            (Tool::Highlight, "Highlight"),
+            (Tool::Underline, "Underline"),
+            (Tool::Strikeout, "Strikeout"),
+        ],
+        [
+            (Tool::FreeText, "Free text"),
+            (Tool::Note, "Note"),
+            (Tool::Select, "Select"),
+        ],
+    ];
+    let bw = (SIDEBAR_W - 16.0 - 2.0 * 4.0) / 3.0;
+    rows.iter()
+        .enumerate()
+        .flat_map(|(row, tools)| {
+            tools.iter().enumerate().map(move |(i, (tool, label))| {
+                (
+                    Rect::new(
+                        8.0 + i as f32 * (bw + 4.0),
+                        top + 4.0 + row as f32 * 32.0,
+                        bw,
+                        28.0,
+                    ),
+                    *tool,
+                    *label,
+                )
+            })
+        })
+        .collect()
+}
+
+/// Semantic registry entries for the Notes-tab tool row:
+/// toggle buttons, checked = active tool, one roving group.
+fn note_tool_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
+    note_tool_buttons()
+        .into_iter()
+        .map(|(rect, tool, _)| {
+            let hint = match tool {
+                Tool::Select => "click a note pin to open it",
+                Tool::Note => "click a spot on the page to add a note",
+                Tool::FreeText => "drag a box on the page, then type the text",
+                _ => "drag over the page to mark it up",
+            };
+            let meta = suite::HitMeta::button(format!("{} annotation tool, {hint}", tool.label()))
+                .role(Role::ToggleButton)
+                .checked(app.tool == tool)
+                .group("Annotation tools");
+            (rect, format!("note-tool-{}", tool.label()), meta)
+        })
+        .collect()
+}
+
+fn set_tool(app: &mut App, tool: Tool) {
+    app.tool = if app.tool == tool { Tool::Select } else { tool };
+    app.status = match app.tool {
+        Tool::Select => "Select tool".into(),
+        Tool::Note => "Note tool: click a spot on the page".into(),
+        Tool::FreeText => "Free text tool: drag a box on the page".into(),
+        t => format!("{} tool: drag over the page", t.label()),
+    };
+}
+
 fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool)> {
     // (rect, action, label, enabled, active)
     let card_y = h - status_h() - 136.0;
@@ -2278,9 +2508,8 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
     p.push_clip(Rect::new(0.0, top, SIDEBAR_W, bottom - top));
     match app.tab {
         SidebarTab::Outline => {
-            let mut flat = Vec::new();
-            crabby_pdf::OutlineItem::flatten(app.doc.outline(), &mut flat);
-            if flat.is_empty() {
+            let rows = outline_visible_rows(app);
+            if rows.is_empty() {
                 let msg = if app.doc.scan_complete() {
                     "This document has no outline."
                 } else {
@@ -2297,9 +2526,8 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     t.text_muted,
                 );
             }
-            let mut y = top + 4.0 - app.sidebar_scroll;
-            for item in flat {
-                let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 32.0);
+            for (i, item) in rows.iter().enumerate() {
+                let rect = outline_row_rect(i, app.sidebar_scroll);
                 let current = item.page == Some(app.view.page);
                 suite::list_row(
                     p,
@@ -2308,12 +2536,26 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     rect.contains(app.hover),
                     current,
                 );
+                if i == app.outline_focus {
+                    p.border(rect, 6.0, 1.5, CRAB);
+                }
                 let indent = 12.0 + item.depth as f32 * 16.0;
-                let label = text.fit(&item.title, 13.0, SIDEBAR_W - indent - 52.0);
+                if item.has_children {
+                    let collapsed = app.collapsed_outline.contains(&collapse_key(item));
+                    text.draw(
+                        p,
+                        if collapsed { ">" } else { "v" },
+                        rect.x() + indent - 2.0,
+                        rect.center().y + 5.0,
+                        11.0,
+                        t.text_muted,
+                    );
+                }
+                let label = text.fit(&item.title, 13.0, SIDEBAR_W - indent - 64.0);
                 text.draw(
                     p,
                     &label,
-                    rect.x() + indent,
+                    rect.x() + indent + 12.0,
                     rect.center().y + 5.0,
                     13.0,
                     t.text,
@@ -2330,7 +2572,6 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         t.text_faint,
                     );
                 }
-                y += 34.0;
             }
         }
         SidebarTab::Pages => {
@@ -2372,20 +2613,23 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
             }
         }
         SidebarTab::Notes => {
+            for (rect, tool, label) in note_tool_buttons() {
+                button(p, text, &t, rect, label, true, app.tool == tool, app.hover);
+            }
             let items = app.annotations.sorted();
             if items.is_empty() {
                 wrap_text(
                     text,
                     p,
-                    "No annotations yet. Pick Highlight and drag over the page, or Note and click a spot.",
+                    "No annotations yet. Pick a tool above and drag over the page, or Note and click a spot.",
                     16.0,
-                    top + 18.0,
+                    top + 86.0,
                     SIDEBAR_W - 32.0,
                     12.5,
                     t.text_muted,
                 );
             }
-            let mut y = top + 4.0 - app.sidebar_scroll;
+            let mut y = top + 72.0 - app.sidebar_scroll;
             for item in items {
                 let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 44.0);
                 if rect.contains(app.hover) {
@@ -2882,6 +3126,9 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
     if app.tool != Tool::Select && app.dialog == Dialog::None {
         let hint = match app.tool {
             Tool::Highlight => "Drag over the page to highlight",
+            Tool::Underline => "Drag over the page to underline",
+            Tool::Strikeout => "Drag over the page to strike out",
+            Tool::FreeText => "Drag a box on the page for free text",
             Tool::Note => "Click a spot on the page to add a note",
             Tool::Select => "",
         };
@@ -3258,7 +3505,7 @@ fn draw_forms_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else if form.fields.is_empty() {
         "This document has no fillable AcroForm fields."
     } else {
-        "Click a field, then type. Checkboxes and choices cycle on click. Values export as XFDF for other readers; the PDF itself is not rewritten."
+        "Click a field, then type. Checkboxes and choices cycle on click. Save filled writes values + appearances into a copy of the PDF; XFDF exports values for other readers."
     };
     wrap_text(
         text,
@@ -3370,7 +3617,8 @@ fn draw_forms_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
     let reset = Rect::new(x, rect.bottom() - 52.0, 96.0, 36.0);
-    let close = Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0);
+    let close = Rect::new(rect.right() - 338.0, rect.bottom() - 52.0, 96.0, 36.0);
+    let save = Rect::new(rect.right() - 234.0, rect.bottom() - 52.0, 108.0, 36.0);
     let export = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 104.0, 36.0);
     button(
         p,
@@ -3383,6 +3631,16 @@ fn draw_forms_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app.hover,
     );
     button(p, text, &t, close, "Close", true, false, app.hover);
+    button(
+        p,
+        text,
+        &t,
+        save,
+        "Save filled",
+        !form.fields.is_empty() && !form.has_xfa,
+        false,
+        app.hover,
+    );
     p.rounded_rect(export, 7.0, CRAB);
     text.draw_centered(p, "Export XFDF", export, 13.0, Color::WHITE);
 }
@@ -3390,8 +3648,13 @@ fn draw_forms_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 fn forms_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
     let rect = forms_dialog_rect(app, w, h);
     let reset = Rect::new(rect.x() + 22.0, rect.bottom() - 52.0, 96.0, 36.0);
-    let close = Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0);
+    let close = Rect::new(rect.right() - 338.0, rect.bottom() - 52.0, 96.0, 36.0);
+    let save = Rect::new(rect.right() - 234.0, rect.bottom() - 52.0, 108.0, 36.0);
     let export = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 104.0, 36.0);
+    if save.contains(pt) {
+        app.save_filled_form();
+        return;
+    }
     if close.contains(pt) {
         app.dialog = Dialog::None;
         return;
@@ -3672,7 +3935,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 app.dialog = Dialog::Note(id);
                 app.tool = Tool::Select;
             }
-            Tool::Highlight => {
+            Tool::Highlight | Tool::Underline | Tool::Strikeout | Tool::FreeText => {
                 app.drag_start = Some(pt);
                 app.drag_now = Some(pt);
             }
@@ -3708,19 +3971,21 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
     let _ = h;
     match app.tab {
         SidebarTab::Outline => {
-            let mut flat = Vec::new();
-            crabby_pdf::OutlineItem::flatten(app.doc.outline(), &mut flat);
-            let pages: Vec<Option<usize>> = flat.iter().map(|i| i.page).collect();
-            let mut y = top + 4.0 - app.sidebar_scroll;
-            for page in pages {
-                let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 32.0);
+            let rows = outline_visible_rows(app);
+            for (i, (rect, _id, _meta)) in outline_semantics(app).into_iter().enumerate() {
                 if rect.contains(pt) {
-                    if let Some(page) = page {
+                    app.outline_focus = i;
+                    let row = rows[i].clone();
+                    // Chevron zone toggles collapse; the rest
+                    // of the row jumps to the destination.
+                    let chevron_x = rect.x() + 12.0 + row.depth as f32 * 16.0 + 10.0;
+                    if row.has_children && pt.x < chevron_x {
+                        toggle_outline_row(app, &row);
+                    } else if let Some(page) = row.page {
                         app.goto_page(page);
                     }
                     return;
                 }
-                y += 34.0;
             }
         }
         SidebarTab::Pages => {
@@ -3793,13 +4058,26 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
             }
         }
         SidebarTab::Notes => {
+            // Pointer goes through the semantic registry,
+            // same geometry keyboard/AT see.
+            for (rect, id, _meta) in note_tool_semantics(app) {
+                if rect.contains(pt) {
+                    if let Some((_, tool, _)) = note_tool_buttons()
+                        .into_iter()
+                        .find(|(_, t, _)| format!("note-tool-{}", t.label()) == id)
+                    {
+                        set_tool(app, tool);
+                    }
+                    return;
+                }
+            }
             let items: Vec<(u64, usize)> = app
                 .annotations
                 .sorted()
                 .iter()
                 .map(|a| (a.id, a.page))
                 .collect();
-            let mut y = top + 4.0 - app.sidebar_scroll;
+            let mut y = top + 72.0 - app.sidebar_scroll;
             for (_id, page) in items {
                 let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 44.0);
                 if rect.contains(pt) {
@@ -3897,15 +4175,50 @@ fn mouse_up(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         );
         if rect.w > 4.0 && rect.h > 4.0 {
             app.checkpoint();
-            app.annotations.add_highlight(
-                app.view.page,
-                vec![rect],
-                HighlightColor::Yellow,
-                None,
-                now_unix(),
-            );
-            app.annotations_dirty = true;
-            app.status = "Highlight added (Ctrl+S writes the sidecar)".into();
+            let page = app.view.page;
+            match app.tool {
+                Tool::Underline | Tool::Strikeout => {
+                    let kind = if app.tool == Tool::Underline {
+                        AnnotationKind::Underline {
+                            rects: vec![rect],
+                            color: HighlightColor::Blue,
+                        }
+                    } else {
+                        AnnotationKind::Strikeout {
+                            rects: vec![rect],
+                            color: HighlightColor::Pink,
+                        }
+                    };
+                    app.annotations.add_markup(page, kind, None, now_unix());
+                    app.annotations_dirty = true;
+                    app.status = format!("{} added (Ctrl+S writes the sidecar)", app.tool.label());
+                }
+                Tool::FreeText => {
+                    let id = app.annotations.add_freetext(
+                        page,
+                        rect,
+                        String::new(),
+                        HighlightColor::Pink,
+                        now_unix(),
+                    );
+                    app.annotations_dirty = true;
+                    app.note_draft.clear();
+                    app.dialog = Dialog::Note(id);
+                    app.tool = Tool::Select;
+                    app.status = "Type the free-text annotation, Enter saves".into();
+                }
+                _ => {
+                    app.annotations.add_highlight(
+                        page,
+                        vec![rect],
+                        HighlightColor::Yellow,
+                        None,
+                        now_unix(),
+                    );
+                    app.annotations_dirty = true;
+                    app.status = "Highlight added (Ctrl+S writes the sidecar)".into();
+                }
+            }
         }
     }
 }
@@ -3971,6 +4284,10 @@ fn main() {
                 "context-sample.pdf",
                 crabby_pdf::sample::context_sample_pdf(),
             )),
+            Ok("outline") => Some((
+                "outline-sample.pdf",
+                crabby_pdf::sample::outline_sample_pdf(),
+            )),
             _ => None,
         };
         if let Some((name, bytes)) = sample {
@@ -4030,6 +4347,40 @@ fn main() {
         Ok("notes") => app.tab = SidebarTab::Notes,
         Ok("layers") => app.tab = SidebarTab::Layers,
         _ => {}
+    }
+    if let Ok(want) = std::env::var("CRABBY_PDF_TOOL") {
+        // Screenshot QA: pick the annotation tool through the
+        // real set_tool path, Notes tab up, search closed.
+        let tool = match want.trim().to_ascii_lowercase().as_str() {
+            "highlight" => Some(Tool::Highlight),
+            "underline" => Some(Tool::Underline),
+            "strikeout" | "strike" => Some(Tool::Strikeout),
+            "freetext" | "free-text" | "text" => Some(Tool::FreeText),
+            "note" => Some(Tool::Note),
+            _ => None,
+        };
+        if let Some(tool) = tool {
+            app.tab = SidebarTab::Notes;
+            app.search_open = false;
+            if app.tool != tool {
+                set_tool(&mut app, tool);
+            }
+        }
+    }
+    if let Ok(want) = std::env::var("CRABBY_PDF_OUTLINE_COLLAPSE") {
+        // Screenshot QA: nested-outline sample, collapse the
+        // named parent through the real toggle path.
+        app.open_bytes_named(
+            "outline-sample.pdf".into(),
+            crabby_pdf::sample::outline_sample_pdf(),
+        );
+        app.tab = SidebarTab::Outline;
+        if let Some(row) = outline_visible_rows(&app)
+            .into_iter()
+            .find(|r| r.has_children && r.title.eq_ignore_ascii_case(want.trim()))
+        {
+            toggle_outline_row(&mut app, &row);
+        }
     }
     if std::env::var_os("CRABBY_PDF_LAYERS_DEMO").is_some() {
         // Screenshot QA: layered sample, Layers tab up, draft
@@ -4476,6 +4827,10 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
             }
             Key::Char(c) if c.eq_ignore_ascii_case(&'s') => app.save_annotations(),
             Key::Char(c) if c.eq_ignore_ascii_case(&'b') => app.bake_annotations(),
+            Key::Char(c) if c.eq_ignore_ascii_case(&'h') => set_tool(app, Tool::Highlight),
+            Key::Char(c) if c.eq_ignore_ascii_case(&'u') => set_tool(app, Tool::Underline),
+            Key::Char(c) if c.eq_ignore_ascii_case(&'k') => set_tool(app, Tool::Strikeout),
+            Key::Char(c) if c.eq_ignore_ascii_case(&'t') => set_tool(app, Tool::FreeText),
             Key::Char(c) if c.eq_ignore_ascii_case(&'z') && shift => app.redo_annotations(),
             Key::Char(c) if c.eq_ignore_ascii_case(&'z') => app.undo_annotations(),
             Key::Char(c) if c.eq_ignore_ascii_case(&'y') => app.redo_annotations(),
@@ -4525,6 +4880,43 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
         }];
         app.sidebar_scroll = 0.0;
         return;
+    }
+
+    if app.tab == SidebarTab::Outline && !app.search_open {
+        let rows = outline_visible_rows(app);
+        if !rows.is_empty() {
+            app.outline_focus = app.outline_focus.min(rows.len() - 1);
+            match key {
+                Key::Down => {
+                    app.outline_focus = (app.outline_focus + 1).min(rows.len() - 1);
+                    return;
+                }
+                Key::Up => {
+                    app.outline_focus = app.outline_focus.saturating_sub(1);
+                    return;
+                }
+                Key::Enter | Key::Space => {
+                    let row = rows[app.outline_focus].clone();
+                    if let Some(page) = row.page {
+                        app.goto_page(page);
+                    } else {
+                        toggle_outline_row(app, &row);
+                    }
+                    return;
+                }
+                Key::Left | Key::Right => {
+                    let row = rows[app.outline_focus].clone();
+                    if row.has_children {
+                        let collapsed = app.collapsed_outline.contains(&collapse_key(&row));
+                        if (key == Key::Left && !collapsed) || (key == Key::Right && collapsed) {
+                            toggle_outline_row(app, &row);
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     if app.tab == SidebarTab::Layers && !app.search_open {
@@ -4656,6 +5048,108 @@ mod gui_wiring_tests {
         assert!(app.annotations.items.is_empty());
         app.redo_annotations();
         assert_eq!(app.annotations.items.len(), 1);
+    }
+
+    #[test]
+    fn notes_tab_markup_tools_create_underline_strikeout_freetext() {
+        let mut app = app();
+        // Tool row semantics: six toggle buttons, none checked.
+        let sem = note_tool_semantics(&app);
+        assert_eq!(sem.len(), 6);
+        assert!(sem.iter().all(|(_, id, _)| id.starts_with("note-tool-")));
+        // Click Underline in the Notes tab, drag on the page.
+        app.tab = SidebarTab::Notes;
+        let (rect, tool, _) = note_tool_buttons()
+            .into_iter()
+            .find(|(_, t, _)| *t == Tool::Underline)
+            .unwrap();
+        sidebar_click(
+            &mut app,
+            Point::new(rect.center().x, rect.center().y),
+            800.0,
+        );
+        assert_eq!(app.tool, Tool::Underline);
+        let _ = tool;
+        let (disp, scale, _) = page_display(&app, 1280.0, 800.0);
+        let start = Point::new(disp.x() + 60.0 * scale, disp.y() + 100.0 * scale);
+        let end = Point::new(disp.x() + 220.0 * scale, disp.y() + 116.0 * scale);
+        app.drag_start = Some(start);
+        mouse_up(&mut app, end.x, end.y, 1280.0, 800.0);
+        assert_eq!(app.annotations.items.len(), 1);
+        assert!(matches!(
+            app.annotations.items[0].kind,
+            AnnotationKind::Underline { .. }
+        ));
+        // Free text: drag opens the editor; Enter saves text.
+        set_tool(&mut app, Tool::FreeText);
+        app.drag_start = Some(start);
+        mouse_up(&mut app, end.x, end.y + 30.0, 1280.0, 800.0);
+        assert_eq!(app.annotations.items.len(), 2);
+        let id = app.annotations.items[1].id;
+        assert_eq!(app.dialog, Dialog::Note(id));
+        app.note_draft = "Margin thought".into();
+        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        assert!(matches!(
+            &app.annotations.items[1].kind,
+            AnnotationKind::FreeText { text, .. } if text == "Margin thought"
+        ));
+        // Strikeout via Ctrl+K.
+        handle_key(&mut app, Key::Char('k'), true, false, 1280.0, 800.0);
+        assert_eq!(app.tool, Tool::Strikeout);
+        app.drag_start = Some(start);
+        mouse_up(&mut app, end.x, end.y, 1280.0, 800.0);
+        assert!(matches!(
+            app.annotations.items[2].kind,
+            AnnotationKind::Strikeout { .. }
+        ));
+        // Undo covers the new kinds too.
+        app.undo_annotations();
+        assert_eq!(app.annotations.items.len(), 2);
+    }
+
+    #[test]
+    fn outline_tree_collapse_keyboard_and_semantics() {
+        let mut app = app();
+        assert!(app.open_bytes_named(
+            "outline-sample.pdf".into(),
+            crabby_pdf::sample::outline_sample_pdf(),
+        ));
+        app.tab = SidebarTab::Outline;
+        let rows = outline_visible_rows(&app);
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(rows[0].title, "Welcome");
+        assert!(rows[0].has_children);
+        assert_eq!(rows[1].depth, 1);
+        // Semantics name level + expanded state.
+        let sem = outline_semantics(&app);
+        assert_eq!(sem.len(), 5);
+        assert_eq!(sem[0].1, "outline-0");
+        // Keyboard: Down to child, Up back, Left collapses.
+        handle_key(&mut app, Key::Down, false, false, 1280.0, 800.0);
+        assert_eq!(app.outline_focus, 1);
+        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        assert_eq!(app.view.page, 0);
+        handle_key(&mut app, Key::Up, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Left, false, false, 1280.0, 800.0);
+        assert_eq!(outline_visible_rows(&app).len(), 3);
+        // Right re-expands; chevron click collapses again.
+        handle_key(&mut app, Key::Right, false, false, 1280.0, 800.0);
+        assert_eq!(outline_visible_rows(&app).len(), 5);
+        let rect = outline_row_rect(0, app.sidebar_scroll);
+        sidebar_click(
+            &mut app,
+            Point::new(rect.x() + 14.0, rect.center().y),
+            800.0,
+        );
+        assert_eq!(outline_visible_rows(&app).len(), 3);
+        // Row-body click jumps to the destination page.
+        let rect = outline_row_rect(1, app.sidebar_scroll);
+        sidebar_click(
+            &mut app,
+            Point::new(rect.center().x, rect.center().y),
+            800.0,
+        );
+        assert_eq!(app.view.page, 1);
     }
 
     #[test]
