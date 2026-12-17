@@ -1,0 +1,32 @@
+{
+  "generated_from": "apps/clock/app.toml",
+  "name": "Crabby Clock",
+  "slug": "clock",
+  "tier": 3,
+  "pitch": "World clock, stopwatch, countdown timers and alarms in one small app.",
+  "category": "clock",
+  "accent": "#0F766E",
+  "icon_master": "assets/icons/suite/crabby-clock.svg",
+  "path": "/apps/clock",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/clock",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-clock",
+  "honest_limits": [
+    "Companion app (tier 3): page + bundled download, no solo launch.",
+    "Not yet released as a standalone download; no signing or store submission claimed.",
+    "Alarms ring only while Crabby Clock is running; real Windows/Mac notification delivery still owed.",
+    "DST is a current-rules engine (US/EU/AU/NZ/Egypt/Israel/Chile/Cuba families), not a full timezone database; sunrise/sunset are NOAA approximations.",
+    "Chrome is localized en/es/de/fr/pt; status sentences with embedded labels and city/country names stay as written, pending native-speaker review.",
+    "No file associations are claimed; the store file is explicit CLI state, never opened by double-click.",
+    "Screen-reader proof with a real AT (Orca/Narrator/VoiceOver) still owed."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Clock is a small world clock, stopwatch, countdown timer, alarm and focus (pomodoro) app on Crabby's own UI engine: pure Rust, no webview, no frameworks, no telemetry. The world clock covers 85 cities with current US, EU, AU/NZ, Egypt, Israel, Chile and Cuba DST rule families, solar day/night markers and approximate sunrise and sunset; it is a rules engine, not a full timezone database. Timers support presets, typed durations and repeat cycles, alarms repeat by weekday with snooze, and a running timer or focus phase keeps counting across a restart from its recorded end time. State persists only when you pass a store path, in an owner-only atomic file with a last-good backup; a corrupt primary recovers from the backup instead of being overwritten. Chrome is localized in English, Spanish, German, French and Portuguese, while status sentences with embedded labels and city names stay as written. Agents get semantic verbs with strict gates: health is counts only, and alarm or timer changes need explicit confirmation and are audited. Honest limits: alarms ring only while Crabby Clock is running, notification delivery on real Windows and Mac hardware is still owed, and as a tier 3 companion it is not yet released as a standalone download."
+}

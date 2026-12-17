@@ -25,7 +25,7 @@ cargo run --manifest-path crates/crabby-clock/Cargo.toml -- --theme glass --tab 
 Screenshot QA states render headlessly with
 `CRABBY_CLOCK_RENDER_STATE=<state> --render out.png` (frozen
 demo data, real activation paths), including `alarm-new`,
-`focus-paused`, `24-hour`, `spanish`, `world-page2`,
+`focus-paused`, `24-hour`, `spanish`, `locale-fr`, `world-page2`,
 `timer-custom` and `clock-no-seconds`; unknown names leave the demo
 untouched.
 
@@ -61,13 +61,15 @@ timestamps/durations.
 ## Window
 
 Light, Dark and Glass themes, in English, Spanish, German,
-French or Portuguese (`--lang es`, `CRABBY_CLOCK_LANG`, the
-persisted preference, or `LANG`; chrome, headings, primary
-buttons, empty states and the long date are localised,
-status sentences with embedded labels remain English; the
-12/24-hour choice defaults from the locale only until a
-preference is saved, after which `--lang` does not change
-it). Tabs: Clock (analog
+French or Portuguese (`--locale fr`, legacy `--lang`,
+`CRABBY_CLOCK_LOCALE`, `CRABBY_CLOCK_LANG`, `CRABBY_LOCALE`,
+the persisted preference, `LC_ALL`/`LANG`; unsupported
+`--locale` exits 2, regional tags reduce to the language;
+chrome, headings, primary buttons, empty states and the
+long date are localised, status sentences with embedded
+labels remain English; the 12/24-hour choice defaults from
+the locale only until a preference is saved, after which
+`--locale` does not change it). Tabs: Clock (analog
 face with optional seconds hand, digital time, next-alarm
 countdown, 85-city world clock paged two columns at a time
 with solar day/night markers, DST badges, and a selected
