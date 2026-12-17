@@ -62,8 +62,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::archive::{
-    crc32, create_contained_dir, deflate, inflate_capped, prepare_dest, safe_join,
-    write_contained_file, ArchiveError, ExtractionBudget, ExtractionReport, MtimeRestorer, Result,
+    crc32, create_contained_dir, inflate_capped, prepare_dest, safe_join, write_contained_file,
+    ArchiveError, ExtractionBudget, ExtractionReport, MtimeRestorer, Result,
 };
 use crate::lzma::{decode_lzma, decode_lzma2, encode_lzma, LzmaProps};
 
@@ -1543,6 +1543,15 @@ impl SevenZipWriter {
     /// Serialize with an explicit folder coder (see
     /// [`SevenZipCoder`] for the shrink-or-store rule).
     pub fn finish_with_coder(self, coder: SevenZipCoder) -> Vec<u8> {
+        self.finish_with_coder_level(coder, 6)
+    }
+
+    /// [`SevenZipWriter::finish_with_coder`] with an effort
+    /// level: DEFLATE tiers for the Deflate coder, LZMA
+    /// dictionary cap for the Lzma coder (64 KiB fast, 8 MiB
+    /// normal/maximum — the encoder is greedy, so dictionary
+    /// reach is its real effort knob).
+    pub fn finish_with_coder_level(self, coder: SevenZipCoder, level: u8) -> Vec<u8> {
         // Non-empty files share one solid folder, in entry order;
         // empty files and directories carry no stream.
         let stream_files: Vec<&[u8]> = self
@@ -1553,7 +1562,7 @@ impl SevenZipWriter {
         let unpack: Vec<u8> = stream_files.concat();
         let (coder_id, coder_props, packed): (&[u8], Option<[u8; 5]>, Vec<u8>) = match coder {
             SevenZipCoder::Deflate if unpack.len() > 16 => {
-                let deflated = deflate(&unpack);
+                let deflated = crate::archive::deflate_level(&unpack, level);
                 if deflated.len() < unpack.len() {
                     (&[0x04, 0x01, 0x08], None, deflated)
                 } else {
@@ -1564,8 +1573,9 @@ impl SevenZipWriter {
                 // Dictionary sized to the folder (4 KiB..8 MiB)
                 // so small archives do not ask readers for an
                 // 8 MiB window they will never use.
+                let dict_cap: u32 = if level <= 2 { 1 << 16 } else { 1 << 23 };
                 let mut dict_size = 4096u32;
-                while (dict_size as usize) < unpack.len() && dict_size < (1 << 23) {
+                while (dict_size as usize) < unpack.len() && dict_size < dict_cap {
                     dict_size <<= 1;
                 }
                 let props = LzmaProps {

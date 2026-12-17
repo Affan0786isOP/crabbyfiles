@@ -46,11 +46,11 @@
 //!   and entries with no stored time are untouched). Stamps the
 //!   platform/filesystem cannot store exactly are reported in
 //!   [`ExtractReport::mtime_warnings`], never silently claimed.
-//! - Compression levels map onto core's single-speed encoders:
-//!   `Store` stores, every other level compresses (ZIP/TAR.GZ via
-//!   deflate, 7z via LZMA; both store when coding would grow the
-//!   data). The level is kept in the spec so the UI contract is
-//!   stable when core grows level support.
+//! - Compression levels are real effort tiers: `Store` stores,
+//!   Fast/Normal/Maximum map to DEFLATE effort 1/6/9 (greedy /
+//!   lazy+chain / lazy+deep-chain) for ZIP/TAR.GZ and to the
+//!   LZMA dictionary cap for 7z; writers still store when coding
+//!   would grow the data.
 //! - Passwords: ZIP password decryption (traditional ZipCrypto
 //!   and WinZip AES AE-1/AE-2, AES-128/192/256, stored/deflate)
 //!   is implemented in core's [`zipcrypto`] (re-exported here),
@@ -116,7 +116,7 @@ pub use analysis::{
     ListingHealth,
 };
 pub use crabby_core::archive::ArchiveFormat;
-use crabby_core::tar::{gzip, TarWriter};
+use crabby_core::tar::{gzip_level, TarWriter};
 pub use crabby_core::zipcrypto;
 pub use crabby_core::zipcrypto::{decrypt_zip_entry, zip_entry_encryption, ZipEncryption};
 pub use probe::{probe_archive, ArchiveProbe};
@@ -318,6 +318,174 @@ pub struct ArchiveDoc {
     rar_set: Option<crabby_core::rar::RarVolumeSet>,
 }
 
+/// Split-volume set beside `path` for the numeric (`.001`) and
+/// spanned-ZIP (`.z01`..`.zip`) schemes, in volume order.
+/// `Ok(None)` = not a split name, or a lone first volume with no
+/// successor beside it (opened as a plain archive; the parser
+/// then judges completeness). A missing first/middle volume is
+/// `MissingVolume` naming the expected file. RAR sets are
+/// sequenced by core and never reach here.
+fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return Ok(None);
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let lower = name.to_ascii_lowercase();
+    // Numeric: name.<archive-ext>.NNN
+    if let Some((stem, digits)) = lower.rsplit_once('.') {
+        if digits.len() >= 3
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && probe::has_archive_ext(stem)
+        {
+            let index: u32 = digits.parse().unwrap_or(0);
+            if index >= 1 {
+                let width = digits.len();
+                let base = &name[..stem.len()];
+                let vol = |i: u32| parent.join(format!("{base}.{i:0width$}"));
+                if !vol(1).is_file() {
+                    return Err(ArchiveError::MissingVolume(
+                        vol(1).file_name().unwrap().to_string_lossy().into_owned(),
+                    ));
+                }
+                let mut paths = Vec::new();
+                let mut i = 1;
+                while vol(i).is_file() {
+                    paths.push(vol(i));
+                    i += 1;
+                    if i > 10_000 {
+                        return Err(ArchiveError::LimitExceeded(
+                            "more than 10000 split volumes".into(),
+                        ));
+                    }
+                }
+                if paths.len() == 1 && index == 1 {
+                    return Ok(None);
+                }
+                // A gap after the opened volume means the set on
+                // disk is incomplete even though a later volume
+                // was opened: consecutive scan already stopped at
+                // the gap, so name it when the opened index lies
+                // beyond the consecutive run.
+                if index as usize > paths.len() {
+                    return Err(ArchiveError::MissingVolume(
+                        vol(paths.len() as u32 + 1)
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                    ));
+                }
+                return Ok(Some(paths));
+            }
+        }
+    }
+    // Spanned ZIP: name.z01, name.z02, ..., name.zip (last).
+    let spanned = if lower.ends_with(".zip") {
+        Some(name[..name.len() - 4].to_string())
+    } else if lower.len() > 4 {
+        let (stem, ext) = lower.split_at(lower.len() - 4);
+        if ext.starts_with(".z") && ext[2..].bytes().all(|b| b.is_ascii_digit()) && !stem.is_empty()
+        {
+            Some(name[..name.len() - 4].to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(base) = spanned {
+        let first = parent.join(format!("{base}.z01"));
+        if first.is_file() {
+            let mut paths = Vec::new();
+            let mut i = 1u32;
+            loop {
+                let vol = parent.join(format!("{base}.z{i:02}"));
+                if vol.is_file() {
+                    paths.push(vol);
+                    i += 1;
+                    if i > 10_000 {
+                        return Err(ArchiveError::LimitExceeded(
+                            "more than 10000 split volumes".into(),
+                        ));
+                    }
+                } else {
+                    break;
+                }
+            }
+            let last = parent.join(format!("{base}.zip"));
+            if !last.is_file() {
+                return Err(ArchiveError::MissingVolume(
+                    last.file_name().unwrap().to_string_lossy().into_owned(),
+                ));
+            }
+            paths.push(last);
+            return Ok(Some(paths));
+        }
+        if lower.contains(".z") && !lower.ends_with(".zip") {
+            return Err(ArchiveError::MissingVolume(
+                first.file_name().unwrap().to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Read and concatenate a split-volume set under the same
+/// in-memory cap as a single archive.
+fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut data = Vec::new();
+    for vol in paths {
+        let meta = fs::metadata(vol)?;
+        if data.len() as u64 + meta.len() > MAX_ARCHIVE_BYTES {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "split archive exceeds the {} in-memory limit",
+                format_size(MAX_ARCHIVE_BYTES)
+            )));
+        }
+        let file = fs::File::open(vol)?;
+        file.take(MAX_ARCHIVE_BYTES + 1 - data.len() as u64)
+            .read_to_end(&mut data)?;
+    }
+    if data.len() as u64 > MAX_ARCHIVE_BYTES {
+        return Err(ArchiveError::LimitExceeded(format!(
+            "split archive exceeds the {} in-memory limit",
+            format_size(MAX_ARCHIVE_BYTES)
+        )));
+    }
+    // Spanned ZIP (Info-ZIP `-s`): the joined bytes carry the
+    // PK\x07\x08 spanning signature and the classic EOCD still
+    // describes the last disk (disk numbers set, central
+    // directory offset relative to that disk's start). Local
+    // header offsets are already absolute in the joined stream,
+    // so normalize just the EOCD to single-disk form.
+    if data.starts_with(b"PK\x07\x08") && paths.len() > 1 {
+        let last_len = fs::metadata(&paths[paths.len() - 1])
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let prefix = data.len() as u64 - last_len;
+        if data.len() >= 22 {
+            let search_start = data.len().saturating_sub(22 + 65536);
+            for i in (search_start..=data.len() - 22).rev() {
+                if &data[i..i + 4] == b"PK\x05\x06"
+                    && i + 22 + u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize
+                        == data.len()
+                {
+                    data[i + 4..i + 6].copy_from_slice(&0u16.to_le_bytes());
+                    data[i + 6..i + 8].copy_from_slice(&0u16.to_le_bytes());
+                    let cd = u32::from_le_bytes(data[i + 16..i + 20].try_into().unwrap()) as u64;
+                    if cd != 0xFFFF_FFFF {
+                        let fixed = (cd + prefix).min(0xFFFF_FFFF) as u32;
+                        data[i + 16..i + 20].copy_from_slice(&fixed.to_le_bytes());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(data)
+}
+
 impl ArchiveDoc {
     pub fn open_path(path: &Path) -> Result<Self> {
         Self::open_path_with_password(path, None)
@@ -327,6 +495,27 @@ impl ArchiveDoc {
     /// header-encrypted 7z/RAR5/RAR4 archives that cannot list
     /// without one.
     pub fn open_path_with_password(path: &Path, password: Option<&[u8]>) -> Result<Self> {
+        // Split ZIP/7z volume sets (.001 numeric, spanned .z01):
+        // join the whole set beside the opened volume, then open
+        // the concatenated bytes as one archive.
+        if let Some(paths) = split_volume_paths(path)? {
+            let data = read_split_volumes(&paths)?;
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let mut doc = Self::open_bytes_with_password(name, data, password)?;
+            doc.path = Some(path.to_path_buf());
+            doc.volume_count = paths.len();
+            doc.probe.split = None;
+            doc.probe
+                .warnings
+                .retain(|w| !w.contains("split") && !w.contains("volume"));
+            if let Some(zip) = &mut doc.probe.zip {
+                zip.multi_disk = false;
+            }
+            return Ok(doc);
+        }
         // Bounded read (metadata first, then a `take` cap so a
         // growing file or device node cannot exhaust memory).
         use std::io::Read as _;
@@ -1418,9 +1607,15 @@ impl CompressionLevel {
             CompressionLevel::Maximum => CompressionLevel::Store,
         }
     }
-    /// Core's encoders are single-speed today: Store stores, all
-    /// other levels compress. Explicit so the UI never promises a
-    /// ratio difference that does not exist yet.
+    /// DEFLATE/LZMA effort tier for this level.
+    pub fn effort(&self) -> u8 {
+        match self {
+            CompressionLevel::Store => 0,
+            CompressionLevel::Fast => 1,
+            CompressionLevel::Normal => 6,
+            CompressionLevel::Maximum => 9,
+        }
+    }
     pub fn compresses(&self) -> bool {
         !matches!(self, CompressionLevel::Store)
     }
@@ -1491,6 +1686,7 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
     match spec.format {
         CreateFormat::Zip => {
             let mut w = ZipWriter::new();
+            w.set_level(spec.level.effort());
             for item in items {
                 if item.is_dir {
                     w.add_dir_with_mtime(&item.archive_name, item.modified_unix);
@@ -1517,11 +1713,14 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             // Store level = Copy coder; other levels LZMA-code the
             // solid folder (falling back to Copy when LZMA would
             // grow it, inside the writer).
-            Ok(w.finish_with_coder(if spec.level.compresses() {
-                SevenZipCoder::Lzma
-            } else {
-                SevenZipCoder::Copy
-            }))
+            Ok(w.finish_with_coder_level(
+                if spec.level.compresses() {
+                    SevenZipCoder::Lzma
+                } else {
+                    SevenZipCoder::Copy
+                },
+                spec.level.effort(),
+            ))
         }
         CreateFormat::Tar | CreateFormat::TarGz => {
             let mut w = TarWriter::new();
@@ -1538,7 +1737,7 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             }
             let tar = w.finish();
             if spec.format == CreateFormat::TarGz && spec.level.compresses() {
-                Ok(gzip(&tar, 0, None))
+                Ok(gzip_level(&tar, 0, None, spec.level.effort()))
             } else {
                 // TAR.GZ at Store level returns plain tar rather than
                 // silently compressing anyway.
@@ -1546,6 +1745,157 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             }
         }
     }
+}
+
+// ---------- persisted preferences ----------
+
+/// App preferences persisted between runs: create format/level,
+/// listing sort, extract overwrite mode, and recent archives
+/// (most recent first, capped). Passwords are never persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchivePrefs {
+    pub spec: CreateSpec,
+    pub sort: SortKey,
+    pub overwrite: Overwrite,
+    pub recent: Vec<PathBuf>,
+}
+
+impl Default for ArchivePrefs {
+    fn default() -> Self {
+        Self {
+            spec: CreateSpec::default(),
+            sort: SortKey::ArchiveOrder,
+            overwrite: Overwrite::Skip,
+            recent: Vec::new(),
+        }
+    }
+}
+
+pub const MAX_RECENT_ARCHIVES: usize = 10;
+
+impl ArchivePrefs {
+    /// Record an opened archive at the front of the recent list
+    /// (deduplicated, capped).
+    pub fn note_opened(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(MAX_RECENT_ARCHIVES);
+    }
+}
+
+/// Lenient `key=value` parse (suite prefs convention): unknown
+/// keys and malformed lines are ignored, never an error.
+pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
+    let mut prefs = ArchivePrefs::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match (key.trim(), value.trim()) {
+            ("format", "zip") => prefs.spec.format = CreateFormat::Zip,
+            ("format", "tar") => prefs.spec.format = CreateFormat::Tar,
+            ("format", "tar.gz") => prefs.spec.format = CreateFormat::TarGz,
+            ("format", "7z") => prefs.spec.format = CreateFormat::SevenZip,
+            ("level", "store") => prefs.spec.level = CompressionLevel::Store,
+            ("level", "fast") => prefs.spec.level = CompressionLevel::Fast,
+            ("level", "normal") => prefs.spec.level = CompressionLevel::Normal,
+            ("level", "maximum") => prefs.spec.level = CompressionLevel::Maximum,
+            ("sort", "archive") => prefs.sort = SortKey::ArchiveOrder,
+            ("sort", "name") => prefs.sort = SortKey::Name,
+            ("sort", "size-desc") => prefs.sort = SortKey::SizeDesc,
+            ("sort", "size-asc") => prefs.sort = SortKey::SizeAsc,
+            ("sort", "modified") => prefs.sort = SortKey::ModifiedDesc,
+            ("overwrite", "fail") => prefs.overwrite = Overwrite::Fail,
+            ("overwrite", "skip") => prefs.overwrite = Overwrite::Skip,
+            ("overwrite", "replace") => prefs.overwrite = Overwrite::Replace,
+            ("recent", path) if !path.is_empty() && prefs.recent.len() < MAX_RECENT_ARCHIVES => {
+                prefs.recent.push(PathBuf::from(path));
+            }
+            _ => {}
+        }
+    }
+    prefs
+}
+
+pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
+    let format = match prefs.spec.format {
+        CreateFormat::Zip => "zip",
+        CreateFormat::Tar => "tar",
+        CreateFormat::TarGz => "tar.gz",
+        CreateFormat::SevenZip => "7z",
+    };
+    let level = match prefs.spec.level {
+        CompressionLevel::Store => "store",
+        CompressionLevel::Fast => "fast",
+        CompressionLevel::Normal => "normal",
+        CompressionLevel::Maximum => "maximum",
+    };
+    let sort = match prefs.sort {
+        SortKey::ArchiveOrder => "archive",
+        SortKey::Name => "name",
+        SortKey::SizeDesc => "size-desc",
+        SortKey::SizeAsc => "size-asc",
+        SortKey::ModifiedDesc => "modified",
+    };
+    let overwrite = match prefs.overwrite {
+        Overwrite::Fail => "fail",
+        Overwrite::Skip => "skip",
+        Overwrite::Replace => "replace",
+    };
+    let mut out = format!(
+        "# Crabby Archive preferences\nformat={format}\nlevel={level}\nsort={sort}\noverwrite={overwrite}\n"
+    );
+    for path in &prefs.recent {
+        let text = path.to_string_lossy();
+        if !text.contains(['\n', '\r']) {
+            out.push_str(&format!("recent={text}\n"));
+        }
+    }
+    out
+}
+
+/// Prefs location: `$CRABBY_ARCHIVE_PREFS` override (empty
+/// disables persistence), else `$XDG_CONFIG_HOME/crabby/
+/// archive.conf`, else `~/.config/crabby/archive.conf`.
+pub fn archive_prefs_path_from_env(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(v) = get("CRABBY_ARCHIVE_PREFS") {
+        return if v.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(v))
+        };
+    }
+    if let Some(config) = get("XDG_CONFIG_HOME").filter(|v| !v.trim().is_empty()) {
+        return Some(PathBuf::from(config).join("crabby/archive.conf"));
+    }
+    get("HOME")
+        .filter(|v| !v.trim().is_empty())
+        .map(|home| PathBuf::from(home).join(".config/crabby/archive.conf"))
+}
+
+pub fn load_archive_prefs() -> ArchivePrefs {
+    archive_prefs_path_from_env(|k| std::env::var(k).ok())
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| parse_archive_prefs(&text))
+        .unwrap_or_default()
+}
+
+/// Best-effort save; failure (read-only config dir) is not an
+/// app error and is reported only by the `false` return.
+pub fn save_archive_prefs(prefs: &ArchivePrefs) -> bool {
+    let Some(path) = archive_prefs_path_from_env(|k| std::env::var(k).ok()) else {
+        return false;
+    };
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    fs::write(&path, serialize_archive_prefs(prefs)).is_ok()
 }
 
 // ---------- drag-and-drop / create queue ----------
@@ -1847,6 +2197,44 @@ pub fn format_size(bytes: u64) -> String {
 /// Sample archive for first launch / screenshot QA: real ZIP bytes
 /// built through the same create path users hit; the caller labels
 /// it as a sample.
+/// Screenshot-QA ZIP64 document: a real forced-ZIP64 archive
+/// opened through the normal parser (probe reports ZIP64).
+pub fn sample_zip64_archive() -> ArchiveDoc {
+    let mut w = ZipWriter::new();
+    w.set_force_zip64(true);
+    w.add_file(
+        "Documents/readme.txt",
+        b"ZIP64 sample document.\n".repeat(40).as_slice(),
+        true,
+    );
+    w.add_file("Photos/index.csv", b"file,bytes\nbeach.jpg,204800\n", true);
+    ArchiveDoc::open_bytes("sample-zip64.zip".into(), w.finish())
+        .expect("forced ZIP64 sample opens")
+}
+
+/// Screenshot-QA split document: a real ZIP written as three
+/// numeric volumes in a temp dir and opened from volume 2
+/// through the split-join path.
+pub fn sample_split_archive() -> ArchiveDoc {
+    let bytes = create_archive(
+        CreateSpec::default(),
+        &[CreateItem {
+            archive_name: "Documents/readme.txt".into(),
+            data: b"Split sample document.\n".repeat(40),
+            is_dir: false,
+            modified_unix: None,
+        }],
+    )
+    .expect("split sample creates");
+    let dir = std::env::temp_dir().join("crabby-archive-split-qa");
+    let _ = fs::create_dir_all(&dir);
+    let cut = bytes.len() / 3;
+    let _ = fs::write(dir.join("sample.zip.001"), &bytes[..cut]);
+    let _ = fs::write(dir.join("sample.zip.002"), &bytes[cut..cut * 2]);
+    let _ = fs::write(dir.join("sample.zip.003"), &bytes[cut * 2..]);
+    ArchiveDoc::open_path(&dir.join("sample.zip.002")).expect("split sample opens")
+}
+
 pub fn sample_archive() -> ArchiveDoc {
     let text = "Crabby Archive sample document.\n".repeat(40);
     let items = vec![
@@ -1926,6 +2314,151 @@ mod tests {
                 modified_unix: None,
             },
         ]
+    }
+
+    #[test]
+    fn split_numeric_zip_set_opens_from_any_volume() {
+        let bytes = create_archive(CreateSpec::default(), &items()).unwrap();
+        let dir = tempdir("split-zip");
+        let cut = bytes.len() / 3;
+        fs::write(dir.join("a.zip.001"), &bytes[..cut]).unwrap();
+        fs::write(dir.join("a.zip.002"), &bytes[cut..cut * 2]).unwrap();
+        fs::write(dir.join("a.zip.003"), &bytes[cut * 2..]).unwrap();
+        for vol in ["a.zip.001", "a.zip.002", "a.zip.003"] {
+            let doc = ArchiveDoc::open_path(&dir.join(vol)).unwrap();
+            assert_eq!(doc.volume_count, 3, "{vol}");
+            assert_eq!(doc.file_count(), 2);
+            assert!(!doc.probe.needs_other_volumes());
+        }
+        let doc = ArchiveDoc::open_path(&dir.join("a.zip.002")).unwrap();
+        let out = dir.join("out");
+        doc.extract_all(&out, Overwrite::Fail).unwrap();
+        assert_eq!(
+            fs::read(out.join("docs/hello.txt")).unwrap(),
+            b"hello crabby archive ".repeat(30)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_numeric_missing_volume_is_named() {
+        let bytes = create_archive(CreateSpec::default(), &items()).unwrap();
+        let dir = tempdir("split-missing");
+        fs::write(dir.join("a.7z.002"), &bytes[..10]).unwrap();
+        let err = ArchiveDoc::open_path(&dir.join("a.7z.002")).unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::MissingVolume(ref n) if n == "a.7z.001"),
+            "{err}"
+        );
+        // Gap in the middle: opened .003, .002 absent.
+        fs::write(dir.join("a.7z.001"), &bytes[..10]).unwrap();
+        fs::write(dir.join("a.7z.003"), &bytes[..10]).unwrap();
+        fs::remove_file(dir.join("a.7z.002")).unwrap();
+        let err = ArchiveDoc::open_path(&dir.join("a.7z.003")).unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::MissingVolume(ref n) if n == "a.7z.002"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_spanned_zip_set_opens() {
+        let bytes = create_archive(CreateSpec::default(), &items()).unwrap();
+        let dir = tempdir("split-spanned");
+        let cut = bytes.len() / 2;
+        fs::write(dir.join("a.z01"), &bytes[..cut]).unwrap();
+        fs::write(dir.join("a.zip"), &bytes[cut..]).unwrap();
+        let doc = ArchiveDoc::open_path(&dir.join("a.zip")).unwrap();
+        assert_eq!(doc.volume_count, 2);
+        assert_eq!(doc.file_count(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_spanned_infozip_style_opens() {
+        // Info-ZIP `zip -s` layout: PK\x07\x08 spanning signature,
+        // local offsets absolute in joined stream, EOCD disk
+        // numbers set and CD offset relative to last disk.
+        let plain = create_archive(CreateSpec::default(), &items()).unwrap();
+        let mut bytes = b"PK\x07\x08".to_vec();
+        bytes.extend_from_slice(&plain);
+        // Patch every central local-header offset by +4.
+        let mut i = 0;
+        while i + 46 <= bytes.len() {
+            if &bytes[i..i + 4] == b"PK\x01\x02" {
+                let off = u32::from_le_bytes(bytes[i + 42..i + 46].try_into().unwrap()) + 4;
+                bytes[i + 42..i + 46].copy_from_slice(&off.to_le_bytes());
+            }
+            i += 1;
+        }
+        let cut = bytes.len() / 2;
+        let eocd = bytes.len() - 22;
+        bytes[eocd + 4..eocd + 6].copy_from_slice(&1u16.to_le_bytes());
+        bytes[eocd + 6..eocd + 8].copy_from_slice(&1u16.to_le_bytes());
+        let cd = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) + 4;
+        bytes[eocd + 16..eocd + 20].copy_from_slice(&(cd - cut as u32).to_le_bytes());
+        let dir = tempdir("split-infozip");
+        fs::write(dir.join("a.z01"), &bytes[..cut]).unwrap();
+        fs::write(dir.join("a.zip"), &bytes[cut..]).unwrap();
+        let doc = ArchiveDoc::open_path(&dir.join("a.zip")).unwrap();
+        assert_eq!(doc.volume_count, 2);
+        assert_eq!(doc.file_count(), 2);
+        assert_eq!(doc.test_integrity().failed().len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_round_trip_and_lenient_parse() {
+        let mut prefs = ArchivePrefs {
+            spec: CreateSpec {
+                format: CreateFormat::SevenZip,
+                level: CompressionLevel::Maximum,
+            },
+            sort: SortKey::ModifiedDesc,
+            overwrite: Overwrite::Replace,
+            recent: vec![],
+        };
+        prefs.note_opened(Path::new("/tmp/a.zip"));
+        prefs.note_opened(Path::new("/tmp/b.7z"));
+        prefs.note_opened(Path::new("/tmp/a.zip"));
+        assert_eq!(prefs.recent.len(), 2);
+        assert_eq!(prefs.recent[0], PathBuf::from("/tmp/a.zip"));
+        let text = serialize_archive_prefs(&prefs);
+        assert_eq!(parse_archive_prefs(&text), prefs);
+        // Corrupt/hand-edited input loads what it can.
+        let parsed =
+            parse_archive_prefs("format=bogus\nlevel=fast\n???\nsort=name\nrecent=/x.zip\n");
+        assert_eq!(parsed.spec.format, CreateFormat::Zip);
+        assert_eq!(parsed.spec.level, CompressionLevel::Fast);
+        assert_eq!(parsed.sort, SortKey::Name);
+        assert_eq!(parsed.recent, vec![PathBuf::from("/x.zip")]);
+    }
+
+    #[test]
+    fn create_levels_produce_ordered_sizes() {
+        let items = vec![CreateItem {
+            archive_name: "log.txt".into(),
+            data: (0..400u32)
+                .flat_map(|i| format!("record {i}: the quick brown fox {}\n", i % 37).into_bytes())
+                .collect(),
+            is_dir: false,
+            modified_unix: None,
+        }];
+        let size = |level| {
+            create_archive(
+                CreateSpec {
+                    format: CreateFormat::Zip,
+                    level,
+                },
+                &items,
+            )
+            .unwrap()
+            .len()
+        };
+        assert!(size(CompressionLevel::Normal) < size(CompressionLevel::Fast));
+        assert!(size(CompressionLevel::Maximum) <= size(CompressionLevel::Normal));
+        assert!(size(CompressionLevel::Store) > size(CompressionLevel::Fast));
     }
 
     #[test]
