@@ -1784,6 +1784,45 @@ impl App {
                 }),
             );
         }
+        // Breadcrumb-overflow dropdown: dialog + selectable
+        // parent-folder rows, mirroring the keyboard selection.
+        if let Some(overflow) = &self.crumb_overflow {
+            let r = overflow.rect(w);
+            let start = overflow.window_start();
+            let rows: Vec<_> = overflow
+                .items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(crate::explorer_depth::CRUMB_MAX_ROWS)
+                .map(|(i, path)| {
+                    b.node(
+                        Role::ListItem,
+                        path.display().to_string(),
+                        Rect::new(
+                            r.left() + 8.0,
+                            r.top() + 46.0 + (i - start) as f32 * 40.0,
+                            r.width() - 16.0,
+                            38.0,
+                        ),
+                    )
+                    .action_id(format!("crumb:{i}"))
+                    .state(A11yState {
+                        selected: i == overflow.selected,
+                        focused: i == overflow.selected,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            children.push(
+                b.node(Role::Dialog, i18n::t("crumb.parent_folders"), r)
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(rows),
+            );
+        }
         // Context menu: previously absent from the tree entirely,
         // so AT users got no announcement when it opened.
         if let Some(menu) = &self.menu {
