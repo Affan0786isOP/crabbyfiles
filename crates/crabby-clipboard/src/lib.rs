@@ -25,8 +25,8 @@ pub use model::{
 };
 pub use persist::{
     backup_path, deserialize_history, deserialize_history_with_report, load_history,
-    load_history_with_report, save_history, serialize_history, LoadReport, MAX_STORE_BYTES,
-    MAX_STORE_ENTRIES,
+    load_history_for_session, load_history_with_report, save_history, serialize_history,
+    LoadReport, SessionLoad, MAX_STORE_BYTES, MAX_STORE_ENTRIES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use transform::{apply as apply_transform, apply_text, Transform};
