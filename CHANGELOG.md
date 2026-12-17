@@ -7,6 +7,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Terminal keyboard + AT-SPI accessibility, issue #9)
+- **Terminal**: adopts `SuiteA11y` (Clock/Notes pattern).
+  Tabs/close/new-tab, split toggles, profile launchers, panes,
+  pane-close, find field + prev/next/close and the status bar
+  register names/roles/states via `push_semantic`. F6 enters
+  chrome-focus mode (Tab/arrows traverse, Enter/Space
+  activates, Esc returns) so plain Tab still reaches the
+  shell; AT-SPI tree published per redraw with Action/Focus/
+  EditableText/Selection commands routed through the same
+  activation path. Light/Dark/Glass a11y-focus screenshots
+  added (gallery 1090 to 1093). Honest limits: no real
+  Orca/AT-SPI desktop verification on this VM; grid text is
+  not yet a screen-reader text object; bridge AT-SPI-only.
+
 ### Added / Fixed (PDF qpdf producer corpus, 2026-12-17)
 - **PDF**: qpdf 12.4.2 producer corpus pinned (pikepdf
   10.18.4 rewrites of the LibreOffice fixture, fixture tool

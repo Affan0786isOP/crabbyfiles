@@ -535,6 +535,44 @@ NSAccessibility wiring in suite apps yet), and the remaining
 suite apps still need per-app `push_semantic` + key-routing
 adoption.
 
+## Update 2026-12-17 (Terminal adoption, issue #9)
+
+- **Crabby Terminal** adopts `SuiteA11y` following the
+  Clock/Notes pattern: tabs (Tab role, selected state, roving
+  group), tab-close, new-tab, split toggles (ToggleButton,
+  checked state), profile launchers (not-installed named),
+  panes (Group, selected/focused in the name), pane-close,
+  find field (TextField) with prev/next/close, and the status
+  bar (StatusBar) all register via `push_semantic`; a test
+  fails on any unnamed/plain-push or duplicate-id control and
+  audits the published tree. Terminal output text itself is
+  not in the tree (pane names carry profile + title only).
+- **Keyboard**: plain Tab still reaches the shell. F6 enters
+  chrome-focus mode (status bar explains it): Tab/Shift+Tab
+  and arrows/Home/End/PageUp/PageDown traverse with a visible
+  ring, arrowing onto a tab selects it, Alt+letter mnemonics
+  work in chrome mode, Enter/Space activates through the same
+  `activate` path as pointer/AT, activating a tab/pane/
+  profile returns typing focus to the terminal, and Esc/F6
+  exits. Find-field Enter still steps matches.
+- **AT-SPI bridge in Terminal**: audited tree published per
+  redraw, Unix server spawned (`CRABBY_A11Y_DISABLE=1` opts
+  out). Action, Focus, EditableText set-text (find query) and
+  Selection select-child (Terminal tabs) route through the
+  same activation paths. Range/caret/multi-selection are
+  honestly unhandled — Terminal chrome has no such controls.
+- **Evidence**: unit tests cover named/unique/audited
+  controls, F6 traversal + split activation parity, and AT
+  command routing. Screenshots:
+  `screenshots/apps/terminal/terminal-a11y-focus-{light,dark,
+  glass}.png` (ring on Split right after F6 + Tab).
+
+Honest limits unchanged: **no real Orca/AT-SPI desktop
+verification** (no Orca/Accerciser/bus proof on this VM),
+Narrator/VoiceOver unverified, bridge AT-SPI-only, and the
+terminal grid's text/cursor are not yet exposed as a text
+object for screen readers — chrome only in this slice.
+
 ## Update 2026-12-17 (Clipboard adoption, issue #9)
 
 - **Crabby Clipboard** adopts `SuiteA11y` end to end on the

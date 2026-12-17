@@ -2292,6 +2292,15 @@ Crabby Terminal. Suite polish round 2: `terminal-light/dark/glass.png` regenerat
 ### crabby-terminal.png
 <img src="apps/terminal/crabby-terminal.png" width="720" alt="crabby-terminal.png">
 
+### terminal-a11y-focus-dark.png
+<img src="apps/terminal/terminal-a11y-focus-dark.png" width="720" alt="terminal-a11y-focus-dark.png">
+
+### terminal-a11y-focus-glass.png
+<img src="apps/terminal/terminal-a11y-focus-glass.png" width="720" alt="terminal-a11y-focus-glass.png">
+
+### terminal-a11y-focus-light.png
+<img src="apps/terminal/terminal-a11y-focus-light.png" width="720" alt="terminal-a11y-focus-light.png">
+
 ### terminal-bracketed-paste-dark.png
 <img src="apps/terminal/terminal-bracketed-paste-dark.png" width="720" alt="terminal-bracketed-paste-dark.png">
 
