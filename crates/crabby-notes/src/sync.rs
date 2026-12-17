@@ -27,9 +27,10 @@
 //!   documented, not hidden.
 //!
 //! This module implements manifest construction from a [`Store`],
-//! strict manifest serialize/parse, and the merge planner. It does
-//! no network I/O and mutates no store: applying a plan is the
-//! host's job, behind user confirmation for conflicts.
+//! strict manifest serialize/parse, the merge planner, and
+//! [`apply_merge_plan`] for the local half of a plan. It does no
+//! network I/O: the host fetches remote note blobs, confirms
+//! conflicts with the user, then hands both to the applier.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -548,6 +549,161 @@ pub fn blobs_to_upload(
     out
 }
 
+/// What [`apply_merge_plan`] did locally.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApplyReport {
+    pub pulled: Vec<String>,
+    pub pull_deleted: Vec<String>,
+    /// `(sync_id, new local note id of the conflict copy)`.
+    pub conflicts: Vec<(String, u64)>,
+    /// `(sync_id, reason)` — e.g. a Pull whose blob the host did
+    /// not supply. Never silently dropped.
+    pub skipped: Vec<(String, String)>,
+}
+
+fn notebook_by_name(store: &mut Store, name: Option<&String>) -> Option<u64> {
+    name.map(|name| {
+        store
+            .notebooks
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(name))
+            .map(|n| n.id)
+            .unwrap_or_else(|| store.create_notebook(name, 0x64748b))
+    })
+}
+
+fn insert_remote(
+    store: &mut Store,
+    remote: &Note,
+    title: &str,
+    notebook_name: Option<&String>,
+    now: i64,
+) -> u64 {
+    let notebook_id = notebook_by_name(store, notebook_name);
+    let id = store.create_note(title, &remote.body, notebook_id, now);
+    for tag in &remote.tags {
+        store.add_tag(id, tag, now);
+    }
+    store.set_pinned(id, remote.pinned);
+    if remote.archived {
+        store.set_archived(id, true, now);
+    }
+    if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
+        note.created_at = remote.created_at;
+        note.updated_at = remote.updated_at;
+        note.trashed = remote.trashed;
+        note.attachments = remote.attachments.clone();
+    }
+    id
+}
+
+/// Apply the local half of a merge plan. `remote_notes` maps
+/// sync_id -> the fetched remote note (blob decoded by the
+/// host); `remote_notebooks` maps sync_id -> notebook *name*
+/// (ids are device-local). Pull overwrites the known local note
+/// in place (snapshotting it to revision history first) or
+/// inserts a new one and records `known_ids`; PullDelete
+/// trashes (never purges); Conflict keeps the local note and
+/// inserts the remote as a conflict copy under a fresh sync id
+/// (`<sync_id>-conflict-<local-id>`, recorded in `known_ids` so
+/// it pushes next round). Push/PushDelete/Converged/Unchanged
+/// change nothing locally. Attachment *files* are the host's
+/// blob layer; records travel with the note.
+pub fn apply_merge_plan(
+    store: &mut Store,
+    known_ids: &mut BTreeMap<u64, String>,
+    plan: &[MergeAction],
+    remote_notes: &BTreeMap<String, Note>,
+    remote_notebooks: &BTreeMap<String, String>,
+    now: i64,
+) -> ApplyReport {
+    let mut report = ApplyReport::default();
+    // A stale mapping (note purged locally, or superseded by a
+    // re-insert) must not shadow a live note with the same
+    // sync id, or every Pull would insert another duplicate.
+    let local_of = |known: &BTreeMap<u64, String>, sync_id: &str, store: &Store| {
+        known
+            .iter()
+            .filter(|(_, v)| v.as_str() == sync_id)
+            .map(|(k, _)| *k)
+            .find(|id| store.note(*id).is_some())
+    };
+    for action in plan {
+        match action {
+            MergeAction::Pull(sync_id) => {
+                let Some(remote) = remote_notes.get(sync_id) else {
+                    report
+                        .skipped
+                        .push((sync_id.clone(), "remote blob not supplied".into()));
+                    continue;
+                };
+                match local_of(known_ids, sync_id, store) {
+                    Some(local_id) => {
+                        store.snapshot_revision(local_id, now);
+                        let notebook_id = notebook_by_name(store, remote_notebooks.get(sync_id));
+                        if let Some(note) = store.notes.iter_mut().find(|n| n.id == local_id) {
+                            note.title = remote.title.clone();
+                            note.body = remote.body.clone();
+                            note.notebook_id = notebook_id;
+                            note.tags = remote.tags.clone();
+                            note.pinned = remote.pinned;
+                            note.archived = remote.archived;
+                            note.trashed = remote.trashed;
+                            note.updated_at = remote.updated_at;
+                            note.attachments = remote.attachments.clone();
+                        }
+                    }
+                    None => {
+                        let id = insert_remote(
+                            store,
+                            remote,
+                            &remote.title,
+                            remote_notebooks.get(sync_id),
+                            now,
+                        );
+                        known_ids.insert(id, sync_id.clone());
+                    }
+                }
+                report.pulled.push(sync_id.clone());
+            }
+            MergeAction::PullDelete(sync_id) => match local_of(known_ids, sync_id, store) {
+                Some(local_id) => {
+                    store.trash(local_id, now);
+                    report.pull_deleted.push(sync_id.clone());
+                }
+                None => report
+                    .skipped
+                    .push((sync_id.clone(), "delete for unknown note".into())),
+            },
+            MergeAction::Conflict {
+                sync_id,
+                conflict_copy_name,
+            } => {
+                let Some(remote) = remote_notes.get(sync_id) else {
+                    report
+                        .skipped
+                        .push((sync_id.clone(), "remote blob not supplied".into()));
+                    continue;
+                };
+                let id = insert_remote(
+                    store,
+                    remote,
+                    conflict_copy_name,
+                    remote_notebooks.get(sync_id),
+                    now,
+                );
+                known_ids.insert(id, format!("{sync_id}-conflict-{id}"));
+                report.conflicts.push((sync_id.clone(), id));
+            }
+            MergeAction::Push(_)
+            | MergeAction::PushDelete(_)
+            | MergeAction::Converged(_)
+            | MergeAction::Unchanged(_) => {}
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,5 +832,71 @@ mod tests {
         assert!(parse_manifest(&text.replace(&"b".repeat(64), "not-a-hash")).is_err());
         let dup = text.replace("phone=1", "lap\\,top\\=1=9");
         assert!(parse_manifest(&dup).is_err());
+    }
+
+    #[test]
+    fn apply_plan_pull_delete_conflict() {
+        let mut store = Store::new();
+        let local = store.create_note("Trip plan", "local edit", None, 100);
+        let gone = store.create_note("Gone", "x", None, 100);
+        let mut known: BTreeMap<u64, String> = [(local, "a".into()), (gone, "b".into())].into();
+        let mut remote_store = Store::new();
+        let r1 = remote_store.create_note("Trip plan", "remote edit", None, 200);
+        let r2 = remote_store.create_note("Fresh", "from phone", None, 200);
+        let remote_notes: BTreeMap<String, Note> = [
+            ("a".into(), remote_store.note(r1).unwrap().clone()),
+            ("c".into(), remote_store.note(r2).unwrap().clone()),
+        ]
+        .into();
+        let notebooks: BTreeMap<String, String> = [("c".into(), "Work".into())].into();
+        let plan = vec![
+            MergeAction::Conflict {
+                sync_id: "a".into(),
+                conflict_copy_name: "Trip plan (conflict from phone 2026-12-17)".into(),
+            },
+            MergeAction::PullDelete("b".into()),
+            MergeAction::Pull("c".into()),
+            MergeAction::Pull("missing".into()),
+            MergeAction::Push("a".into()),
+        ];
+        let report = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan,
+            &remote_notes,
+            &notebooks,
+            300,
+        );
+        assert_eq!(report.pulled, vec!["c".to_string()]);
+        assert_eq!(report.pull_deleted, vec!["b".to_string()]);
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.skipped.len(), 1);
+        // Local kept, conflict copy inserted + tracked, delete trashed not purged.
+        assert_eq!(store.note(local).unwrap().body, "local edit");
+        let copy = store.note(report.conflicts[0].1).unwrap();
+        assert_eq!(copy.body, "remote edit");
+        assert!(copy.title.contains("conflict from phone"));
+        assert!(known[&copy.id].starts_with("a-conflict-"));
+        assert!(store.note(gone).unwrap().trashed);
+        // Pulled note filed under a created Work notebook, tracked.
+        let fresh = store.notes.iter().find(|n| n.title == "Fresh").unwrap();
+        assert_eq!(known[&fresh.id], "c");
+        assert_eq!(
+            store.notebook(fresh.notebook_id.unwrap()).unwrap().name,
+            "Work"
+        );
+        // Pull over a known note snapshots then overwrites in place.
+        let plan2 = vec![MergeAction::Pull("a".into())];
+        let report2 = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan2,
+            &remote_notes,
+            &BTreeMap::new(),
+            400,
+        );
+        assert_eq!(report2.pulled, vec!["a".to_string()]);
+        assert_eq!(store.note(local).unwrap().body, "remote edit");
+        assert!(!store.revisions_for(local).is_empty());
     }
 }
