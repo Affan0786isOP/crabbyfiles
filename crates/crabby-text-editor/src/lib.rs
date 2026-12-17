@@ -22,12 +22,15 @@
 pub mod agent;
 pub mod encoding;
 pub mod folding;
+pub mod grapheme;
 pub mod lsp;
 pub mod multicursor;
 pub mod outline;
+pub mod save;
 pub mod session;
 pub mod snippet_regex;
 pub mod snippets;
+pub mod wrap;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
@@ -963,7 +966,7 @@ impl Document {
             return;
         }
         self.snapshot(EditKind::Other);
-        let prev = prev_boundary(&self.text, self.cursor);
+        let prev = grapheme::prev_grapheme(&self.text, self.cursor);
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.anchor = prev;
@@ -980,7 +983,7 @@ impl Document {
             return;
         }
         self.snapshot(EditKind::Other);
-        let next = next_boundary(&self.text, self.cursor);
+        let next = grapheme::next_grapheme(&self.text, self.cursor);
         self.text.replace_range(self.cursor..next, "");
         self.dirty = true;
         self.goal_col = None;
@@ -1018,7 +1021,7 @@ impl Document {
             self.move_to(a, false);
             return;
         }
-        self.move_to(prev_boundary(&self.text, self.cursor), extend);
+        self.move_to(grapheme::prev_grapheme(&self.text, self.cursor), extend);
     }
 
     pub fn move_right(&mut self, extend: bool) {
@@ -1027,7 +1030,7 @@ impl Document {
             self.move_to(b, false);
             return;
         }
-        self.move_to(next_boundary(&self.text, self.cursor), extend);
+        self.move_to(grapheme::next_grapheme(&self.text, self.cursor), extend);
     }
 
     pub fn move_word_left(&mut self, extend: bool) {
@@ -1251,6 +1254,281 @@ impl Document {
         true
     }
 
+    // ---- editing commands (palette / keys / agent) ----
+
+    /// Line span a line-oriented command acts on: the selected
+    /// lines, or the caret line when nothing is selected. A
+    /// selection ending exactly at a line start does not pull
+    /// that line in (same convention as indent/comment).
+    fn command_line_span(&self) -> (usize, usize) {
+        let (a, b) = self.selection();
+        let (first, _) = self.line_col(a);
+        let (last, last_col) = self.line_col(b);
+        let last = if last_col == 0 && last > first {
+            last - 1
+        } else {
+            last
+        };
+        (first, last)
+    }
+
+    /// Replace lines `first..=last` with `new_lines` as one
+    /// undo step, keeping the trailing-newline shape of the
+    /// original span and selecting the result. Returns false
+    /// (no undo step, no dirty flag) when nothing changes.
+    fn replace_lines(&mut self, first: usize, last: usize, new_lines: Vec<String>) -> bool {
+        let (s, _) = self.line_range(first);
+        let (_, e) = self.line_range(last);
+        let joined = new_lines.join("\n");
+        if self.text[s..e] == joined {
+            return false;
+        }
+        self.snapshot(EditKind::Other);
+        self.text.replace_range(s..e, &joined);
+        self.anchor = s;
+        self.cursor = s + joined.len();
+        self.dirty = true;
+        self.goal_col = None;
+        true
+    }
+
+    /// Sort the selected lines (whole document when nothing is
+    /// selected, as in VS Code). Case-insensitive primary key
+    /// with the exact text as tiebreak, so ordering is total
+    /// and stable across runs; `descending` reverses it.
+    pub fn sort_lines(&mut self, descending: bool) -> bool {
+        let (first, last) = if self.has_selection() {
+            self.command_line_span()
+        } else {
+            (0, self.line_count() - 1)
+        };
+        // A trailing empty line from a final newline is not a
+        // sortable line; it stays at the end.
+        let last = if last > first && self.line_text(last).is_empty() && self.text.ends_with('\n') {
+            last - 1
+        } else {
+            last
+        };
+        if last <= first {
+            return false;
+        }
+        let mut lines: Vec<String> = (first..=last)
+            .map(|l| self.line_text(l).to_string())
+            .collect();
+        lines.sort_by(|a, b| {
+            let key = a
+                .to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b));
+            if descending {
+                key.reverse()
+            } else {
+                key
+            }
+        });
+        self.replace_lines(first, last, lines)
+    }
+
+    /// Join the selected lines (or caret line + next) into one,
+    /// collapsing the join boundary to a single space and
+    /// trimming the next line's indent.
+    pub fn join_lines(&mut self) -> bool {
+        let (first, last) = self.command_line_span();
+        let last = if last == first {
+            if first + 1 >= self.line_count() {
+                return false;
+            }
+            first + 1
+        } else {
+            last
+        };
+        let mut joined = self.line_text(first).trim_end().to_string();
+        for line in first + 1..=last {
+            let part = self.line_text(line).trim();
+            if part.is_empty() {
+                continue;
+            }
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(part);
+        }
+        self.replace_lines(first, last, vec![joined])
+    }
+
+    /// Move the selected lines (or caret line) one line up or
+    /// down, keeping the selection on the moved block. At the
+    /// document edge this is a no-op returning false.
+    pub fn move_lines(&mut self, down: bool) -> bool {
+        let (first, last) = self.command_line_span();
+        let count = self.line_count();
+        if down && last + 1 >= count {
+            return false;
+        }
+        // The empty line after a trailing newline is not a
+        // move target: swapping into it would strand a blank
+        // line above the moved block.
+        if down && last + 2 == count && self.line_text(count - 1).is_empty() {
+            return false;
+        }
+        if !down && first == 0 {
+            return false;
+        }
+        let mut lines: Vec<String> = (0..count).map(|l| self.line_text(l).to_string()).collect();
+        if down {
+            let block: Vec<String> = lines.drain(first..=last).collect();
+            for (i, line) in block.into_iter().enumerate() {
+                lines.insert(first + 1 + i, line);
+            }
+        } else {
+            let block: Vec<String> = lines.drain(first..=last).collect();
+            for (i, line) in block.into_iter().enumerate() {
+                lines.insert(first - 1 + i, line);
+            }
+        }
+        let (s, _) = self.line_range(0);
+        let (_, e) = self.line_range(count - 1);
+        let joined = lines.join("\n");
+        if self.text[s..e] == joined {
+            return false;
+        }
+        self.snapshot(EditKind::Other);
+        self.text.replace_range(s..e, &joined);
+        let new_first = if down { first + 1 } else { first - 1 };
+        let new_last = if down { last + 1 } else { last - 1 };
+        self.anchor = self.line_range(new_first).0;
+        self.cursor = self.line_range(new_last).1;
+        self.dirty = true;
+        self.goal_col = None;
+        true
+    }
+
+    /// Upper/lower/title-case the selection, or the word at the
+    /// caret when nothing is selected. Title case capitalises
+    /// each word's first letter and lowers the rest.
+    pub fn transform_case(&mut self, kind: CaseTransform) -> bool {
+        let (a, b) = if self.has_selection() {
+            self.selection()
+        } else {
+            word_bounds(&self.text, self.cursor)
+        };
+        if a >= b {
+            return false;
+        }
+        let original = self.text[a..b].to_string();
+        let changed = match kind {
+            CaseTransform::Upper => original.to_uppercase(),
+            CaseTransform::Lower => original.to_lowercase(),
+            CaseTransform::Title => {
+                let mut out = String::with_capacity(original.len());
+                let mut word_start = true;
+                for c in original.chars() {
+                    if c.is_alphanumeric() {
+                        if word_start {
+                            out.extend(c.to_uppercase());
+                        } else {
+                            out.extend(c.to_lowercase());
+                        }
+                        word_start = false;
+                    } else {
+                        out.push(c);
+                        word_start = true;
+                    }
+                }
+                out
+            }
+        };
+        if changed == original {
+            return false;
+        }
+        self.snapshot(EditKind::Other);
+        self.text.replace_range(a..b, &changed);
+        self.anchor = a;
+        self.cursor = a + changed.len();
+        self.dirty = true;
+        true
+    }
+
+    /// Strip trailing spaces/tabs from every line (or the
+    /// selected lines). Returns lines changed.
+    pub fn trim_trailing_whitespace(&mut self) -> usize {
+        let (first, last) = if self.has_selection() {
+            self.command_line_span()
+        } else {
+            (0, self.line_count() - 1)
+        };
+        let mut changed = 0usize;
+        let lines: Vec<String> = (first..=last)
+            .map(|l| {
+                let text = self.line_text(l);
+                let trimmed = text.trim_end_matches([' ', '\t']);
+                if trimmed.len() != text.len() {
+                    changed += 1;
+                }
+                trimmed.to_string()
+            })
+            .collect();
+        if changed == 0 {
+            return 0;
+        }
+        let (a, b) = (self.anchor, self.cursor);
+        if self.replace_lines(first, last, lines) {
+            // Keep the caret where it was (clamped), not at the
+            // end of the rewritten span.
+            self.anchor = clamp_boundary(&self.text, a.min(self.text.len()));
+            self.cursor = clamp_boundary(&self.text, b.min(self.text.len()));
+            changed
+        } else {
+            0
+        }
+    }
+
+    /// Ensure the document ends with exactly the newline it
+    /// already has, adding one when missing. Empty documents
+    /// stay empty. Returns true when a newline was added.
+    pub fn ensure_final_newline(&mut self) -> bool {
+        if self.text.is_empty() || self.text.ends_with('\n') {
+            return false;
+        }
+        self.snapshot(EditKind::Other);
+        self.text.push('\n');
+        self.dirty = true;
+        true
+    }
+
+    /// Byte offset of the bracket matching the one at/before
+    /// the caret (`()`, `[]`, `{}`), scanning with nesting and
+    /// skipping brackets inside strings/comments per the
+    /// highlighter's tokenisation. None when the caret is not
+    /// on a bracket or it has no match.
+    pub fn matching_bracket(&self) -> Option<usize> {
+        bracket_match(&self.text, self.cursor, self.language())
+    }
+
+    /// Move the caret to the matching bracket. False when
+    /// there is none (caret stays put).
+    pub fn jump_to_matching_bracket(&mut self) -> bool {
+        match self.matching_bracket() {
+            Some(off) => {
+                self.cursor = off;
+                self.anchor = off;
+                self.break_coalesce();
+                self.goal_col = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Detected indentation: dominant leading-whitespace style
+    /// over indented lines. `Spaces(n)` is the most common
+    /// indent step (gcd-style smallest frequent width),
+    /// `Tabs` when tab-indented lines dominate, `Mixed` when
+    /// both are common, `None` when nothing is indented.
+    pub fn detect_indent(&self) -> IndentStyle {
+        detect_indent(&self.text)
+    }
+
     // ---- find / replace ----
 
     pub fn find_all(
@@ -1375,6 +1653,261 @@ impl Document {
         matches.len()
     }
 
+    // ---- regex find / replace (own bounded Pike VM) ----
+
+    /// Compile a find-bar regex: `^`/`$` are line anchors
+    /// (multiline always on, as in VS Code's find), `.` does
+    /// not cross lines, case follows the find-bar toggle. The
+    /// pattern language is the snippet-transform subset
+    /// (`snippet_regex`): no lookahead/backreferences, and
+    /// unsupported constructs are an error, never a silent
+    /// literal search.
+    fn compile_find_regex(
+        pattern: &str,
+        case_sensitive: bool,
+    ) -> Result<snippet_regex::Regex, String> {
+        let flags = if case_sensitive { "m" } else { "mi" };
+        snippet_regex::Regex::compile(pattern, flags).map_err(|e| e.to_string())
+    }
+
+    /// All regex matches as byte ranges, leftmost-first,
+    /// non-overlapping; empty matches advance one char (JS
+    /// global semantics) so `x*` terminates. Bounded: match
+    /// count and VM steps are capped, exceeding either is an
+    /// honest error rather than a hang or a truncated list
+    /// presented as complete.
+    pub fn find_all_regex(
+        &self,
+        pattern: &str,
+        case_sensitive: bool,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        Ok(self
+            .regex_matches(pattern, case_sensitive)?
+            .into_iter()
+            .map(|(range, _)| range)
+            .collect())
+    }
+
+    fn regex_matches(
+        &self,
+        pattern: &str,
+        case_sensitive: bool,
+    ) -> Result<Vec<((usize, usize), snippet_regex::Match)>, String> {
+        if pattern.is_empty() {
+            return Ok(Vec::new());
+        }
+        let re = Self::compile_find_regex(pattern, case_sensitive)?;
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut offsets: Vec<usize> = self.text.char_indices().map(|(i, _)| i).collect();
+        offsets.push(self.text.len());
+        // Step budget scales with input but is hard-capped: a
+        // pathological pattern over a huge file errors instead
+        // of spinning (the VM is linear-time per start thread
+        // set, so this is generous for real patterns).
+        let mut budget = (8_000_000usize + chars.len().saturating_mul(128)).min(64_000_000);
+        let mut out = Vec::new();
+        let mut from = 0usize;
+        while from <= chars.len() {
+            let Some(m) = re
+                .find_from(&chars, from, &mut budget)
+                .map_err(|e| e.to_string())?
+            else {
+                break;
+            };
+            if out.len() >= 100_000 {
+                return Err("more than 100000 matches; narrow the pattern".into());
+            }
+            out.push(((offsets[m.start], offsets[m.end]), m.clone()));
+            from = if m.end > m.start { m.end } else { m.end + 1 };
+        }
+        Ok(out)
+    }
+
+    /// Expand a replace-bar replacement for one match: `$0` /
+    /// `$&` whole match, `$1`..`$99` captures (two digits only
+    /// when that group exists, else one digit + literal, as in
+    /// JS), `${name}` / `${1}`, `$$` a literal dollar, `` $` ``
+    /// the text before the match and `$'` the text after it.
+    /// A `$` that starts none of these stays literal; a group
+    /// that did not participate expands to nothing.
+    fn expand_replacement(
+        &self,
+        replacement: &str,
+        range: (usize, usize),
+        m: &snippet_regex::Match,
+        re: &snippet_regex::Regex,
+    ) -> Result<String, String> {
+        let chars: Vec<char> = self.text.chars().collect();
+        let group_text = |idx: usize| -> String {
+            match m.groups.get(idx) {
+                Some(Some((a, b))) => chars[*a..*b].iter().collect(),
+                _ => String::new(),
+            }
+        };
+        let mut out = String::new();
+        let mut it = replacement.chars().peekable();
+        while let Some(c) = it.next() {
+            if c != '$' {
+                out.push(c);
+                continue;
+            }
+            match it.peek() {
+                Some('$') => {
+                    it.next();
+                    out.push('$');
+                }
+                Some('&') => {
+                    it.next();
+                    out.push_str(&self.text[range.0..range.1]);
+                }
+                Some('`') => {
+                    it.next();
+                    out.push_str(&self.text[..range.0]);
+                }
+                Some('\'') => {
+                    it.next();
+                    out.push_str(&self.text[range.1..]);
+                }
+                Some('{') => {
+                    it.next();
+                    let mut name = String::new();
+                    let mut closed = false;
+                    for ch in it.by_ref() {
+                        if ch == '}' {
+                            closed = true;
+                            break;
+                        }
+                        name.push(ch);
+                        if name.len() > 128 {
+                            break;
+                        }
+                    }
+                    if !closed {
+                        out.push_str("${");
+                        out.push_str(&name);
+                    } else if let Ok(idx) = name.parse::<usize>() {
+                        out.push_str(&group_text(idx));
+                    } else if let Some(idx) = re.group_index(&name) {
+                        out.push_str(&group_text(idx));
+                    }
+                    // Unknown name expands to nothing (JS
+                    // throws; an editor replace bar should not).
+                }
+                Some(d) if d.is_ascii_digit() => {
+                    let first = it.next().unwrap().to_digit(10).unwrap() as usize;
+                    let two = match it.peek() {
+                        Some(d2) if d2.is_ascii_digit() => {
+                            let cand = first * 10 + d2.to_digit(10).unwrap() as usize;
+                            if cand <= re.group_count() {
+                                it.next();
+                                Some(cand)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    out.push_str(&group_text(two.unwrap_or(first)));
+                }
+                _ => out.push('$'),
+            }
+            if out.len() > 1_048_576 {
+                return Err("replacement expansion over 1 MiB for one match".into());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn find_next_regex(
+        &mut self,
+        pattern: &str,
+        case_sensitive: bool,
+        forward: bool,
+    ) -> Result<Option<(usize, usize)>, String> {
+        let matches = self.find_all_regex(pattern, case_sensitive)?;
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        let (sel_a, sel_b) = self.selection();
+        let idx = if forward {
+            matches
+                .iter()
+                .position(|&(s, _)| s >= sel_b || (s == sel_a && sel_a == sel_b))
+                .unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|&(_, e)| e <= sel_a)
+                .unwrap_or(matches.len() - 1)
+        };
+        let (s, e) = matches[idx];
+        self.anchor = s;
+        self.cursor = e;
+        self.break_coalesce();
+        Ok(Some((idx, matches.len())))
+    }
+
+    /// Replace the current selection if it is a regex match
+    /// (expanding `$1` etc.), then advance. Mirrors
+    /// `replace_current` semantics.
+    pub fn replace_current_regex(
+        &mut self,
+        pattern: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> Result<bool, String> {
+        let (a, b) = self.selection();
+        let matches = self.regex_matches(pattern, case_sensitive)?;
+        let Some((range, m)) = matches.iter().find(|(r, _)| *r == (a, b)) else {
+            return Ok(self
+                .find_next_regex(pattern, case_sensitive, true)?
+                .is_some());
+        };
+        let re = Self::compile_find_regex(pattern, case_sensitive)?;
+        let expanded = self.expand_replacement(replacement, *range, m, &re)?;
+        self.snapshot(EditKind::Other);
+        self.text.replace_range(a..b, &expanded);
+        self.cursor = a + expanded.len();
+        self.anchor = self.cursor;
+        self.dirty = true;
+        self.find_next_regex(pattern, case_sensitive, true)?;
+        Ok(true)
+    }
+
+    /// Replace every regex match as one undo step, expanding
+    /// captures per match. All expansions are computed before
+    /// any edit, so an expansion error changes nothing.
+    pub fn replace_all_regex(
+        &mut self,
+        pattern: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> Result<usize, String> {
+        let matches = self.regex_matches(pattern, case_sensitive)?;
+        if matches.is_empty() {
+            return Ok(0);
+        }
+        let re = Self::compile_find_regex(pattern, case_sensitive)?;
+        let mut expanded = Vec::with_capacity(matches.len());
+        let mut total = 0usize;
+        for (range, m) in &matches {
+            let e = self.expand_replacement(replacement, *range, m, &re)?;
+            total += e.len();
+            if total > 16 * 1_048_576 {
+                return Err("replacement expansion over 16 MiB in total".into());
+            }
+            expanded.push(e);
+        }
+        self.snapshot(EditKind::Other);
+        for ((range, _), e) in matches.iter().zip(expanded.iter()).rev() {
+            self.text.replace_range(range.0..range.1, e);
+        }
+        self.cursor = clamp_boundary(&self.text, self.cursor);
+        self.anchor = self.cursor;
+        self.dirty = true;
+        Ok(matches.len())
+    }
+
     /// Replace the whole text with an externally computed version
     /// (LSP formatting) as ONE undo step, landing the caret and
     /// anchor at the caller-mapped offsets in the new text (see
@@ -1415,6 +1948,194 @@ impl Document {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseTransform {
+    Upper,
+    Lower,
+    Title,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndentStyle {
+    None,
+    Tabs,
+    Spaces(usize),
+    Mixed,
+}
+
+impl IndentStyle {
+    pub fn label(self) -> String {
+        match self {
+            IndentStyle::None => "no indent".into(),
+            IndentStyle::Tabs => "tabs".into(),
+            IndentStyle::Spaces(n) => format!("{n} spaces"),
+            IndentStyle::Mixed => "mixed tabs/spaces".into(),
+        }
+    }
+}
+
+pub fn detect_indent(text: &str) -> IndentStyle {
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    // Width histogram of space indents (1..=16).
+    let mut widths = [0usize; 17];
+    for line in text.lines().take(20_000) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with('\t') {
+            tab_lines += 1;
+        } else {
+            let n = line.chars().take_while(|c| *c == ' ').count();
+            if n > 0 {
+                space_lines += 1;
+                if n <= 16 {
+                    widths[n] += 1;
+                }
+            }
+        }
+    }
+    if tab_lines == 0 && space_lines == 0 {
+        return IndentStyle::None;
+    }
+    // Both common (minority at least a quarter of majority):
+    // honestly mixed rather than picking a winner.
+    let (minor, major) = (tab_lines.min(space_lines), tab_lines.max(space_lines));
+    if minor > 0 && minor * 4 >= major {
+        return IndentStyle::Mixed;
+    }
+    if tab_lines > space_lines {
+        return IndentStyle::Tabs;
+    }
+    // Indent step: gcd of observed widths (4 and 8 -> 4;
+    // 2 and 4 -> 2). A gcd of 1 (continuation lines at odd
+    // widths) falls back to the step whose multiples explain
+    // the most indented lines.
+    let mut gcd = 0usize;
+    for (w, &n) in widths.iter().enumerate().skip(1) {
+        if n > 0 {
+            gcd = if gcd == 0 {
+                w
+            } else {
+                let (mut a, mut b) = (gcd, w);
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                a
+            };
+        }
+    }
+    if gcd >= 2 {
+        return IndentStyle::Spaces(gcd.min(16));
+    }
+    let mut best = 4usize;
+    let mut best_score = 0usize;
+    for step in [2usize, 3, 4, 8] {
+        let score: usize = (1..=16).filter(|w| w % step == 0).map(|w| widths[w]).sum();
+        if score > best_score {
+            best_score = score;
+            best = step;
+        }
+    }
+    IndentStyle::Spaces(best)
+}
+
+/// Bracket matching over `text` for the bracket at `cursor`
+/// (or immediately before it). Brackets inside string/comment
+/// tokens (per the lexical highlighter) are ignored both as
+/// the probe and while scanning, so `"}"` never closes a block.
+pub fn bracket_match(text: &str, cursor: usize, lang: Language) -> Option<usize> {
+    let cursor = clamp_boundary(text, cursor);
+    let probe = if cursor < text.len()
+        && matches!(
+            text[cursor..].chars().next(),
+            Some('(' | '[' | '{' | ')' | ']' | '}')
+        ) {
+        cursor
+    } else if cursor > 0 {
+        prev_boundary(text, cursor)
+    } else {
+        return None;
+    };
+    let open_of = |c: char| match c {
+        ')' => Some('('),
+        ']' => Some('['),
+        '}' => Some('{'),
+        _ => None,
+    };
+    let close_of = |c: char| match c {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        _ => None,
+    };
+    let probe_char = text[probe..].chars().next()?;
+    if close_of(probe_char).is_none() && open_of(probe_char).is_none() {
+        return None;
+    }
+    // Mask string/comment bytes so their brackets do not count.
+    let mut masked = vec![false; text.len()];
+    let mut line_start = 0usize;
+    for line_spans in highlight(text, lang) {
+        for span in line_spans {
+            if matches!(span.kind, TokenKind::String | TokenKind::Comment) {
+                // Span offsets are line-relative.
+                let a = (line_start + span.start).min(text.len());
+                let b = (line_start + span.end).min(text.len());
+                for slot in masked.iter_mut().take(b).skip(a) {
+                    *slot = true;
+                }
+            }
+        }
+        line_start += text[line_start..]
+            .find('\n')
+            .map(|off| off + 1)
+            .unwrap_or(text.len() - line_start);
+    }
+    if masked.get(probe).copied().unwrap_or(false) {
+        return None;
+    }
+    if let Some(close) = close_of(probe_char) {
+        let mut depth = 0usize;
+        for (i, c) in text[probe..].char_indices() {
+            let off = probe + i;
+            if masked[off] {
+                continue;
+            }
+            if c == probe_char {
+                depth += 1;
+            } else if c == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(off);
+                }
+            }
+        }
+        None
+    } else {
+        let open = open_of(probe_char)?;
+        let mut depth = 0usize;
+        let mut i = probe;
+        loop {
+            if !masked[i] {
+                let c = text[i..].chars().next()?;
+                if c == probe_char {
+                    depth += 1;
+                } else if c == open {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+            }
+            if i == 0 {
+                return None;
+            }
+            i = prev_boundary(text, i);
+        }
+    }
+}
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -1436,18 +2157,6 @@ fn prev_boundary(text: &str, offset: usize) -> usize {
         .last()
         .map(|(i, _)| i)
         .unwrap_or(0)
-}
-
-fn next_boundary(text: &str, offset: usize) -> usize {
-    if offset >= text.len() {
-        return text.len();
-    }
-    offset
-        + text[offset..]
-            .chars()
-            .next()
-            .map(|c| c.len_utf8())
-            .unwrap_or(0)
 }
 
 fn word_left(text: &str, offset: usize) -> usize {
@@ -1992,5 +2701,185 @@ mod tests {
         assert_eq!(e.doc().line_ending, LineEnding::CrLf);
         assert_eq!(e.doc().to_bytes().0, bytes);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regex_find_anchors_case_and_empty_matches() {
+        let d = doc("Foo foo\nbar FOO\nfoo");
+        assert_eq!(d.find_all_regex("foo", false).unwrap().len(), 4);
+        assert_eq!(d.find_all_regex("foo", true).unwrap().len(), 2);
+        // ^/$ are line anchors; . does not cross lines.
+        assert_eq!(d.find_all_regex("^foo", false).unwrap().len(), 2);
+        assert_eq!(d.find_all_regex("foo$", false).unwrap().len(), 3);
+        assert_eq!(d.find_all_regex("Foo.*FOO", true).unwrap().len(), 0);
+        // Empty matches advance one char and terminate.
+        let d2 = doc("ab");
+        assert_eq!(
+            d2.find_all_regex("x*", true).unwrap(),
+            vec![(0, 0), (1, 1), (2, 2)]
+        );
+        // Unsupported / invalid patterns are errors, not literals.
+        assert!(d.find_all_regex("(?=foo)", true).is_err());
+        assert!(d.find_all_regex("(foo", true).is_err());
+        assert_eq!(d.find_all_regex("", true).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn regex_replace_expands_captures_and_is_one_undo() {
+        let mut d = doc("2026-12-17 and 2025-01-02");
+        let n = d
+            .replace_all_regex(r"(\d{4})-(\d{2})-(\d{2})", "$3/$2/$1", true)
+            .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(d.text, "17/12/2026 and 02/01/2025");
+        assert!(d.undo());
+        assert_eq!(d.text, "2026-12-17 and 2025-01-02");
+        // $$, $&, ${name}, non-participating group, $12 rule.
+        let mut d = doc("key=value");
+        d.replace_all_regex(r"(?<k>\w+)=(\w+)(x)?", "${k}:$2$3 $$ $&", true)
+            .unwrap();
+        assert_eq!(d.text, "key:value $ key=value");
+        let mut d = doc("ab");
+        d.replace_all_regex("(a)(b)", "$12", true).unwrap();
+        assert_eq!(d.text, "a2", "no group 12: $1 + literal 2");
+        // Error changes nothing.
+        let mut d = doc("abc");
+        assert!(d.replace_all_regex("(?=a)", "x", true).is_err());
+        assert_eq!(d.text, "abc");
+        assert!(!d.dirty);
+    }
+
+    #[test]
+    fn regex_find_next_and_replace_current() {
+        let mut d = doc("a1 b2 a3");
+        assert_eq!(
+            d.find_next_regex(r"[a-z]\d", true, true).unwrap(),
+            Some((0, 3))
+        );
+        assert_eq!(d.selection(), (0, 2));
+        assert!(d
+            .replace_current_regex(r"([a-z])(\d)", "$2$1", true)
+            .unwrap());
+        assert_eq!(d.text, "1a b2 a3");
+        assert_eq!(d.selection(), (3, 5), "advanced to next match");
+    }
+
+    #[test]
+    fn sort_join_move_lines() {
+        let mut d = doc("banana\nApple\ncherry\n");
+        assert!(d.sort_lines(false));
+        assert_eq!(d.text, "Apple\nbanana\ncherry\n", "final newline stays");
+        assert!(d.sort_lines(true));
+        assert_eq!(d.text, "cherry\nbanana\nApple\n");
+        assert!(d.undo());
+        assert_eq!(d.text, "Apple\nbanana\ncherry\n");
+        // Selection limits the span.
+        let mut d = doc("z\nb\na\ny\n");
+        d.anchor = d.offset_of(1, 0);
+        d.cursor = d.offset_of(2, 1);
+        assert!(d.sort_lines(false));
+        assert_eq!(d.text, "z\na\nb\ny\n");
+        // Join caret line with next.
+        let mut d = doc("hello   \n    world\nnext\n");
+        assert!(d.join_lines());
+        assert_eq!(d.text, "hello world\nnext\n");
+        // Move block down/up, edges are no-ops.
+        let mut d = doc("a\nb\nc\n");
+        d.cursor = d.offset_of(0, 0);
+        d.anchor = d.cursor;
+        assert!(!d.move_lines(false));
+        assert!(d.move_lines(true));
+        assert_eq!(d.text, "b\na\nc\n");
+        assert_eq!(d.line_col(d.cursor).0, 1, "selection follows block");
+        assert!(d.move_lines(true));
+        assert_eq!(d.text, "b\nc\na\n");
+        assert!(!d.move_lines(true), "last line cannot move down");
+    }
+
+    #[test]
+    fn case_trim_final_newline() {
+        let mut d = doc("hello brave world");
+        d.cursor = 2;
+        d.anchor = 2;
+        assert!(d.transform_case(CaseTransform::Upper));
+        assert_eq!(d.text, "HELLO brave world", "word at caret");
+        d.anchor = 0;
+        d.cursor = d.text.len();
+        assert!(d.transform_case(CaseTransform::Title));
+        assert_eq!(d.text, "Hello Brave World");
+        assert!(d.transform_case(CaseTransform::Lower));
+        assert_eq!(d.text, "hello brave world");
+        let mut d = doc("a  \nb\t\nc\n");
+        assert_eq!(d.trim_trailing_whitespace(), 2);
+        assert_eq!(d.text, "a\nb\nc\n");
+        assert_eq!(d.trim_trailing_whitespace(), 0);
+        let mut d = doc("no newline");
+        assert!(d.ensure_final_newline());
+        assert_eq!(d.text, "no newline\n");
+        assert!(!d.ensure_final_newline());
+        assert!(!doc("").ensure_final_newline());
+    }
+
+    #[test]
+    fn bracket_match_skips_strings_and_comments() {
+        let text = "fn f() { let s = \"}\"; /* } */ if (x) { y(); } }\n";
+        let mut d = doc(text);
+        d.path = Some(PathBuf::from("a.rs"));
+        d.cursor = text.find('{').unwrap();
+        d.anchor = d.cursor;
+        assert_eq!(d.matching_bracket(), Some(text.rfind('}').unwrap()));
+        assert!(d.jump_to_matching_bracket());
+        assert_eq!(d.cursor, text.rfind('}').unwrap());
+        // Caret on a bracket, and just after a closing bracket.
+        d.cursor = text.find('(').unwrap();
+        assert_eq!(d.matching_bracket(), Some(text.find(')').unwrap()));
+        d.cursor = text.find(')').unwrap() + 1;
+        assert_eq!(d.matching_bracket(), Some(text.find('(').unwrap()));
+        // Unmatched / non-bracket.
+        let mut d = doc("fn f( {\n");
+        d.path = Some(PathBuf::from("a.rs"));
+        d.cursor = 5;
+        assert_eq!(d.matching_bracket(), None);
+        d.cursor = 0;
+        assert_eq!(d.matching_bracket(), None);
+    }
+
+    #[test]
+    fn indent_detection() {
+        assert_eq!(detect_indent("a\nb\n"), IndentStyle::None);
+        assert_eq!(detect_indent("a\n\tb\n\t\tc\n"), IndentStyle::Tabs);
+        assert_eq!(
+            detect_indent("a\n    b\n        c\n    d\n"),
+            IndentStyle::Spaces(4)
+        );
+        assert_eq!(
+            detect_indent("a\n  b\n    c\n  d\n"),
+            IndentStyle::Spaces(2)
+        );
+        assert_eq!(
+            detect_indent("\ta\n\tb\n    c\n    d\n"),
+            IndentStyle::Mixed
+        );
+    }
+
+    #[test]
+    fn caret_and_delete_step_graphemes() {
+        let mut d = doc("e\u{301}\u{1f1fa}\u{1f1f8}x");
+        d.cursor = d.text.len();
+        d.anchor = d.cursor;
+        d.move_left(false);
+        assert_eq!(d.cursor, d.text.len() - 1);
+        d.move_left(false);
+        assert_eq!(
+            &d.text[d.cursor..],
+            "\u{1f1fa}\u{1f1f8}x",
+            "flag is one step"
+        );
+        d.backspace();
+        assert_eq!(d.text, "\u{1f1fa}\u{1f1f8}x", "backspace took e + accent");
+        d.cursor = 0;
+        d.anchor = 0;
+        d.delete_forward();
+        assert_eq!(d.text, "x", "delete took the whole flag");
     }
 }

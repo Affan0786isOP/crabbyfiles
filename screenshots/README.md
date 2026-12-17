@@ -51,7 +51,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/system-tools](#appssystemtools) — 15 shots. Apps System Tools screenshots (Light/Dark/Glass where captured)
 - [apps/task-manager](#appstaskmanager) — 66 shots. Crabby Task Manager
 - [apps/terminal](#appsterminal) — 68 shots. Crabby Terminal
-- [apps/text-editor](#appstexteditor) — 52 shots. Crabby Text Editor
+- [apps/text-editor](#appstexteditor) — 61 shots. Crabby Text Editor
 - [apps/widgets](#appswidgets) — 12 shots. Crabby Widgets board
 - [apps/wm](#appswm) — 3 shots. Crabby Window Management
 - [compatibility](#compatibility) — 6 shots. Proton/Wine detection, learned launch plan, seamless VM (Light/Dark/Glass)
@@ -3993,6 +3993,15 @@ Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` reg
 ### editor-recovered-light.png
 <img src="apps/text-editor/editor-recovered-light.png" width="720" alt="editor-recovered-light.png">
 
+### editor-palette-dark.png
+<img src="apps/text-editor/editor-palette-dark.png" width="720" alt="editor-palette-dark.png">
+
+### editor-palette-glass.png
+<img src="apps/text-editor/editor-palette-glass.png" width="720" alt="editor-palette-glass.png">
+
+### editor-palette-light.png
+<img src="apps/text-editor/editor-palette-light.png" width="720" alt="editor-palette-light.png">
+
 ### editor-references-dark.png
 <img src="apps/text-editor/editor-references-dark.png" width="720" alt="editor-references-dark.png">
 
@@ -4001,6 +4010,15 @@ Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` reg
 
 ### editor-references-light.png
 <img src="apps/text-editor/editor-references-light.png" width="720" alt="editor-references-light.png">
+
+### editor-regex-dark.png
+<img src="apps/text-editor/editor-regex-dark.png" width="720" alt="editor-regex-dark.png">
+
+### editor-regex-glass.png
+<img src="apps/text-editor/editor-regex-glass.png" width="720" alt="editor-regex-glass.png">
+
+### editor-regex-light.png
+<img src="apps/text-editor/editor-regex-light.png" width="720" alt="editor-regex-light.png">
 
 ### editor-rename-dark.png
 <img src="apps/text-editor/editor-rename-dark.png" width="720" alt="editor-rename-dark.png">
@@ -4028,6 +4046,15 @@ Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` reg
 
 ### editor-snippet-light.png
 <img src="apps/text-editor/editor-snippet-light.png" width="720" alt="editor-snippet-light.png">
+
+### editor-wrap-dark.png
+<img src="apps/text-editor/editor-wrap-dark.png" width="720" alt="editor-wrap-dark.png">
+
+### editor-wrap-glass.png
+<img src="apps/text-editor/editor-wrap-glass.png" width="720" alt="editor-wrap-glass.png">
+
+### editor-wrap-light.png
+<img src="apps/text-editor/editor-wrap-light.png" width="720" alt="editor-wrap-light.png">
 
 ### text-editor-dark.png
 <img src="apps/text-editor/text-editor-dark.png" width="720" alt="text-editor-dark.png">
