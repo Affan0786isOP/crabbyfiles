@@ -47,7 +47,16 @@
 //! for null/deleted OCMD entries; `/AS` categories other
 //! than View (Zoom/Language/User/…) and Print/Export events
 //! are not applied to on-screen extraction/rendering and are
-//! warned about. Alternate `/Configs` configurations are
+//! warned about. Print and Export `/AS` applications are
+//! precomputed per configuration and applied only on the
+//! print/export paths ([`OptionalContent::event_states`],
+//! [`OptionalContent::with_event_applied`]): a Print event
+//! with `/Category [/Print]` applies each listed group's
+//! `/Usage /Print /PrintState`, an Export event likewise
+//! `/ExportState`; on-screen View state is untouched, and
+//! session view toggles do not carry into print/export
+//! (the event application is the document's instruction
+//! for that output). Alternate `/Configs` configurations are
 //! parsed in full (name, `/BaseState`, `/ON`/`/OFF`, `/AS`,
 //! `/Locked`, `/RBGroups`, `/Intent`, `/Order`); the default
 //! `/D` governs on open, and the Layers panel can select an
@@ -185,11 +194,47 @@ impl LayerDisplayRow {
 /// One selectable optional-content configuration: the
 /// default (`/D`, always first) or an alternate from
 /// `/Configs`. `name` is the configuration's `/Name`, or a
-/// generated label when the file omits it.
+/// generated label when the file omits it; `creator` is
+/// its `/Creator` when present. `display_name` is what a
+/// selector should show: duplicate names are disambiguated
+/// with the creator (`Name — Creator`), or a positional
+/// suffix (`Name (2)`) when creators do not distinguish
+/// them, so two same-named configurations never present
+/// as identical rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerConfiguration {
     pub name: String,
+    pub creator: Option<String>,
+    pub display_name: String,
     pub is_default: bool,
+}
+
+/// An `/AS` usage-application event (ISO 32000 Table 99):
+/// when the event occurs, the configuration's applications
+/// for it set listed groups from their `/Usage` entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerEvent {
+    View,
+    Print,
+    Export,
+}
+
+impl LayerEvent {
+    pub fn name(&self) -> &'static str {
+        match self {
+            LayerEvent::View => "View",
+            LayerEvent::Print => "Print",
+            LayerEvent::Export => "Export",
+        }
+    }
+    /// `/Usage` subdictionary key + state key for the event.
+    fn usage_keys(&self) -> (&'static str, &'static str) {
+        match self {
+            LayerEvent::View => ("View", "ViewState"),
+            LayerEvent::Print => ("Print", "PrintState"),
+            LayerEvent::Export => ("Export", "ExportState"),
+        }
+    }
 }
 
 /// `/BaseState` of a configuration.
@@ -211,10 +256,16 @@ enum BaseState {
 #[derive(Clone, Debug)]
 struct ConfigState {
     name: String,
+    creator: Option<String>,
     is_default: bool,
     intents: Vec<String>,
     base: BaseState,
     exceptions: HashMap<u32, bool>,
+    /// Print-event `/AS` result, merged over the viewing
+    /// states only on the print path.
+    print_exceptions: HashMap<u32, bool>,
+    /// Export-event `/AS` result, likewise for export.
+    export_exceptions: HashMap<u32, bool>,
     locked: HashSet<u32>,
     rb_groups: Vec<Vec<u32>>,
     display_rows: Vec<LayerDisplayRow>,
@@ -449,7 +500,16 @@ pub(crate) type ObjectResolver<'a> = dyn Fn(u32) -> Option<String> + 'a;
 
 /// A configuration's `/Name`, when present and non-empty.
 fn config_name(config: &[(String, Value)]) -> Option<String> {
-    match dict_get(config, "Name") {
+    config_string(config, "Name")
+}
+
+/// A configuration's `/Creator`, when present and non-empty.
+fn config_creator(config: &[(String, Value)]) -> Option<String> {
+    config_string(config, "Creator")
+}
+
+fn config_string(config: &[(String, Value)], key: &str) -> Option<String> {
+    match dict_get(config, key) {
         Some(Value::Str(bytes)) => {
             let name = decode_pdf_string(bytes).trim().to_string();
             (!name.is_empty()).then_some(name)
@@ -496,11 +556,44 @@ impl OptionalContent {
     /// the document has no optional content; a single entry
     /// means only the default configuration exists.
     pub fn configurations(&self) -> Vec<LayerConfiguration> {
+        // Duplicate names (case-insensitive) get a creator
+        // or positional suffix in display_name; the raw
+        // name/creator stay available separately.
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut totals: HashMap<String, usize> = HashMap::new();
+        for c in &self.configs {
+            *totals.entry(c.name.to_lowercase()).or_default() += 1;
+        }
+        // Display names already handed out, so a creator
+        // suffix that still collides falls back to position.
+        let mut used: HashSet<String> = HashSet::new();
         self.configs
             .iter()
-            .map(|c| LayerConfiguration {
-                name: c.name.clone(),
-                is_default: c.is_default,
+            .map(|c| {
+                let key = c.name.to_lowercase();
+                let occurrence = {
+                    let n = seen.entry(key.clone()).or_default();
+                    *n += 1;
+                    *n
+                };
+                let mut display_name = if totals[&key] > 1 {
+                    match &c.creator {
+                        Some(creator) => format!("{} \u{2014} {creator}", c.name),
+                        None => format!("{} ({occurrence})", c.name),
+                    }
+                } else {
+                    c.name.clone()
+                };
+                if !used.insert(display_name.to_lowercase()) {
+                    display_name = format!("{display_name} ({occurrence})");
+                    used.insert(display_name.to_lowercase());
+                }
+                LayerConfiguration {
+                    name: c.name.clone(),
+                    creator: c.creator.clone(),
+                    display_name,
+                    is_default: c.is_default,
+                }
             })
             .collect()
     }
@@ -559,6 +652,61 @@ impl OptionalContent {
     /// `/Intent` names of the selected configuration.
     pub fn configuration_intents(&self) -> &[String] {
         &self.config_intents
+    }
+
+    /// Raw ON/OFF state of every registered group when
+    /// `event` occurs: the selected configuration's states
+    /// with that event's `/AS` applications merged over
+    /// them. View returns the viewing states; Print/Export
+    /// ignore session view toggles (see module docs).
+    pub fn event_states(&self, event: LayerEvent) -> Vec<(u32, bool)> {
+        let exceptions = self.configs.get(self.selected_config).map(|c| match event {
+            LayerEvent::View => None,
+            LayerEvent::Print => Some(&c.print_exceptions),
+            LayerEvent::Export => Some(&c.export_exceptions),
+        });
+        self.groups
+            .iter()
+            .map(|g| {
+                let on = exceptions
+                    .flatten()
+                    .and_then(|e| e.get(&g.object).copied())
+                    .unwrap_or(g.on);
+                (g.object, on)
+            })
+            .collect()
+    }
+
+    /// True when `event` would change any group's state
+    /// versus the viewing configuration (print dialog /
+    /// export status can say so honestly).
+    pub fn event_changes_states(&self, event: LayerEvent) -> bool {
+        self.event_states(event)
+            .iter()
+            .zip(&self.groups)
+            .any(|((_, on), g)| *on != g.on)
+    }
+
+    /// A clone of this model with `event` applied: group
+    /// states/visibility recomputed under the event (intent
+    /// still exempts), session toggles dropped. Extraction
+    /// under the clone yields the print/export text without
+    /// disturbing the viewing model.
+    pub fn with_event_applied(&self, event: LayerEvent) -> Self {
+        let mut model = self.clone();
+        model.overrides.clear();
+        let states: HashMap<u32, bool> = self.event_states(event).into_iter().collect();
+        let matches: Vec<bool> = model
+            .groups
+            .iter()
+            .map(|g| model.intent_matches(&g.intents))
+            .collect();
+        for (group, matches) in model.groups.iter_mut().zip(matches) {
+            group.on = states.get(&group.object).copied().unwrap_or(group.on);
+            group.visible = !matches || group.on;
+            model.states.insert(group.object, group.visible);
+        }
+        model
     }
 
     /// Deduplicated warnings from parsing/evaluation.
@@ -875,11 +1023,21 @@ impl OptionalContent {
                 ));
             }
         }
-        // /AS usage applications (View event, View category)
-        // merge over the /ON//OFF exceptions.
+        // /AS usage applications: View merges over the
+        // /ON//OFF exceptions; Print/Export are precomputed
+        // for their output paths only.
+        let mut print_exceptions: HashMap<u32, bool> = HashMap::new();
+        let mut export_exceptions: HashMap<u32, bool> = HashMap::new();
         if let Some(Value::Array(apps)) = dict_get(config, "AS") {
             for app in apps {
-                self.apply_usage_application(app, group_dicts, &mut exceptions, resolve);
+                self.apply_usage_application(
+                    app,
+                    group_dicts,
+                    &mut exceptions,
+                    &mut print_exceptions,
+                    &mut export_exceptions,
+                    resolve,
+                );
             }
         }
         let locked: HashSet<u32> = self
@@ -905,10 +1063,13 @@ impl OptionalContent {
         let display_rows = self.build_display_rows(config, resolve);
         ConfigState {
             name: name.to_string(),
+            creator: config_creator(config),
             is_default,
             intents,
             base,
             exceptions,
+            print_exceptions,
+            export_exceptions,
             locked,
             rb_groups,
             display_rows,
@@ -1193,23 +1354,19 @@ impl OptionalContent {
         &self,
         app: &Value,
         group_dicts: &[(u32, Vec<(String, Value)>)],
-        on_state: &mut HashMap<u32, bool>,
+        view_state: &mut HashMap<u32, bool>,
+        print_state: &mut HashMap<u32, bool>,
+        export_state: &mut HashMap<u32, bool>,
         resolve: &ObjectResolver<'_>,
     ) {
         let Some(app) = self.resolve_dict(app, resolve) else {
             self.warn("/AS usage application is not a readable dictionary; ignored".into());
             return;
         };
-        let event = dict_get(&app, "Event").and_then(Value::as_name);
-        match event {
-            Some("View") => {}
-            Some("Print") | Some("Export") => {
-                self.warn(format!(
-                    "/AS {} usage application is not applied to on-screen extraction/rendering",
-                    event.unwrap()
-                ));
-                return;
-            }
+        let event = match dict_get(&app, "Event").and_then(Value::as_name) {
+            Some("View") => LayerEvent::View,
+            Some("Print") => LayerEvent::Print,
+            Some("Export") => LayerEvent::Export,
             other => {
                 self.warn(format!(
                     "/AS usage application has unsupported /Event {}; ignored",
@@ -1219,55 +1376,65 @@ impl OptionalContent {
                 ));
                 return;
             }
-        }
+        };
         let categories = match dict_get(&app, "Category") {
             Some(value) => name_list(value, resolve).unwrap_or_default(),
             None => Vec::new(),
         };
         for category in &categories {
-            if category != "View" {
+            if category != event.name() {
                 self.warn(format!(
-                    "/AS View application category /{category} is not evaluated \
-                     (only /View usage recommendations are applied)"
+                    "/AS {} application category /{category} is not evaluated \
+                     (only /{} usage recommendations are applied)",
+                    event.name(),
+                    event.name()
                 ));
             }
         }
-        if !categories.iter().any(|c| c == "View") {
+        if !categories.iter().any(|c| c == event.name()) {
             return;
         }
         let Some(Value::Array(members)) = dict_get(&app, "OCGs") else {
-            self.warn(
-                "/AS View application lists no /OCGs; no groups automatically managed".into(),
-            );
+            self.warn(format!(
+                "/AS {} application lists no /OCGs; no groups automatically managed",
+                event.name()
+            ));
             return;
+        };
+        let (usage_key, state_key) = event.usage_keys();
+        let target = match event {
+            LayerEvent::View => view_state,
+            LayerEvent::Print => print_state,
+            LayerEvent::Export => export_state,
         };
         for member in members {
             let Value::Ref(num) = member else { continue };
             let Some((_, group)) = group_dicts.iter().find(|(n, _)| n == num) else {
                 self.warn(format!(
-                    "/AS View application lists unregistered group {num} 0 R"
+                    "/AS {} application lists unregistered group {num} 0 R",
+                    event.name()
                 ));
                 continue;
             };
-            let view_state = dict_get(group, "Usage")
+            let state = dict_get(group, "Usage")
                 .and_then(|usage| self.resolve_dict(usage, resolve))
                 .and_then(|usage| {
-                    dict_get(&usage, "View").and_then(|view| self.resolve_dict(view, resolve))
+                    dict_get(&usage, usage_key).and_then(|u| self.resolve_dict(u, resolve))
                 })
-                .and_then(|view| {
-                    dict_get(&view, "ViewState")
+                .and_then(|u| {
+                    dict_get(&u, state_key)
                         .and_then(Value::as_name)
                         .map(str::to_string)
                 });
-            match view_state.as_deref() {
+            match state.as_deref() {
                 Some("ON") => {
-                    on_state.insert(*num, true);
+                    target.insert(*num, true);
                 }
                 Some("OFF") => {
-                    on_state.insert(*num, false);
+                    target.insert(*num, false);
                 }
                 Some(other) => self.warn(format!(
-                    "group {num} 0 R /Usage /View /ViewState /{other} is not ON/OFF; ignored"
+                    "group {num} 0 R /Usage /{usage_key} /{state_key} /{other} is not ON/OFF; ignored"
                 )),
                 None => {}
             }
@@ -1790,7 +1957,9 @@ mod tests {
         assert_eq!(visible, [false, true, false]);
         let warnings = oc.warnings();
         assert!(warnings.iter().any(|w| w.contains("/Zoom")), "{warnings:?}");
-        assert!(warnings.iter().any(|w| w.contains("Print")), "{warnings:?}");
+        // Print applications are applied on the print path
+        // now, not warned about on screen.
+        assert!(!warnings.iter().any(|w| w.contains("Print")), "{warnings:?}");
         assert!(
             warnings.iter().any(|w| w.contains("radio-button")),
             "{warnings:?}"
@@ -1919,6 +2088,32 @@ mod tests {
             oc.warnings()
         );
     }
+    #[test]
+    fn duplicate_config_names_disambiguate_by_creator_then_position() {
+        let objects = [(6, "<< /Type /OCG /Name (Base) >>")];
+        let catalog = "<< /OCProperties << /OCGs [6 0 R]                        /D << /Name (Proof) /Creator (Acme) >>                        /Configs [<< /Name (Proof) /Creator (Acme) >>                                  << /Name (proof) >>                                  << /Name (Solo) /Creator (Acme) >>] >> >>";
+        let oc = model(&objects, catalog);
+        let displays: Vec<String> = oc
+            .configurations()
+            .iter()
+            .map(|c| c.display_name.clone())
+            .collect();
+        // Same name+creator still collides -> positional;
+        // creator-less duplicate -> positional; unique name
+        // is shown bare.
+        assert_eq!(
+            displays,
+            [
+                "Proof \u{2014} Acme",
+                "Proof \u{2014} Acme (2)",
+                "proof (3)",
+                "Solo"
+            ]
+        );
+        assert_eq!(oc.configurations()[0].creator.as_deref(), Some("Acme"));
+        assert_eq!(oc.configurations()[2].creator, None);
+    }
+
     #[test]
     fn alternate_configs_apply_switch_and_reset() {
         let objects = [

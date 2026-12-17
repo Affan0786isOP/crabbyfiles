@@ -706,7 +706,14 @@ fn stream(content: &str) -> String {
 /// becomes toggleable, its own `/Order`) and "Review only"
 /// (`/BaseState /Unchanged`, Draft ON, a View `/AS`
 /// application turning Base artwork OFF through its
-/// `/Usage` recommendation, no `/Locked`).
+/// `/Usage` recommendation, no `/Locked`). The default
+/// configuration also carries Print/Export `/AS`
+/// applications: Annotations neither print nor export,
+/// Print marks print, and the Draft watermark exports
+/// even though it is hidden on screen. A second
+/// "Print proof" configuration from another `/Creator`
+/// exercises duplicate-name disambiguation in the
+/// selector.
 /// Each layer draws its own labelled text through
 /// `/OC /name BDC ... EMC` marked content, so extraction,
 /// rendering and the Layers panel toggles can be checked
@@ -751,7 +758,7 @@ pub fn layered_sample_pdf() -> Vec<u8> {
         "EMC\n",
     );
     let objects: Vec<String> = vec![
-        "<< /Type /Catalog /Pages 2 0 R /OCProperties <<          /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R]          /D << /Name (Working view) /BaseState /ON /OFF [8 0 R 10 0 R]          /Locked [9 0 R]          /Order [[(Artwork) 6 0 R [(Review) 7 0 R 8 0 R]] 9 0 R] >>          /Configs [<< /Name (Print proof) /BaseState /OFF          /ON [6 0 R 9 0 R 10 0 R] /Locked [9 0 R]          /Intent [/View /Design]          /Order [[(Proof) 10 0 R 6 0 R] 9 0 R 7 0 R 8 0 R] >>          << /Name (Review only) /BaseState /Unchanged /ON [6 0 R 8 0 R]          /AS [<< /Event /View /Category [/View] /OCGs [6 0 R] >>]          /Order [7 0 R 8 0 R 6 0 R 9 0 R] >>] >> >>"
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties <<          /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R]          /D << /Name (Working view) /Creator (Crabby suite) /BaseState /ON /OFF [8 0 R 10 0 R]          /Locked [9 0 R]          /AS [<< /Event /Print /Category [/Print] /OCGs [7 0 R 10 0 R] >>          << /Event /Export /Category [/Export] /OCGs [8 0 R 7 0 R] >>]          /Order [[(Artwork) 6 0 R [(Review) 7 0 R 8 0 R]] 9 0 R] >>          /Configs [<< /Name (Print proof) /Creator (Crabby suite) /BaseState /OFF          /ON [6 0 R 9 0 R 10 0 R] /Locked [9 0 R]          /Intent [/View /Design]          /Order [[(Proof) 10 0 R 6 0 R] 9 0 R 7 0 R 8 0 R] >>          << /Name (Review only) /Creator (Crabby suite) /BaseState /Unchanged /ON [6 0 R 8 0 R]          /AS [<< /Event /View /Category [/View] /OCGs [6 0 R] >>]          /Order [7 0 R 8 0 R 6 0 R 9 0 R] >>          << /Name (Print proof) /Creator (Acme CAD) /BaseState /ON          /OFF [7 0 R] /Locked [9 0 R] >>] >> >>"
             .into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]          /Resources << /Font << /F1 5 0 R >> /Properties <<          /OCBase 6 0 R /OCNotes 7 0 R /OCDraft 8 0 R          /OCFrame 9 0 R /OCMarks 10 0 R >> >> /Contents 4 0 R >>"
@@ -759,10 +766,10 @@ pub fn layered_sample_pdf() -> Vec<u8> {
         stream(content),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
         "<< /Type /OCG /Name (Base artwork)          /Usage << /View << /ViewState /OFF >> >> >>".into(),
-        "<< /Type /OCG /Name (Annotations) >>".into(),
-        "<< /Type /OCG /Name (Draft watermark) >>".into(),
+        "<< /Type /OCG /Name (Annotations)          /Usage << /Print << /PrintState /OFF >>          /Export << /ExportState /OFF >> >> >>".into(),
+        "<< /Type /OCG /Name (Draft watermark)          /Usage << /Export << /ExportState /ON >> >> >>".into(),
         "<< /Type /OCG /Name (Locked frame) >>".into(),
-        "<< /Type /OCG /Name (Print marks) /Intent /Design >>".into(),
+        "<< /Type /OCG /Name (Print marks) /Intent /Design          /Usage << /Print << /PrintState /ON >> >> >>".into(),
         "<< /Title (Layered Crabby PDF) /Author (Crabby suite) >>".into(),
     ];
     let mut pdf = String::from("%PDF-1.5\n");

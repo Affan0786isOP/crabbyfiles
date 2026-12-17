@@ -223,6 +223,27 @@ impl Document {
             .map_err(|e| format!("{e:?}"))
     }
 
+    /// Render a page as it would print: the selected
+    /// configuration with Print-event `/AS` applications
+    /// applied (session view toggles do not carry into
+    /// print). The viewing render state is restored
+    /// afterwards, even on error.
+    pub fn render_page_for_print(&mut self, index: usize, scale: f32) -> Result<Image, String> {
+        use crate::optional_content::LayerEvent;
+        let oc = &self.scan.optional_content;
+        if !oc.is_present() || !oc.event_changes_states(LayerEvent::Print) {
+            return self.render_page(index, scale);
+        }
+        let states = oc.event_states(LayerEvent::Print);
+        let intents = oc.configuration_intents().to_vec();
+        self.inner
+            .set_optional_content_session_config(Some(&states), &intents);
+        self.inner.clear_optional_content_overrides();
+        let rendered = self.render_page(index, scale);
+        self.apply_layer_state();
+        rendered
+    }
+
     pub fn outline(&self) -> &[OutlineItem] {
         &self.scan.outline
     }
@@ -414,19 +435,52 @@ impl Document {
     }
 
     /// Plain-text export of the extracted page text in
-    /// reading order ([`Document::page_layout_text`]), with page
-    /// markers. Pages with no extractable text are marked as
-    /// such instead of silently blank, so the export never
-    /// pretends to be complete when it is not.
+    /// reading order, with page markers. Export-event
+    /// `/AS` applications are applied (a group the document
+    /// marks `/ExportState /ON` exports even when hidden
+    /// on screen, and vice versa; session view toggles do
+    /// not carry into export). Pages with no extractable
+    /// text are marked as such instead of silently blank,
+    /// so the export never pretends to be complete when it
+    /// is not.
     pub fn export_text(&self) -> String {
+        use crate::optional_content::LayerEvent;
+        // Re-extract under the Export event when it changes
+        // any state; otherwise the viewing scan already is
+        // the export scan.
+        let export_scan;
+        let (texts, runs): (&[String], &[Vec<crate::extract::TextRun>]) =
+            if self.scan.optional_content.is_present()
+                && self
+                    .scan
+                    .optional_content
+                    .event_changes_states(LayerEvent::Export)
+            {
+                match &self.layer_bytes {
+                    Some(bytes) => {
+                        let model = self
+                            .scan
+                            .optional_content
+                            .with_event_applied(LayerEvent::Export);
+                        export_scan = scan::scan_with_model(bytes, model);
+                        (&export_scan.page_texts, &export_scan.page_runs)
+                    }
+                    None => (&self.scan.page_texts, &self.scan.page_runs),
+                }
+            } else {
+                (&self.scan.page_texts, &self.scan.page_runs)
+            };
         let mut out = String::new();
         out.push_str(&self.title);
         out.push_str("\n");
         if let Some(author) = &self.author {
             out.push_str(&format!("by {author}\n"));
         }
-        for i in 0..self.scan.page_texts.len() {
-            let text = self.page_layout_text(i);
+        for i in 0..texts.len() {
+            let text = match runs.get(i) {
+                Some(runs) if !runs.is_empty() => crate::extract::layout_text(runs),
+                _ => texts.get(i).cloned().unwrap_or_default(),
+            };
             out.push_str(&format!(
                 "\n----- Page {} of {} -----\n",
                 i + 1,
@@ -1026,7 +1080,10 @@ mod tests {
         assert!(text.contains("Locked frame"), "{text:?}");
         assert!(text.contains("Print marks"), "{text:?}");
         assert!(!text.contains("Draft layer secret"), "{text:?}");
-        assert!(!doc.export_text().contains("Draft layer secret"));
+        // Export /AS: draft exports despite being hidden on
+        // screen; annotations do not export.
+        assert!(doc.export_text().contains("Draft layer secret"));
+        assert!(!doc.export_text().contains("Annotation layer"));
         let before = doc.render_page(0, 1.0).unwrap();
 
         // Locked and intent-exempt layers refuse toggles.
@@ -1068,9 +1125,22 @@ mod tests {
             [
                 ("Working view", true),
                 ("Print proof", false),
-                ("Review only", false)
+                ("Review only", false),
+                ("Print proof", false)
             ]
         );
+        // Duplicate names disambiguate by /Creator.
+        let displays: Vec<&str> = configs.iter().map(|c| c.display_name.as_str()).collect();
+        assert_eq!(
+            displays,
+            [
+                "Working view",
+                "Print proof \u{2014} Crabby suite",
+                "Review only",
+                "Print proof \u{2014} Acme CAD"
+            ]
+        );
+        assert_eq!(configs[3].creator.as_deref(), Some("Acme CAD"));
         let default_render = doc.render_page(0, 1.0).unwrap();
         assert!(!doc.select_layer_configuration(0), "already in effect");
         assert!(!doc.select_layer_configuration(99), "out of range");
@@ -1117,6 +1187,60 @@ mod tests {
         let reset_render = doc.render_page(0, 1.0).unwrap();
         assert_eq!(default_render.pixels, reset_render.pixels);
         assert!(!doc.reset_layers(), "nothing left to reset");
+    }
+
+    #[test]
+    fn layered_sample_print_export_as_events() {
+        use crate::optional_content::LayerEvent;
+        let mut doc = Document::open_bytes(&crate::sample::layered_sample_pdf()).unwrap();
+        let oc = doc.optional_content();
+        let state = |event: LayerEvent, name: &str| {
+            let object = oc.groups().iter().find(|g| g.name == name).unwrap().object;
+            oc.event_states(event)
+                .into_iter()
+                .find(|(o, _)| *o == object)
+                .unwrap()
+                .1
+        };
+        // Print: annotations off, marks on; draft stays off.
+        assert!(!state(LayerEvent::Print, "Annotations"));
+        assert!(state(LayerEvent::Print, "Print marks"));
+        assert!(!state(LayerEvent::Print, "Draft watermark"));
+        // Export: draft on, annotations off.
+        assert!(state(LayerEvent::Export, "Draft watermark"));
+        assert!(!state(LayerEvent::Export, "Annotations"));
+        assert!(oc.event_changes_states(LayerEvent::Print));
+        assert!(oc.event_changes_states(LayerEvent::Export));
+        assert!(!oc.event_changes_states(LayerEvent::View));
+        // No warnings about Print/Export applications now.
+        assert!(
+            !oc.warnings().iter().any(|w| w.contains("not applied")),
+            "{:?}",
+            oc.warnings()
+        );
+        // Print render differs from screen render, and the
+        // viewing state is restored afterwards.
+        let screen = doc.render_page(0, 1.0).unwrap();
+        let printed = doc.render_page_for_print(0, 1.0).unwrap();
+        assert_ne!(
+            screen.pixels, printed.pixels,
+            "annotations dropped for print"
+        );
+        assert_eq!(screen.pixels, doc.render_page(0, 1.0).unwrap().pixels);
+        // Session view toggles do not carry into export:
+        // showing draft on screen does not change its
+        // export state, and annotations stay unexported.
+        let notes = doc
+            .optional_content()
+            .groups()
+            .iter()
+            .find(|g| g.name == "Annotations")
+            .unwrap()
+            .object;
+        assert!(doc.set_layer_visible(notes, false));
+        assert!(!doc.page_text(0).contains("Annotation layer"));
+        assert!(!doc.export_text().contains("Annotation layer"));
+        assert!(doc.export_text().contains("Draft layer secret"));
     }
 
     #[test]

@@ -99,7 +99,7 @@ pub use linearized::{
     SharedObjectHintTable, SharedReference,
 };
 pub use optional_content::{
-    LayerConfiguration, LayerDisplayRow, OptionalContent, OptionalContentGroup,
+    LayerConfiguration, LayerDisplayRow, LayerEvent, OptionalContent, OptionalContentGroup,
 };
 pub use outline_nav::{
     active_row, breadcrumb, group_hits_by_page, highlight_segments, next_section_page,
