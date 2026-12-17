@@ -1,6 +1,8 @@
 //! Deterministic mutation fuzzing of every parser that touches untrusted
-//! bytes: ZIP archive + inflate, preview metadata (EXIF/ID3/FLAC/PDF/text),
-//! the foundation config parser, and the library/session sidecar parsers.
+//! bytes: ZIP archive + inflate, the format-neutral archive dispatch
+//! (7z/RAR/TAR/TAR.GZ/xz/bzip2/zstd, issue #10), preview metadata
+//! (EXIF/ID3/FLAC/PDF/text), the foundation config parser, and the
+//! library/session sidecar parsers.
 //!
 //! No external fuzzer: a seeded xorshift PRNG mutates valid seed inputs
 //! (bit flips, byte sets, truncations, insertions, chunk swaps) and asserts
@@ -8,12 +10,17 @@
 //! Iterations are bounded so `cargo test` stays fast; bump `ITERATIONS`
 //! locally for a longer soak.
 
-use crabby_core::archive::{deflate, inflate, list_zip, read_zip_entry, ZipWriter};
+use crabby_core::archive::{
+    crc32, deflate, detect_format, inflate, list_archive, list_zip, read_archive_entry,
+    read_zip_entry, ZipWriter,
+};
 use crabby_core::library::{LibraryStore, Session};
 use crabby_core::preview::{
     detect_encoding, metadata_from_bytes, parse_exif, parse_flac, parse_id3v2, parse_pdf,
     preview_hex, preview_text,
 };
+use crabby_core::sevenzip::SevenZipWriter;
+use crabby_core::tar::{gzip, TarWriter};
 
 const ITERATIONS: usize = 4_000;
 
@@ -219,5 +226,194 @@ fn fuzz_config_and_sidecar_parsers_never_panic() {
         assert_eq!(LibraryStore::parse(&store.serialize()), store);
         let session = Session::parse(&text);
         assert_eq!(Session::parse(&session.serialize()), session);
+    }
+}
+
+// ---- Archive dispatch truncation/mutation coverage (issue #10) ----
+//
+// The random-mutation tests above cover ZIP + inflate. The other archive
+// formats reach the same untrusted-bytes surface through list_archive /
+// read_archive_entry, so they get exhaustive truncation prefixes plus
+// systematic single-byte mutations of valid seeds: every call must return
+// Ok or an honest Err, never panic. Entry reads are capped so a mutated
+// header claiming many entries cannot turn the test into a soak.
+
+fn hex_fixture(hex: &str) -> Vec<u8> {
+    let digits: Vec<u8> = hex.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
+    assert_eq!(digits.len() % 2, 0, "hex fixture has odd digit count");
+    digits
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).expect("hex digits are ASCII");
+            u8::from_str_radix(text, 16).expect("hex fixture digit")
+        })
+        .collect()
+}
+
+fn sevenzip_seed(compress: bool) -> Vec<u8> {
+    let mut writer = SevenZipWriter::new();
+    writer.add_dir("docs");
+    writer.add_file("docs/hello.txt", b"hello hello hello world");
+    writer.add_file("data.bin", &[7u8; 512]);
+    writer.add_file("empty", b"");
+    writer.finish(compress)
+}
+
+fn tar_seed() -> Vec<u8> {
+    let mut writer = TarWriter::new();
+    writer.add_dir("docs", 0o755, 1_700_000_000);
+    writer.add_file("docs/hello.txt", b"hello tar world", 0o644, 1_700_000_000);
+    writer.add_symlink("docs/link", "hello.txt", 1_700_000_000);
+    writer.finish()
+}
+
+/// Minimal spec-crafted RAR5 archive with one stored file, mirroring the
+/// fixture builder in `rar.rs` tests (no rar writer exists in-tree).
+fn rar5_seed() -> Vec<u8> {
+    fn vint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+    fn block(header_type: u64, fields: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        vint(&mut body, header_type);
+        vint(&mut body, if data.is_empty() { 0 } else { 0x0002 });
+        if !data.is_empty() {
+            vint(&mut body, data.len() as u64);
+        }
+        body.extend_from_slice(fields);
+        let mut size_and_body = Vec::new();
+        vint(&mut size_and_body, body.len() as u64);
+        size_and_body.extend_from_slice(&body);
+        let mut out = crc32(&size_and_body).to_le_bytes().to_vec();
+        out.extend_from_slice(&size_and_body);
+        out.extend_from_slice(data);
+        out
+    }
+    let payload = b"hello rar world";
+    let mut fields = Vec::new();
+    vint(&mut fields, 0x0002 | 0x0004); // mtime + crc32 file flags
+    vint(&mut fields, payload.len() as u64);
+    vint(&mut fields, 0o100644);
+    fields.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+    fields.extend_from_slice(&crc32(payload).to_le_bytes());
+    vint(&mut fields, 0); // compression info: stored
+    vint(&mut fields, 1); // host OS: unix
+    vint(&mut fields, "hello.txt".len() as u64);
+    fields.extend_from_slice(b"hello.txt");
+
+    let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+    out.extend_from_slice(&block(1, &[0], &[])); // main header
+    out.extend_from_slice(&block(2, &fields, payload)); // file header
+    out.extend_from_slice(&block(5, &[0], &[])); // end header
+    out
+}
+
+fn archive_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let tar = tar_seed();
+    vec![
+        ("7z-copy", sevenzip_seed(false)),
+        ("7z-deflate", sevenzip_seed(true)),
+        (
+            "7z-aes-header",
+            hex_fixture(include_str!("../src/sevenzip_fixture_aes_header.hex")),
+        ),
+        (
+            "7z-lzma2",
+            hex_fixture(include_str!("../src/sevenzip_fixture_lzma2.hex")),
+        ),
+        ("rar5-stored", rar5_seed()),
+        ("tar", tar.clone()),
+        ("tar-gz", gzip(&tar, 1_700_000_000, Some("seed.tar"))),
+        (
+            "xz-tar",
+            hex_fixture(include_str!("../src/xz_fixture_tar.hex")),
+        ),
+        (
+            "bzip2-tar",
+            hex_fixture(include_str!("../src/bzip2_fixture_tar.hex")),
+        ),
+        (
+            "zstd-tar",
+            hex_fixture(include_str!("../src/zstd_fixture_tar.hex")),
+        ),
+    ]
+}
+
+/// Exercise the format-neutral archive surface; Ok and Err are both
+/// acceptable outcomes, panicking is not.
+fn exercise_archive(data: &[u8]) {
+    let _ = detect_format(data);
+    if let Ok(entries) = list_archive(data) {
+        for index in 0..entries.len().min(8) {
+            let _ = read_archive_entry(data, index);
+        }
+    }
+}
+
+#[test]
+fn archive_seeds_are_valid() {
+    // Guard against a seed silently stopping being the format it names,
+    // which would hollow out the truncation/mutation tests below. The
+    // AES header-encrypted seed honestly refuses to list without a
+    // password, so it is only checked for detection.
+    for (name, seed) in archive_seeds() {
+        assert!(detect_format(&seed).is_some(), "{name} seed not detected");
+        if name != "7z-aes-header" {
+            let entries =
+                list_archive(&seed).unwrap_or_else(|e| panic!("{name} seed must list: {e:?}"));
+            assert!(!entries.is_empty(), "{name} seed lists no entries");
+        }
+    }
+}
+
+#[test]
+fn archive_dispatch_every_truncation_never_panics() {
+    for (name, seed) in archive_seeds() {
+        for cut in 0..seed.len() {
+            exercise_archive(&seed[..cut]);
+        }
+        // The full seed is the valid case, covered above; also make sure
+        // trailing garbage after a valid archive is handled.
+        let mut padded = seed.clone();
+        padded.extend_from_slice(&[0xFF; 64]);
+        exercise_archive(&padded);
+        let _ = name;
+    }
+}
+
+#[test]
+fn archive_dispatch_single_byte_mutations_never_panic() {
+    for (name, seed) in archive_seeds() {
+        // Every byte for small seeds; for the 10 KiB tar record, every
+        // header byte plus a stride through the payload/padding so the
+        // runtime stays bounded on a shared VM.
+        let positions: Vec<usize> = if seed.len() <= 2048 {
+            (0..seed.len()).collect()
+        } else {
+            let mut positions: Vec<usize> = (0..1024).collect();
+            positions.extend((1024..seed.len()).step_by(37));
+            positions
+        };
+        for pos in positions {
+            for replacement in [seed[pos] ^ 0xFF, 0x00, 0xFF] {
+                if replacement == seed[pos] {
+                    continue;
+                }
+                let mut mutated = seed.clone();
+                mutated[pos] = replacement;
+                exercise_archive(&mutated);
+            }
+        }
+        let _ = name;
     }
 }

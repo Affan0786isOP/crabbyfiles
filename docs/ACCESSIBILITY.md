@@ -247,6 +247,22 @@ wired into the surfaces instead of sitting beside them:
   `push_semantic` + key routing per app — the shared path
   exists and is tested, per-app adoption is the remaining
   work, and plain `push` controls are flagged by the audit.
+- **Crabby Notes** (release/notes-a11y, following the Clock
+  pattern): adopted `SuiteA11y` over a semantic hit registry
+  rebuilt each frame in Tab order — theme radios, sidebar
+  views, New Notebook, New Note, search, note cards, title,
+  Pin/Archive/Trash/Export, Add Tag, inspector tabs, body,
+  checklist boxes and open-panel controls, with
+  name/role/selected/checked state. Tab/Shift+Tab traverse
+  with a visible ring, arrows move within the roving groups
+  (selection follows focus), Enter/Space and AT
+  Action/EditableText/Selection commands activate through the
+  same `activate` path as pointer clicks, and the tree is
+  published to the AT-SPI bridge on Unix. Honest limits: the
+  body/title/search expose names (search/title include their
+  text) but no caret/selection interface, an open inspector
+  panel is not focus-trapped, and no real screen reader has
+  verified any of it.
 
 Still owed, unchanged: **no verification with a real screen
 reader** (Orca/Accerciser, Narrator, VoiceOver). Nothing here
@@ -468,3 +484,53 @@ sticky/slow/bounce keys were models without an input-path hook
 (since wired, see Input-path wiring above);
 and the top ranked gap is unchanged — no verification with
 Orca/Narrator/VoiceOver anywhere.
+
+## Update 2026-12-16 (Clock adoption, issue #9)
+
+Issue #9 is the Orca screen-reader pass (AT-SPI roles/actions).
+This slice moves one suite app from model-ready to wired, as
+far as this VM allows:
+
+- **Crabby Clock** is the first suite app to adopt
+  `SuiteA11y` end to end: every control on every tab registers
+  a name/role/state via `push_semantic` (a test fails if any
+  control is left as a plain unnamed push), Tab/Shift+Tab
+  traverse with a visible ring, arrows move within the tab
+  strip (selecting the tab) and between controls,
+  Enter/Space activates, and the palette resolves through the
+  accessibility settings (high contrast / reduced
+  transparency). Tab previously cycled app tabs; it now moves
+  focus, and tabbing onto the strip does not switch tabs.
+- **Shared chrome** registers semantics for the theme
+  switcher (radio group, checked state), the tab strip (page
+  tabs, selected state) and window controls (named buttons),
+  so every suite app gets those names/roles when it adopts
+  the wiring. Roving-group Tab stops in the focus registry
+  now land on the selected member (active tab / checked
+  radio) instead of always the first member.
+- **AT-SPI bridge in Clock**: the audited semantics tree is
+  published per redraw and the Unix AT-SPI server is spawned
+  (`CRABBY_A11Y_DISABLE=1` opts out, as in Explorer).
+  Action (activate), Focus, EditableText set-text (city
+  search, alarm label) and Selection select-child (Tabs,
+  Theme, city list, repeat days) commands route through the
+  same activation paths as keyboard input. Range/caret/
+  multi-selection commands are honestly unhandled — Clock has
+  no such controls.
+- **Evidence**: unit tests cover Tab/arrow traversal with
+  redraws between keys, activation parity, tab-strip arrow
+  selection, AT-SPI role names for the published tree, a
+  clean semantics audit on every tab, and AT command routing.
+  Screenshots: `screenshots/apps/clock/
+  clock-a11y-focus-{light,dark,glass}.png` (focus ring on the
+  stopwatch toggle after Tab traversal).
+
+Honest limits, unchanged at the top: **no real Orca or
+AT-SPI desktop session has verified any of this** — there is
+no Orca/Accerciser or desktop a11y bus proof on this VM, so
+role/state/event choices remain convention-based and
+unproven with a real screen reader. Narrator/VoiceOver are
+likewise unverified, Clock's bridge is AT-SPI-only (no UIA/
+NSAccessibility wiring in suite apps yet), and the remaining
+suite apps still need per-app `push_semantic` + key-routing
+adoption.

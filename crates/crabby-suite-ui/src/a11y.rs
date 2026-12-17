@@ -159,7 +159,8 @@ impl SuiteA11y {
             .map(|(i, (rect, id, meta))| {
                 let mut e = FocusEntry::new(WidgetId(i as u32 + 1), *rect)
                     .action_id(id.clone())
-                    .enabled(!meta.disabled);
+                    .enabled(!meta.disabled)
+                    .selected(meta.selected);
                 if let Some(key) = meta.access_key {
                     e = e.access_key(key);
                 }

@@ -10,13 +10,14 @@
 //! Honest capability notes (P1):
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
-//!   RAR5/RAR4 stored entries (compressed RAR entries list only),
-//!   including split-volume sets opened from disk: opening any
+//!   RAR5 stored/compressed and RAR4 stored entries (RAR4
+//!   compressed and solid entries list only), including
+//!   split-volume sets opened from disk: opening any
 //!   `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole
 //!   set from beside it (a missing volume errors naming the
-//!   expected file), split stored entries reassemble with CRC
-//!   verification, and compressed/encrypted split entries list
-//!   merged but stay unreadable.
+//!   expected file), split stored and RAR5-compressed entries
+//!   reassemble and decode with CRC verification, and encrypted
+//!   split entries list merged but stay unreadable.
 //! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, LZMA
 //!   coder when compressing — core's own greedy LZMA1 encoder,
 //!   Copy when that would not shrink it or at Store level; empty
@@ -1077,8 +1078,8 @@ fn rar_entry_views(
                     ", split across volumes (list only)"
                 });
             }
-            if e.method != 0 {
-                detail.push_str(", compressed entries list only");
+            if e.method != 0 && !e.is_readable() && !e.encrypted {
+                detail.push_str(", compressed entry lists only");
             }
             if let Some(target) = &e.link_target {
                 detail.push_str(&format!(", link to {target}"));
@@ -2288,6 +2289,67 @@ mod tests {
             b"header-encrypted secret file contents\n".repeat(4)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sevenzip_py7zr_interop_open_read_extract() {
+        // Third-party interop through the app model: archives
+        // written by py7zr 1.1.4 (provenance in core's
+        // sevenzip tests / docs/CORE_SUITE_GAPS.md), not the
+        // spec-built fixtures above.
+        let hello = b"py7zr-written AES-256 interop fixture for CrabbyFiles.\n".repeat(8);
+        // AES-encrypted entries, plain header.
+        let bytes = hex_fixture(include_str!(
+            "../../core/src/sevenzip_fixture_py7zr_aes.hex"
+        ));
+        let doc = ArchiveDoc::open_bytes("py7zr-aes.7z".into(), bytes).unwrap();
+        assert_eq!(doc.format, ArchiveFormat::SevenZip);
+        assert_eq!(doc.entries.len(), 3);
+        assert_eq!(doc.entries[0].method, "AES-256+LZMA2");
+        assert!(doc.has_encrypted());
+        let err = doc.read_entry(0).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = doc.read_entry_with_password(0, Some(b"wrong")).unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+        assert_eq!(
+            doc.read_entry_with_password(0, Some(b"py7zr-secret"))
+                .unwrap(),
+            hello
+        );
+        let report = doc.test_integrity_with_password(Some(b"py7zr-secret"));
+        assert!(report.is_clean(), "{:?}", report.results);
+        let dir = tempdir("7z-py7zr-aes");
+        let dest = dir.join("out");
+        let report = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, Some(b"py7zr-secret"))
+            .unwrap();
+        assert_eq!(report.written.len(), 3);
+        assert_eq!(fs::read(dest.join("hello.txt")).unwrap(), hello);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Header-encrypted ("encrypt file names"): cannot list
+        // without the password, opens and extracts with it.
+        let bytes = hex_fixture(include_str!(
+            "../../core/src/sevenzip_fixture_py7zr_aes_header.hex"
+        ));
+        let err = ArchiveDoc::open_bytes("py7zr-hdr.7z".into(), bytes.clone()).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let doc = ArchiveDoc::open_bytes_with_password(
+            "py7zr-hdr.7z".into(),
+            bytes,
+            Some(b"py7zr-header"),
+        )
+        .unwrap();
+        assert_eq!(doc.entries.len(), 3);
+        assert_eq!(doc.entries[0].name, "hello.txt");
+        assert_eq!(
+            doc.read_entry_with_password(0, Some(b"py7zr-header"))
+                .unwrap(),
+            hello
+        );
     }
 
     #[test]

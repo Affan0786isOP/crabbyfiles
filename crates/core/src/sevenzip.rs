@@ -1015,7 +1015,26 @@ fn parse_header_bytes(
                         "wrong password or corrupt encrypted 7z header",
                     )?);
                 }
-                return parse_header_bytes(archive, &decoded, depth + 1, password);
+                // An AES header folder with no digest (py7zr
+                // writes one) decrypts "successfully" under a
+                // wrong password and only fails when the garbage
+                // header is parsed; that failure is the same
+                // wrong-password-or-corrupt, not a bare parse
+                // error. Unsupported/limit errors pass through.
+                let encrypted = info.folders.iter().any(|f| f.has_aes());
+                return parse_header_bytes(archive, &decoded, depth + 1, password).map_err(|e| {
+                    if encrypted
+                        && password.is_some()
+                        && matches!(
+                            e,
+                            ArchiveError::Invalid(_) | ArchiveError::CrcMismatch { .. }
+                        )
+                    {
+                        ArchiveError::Invalid("wrong password or corrupt encrypted 7z header")
+                    } else {
+                        e
+                    }
+                });
             }
             _ => return Err(ArchiveError::Invalid("7z header id")),
         }
@@ -2487,6 +2506,141 @@ mod tests {
         assert_eq!(mtime_of(&dir.join("a/b/odd.txt")), 1_709_251_199);
         assert_eq!(mtime_of(&dir.join("a/old.txt")), -301_233_599);
         assert!(mtime_of(&dir.join("unknown.txt")) > 1_700_000_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Third-party interop fixtures, written by py7zr 1.1.4
+    // (Python 3.12) — a real third-party 7z writer, unlike the
+    // spec-built AES fixtures above. Generation, with source
+    // files hello.txt / dir/data.bin / empty.txt (contents
+    // asserted below, mtimes fixed at Unix 1700000000):
+    //   plain:  SevenZipFile(out, "w",
+    //             filters=[{"id": FILTER_LZMA, "preset": 6}])
+    //           (py7zr's default filter chain adds BCJ, which
+    //           this reader honestly refuses, so the plain
+    //           fixture pins the LZMA coder explicitly)
+    //   aes:    SevenZipFile(out, "w", password="py7zr-secret")
+    //           -> solid LZMA2+AES-256 folder, plain header
+    //   header: SevenZipFile(out, "w", password="py7zr-header",
+    //             header_encryption=True)
+    //           -> solid LZMA2+AES-256 folder, AES-encrypted
+    //              header ("encrypt file names")
+    // Salt/IV are py7zr's random per-archive values, pinned as
+    // generated; the passwords are test-only, as above. This
+    // proves py7zr-written archives read here; a real 7-Zip
+    // binary archive is still not directly tested (no 7-Zip
+    // binary on the build VM).
+
+    fn py7zr_fixture_contents() -> (Vec<u8>, Vec<u8>) {
+        (
+            b"py7zr-written AES-256 interop fixture for CrabbyFiles.\n".repeat(8),
+            (0..256).map(|i| i as u8).collect::<Vec<_>>().repeat(2),
+        )
+    }
+
+    #[test]
+    fn py7zr_plain_lzma_fixture() {
+        let data = fixture(include_str!("sevenzip_fixture_py7zr_lzma.hex"));
+        let entries = list_7z(&data).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["hello.txt", "dir/data.bin", "empty.txt"]);
+        assert!(entries.iter().all(|e| !e.encrypted));
+        assert_eq!(entries[0].method, "LZMA");
+        let (hello, bin) = py7zr_fixture_contents();
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 0, None).unwrap(),
+            hello
+        );
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 1, None).unwrap(),
+            bin
+        );
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 2, None).unwrap(),
+            b""
+        );
+    }
+
+    #[test]
+    fn py7zr_aes_fixture() {
+        // py7zr-written solid LZMA2+AES-256, plain header: the
+        // entries list without a password and decrypt with it.
+        let data = fixture(include_str!("sevenzip_fixture_py7zr_aes.hex"));
+        let entries = list_7z(&data).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["hello.txt", "dir/data.bin", "empty.txt"]);
+        assert!(entries[0].encrypted && entries[0].solid);
+        assert_eq!(entries[0].method, "AES-256+LZMA2");
+        // No password: refused as password-required, not garbage.
+        let err = read_7z_entry(&data, &entries[0]).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        // Wrong password: honest wrong-password-or-corrupt.
+        let err = read_7z_entry_with_password(&data, &entries[0], Some(b"wrong")).unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+        let (hello, bin) = py7zr_fixture_contents();
+        let password = b"py7zr-secret";
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 0, Some(password)).unwrap(),
+            hello
+        );
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 1, Some(password)).unwrap(),
+            bin
+        );
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 2, Some(password)).unwrap(),
+            b""
+        );
+        // Extract without a password aborts before creating dest.
+        let dir = tempdir("py7zr-aes");
+        let dest = dir.join("out");
+        assert!(extract_7z(&data, &dest).is_err());
+        assert!(!dest.exists());
+        let written = extract_7z_with_password(&data, &dest, Some(password)).unwrap();
+        assert_eq!(written.len(), 3);
+        assert_eq!(fs::read(dest.join("hello.txt")).unwrap(), hello);
+        assert_eq!(fs::read(dest.join("dir/data.bin")).unwrap(), bin);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn py7zr_aes_header_fixture() {
+        // py7zr-written header-encrypted archive ("encrypt file
+        // names"): cannot list without the password, lists and
+        // decrypts with it.
+        let data = fixture(include_str!("sevenzip_fixture_py7zr_aes_header.hex"));
+        let err = list_7z(&data).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = list_7z_with_password(&data, Some(b"wrong")).unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+        let password = b"py7zr-header";
+        let entries = list_7z_with_password(&data, Some(password)).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["hello.txt", "dir/data.bin", "empty.txt"]);
+        assert!(entries[0].encrypted);
+        assert_eq!(entries[0].method, "AES-256+LZMA2");
+        let (hello, bin) = py7zr_fixture_contents();
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 0, Some(password)).unwrap(),
+            hello
+        );
+        assert_eq!(
+            read_7z_entry_index_with_password(&data, 1, Some(password)).unwrap(),
+            bin
+        );
+        let dir = tempdir("py7zr-aes-header");
+        let dest = dir.join("out");
+        assert!(extract_7z(&data, &dest).is_err());
+        assert!(!dest.exists());
+        let written = extract_7z_with_password(&data, &dest, Some(password)).unwrap();
+        assert_eq!(written.len(), 3);
+        assert_eq!(fs::read(dest.join("dir/data.bin")).unwrap(), bin);
         let _ = fs::remove_dir_all(&dir);
     }
 }

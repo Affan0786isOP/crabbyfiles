@@ -4,16 +4,21 @@
 Catalogs are Rust tables, not data files:
   crates/app/src/i18n.rs          STRINGS  + PLURALS
   crates/app/src/i18n_dialogs.rs  *_STRINGS tables
-Each row is `("key", [en, es, fr, de, ru, ja, ar])` (order = LANGUAGES
-in i18n.rs). This script goes beyond the in-tree `catalog_completeness`
-test (non-empty cells, placeholder *sets*, duplicate keys) by checking:
+  crates/app/src/i18n_extra.rs    EXTRA_STRINGS + EXTRA_PLURALS
+Each full row is `("key", [en, es, fr, de, ru, ja, ar])` (order =
+FULL_LANGUAGES in i18n.rs); each partial row is
+`("key", [hi, pt, zh, ko, it])` (order = EXTRA_LANGUAGES) and must
+name a key that exists in the full tables. This script goes beyond
+the in-tree `catalog_completeness` test (non-empty cells, placeholder
+*sets*, duplicate keys) by checking:
 
   errors (exit 1)
-    - duplicate keys, rows with != 7 cells, empty cells
+    - duplicate keys, rows with != 7 (full) / != 5 (partial) cells,
+      empty cells, partial keys missing from the full catalog
     - placeholder *multiset* mismatch vs English (a dropped second
       {name} passes a set check but renders wrong), malformed braces
       (unmatched, `{}`, `{0}`, `{ name }`)
-    - plural forms: every category reachable via
+    - plural forms (full and partial): every category reachable via
       foundation::i18n::plural_category must be present per language,
       no unreachable/duplicate categories, {count} present except in
       Arabic zero/one/two (where the numeral is spelled by the form)
@@ -23,7 +28,7 @@ test (non-empty cells, placeholder *sets*, duplicate keys) by checking:
   warnings (exit 0; --strict makes them errors)
     - cell identical to English (possible untranslated string;
       proper nouns / shortcuts legitimately match)
-    - ru/ja/ar cell with no Cyrillic/kana-kanji/Arabic script at all
+    - ru/ja/ar/hi/zh/ko cell with none of that language's script
     - catalog key never referenced anywhere else in crates/app/src
       (string-literal scan, so key tables for dynamic t(key) count)
     - leading/trailing whitespace or newline-count drift vs English
@@ -42,8 +47,10 @@ CATALOG_FILES = [
     ROOT / "crates/app/src/i18n.rs",
     ROOT / "crates/app/src/i18n_dialogs.rs",
 ]
+EXTRA_FILE = ROOT / "crates/app/src/i18n_extra.rs"
 APP_SRC = ROOT / "crates/app/src"
 LANGS = ["en", "es", "fr", "de", "ru", "ja", "ar"]
+EXTRA_LANGS = ["hi", "pt", "zh", "ko", "it"]
 
 # Categories foundation::i18n::plural_category can actually return per
 # shipped language. (CLDR also gives fr a "many" for exact millions;
@@ -57,6 +64,13 @@ REACHABLE = {
     "ru": {"one", "few", "many", "other"},
     "ja": {"other"},
     "ar": {"zero", "one", "two", "few", "many", "other"},
+    # Partial catalogs (foundation rules: hi/pt 0-and-1 are "one",
+    # zh/ko no-plural, it one + exact-millions many).
+    "hi": {"one", "other"},
+    "pt": {"one", "other"},
+    "zh": {"other"},
+    "ko": {"other"},
+    "it": {"one", "many", "other"},
 }
 
 STRING_RE = re.compile(r'"((?:\\.|[^"\\])*)"', re.S)
@@ -133,6 +147,30 @@ def parse_plurals(text):
         yield key, per_lang
 
 
+def parse_extra_plurals(text):
+    """Yield (key, [[(category, template), ...] per language]) from
+    EXTRA_PLURALS in i18n_extra.rs. Same shape as PLURALS except each
+    language group is one `&[(foundation::i18n::PluralCategory::X,
+    "..."), ...]` line and there are 5 languages, not 7."""
+    m = re.search(r"const EXTRA_PLURALS.*?\n\];", text, re.S)
+    if not m:
+        return
+    body = m.group(0)
+    chunks = re.split(r'\n    \("([a-z][a-z0-9_.]*)",', body)
+    for key, rest in zip(chunks[1::2], chunks[2::2]):
+        per_lang = []
+        for group in re.split(r"\n        &\[", rest)[1:]:
+            forms = [
+                (cat.lower(), unescape(tpl))
+                for cat, tpl in re.findall(
+                    r'PluralCategory::(\w+),\s*"((?:\\.|[^"\\])*)"', group
+                )
+            ]
+            if forms:
+                per_lang.append(forms)
+        yield key, per_lang
+
+
 def placeholders(template):
     """(Counter of names, list of malformed-brace problems)."""
     problems = []
@@ -153,6 +191,9 @@ def script_of(lang, cell):
         "ru": [(0x0400, 0x04FF)],
         "ja": [(0x3040, 0x30FF), (0x4E00, 0x9FFF), (0xFF66, 0xFF9D)],
         "ar": [(0x0600, 0x06FF), (0x0750, 0x077F), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)],
+        "hi": [(0x0900, 0x097F)],
+        "zh": [(0x4E00, 0x9FFF)],
+        "ko": [(0xAC00, 0xD7A3), (0x1100, 0x11FF)],
     }.get(lang)
     if ranges is None:
         return True
@@ -210,6 +251,49 @@ def main():
             if cell.count("\n") != cells[0].count("\n"):
                 warnings.append(f"{key} [{lang}]: newline count drift vs en")
 
+    # ---- partial catalogs (i18n_extra.rs) ----
+    extra_rows = {}
+    extra_text = EXTRA_FILE.read_text(encoding="utf-8")
+    for key, cells in parse_catalog_rows(extra_text):
+        if key in extra_rows:
+            errors.append(f"duplicate extra key {key} ({EXTRA_FILE.name})")
+        extra_rows[key] = cells
+    for key, cells in sorted(extra_rows.items()):
+        if len(cells) != len(EXTRA_LANGS):
+            errors.append(
+                f"extra {key}: {len(cells)} cells, expected {len(EXTRA_LANGS)}"
+            )
+            continue
+        if key not in rows:
+            errors.append(f"extra {key}: not in full catalog (orphan translation)")
+            continue
+        en = rows[key][0]
+        en_ph, _ = placeholders(en)
+        for lang, cell in zip(EXTRA_LANGS, cells):
+            if not cell.strip():
+                errors.append(f"extra {key} [{lang}]: empty cell")
+                continue
+            ph, problems = placeholders(cell)
+            if key in LITERAL_PLACEHOLDER_KEYS:
+                problems = []
+            for p in problems:
+                errors.append(f"extra {key} [{lang}]: {p}")
+            if ph != en_ph:
+                errors.append(
+                    f"extra {key} [{lang}]: placeholders {dict(ph)} != en {dict(en_ph)}"
+                )
+            if cell == en:
+                identical[lang].append(key)
+            if lang in ("hi", "zh", "ko") and not script_of(lang, cell):
+                warnings.append(f"extra {key} [{lang}]: no {lang} script: {cell!r}")
+            if (cell[:1].isspace(), cell[-1:].isspace()) != (
+                en[:1].isspace(),
+                en[-1:].isspace(),
+            ):
+                warnings.append(f"extra {key} [{lang}]: edge-whitespace drift vs en")
+            if cell.count("\n") != en.count("\n"):
+                warnings.append(f"extra {key} [{lang}]: newline count drift vs en")
+
     # ---- plurals ----
     plural_keys = {}
     text = CATALOG_FILES[0].read_text(encoding="utf-8")
@@ -244,6 +328,51 @@ def main():
                     errors.append(f"plural {key}.{cat} [{lang}]: missing {{count}}")
                 if not tpl.strip():
                     errors.append(f"plural {key}.{cat} [{lang}]: empty")
+
+    # ---- partial plurals (EXTRA_PLURALS) ----
+    extra_plural_keys = {}
+    for key, per_lang in parse_extra_plurals(extra_text):
+        if key in extra_plural_keys:
+            errors.append(f"duplicate extra plural key {key}")
+        extra_plural_keys[key] = per_lang
+        if key not in plural_keys:
+            errors.append(f"extra plural {key}: not a plural key in full catalog")
+        if len(per_lang) != len(EXTRA_LANGS):
+            errors.append(
+                f"extra plural {key}: {len(per_lang)} languages, "
+                f"expected {len(EXTRA_LANGS)}"
+            )
+            continue
+        for lang, forms in zip(EXTRA_LANGS, per_lang):
+            cats = [c for c, _ in forms]
+            if len(cats) != len(set(cats)):
+                errors.append(
+                    f"extra plural {key} [{lang}]: duplicate categories {cats}"
+                )
+            missing = REACHABLE[lang] - set(cats)
+            extra_cats = set(cats) - REACHABLE[lang]
+            if missing:
+                errors.append(
+                    f"extra plural {key} [{lang}]: missing reachable {sorted(missing)}"
+                )
+            if extra_cats:
+                errors.append(
+                    f"extra plural {key} [{lang}]: unreachable categories "
+                    f"{sorted(extra_cats)}"
+                )
+            for cat, tpl in forms:
+                ph, problems = placeholders(tpl)
+                for p in problems:
+                    errors.append(f"extra plural {key}.{cat} [{lang}]: {p}")
+                if set(ph) - {"count"}:
+                    errors.append(
+                        f"extra plural {key}.{cat} [{lang}]: "
+                        f"non-count placeholders {dict(ph)}"
+                    )
+                if "count" not in ph:
+                    errors.append(f"extra plural {key}.{cat} [{lang}]: missing {{count}}")
+                if not tpl.strip():
+                    errors.append(f"extra plural {key}.{cat} [{lang}]: empty")
 
     # ---- call sites + references ----
     referenced = set()
@@ -347,8 +476,18 @@ def main():
             f"  {lang}: {filled}/{len(rows)} cells filled"
             + (f", {same} identical to en" if lang != "en" else "")
         )
+    print(
+        f"partial catalog keys: {len(extra_rows)}  "
+        f"partial plural keys: {len(extra_plural_keys)}"
+    )
+    for i, lang in enumerate(EXTRA_LANGS):
+        filled = sum(1 for c in extra_rows.values() if len(c) == 5 and c[i].strip())
+        print(
+            f"  {lang} (partial): {filled}/{len(extra_rows)} cells filled, "
+            f"{len(identical[lang])} identical to en"
+        )
     if verbose:
-        for lang in LANGS[1:]:
+        for lang in LANGS[1:] + EXTRA_LANGS:
             if identical[lang]:
                 print(f"identical-to-en [{lang}]: {', '.join(identical[lang])}")
         if unused:

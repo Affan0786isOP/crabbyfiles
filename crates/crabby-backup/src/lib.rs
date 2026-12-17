@@ -2023,7 +2023,10 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
 /// directory by construction).
 fn restore_job_dir(plan: &RestorePlan) -> Option<PathBuf> {
     let snapshots_dir = plan.snapshot_dir.parent()?;
-    let in_job_layout = snapshots_dir.file_name().map(|n| n == "snapshots").unwrap_or(false);
+    let in_job_layout = snapshots_dir
+        .file_name()
+        .map(|n| n == "snapshots")
+        .unwrap_or(false);
     let chunked = plan.actions.iter().any(|a| !a.chunks.is_empty());
     if in_job_layout || chunked {
         snapshots_dir.parent().map(|p| p.to_path_buf())
@@ -2604,10 +2607,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     })?);
             }
             "--lock-break-plan" => {
-                a.lock_break_plan = Some(
-                    it.next()
-                        .ok_or_else(|| BackupError::Invalid("--lock-break-plan needs a job id".into()))?,
-                );
+                a.lock_break_plan = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--lock-break-plan needs a job id".into())
+                })?);
             }
             "--lock-break-execute" => {
                 a.lock_break_execute = Some(it.next().ok_or_else(|| {
@@ -3810,12 +3812,7 @@ mod empty_dir_tests {
 
     #[test]
     fn lock_break_args_parse() {
-        let a = parse_args(
-            ["--lock-break-plan", "docs"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
+        let a = parse_args(["--lock-break-plan", "docs"].into_iter().map(String::from)).unwrap();
         assert_eq!(a.lock_break_plan.as_deref(), Some("docs"));
         let a = parse_args(
             ["--lock-break-execute", "docs:abc123"]

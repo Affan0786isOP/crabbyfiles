@@ -368,6 +368,108 @@ mod tests {
     }
 
     #[test]
+    fn opens_libreoffice_producer_fixture_end_to_end() {
+        // Independent producer corpus: LibreOffice 24.2.7.2
+        // Writer (PDF 1.7, tagged, subset TrueType fonts with
+        // ToUnicode, outline, link annotation, structure tree).
+        // Generated from an ODT with a title/author, H1/H2/H3
+        // headings, a 3-column table, a hyperlink, Unicode text
+        // and a page break, via:
+        //   soffice --headless --convert-to pdf:"writer_pdf_Export" producer.odt
+        // Cross-checked with poppler 24.02 (pdfinfo/pdftotext):
+        // Title "CrabbyFiles Producer Corpus", Author
+        // "CrabbyFiles QA", Producer "LibreOffice 24.2", 2 pages,
+        // A4, tagged. Unlike the synthetic samples, metadata and
+        // outline titles are UTF-16BE hex strings and the text is
+        // drawn with subset-font glyph ids.
+        let bytes = include_bytes!("../tests/fixtures/libreoffice-producer.pdf");
+        assert!(
+            String::from_utf8_lossy(bytes).contains("/Producer"),
+            "producer fixture keeps its producer metadata"
+        );
+        let doc = Document::open_bytes(bytes).unwrap();
+        assert_eq!(doc.title, "CrabbyFiles Producer Corpus");
+        assert_eq!(doc.author.as_deref(), Some("CrabbyFiles QA"));
+        assert_eq!(doc.page_count(), 2);
+        let (w, h) = doc.page_size(0).expect("A4 page size");
+        assert!(
+            (w - 595.3).abs() < 1.0 && (h - 841.9).abs() < 1.0,
+            "{w}x{h}"
+        );
+        assert!(doc.scan_complete(), "{:?}", doc.scan_error());
+        assert_eq!(doc.scan_error(), None);
+        assert_eq!(doc.searchable_pages(), 2);
+        assert!(doc.encryption.is_none());
+
+        // Outline from the producer's headings, destinations
+        // resolving to the right pages.
+        let mut flat = Vec::new();
+        OutlineItem::flatten(doc.outline(), &mut flat);
+        let titles: Vec<&str> = flat.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "CrabbyFiles Producer Corpus",
+                "Archive Results",
+                "Second Page Notes",
+                "Detail Heading"
+            ]
+        );
+        assert_eq!(flat[0].page, Some(0));
+        assert_eq!(flat[2].page, Some(1));
+        assert_eq!(flat[3].page, Some(1));
+
+        // Per-page text, matching pdftotext: body, table cells,
+        // link text and Unicode on page 1; page-2 content only
+        // on page 2.
+        let page1 = doc.page_text(0);
+        for needle in [
+            "CrabbyFiles Producer Corpus",
+            "Archive Results",
+            "Format",
+            "Entries",
+            "Status",
+            "ZIP",
+            "Verified",
+            "Stored only",
+            "crabbyfiles.com",
+            "café",
+            "€42",
+        ] {
+            assert!(
+                page1.contains(needle),
+                "page 1 missing {needle:?}: {page1:?}"
+            );
+        }
+        assert!(!page1.contains("Second Page Notes"), "{page1:?}");
+        let page2 = doc.page_text(1);
+        for needle in [
+            "Second Page Notes",
+            "quick brown fox",
+            "Detail Heading",
+            "Sphinx of black quartz",
+        ] {
+            assert!(
+                page2.contains(needle),
+                "page 2 missing {needle:?}: {page2:?}"
+            );
+        }
+
+        // Both pages render non-blank through the render layer.
+        for index in 0..2 {
+            let img = doc.render_page(index, 0.5).unwrap();
+            assert!(img.width > 200 && img.height > 200);
+            let dark = img
+                .pixels
+                .iter()
+                .filter(|px| *px & 0x00ff_ffff != 0x00ff_ffff)
+                .count();
+            assert!(dark > 100, "page {index} rendered blank ({dark} dark px)");
+        }
+        assert!(doc.summary().contains("2 pages"), "{}", doc.summary());
+    }
+
+    #[test]
     fn opens_object_stream_document_end_to_end() {
         // Catalog/pages/outline/form/Info inside an ObjStm
         // behind an xref stream: render, outline, search text

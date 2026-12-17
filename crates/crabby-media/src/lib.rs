@@ -32,14 +32,16 @@
 //!   Neither makes Opus decodable yet (`decodable()` false).
 //!   Raw ADTS AAC ([`aac`]) is parsed and frame-indexed
 //!   (exact duration/bitrate/seek cues, AudioSpecificConfig
-//!   incl. SBR/PS and GA flags) but not synthesized yet.
-//!   The synthesis filterbank itself now exists
+//!   incl. SBR/PS and GA flags). The synthesis filterbank
 //!   ([`aac_synth`]: inverse quantization, IMDCT, sine/KBD
 //!   windows, all four window sequences, overlap-add,
-//!   perfect-reconstruction tested), but Huffman spectral/
-//!   scalefactor decoding and the TNS/PNS/MS tools feeding
-//!   it are still missing, so AAC stays indexed-only like
-//!   Opus. ALAC-in-MP4/M4A
+//!   perfect-reconstruction tested) is now fed by Huffman
+//!   spectral/scalefactor decoding, section/grouping data,
+//!   element parsing, pulse data and mid/side stereo
+//!   ([`aac_spectral`] + normative [`aac_tables`], ffmpeg
+//!   AAC-LC fixtures matching reference PCM), but TNS/PNS/
+//!   intensity tools are parsed-not-applied and playback is
+//!   not wired, so AAC stays indexed-only like Opus. ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
 //!   tables (exact coded samples/seek cues) and
@@ -75,7 +77,9 @@
 //! file headlessly and prints codec/format/duration/peak stats.
 
 pub mod aac;
+pub mod aac_spectral;
 pub mod aac_synth;
+pub mod aac_tables;
 pub mod agent;
 pub mod alac;
 pub mod analysis;
@@ -109,6 +113,10 @@ pub use aac::{
     audio_object_type_label, channel_config_channels, channel_config_label, looks_like_adts,
     parse_adts_header, parse_audio_specific_config, AacDecoder, AacProfile, AdtsCue,
     AdtsFrameEntry, AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
+};
+pub use aac_spectral::{
+    decode_raw_data_block, decode_spectral_tuple, AacChannel, AacIcsInfo, AacRawDataBlock,
+    AacTnsFilter, AacUnappliedTools,
 };
 pub use aac_synth::{
     aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,

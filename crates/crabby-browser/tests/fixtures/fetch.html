@@ -1,0 +1,86 @@
+<!doctype html>
+<html>
+<head>
+<title>Crabby Fetch, FormData, URLSearchParams Demo</title>
+<style>
+  body { background: #f3efe4; color: #223; font-family: Arial, sans-serif; }
+  .card { background: #ffffff; border: 1px solid #d8d2c4; padding: 20px 24px; max-width: 680px; margin: 14px auto; }
+  .card h1 { color: navy; font-size: 27px; margin: 4px 0 8px 0; }
+  .card h2 { color: #b34a12; font-size: 17px; margin: 14px 0 6px 0; }
+  #status { background: rgb(255, 243, 214); padding: 10px 12px; }
+  .row { padding: 5px 0; border-bottom: 1px solid #eee5d2; }
+  .note { color: #5a6472; font-size: 13px; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #141a24; color: #e8e4d8; }
+    .card { background: #1e2735; border-color: #33415a; }
+    .card h1 { color: #9db8e8; }
+    .card h2 { color: #f08a4b; }
+    #status { background: #2c2a1e; }
+    .row { border-bottom-color: #2c3850; }
+    .note { color: #9aa7ba; }
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="headline">Fetch demo has not run yet</h1>
+  <p id="status">Waiting for the script below to run in the Crabby JS subset.</p>
+  <h2>What ran on this page</h2>
+  <div id="rows"></div>
+  <form id="order">
+    <input type="hidden" name="item" value="tide-pool tour">
+    <input type="hidden" name="seats" value="2">
+    <input type="checkbox" name="news" checked hidden>
+  </form>
+  <p class="note">Offline fixture: fetch() reads a data: URL through the same
+  engine path as http/https requests with method, headers, FormData and
+  URLSearchParams bodies. Non-2xx responses resolve with ok=false;
+  Set-Cookie never reaches script.</p>
+</div>
+<script>
+  function row(label, detail) {
+    const div = document.createElement("div");
+    div.className = "row";
+    div.textContent = label + " -- " + detail;
+    document.getElementById("rows").appendChild(div);
+  }
+  async function main() {
+    const params = new URLSearchParams("?bay=rocky&seats=2");
+    params.append("note", "low tide");
+    row("URLSearchParams", params.toString() + " (size " + params.size + ")");
+
+    const headers = new Headers({ "X-Demo": "one" });
+    headers.append("x-demo", "two");
+    row("Headers", "x-demo = " + headers.get("X-DEMO"));
+
+    const form = new FormData(document.getElementById("order"));
+    form.append("coupon", "CRAB10");
+    const parts = [];
+    form.forEach((value, name) => parts.push(name + "=" + value));
+    row("FormData(form)", parts.join(", "));
+
+    const res = await fetch(
+      "data:application/json,%7B%22status%22%3A%22confirmed%22%2C%22seats%22%3A2%7D"
+    );
+    const data = await res.json();
+    row("fetch + Response.json()",
+        res.status + " " + res.statusText + ", ok=" + res.ok +
+        ", booking " + data.status + " for " + data.seats +
+        ", content-type " + res.headers.get("content-type"));
+
+    let rejected = "";
+    try {
+      await fetch("data:text/plain,hi", { method: "POST", body: form });
+    } catch (e) { rejected = e.name + ": " + e.message; }
+    row("POST to data: URL", "rejected as " + rejected);
+
+    document.getElementById("headline").textContent =
+      "Fetch, FormData and URLSearchParams are real";
+    document.getElementById("status").textContent =
+      "Every row below was produced by page script at load: entry lists, " +
+      "a settled fetch() promise, and a parsed JSON response body.";
+  }
+  main();
+</script>
+</body>
+</html>

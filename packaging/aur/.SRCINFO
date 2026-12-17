@@ -14,6 +14,7 @@ pkgbase = crabbyfiles
 	optdepends = noto-fonts: broader script coverage for filenames and UI text
 	optdepends = noto-fonts-cjk: CJK filename rendering
 	options = !debug
+	options = !lto
 	source = crabbyfiles-0.2.0::git+https://github.com/crabbyfiles/crabbyfiles.git#tag=v0.2.0
 	sha256sums = SKIP
 

@@ -3,8 +3,8 @@
 # frameworks); cryptographic primitives are the audited pure-Rust
 # RustCrypto/dalek crates, exact-pinned in Cargo.lock. It is NOT
 # zero-dependency anymore — see docs/adr/0002-pure-rust-dependencies.md
-# and docs/DEPENDENCY_AUDIT.md in the source tree. (That migration
-# v0.1.2 was the first tag containing that migration.)
+# and docs/DEPENDENCY_AUDIT.md in the source tree. (v0.1.2 was
+# the first tag containing that migration.)
 pkgname=crabbyfiles
 pkgver=0.2.0
 pkgrel=1
@@ -21,8 +21,9 @@ optdepends=(
 )
 makedepends=('cargo' 'git')
 # The workspace release profile already sets lto/strip; makepkg's
-# debug package would have nothing useful to split out.
-options=('!debug')
+# debug package would have nothing useful to split out, and its
+# LTO flags must not leak into the Rust link.
+options=('!debug' '!lto')
 source=("$pkgname-$pkgver::git+https://github.com/crabbyfiles/crabbyfiles.git#tag=v$pkgver")
 sha256sums=('SKIP')
 

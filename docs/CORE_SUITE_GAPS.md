@@ -10,6 +10,20 @@ nothing here claims real-Windows/Mac proof.
 
 ## Closed 2026-12-16 (gap rounds)
 
+- Archive/Calendar: parser truncation/mutation no-panic sweeps
+  (issue #10). The format-neutral archive dispatch
+  (`list_archive`/`read_archive_entry`) now gets every truncation
+  prefix plus systematic single-byte mutations (flip/zero/0xFF) of
+  valid 7z (Copy, Deflate, LZMA2, AES header-encrypted), RAR5
+  stored, TAR, TAR.GZ, and xz/bzip2/zstd-wrapped tar seeds, and
+  the ICS parser gets every truncation prefix plus systematic
+  single-character mutations of a VTIMEZONE/RRULE/VALARM
+  document. The sweep found and fixed a real panic: `list_tar`
+  sliced past the end when the final entry's data padding was
+  truncated away. Limits: entry reads capped at 8 per input,
+  tar payload mutations strided past the first 1 KiB, no
+  password-path mutation (KDF cost), no UI change so no
+  screenshots.
 - Calendar: ICS absolute `TRIGGER;VALUE=DATE-TIME` reminders
   import (before/at/after start, TZID/floating forms, honest
   warn-and-skip for unrelatable zones); `RELATED=END` conversion
@@ -112,11 +126,45 @@ nothing here claims real-Windows/Mac proof.
   and Copy+AES with an encrypted header and short IV.
   Third-party-reader interop (a real 7-Zip/py7zr-written
   encrypted archive) is therefore NOT yet proven and stays in
-  remaining #2. No encrypted-7z writer is offered, and the GUI
-  still has no password prompt (model APIs only, same as ZIP).
+  remaining #2. No encrypted-7z writer is offered. (The GUI
+  password prompt missing at the time has since landed; see
+  "Archive: GUI password prompt end to end" below.)
   Per-entry reads re-derive the key (stateless core API), so
   integrity/extract over many entries in one solid encrypted
   folder repeats the KDF per entry.
+- Archive: third-party 7z interop verified both directions
+  (worker branch `agent/archive-7z-interop`). Inbound: three
+  archives written by py7zr 1.1.4 (Python 3.12, fixture-only
+  tool, no product dependency) are pinned as
+  `sevenzip_fixture_py7zr_{lzma,aes,aes_header}.hex` with
+  generation parameters in the core test comments: plain
+  solid LZMA (explicit filter; py7zr's default chain adds
+  BCJ, which this reader honestly refuses), solid
+  LZMA2+AES-256 encrypted entries with a plain header, and
+  the same with an AES-encrypted header ("encrypt file
+  names"). Core and Archive-app tests list/read/extract all
+  three, including no-password refusal and
+  wrong-password-or-corrupt. One real bug found and fixed:
+  py7zr's header folder carries no digest, so a wrong
+  password decrypted to garbage that failed header parsing
+  with a bare parse error; that path now reports
+  wrong-password-or-corrupt like the entry path. Outbound:
+  Crabby-written archives from the new
+  `sevenzip_write_sample` core example (Copy, Deflate, and
+  LZMA solid folders; files + empty file + directory, fixed
+  mtimes) were listed, integrity-tested, and extracted with
+  exact contents by libarchive 3.7.2 (system library via
+  libarchive-c 5.3), and listed/`test()`-verified by py7zr
+  1.1.4. Honest limits: no real 7-Zip binary archive has
+  been read yet (py7zr is the encrypted-archive writer
+  proven; libarchive itself refuses encrypted 7z), py7zr
+  1.1.4 `extractall` fails on Crabby-written solid archives
+  that carry a folder digest (its folder-CRC check fires
+  after the first substream is output; `test()` passes and
+  libarchive extracts fine, so the writer keeps the
+  spec-valid folder digest for now), and compressed/
+  encrypted RAR remains open in remaining #2. No UI surface
+  changed, so no new screenshots.
 - PDF: signature creation + verification (Ed25519 detached CMS).
 - PDF: compressed object streams + xref streams in the scan
   layer (previously render-only): `/W` widths, entry types
@@ -155,8 +203,10 @@ nothing here claims real-Windows/Mac proof.
   R2-40 user-password; indirect `/Length`, plaintext XMP)
   — they caught a password-padding bug the synthetic
   fixtures were self-consistent through. Limits: no
-  password prompt UI yet (non-empty user password is a
-  clear open error; `open_bytes_with_password` is the API),
+  password prompt UI at the time (non-empty user password
+  was a clear open error; `open_bytes_with_password` is the
+  API; the prompt has since landed, see "PDF: masked
+  password prompt UI end to end" below),
   PubSec/SubFilter unsupported, bake/sign still refuse
   encrypted originals, permission bits reported not
   enforced, R5/R6 validated against spec fixtures only
@@ -691,6 +741,26 @@ nothing here claims real-Windows/Mac proof.
   fixtures validated with poppler. Limits: hint-stream
   contents are not decoded or validated (placeholder hint
   tables warn), producer corpus still owed (see Remaining).
+- PDF: LibreOffice producer corpus fixture. A real
+  LibreOffice 24.2.7.2 Writer PDF 1.7 (tagged, subset
+  TrueType fonts with ToUnicode, outline, link annotation,
+  structure tree, UTF-16BE metadata; headings, table,
+  hyperlink, Unicode, page break) is pinned at
+  `crates/crabby-pdf/tests/fixtures/libreoffice-producer.pdf`
+  and cross-checked against poppler 24.02
+  (`pdfinfo`/`pdftotext`): title/author, 2 pages, A4,
+  outline titles with page destinations, per-page text
+  (table cells, link text, café/€42), and non-blank
+  rendering of both pages. It exposed two real scan-layer
+  bugs, both fixed: indirect references butt-joined to the
+  next token (`61 0 R/Last`, `/Contents 2 0 R>>`) parsed as
+  no reference (empty outline, no page text), and an
+  indirect `/Length 3 0 R` treated as a 3-byte stream
+  length. Limits: one producer, unencrypted, classic xref
+  table (no object/xref streams), no form fields; Acrobat/
+  qpdf corpus, AES-256 R6 producer file, and hint-stream
+  decoding remain in Remaining #3. No UI surface changed,
+  so no screenshots.
 
 ## Closed 2026-12-16 (core-suite round 4)
 
@@ -764,32 +834,105 @@ nothing here claims real-Windows/Mac proof.
   at the protocol layer. Local flag changes are not yet
   pushed through it; that wiring is the next slice.
 
+## Closed 2026-12-16 (core-suite round 5)
+
+- Archive: compressed RAR5 entry decoding (LZSS + Huffman +
+  filters) in core, wired through the Archive app. Closes the
+  compressed-RAR5 gap; RAR4 compressed, solid archives and
+  encrypted RAR entries remain honest Unsupported, and there
+  is still no RAR writing (see Remaining #2). No UI surface
+  changed, so no new screenshots.
+- Media: AAC Huffman spectral/scalefactor decoding
+  (`aac_spectral` + normative ISO/IEC 14496-3 `aac_tables`):
+  raw_data_block elements (SCE/CPE/LFE, FIL/DSE skip),
+  ics_info with short-window grouping, section data,
+  differential scalefactors incl. noise-energy and
+  intensity-position accumulators, spectral Huffman tuples
+  with sign bits and the codebook-11 escape, pulse data and
+  mid/side stereo applied in the dequantized domain, feeding
+  the round-4 filterbank. Proven on synthetic spec-syntax
+  blocks plus ffmpeg AAC-LC ADTS fixtures (stereo 44.1 kHz,
+  mono 32 kHz) decoding to reference PCM (RMS/peak match).
+  Limits: TNS filtering, PNS noise generation and
+  intensity-stereo reconstruction are parsed and flagged
+  (`unapplied_tools`), not applied; coupling/PCE/Main
+  prediction/LTP/SSR gain control are honest Unsupported;
+  `AacDecoder` stays indexed-only until those tools and
+  playback wiring land, so AAC audio still does not play.
+  Light/Dark/Glass `apps/media/media-aac-huffman-*.png`.
+- Mail: SMTP PIPELINING (RFC 2920), CHUNKING/BDAT
+  (RFC 3030), SIZE (RFC 1870) and 8BITMIME (RFC 6152) at the
+  protocol layer: pipelined MAIL+RCPT envelope with reply
+  draining on MAIL failure, BDAT exact byte-count chunks
+  (auto over 256 KiB when CHUNKING is advertised), SIZE
+  pre-flight refusal + `SIZE=` parameter, `BODY=8BITMIME`
+  for non-ASCII raw messages, RFC 3463 enhanced code on the
+  receipt. Mock-server tested. Limits: BDAT chunks are
+  stop-and-wait; no BINARYMIME/SMTPUTF8/DSN.
+- Browser: fetch init + FormData/Headers/URLSearchParams —
+  `fetch(url, init)` with method/headers/body/redirect
+  (follow/manual/error), string/URLSearchParams/
+  FormData-multipart bodies, forbidden-header/CRLF
+  sanitization, non-2xx resolves, HTTP cache bypassed; real
+  `Response` (ok/status/statusText/url/redirected/headers/
+  text/json/clone/bodyUsed, Set-Cookie filtered from script,
+  GET/HEAD body rejects) and entry-list
+  Headers/FormData/URLSearchParams incl. `FormData(form)`
+  from live DOM controls. Light/Dark/Glass
+  `apps/browser/browser-fetch-*.png`.
+- Office: Slides `.odp` export — real ODF package from the
+  Slides model (stored-first mimetype, manifest, 16:9
+  content.xml with deduplicated automatic styles, shapes in
+  z-order, placeholder classes, slide backgrounds, speaker
+  notes, bar charts expanded into labelled shapes as in
+  .pptx); importer reads back rounded-rect corner radius,
+  arrow presets, line endpoint geometry, stroke width,
+  fill/stroke none switches and drawing-page backgrounds.
+  Verified by importer round-trip and LibreOffice headless
+  ODP->PDF rendering / ODP->PPTX re-save keeping notes.
+  Limits: no .odt writing yet, no editable chart object.
+  Light/Dark/Glass `apps/office/office-slides-odp-export-*.png`.
+- Notes: keyboard + AT-SPI accessibility wiring, closing the
+  Notes a11y gap on the Clock pattern (SuiteA11y): semantic
+  hit registry in Tab order with name/role/selected/checked
+  state, Tab/Shift+Tab traversal with visible focus ring,
+  roving-group arrows with selection following focus,
+  Enter/Space plus AT Action/EditableText/Selection commands
+  routed through the same activate path as pointer clicks,
+  tree published to the AT-SPI bridge on Unix, high-contrast
+  palette honoured. Not verified with a real screen reader.
+  Light/Dark/Glass `apps/notes/notes-a11y-focus-*.png`.
+
 ## Remaining, ranked
 
-1. Media decode depth: SILK/Hybrid Opus, AAC Huffman
-   spectral/scalefactor decoding + TNS/PNS/MS tools (ADTS
-   index, config parsing, dequantizer and IMDCT/filterbank
-   landed round 4; still indexed-only until Huffman lands),
+1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
+   intensity-stereo application + playback wiring (ADTS
+   index, config parsing, dequantizer, IMDCT/filterbank and
+   Huffman spectral/scalefactor decoding landed rounds 4-5;
+   still indexed-only until those tools are applied),
    video frame decoding, WASAPI/CoreAudio output backends.
    Largest honest-stub surface in the suite. (CEA-708
    decoding and ALAC synthesis landed; see Closed.)
-2. Archive: compressed/encrypted RAR extraction, including
-   compressed/encrypted split-volume entries (stored
-   RAR4/RAR5 landed, split-volume stored landed round 3),
-   third-party 7z interop verification (including a real
-   7-Zip/py7zr-written AES-encrypted archive and
-   header-encrypted archive, and a third-party reader
-   opening Crabby-written 7z). RAR writing stays unoffered
-   (proprietary format).
+2. Archive: RAR4 compressed, solid-archive and encrypted
+   RAR extraction, including compressed/encrypted
+   split-volume entries (stored RAR4/RAR5 landed,
+   split-volume stored landed round 3, compressed RAR5
+   landed round 5).
+   Third-party 7z interop is verified for py7zr-written
+   AES/header-encrypted archives inbound and libarchive
+   reading Crabby-written 7z outbound (see Closed); a real
+   7-Zip-binary-written archive is still untested. RAR
+   writing stays unoffered (proprietary format).
 3. PDF: real-document fidelity beyond synthetic fixtures
    (object-stream/xref-stream, Standard-handler decryption,
-   password prompt UI, hybrid /XRefStm precedence and
-   linearized validation landed; Ghostscript encrypted
-   fixtures are committed, but an Acrobat/qpdf producer
-   corpus — AES-256 R6, linearized, hybrid — and
-   third-party-reader checks of Crabby-written updates are
-   still owed; hint-stream decoding/validation landed
-   round 4).
+   password prompt UI, hybrid /XRefStm precedence,
+   linearized validation and hint-stream
+   decoding/validation landed; Ghostscript encrypted
+   fixtures and a LibreOffice 24.2 producer fixture are
+   committed — producer corpus partial — but an
+   Acrobat/qpdf producer corpus — AES-256 R6, linearized,
+   hybrid — and third-party-reader checks of Crabby-written
+   updates are still owed).
 4. Explorer: real-Windows proof of the OLE drag-out path
    and the NTFS ACL read/apply path incl. the round-4
    special-permissions editor (all landed, compile-checked
@@ -802,12 +945,17 @@ nothing here claims real-Windows/Mac proof.
    both landed, compile-checked windows-gnu, parsers
    unit-tested with synthetic buffers), and a macOS I/O
    counter source (still honestly unsupported).
-6. Screenshot coverage: Notes/Clock/Clipboard 24 each,
-   Terminal 27, Task Manager 21, Paint 21, Text Editor 19
-   after round 4; gallery 1066 PNGs, index counts
-   verified against disk, sha256 audit finds no exact
-   duplicates, all PNGs referenced in the index.
+6. Screenshot coverage: Notes 36 (incl. issue #11 display-
+   scale set: 100%/125%/150% x Light/Dark/Glass via
+   tools/render-scale-screenshots.sh, visually inspected;
+   fixed Notes markdown spacing/card/button clipping at
+   scale), Clock 27, Clipboard 24, Terminal 27, Task
+   Manager 21, Paint 21, Text Editor 19 after round 4 +
+   Clock a11y + Notes scales/a11y; gallery 1090 PNGs, index
+   counts verified against disk, all PNGs referenced in
+   the index; sha256 audit finds only the round-5
+   media-aac-huffman trio byte-identical to media-aac-synth.
+   Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
-   and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
-   a third-party 7z reader opening Crabby-written archives.
+   and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.

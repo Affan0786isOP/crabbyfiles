@@ -73,7 +73,7 @@ external dependencies, no telemetry):
   imports into the matching surface. Package caps (parts,
   part/total expanded size, XML depth/nodes, blocks/cells/
   slides/shapes) refuse hostile files with honest errors.
-- **OOXML/ODF writing (.docx / .xlsx / .ods / .pptx)**: Export
+- **OOXML/ODF writing (.docx / .xlsx / .ods / .pptx / .odp)**: Export
   (File ribbon / Ctrl+E) writes a real OPC package from the
   Writer / Sheets / Slides models via `src/export.rs` and
   `crabby-core`'s
@@ -122,23 +122,46 @@ external dependencies, no telemetry):
   tests, and LibreOffice headless conversion to PDF and
   re-save as `.pptx` was checked 2026-12-16 (5 demo slides
   rendered with chart bars/labels and speaker notes intact);
-  it has not been opened in real PowerPoint.
+  it has not been opened in real PowerPoint. Slides Export
+  also writes the same deck as `.odp`: stored-first
+  `mimetype`, manifest, `content.xml` (one `draw:page` per
+  slide on a 28 x 15.75 cm 16:9 layout, deduplicated graphic/
+  paragraph/drawing-page automatic styles, shapes in z-order
+  with geometry/fill/stroke/text, title/subtitle/outline
+  placeholder classes, slide backgrounds, `presentation:notes`
+  speaker notes, bar charts expanded into labelled shapes as
+  in `.pptx`), `styles.xml` (page layout + Default master
+  page), `meta.xml` (title) and `settings.xml`. Rounded rects
+  use `draw:corner-radius`; triangle/arrow use
+  `draw:custom-shape` enhanced geometry with an explicit path;
+  lines use endpoint geometry (a line's text label, which ODF
+  cannot carry on `draw:line`, becomes an overlay text frame).
+  The `.odp` importer reads back kinds (incl. corner-radius
+  rounded rects and arrow presets), geometry, fills, stroke
+  width, backgrounds and notes. Round-trip is unit-tested,
+  and LibreOffice headless conversion to PDF and re-save as
+  `.pptx` was checked 2026-12-16 (demo deck rendered with
+  backgrounds, chart bars/labels, line/arrow/triangle shapes
+  and speaker notes intact); it has not been opened in real
+  Impress/PowerPoint.
 
 What does **not** exist — no compatibility is claimed:
 
-- **No `.odt`/`.odp` writing, and no fidelity claim**: import
+- **No `.odt` writing, and no fidelity claim**: import
   stays read-only (the imported file is never overwritten);
-  `.odt` / `.odp` cannot be written. `.docx` / `.xlsx` /
-  `.ods` / `.pptx` export writes only what the Crabby models
-  hold — no images, headers/footers, footnotes, comments,
-  hyperlinks, editable chart parts, conditional formatting or
-  defined names; the `.pptx` master/layouts/theme are
+  `.odt` cannot be written. `.docx` / `.xlsx` /
+  `.ods` / `.pptx` / `.odp` export writes only what the Crabby
+  models hold — no images, headers/footers, footnotes,
+  comments, hyperlinks, editable chart parts/objects,
+  conditional formatting or defined names; the `.pptx`
+  master/layouts/theme and the `.odp` master page are
   minimal-but-valid (one master, five layouts, Calibri theme
-  fonts), with no transitions/animations (the model has
-  none), no rotation and no grouped shapes — chart shapes
-  come back from the importer as ordinary shapes with their
-  labels as text, and the Crabby layout name itself is not
-  recovered on import (the importer infers a layout). Merged
+  fonts / one Default master page, Liberation Sans), with no
+  transitions/animations (the model has none), no rotation
+  and no grouped shapes — chart shapes come back from the
+  importer as ordinary shapes with their labels as text, and
+  the Crabby layout name itself is not recovered on import
+  (the importer infers a layout). Merged
   cells are written to
   `.ods` only — and XLSX formula text is written as typed, so
   Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel

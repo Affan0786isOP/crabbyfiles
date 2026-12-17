@@ -302,9 +302,17 @@ fn split_stream(raw: &[u8]) -> Object {
         if raw.get(start) == Some(&b'\n') {
             start += 1;
         }
-        // Prefer /Length for an exact slice; fall back to the
-        // endstream marker.
-        let data = match dict_number(&dict, "Length") {
+        // Prefer a direct /Length for an exact slice; fall back
+        // to the endstream marker. /Length may be an indirect
+        // reference (`/Length 3 0 R`, common from LibreOffice and
+        // Ghostscript): the object number is not a byte count,
+        // and treating it as one truncates the stream to a few
+        // bytes, so indirect lengths take the fallback.
+        let direct_length = match find_key(&dict, "/Length") {
+            Some(pos) if parse_ref(dict[pos + "/Length".len()..].trim_start()).is_some() => None,
+            _ => dict_number(&dict, "Length"),
+        };
+        let data = match direct_length {
             Some(len) if start + len <= raw.len() => raw[start..start + len].to_vec(),
             _ => {
                 let end = find_bytes(&raw[start..], b"endstream")
@@ -1189,15 +1197,59 @@ fn has_type(dict: &str, name: &str) -> bool {
     }
 }
 
-/// `N G R` at the start of `s` -> N.
-fn parse_ref(s: &str) -> Option<u32> {
-    let mut it = s.split_whitespace();
-    let num: u32 = it.next()?.parse().ok()?;
-    let _gen: u32 = it.next()?.parse().ok()?;
-    if it.next()? == "R" {
-        Some(num)
-    } else {
-        None
+/// `N G R` at the start of `s` -> N. The `R` need not be
+/// whitespace-delimited: real producers (LibreOffice) write
+/// `61 0 R/Last` and `/Contents 2 0 R>>`, where a delimiter
+/// directly follows the keyword (ISO 32000 §7.2.2).
+pub(crate) fn parse_ref(s: &str) -> Option<u32> {
+    parse_ref_len(s).map(|(num, _)| num)
+}
+
+/// [`parse_ref`] plus bytes consumed, for scanning ref arrays.
+fn parse_ref_len(s: &str) -> Option<(u32, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let number = |i: &mut usize| -> Option<u32> {
+        while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+            *i += 1;
+        }
+        let start = *i;
+        while bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+            *i += 1;
+        }
+        if *i == start {
+            return None;
+        }
+        s[start..*i].parse().ok()
+    };
+    let num = number(&mut i)?;
+    // Object and generation numbers are separate tokens.
+    if !bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let _gen = number(&mut i)?;
+    if !bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'R') {
+        return None;
+    }
+    i += 1;
+    match bytes.get(i) {
+        None => Some((num, i)),
+        Some(b)
+            if b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'/' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'%'
+                ) =>
+        {
+            Some((num, i))
+        }
+        _ => None,
     }
 }
 
@@ -1216,18 +1268,24 @@ fn dict_ref_list(dict: &str, key: &str) -> Vec<u32> {
         return Vec::new();
     };
     let end = arr.find(']').unwrap_or(arr.len());
-    let tokens: Vec<&str> = arr[..end].split_whitespace().collect();
+    let arr = &arr[..end];
+    let bytes = arr.as_bytes();
     let mut refs = Vec::new();
     let mut i = 0;
-    while i + 2 < tokens.len() {
-        if tokens[i + 2] == "R" {
-            if let Ok(n) = tokens[i].parse::<u32>() {
-                refs.push(n);
+    while i < bytes.len() {
+        // Refs may butt against the next token (`1 0 R/XYZ`),
+        // so scan for the pattern instead of splitting on
+        // whitespace.
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'[')
+        {
+            if let Some((num, used)) = parse_ref_len(&arr[i..]) {
+                refs.push(num);
+                i += used;
+                continue;
             }
-            i += 3;
-        } else {
-            i += 1;
         }
+        i += 1;
     }
     refs
 }
@@ -1772,6 +1830,32 @@ pub fn extract_text_with_fonts(
 mod tests {
     use super::*;
     use crate::sample::sample_pdf;
+
+    #[test]
+    fn refs_may_butt_against_delimiters() {
+        // LibreOffice writes `61 0 R/Last`, `/Contents 2 0 R>>`
+        // and `/Dest[1 0 R/XYZ ...]` with no whitespace after
+        // the R keyword; a whitespace-token parser reads those
+        // as no reference at all (empty outline, no page text).
+        assert_eq!(parse_ref("61 0 R/Last 61 0 R"), Some(61));
+        assert_eq!(parse_ref("2 0 R>>"), Some(2));
+        assert_eq!(parse_ref("1 0 R/XYZ 56.7 773.189 0"), Some(1));
+        assert_eq!(parse_ref("47 0 R/Resources 59 0 R"), Some(47));
+        assert_eq!(parse_ref("5 0 R"), Some(5));
+        assert_eq!(parse_ref("5 0 Rect"), None);
+        assert_eq!(parse_ref("5 0"), None);
+        assert_eq!(
+            dict_ref_list("<</Kids[1 0 R 39 0 R]>>", "Kids"),
+            vec![1, 39]
+        );
+        // Indirect /Length is an object reference, not a byte
+        // count: the stream body must survive whole.
+        let obj =
+            split_stream(b"<</Length 3 0 R/Filter/FlateDecode>>\nstream\nabcdef\nendstream\n");
+        assert_eq!(obj.stream.as_deref(), Some(b"abcdef".as_slice()));
+        let obj = split_stream(b"<</Length 3>>\nstream\nabcdef\nendstream\n");
+        assert_eq!(obj.stream.as_deref(), Some(b"abc".as_slice()));
+    }
 
     #[test]
     fn scans_sample_outline_metadata_text() {

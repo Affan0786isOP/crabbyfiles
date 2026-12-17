@@ -7,6 +7,11 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Packaging (AUR static audit, issue #7, PR #22)
+- **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
+  added; `packaging/aur/check-aur.py` static drift guard wired
+  into packaging tests + Packaging workflow. Honest limit: no
+  makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
   cross-validated, closing the linearized placeholder limit.
@@ -27,6 +32,149 @@ version (currently 0.2.0, pre-release; packaging prep on
   outline/thumbnail hint tables are bounds-checked by offset
   only; encrypted hint contents are skipped. No UI change, no
   new dependencies.
+### Added / Fixed (Archive 7z third-party interop, 2026-12-16)
+- **Archive**: third-party 7z interop verified in both
+  directions. Pinned fixtures written by py7zr 1.1.4 — plain
+  solid LZMA, solid LZMA2+AES-256 encrypted entries, and an
+  AES-encrypted header ("encrypt file names") — list, read,
+  and extract through core and the Archive app, with honest
+  no-password and wrong-password-or-corrupt refusals. A
+  wrong password on a digest-less encrypted header (the
+  shape py7zr writes) now reports wrong-password-or-corrupt
+  instead of a bare header parse error. Crabby-written 7z
+  (Copy/Deflate/LZMA, via the new `sevenzip_write_sample`
+  core example) was extracted with exact contents by
+  libarchive 3.7.2 and integrity-tested by py7zr; py7zr
+  1.1.4 `extractall` still fails on solid archives carrying
+  a folder digest (its CRC check fires mid-folder), and no
+  real 7-Zip-binary archive has been read yet. No UI change,
+  no new product dependencies (py7zr/libarchive-c were
+  fixture/verification tools only).
+### Docs (Dependency & supply-chain audit, 2026-12-16)
+- **Dependency audit (issue #11)**: full verified inventory of
+  the shipped workspace in `docs/DEPENDENCY_AUDIT.md` — 62
+  external crates in `Cargo.lock` (60 built on some target,
+  `password-hash`/`phc` lockfile-only), 12 direct exact-pinned
+  deps (11 in `foundation`, `argon2` in `crabby-security`), no
+  duplicate versions, no `links`, no native sources, six
+  cfg-probe build scripts, permissive licenses throughout
+  (MIT/Apache-2.0, BSD-3-Clause, BSD-1-Clause option,
+  Unicode-3.0), CI allowlist verified set-equal to the
+  lockfile, no yanked pins. Honest gaps recorded: GitHub
+  Actions pinned by major tag only, floating `@stable` Rust
+  toolchain, unpinned cargo-audit install and dev-only Pillow;
+  SHA-pinning actions is recommended follow-up. No dependency
+  added, removed, or upgraded; no UI change, no screenshots.
+### Added / Fixed (PDF LibreOffice producer corpus, 2026-12-16)
+- **PDF**: pinned a real LibreOffice 24.2.7.2 Writer producer
+  fixture (tagged PDF 1.7, subset fonts with ToUnicode,
+  outline, link annotation, table, Unicode, 2 pages),
+  cross-checked against poppler `pdfinfo`/`pdftotext`, with
+  end-to-end tests for metadata, outline destinations,
+  per-page text and rendering. It exposed and fixed two
+  scan-layer bugs: indirect references with no whitespace
+  after the `R` keyword (`61 0 R/Last`, `/Contents 2 0 R>>`)
+  were read as no reference (empty outline, no searchable
+  text on producer files), and an indirect `/Length 3 0 R`
+  was treated as a 3-byte stream length. Acrobat/qpdf
+  corpus, AES-256 R6 producer file and hint-stream decoding
+  remain open. No UI change, so no screenshots; no new
+  dependencies.
+### Added / Fixed (parser truncation/mutation tests, 2026-12-16)
+- **Archive/Calendar**: truncation/mutation no-panic tests
+  (issue #10). Every truncation prefix and systematic
+  single-byte mutations of valid 7z (Copy/Deflate/LZMA2/AES
+  header-encrypted), RAR5 stored, TAR, TAR.GZ, and
+  xz/bzip2/zstd-wrapped tar seeds now run through the
+  format-neutral `list_archive`/`read_archive_entry` dispatch,
+  and every truncation prefix plus systematic single-character
+  mutations of a VTIMEZONE/RRULE/VALARM document run through
+  the ICS parser. Fixed a panic the sweep found: `list_tar`
+  sliced past the end of input when the final entry's data
+  padding was truncated away. No UI change, no screenshots,
+  no new dependencies.
+### Added / Fixed (Clock keyboard + AT-SPI wiring, issue #9, 2026-12-16)
+- **Clock**: first suite app to adopt the shared `SuiteA11y`
+  wiring end to end. Every control on every tab now registers
+  an accessible name/role/state (`push_semantic`); Tab/Shift+Tab
+  traverse theme switcher, tab strip and the active tab's
+  controls with a visible focus ring, arrows move within the
+  tab strip (selecting the tab) and between controls, and
+  Enter/Space activates the focused control. Legacy shortcuts
+  (Space start/pause, L lap) still work when nothing is
+  focused, and Tab no longer cycles app tabs. Shared chrome
+  registers semantics too: theme switcher as a radio group,
+  tab strip as page tabs, window controls named. Roving-group
+  Tab stops now land on the selected member (active tab /
+  checked radio) in the focus registry.
+- **AT-SPI (issue #9)**: Clock publishes its audited semantics
+  tree to the AT-SPI bridge on Unix (`CRABBY_A11Y_DISABLE=1`
+  opts out) and routes Action/EditableText/Selection commands
+  through the same activation paths as keyboard input, so Orca
+  can in principle browse roles (page tab, radio/toggle button,
+  entry, list item) and invoke controls. **No real Orca or
+  AT-SPI desktop proof exists on this VM** — roles/actions are
+  unit-tested against the mapping and command queue only, and
+  Narrator/VoiceOver remain unverified. Other suite apps still
+  need per-app adoption. Screenshots:
+  `apps/clock/clock-a11y-focus-{light,dark,glass}.png`
+  (gallery 1048 to 1051). No new dependencies.
+### Fixed (Keyboard shortcuts docs verified, 2026-12-16)
+- **Docs (issue #6)**: the `docs/USER_GUIDE.md` keyboard
+  shortcuts table was verified line by line against the
+  Explorer key handling (`on_key`, overlay/archive/network
+  handlers, command palette registry, context menus).
+  Documented bindings that were missing: Ctrl+Shift+T reopen
+  tab, Ctrl+Shift+V preview pane, Ctrl+Shift+Z redo,
+  Alt+Up/Alt+Left/Alt+Right navigation, PageUp/PageDown and
+  Home/End selection, type-ahead select, Tab/Shift+Tab focus
+  traversal, and the contextual archive (Ctrl+E /
+  Ctrl+Shift+E / Esc) and network (Esc disconnect) keys.
+  Corrected drift: Tab does not switch dual panes (F6 does,
+  enabling dual pane if it was off), and Esc's
+  clear/close/quit order is now stated accurately. Fixed
+  wrong shortcut hints in the UI itself: the palette no
+  longer advertises F6 for toggle-dual (F6 switches pane),
+  Properties now shows its real Alt+Enter hint, and the
+  context menu no longer shows Ctrl+Shift+D on Add to Shelf
+  (that key toggles the shelf). New unit tests assert every
+  palette shortcut hint is documented in the guide and no
+  hint is double-assigned (Esc is intentionally contextual),
+  so the table cannot silently drift again. No visual UI
+  change beyond the corrected hint text, so no screenshots;
+  no new dependencies.
+
+### Fixed (Translation catalog audit, issue #5, 2026-12-16)
+- **i18n**: audited all 12 catalogs (1025 full keys ×
+  en/es/fr/de/ru/ja/ar, 156 partial keys × hi/pt/zh/ko/it; see
+  `docs/I18N_AUDIT.md`). No placeholder mismatches, missing/extra
+  keys, empty cells, or untranslated sentences; identical-to-
+  English cells are correct cognates/loanwords. Fixed: archive
+  header translations advertising F2 rename in archive browsing
+  (no such key handler there), `index.capped` guidance clause
+  dropped in all six full translations, `mig.shortcuts_same`
+  saying "both systems" for "every system", and dropped
+  "later"/"exactly" qualifiers. `tools/check-i18n-parity.py` now
+  also checks the partial catalogs and `EXTRA_PLURALS` (previously
+  unchecked anywhere), the Rust `extra_catalog_completeness` test
+  asserts the partial plural-category contract, and CI runs the
+  parity checker. This is not a native-speaker pass; issue #5
+  stays open for that. No UI layout change, no new screenshots.
+### Fixed / Added (Notes display-scale QA, issue #11, 2026-12-16)
+- **Notes**: screenshot refresh at 100%/125%/150% UI scale
+  x Light/Dark/Glass (`screenshots/apps/notes/notes-scale*`,
+  gallery 1048 to 1057) via new
+  `tools/render-scale-screenshots.sh` (CRABBY_UI_SCALE,
+  isolated settings, palette-quantized like the suite set),
+  each shot visually inspected. The round found and fixed
+  real scale bugs: markdown glyphs drawn unscaled while the
+  pen advanced by scaled widths (word spacing stretched at
+  125%/150% — scaling now happens once in `draw_styled`),
+  markdown block line geometry, card meta overlapping the
+  checklist progress bar, "New Note"/"+ Notebook" label
+  clipping, and list heading/count overlap. Other surfaces
+  are not yet scale-refreshed; evidence is headless VM
+  renders only, no real high-DPI hardware claim.
 
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT

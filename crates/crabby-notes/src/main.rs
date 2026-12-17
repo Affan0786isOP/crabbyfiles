@@ -24,6 +24,20 @@
 //! preview otherwise. Edits autosave to the store file. The
 //! sidebar "+ Notebook" and editor "+ Tag" chips create notebooks
 //! (type to rename, Enter to finish) and tags.
+//!
+//! Keyboard / assistive tech: Tab and Shift+Tab move through
+//! every control (theme radios, sidebar views, New Notebook,
+//! New Note, search, the note list, title, editor actions,
+//! Add Tag, inspector tabs, body, checklist boxes and any open
+//! inspector panel) with a visible focus ring; arrow keys move
+//! within the view / note / theme / panel-tab groups (selection
+//! follows focus there) and between other controls; Enter or
+//! Space activates the focused control through the same paths
+//! as a click. Controls register accessible names/roles/states
+//! via `push_semantic`, so one registry serves pointer,
+//! keyboard and the semantics tree, which is published to the
+//! AT-SPI bridge on Unix so AT can browse roles and invoke
+//! actions. Not yet verified with a real screen reader.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -38,9 +52,10 @@ use crabby_notes::{
     EditorBuffer, Id, Resolution, SearchIndex, Span, Store, View,
 };
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -71,6 +86,13 @@ fn card_h() -> f32 {
         * (crabby_suite_ui::density_metrics().row_h / 40.0).sqrt()
 }
 
+/// Effective text multiplier (UI scale x text slider). Layout
+/// offsets that were tuned in base px must multiply by this,
+/// exactly like glyph sizes do in `Text::draw_styled`.
+fn text_scale() -> f32 {
+    crabby_suite_ui::current_density().text()
+}
+
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
     font: Option<Font>,
@@ -97,7 +119,6 @@ impl Text {
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let size = size * crabby_suite_ui::current_density().text();
         self.draw_styled(p, s, x, baseline, size, color, false);
     }
     fn draw_styled(
@@ -110,6 +131,11 @@ impl Text {
         color: Color,
         bold: bool,
     ) {
+        // Scale here, once: width() already measures at the
+        // scaled size, so drawing unscaled glyphs while
+        // advancing the pen by scaled widths stretched word
+        // spacing at 125%/150% (issue #11 scale QA).
+        let size = size * text_scale();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -210,9 +236,10 @@ struct Pal {
 fn hex(v: u32) -> Color {
     Color::from_argb_u32(0xff00_0000 | v)
 }
-fn palette(kind: ThemeKind) -> Pal {
-    // Suite design-system tokens (single source of truth).
-    let pal = suite::palette(kind);
+/// Local tokens from a suite palette, so the accessibility
+/// surface's high-contrast / reduced-transparency palette is
+/// what actually paints (see `SuiteA11y::palette`).
+fn palette_from(pal: suite::Pal) -> Pal {
     Pal {
         chrome: pal.chrome,
         sidebar: pal.sidebar,
@@ -523,7 +550,7 @@ fn crab_mark(p: &mut Painter, c: Point, s: f32) {
 }
 
 // ---------- app ----------
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Focus {
     None,
     Search,
@@ -571,10 +598,12 @@ fn theme_seg_rect(i: usize, w: f32) -> Rect {
     Rect::new(w - 248.0 + i as f32 * 78.0, 11.0, 72.0, 30.0)
 }
 fn new_note_rect(list: Rect) -> Rect {
+    // Width scales with the label or "New Note" clips at 150%.
+    let w = 104.0 * text_scale();
     Rect::new(
-        list.right() - 118.0,
+        list.right() - 14.0 - w,
         list.y() + 14.0,
-        104.0,
+        w,
         control_h() * 0.94,
     )
 }
@@ -589,7 +618,13 @@ fn search_rect(list: Rect) -> Rect {
 /// "+ Notebook" chip at the right of the NOTEBOOKS section label.
 /// `section_y` is the label baseline row top used by draw_sidebar.
 fn new_notebook_rect(sidebar: Rect, section_y: f32) -> Rect {
-    Rect::new(sidebar.right() - 104.0, section_y - 4.0, 92.0, 24.0)
+    let w = 92.0 * text_scale();
+    Rect::new(
+        sidebar.right() - 12.0 - w,
+        section_y - 4.0,
+        w,
+        24.0 * text_scale(),
+    )
 }
 fn editor_action_rect(i: usize, editor: Rect) -> Rect {
     // Right-aligned Pin / Archive / Trash / Export buttons.
@@ -633,6 +668,18 @@ struct App {
     panel: Option<Panel>,
     /// (rect, action id) for panel buttons and panel tab chips.
     panel_rects: Vec<(Rect, String)>,
+    /// Semantic hit registry rebuilt each frame in Tab order:
+    /// the single source for pointer, keyboard and AT.
+    hits: suite::Hits,
+    /// Keyboard focus / semantics / high-contrast wiring over
+    /// the shared hit registry (see `crabby_suite_ui::a11y`).
+    a11y: SuiteA11y,
+    /// Bridge rendezvous: published tree snapshot + AT command
+    /// queue (AT-SPI on Unix).
+    a11y_shared: ui::A11yShared,
+    /// Last drawn window size, for AT command resolution.
+    win_w: f32,
+    win_h: f32,
 }
 
 impl App {
@@ -670,6 +717,11 @@ impl App {
             add_tag_rect: None,
             panel: None,
             panel_rects: Vec::new(),
+            hits: suite::Hits::default(),
+            a11y: SuiteA11y::load(),
+            a11y_shared: ui::A11yShared::new(),
+            win_w: 1440.0,
+            win_h: 900.0,
         };
         app.sync_buffers();
         app
@@ -997,48 +1049,285 @@ impl App {
         }
     }
 
-    fn click(&mut self, pt: Point, w: f32, h: f32) {
-        let l = layout(w, h);
-        for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
-            .iter()
-            .enumerate()
-        {
-            if theme_seg_rect(i, w).contains(pt) {
-                self.theme = theme_from(*kind);
-                self.status = format!("{} theme.", ["Light", "Dark", "Glass"][i]);
-                return;
+    /// Stable semantic id for a sidebar view.
+    fn view_id(view: &View) -> String {
+        match view {
+            View::All => "view:all".into(),
+            View::Pinned => "view:pinned".into(),
+            View::Unfiled => "view:unfiled".into(),
+            View::Notebook(id) => format!("view:notebook:{id}"),
+            View::Tag(tag) => format!("view:tag:{tag}"),
+            View::Archived => "view:archived".into(),
+            View::Trash => "view:trash".into(),
+        }
+    }
+
+    fn view_from_id(&self, id: &str) -> Option<View> {
+        let rest = id.strip_prefix("view:")?;
+        Some(match rest {
+            "all" => View::All,
+            "pinned" => View::Pinned,
+            "unfiled" => View::Unfiled,
+            "archived" => View::Archived,
+            "trash" => View::Trash,
+            _ => {
+                if let Some(n) = rest.strip_prefix("notebook:") {
+                    View::Notebook(n.parse().ok()?)
+                } else if let Some(tag) = rest.strip_prefix("tag:") {
+                    View::Tag(tag.to_string())
+                } else {
+                    return None;
+                }
+            }
+        })
+    }
+
+    /// Editing focus that follows keyboard/AT focus onto a
+    /// text field, so typing lands where the ring is. Moving
+    /// onto a non-field clears text editing (but never a
+    /// notebook rename / tag entry in progress: those finish
+    /// with Enter, Esc or Tab first).
+    fn sync_edit_focus(&mut self, id: &str) {
+        match id {
+            "search" => self.focus = Focus::Search,
+            "title" => self.focus = Focus::Title,
+            "body" => self.focus = Focus::Body,
+            "add-tag" => {
+                if self.focus != Focus::Tag {
+                    self.tag_input.clear();
+                    self.focus = Focus::Tag;
+                    self.status = "Type a tag, Enter adds it, Esc cancels.".into();
+                }
+            }
+            _ => {
+                if matches!(self.focus, Focus::Search | Focus::Title | Focus::Body) {
+                    self.focus = Focus::None;
+                }
             }
         }
-        for (rect, action) in self.panel_rects.iter().rev().cloned().collect::<Vec<_>>() {
-            if rect.contains(pt) {
-                self.panel_action(&action);
-                return;
+    }
+
+    /// Move keyboard focus to a control by semantic id (used
+    /// after Ctrl+F / Ctrl+N and by AT Focus commands).
+    fn focus_control(&mut self, id: &str) -> bool {
+        if self.a11y.focus(id) {
+            self.sync_edit_focus(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// After a keyboard focus move: selection follows focus in
+    /// the roving groups (theme radios, sidebar views, note
+    /// list, inspector tabs), matching the platform pattern;
+    /// text fields take editing focus.
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            self.sync_edit_focus(&id);
+            if id.starts_with("theme:")
+                || id.starts_with("view:")
+                || id.starts_with("note:")
+                || id.starts_with("panel:")
+            {
+                self.activate(&id);
             }
         }
-        if new_note_rect(l.list).contains(pt) {
-            self.new_note();
+    }
+
+    /// Keyboard routing for traversal/activation. Returns true
+    /// when consumed; text-editing keys (arrows/Home/End in
+    /// the title/body, Enter in tag/notebook/body, Space as
+    /// text) fall through to the editing handlers in `main`.
+    fn handle_nav_key(&mut self, key: Key, modifiers: Modifiers) -> bool {
+        if modifiers.alt {
+            if let Key::Char(c) = key {
+                let outcome = self.a11y.handle_key(A11yKey::AccessKey(c));
+                let moved = matches!(outcome, A11yKeyOutcome::Focused(_));
+                self.after_focus_move(outcome);
+                return moved;
+            }
+            return false;
+        }
+        if modifiers.primary() {
+            return false;
+        }
+        match key {
+            Key::Tab => {
+                // Tab out of a tag / notebook-name entry
+                // confirms it first, like Enter.
+                if matches!(self.focus, Focus::Tag | Focus::Notebook(_)) {
+                    self.confirm_field();
+                }
+                let outcome = self.a11y.handle_key(if modifiers.shift {
+                    A11yKey::ShiftTab
+                } else {
+                    A11yKey::Tab
+                });
+                // Tabbing onto a roving group lands on its
+                // selected member without re-activating it;
+                // only text fields take editing focus.
+                if let A11yKeyOutcome::Focused(id) = outcome {
+                    self.sync_edit_focus(&id);
+                }
+                true
+            }
+            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End
+                if !matches!(
+                    self.focus,
+                    Focus::Title | Focus::Body | Focus::Tag | Focus::Notebook(_)
+                ) && !(self.focus == Focus::Search && matches!(key, Key::Up | Key::Down)) =>
+            {
+                // Up/Down in search keep moving the note
+                // selection (legacy); other arrows traverse.
+                let nav = match key {
+                    Key::Left => A11yKey::Left,
+                    Key::Right => A11yKey::Right,
+                    Key::Up => A11yKey::Up,
+                    Key::Down => A11yKey::Down,
+                    Key::Home => A11yKey::Home,
+                    _ => A11yKey::End,
+                };
+                let outcome = self.a11y.handle_key(nav);
+                self.after_focus_move(outcome);
+                true
+            }
+            Key::Enter | Key::Space if self.focus == Focus::None => {
+                let outcome = self.a11y.handle_key(if key == Key::Enter {
+                    A11yKey::Enter
+                } else {
+                    A11yKey::Space
+                });
+                match outcome {
+                    A11yKeyOutcome::Activate(id) => {
+                        self.activate(&id);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Drain AT commands queued by the bridge (AT-SPI Action /
+    /// EditableText / Selection) and route them through the
+    /// same activation paths as keyboard input, so AT
+    /// operation cannot diverge from keyboard behaviour.
+    /// Returns true when anything changed.
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    self.a11y.pointer_focus(&action_id);
+                    self.activate(&action_id);
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.focus_control(&action_id)
+                        && (action_id.starts_with("panel:") || action_id.starts_with("theme:"))
+                    {
+                        self.activate(&action_id);
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                    "search" => {
+                        self.query = text;
+                        self.list_scroll = 0;
+                        let ids = self.visible_ids();
+                        self.selected = ids.first().copied();
+                        self.sync_buffers();
+                        self.focus = Focus::Search;
+                    }
+                    "title" => {
+                        if self.selected.is_some() {
+                            let clean: String =
+                                text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                            self.title_buf.reset(clean, false);
+                            self.commit_buffers();
+                            self.focus = Focus::Title;
+                        }
+                    }
+                    "body" => {
+                        if self.selected.is_some() {
+                            self.body_buf.reset(text, false);
+                            self.commit_buffers();
+                            self.focus = Focus::Body;
+                        }
+                    }
+                    "add-tag" => {
+                        self.tag_input = text
+                            .chars()
+                            .filter(|c| !c.is_control() && *c != ' ')
+                            .collect();
+                        self.focus = Focus::Tag;
+                    }
+                    _ => {}
+                },
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    // Selection containers are the semantic
+                    // groups (Theme, Library views, Notes,
+                    // Inspector panels): resolve the child
+                    // index through the published tree.
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Notes", Rect::new(0.0, 0.0, self.win_w, self.win_h));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        self.a11y.pointer_focus(&id);
+                        self.activate(&id);
+                    }
+                }
+                // No range values, multi-selection or caret
+                // control in Notes: honestly unhandled rather
+                // than faked (the bridge only advertises the
+                // interfaces the tree supports).
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
+    }
+
+    /// Activate a control by semantic id: the one path shared
+    /// by pointer clicks, Enter/Space, roving-group arrows
+    /// and AT commands.
+    fn activate(&mut self, id: &str) {
+        if let Some(name) = id.strip_prefix("theme:") {
+            let kind = match name {
+                "light" => ThemeKind::Light,
+                "dark" => ThemeKind::Dark,
+                "glass" => ThemeKind::Glass,
+                _ => return,
+            };
+            self.theme = theme_from(kind);
+            self.status = format!(
+                "{} theme.",
+                match kind {
+                    ThemeKind::Light => "Light",
+                    ThemeKind::Dark => "Dark",
+                    ThemeKind::Glass => "Glass",
+                }
+            );
             return;
         }
-        if search_rect(l.list).contains(pt) {
-            self.focus = Focus::Search;
-            return;
-        }
-        if self
-            .new_notebook_rect
-            .map(|r| r.contains(pt))
-            .unwrap_or(false)
-        {
-            self.new_notebook();
-            return;
-        }
-        if self.add_tag_rect.map(|r| r.contains(pt)).unwrap_or(false) {
-            self.tag_input.clear();
-            self.focus = Focus::Tag;
-            self.status = "Type a tag, Enter adds it, Esc cancels.".into();
-            return;
-        }
-        for (rect, view) in self.nav_rects.clone() {
-            if rect.contains(pt) {
+        if id.starts_with("view:") {
+            if let Some(view) = self.view_from_id(id) {
                 self.view = view;
                 self.query.clear();
                 self.list_scroll = 0;
@@ -1047,53 +1336,83 @@ impl App {
                 self.selected = ids.first().copied();
                 self.editor_scroll = 0.0;
                 self.sync_buffers();
-                return;
             }
+            return;
         }
-        for (rect, id) in self.card_rects.clone() {
-            if rect.contains(pt) {
-                self.select(id);
+        if let Some(n) = id.strip_prefix("note:") {
+            if let Ok(note_id) = n.parse::<Id>() {
+                self.select(note_id);
                 self.focus = Focus::None;
-                return;
             }
+            return;
         }
-        if self.selected.is_some() {
-            for i in 0..4 {
-                if editor_action_rect(i, l.editor).contains(pt) {
-                    self.editor_action(i);
+        if let Some(n) = id.strip_prefix("editor:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.editor_action(i);
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("checkbox:") {
+            if let (Ok(index), Some(note_id)) = (n.parse::<usize>(), self.selected) {
+                if self.store.toggle_checkbox(note_id, index, now_unix()) {
+                    // Body changed under the editing buffer.
+                    self.buf_note = None;
+                    self.after_change("Checklist updated.");
+                    self.selected = Some(note_id);
+                }
+            }
+            return;
+        }
+        match id {
+            "new-note" => {
+                self.new_note();
+                self.focus_control("title");
+            }
+            "new-notebook" => self.new_notebook(),
+            "search" => self.focus = Focus::Search,
+            "title" => self.focus = Focus::Title,
+            "body" => self.focus = Focus::Body,
+            "add-tag" => {
+                self.tag_input.clear();
+                self.focus = Focus::Tag;
+                self.status = "Type a tag, Enter adds it, Esc cancels.".into();
+            }
+            // Inspector tabs and panel buttons already speak
+            // panel_action ids.
+            _ => self.panel_action(id),
+        }
+    }
+
+    fn click(&mut self, pt: Point, _w: f32, _h: f32) {
+        // An open inspector panel swallows clicks on its
+        // background instead of falling through to the editor.
+        if self.panel.is_some() {
+            if let Some((bg, _)) = self.panel_rects.iter().find(|(_, id)| id == "panel:bg") {
+                let on_panel_control = self
+                    .hits
+                    .hit(pt)
+                    .map(|id| {
+                        id.starts_with("panel:")
+                            || id.starts_with("rev")
+                            || id.starts_with("goto:")
+                            || id == "export-all"
+                    })
+                    .unwrap_or(false);
+                if bg.contains(pt) && !on_panel_control {
                     return;
                 }
             }
-            for (rect, index) in self.checkbox_rects.clone() {
-                if rect.contains(pt) {
-                    if let Some(id) = self.selected {
-                        if self.store.toggle_checkbox(id, index, now_unix()) {
-                            // Body changed under the editing buffer.
-                            self.buf_note = None;
-                            self.after_change("Checklist updated.");
-                            self.selected = Some(id);
-                        }
-                    }
-                    return;
-                }
-            }
-            // Title field, then body.
-            let title_rect = Rect::new(
-                l.editor.x() + 28.0,
-                l.editor.y() + 12.0,
-                (l.editor.width() - 470.0).max(120.0),
-                42.0,
-            );
-            if title_rect.contains(pt) {
-                self.focus = Focus::Title;
-                return;
-            }
-            if l.editor.contains(pt) {
-                self.focus = Focus::Body;
-                return;
-            }
         }
-        self.focus = Focus::None;
+        let Some(id) = self.hits.hit(pt).map(str::to_string) else {
+            self.focus = Focus::None;
+            return;
+        };
+        // Focus follows the pointer so a following Tab
+        // continues from the clicked control (ring stays
+        // suppressed for pointer modality unless
+        // always-visible is set).
+        self.a11y.pointer_focus(&id);
+        self.activate(&id);
     }
 
     fn type_text(&mut self, s: &str) {
@@ -1245,9 +1564,283 @@ fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) ->
     w
 }
 
+/// Accessible name for an inspector-panel control id.
+fn panel_label(app: &App, id: &str) -> String {
+    match id {
+        "panel:history" => "History inspector".into(),
+        "panel:links" => "Links inspector".into(),
+        "panel:library" => "Library inspector".into(),
+        "panel:close" => "Close inspector panel".into(),
+        "rev:snapshot" => "Snapshot now".into(),
+        "export-all" => "Export all notes as markdown".into(),
+        _ => {
+            if let Some(rest) = id.strip_prefix("rev-") {
+                if let Some((action, n)) = rest.split_once(':') {
+                    let rev = n.parse::<Id>().ok().and_then(|rid| app.store.revision(rid));
+                    let label = rev
+                        .map(|r| r.display_label())
+                        .unwrap_or_else(|| "revision".into());
+                    return match action {
+                        "restore" => format!("Restore revision {label}"),
+                        "copy" => format!("Restore revision {label} as a copy"),
+                        "pin" => {
+                            if rev.map(|r| r.pinned).unwrap_or(false) {
+                                format!("Unpin revision {label}")
+                            } else {
+                                format!("Pin revision {label}")
+                            }
+                        }
+                        _ => format!("Revision {label}"),
+                    };
+                }
+            }
+            if let Some(n) = id.strip_prefix("goto:") {
+                if let Ok(note_id) = n.parse::<Id>() {
+                    if let Some(note) = app.store.note(note_id) {
+                        return format!("Open note {}", note.display_title());
+                    }
+                }
+            }
+            id.to_string()
+        }
+    }
+}
+
+/// Rebuild the semantic hit registry from the rects recorded
+/// while drawing, in logical Tab order (theme, views, create,
+/// search, notes, editor, inspector). This is the one
+/// registry pointer, keyboard and AT all read, so names,
+/// roles and states cannot drift from what is on screen.
+/// Registration order also decides pointer topmost-wins, so
+/// checklist boxes and panel controls register after the body
+/// they overlap.
+fn register_hits(app: &mut App, w: f32, h: f32) {
+    let l = layout(w, h);
+    app.hits.clear();
+    // Theme segmented control: radio group.
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let active = app.theme.kind == *kind;
+        app.hits.push_semantic(
+            theme_seg_rect(i, w),
+            format!("theme:{}", label.to_ascii_lowercase()),
+            HitMeta::button(format!("{label} theme"))
+                .role(ui::Role::RadioButton)
+                .selected(active)
+                .checked(active)
+                .group("Theme"),
+        );
+    }
+    // Sidebar views: one roving list.
+    for (rect, view) in app.nav_rects.clone() {
+        let active = app.view == view && app.query.trim().is_empty();
+        let count = app.store.count(&view);
+        app.hits.push_semantic(
+            rect,
+            App::view_id(&view),
+            HitMeta::button(format!(
+                "{}, {} {}",
+                view.label(&app.store),
+                count,
+                if count == 1 { "note" } else { "notes" }
+            ))
+            .role(ui::Role::ListItem)
+            .selected(active)
+            .group("Library views"),
+        );
+    }
+    if let Some(r) = app.new_notebook_rect {
+        app.hits
+            .push_semantic(r, "new-notebook", HitMeta::button("New notebook"));
+    }
+    app.hits.push_semantic(
+        new_note_rect(l.list),
+        "new-note",
+        HitMeta::button("New note")
+            .access_key('n')
+            .shortcut("Ctrl+N"),
+    );
+    let search_label = if app.query.is_empty() {
+        "Search notes".to_string()
+    } else {
+        format!("Search notes, {}", app.query)
+    };
+    app.hits.push_semantic(
+        search_rect(l.list),
+        "search",
+        HitMeta::button(search_label)
+            .role(ui::Role::TextField)
+            .access_key('f')
+            .shortcut("Ctrl+F"),
+    );
+    // Note cards: one roving list, selection follows focus.
+    for (rect, id) in app.card_rects.clone() {
+        let Some(note) = app.store.note(id) else {
+            continue;
+        };
+        let mut label = note.display_title().to_string();
+        if note.pinned {
+            label.push_str(", pinned");
+        }
+        if note.archived {
+            label.push_str(", archived");
+        }
+        if note.trashed {
+            label.push_str(", in Trash");
+        }
+        let (done, total) = note.checklist_progress();
+        if total > 0 {
+            label.push_str(&format!(", checklist {done} of {total} done"));
+        }
+        app.hits.push_semantic(
+            rect,
+            format!("note:{id}"),
+            HitMeta::button(label)
+                .role(ui::Role::ListItem)
+                .selected(app.selected == Some(id))
+                .group("Notes"),
+        );
+    }
+    if let Some(note) = app.selected.and_then(|id| app.store.note(id).cloned()) {
+        let title_rect = Rect::new(
+            l.editor.x() + 20.0,
+            l.editor.y() + 10.0,
+            (l.editor.width() - 454.0).max(120.0),
+            44.0,
+        );
+        app.hits.push_semantic(
+            title_rect,
+            "title",
+            HitMeta::button(format!("Note title, {}", note.display_title()))
+                .role(ui::Role::TextField),
+        );
+        let actions: [String; 4] = [
+            if note.pinned {
+                "Unpin note".into()
+            } else {
+                "Pin note".into()
+            },
+            if note.trashed || note.archived {
+                "Restore note".into()
+            } else {
+                "Archive note".into()
+            },
+            if note.trashed && app.confirm_purge == Some(note.id) {
+                "Confirm permanent delete".into()
+            } else if note.trashed {
+                "Delete note permanently".into()
+            } else {
+                "Move note to Trash".into()
+            },
+            "Export note as markdown".into(),
+        ];
+        for (i, label) in actions.iter().enumerate() {
+            let mut meta = HitMeta::button(label.clone());
+            if i == 0 {
+                meta = meta.role(ui::Role::ToggleButton).checked(note.pinned);
+            }
+            app.hits
+                .push_semantic(editor_action_rect(i, l.editor), format!("editor:{i}"), meta);
+        }
+        if let Some(r) = app.add_tag_rect {
+            if app.focus == Focus::Tag {
+                app.hits.push_semantic(
+                    r,
+                    "add-tag",
+                    HitMeta::button(format!("New tag, {}", app.tag_input))
+                        .role(ui::Role::TextField),
+                );
+            } else {
+                app.hits
+                    .push_semantic(r, "add-tag", HitMeta::button("Add tag").access_key('t'));
+            }
+        }
+        // Inspector tabs: tab group, active tab selected.
+        for (label, panel, id) in [
+            ("History", Panel::History, "panel:history"),
+            ("Links", Panel::Links, "panel:links"),
+            ("Library", Panel::Library, "panel:library"),
+        ] {
+            if let Some((rect, _)) = app.panel_rects.iter().find(|(_, pid)| pid == id) {
+                let rect = *rect;
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(format!("{label} inspector"))
+                        .role(ui::Role::Tab)
+                        .selected(app.panel == Some(panel))
+                        .group("Inspector panels"),
+                );
+            }
+        }
+        // Body editor (below the meta/tag row). Checklist
+        // boxes register after it so they win pointer hits.
+        let body_rect = Rect::new(
+            l.editor.x() + 20.0,
+            l.editor.y() + 112.0,
+            (l.editor.width() - 40.0).max(80.0),
+            (l.editor.height() - 112.0).max(40.0),
+        );
+        app.hits.push_semantic(
+            body_rect,
+            "body",
+            HitMeta::button(format!("Note body, {}", note.display_title()))
+                .role(ui::Role::TextField),
+        );
+        // Checklist boxes with their item text and state.
+        let items: Vec<(bool, String)> = parse_markdown(&note.body)
+            .iter()
+            .filter_map(|b| match b {
+                Block::Checkbox { checked, spans, .. } => Some((
+                    *checked,
+                    spans.iter().map(|sp| sp.text.as_str()).collect::<String>(),
+                )),
+                _ => None,
+            })
+            .collect();
+        for (rect, index) in app.checkbox_rects.clone() {
+            let (checked, text) = items.get(index).cloned().unwrap_or((false, String::new()));
+            let label = if text.trim().is_empty() {
+                format!("Checklist item {}", index + 1)
+            } else {
+                text.trim().to_string()
+            };
+            app.hits.push_semantic(
+                rect,
+                format!("checkbox:{index}"),
+                HitMeta::button(label)
+                    .role(ui::Role::CheckBox)
+                    .checked(checked)
+                    .group("Checklist"),
+            );
+        }
+    }
+    // Open inspector panel controls last (topmost). The
+    // panel background is not a control; click() guards it.
+    if app.panel.is_some() {
+        for (rect, id) in app.panel_rects.clone() {
+            if id == "panel:bg" || id.starts_with("panel:") && id != "panel:close" {
+                continue;
+            }
+            let label = panel_label(app, &id);
+            app.hits.push_semantic(rect, id, HitMeta::button(label));
+        }
+    }
+}
+
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let kind = app.theme.kind;
-    let pal = palette(kind);
+    // Accessibility settings (high contrast, reduced
+    // transparency) resolve through the shared surface.
+    let pal = palette_from(app.a11y.palette(kind));
+    app.win_w = w;
+    app.win_h = h;
     let glass = kind == ThemeKind::Glass;
     let l = layout(w, h);
     let mut p = Painter::new(fb);
@@ -1301,6 +1894,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         12.0,
         Color::WHITE.with_alpha(165),
     );
+    // One registry for pointer, keyboard and AT: register
+    // this frame's controls, sync focus, paint the ring on
+    // top, and publish the audited snapshot for the bridge.
+    register_hits(app, w, h);
+    app.a11y.sync_hits(&app.hits);
+    app.a11y.draw_focus_ring(&mut p, &app.a11y.palette(kind));
+    if let (Some(node), _issues) = app.a11y.publish("Crabby Notes", Rect::new(0.0, 0.0, w, h)) {
+        app.a11y_shared.set(node);
+    }
 }
 
 fn chrome_panel(p: &mut Painter, r: Rect, fill: Color, glass: bool) {
@@ -1361,7 +1963,7 @@ fn draw_titlebar(
                 p,
                 r,
                 suite::Btn::Accent,
-                &suite::palette(app.theme.kind),
+                &app.a11y.palette(app.theme.kind),
                 suite::BtnState::default(),
             );
         } else if r.contains(app.hover) {
@@ -1404,7 +2006,7 @@ fn nav_row(
             p,
             r,
             suite::Btn::Accent,
-            &suite::palette(app.theme.kind),
+            &app.a11y.palette(app.theme.kind),
             suite::BtnState::default(),
         );
     } else if r.contains(app.hover) {
@@ -1627,7 +2229,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         p,
         &heading,
         l.list.x() + 16.0,
-        l.list.y() + 36.0,
+        l.list.y() + 14.0 + control_h() * 0.55,
         19.0,
         pal.ink,
         true,
@@ -1641,7 +2243,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         p,
         &count_label,
         l.list.x() + 16.0,
-        l.list.y() + 54.0,
+        l.list.y() + 18.0 + control_h(),
         12.0,
         pal.muted,
     );
@@ -1748,7 +2350,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             card_h,
         );
         let selected = app.selected == Some(*id);
-        let spal = suite::palette(app.theme.kind);
+        let spal = app.a11y.palette(app.theme.kind);
         if selected {
             suite::card_selected(p, r, &spal, glass);
         } else {
@@ -1768,7 +2370,15 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             14.5,
             r.width() - (if note.pinned { 52.0 } else { 28.0 }),
         );
-        text.draw_styled(p, &title, r.x() + 14.0, r.y() + 24.0, 14.5, pal.ink, true);
+        text.draw_styled(
+            p,
+            &title,
+            r.x() + 14.0,
+            r.y() + 24.0 * text_scale(),
+            14.5,
+            pal.ink,
+            true,
+        );
         // Searching shows the ranked hit snippet (centred on the
         // match) instead of the generic excerpt, plus its score
         // in the meta row below.
@@ -1793,7 +2403,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
                 p,
                 line,
                 r.x() + 14.0,
-                r.y() + 44.0 + i as f32 * 17.0,
+                r.y() + (44.0 + i as f32 * 17.0) * text_scale(),
                 12.5,
                 pal.muted,
             );
@@ -1818,9 +2428,17 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
                 meta.push_str("  ·  Archived");
             }
         }
-        let meta = text.fit(&meta, 11.5, r.width() - 110.0);
-        text.draw(p, &meta, r.x() + 14.0, r.bottom() - 12.0, 11.5, pal.faint);
         let (done, total) = note.checklist_progress();
+        // Reserve exactly what the progress bar + label need at
+        // the current scale; a fixed reserve overlapped the bar
+        // at 150%.
+        let reserve = if total > 0 {
+            14.0 + 58.0 + text.width(&format!("{done}/{total}"), 11.5) + 18.0
+        } else {
+            28.0
+        };
+        let meta = text.fit(&meta, 11.5, (r.width() - reserve).max(0.0));
+        text.draw(p, &meta, r.x() + 14.0, r.bottom() - 12.0, 11.5, pal.faint);
         if total > 0 {
             let label = format!("{done}/{total}");
             let lw = text.width(&label, 11.5);
@@ -2698,6 +3316,7 @@ fn draw_span_lines(
     strike_all: bool,
 ) -> f32 {
     let space_w = text.width(" ", size);
+    let eff = size * text_scale();
     for line in wrap_spans(text, spans, size, max_w) {
         let mut pen = x;
         for (word, span) in &line {
@@ -2712,9 +3331,9 @@ fn draw_span_lines(
                 p.rounded_rect(
                     Rect::new(
                         pen - 3.0,
-                        y - size + 2.0,
+                        y - eff + 2.0,
                         text.width(word, size) + 6.0,
-                        size + 6.0,
+                        eff + 6.0,
                     ),
                     4.0,
                     pal.code_bg,
@@ -2726,7 +3345,7 @@ fn draw_span_lines(
                 p.fill_rect(Rect::new(pen, y + 3.0, ww, 1.2), hex(0x2f6fed));
             }
             if span.strike || strike_all {
-                p.fill_rect(Rect::new(pen, y - size * 0.32, ww, 1.4), pal.muted);
+                p.fill_rect(Rect::new(pen, y - eff * 0.32, ww, 1.4), pal.muted);
             }
             pen += ww + space_w;
         }
@@ -2746,6 +3365,9 @@ fn draw_block(
     pal: &Pal,
     clip: Rect,
 ) -> f32 {
+    // All block geometry below was tuned in base px; scale it
+    // with the glyphs or lines overlap at 125%/150% (#11).
+    let ts = text_scale();
     match block {
         Block::Heading { level, spans } => {
             let (size, before, after) = match level {
@@ -2762,15 +3384,15 @@ fn draw_block(
                 p,
                 &spans,
                 x,
-                y + before + size * 0.8,
+                y + (before + size * 0.8) * ts,
                 w,
                 size,
-                size * 1.3,
+                size * 1.3 * ts,
                 pal,
                 pal.ink,
                 false,
             );
-            end + after - size * 0.3
+            end + (after - size * 0.3) * ts
         }
         Block::Paragraph { spans } => {
             draw_span_lines(
@@ -2778,31 +3400,31 @@ fn draw_block(
                 p,
                 spans,
                 x,
-                y + 15.0,
+                y + 15.0 * ts,
                 w,
                 14.5,
-                22.0,
+                22.0 * ts,
                 pal,
                 pal.ink,
                 false,
-            ) + 8.0
+            ) + 8.0 * ts
         }
         Block::Bullet { depth, spans } => {
             let indent = *depth as f32 * 22.0;
-            p.circle(Point::new(x + indent + 5.0, y + 10.0), 3.2, CRAB);
+            p.circle(Point::new(x + indent + 5.0, y + 10.0 * ts), 3.2, CRAB);
             draw_span_lines(
                 text,
                 p,
                 spans,
-                x + indent + 20.0,
-                y + 15.0,
-                w - indent - 20.0,
+                x + indent + 20.0 * ts,
+                y + 15.0 * ts,
+                w - indent - 20.0 * ts,
                 14.5,
-                22.0,
+                22.0 * ts,
                 pal,
                 pal.ink,
                 false,
-            ) + 3.0
+            ) + 3.0 * ts
         }
         Block::Ordered {
             depth,
@@ -2811,20 +3433,20 @@ fn draw_block(
         } => {
             let indent = *depth as f32 * 22.0;
             let label = format!("{number}.");
-            text.draw_styled(p, &label, x + indent, y + 15.0, 14.5, CRAB, true);
+            text.draw_styled(p, &label, x + indent, y + 15.0 * ts, 14.5, CRAB, true);
             draw_span_lines(
                 text,
                 p,
                 spans,
-                x + indent + 26.0,
-                y + 15.0,
-                w - indent - 26.0,
+                x + indent + 26.0 * ts,
+                y + 15.0 * ts,
+                w - indent - 26.0 * ts,
                 14.5,
-                22.0,
+                22.0 * ts,
                 pal,
                 pal.ink,
                 false,
-            ) + 3.0
+            ) + 3.0 * ts
         }
         Block::Checkbox {
             depth,
@@ -2833,7 +3455,7 @@ fn draw_block(
             spans,
         } => {
             let indent = *depth as f32 * 22.0;
-            let box_rect = Rect::new(x + indent, y + 2.0, 19.0, 19.0);
+            let box_rect = Rect::new(x + indent, y + 2.0 * ts, 19.0 * ts, 19.0 * ts);
             if *checked {
                 p.rounded_rect(box_rect, 5.0, Color::rgb(0x1f, 0x9d, 0x6b));
                 icon(p, Icon::Check, box_rect.center(), 5.5, Color::WHITE);
@@ -2853,22 +3475,22 @@ fn draw_block(
                 text,
                 p,
                 spans,
-                x + indent + 30.0,
-                y + 16.0,
-                w - indent - 30.0,
+                x + indent + 30.0 * ts,
+                y + 16.0 * ts,
+                w - indent - 30.0 * ts,
                 14.5,
-                22.0,
+                22.0 * ts,
                 pal,
                 base,
                 *checked,
-            ) + 4.0
+            ) + 4.0 * ts
         }
         Block::Code {
             language,
             text: code,
         } => {
             let lines: Vec<&str> = code.lines().collect();
-            let box_h = 30.0 + lines.len().max(1) as f32 * 19.0 + 10.0;
+            let box_h = (30.0 + lines.len().max(1) as f32 * 19.0 + 10.0) * ts;
             let r = Rect::new(x, y + 4.0, w, box_h);
             p.rounded_rect(r, 10.0, pal.code_bg);
             p.border(r, 10.0, 1.0, pal.border);
@@ -2877,19 +3499,19 @@ fn draw_block(
             } else {
                 language.as_str()
             };
-            text.draw_styled(p, label, x + 14.0, y + 24.0, 11.0, pal.faint, true);
+            text.draw_styled(p, label, x + 14.0, y + 24.0 * ts, 11.0, pal.faint, true);
             for (i, line) in lines.iter().enumerate() {
                 let line = text.fit(line, 13.0, w - 28.0);
                 text.draw(
                     p,
                     &line,
                     x + 14.0,
-                    y + 46.0 + i as f32 * 19.0,
+                    y + (46.0 + i as f32 * 19.0) * ts,
                     13.0,
                     pal.ink,
                 );
             }
-            y + box_h + 14.0
+            y + box_h + 14.0 * ts
         }
         Block::Quote { spans } => {
             let end = draw_span_lines(
@@ -2897,20 +3519,20 @@ fn draw_block(
                 p,
                 spans,
                 x + 18.0,
-                y + 15.0,
+                y + 15.0 * ts,
                 w - 18.0,
                 14.5,
-                22.0,
+                22.0 * ts,
                 pal,
                 pal.muted,
                 false,
             );
             p.rounded_rect(
-                Rect::new(x, y + 2.0, 4.0, (end - y - 6.0).max(18.0)),
+                Rect::new(x, y + 2.0 * ts, 4.0, (end - y - 6.0 * ts).max(18.0 * ts)),
                 2.0,
                 CRAB,
             );
-            end + 8.0
+            end + 8.0 * ts
         }
         Block::Table {
             header,
@@ -2919,7 +3541,7 @@ fn draw_block(
         } => {
             let cols = header.len().max(1);
             let col_w = w / cols as f32;
-            let row_h = 30.0;
+            let row_h = 30.0 * ts;
             let cell_text =
                 |spans: &[Span]| -> String { spans.iter().map(|s| s.text.as_str()).collect() };
             // Header band + bold header cells.
@@ -2932,7 +3554,7 @@ fn draw_block(
                     Some(crabby_notes::Align::Right) => x + (i + 1) as f32 * col_w - tw - 10.0,
                     _ => x + i as f32 * col_w + 10.0,
                 };
-                text.draw_styled(p, &label, cx, y + 24.0, 13.5, pal.ink, true);
+                text.draw_styled(p, &label, cx, y + 24.0 * ts, 13.5, pal.ink, true);
             }
             let mut cy = y + 4.0 + row_h;
             for row in rows {
@@ -2946,18 +3568,18 @@ fn draw_block(
                         Some(crabby_notes::Align::Right) => x + (i + 1) as f32 * col_w - tw - 10.0,
                         _ => x + i as f32 * col_w + 10.0,
                     };
-                    text.draw(p, &label, cx, cy + 20.0, 13.5, pal.ink);
+                    text.draw(p, &label, cx, cy + 20.0 * ts, 13.5, pal.ink);
                 }
                 cy += row_h;
                 p.fill_rect(Rect::new(x, cy - 4.0, w, 1.0), pal.border);
             }
-            cy + 8.0
+            cy + 8.0 * ts
         }
         Block::Image { alt, src, title } => {
             // Attachment card: image bytes resolve through the
             // note's attachments; the preview card names the file
             // honestly instead of faking a render.
-            let card_h = 64.0;
+            let card_h = 64.0 * ts;
             let r = Rect::new(x, y + 4.0, w, card_h);
             p.rounded_rect(r, 10.0, pal.card);
             p.border(r, 10.0, 1.0, pal.border);
@@ -2967,18 +3589,18 @@ fn draw_block(
                 alt.clone()
             };
             let label = text.fit(&label, 14.5, w - 32.0);
-            text.draw_styled(p, &label, x + 16.0, y + 30.0, 14.5, pal.ink, true);
+            text.draw_styled(p, &label, x + 16.0, y + 30.0 * ts, 14.5, pal.ink, true);
             let sub = match title {
                 Some(t) => format!("{src} - {t}"),
                 None => src.clone(),
             };
             let sub = text.fit(&sub, 12.0, w - 32.0);
-            text.draw(p, &sub, x + 16.0, y + 52.0, 12.0, pal.muted);
-            y + card_h + 14.0
+            text.draw(p, &sub, x + 16.0, y + 52.0 * ts, 12.0, pal.muted);
+            y + card_h + 14.0 * ts
         }
         Block::Rule => {
-            p.fill_rect(Rect::new(x, y + 10.0, w, 1.0), pal.border);
-            y + 22.0
+            p.fill_rect(Rect::new(x, y + 10.0 * ts, w, 1.0), pal.border);
+            y + 22.0 * ts
         }
     }
 }
@@ -3058,9 +3680,12 @@ Ctrl+Y undo/redo, Ctrl+Backspace deletes a word); the body shows
 markdown source while editing, Esc returns to the preview.
 Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|
-library|search renders those states for screenshots.
+library|search|a11y-focus renders those states for screenshots.
 History / Links / Library chips open inspector panels
 (revision restore/copy/pin, link health, export all).
+Keyboard: Tab/Shift+Tab move focus through every control,
+arrows move within view/note/theme/panel-tab groups,
+Enter/Space activates the focused control.
 ";
 
 fn main() {
@@ -3159,10 +3784,25 @@ fn main() {
                 app.tag_input = "release".into();
                 app.status = "Type a tag, Enter adds it, Esc cancels.".into();
             }
+            Ok("a11y-focus") => {
+                app.status =
+                    "Keyboard focus on Search. Tab moves, Enter or Space activates.".into();
+            }
             _ => {}
         }
         let (w, h) = (1440u32, 900u32);
         let mut fb = Framebuffer::new(w, h);
+        if std::env::var("CRABBY_NOTES_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+            // Warm draw registers the controls; Tab through to
+            // Search so the focus ring is visible.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            for _ in 0..24 {
+                if app.a11y.focused_id() == Some("search") {
+                    break;
+                }
+                app.handle_nav_key(Key::Tab, Modifiers::NONE);
+            }
+        }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
         if let Some(parent) = PathBuf::from(&path).parent() {
@@ -3188,6 +3828,19 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge: serves the published tree and queues
+    // Action/EditableText/Selection commands back to the app.
+    // Graceful when no a11y bus is present;
+    // CRABBY_A11Y_DISABLE=1 opts out, as in Explorer.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Notes"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     let mut dirty = true;
     loop {
         if app.dirty_since.is_some() {
@@ -3241,128 +3894,143 @@ fn main() {
                 modifiers,
             }) => {
                 let primary = modifiers.primary();
-                match key {
-                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'n') => app.new_note(),
-                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'d') => {
-                        app.duplicate_selected()
-                    }
-                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'h') => {
-                        app.panel = Some(Panel::History)
-                    }
-                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'l') => {
-                        app.panel = Some(Panel::Links)
-                    }
-                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'e') => {
-                        app.panel = Some(Panel::Library)
-                    }
-                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
-                        app.focus = Focus::Search
-                    }
-                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => app.save_now(),
-                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'z') && !modifiers.shift => {
-                        let undone = match app.focus {
-                            Focus::Title => app.title_buf.undo(),
-                            Focus::Body => app.body_buf.undo(),
-                            _ => false,
-                        };
-                        if undone {
-                            app.commit_buffers();
-                            app.status = "Undone.".into();
+                if !app.handle_nav_key(key, modifiers) {
+                    match key {
+                        Key::Char(c) if primary && c.eq_ignore_ascii_case(&'n') => {
+                            app.new_note();
+                            app.focus_control("title");
                         }
-                    }
-                    Key::Char(c)
-                        if primary
-                            && (c.eq_ignore_ascii_case(&'y')
-                                || (c.eq_ignore_ascii_case(&'z') && modifiers.shift)) =>
-                    {
-                        let redone = match app.focus {
-                            Focus::Title => app.title_buf.redo(),
-                            Focus::Body => app.body_buf.redo(),
-                            _ => false,
-                        };
-                        if redone {
-                            app.commit_buffers();
-                            app.status = "Redone.".into();
+                        Key::Char(c) if primary && c.eq_ignore_ascii_case(&'d') => {
+                            app.duplicate_selected()
                         }
-                    }
-                    Key::Escape => {
-                        app.panel = None;
-                        if app.focus == Focus::Search && !app.query.is_empty() {
-                            app.query.clear();
-                            let ids = app.visible_ids();
-                            app.selected = ids.first().copied();
-                            app.sync_buffers();
+                        Key::Char(c) if primary && c.eq_ignore_ascii_case(&'h') => {
+                            app.panel = Some(Panel::History)
                         }
-                        if matches!(app.focus, Focus::Notebook(_)) {
-                            app.confirm_field();
+                        Key::Char(c) if primary && c.eq_ignore_ascii_case(&'l') => {
+                            app.panel = Some(Panel::Links)
                         }
-                        app.tag_input.clear();
-                        app.confirm_purge = None;
-                        app.focus = Focus::None;
-                    }
-                    Key::Backspace if primary => {
-                        let done = match app.focus {
-                            Focus::Title => app.title_buf.delete_word_back(),
-                            Focus::Body => app.body_buf.delete_word_back(),
-                            _ => false,
-                        };
-                        if done {
-                            app.commit_buffers();
+                        Key::Char(c) if primary && c.eq_ignore_ascii_case(&'e') => {
+                            app.panel = Some(Panel::Library)
                         }
-                    }
-                    Key::Backspace => app.backspace(),
-                    Key::Enter => {
-                        if matches!(app.focus, Focus::Tag | Focus::Notebook(_)) {
-                            app.confirm_field();
-                        } else if app.focus == Focus::Body {
-                            app.type_text("\n");
-                        } else if app.focus == Focus::Title {
-                            app.focus = Focus::Body;
+                        Key::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
+                            app.focus = Focus::Search;
+                            app.focus_control("search");
                         }
-                    }
-                    Key::Left if matches!(app.focus, Focus::Title) => app.title_buf.move_left(),
-                    Key::Right if matches!(app.focus, Focus::Title) => app.title_buf.move_right(),
-                    Key::Left if matches!(app.focus, Focus::Body) => app.body_buf.move_left(),
-                    Key::Right if matches!(app.focus, Focus::Body) => app.body_buf.move_right(),
-                    Key::Home if matches!(app.focus, Focus::Title) => app.title_buf.move_home(),
-                    Key::End if matches!(app.focus, Focus::Title) => app.title_buf.move_end(),
-                    Key::Home if matches!(app.focus, Focus::Body) => app.body_buf.move_home(),
-                    Key::End if matches!(app.focus, Focus::Body) => app.body_buf.move_end(),
-                    Key::Down if app.focus == Focus::Body => app.body_buf.move_vertical(1),
-                    Key::Up if app.focus == Focus::Body => app.body_buf.move_vertical(-1),
-                    Key::Down if app.focus == Focus::None || app.focus == Focus::Search => {
-                        app.move_selection(1)
-                    }
-                    Key::Up if app.focus == Focus::None || app.focus == Focus::Search => {
-                        app.move_selection(-1)
-                    }
-                    Key::Delete if app.focus == Focus::Title => {
-                        if app.title_buf.delete_forward() {
-                            app.commit_buffers();
-                        }
-                    }
-                    Key::Delete if app.focus == Focus::Body => {
-                        if app.body_buf.delete_forward() {
-                            app.commit_buffers();
-                        }
-                    }
-                    Key::Delete if app.focus == Focus::None => {
-                        if let Some(id) = app.selected {
-                            let trashed = app.store.note(id).map(|n| n.trashed).unwrap_or(false);
-                            if trashed {
-                                app.editor_action(2);
-                            } else {
-                                app.store.trash(id, now_unix());
-                                app.after_change("Moved to Trash. Restore it from the Trash view.");
+                        Key::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => app.save_now(),
+                        Key::Char(c)
+                            if primary && c.eq_ignore_ascii_case(&'z') && !modifiers.shift =>
+                        {
+                            let undone = match app.focus {
+                                Focus::Title => app.title_buf.undo(),
+                                Focus::Body => app.body_buf.undo(),
+                                _ => false,
+                            };
+                            if undone {
+                                app.commit_buffers();
+                                app.status = "Undone.".into();
                             }
                         }
+                        Key::Char(c)
+                            if primary
+                                && (c.eq_ignore_ascii_case(&'y')
+                                    || (c.eq_ignore_ascii_case(&'z') && modifiers.shift)) =>
+                        {
+                            let redone = match app.focus {
+                                Focus::Title => app.title_buf.redo(),
+                                Focus::Body => app.body_buf.redo(),
+                                _ => false,
+                            };
+                            if redone {
+                                app.commit_buffers();
+                                app.status = "Redone.".into();
+                            }
+                        }
+                        Key::Escape => {
+                            app.panel = None;
+                            if app.focus == Focus::Search && !app.query.is_empty() {
+                                app.query.clear();
+                                let ids = app.visible_ids();
+                                app.selected = ids.first().copied();
+                                app.sync_buffers();
+                            }
+                            if matches!(app.focus, Focus::Notebook(_)) {
+                                app.confirm_field();
+                            }
+                            app.tag_input.clear();
+                            app.confirm_purge = None;
+                            app.focus = Focus::None;
+                        }
+                        Key::Backspace if primary => {
+                            let done = match app.focus {
+                                Focus::Title => app.title_buf.delete_word_back(),
+                                Focus::Body => app.body_buf.delete_word_back(),
+                                _ => false,
+                            };
+                            if done {
+                                app.commit_buffers();
+                            }
+                        }
+                        Key::Backspace => app.backspace(),
+                        Key::Enter => {
+                            if matches!(app.focus, Focus::Tag | Focus::Notebook(_)) {
+                                app.confirm_field();
+                            } else if app.focus == Focus::Body {
+                                app.type_text("\n");
+                            } else if app.focus == Focus::Title {
+                                app.focus = Focus::Body;
+                            }
+                        }
+                        Key::Left if matches!(app.focus, Focus::Title) => app.title_buf.move_left(),
+                        Key::Right if matches!(app.focus, Focus::Title) => {
+                            app.title_buf.move_right()
+                        }
+                        Key::Left if matches!(app.focus, Focus::Body) => app.body_buf.move_left(),
+                        Key::Right if matches!(app.focus, Focus::Body) => app.body_buf.move_right(),
+                        Key::Home if matches!(app.focus, Focus::Title) => app.title_buf.move_home(),
+                        Key::End if matches!(app.focus, Focus::Title) => app.title_buf.move_end(),
+                        Key::Home if matches!(app.focus, Focus::Body) => app.body_buf.move_home(),
+                        Key::End if matches!(app.focus, Focus::Body) => app.body_buf.move_end(),
+                        Key::Down if app.focus == Focus::Body => app.body_buf.move_vertical(1),
+                        Key::Up if app.focus == Focus::Body => app.body_buf.move_vertical(-1),
+                        Key::Down if app.focus == Focus::None || app.focus == Focus::Search => {
+                            app.move_selection(1)
+                        }
+                        Key::Up if app.focus == Focus::None || app.focus == Focus::Search => {
+                            app.move_selection(-1)
+                        }
+                        Key::Delete if app.focus == Focus::Title => {
+                            if app.title_buf.delete_forward() {
+                                app.commit_buffers();
+                            }
+                        }
+                        Key::Delete if app.focus == Focus::Body => {
+                            if app.body_buf.delete_forward() {
+                                app.commit_buffers();
+                            }
+                        }
+                        Key::Delete if app.focus == Focus::None => {
+                            if let Some(id) = app.selected {
+                                let trashed =
+                                    app.store.note(id).map(|n| n.trashed).unwrap_or(false);
+                                if trashed {
+                                    app.editor_action(2);
+                                } else {
+                                    app.store.trash(id, now_unix());
+                                    app.after_change(
+                                        "Moved to Trash. Restore it from the Trash view.",
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    Key::Tab if app.focus == Focus::Title => app.focus = Focus::Body,
-                    _ => {}
                 }
                 dirty = true;
             }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         if dirty {
             let scale = window.scale_factor();
@@ -3451,5 +4119,242 @@ mod gui_wiring_tests {
         assert!(!hits.is_empty());
         assert!(hits[0].snippet.to_lowercase().contains("markdown"));
         assert_eq!(app.visible_ids()[0], hits[0].note_id);
+    }
+
+    fn drawn_app() -> App {
+        let mut app = demo_app();
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1440, 900);
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        app
+    }
+
+    fn tab(app: &mut App) {
+        assert!(app.handle_nav_key(Key::Tab, Modifiers::NONE));
+    }
+
+    #[test]
+    fn a11y_tree_names_roles_states_publish_clean() {
+        let mut app = drawn_app();
+        // Panel open so its controls are in the tree too.
+        app.panel = Some(Panel::History);
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1440, 900);
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Notes", Rect::new(0.0, 0.0, 1440.0, 900.0));
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "{issues:?}"
+        );
+        let node = node.expect("audited tree");
+        let theme = node.find_by_action_id("theme:light").unwrap();
+        assert_eq!(theme.role, ui::Role::RadioButton);
+        assert!(theme.state.selected && theme.state.checked);
+        assert_eq!(theme.name, "Light theme");
+        let view = node.find_by_action_id("view:all").unwrap();
+        assert_eq!(view.role, ui::Role::ListItem);
+        assert!(view.state.selected);
+        assert!(view.name.starts_with("All Notes,"), "{}", view.name);
+        let search = node.find_by_action_id("search").unwrap();
+        assert_eq!(search.role, ui::Role::TextField);
+        let selected = app.selected.unwrap();
+        let card = node.find_by_action_id(&format!("note:{selected}")).unwrap();
+        assert!(card.state.selected);
+        assert!(
+            card.name.contains("Welcome to Crabby Notes"),
+            "{}",
+            card.name
+        );
+        assert!(card.name.contains("pinned"), "{}", card.name);
+        let title = node.find_by_action_id("title").unwrap();
+        assert_eq!(title.role, ui::Role::TextField);
+        let pin = node.find_by_action_id("editor:0").unwrap();
+        assert_eq!(pin.role, ui::Role::ToggleButton);
+        assert!(pin.state.checked, "welcome note is pinned");
+        let body = node.find_by_action_id("body").unwrap();
+        assert_eq!(body.role, ui::Role::TextField);
+        let first_box = node.find_by_action_id("checkbox:0").unwrap();
+        assert_eq!(first_box.role, ui::Role::CheckBox);
+        assert!(first_box.state.checked);
+        assert!(first_box.name.contains("Open a note"), "{}", first_box.name);
+        let second_box = node.find_by_action_id("checkbox:1").unwrap();
+        assert!(!second_box.state.checked);
+        let tab_node = node.find_by_action_id("panel:history").unwrap();
+        assert_eq!(tab_node.role, ui::Role::Tab);
+        assert!(tab_node.state.selected);
+        assert!(node.find_by_action_id("rev:snapshot").is_some());
+        assert!(node.find_by_action_id("panel:close").is_some());
+        // The shared snapshot the bridge serves was published.
+        let (snapshot, _gen) = app.a11y_shared.snapshot();
+        assert!(snapshot.is_some());
+    }
+
+    #[test]
+    fn keyboard_tab_order_and_activation_share_click_paths() {
+        let mut app = drawn_app();
+        // Theme group (selected member), views group (selected
+        // member), New Notebook, New Note, search...
+        tab(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("theme:light"));
+        tab(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("view:all"));
+        tab(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("new-notebook"));
+        tab(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("new-note"));
+        tab(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("search"));
+        assert_eq!(app.focus, Focus::Search, "typing lands in search");
+        app.type_text("groceries");
+        assert_eq!(app.query, "groceries");
+        // Shift+Tab back to New Note; Enter creates a note and
+        // lands editing its title, exactly like a click.
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert!(app.handle_nav_key(Key::Tab, shift));
+        assert_eq!(app.a11y.focused_id(), Some("new-note"));
+        let before = app.store.notes.len();
+        assert!(app.handle_nav_key(Key::Enter, Modifiers::NONE));
+        assert_eq!(app.store.notes.len(), before + 1);
+        assert_eq!(app.focus, Focus::Title);
+        assert_eq!(app.a11y.focused_id(), Some("title"));
+        // Alt+F jumps to search from anywhere.
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        assert!(app.handle_nav_key(Key::Char('f'), alt));
+        assert_eq!(app.a11y.focused_id(), Some("search"));
+        assert_eq!(app.focus, Focus::Search);
+    }
+
+    #[test]
+    fn arrows_move_within_groups_and_select() {
+        let mut app = drawn_app();
+        assert!(app.focus_control("view:all"));
+        assert!(app.handle_nav_key(Key::Down, Modifiers::NONE));
+        assert_eq!(app.a11y.focused_id(), Some("view:pinned"));
+        assert_eq!(app.view, View::Pinned, "selection follows focus");
+        // Note list: arrowing selects the next card.
+        assert!(app.focus_control("view:all"));
+        app.activate("view:all");
+        let first = app.selected.unwrap();
+        assert!(app.focus_control(&format!("note:{first}")));
+        assert!(app.handle_nav_key(Key::Down, Modifiers::NONE));
+        assert_ne!(app.selected, Some(first));
+        assert_eq!(
+            app.a11y.focused_id(),
+            Some(format!("note:{}", app.selected.unwrap()).as_str())
+        );
+        // Theme radios: Right switches theme.
+        assert!(app.focus_control("theme:light"));
+        assert!(app.handle_nav_key(Key::Right, Modifiers::NONE));
+        assert_eq!(app.theme.kind, ThemeKind::Dark);
+        // Inspector tabs: Right opens the next panel.
+        assert!(app.focus_control("panel:history"));
+        assert!(app.handle_nav_key(Key::Right, Modifiers::NONE));
+        assert_eq!(app.panel, Some(Panel::Links));
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        let mut app = drawn_app();
+        let selected = app.selected.unwrap();
+        assert!(app.store.note(selected).unwrap().pinned);
+        // Activate unpins via the editor action path.
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "editor:0".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(!app.store.note(selected).unwrap().pinned);
+        // Checkbox toggle via AT.
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "checkbox:1".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(app
+            .store
+            .note(selected)
+            .unwrap()
+            .body
+            .contains("[x] Tick a checkbox"));
+        // EditableText on search and title.
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "search".into(),
+            text: "groceries".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.query, "groceries");
+        assert_eq!(app.focus, Focus::Search);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "title".into(),
+            text: "Renamed by AT".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(
+            app.store.note(app.selected.unwrap()).unwrap().title,
+            "Renamed by AT"
+        );
+        // Selection container: second child of Notes group.
+        app.query.clear();
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1440, 900);
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        let ids = app.visible_ids();
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Notes".into(),
+            index: 1,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.selected, Some(ids[1]));
+        // Focus command lands editing focus on the body.
+        app.a11y_shared.push_command(ui::A11yCommand::Focus {
+            action_id: "body".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.focus, Focus::Body);
+        assert!(!app.poll_a11y_commands(), "queue drained");
+    }
+
+    #[test]
+    fn pointer_click_uses_semantic_registry() {
+        let mut app = drawn_app();
+        // Click the search field centre: focus follows pointer.
+        let sr = search_rect(layout(1440.0, 900.0).list);
+        app.click(sr.center(), 1440.0, 900.0);
+        assert_eq!(app.focus, Focus::Search);
+        assert_eq!(app.a11y.focused_id(), Some("search"));
+        // Click a checklist box: toggles instead of entering
+        // body editing (boxes register after the body).
+        let (box_rect, _) = app.checkbox_rects[1];
+        app.click(box_rect.center(), 1440.0, 900.0);
+        let selected = app.selected.unwrap();
+        assert!(app
+            .store
+            .note(selected)
+            .unwrap()
+            .body
+            .contains("[x] Tick a checkbox"));
+        assert_eq!(app.a11y.focused_id(), Some("checkbox:1"));
+        // Panel background swallows clicks.
+        app.panel = Some(Panel::Library);
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1440, 900);
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        let (bg, _) = app
+            .panel_rects
+            .iter()
+            .find(|(_, id)| id == "panel:bg")
+            .unwrap();
+        let bg = *bg;
+        app.focus = Focus::None;
+        app.click(Point::new(bg.x() + 6.0, bg.y() + 6.0), 1440.0, 900.0);
+        assert_eq!(app.focus, Focus::None, "no fall-through to body");
+        assert_eq!(app.panel, Some(Panel::Library));
     }
 }

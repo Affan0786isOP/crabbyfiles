@@ -26,8 +26,9 @@
 //! - [`bzip2`]: bzip2 decoder (Huffman, inverse BWT, RLE stages, CRC)
 //! - [`zstd`]: zstd decoder (frames, Huffman literals, FSE sequences)
 //! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate/LZMA)
-//! - [`rar`]: RAR5 + RAR4 reader (stored entries; compressed
-//!   entries list only, encrypted/split are honest `Unsupported`)
+//! - [`rar`]: RAR5 + RAR4 reader (RAR5 stored + compressed and
+//!   RAR4 stored entries readable, incl. split volume sets;
+//!   RAR4-compressed/solid/encrypted are honest `Unsupported`)
 //! - [`nearby`]: nearby sharing (identity, mDNS, SPAKE2-style PAKE
 //!   + Noise-style XXpsk0 encrypted TCP transfer, trusted-device
 //!   TOFU store, pause/resume/cancel transfer control)

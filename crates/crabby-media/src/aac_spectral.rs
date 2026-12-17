@@ -1,0 +1,1420 @@
+//! AAC spectral decoding: `raw_data_block` element parsing,
+//! `ics_info`, section data, scalefactor data and Huffman
+//! spectral data (ISO/IEC 14496-3 §4.6.2 syntax, §4.6.3
+//! inverse quantization, §4.6.8 Huffman coding), producing
+//! per-channel quantized coefficients and the dequantized
+//! spectrum that [`crate::aac_synth::AacFilterbank`] consumes.
+//! Normative numbers (codebooks, scalefactor bands) live in
+//! [`crate::aac_tables`].
+//!
+//! What is real here: single/channel-pair/LFE elements, fill
+//! and data-stream element skipping, window sequence/shape,
+//! max_sfb and short-window grouping, section codebooks with
+//! run-length section lengths, differentially coded
+//! scalefactors (including the noise-energy and intensity-
+//! position accumulators, so parsing stays bit-exact when
+//! those tools are present), all eleven spectral Huffman
+//! codebooks with sign bits and the codebook-11 escape,
+//! pulse data (parsed and applied), mid/side stereo (parsed
+//! and applied in the dequantized domain), and TNS data
+//! (parsed in full and reported).
+//!
+//! What is not: TNS filtering, perceptual noise substitution
+//! noise generation, and intensity-stereo reconstruction are
+//! parsed and flagged in [`AacRawDataBlock::unapplied_tools`]
+//! but not applied — a spectrum carrying those flags is not
+//! yet the finished spectrum, and callers must not present it
+//! as one. Coupling channel elements, program config
+//! elements, AAC Main prediction, LTP data, SSR gain control
+//! and error-resilient (ER) syntax are rejected with an
+//! honest `Unsupported`, never silently misparsed. The
+//! 960/120-sample frame lengths are likewise not handled
+//! (1024/128 only, matching [`crate::aac_synth`]).
+
+use crate::aac::AacProfile;
+use crate::aac_synth::{aac_inverse_quantize, AacWindowSequence, AacWindowShape};
+use crate::aac_tables;
+use crate::decoder::{DecodeError, DecodeResult};
+
+/// Band type / section codebook values above the spectral
+/// codebooks (ISO/IEC 14496-3 table 4.46).
+pub const SECT_CB_NOISE: u8 = 13;
+pub const SECT_CB_INTENSITY2: u8 = 14;
+pub const SECT_CB_INTENSITY: u8 = 15;
+
+/// Tools whose syntax was parsed but whose signal processing
+/// is not applied yet. Presence of any of these means the
+/// dequantized spectrum is incomplete.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AacUnappliedTools {
+    /// Temporal noise shaping filters present (parsed, not run).
+    pub tns: bool,
+    /// Perceptual noise substitution bands present (noise
+    /// energies parsed; no noise generated, bands are zero).
+    pub pns: bool,
+    /// Intensity-stereo bands present (positions parsed; the
+    /// right channel's bands are left zero).
+    pub intensity: bool,
+}
+
+impl AacUnappliedTools {
+    pub fn any(&self) -> bool {
+        self.tns || self.pns || self.intensity
+    }
+    /// Human-readable list for status/error text.
+    pub fn describe(&self) -> String {
+        let mut names = Vec::new();
+        if self.tns {
+            names.push("TNS filtering");
+        }
+        if self.pns {
+            names.push("PNS noise generation");
+        }
+        if self.intensity {
+            names.push("intensity stereo");
+        }
+        names.join(", ")
+    }
+    fn merge(&mut self, other: AacUnappliedTools) {
+        self.tns |= other.tns;
+        self.pns |= other.pns;
+        self.intensity |= other.intensity;
+    }
+}
+
+/// Parsed `ics_info` plus derived grouping/band layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AacIcsInfo {
+    pub window_sequence: AacWindowSequence,
+    pub window_shape: AacWindowShape,
+    pub max_sfb: usize,
+    /// Windows per group (1 group of 1 for long windows).
+    pub window_group_length: Vec<usize>,
+    /// Scalefactor band offsets within one window (long:
+    /// 0..=1024 domain, short: 0..=128), `num_swb + 1` entries.
+    pub swb_offsets: &'static [u16],
+    pub num_swb: usize,
+}
+
+impl AacIcsInfo {
+    pub fn is_eight_short(&self) -> bool {
+        self.window_sequence.is_eight_short()
+    }
+    pub fn num_window_groups(&self) -> usize {
+        self.window_group_length.len()
+    }
+    /// First window index of group `g`.
+    fn group_first_window(&self, g: usize) -> usize {
+        self.window_group_length[..g].iter().sum()
+    }
+}
+
+/// One parsed TNS filter (syntax only; see module docs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AacTnsFilter {
+    pub length: u8,
+    pub order: u8,
+    pub direction: bool,
+    pub coef_compress: bool,
+    pub coef: Vec<u8>,
+}
+
+/// One channel of a decoded raw data block.
+#[derive(Clone, Debug)]
+pub struct AacChannel {
+    pub ics: AacIcsInfo,
+    pub global_gain: u8,
+    /// Section codebook per [group][sfb], `max_sfb` entries
+    /// per group.
+    pub sect_cb: Vec<Vec<u8>>,
+    /// Absolute scalefactor (or noise energy / intensity
+    /// position for those band types) per [group][sfb].
+    pub scalefactors: Vec<Vec<i32>>,
+    /// Quantized spectral coefficients, 1024, in window order
+    /// (eight-short blocks de-grouped to window-major).
+    /// Pulse data has been applied.
+    pub quantized: [i32; 1024],
+    /// Scalefactor governing each coefficient (0 where the
+    /// band carries no spectral data).
+    pub coeff_scalefactor: [i32; 1024],
+    /// Dequantized spectrum ready for the filterbank, with
+    /// mid/side stereo already applied where signalled.
+    pub spectrum: [f32; 1024],
+    /// TNS filters per window (empty when absent).
+    pub tns_filters: Vec<Vec<AacTnsFilter>>,
+    pub unapplied_tools: AacUnappliedTools,
+}
+
+/// A decoded `raw_data_block` (one ADTS frame payload, or one
+/// MP4 sample): channels in element order.
+#[derive(Clone, Debug)]
+pub struct AacRawDataBlock {
+    pub channels: Vec<AacChannel>,
+    /// True when mid/side stereo was signalled and applied.
+    pub ms_applied: bool,
+    pub unapplied_tools: AacUnappliedTools,
+    /// Bits consumed by elements (excluding final padding).
+    pub bits_consumed: usize,
+}
+
+// ------------------------------------------------------------------
+// Bit reader
+// ------------------------------------------------------------------
+
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Bits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn remaining(&self) -> usize {
+        self.data.len() * 8 - self.pos
+    }
+    fn get(&mut self, n: usize) -> DecodeResult<u32> {
+        if self.remaining() < n {
+            return Err(DecodeError::Invalid("AAC raw data block truncated".into()));
+        }
+        let mut value = 0u32;
+        for _ in 0..n {
+            let byte = self.data[self.pos / 8];
+            let bit = (byte >> (7 - (self.pos % 8))) & 1;
+            value = (value << 1) | bit as u32;
+            self.pos += 1;
+        }
+        Ok(value)
+    }
+    fn flag(&mut self) -> DecodeResult<bool> {
+        Ok(self.get(1)? != 0)
+    }
+    fn peek(&self, n: usize) -> u32 {
+        // Zero-padded peek for Huffman matching; `get` still
+        // enforces the real end of the block when consuming.
+        let mut value = 0u32;
+        for i in 0..n {
+            let p = self.pos + i;
+            let bit = if p < self.data.len() * 8 {
+                (self.data[p / 8] >> (7 - (p % 8))) & 1
+            } else {
+                0
+            };
+            value = (value << 1) | bit as u32;
+        }
+        value
+    }
+}
+
+// ------------------------------------------------------------------
+// Huffman decoding
+// ------------------------------------------------------------------
+
+/// Decode one Huffman codeword from a (codes, bits) table.
+/// Tables are complete prefix codes (validated in
+/// [`crate::aac_tables`] tests), so a match always exists
+/// when enough bits remain; the longest codeword bounds the
+/// peek.
+fn huffman_decode<T>(bits: &mut Bits, codes: &[T], lengths: &[u8]) -> DecodeResult<usize>
+where
+    T: Copy + Into<u32>,
+{
+    let max_len = *lengths.iter().max().unwrap_or(&0) as usize;
+    if bits.remaining() == 0 {
+        return Err(DecodeError::Invalid(
+            "AAC raw data block truncated in Huffman data".into(),
+        ));
+    }
+    let window = bits.peek(max_len);
+    for (index, (&code, &len)) in codes.iter().zip(lengths).enumerate() {
+        let len = len as usize;
+        if window >> (max_len - len) == code.into() {
+            if bits.remaining() < len {
+                return Err(DecodeError::Invalid(
+                    "AAC raw data block truncated in Huffman data".into(),
+                ));
+            }
+            bits.get(len)?;
+            return Ok(index);
+        }
+    }
+    Err(DecodeError::Invalid(
+        "AAC Huffman codeword not in codebook".into(),
+    ))
+}
+
+/// Spectral codebook metadata: (tuple length, max absolute
+/// value before escape, unsigned-with-sign-bits).
+fn codebook_shape(cb: u8) -> Option<(usize, i32, bool)> {
+    Some(match cb {
+        1 | 2 => (4, 1, false),
+        3 | 4 => (4, 2, true),
+        5 | 6 => (2, 4, false),
+        7 | 8 => (2, 7, true),
+        9 | 10 => (2, 12, true),
+        11 => (2, 16, true),
+        _ => return None,
+    })
+}
+
+fn spectral_tables(cb: u8) -> (&'static [u16], &'static [u8]) {
+    match cb {
+        1 => (&aac_tables::CODES1, &aac_tables::BITS1),
+        2 => (&aac_tables::CODES2, &aac_tables::BITS2),
+        3 => (&aac_tables::CODES3, &aac_tables::BITS3),
+        4 => (&aac_tables::CODES4, &aac_tables::BITS4),
+        5 => (&aac_tables::CODES5, &aac_tables::BITS5),
+        6 => (&aac_tables::CODES6, &aac_tables::BITS6),
+        7 => (&aac_tables::CODES7, &aac_tables::BITS7),
+        8 => (&aac_tables::CODES8, &aac_tables::BITS8),
+        9 => (&aac_tables::CODES9, &aac_tables::BITS9),
+        10 => (&aac_tables::CODES10, &aac_tables::BITS10),
+        _ => (&aac_tables::CODES11, &aac_tables::BITS11),
+    }
+}
+
+/// Decode one spectral tuple (2 or 4 coefficients) with
+/// codebook `cb` (1..=11), including sign bits for unsigned
+/// codebooks and the codebook-11 escape sequence
+/// (ISO/IEC 14496-3 §4.6.8): a magnitude of 16 is followed by
+/// a unary run of `i - 4` one-bits terminated by a zero, then
+/// `i` bits; the magnitude is `2^i +` those bits.
+pub fn decode_spectral_tuple(bits_data: &[u8], cb: u8) -> DecodeResult<([i32; 4], usize)> {
+    let mut bits = Bits::new(bits_data);
+    let (tuple, _tuple_len) = decode_tuple(&mut bits, cb)?;
+    Ok((tuple, bits.pos))
+}
+
+fn decode_tuple(bits: &mut Bits, cb: u8) -> DecodeResult<([i32; 4], usize)> {
+    let (tuple_len, max_abs, unsigned) = codebook_shape(cb).ok_or_else(|| {
+        DecodeError::Invalid(format!("AAC section codebook {cb} is not spectral"))
+    })?;
+    let (codes, lengths) = spectral_tables(cb);
+    let index = huffman_decode(bits, codes, lengths)?;
+    // Index packs the tuple in base (2*max+1) for signed
+    // codebooks (values -max..=max) and base (max+1) for
+    // unsigned ones (magnitudes 0..=max), first coefficient
+    // most significant.
+    let base = if unsigned {
+        max_abs as usize + 1
+    } else {
+        2 * max_abs as usize + 1
+    };
+    let mut values = [0i32; 4];
+    let mut rest = index;
+    for slot in values[..tuple_len].iter_mut().rev() {
+        let digit = (rest % base) as i32;
+        rest /= base;
+        *slot = if unsigned { digit } else { digit - max_abs };
+    }
+    if unsigned {
+        // Sign bits for every nonzero value come first; the
+        // codebook-11 escape sequences follow them
+        // (ISO/IEC 14496-3 §4.6.8, verified against ffmpeg
+        // encodes: interleaving escape/sign per value
+        // desynchronises the stream).
+        let mut signs = [false; 4];
+        for (slot, sign) in values[..tuple_len].iter().zip(signs.iter_mut()) {
+            if *slot != 0 {
+                *sign = bits.flag()?;
+            }
+        }
+        for (slot, sign) in values[..tuple_len].iter_mut().zip(signs) {
+            if *slot == 16 && cb == 11 {
+                let mut i = 4usize;
+                while bits.flag()? {
+                    i += 1;
+                    if i > 13 {
+                        return Err(DecodeError::Invalid(
+                            "AAC codebook-11 escape too long".into(),
+                        ));
+                    }
+                }
+                let extra = bits.get(i)? as i32;
+                *slot = (1i32 << i) + extra;
+            }
+            if sign {
+                *slot = -*slot;
+            }
+        }
+    }
+    Ok((values, tuple_len))
+}
+
+/// Decode one differentially coded scalefactor value: the
+/// scalefactor codebook index minus 60.
+fn decode_scalefactor_delta(bits: &mut Bits) -> DecodeResult<i32> {
+    let index = huffman_decode(
+        bits,
+        &aac_tables::SCALEFACTOR_CODE,
+        &aac_tables::SCALEFACTOR_BITS,
+    )?;
+    Ok(index as i32 - 60)
+}
+
+// ------------------------------------------------------------------
+// ics_info / section / scalefactor / pulse / TNS syntax
+// ------------------------------------------------------------------
+
+fn parse_ics_info(
+    bits: &mut Bits,
+    profile: AacProfile,
+    sampling_frequency_index: u8,
+) -> DecodeResult<AacIcsInfo> {
+    let _ics_reserved = bits.flag()?;
+    let window_sequence = AacWindowSequence::from_bits(bits.get(2)? as u8)
+        .ok_or_else(|| DecodeError::Invalid("AAC window_sequence out of range".into()))?;
+    let window_shape = AacWindowShape::from_bit(bits.flag()?);
+    let eight_short = window_sequence.is_eight_short();
+    let (max_sfb, window_group_length) = if eight_short {
+        let max_sfb = bits.get(4)? as usize;
+        let grouping = bits.get(7)?;
+        let mut groups = vec![1usize];
+        for i in 0..7 {
+            if grouping & (1 << (6 - i)) != 0 {
+                *groups.last_mut().unwrap() += 1;
+            } else {
+                groups.push(1);
+            }
+        }
+        (max_sfb, groups)
+    } else {
+        let max_sfb = bits.get(6)? as usize;
+        let predictor_present = bits.flag()?;
+        if predictor_present {
+            match profile {
+                AacProfile::Main => {
+                    return Err(DecodeError::Unsupported(
+                        "AAC Main prediction is not implemented".into(),
+                    ))
+                }
+                AacProfile::Ltp => {
+                    let ltp_data_present = bits.flag()?;
+                    if ltp_data_present {
+                        return Err(DecodeError::Unsupported(
+                            "AAC LTP data is not implemented".into(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(DecodeError::Invalid(
+                        "AAC predictor_present set for LC/SSR profile".into(),
+                    ))
+                }
+            }
+        }
+        (max_sfb, vec![1usize])
+    };
+    let sf_index = sampling_frequency_index as usize;
+    let (swb_offsets, num_swb) = if eight_short {
+        (
+            aac_tables::swb_offset_128(sf_index),
+            aac_tables::NUM_SWB_128[sf_index] as usize,
+        )
+    } else {
+        (
+            aac_tables::swb_offset_1024(sf_index),
+            aac_tables::NUM_SWB_1024[sf_index] as usize,
+        )
+    };
+    if max_sfb > num_swb {
+        return Err(DecodeError::Invalid(format!(
+            "AAC max_sfb {max_sfb} exceeds {num_swb} scalefactor bands"
+        )));
+    }
+    Ok(AacIcsInfo {
+        window_sequence,
+        window_shape,
+        max_sfb,
+        window_group_length,
+        swb_offsets,
+        num_swb,
+    })
+}
+
+fn parse_section_data(bits: &mut Bits, ics: &AacIcsInfo) -> DecodeResult<Vec<Vec<u8>>> {
+    // sect_cb is 4 bits for both window kinds (noise and
+    // intensity codebooks occur in short windows too); only
+    // the section-length field narrows for eight-short.
+    let len_bits = if ics.is_eight_short() { 3 } else { 5 };
+    let esc = (1u32 << len_bits) - 1;
+    let mut sect_cb = Vec::with_capacity(ics.num_window_groups());
+    for _g in 0..ics.num_window_groups() {
+        let mut group = vec![0u8; ics.max_sfb];
+        let mut sfb = 0usize;
+        while sfb < ics.max_sfb {
+            let cb = bits.get(4)? as u8;
+            if cb == 12 {
+                return Err(DecodeError::Invalid(
+                    "AAC section codebook 12 is reserved".into(),
+                ));
+            }
+            let mut sect_len = 0usize;
+            loop {
+                let incr = bits.get(len_bits)?;
+                sect_len += incr as usize;
+                if incr != esc {
+                    break;
+                }
+                if sect_len > ics.max_sfb {
+                    return Err(DecodeError::Invalid(
+                        "AAC section length exceeds max_sfb".into(),
+                    ));
+                }
+            }
+            if sect_len == 0 || sfb + sect_len > ics.max_sfb {
+                return Err(DecodeError::Invalid(
+                    "AAC section length exceeds max_sfb".into(),
+                ));
+            }
+            for slot in &mut group[sfb..sfb + sect_len] {
+                *slot = cb;
+            }
+            sfb += sect_len;
+        }
+        sect_cb.push(group);
+    }
+    Ok(sect_cb)
+}
+
+fn parse_scale_factor_data(
+    bits: &mut Bits,
+    ics: &AacIcsInfo,
+    sect_cb: &[Vec<u8>],
+    global_gain: u8,
+) -> DecodeResult<(Vec<Vec<i32>>, AacUnappliedTools)> {
+    let mut scalefactor = i32::from(global_gain);
+    let mut noise_nrg = i32::from(global_gain) - 90;
+    let mut is_position = 0i32;
+    let mut first_noise = true;
+    let mut tools = AacUnappliedTools::default();
+    let mut out = Vec::with_capacity(sect_cb.len());
+    for group in sect_cb {
+        let mut row = Vec::with_capacity(ics.max_sfb);
+        for &cb in group {
+            let value = match cb {
+                0 => 0,
+                SECT_CB_NOISE => {
+                    tools.pns = true;
+                    if first_noise {
+                        noise_nrg += bits.get(9)? as i32 - 256;
+                        first_noise = false;
+                    } else {
+                        noise_nrg += decode_scalefactor_delta(bits)?;
+                    }
+                    noise_nrg
+                }
+                SECT_CB_INTENSITY | SECT_CB_INTENSITY2 => {
+                    tools.intensity = true;
+                    is_position += decode_scalefactor_delta(bits)?;
+                    is_position
+                }
+                _ => {
+                    scalefactor += decode_scalefactor_delta(bits)?;
+                    scalefactor
+                }
+            };
+            row.push(value);
+        }
+        out.push(row);
+    }
+    Ok((out, tools))
+}
+
+struct Pulse {
+    offset: usize,
+    amp: i32,
+}
+
+fn parse_pulse_data(bits: &mut Bits, ics: &AacIcsInfo) -> DecodeResult<(usize, Vec<Pulse>)> {
+    let number_pulse = bits.get(2)? as usize;
+    let pulse_start_sfb = bits.get(6)? as usize;
+    if pulse_start_sfb > ics.num_swb {
+        return Err(DecodeError::Invalid(
+            "AAC pulse_start_sfb out of range".into(),
+        ));
+    }
+    let mut pulses = Vec::with_capacity(number_pulse + 1);
+    for _ in 0..=number_pulse {
+        pulses.push(Pulse {
+            offset: bits.get(5)? as usize,
+            amp: bits.get(4)? as i32,
+        });
+    }
+    Ok((pulse_start_sfb, pulses))
+}
+
+fn parse_tns_data(bits: &mut Bits, ics: &AacIcsInfo) -> DecodeResult<Vec<Vec<AacTnsFilter>>> {
+    let eight_short = ics.is_eight_short();
+    let num_windows = if eight_short { 8 } else { 1 };
+    let mut per_window = Vec::with_capacity(num_windows);
+    for _w in 0..num_windows {
+        let n_filt = bits.get(if eight_short { 1 } else { 2 })? as usize;
+        let mut filters = Vec::with_capacity(n_filt);
+        if n_filt > 0 {
+            let coef_res = bits.flag()?;
+            for _f in 0..n_filt {
+                let length = bits.get(if eight_short { 4 } else { 6 })? as u8;
+                let order = bits.get(if eight_short { 3 } else { 5 })? as u8;
+                let (direction, coef_compress, coef) = if order > 0 {
+                    let direction = bits.flag()?;
+                    let coef_compress = bits.flag()?;
+                    let coef_bits = (if coef_res { 4 } else { 3 }) - usize::from(coef_compress);
+                    let mut coef = Vec::with_capacity(order as usize);
+                    for _i in 0..order {
+                        coef.push(bits.get(coef_bits)? as u8);
+                    }
+                    (direction, coef_compress, coef)
+                } else {
+                    (false, false, Vec::new())
+                };
+                filters.push(AacTnsFilter {
+                    length,
+                    order,
+                    direction,
+                    coef_compress,
+                    coef,
+                });
+            }
+        }
+        per_window.push(filters);
+    }
+    Ok(per_window)
+}
+
+// ------------------------------------------------------------------
+// individual_channel_stream
+// ------------------------------------------------------------------
+
+fn parse_ics(
+    bits: &mut Bits,
+    profile: AacProfile,
+    sampling_frequency_index: u8,
+    common_ics: Option<&AacIcsInfo>,
+) -> DecodeResult<AacChannel> {
+    let global_gain = bits.get(8)? as u8;
+    let ics = match common_ics {
+        Some(common) => common.clone(),
+        None => parse_ics_info(bits, profile, sampling_frequency_index)?,
+    };
+    let sect_cb = parse_section_data(bits, &ics)?;
+    let (scalefactors, mut tools) = parse_scale_factor_data(bits, &ics, &sect_cb, global_gain)?;
+
+    let pulse = if bits.flag()? {
+        if ics.is_eight_short() {
+            return Err(DecodeError::Invalid(
+                "AAC pulse data in eight-short frame".into(),
+            ));
+        }
+        Some(parse_pulse_data(bits, &ics)?)
+    } else {
+        None
+    };
+    let tns_filters = if bits.flag()? {
+        tools.tns = true;
+        parse_tns_data(bits, &ics)?
+    } else {
+        Vec::new()
+    };
+    if bits.flag()? {
+        // gain_control_data_present: SSR only.
+        return Err(DecodeError::Unsupported(
+            "AAC SSR gain control is not implemented".into(),
+        ));
+    }
+
+    // spectral_data
+    let mut quantized = [0i32; 1024];
+    let mut coeff_scalefactor = [0i32; 1024];
+    for (g, group) in sect_cb.iter().enumerate() {
+        let first_window = ics.group_first_window(g);
+        for (sfb, &cb) in group.iter().enumerate() {
+            if cb == 0 || cb >= SECT_CB_NOISE {
+                continue;
+            }
+            let (tuple_len, _, _) = codebook_shape(cb).unwrap();
+            let start = ics.swb_offsets[sfb] as usize;
+            let end = ics.swb_offsets[sfb + 1] as usize;
+            for w in 0..ics.window_group_length[g] {
+                let window_base = if ics.is_eight_short() {
+                    (first_window + w) * 128
+                } else {
+                    0
+                };
+                let mut k = start;
+                while k < end {
+                    let (values, _) = decode_tuple(bits, cb)?;
+                    for (j, &value) in values[..tuple_len].iter().enumerate() {
+                        if k + j < end {
+                            quantized[window_base + k + j] = value;
+                            coeff_scalefactor[window_base + k + j] = scalefactors[g][sfb];
+                        }
+                    }
+                    k += tuple_len;
+                }
+            }
+        }
+    }
+
+    if let Some((pulse_start_sfb, pulses)) = pulse {
+        let mut k = ics.swb_offsets[pulse_start_sfb] as usize;
+        for p in pulses {
+            k += p.offset;
+            if k >= 1024 {
+                return Err(DecodeError::Invalid(
+                    "AAC pulse position out of range".into(),
+                ));
+            }
+            if quantized[k] > 0 {
+                quantized[k] += p.amp;
+            } else {
+                quantized[k] -= p.amp;
+            }
+        }
+    }
+
+    // The spec's dequantized spectrum is in 16-bit PCM
+    // units (a full-scale sine peaks near 32768 after the
+    // IMDCT, because scalefactors sit ~60 steps above the
+    // SF_OFFSET=100 reference); normalize to the +/-1.0
+    // float domain the filterbank and player use.
+    let mut spectrum = [0f32; 1024];
+    for i in 0..1024 {
+        spectrum[i] = aac_inverse_quantize(quantized[i], coeff_scalefactor[i]) / 32768.0;
+    }
+
+    Ok(AacChannel {
+        ics,
+        global_gain,
+        sect_cb,
+        scalefactors,
+        quantized,
+        coeff_scalefactor,
+        spectrum,
+        tns_filters,
+        unapplied_tools: tools,
+    })
+}
+
+// ------------------------------------------------------------------
+// raw_data_block
+// ------------------------------------------------------------------
+
+/// Decode one AAC `raw_data_block` (the payload of one ADTS
+/// frame or MP4 sample) for the given profile and
+/// sampling-frequency index (0..=12). Channels come back in
+/// element order (SCE = 1, CPE = 2, LFE = 1).
+pub fn decode_raw_data_block(
+    payload: &[u8],
+    profile: AacProfile,
+    sampling_frequency_index: u8,
+) -> DecodeResult<AacRawDataBlock> {
+    if sampling_frequency_index > 12 {
+        return Err(DecodeError::Invalid(format!(
+            "AAC sampling_frequency_index {sampling_frequency_index} out of range"
+        )));
+    }
+    let mut bits = Bits::new(payload);
+    let mut channels: Vec<AacChannel> = Vec::new();
+    let mut ms_applied = false;
+    let mut tools = AacUnappliedTools::default();
+
+    loop {
+        if bits.remaining() < 3 {
+            break;
+        }
+        let element_id = bits.get(3)?;
+        match element_id {
+            0 => {
+                // single_channel_element
+                let _tag = bits.get(4)?;
+                let ch = parse_ics(&mut bits, profile, sampling_frequency_index, None)?;
+                tools.merge(ch.unapplied_tools);
+                channels.push(ch);
+            }
+            1 => {
+                // channel_pair_element
+                let _tag = bits.get(4)?;
+                let common_window = bits.flag()?;
+                let (common_ics, ms_used) = if common_window {
+                    let ics = parse_ics_info(&mut bits, profile, sampling_frequency_index)?;
+                    let ms_mask_present = bits.get(2)?;
+                    let ms_used = match ms_mask_present {
+                        0 => None,
+                        1 => {
+                            let mut used = Vec::with_capacity(ics.num_window_groups());
+                            for _g in 0..ics.num_window_groups() {
+                                let mut row = Vec::with_capacity(ics.max_sfb);
+                                for _sfb in 0..ics.max_sfb {
+                                    row.push(bits.flag()?);
+                                }
+                                used.push(row);
+                            }
+                            Some(used)
+                        }
+                        2 => Some(vec![vec![true; ics.max_sfb]; ics.num_window_groups()]),
+                        _ => {
+                            return Err(DecodeError::Invalid(
+                                "AAC ms_mask_present 3 is reserved".into(),
+                            ))
+                        }
+                    };
+                    (Some(ics), ms_used)
+                } else {
+                    (None, None)
+                };
+                let mut left = parse_ics(
+                    &mut bits,
+                    profile,
+                    sampling_frequency_index,
+                    common_ics.as_ref(),
+                )?;
+                let mut right = parse_ics(
+                    &mut bits,
+                    profile,
+                    sampling_frequency_index,
+                    common_ics.as_ref(),
+                )?;
+                if let Some(ms_used) = &ms_used {
+                    apply_ms_stereo(&mut left, &mut right, ms_used);
+                    ms_applied = true;
+                }
+                tools.merge(left.unapplied_tools);
+                tools.merge(right.unapplied_tools);
+                channels.push(left);
+                channels.push(right);
+            }
+            3 => {
+                // lfe_channel_element
+                let _tag = bits.get(4)?;
+                let ch = parse_ics(&mut bits, profile, sampling_frequency_index, None)?;
+                tools.merge(ch.unapplied_tools);
+                channels.push(ch);
+            }
+            4 => {
+                // data_stream_element: skip its bytes.
+                let _tag = bits.get(4)?;
+                let byte_align = bits.flag()?;
+                let mut count = bits.get(8)? as usize;
+                if count == 255 {
+                    count += bits.get(8)? as usize;
+                }
+                if byte_align {
+                    let skip = (8 - bits.pos % 8) % 8;
+                    bits.get(skip)?;
+                }
+                bits.get(count * 8)?;
+            }
+            6 => {
+                // fill_element
+                let mut count = bits.get(4)? as usize;
+                if count == 15 {
+                    count += bits.get(8)? as usize - 1;
+                }
+                // count includes the extension-type byte.
+                if count == 0 {
+                    return Err(DecodeError::Invalid("AAC fill element count 0".into()));
+                }
+                bits.get(count * 8)?;
+            }
+            7 => break, // end element; padding follows
+            2 => {
+                return Err(DecodeError::Unsupported(
+                    "AAC coupling channel elements are not implemented".into(),
+                ))
+            }
+            5 => {
+                return Err(DecodeError::Unsupported(
+                    "AAC program config elements are not implemented".into(),
+                ))
+            }
+            _ => unreachable!("3-bit element id"),
+        }
+    }
+
+    if channels.is_empty() {
+        return Err(DecodeError::Invalid(
+            "AAC raw data block has no channel elements".into(),
+        ));
+    }
+    Ok(AacRawDataBlock {
+        channels,
+        ms_applied,
+        unapplied_tools: tools,
+        bits_consumed: bits.pos,
+    })
+}
+
+/// Mid/side stereo in the dequantized domain
+/// (ISO/IEC 14496-3 §4.6.8.2): where `ms_used` and neither
+/// channel uses intensity/noise coding for the band,
+/// L' = L + R and R' = L − R.
+fn apply_ms_stereo(left: &mut AacChannel, right: &mut AacChannel, ms_used: &[Vec<bool>]) {
+    let ics = &left.ics;
+    for (g, row) in ms_used.iter().enumerate() {
+        let first_window = ics.group_first_window(g);
+        for (sfb, &used) in row.iter().enumerate() {
+            if !used {
+                continue;
+            }
+            let lcb = left.sect_cb[g][sfb];
+            let rcb = right.sect_cb[g][sfb];
+            if lcb >= SECT_CB_NOISE || rcb >= SECT_CB_NOISE {
+                continue;
+            }
+            let start = ics.swb_offsets[sfb] as usize;
+            let end = ics.swb_offsets[sfb + 1] as usize;
+            for w in 0..ics.window_group_length[g] {
+                let base = if ics.is_eight_short() {
+                    (first_window + w) * 128
+                } else {
+                    0
+                };
+                for k in start..end {
+                    let l = left.spectrum[base + k];
+                    let r = right.spectrum[base + k];
+                    left.spectrum[base + k] = l + r;
+                    right.spectrum[base + k] = l - r;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bit writer for synthetic spec-syntax streams. Huffman
+    /// codewords are looked up from the normative tables (the
+    /// tables themselves are validated structurally in
+    /// `aac_tables` and end-to-end against ffmpeg fixtures
+    /// below; these tests prove the syntax walk).
+    #[derive(Default)]
+    struct Writer {
+        bits: Vec<bool>,
+    }
+    impl Writer {
+        fn put(&mut self, value: u32, n: usize) {
+            for i in (0..n).rev() {
+                self.bits.push(value & (1 << i) != 0);
+            }
+        }
+        fn flag(&mut self, b: bool) {
+            self.put(b as u32, 1);
+        }
+        fn sf_delta(&mut self, delta: i32) {
+            let index = (delta + 60) as usize;
+            self.put(
+                aac_tables::SCALEFACTOR_CODE[index],
+                aac_tables::SCALEFACTOR_BITS[index] as usize,
+            );
+        }
+        fn tuple(&mut self, cb: u8, values: &[i32]) {
+            let (tuple_len, max_abs, unsigned) = codebook_shape(cb).unwrap();
+            assert_eq!(values.len(), tuple_len);
+            let base = if unsigned {
+                max_abs as usize + 1
+            } else {
+                2 * max_abs as usize + 1
+            };
+            let mut index = 0usize;
+            for &v in values {
+                let digit = if unsigned {
+                    v.unsigned_abs() as usize
+                } else {
+                    (v + max_abs) as usize
+                };
+                index = index * base + digit;
+            }
+            let (codes, lengths) = spectral_tables(cb);
+            self.put(codes[index] as u32, lengths[index] as usize);
+            if unsigned {
+                for &v in values {
+                    if v != 0 {
+                        self.flag(v < 0);
+                    }
+                }
+            }
+        }
+        fn bytes(&self) -> Vec<u8> {
+            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
+            for (i, &bit) in self.bits.iter().enumerate() {
+                if bit {
+                    out[i / 8] |= 1 << (7 - (i % 8));
+                }
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn huffman_known_codewords() {
+        // Scalefactor delta 0 is the 1-bit codeword "0"
+        // (index 60); delta +1 is "1010" (index 61, code
+        // 0xa, 4 bits) and delta -1 is "100" (index 59, code
+        // 0x4, 3 bits).
+        let mut bits = Bits::new(&[0b0101_0100]);
+        assert_eq!(decode_scalefactor_delta(&mut bits).unwrap(), 0);
+        assert_eq!(decode_scalefactor_delta(&mut bits).unwrap(), 1);
+        assert_eq!(decode_scalefactor_delta(&mut bits).unwrap(), -1);
+        assert_eq!(bits.pos, 8);
+
+        // Codebook 1 (signed quad, max 1): all-zero tuple is
+        // index 40, codeword "0".
+        let (tuple, used) = decode_spectral_tuple(&[0x00], 1).unwrap();
+        assert_eq!(tuple, [0, 0, 0, 0]);
+        assert_eq!(used, 1);
+        // Codebook 5 (signed pair, max 4): (0,0) is index 40.
+        let (codes, lengths) = spectral_tables(5);
+        let mut w = Writer::default();
+        w.put(codes[40] as u32, lengths[40] as usize);
+        let (tuple, used) = decode_spectral_tuple(&w.bytes(), 5).unwrap();
+        assert_eq!(&tuple[..2], &[0, 0]);
+        assert_eq!(used, lengths[40] as usize);
+
+        // Every codebook: encode each index's tuple via the
+        // writer and decode it back (sign bits included).
+        for cb in 1..=11u8 {
+            let (tuple_len, max_abs, unsigned) = codebook_shape(cb).unwrap();
+            let base = if unsigned {
+                max_abs as usize + 1
+            } else {
+                2 * max_abs as usize + 1
+            };
+            let (codes, _) = spectral_tables(cb);
+            for index in 0..codes.len() {
+                // Skip escape magnitudes here; tested below.
+                let mut digits = vec![0i32; tuple_len];
+                let mut rest = index;
+                for slot in digits.iter_mut().rev() {
+                    *slot = (rest % base) as i32;
+                    rest /= base;
+                }
+                if cb == 11 && digits.contains(&16) {
+                    continue;
+                }
+                let values: Vec<i32> = digits
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &d)| {
+                        if unsigned {
+                            // Alternate signs to exercise sign bits.
+                            if d != 0 && (index + j) % 2 == 0 {
+                                -d
+                            } else {
+                                d
+                            }
+                        } else {
+                            d - max_abs
+                        }
+                    })
+                    .collect();
+                let mut w = Writer::default();
+                w.tuple(cb, &values);
+                let (decoded, _) = decode_spectral_tuple(&w.bytes(), cb).unwrap();
+                assert_eq!(&decoded[..tuple_len], &values[..], "cb {cb} index {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn codebook11_escape_sequences() {
+        // Magnitude 16 in a pair: escape with i=4: "0" then
+        // 4 bits; value = 16 + extra. Build (19, -300):
+        // 19 = 16+3 (i=4, extra 0011), 300 = 256+44 (i=8:
+        // four 1-bits then 0, extra 00101100).
+        let (codes, lengths) = spectral_tables(11);
+        let index = 16 * 17 + 16;
+        let mut w = Writer::default();
+        w.put(codes[index] as u32, lengths[index] as usize);
+        // Sign bits first: positive, then negative.
+        w.flag(false);
+        w.flag(true);
+        // Then escape sequences: 19 (i=4, extra 3), then
+        // 300 (i=8, extra 44).
+        w.flag(false); // i stays 4
+        w.put(3, 4);
+        w.put(0b1111, 4);
+        w.flag(false);
+        w.put(44, 8);
+        let (tuple, _) = decode_spectral_tuple(&w.bytes(), 11).unwrap();
+        assert_eq!(&tuple[..2], &[19, -300]);
+
+        // Over-long escape is an error, not a panic.
+        let mut w = Writer::default();
+        w.put(codes[index] as u32, lengths[index] as usize);
+        w.put(0, 2); // sign bits
+        w.put(0x3FF, 10); // ten 1-bits: i would exceed 13
+        assert!(decode_spectral_tuple(&w.bytes(), 11).is_err());
+        // Truncation mid-codeword errors cleanly.
+        assert!(decode_spectral_tuple(&[], 11).is_err());
+        assert!(decode_spectral_tuple(&[0xFF], 0).is_err());
+    }
+
+    /// Synthetic mono LC raw_data_block: SCE, only-long KBD,
+    /// max_sfb=2 at 44.1 kHz (sf index 4; band offsets
+    /// 0,4,8,...), section cb 5 for band 0 and cb 11 for
+    /// band 1, known scalefactors and coefficients, pulse,
+    /// then END.
+    fn synthetic_mono() -> Vec<u8> {
+        let mut w = Writer::default();
+        w.put(0, 3); // SCE
+        w.put(0, 4); // tag
+        w.put(120, 8); // global_gain
+                       // ics_info: reserved, only-long, KBD, max_sfb=2, no predictor
+        w.flag(false);
+        w.put(0, 2);
+        w.flag(true);
+        w.put(2, 6);
+        w.flag(false);
+        // section_data: one section of length 1 (cb 5), one
+        // of length 1 (cb 11)
+        w.put(5, 4);
+        w.put(1, 5);
+        w.put(11, 4);
+        w.put(1, 5);
+        // scale_factor_data: 120-20=100, then 100+4=104
+        w.sf_delta(-20);
+        w.sf_delta(4);
+        // pulse present: 1 pulse (number_pulse=0), start sfb 0,
+        // offset 2, amp 3 -> coefficient 2 grows in magnitude
+        w.flag(true);
+        w.put(0, 2);
+        w.put(0, 6);
+        w.put(2, 5);
+        w.put(3, 4);
+        w.flag(false); // no TNS
+        w.flag(false); // no gain control
+                       // spectral: band 0 (4 coeffs, cb 5 pairs), band 1
+                       // (4 coeffs, cb 11 pairs)
+        w.tuple(5, &[1, -2]);
+        w.tuple(5, &[0, 4]);
+        w.tuple(11, &[16 - 1, -7]); // 15: no escape
+        w.tuple(11, &[0, 1]);
+        w.put(7, 3); // END
+        w.bytes()
+    }
+
+    #[test]
+    fn synthetic_mono_block_decodes_coefficients() {
+        let block = decode_raw_data_block(&synthetic_mono(), AacProfile::Lc, 4).unwrap();
+        assert_eq!(block.channels.len(), 1);
+        assert!(!block.ms_applied);
+        assert!(!block.unapplied_tools.any());
+        let ch = &block.channels[0];
+        assert_eq!(ch.global_gain, 120);
+        assert_eq!(ch.ics.window_sequence, AacWindowSequence::OnlyLong);
+        assert_eq!(ch.ics.window_shape, AacWindowShape::Kbd);
+        assert_eq!(ch.ics.max_sfb, 2);
+        assert_eq!(ch.sect_cb, vec![vec![5, 11]]);
+        assert_eq!(ch.scalefactors, vec![vec![100, 104]]);
+        // Pulse applied at k=2: 0 -> -3 (zero takes the
+        // subtract branch, per spec).
+        assert_eq!(&ch.quantized[..8], &[1, -2, -3, 4, 15, -7, 0, 1]);
+        assert!(ch.quantized[8..].iter().all(|&q| q == 0));
+        assert_eq!(
+            &ch.coeff_scalefactor[..8],
+            &[100, 100, 100, 100, 104, 104, 104, 104]
+        );
+        // Dequantized (spec units / 32768): q=1,sf=100 -> 1;
+        // q=4,sf=100 -> 4^(4/3); q=1,sf=104 -> 2.
+        assert!((ch.spectrum[0] - 1.0 / 32768.0).abs() < 1e-9);
+        assert!((ch.spectrum[3] - 4f32.powf(4.0 / 3.0) / 32768.0).abs() < 1e-9);
+        assert!((ch.spectrum[7] - 2.0 / 32768.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn synthetic_stereo_ms_and_short_grouping() {
+        // CPE, common window, eight-short, grouping bits
+        // 1110000 -> groups [4,1,1,1,1] windows, max_sfb=1,
+        // ms_mask_present=2 (all MS). At 44.1 kHz short band 0
+        // is offsets 0..4. cb 7 (unsigned pair max 7).
+        let mut w = Writer::default();
+        w.put(1, 3); // CPE
+        w.put(0, 4);
+        w.flag(true); // common_window
+        w.flag(false); // ics reserved
+        w.put(2, 2); // eight-short
+        w.flag(false); // sine
+        w.put(1, 4); // max_sfb
+        w.put(0b111_0000, 7); // grouping
+        w.put(2, 2); // ms all
+        for (gain, pair) in [(100u32, [2, -1]), (100, [1, 1])] {
+            w.put(gain, 8);
+            // section_data: one section (cb 7, length 1) per
+            // window group (5 groups; cb 4 bits, length 3).
+            for _g in 0..5 {
+                w.put(7, 4);
+                w.put(1, 3);
+            }
+            // scale_factor_data: one delta per group; the
+            // accumulator stays at 100 with zero deltas.
+            for _g in 0..5 {
+                w.sf_delta(0);
+            }
+            w.flag(false); // pulse
+            w.flag(false); // tns
+            w.flag(false); // gain control
+                           // spectral: per group, per band, per window in the
+                           // group; band 0 = 4 coeffs = 2 pairs per window.
+            for _window in 0..8 {
+                w.tuple(7, &pair);
+                w.tuple(7, &[0, 0]);
+            }
+        }
+        w.put(7, 3);
+        let block = decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4).unwrap();
+        assert_eq!(block.channels.len(), 2);
+        assert!(block.ms_applied);
+        let (l, r) = (&block.channels[0], &block.channels[1]);
+        assert_eq!(l.ics.window_group_length, vec![4, 1, 1, 1, 1]);
+        assert_eq!(&l.quantized[..4], &[2, -1, 0, 0]);
+        assert_eq!(&l.quantized[128..132], &[2, -1, 0, 0]);
+        // MS applied on dequantized (sf=100): L'=L+R, R'=L-R.
+        let dq = |q: i32| aac_inverse_quantize(q, 100) / 32768.0;
+        assert!((l.spectrum[0] - (dq(2) + dq(1))).abs() < 1e-6);
+        assert!((r.spectrum[0] - (dq(2) - dq(1))).abs() < 1e-6);
+        assert!((l.spectrum[1] - (dq(-1) + dq(1))).abs() < 1e-6);
+        assert!((r.spectrum[1] - (dq(-1) - dq(1))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn synthetic_noise_intensity_tns_are_parsed_and_flagged() {
+        // CPE common long window, max_sfb=3: left cb [5,13,0]
+        // (noise band), right cb [5,15,0] (intensity band),
+        // TNS present on left. Parsing must stay bit-exact
+        // and flag all three unapplied tools.
+        let mut w = Writer::default();
+        w.put(1, 3);
+        w.put(0, 4);
+        w.flag(true);
+        w.flag(false);
+        w.put(0, 2); // only-long
+        w.flag(true); // KBD
+        w.put(3, 6); // max_sfb
+        w.flag(false); // predictor
+        w.put(0, 2); // ms none
+                     // Left channel
+        w.put(110, 8); // global gain
+        for cb in [5u32, 13, 0] {
+            w.put(cb, 4);
+            w.put(1, 5);
+        }
+        w.sf_delta(-10); // sf 100
+        w.put(256 + 30, 9); // first noise: 110-90+30 = 50
+                            // band 2 cb 0: no scalefactor bits
+        w.flag(false); // pulse
+        w.flag(true); // TNS
+        w.put(1, 2); // n_filt
+        w.flag(true); // coef_res (4-bit coefs)
+        w.put(20, 6); // length
+        w.put(2, 5); // order
+        w.flag(false); // direction
+        w.flag(false); // coef_compress
+        w.put(3, 4);
+        w.put(9, 4);
+        w.flag(false); // gain control
+        w.tuple(5, &[3, 0]);
+        w.tuple(5, &[0, -1]);
+        // Right channel
+        w.put(110, 8);
+        for cb in [5u32, 15, 0] {
+            w.put(cb, 4);
+            w.put(1, 5);
+        }
+        w.sf_delta(-10);
+        w.sf_delta(7); // intensity position 7
+        w.flag(false);
+        w.flag(false);
+        w.flag(false);
+        w.tuple(5, &[1, 1]);
+        w.tuple(5, &[2, 0]);
+        w.put(7, 3);
+        let block = decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4).unwrap();
+        assert!(block.unapplied_tools.tns);
+        assert!(block.unapplied_tools.pns);
+        assert!(block.unapplied_tools.intensity);
+        let (l, r) = (&block.channels[0], &block.channels[1]);
+        assert_eq!(l.scalefactors, vec![vec![100, 50, 0]]);
+        assert_eq!(r.scalefactors, vec![vec![100, 7, 0]]);
+        assert_eq!(l.tns_filters.len(), 1);
+        assert_eq!(l.tns_filters[0][0].order, 2);
+        assert_eq!(l.tns_filters[0][0].coef, vec![3, 9]);
+        assert_eq!(&l.quantized[..4], &[3, 0, 0, -1]);
+        assert_eq!(&r.quantized[..4], &[1, 1, 2, 0]);
+        // Noise/intensity bands carry no coefficients yet.
+        assert!(l.quantized[4..].iter().all(|&q| q == 0));
+        assert!(r.quantized[4..].iter().all(|&q| q == 0));
+    }
+
+    #[test]
+    fn malformed_blocks_error_without_panic() {
+        // Empty, END only, coupling, PCE, reserved cb 12,
+        // max_sfb too large, truncated spectral data.
+        assert!(decode_raw_data_block(&[], AacProfile::Lc, 4).is_err());
+        assert!(decode_raw_data_block(&[0b1110_0000], AacProfile::Lc, 4).is_err());
+        let mut w = Writer::default();
+        w.put(2, 3); // CCE
+        w.put(0, 4);
+        match decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4) {
+            Err(DecodeError::Unsupported(m)) => assert!(m.contains("coupling"), "{m}"),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        let mono = synthetic_mono();
+        for cut in 0..mono.len() {
+            // Every truncation either errors or (only when the
+            // cut removes just END/padding) still decodes the
+            // same coefficients; never panics.
+            if let Ok(block) = decode_raw_data_block(&mono[..cut], AacProfile::Lc, 4) {
+                assert_eq!(
+                    &block.channels[0].quantized[..8],
+                    &[1, -2, -3, 4, 15, -7, 0, 1]
+                );
+            }
+        }
+        // Random garbage never panics.
+        let mut state = 0x9e37_79b9u32;
+        for _ in 0..200 {
+            let len = (state >> 16) as usize % 64;
+            let data: Vec<u8> = (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 24) as u8
+                })
+                .collect();
+            let _ = decode_raw_data_block(&data, AacProfile::Lc, 4);
+        }
+        assert!(decode_raw_data_block(&mono, AacProfile::Lc, 13).is_err());
+    }
+    /// Decode an ADTS fixture end to end (spectral stage +
+    /// filterbank) and return interleaved PCM plus a census
+    /// of what the stream actually used.
+    #[derive(Default, Debug)]
+    struct Census {
+        frames: usize,
+        codebooks: [usize; 16],
+        sequences: [usize; 4],
+        ms_frames: usize,
+        tns_frames: usize,
+        pns_frames: usize,
+        intensity_frames: usize,
+        nonzero_coeffs: usize,
+        max_abs_coeff: i32,
+    }
+
+    fn decode_fixture(data: &[u8]) -> (Vec<f32>, usize, Census) {
+        let index = crate::aac::AdtsIndex::parse(data).unwrap();
+        let header = index.first_header();
+        let channels = header.channels.unwrap() as usize;
+        let mut filterbanks: Vec<crate::aac_synth::AacFilterbank> = (0..channels)
+            .map(|_| crate::aac_synth::AacFilterbank::new())
+            .collect();
+        let mut pcm = Vec::new();
+        let mut census = Census::default();
+        for (fi, frame) in index.frames().iter().enumerate() {
+            let payload = &data[frame.payload_range()];
+            let block = decode_raw_data_block(
+                payload,
+                frame.header.profile,
+                frame.header.sampling_frequency_index,
+            )
+            .unwrap_or_else(|e| panic!("frame {fi}: {e}"));
+            assert_eq!(block.channels.len(), channels);
+            census.frames += 1;
+            census.ms_frames += usize::from(block.ms_applied);
+            census.tns_frames += usize::from(block.unapplied_tools.tns);
+            census.pns_frames += usize::from(block.unapplied_tools.pns);
+            census.intensity_frames += usize::from(block.unapplied_tools.intensity);
+            let mut frame_pcm: Vec<[f32; 1024]> = Vec::new();
+            for (c, ch) in block.channels.iter().enumerate() {
+                census.sequences[ch.ics.window_sequence.bits() as usize] += 1;
+                for group in &ch.sect_cb {
+                    for &cb in group {
+                        census.codebooks[cb as usize] += 1;
+                    }
+                }
+                census.nonzero_coeffs += ch.quantized.iter().filter(|&&q| q != 0).count();
+                census.max_abs_coeff = census
+                    .max_abs_coeff
+                    .max(ch.quantized.iter().map(|q| q.abs()).max().unwrap());
+                frame_pcm.push(
+                    filterbanks[c]
+                        .process(ch.ics.window_sequence, ch.ics.window_shape, &ch.spectrum)
+                        .unwrap(),
+                );
+            }
+            for i in 0..1024 {
+                for c in 0..channels {
+                    pcm.push(frame_pcm[c][i]);
+                }
+            }
+        }
+        (pcm, channels, census)
+    }
+
+    #[test]
+    fn ffmpeg_fixtures_decode_to_reference_pcm() {
+        // Fixtures: ffmpeg 8.1.2 native AAC-LC encoder, ADTS.
+        // Stereo: 2 s 44.1 kHz chirp+sines at 128 kbit/s.
+        // Mono: 1 s 32 kHz sines at 64 kbit/s. Reference PCM
+        // stats below are from ffmpeg's own decode of the
+        // same files (f32le), pinned with tolerances that
+        // absorb IMDCT rounding but not syntax errors.
+        for (name, data, channels, rms, peak) in [
+            (
+                "stereo",
+                &include_bytes!("../tests/fixtures/aac-lc-stereo-ffmpeg.aac")[..],
+                2usize,
+                [0.304671f64, 0.308415],
+                [0.792548f64, 0.755258],
+            ),
+            (
+                "mono",
+                &include_bytes!("../tests/fixtures/aac-lc-mono-ffmpeg.aac")[..],
+                1,
+                [0.305738, 0.0],
+                [0.897368, 0.0],
+            ),
+        ] {
+            let (pcm, got_channels, census) = decode_fixture(data);
+            assert_eq!(got_channels, channels, "{name}");
+            // Census pins what the fixtures actually exercise,
+            // so the PCM match above cannot silently stop
+            // covering a tool/codebook/window sequence.
+            if name == "stereo" {
+                assert_eq!(census.frames, 88);
+                assert_eq!(census.sequences, [164, 4, 6, 2]); // long/start/short/stop
+                assert!(census.codebooks[1..=11].iter().all(|&n| n > 0));
+                assert_eq!(census.ms_frames, 86);
+                assert_eq!(census.tns_frames, 5);
+                assert_eq!(census.pns_frames, 87);
+                assert_eq!(census.intensity_frames, 19);
+                assert!(census.max_abs_coeff > 16, "escape range exercised");
+            } else {
+                assert_eq!(census.frames, 33);
+                assert_eq!(census.sequences, [27, 2, 3, 1]);
+                assert_eq!(census.tns_frames, 0);
+                assert_eq!(census.pns_frames, 20);
+                assert!(census.max_abs_coeff > 16, "escape range exercised");
+            }
+            for c in 0..channels {
+                let samples: Vec<f32> = pcm.iter().skip(c).step_by(channels).copied().collect();
+                let got_rms = (samples.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()
+                    / samples.len() as f64)
+                    .sqrt();
+                let got_peak = samples.iter().fold(0f32, |m, x| m.max(x.abs())) as f64;
+                assert!(
+                    (got_rms - rms[c]).abs() < 0.002,
+                    "{name} ch{c} rms {got_rms} vs {}",
+                    rms[c]
+                );
+                assert!(
+                    (got_peak - peak[c]).abs() < 0.01,
+                    "{name} ch{c} peak {got_peak} vs {}",
+                    peak[c]
+                );
+            }
+        }
+    }
+}

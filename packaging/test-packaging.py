@@ -10,6 +10,9 @@ where:
   (catalog row removed, stale exe added to the .iss) so the
   drift guard itself is tested, not just trusted;
 - packaging/distro/validate-distro.sh passes;
+- packaging/aur/check-aur.py passes, and fails on a desynced
+  .SRCINFO fixture (static PKGBUILD check only -- makepkg/namcap
+  still owed on real Arch, issue #7);
 - Linux install.sh --suite=all into a temp CRABBY_PREFIX:
   every catalog binary + .desktop, shell surfaces and the
   headless agent tools NoDisplay,
@@ -74,6 +77,30 @@ def test_checker(rows, tmp):
     proc = run([sys.executable, "packaging/check-suite-catalog.py"])
     check(proc.returncode == 0 and "40 rows" in proc.stdout,
           f"catalog checker passes ({proc.stdout.strip()})")
+    proc = run([sys.executable, "packaging/aur/check-aur.py"])
+    check(proc.returncode == 0,
+          f"AUR static check passes ({proc.stdout.strip()})")
+    aur = tmp / "aur-fixture"
+    shutil.copytree(ROOT / "packaging/aur", aur / "packaging/aur")
+    (aur / "packaging/linux").mkdir(parents=True)
+    shutil.copy(ROOT / "packaging/linux/crabbyfiles.desktop",
+                aur / "packaging/linux/crabbyfiles.desktop")
+    (aur / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml", aur / "crates/app/Cargo.toml")
+    shutil.copy(ROOT / "LICENSE", aur / "LICENSE")
+    shutil.copytree(ROOT / "assets", aur / "assets",
+                    ignore=shutil.ignore_patterns("suite", "*.ico"))
+    def aur_on_fixture():
+        return run([sys.executable, str(ROOT / "packaging/aur/check-aur.py"),
+                    "--root", str(aur)])
+    check(aur_on_fixture().returncode == 0,
+          "AUR check passes on unmutated fixture")
+    srcinfo = aur / "packaging/aur/.SRCINFO"
+    srcinfo.write_text(srcinfo.read_text().replace(
+        "pkgver = 0.2.0", "pkgver = 0.1.0"))
+    proc = aur_on_fixture()
+    check(proc.returncode == 1 and "desync" in proc.stdout,
+          "AUR check fails on desynced .SRCINFO (drift guard)")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 

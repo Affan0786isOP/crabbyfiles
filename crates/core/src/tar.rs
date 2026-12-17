@@ -222,7 +222,9 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
     loop {
         if pos + BLOCK > data.len() {
             // Clean EOF (possibly without the two zero end blocks).
-            if data[pos..].iter().all(|&b| b == 0) {
+            // `pos` can sit past the end when the final entry's data
+            // padding is truncated away; that remainder is empty.
+            if data.get(pos..).unwrap_or(&[]).iter().all(|&b| b == 0) {
                 break;
             }
             return Err(ArchiveError::Invalid("tar truncated in header"));

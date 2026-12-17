@@ -3608,15 +3608,39 @@ fn odp_shapes(
             continue;
         }
         let geom = |name: &str| child.attr(name).and_then(length_pt).unwrap_or(0.0);
-        let x = ((geom("x") + offset_x) * scale_x) as f32;
-        let y = ((geom("y") + offset_y) * scale_y) as f32;
-        let sw = (geom("width") * scale_x) as f32;
-        let sh = (geom("height") * scale_y) as f32;
+        // Lines/connectors carry endpoints (svg:x1/y1/x2/y2),
+        // not x/y/width/height; normalise to the bounding box.
+        let (gx, gy, gw, gh) =
+            if matches!(local, "line" | "connector") && child.attr("x1").is_some() {
+                let (x1, y1, x2, y2) = (geom("x1"), geom("y1"), geom("x2"), geom("y2"));
+                (x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs())
+            } else {
+                (geom("x"), geom("y"), geom("width"), geom("height"))
+            };
+        let x = ((gx + offset_x) * scale_x) as f32;
+        let y = ((gy + offset_y) * scale_y) as f32;
+        let sw = (gw * scale_x) as f32;
+        let sh = (gh * scale_y) as f32;
         let style_name = child.attr("style-name");
-        let fill = styles.prop(style_name, "fill-color").and_then(parse_color);
-        let stroke = styles
-            .prop(style_name, "stroke-color")
-            .and_then(parse_color);
+        // A style may keep a fill/stroke colour while switching
+        // the paint off (`draw:fill="none"`); honour the switch.
+        let fill = if styles.prop(style_name, "fill") == Some("none") {
+            None
+        } else {
+            styles.prop(style_name, "fill-color").and_then(parse_color)
+        };
+        let stroke = if styles.prop(style_name, "stroke") == Some("none") {
+            None
+        } else {
+            styles
+                .prop(style_name, "stroke-color")
+                .and_then(parse_color)
+        };
+        let stroke_w = styles
+            .prop(style_name, "stroke-width")
+            .and_then(length_pt)
+            .map(|pt| (pt as f32).clamp(0.25, 20.0))
+            .unwrap_or(1.5);
         let presentation_class = child.attr("class").unwrap_or("");
         let is_title = presentation_class == "title";
         let is_placeholder_text = matches!(
@@ -3691,6 +3715,8 @@ fn odp_shapes(
                     ShapeKind::Ellipse
                 } else if geom_type.contains("triangle") {
                     ShapeKind::Triangle
+                } else if geom_type.contains("arrow") {
+                    ShapeKind::Arrow
                 } else if geom_type.contains("round") {
                     ShapeKind::RoundedRect
                 } else if is_placeholder_text || fill.is_none() {
@@ -3702,6 +3728,12 @@ fn odp_shapes(
             "rect" => {
                 if is_placeholder_text {
                     ShapeKind::TextBox
+                } else if child
+                    .attr("corner-radius")
+                    .and_then(length_pt)
+                    .is_some_and(|r| r > 0.0)
+                {
+                    ShapeKind::RoundedRect
                 } else {
                     ShapeKind::Rect
                 }
@@ -3731,7 +3763,7 @@ fn odp_shapes(
                 Some(fill.unwrap_or(0x2f6db3))
             },
             stroke,
-            stroke_w: 1.5,
+            stroke_w,
             text: text.text,
             font_pt: if is_title && text.font_pt < 28.0 {
                 40.0
@@ -3799,9 +3831,18 @@ fn import_odp(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<De
         } else {
             Layout::TitleContent
         };
+        // Slide background from the page's drawing-page style
+        // (`draw:fill="solid"` + `draw:fill-color`); a master
+        // background is not applied to every slide.
+        let page_style = page.attr("style-name");
+        let background = if styles.prop(page_style, "fill") == Some("none") {
+            None
+        } else {
+            styles.prop(page_style, "fill-color").and_then(parse_color)
+        };
         slides.push(Slide {
             layout,
-            background: None,
+            background,
             shapes,
             notes,
         });

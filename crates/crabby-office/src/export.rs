@@ -1,6 +1,6 @@
 //! Interchange writing: Writer documents as `.docx`, Sheets
 //! workbooks as `.xlsx` (OOXML) or `.ods` (ODF) and Slides
-//! decks as `.pptx` (OOXML), built
+//! decks as `.pptx` (OOXML) or `.odp` (ODF), built
 //! from the same models [`crate::import`] reads into. Packages
 //! are real zip files (OPC content types / relationships for
 //! OOXML; stored-first `mimetype`, manifest, content / styles /
@@ -12,10 +12,11 @@
 //! footers, footnotes, comments, hyperlinks, charts,
 //! conditional formatting or defined names; Writer has no
 //! `.odt` writer yet. The `.pptx` writer emits one master,
-//! the five Crabby layouts and a minimal theme; bar charts
-//! become labelled shapes, not an editable chart part, and
-//! there are no transitions, animations or image shapes to
-//! write (the model has none). Merged cells and column widths are
+//! the five Crabby layouts and a minimal theme; the `.odp`
+//! writer emits one master page and a 16:9 page layout. In
+//! both, bar charts become labelled shapes, not an editable
+//! chart part/object, and there are no transitions,
+//! animations or image shapes to write (the model has none). Merged cells and column widths are
 //! written to `.ods` (the `.xlsx` writer does not emit merges
 //! yet). XLSX formula text is written as typed in Sheets, so
 //! Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
@@ -1015,6 +1016,8 @@ const ODF_NS: &str = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:offic
     xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" \
     xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
     xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\" \
+    xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" \
+    xmlns:presentation=\"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0\" \
     xmlns:of=\"urn:oasis:names:tc:opendocument:xmlns:of:1.2\"";
 
 /// ODF table names: none of `[]:*?/\`, not blank, unique
@@ -1133,7 +1136,14 @@ fn crabby_formula_to_odf(body: &str) -> String {
 /// trailing and repeated spaces become `text:s`, tabs become
 /// `text:tab` (a literal run would collapse in LibreOffice).
 fn odf_paragraph(line: &str) -> String {
-    let mut out = String::from("<text:p>");
+    odf_paragraph_styled(line, None)
+}
+
+fn odf_paragraph_styled(line: &str, style_name: Option<&str>) -> String {
+    let mut out = match style_name {
+        Some(name) => format!("<text:p text:style-name=\"{name}\">"),
+        None => String::from("<text:p>"),
+    };
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -1548,7 +1558,7 @@ fn ods_styles_xml() -> String {
     )
 }
 
-fn ods_meta_xml(title: &str) -> String {
+fn odf_meta_xml(title: &str) -> String {
     format!(
         "{XML_DECL}<office:document-meta {ODF_NS} office:version=\"1.2\">\
          <office:meta><meta:generator>Crabby Office</meta:generator>\
@@ -1576,13 +1586,13 @@ fn ods_settings_xml(active_name: &str) -> String {
     )
 }
 
-fn ods_manifest_xml() -> String {
+fn odf_manifest_xml(mime: &str) -> String {
     format!(
         "{XML_DECL}<manifest:manifest \
          xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" \
          manifest:version=\"1.2\">\
          <manifest:file-entry manifest:full-path=\"/\" \
-         manifest:version=\"1.2\" manifest:media-type=\"{ODS_MIME}\"/>\
+         manifest:version=\"1.2\" manifest:media-type=\"{mime}\"/>\
          <manifest:file-entry manifest:full-path=\"content.xml\" \
          manifest:media-type=\"text/xml\"/>\
          <manifest:file-entry manifest:full-path=\"styles.xml\" \
@@ -1614,14 +1624,18 @@ pub fn export_ods(sheets: &[Sheet], active: usize) -> Vec<u8> {
     // ODF package rule: `mimetype` first and stored
     // (uncompressed, no extra field) so the type is sniffable.
     zip.add_file("mimetype", ODS_MIME.as_bytes(), false);
-    zip.add_file("META-INF/manifest.xml", ods_manifest_xml().as_bytes(), true);
+    zip.add_file(
+        "META-INF/manifest.xml",
+        odf_manifest_xml(ODS_MIME).as_bytes(),
+        true,
+    );
     zip.add_file(
         "content.xml",
         ods_content_xml(sheets, &names).as_bytes(),
         true,
     );
     zip.add_file("styles.xml", ods_styles_xml().as_bytes(), true);
-    zip.add_file("meta.xml", ods_meta_xml(&title).as_bytes(), true);
+    zip.add_file("meta.xml", odf_meta_xml(&title).as_bytes(), true);
     zip.add_file(
         "settings.xml",
         ods_settings_xml(&names[active]).as_bytes(),
@@ -2816,6 +2830,596 @@ pub fn export_pptx(deck: &Deck) -> Vec<u8> {
     zip.finish()
 }
 
+// ---------------- ODP ----------------
+//
+// Real ODF package (stored-first `mimetype`, manifest,
+// content / styles / meta / settings) from the same Slides
+// model the `.pptx` writer uses: one `draw:page` per slide on
+// a 28 x 15.75 cm (16:9) page layout, shapes in model (z)
+// order with explicit geometry, fill, stroke and text, title /
+// subtitle / outline placeholder classes from the slide
+// layout, slide backgrounds as drawing-page styles, speaker
+// notes as `presentation:notes`, and bar charts expanded into
+// labelled shapes exactly as in `.pptx` (no editable chart
+// object — stated in GAPS.md, not faked). The Crabby layout
+// name itself is not stored (ODF has no equivalent the
+// importer could recover; it infers a layout, as with PPTX).
+
+const ODP_MIME: &str = "application/vnd.oasis.opendocument.presentation";
+/// Page size in cm; canvas units map linearly onto it, so
+/// geometry round-trips through the importer exactly.
+const ODP_PAGE_W_CM: f64 = 28.0;
+const ODP_PAGE_H_CM: f64 = 15.75;
+
+fn odp_cm(units: f32, page_cm: f64, canvas: f32) -> String {
+    let v = if units.is_finite() {
+        units as f64 * page_cm / canvas as f64
+    } else {
+        0.0
+    };
+    format!("{v:.4}cm")
+}
+
+fn odp_x(v: f32) -> String {
+    odp_cm(v, ODP_PAGE_W_CM, crate::slides::CANVAS_W)
+}
+
+fn odp_y(v: f32) -> String {
+    odp_cm(v, ODP_PAGE_H_CM, crate::slides::CANVAS_H)
+}
+
+/// Deduplicated automatic styles for `content.xml`: graphic
+/// styles (`grN`) keyed by fill/stroke, paragraph styles
+/// (`PpN`) keyed by alignment/size/bold/ink, drawing-page
+/// styles (`dpN`) keyed by slide background.
+#[derive(Default)]
+struct OdpStyles {
+    graphic: Vec<(Option<u32>, Option<u32>, u32)>,
+    para: Vec<(TextAlign, u32, bool, Option<u32>)>,
+    page: Vec<u32>,
+}
+
+impl OdpStyles {
+    fn graphic_style(&mut self, fill: Option<u32>, stroke: Option<u32>, stroke_w: f32) -> String {
+        let key = (
+            fill.map(|c| c & 0xFF_FFFF),
+            stroke.map(|c| c & 0xFF_FFFF),
+            stroke_w.clamp(0.25, 20.0).to_bits(),
+        );
+        let idx = match self.graphic.iter().position(|k| *k == key) {
+            Some(i) => i,
+            None => {
+                self.graphic.push(key);
+                self.graphic.len() - 1
+            }
+        };
+        format!("gr{}", idx + 1)
+    }
+
+    fn para_style(
+        &mut self,
+        align: TextAlign,
+        font_pt: f32,
+        bold: bool,
+        ink: Option<u32>,
+    ) -> String {
+        let key = (
+            align,
+            font_pt.clamp(6.0, 96.0).to_bits(),
+            bold,
+            ink.map(|c| c & 0xFF_FFFF),
+        );
+        let idx = match self.para.iter().position(|k| *k == key) {
+            Some(i) => i,
+            None => {
+                self.para.push(key);
+                self.para.len() - 1
+            }
+        };
+        format!("Pp{}", idx + 1)
+    }
+
+    fn page_style(&mut self, background: u32) -> String {
+        let key = background & 0xFF_FFFF;
+        let idx = match self.page.iter().position(|c| *c == key) {
+            Some(i) => i,
+            None => {
+                self.page.push(key);
+                self.page.len() - 1
+            }
+        };
+        format!("dp{}", idx + 1)
+    }
+
+    fn automatic_styles_xml(&self) -> String {
+        let mut out = String::from("<office:automatic-styles>");
+        for (i, (fill, stroke, stroke_w_bits)) in self.graphic.iter().enumerate() {
+            out.push_str(&format!(
+                "<style:style style:name=\"gr{}\" style:family=\"graphic\">\
+                 <style:graphic-properties",
+                i + 1
+            ));
+            match fill {
+                Some(c) => out.push_str(&format!(
+                    " draw:fill=\"solid\" draw:fill-color=\"#{c:06X}\""
+                )),
+                None => out.push_str(" draw:fill=\"none\""),
+            }
+            match stroke {
+                Some(c) => out.push_str(&format!(
+                    " draw:stroke=\"solid\" svg:stroke-color=\"#{c:06X}\" \
+                     svg:stroke-width=\"{:.4}cm\"",
+                    f32::from_bits(*stroke_w_bits) as f64 * 2.54 / 72.0
+                )),
+                None => out.push_str(" draw:stroke=\"none\""),
+            }
+            out.push_str(
+                " draw:textarea-vertical-align=\"top\" \
+                 fo:padding-top=\"0.05cm\" fo:padding-bottom=\"0.05cm\" \
+                 fo:padding-left=\"0.1cm\" fo:padding-right=\"0.1cm\"/>\
+                 </style:style>",
+            );
+        }
+        for (i, (align, font_bits, bold, ink)) in self.para.iter().enumerate() {
+            let align = match align {
+                TextAlign::Left => "start",
+                TextAlign::Center => "center",
+                TextAlign::Right => "end",
+            };
+            out.push_str(&format!(
+                "<style:style style:name=\"Pp{}\" style:family=\"paragraph\">\
+                 <style:paragraph-properties fo:text-align=\"{align}\"/>\
+                 <style:text-properties style:font-name=\"Liberation Sans\" \
+                 fo:font-size=\"{:.1}pt\" fo:font-weight=\"{}\"",
+                i + 1,
+                f32::from_bits(*font_bits),
+                if *bold { "bold" } else { "normal" }
+            ));
+            if let Some(c) = ink {
+                out.push_str(&format!(" fo:color=\"#{c:06X}\""));
+            }
+            out.push_str("/></style:style>");
+        }
+        for (i, background) in self.page.iter().enumerate() {
+            out.push_str(&format!(
+                "<style:style style:name=\"dp{}\" style:family=\"drawing-page\">\
+                 <style:drawing-page-properties draw:fill=\"solid\" \
+                 draw:fill-color=\"#{background:06X}\"/></style:style>",
+                i + 1
+            ));
+        }
+        out.push_str("</office:automatic-styles>");
+        out
+    }
+}
+
+fn odp_paragraphs(text: &str, para_style: &str) -> String {
+    text.split('\n')
+        .map(|line| odf_paragraph_styled(line.strip_suffix('\r').unwrap_or(line), Some(para_style)))
+        .collect()
+}
+
+/// Expand a bar chart into ordinary model shapes, mirroring
+/// `pptx_chart_shapes` geometry so both exports look the same:
+/// background, title, gridlines, bars, value/category labels,
+/// baseline; an empty chart becomes a labelled fallback.
+fn odp_chart_shapes(shape: &Shape) -> Vec<Shape> {
+    let bg = shape.fill.unwrap_or(0xFFFFFF);
+    let ink = shape.ink.unwrap_or_else(|| contrast_ink(bg));
+    let mut out: Vec<Shape> = Vec::new();
+    let mut push = |kind: ShapeKind,
+                    x: f32,
+                    y: f32,
+                    w: f32,
+                    h: f32,
+                    fill: Option<u32>,
+                    stroke: Option<u32>,
+                    stroke_w: f32,
+                    text: &str,
+                    font_pt: f32,
+                    bold: bool| {
+        let mut s = Shape::shape(0, kind, x, y, w, h, fill.unwrap_or(0));
+        s.fill = fill;
+        s.stroke = stroke;
+        s.stroke_w = stroke_w;
+        s.text = text.to_string();
+        s.font_pt = font_pt;
+        s.bold = bold;
+        s.align = TextAlign::Center;
+        s.ink = Some(ink);
+        out.push(s);
+    };
+    push(
+        ShapeKind::RoundedRect,
+        shape.x,
+        shape.y,
+        shape.w,
+        shape.h,
+        Some(bg),
+        shape.stroke.or(Some(0xD8DEE8)),
+        shape.stroke_w,
+        "",
+        12.0,
+        false,
+    );
+    if shape.chart.is_empty() {
+        push(
+            ShapeKind::TextBox,
+            shape.x,
+            shape.y + shape.h / 2.0 - 20.0,
+            shape.w,
+            40.0,
+            None,
+            None,
+            1.0,
+            "[Bar chart: no data]",
+            14.0,
+            false,
+        );
+        return out;
+    }
+    let has_title = !shape.text.trim().is_empty();
+    if has_title {
+        push(
+            ShapeKind::TextBox,
+            shape.x + 16.0,
+            shape.y + 8.0,
+            (shape.w - 32.0).max(40.0),
+            32.0,
+            None,
+            None,
+            1.0,
+            &shape.text.clone(),
+            shape.font_pt.clamp(10.0, 28.0),
+            true,
+        );
+    }
+    let pad_x = (shape.w * 0.06).clamp(10.0, 40.0);
+    let top = shape.y + if has_title { 48.0 } else { 34.0 };
+    let label_h = if shape.h > 110.0 { 30.0 } else { 0.0 };
+    let plot_bottom = shape.y + shape.h - label_h - 6.0;
+    let plot_h = (plot_bottom - top).max(20.0);
+    let values: Vec<f64> = shape
+        .chart
+        .iter()
+        .map(|(_, v)| if v.is_finite() { *v } else { 0.0 })
+        .collect();
+    let max_v = values.iter().copied().fold(0.0f64, f64::max);
+    let min_v = values.iter().copied().fold(0.0f64, f64::min);
+    let span = (max_v - min_v).max(f64::EPSILON);
+    let baseline = top + (max_v / span) as f32 * plot_h;
+    for i in 1..4 {
+        push(
+            ShapeKind::Line,
+            shape.x + pad_x,
+            top + plot_h * i as f32 / 4.0,
+            (shape.w - pad_x * 2.0).max(10.0),
+            1.0,
+            None,
+            Some(0xD8DEE8),
+            0.75,
+            "",
+            10.0,
+            false,
+        );
+    }
+    let colors = [
+        0xF06423u32,
+        0x0E7C86,
+        0x122A47,
+        0xE8A33D,
+        0x4CC38A,
+        0x7A5AF8,
+    ];
+    let slot = (shape.w - pad_x * 2.0).max(10.0) / shape.chart.len() as f32;
+    for (i, ((label, _), v)) in shape.chart.iter().zip(&values).enumerate() {
+        let bar_w = (slot * 0.68).max(2.0);
+        let bx = shape.x + pad_x + i as f32 * slot + (slot - bar_w) / 2.0;
+        let bar_h = ((v.abs() / span) as f32 * plot_h).max(2.0);
+        let by = if *v >= 0.0 {
+            baseline - bar_h
+        } else {
+            baseline
+        };
+        push(
+            ShapeKind::RoundedRect,
+            bx,
+            by,
+            bar_w,
+            bar_h,
+            Some(colors[i % colors.len()]),
+            None,
+            1.0,
+            "",
+            10.0,
+            false,
+        );
+        push(
+            ShapeKind::TextBox,
+            shape.x + pad_x + i as f32 * slot,
+            if *v >= 0.0 {
+                (by - 24.0).max(shape.y + 2.0)
+            } else {
+                (by + bar_h + 2.0).min(plot_bottom - 4.0)
+            },
+            slot,
+            22.0,
+            None,
+            None,
+            1.0,
+            &chart_value_text(*v),
+            11.0,
+            true,
+        );
+        if label_h > 0.0 {
+            push(
+                ShapeKind::TextBox,
+                shape.x + pad_x + i as f32 * slot,
+                plot_bottom + 4.0,
+                slot,
+                24.0,
+                None,
+                None,
+                1.0,
+                &label.clone(),
+                11.0,
+                false,
+            );
+        }
+    }
+    push(
+        ShapeKind::Line,
+        shape.x + pad_x,
+        baseline,
+        (shape.w - pad_x * 2.0).max(10.0),
+        1.0,
+        None,
+        Some(0x9AA7B8),
+        1.0,
+        "",
+        10.0,
+        false,
+    );
+    out
+}
+
+fn odp_shape_xml(shape: &Shape, placeholder_class: Option<&str>, styles: &mut OdpStyles) -> String {
+    let ink = shape.ink.or_else(|| match (shape.kind, shape.fill) {
+        (ShapeKind::TextBox, _) => None,
+        (_, Some(fill)) => Some(contrast_ink(fill)),
+        _ => None,
+    });
+    let para = styles.para_style(shape.align, shape.font_pt, shape.bold, ink);
+    let text = if shape.text.is_empty() {
+        String::new()
+    } else {
+        odp_paragraphs(&shape.text, &para)
+    };
+    let geom = format!(
+        "svg:x=\"{}\" svg:y=\"{}\" svg:width=\"{}\" svg:height=\"{}\"",
+        odp_x(shape.x),
+        odp_y(shape.y),
+        odp_x(shape.w.max(1.0)),
+        odp_y(shape.h.max(1.0))
+    );
+    match shape.kind {
+        ShapeKind::TextBox => {
+            let graphic = styles.graphic_style(shape.fill, shape.stroke, shape.stroke_w);
+            format!(
+                "<draw:frame draw:style-name=\"{graphic}\" \
+                 presentation:class=\"{}\" {geom}>\
+                 <draw:text-box>{text}</draw:text-box></draw:frame>",
+                placeholder_class.unwrap_or("text")
+            )
+        }
+        ShapeKind::Line => {
+            // The UI draws a line from bottom-left to top-right.
+            let stroke = shape.stroke.or(shape.fill).unwrap_or(0x1B2430);
+            let graphic = styles.graphic_style(None, Some(stroke), shape.stroke_w);
+            let mut out = format!(
+                "<draw:line draw:style-name=\"{graphic}\" \
+                 svg:x1=\"{}\" svg:y1=\"{}\" svg:x2=\"{}\" svg:y2=\"{}\"/>",
+                odp_x(shape.x),
+                odp_y(shape.y + shape.h),
+                odp_x(shape.x + shape.w),
+                odp_y(shape.y)
+            );
+            if !shape.text.is_empty() {
+                // `draw:line` carries no text in ODF; keep the
+                // label as an overlay text frame at the same box.
+                let frame_style = styles.graphic_style(None, None, 1.0);
+                out.push_str(&format!(
+                    "<draw:frame draw:style-name=\"{frame_style}\" \
+                     presentation:class=\"text\" {geom}>\
+                     <draw:text-box>{text}</draw:text-box></draw:frame>"
+                ));
+            }
+            out
+        }
+        ShapeKind::Rect | ShapeKind::RoundedRect | ShapeKind::Ellipse => {
+            let graphic = styles.graphic_style(shape.fill, shape.stroke, shape.stroke_w);
+            let (tag, extra) = match shape.kind {
+                ShapeKind::Ellipse => ("ellipse", String::new()),
+                ShapeKind::RoundedRect => (
+                    "rect",
+                    format!(
+                        " draw:corner-radius=\"{}\"",
+                        odp_x((shape.w.min(shape.h) * 0.12).clamp(2.0, 24.0))
+                    ),
+                ),
+                _ => ("rect", String::new()),
+            };
+            if text.is_empty() {
+                format!("<draw:{tag} draw:style-name=\"{graphic}\" {geom}{extra}/>")
+            } else {
+                format!(
+                    "<draw:{tag} draw:style-name=\"{graphic}\" {geom}{extra}>{text}</draw:{tag}>"
+                )
+            }
+        }
+        ShapeKind::Triangle | ShapeKind::Arrow => {
+            let graphic = styles.graphic_style(shape.fill, shape.stroke, shape.stroke_w);
+            // Enhanced-geometry preset + explicit path, so both
+            // type-aware readers (the Crabby importer) and
+            // path-rendering readers (LibreOffice) see the shape.
+            let (preset, path) = if shape.kind == ShapeKind::Triangle {
+                ("triangle", "M 10800 0 L 21600 21600 L 0 21600 Z N")
+            } else {
+                (
+                    "right-arrow",
+                    "M 0 6480 L 12960 6480 L 12960 0 L 21600 10800 \
+                     L 12960 21600 L 12960 15120 L 0 15120 Z N",
+                )
+            };
+            format!(
+                "<draw:custom-shape draw:style-name=\"{graphic}\" {geom}>\
+                 <draw:enhanced-geometry svg:viewBox=\"0 0 21600 21600\" \
+                 draw:type=\"{preset}\" draw:enhanced-path=\"{path}\"/>\
+                 {text}</draw:custom-shape>"
+            )
+        }
+        ShapeKind::BarChart => unreachable!("charts are expanded before emission"),
+    }
+}
+
+fn odp_content_xml(deck: &Deck, slides: &[Slide]) -> String {
+    let mut styles = OdpStyles::default();
+    // Pages first so every referenced style is collected, then
+    // assemble with the automatic-styles block.
+    let mut pages = String::new();
+    for (i, slide) in slides.iter().enumerate() {
+        let page_style = slide
+            .background
+            .map(|bg| format!(" draw:style-name=\"{}\"", styles.page_style(bg)))
+            .unwrap_or_default();
+        pages.push_str(&format!(
+            "<draw:page draw:name=\"Slide {}\" \
+             draw:master-page-name=\"Default\"{page_style}>",
+            i + 1
+        ));
+        for (idx, shape) in slide.shapes.iter().enumerate() {
+            if shape.kind == ShapeKind::BarChart {
+                for expanded in odp_chart_shapes(shape) {
+                    pages.push_str(&odp_shape_xml(&expanded, None, &mut styles));
+                }
+                continue;
+            }
+            let class = placeholder_for(slide, idx).map(|(ph, _)| match ph {
+                "title" | "ctrTitle" => "title",
+                "subTitle" => "subtitle",
+                _ => "outline",
+            });
+            pages.push_str(&odp_shape_xml(shape, class, &mut styles));
+        }
+        if !slide.notes.trim().is_empty() {
+            let para = styles.para_style(TextAlign::Left, 14.0, false, None);
+            let graphic = styles.graphic_style(None, None, 1.0);
+            pages.push_str(&format!(
+                "<presentation:notes>\
+                 <draw:frame draw:style-name=\"{graphic}\" \
+                 presentation:class=\"notes\" svg:x=\"1.5cm\" svg:y=\"17cm\" \
+                 svg:width=\"18cm\" svg:height=\"10cm\">\
+                 <draw:text-box>{}</draw:text-box></draw:frame>\
+                 </presentation:notes>",
+                odp_paragraphs(&slide.notes, &para)
+            ));
+        }
+        pages.push_str("</draw:page>");
+    }
+    let _ = deck;
+    format!(
+        "{XML_DECL}<office:document-content {ODF_NS} office:version=\"1.2\">\
+         <office:scripts/>\
+         <office:font-face-decls>\
+         <style:font-face style:name=\"Liberation Sans\" \
+         svg:font-family=\"&apos;Liberation Sans&apos;\" \
+         style:font-family-generic=\"swiss\" style:font-pitch=\"variable\"/>\
+         </office:font-face-decls>{}\
+         <office:body><office:presentation>{pages}</office:presentation></office:body>\
+         </office:document-content>",
+        styles.automatic_styles_xml()
+    )
+}
+
+fn odp_styles_xml() -> String {
+    format!(
+        "{XML_DECL}<office:document-styles {ODF_NS} office:version=\"1.2\">\
+         <office:font-face-decls>\
+         <style:font-face style:name=\"Liberation Sans\" \
+         svg:font-family=\"&apos;Liberation Sans&apos;\" \
+         style:font-family-generic=\"swiss\" style:font-pitch=\"variable\"/>\
+         </office:font-face-decls>\
+         <office:styles>\
+         <style:default-style style:family=\"graphic\">\
+         <style:graphic-properties draw:fill=\"none\" draw:stroke=\"none\" \
+         style:font-name=\"Liberation Sans\" fo:font-size=\"18pt\"/>\
+         </style:default-style>\
+         <style:default-style style:family=\"paragraph\">\
+         <style:text-properties style:font-name=\"Liberation Sans\" \
+         fo:font-size=\"18pt\"/></style:default-style>\
+         </office:styles>\
+         <office:automatic-styles>\
+         <style:page-layout style:name=\"PM1\">\
+         <style:page-layout-properties fo:page-width=\"{ODP_PAGE_W_CM}cm\" \
+         fo:page-height=\"{ODP_PAGE_H_CM}cm\" style:print-orientation=\"landscape\" \
+         fo:margin-top=\"0cm\" fo:margin-bottom=\"0cm\" \
+         fo:margin-left=\"0cm\" fo:margin-right=\"0cm\"/>\
+         </style:page-layout></office:automatic-styles>\
+         <office:master-styles>\
+         <style:master-page style:name=\"Default\" style:page-layout-name=\"PM1\">\
+         <style:drawing-page-properties draw:fill=\"solid\" \
+         draw:fill-color=\"#FFFFFF\"/></style:master-page>\
+         </office:master-styles>\
+         </office:document-styles>"
+    )
+}
+
+fn odp_settings_xml() -> String {
+    format!(
+        "{XML_DECL}<office:document-settings {ODF_NS} \
+         xmlns:config=\"urn:oasis:names:tc:opendocument:xmlns:config:1.0\" \
+         office:version=\"1.2\"><office:settings>\
+         <config:config-item-set config:name=\"ooo:view-settings\">\
+         <config:config-item-map-indexed config:name=\"Views\">\
+         <config:config-item-map-entry>\
+         <config:config-item config:name=\"ViewId\" \
+         config:type=\"string\">view1</config:config-item>\
+         </config:config-item-map-entry></config:config-item-map-indexed>\
+         </config:config-item-set></office:settings>\
+         </office:document-settings>"
+    )
+}
+
+/// Export a Slides deck as `.odp` bytes. A deck with no slides
+/// exports one blank page (an ODP with no pages is invalid).
+pub fn export_odp(deck: &Deck) -> Vec<u8> {
+    let fallback;
+    let slides: &[Slide] = if deck.slides.is_empty() {
+        fallback = [Slide::new(Layout::Blank)];
+        &fallback
+    } else {
+        &deck.slides
+    };
+    let mut zip = ZipWriter::new();
+    // ODF package rule: `mimetype` first and stored
+    // (uncompressed, no extra field) so the type is sniffable.
+    zip.add_file("mimetype", ODP_MIME.as_bytes(), false);
+    zip.add_file(
+        "META-INF/manifest.xml",
+        odf_manifest_xml(ODP_MIME).as_bytes(),
+        true,
+    );
+    zip.add_file(
+        "content.xml",
+        odp_content_xml(deck, slides).as_bytes(),
+        true,
+    );
+    zip.add_file("styles.xml", odp_styles_xml().as_bytes(), true);
+    zip.add_file("meta.xml", odf_meta_xml(&deck.title).as_bytes(), true);
+    zip.add_file("settings.xml", odp_settings_xml().as_bytes(), true);
+    zip.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3191,6 +3795,10 @@ mod tests {
     /// importer), checking the ODF package rules and basic
     /// XML well-formedness (balanced tags, quoted attributes).
     fn assert_ods_package(bytes: &[u8]) {
+        assert_odf_package(bytes, "application/vnd.oasis.opendocument.spreadsheet");
+    }
+
+    fn assert_odf_package(bytes: &[u8], mime: &str) {
         // First local header: mimetype, stored, no extra field.
         assert_eq!(&bytes[0..4], b"PK\x03\x04");
         let method = u16::from_le_bytes([bytes[8], bytes[9]]);
@@ -3199,7 +3807,6 @@ mod tests {
         assert_eq!(method, 0, "mimetype must be stored");
         assert_eq!(extra_len, 0, "mimetype must have no extra field");
         assert_eq!(&bytes[30..30 + name_len], b"mimetype");
-        let mime = "application/vnd.oasis.opendocument.spreadsheet";
         assert_eq!(
             &bytes[30 + name_len..30 + name_len + mime.len()],
             mime.as_bytes()
@@ -3813,6 +4420,254 @@ mod tests {
             0x0E7C86,
         ));
         std::fs::write(path, export_pptx(&deck)).expect("write pptx fixture");
+    }
+
+    #[test]
+    fn odp_round_trips_through_importer() {
+        use crate::import::import_odp_bytes;
+        use crate::slides::{Layout, Shape, ShapeKind, Slide, TextAlign};
+
+        let mut deck = Deck::demo();
+        // One slide carrying every geometry kind in a known
+        // z-order, with explicit stroke/ink/alignment.
+        let mut shapes_slide = Slide::new(Layout::Blank);
+        shapes_slide.background = Some(0xEEF3F8);
+        let mut title =
+            Shape::text_box(101, 70.0, 40.0, 800.0, 70.0, "Shapes & <order>", 36.0, true);
+        title.align = TextAlign::Right;
+        title.ink = Some(0x122A47);
+        shapes_slide.shapes.push(title);
+        let mut rect = Shape::shape(102, ShapeKind::Rect, 80.0, 150.0, 180.0, 110.0, 0x2F6DB3);
+        rect.text = "Rect".to_string();
+        rect.stroke = Some(0x122A47);
+        rect.stroke_w = 2.5;
+        shapes_slide.shapes.push(rect);
+        shapes_slide.shapes.push(Shape::shape(
+            103,
+            ShapeKind::RoundedRect,
+            300.0,
+            150.0,
+            180.0,
+            110.0,
+            0xF06423,
+        ));
+        shapes_slide.shapes.push(Shape::shape(
+            104,
+            ShapeKind::Ellipse,
+            520.0,
+            150.0,
+            150.0,
+            110.0,
+            0x0E7C86,
+        ));
+        shapes_slide.shapes.push(Shape::shape(
+            105,
+            ShapeKind::Triangle,
+            710.0,
+            150.0,
+            150.0,
+            110.0,
+            0xE8A33D,
+        ));
+        let mut line = Shape::shape(106, ShapeKind::Line, 80.0, 330.0, 260.0, 90.0, 0x000000);
+        line.fill = None;
+        line.stroke = Some(0xC00000);
+        line.stroke_w = 3.0;
+        shapes_slide.shapes.push(line);
+        shapes_slide.shapes.push(Shape::shape(
+            107,
+            ShapeKind::Arrow,
+            420.0,
+            350.0,
+            300.0,
+            70.0,
+            0x4CC38A,
+        ));
+        shapes_slide.notes = "Geometry slide notes.\nSecond line.".to_string();
+        deck.slides.push(shapes_slide);
+
+        let bytes = export_odp(&deck);
+        assert_eq!(detect_kind(&bytes).unwrap(), ImportKind::Odp);
+        assert_odf_package(&bytes, "application/vnd.oasis.opendocument.presentation");
+        let content = part(&bytes, "content.xml");
+        // Placeholder classes from the layouts, chart labels as
+        // text, notes and page background style are all present.
+        assert!(
+            content.contains("presentation:class=\"title\""),
+            "{content}"
+        );
+        assert!(
+            content.contains("presentation:class=\"outline\""),
+            "{content}"
+        );
+        assert!(
+            content.contains("presentation:class=\"notes\""),
+            "{content}"
+        );
+        assert!(content.contains("draw:fill-color=\"#EEF3F8\""), "{content}");
+        assert!(content.contains("draw:corner-radius="), "{content}");
+        assert!(content.contains("draw:type=\"right-arrow\""), "{content}");
+        assert!(content.contains("draw:type=\"triangle\""), "{content}");
+
+        let (back, report) = import_odp_bytes(&bytes).expect("reimport odp");
+        assert_eq!(report.title.as_deref(), Some("Crabby Office Launch"));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back.slides.len(), deck.slides.len());
+        assert_eq!(back.slides[0].title(), "Crabby Office");
+        assert_eq!(back.slides[0].background, Some(0x122A47));
+        assert_eq!(
+            back.slides[0].notes,
+            "Open with the three surfaces. No webview, no telemetry."
+        );
+        assert_eq!(back.slides[1].title(), "Three real models");
+        // Chart slide: bars become shapes, category and value
+        // labels survive as text (no editable chart object).
+        let chart_slide = &back.slides[2];
+        for label in ["Design", "Formulas", "Slides", "QA", "Docs"] {
+            assert!(
+                chart_slide.shapes.iter().any(|s| s.text == label),
+                "chart label {label}"
+            );
+        }
+        for value in ["1140", "2200", "1680", "640", "420"] {
+            assert!(
+                chart_slide.shapes.iter().any(|s| s.text == value),
+                "chart value {value}"
+            );
+        }
+        assert!(chart_slide
+            .shapes
+            .iter()
+            .any(|s| s.kind == ShapeKind::RoundedRect && s.fill == Some(0xF06423)));
+        assert_eq!(back.slides[4].background, Some(0xF06423));
+        assert_eq!(back.slides[4].notes, "Questions welcome.");
+        // Geometry slide round-trips kind, order, fill, stroke.
+        let geo = &back.slides[5];
+        assert_eq!(geo.background, Some(0xEEF3F8));
+        assert_eq!(geo.notes, "Geometry slide notes.\nSecond line.");
+        let kinds: Vec<ShapeKind> = geo.shapes.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ShapeKind::TextBox,
+                ShapeKind::Rect,
+                ShapeKind::RoundedRect,
+                ShapeKind::Ellipse,
+                ShapeKind::Triangle,
+                ShapeKind::Line,
+                ShapeKind::Arrow,
+            ]
+        );
+        assert_eq!(geo.shapes[0].text, "Shapes & <order>");
+        assert_eq!(geo.shapes[0].align, TextAlign::Right);
+        assert_eq!(geo.shapes[0].ink, Some(0x122A47));
+        assert_eq!(geo.shapes[0].font_pt, 36.0);
+        assert!(geo.shapes[0].bold);
+        assert!((geo.shapes[1].x - 80.0).abs() < 0.5, "{}", geo.shapes[1].x);
+        assert!((geo.shapes[1].w - 180.0).abs() < 0.5, "{}", geo.shapes[1].w);
+        assert_eq!(geo.shapes[1].fill, Some(0x2F6DB3));
+        assert_eq!(geo.shapes[1].stroke, Some(0x122A47));
+        assert!((geo.shapes[1].stroke_w - 2.5).abs() < 0.1);
+        // Line endpoints normalise back to the bounding box.
+        assert!((geo.shapes[5].x - 80.0).abs() < 0.5, "{}", geo.shapes[5].x);
+        assert!((geo.shapes[5].y - 330.0).abs() < 0.5, "{}", geo.shapes[5].y);
+        assert!((geo.shapes[5].w - 260.0).abs() < 0.5, "{}", geo.shapes[5].w);
+        assert_eq!(geo.shapes[5].stroke, Some(0xC00000));
+        assert_eq!(geo.shapes[6].fill, Some(0x4CC38A));
+    }
+
+    #[test]
+    fn odp_empty_deck_no_notes_and_escaping() {
+        use crate::import::import_odp_bytes;
+        use crate::slides::{Layout, Shape, ShapeKind, Slide};
+
+        // No slides at all exports one blank page.
+        let mut deck = Deck::new("Empty <deck> & co");
+        deck.slides.clear();
+        let bytes = export_odp(&deck);
+        assert_odf_package(&bytes, "application/vnd.oasis.opendocument.presentation");
+        assert!(!part(&bytes, "content.xml").contains("presentation:notes"));
+        let (back, _) = import_odp_bytes(&bytes).expect("reimport empty odp");
+        assert_eq!(back.slides.len(), 1);
+        assert_eq!(back.title, "Empty <deck> & co");
+
+        // Empty/negative chart data and control characters.
+        let mut deck = Deck::new("Charts");
+        deck.slides.clear();
+        let mut slide = Slide::new(Layout::TitleContent);
+        let mut empty_chart =
+            Shape::shape(1, ShapeKind::BarChart, 70.0, 160.0, 500.0, 300.0, 0xFFFFFF);
+        empty_chart.chart = Vec::new();
+        slide.shapes.push(empty_chart);
+        let mut signed = Shape::shape(2, ShapeKind::BarChart, 620.0, 160.0, 560.0, 300.0, 0x122A47);
+        signed.chart = vec![("Up".to_string(), 12.5), ("Down".to_string(), -4.0)];
+        slide.shapes.push(signed);
+        slide.shapes.push(Shape::text_box(
+            3,
+            70.0,
+            40.0,
+            900.0,
+            70.0,
+            "Bell\u{1} & <title>",
+            36.0,
+            true,
+        ));
+        deck.slides.push(slide);
+        let bytes = export_odp(&deck);
+        let content = part(&bytes, "content.xml");
+        assert!(content.contains("[Bar chart: no data]"));
+        assert!(content.contains("Bell &amp; &lt;title&gt;"), "{content}");
+        assert!(!content.contains('\u{1}'), "control char stripped");
+        let (back, _) = import_odp_bytes(&bytes).expect("reimport chart odp");
+        let texts: Vec<&str> = back.slides[0]
+            .shapes
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(texts.contains(&"12.5"), "{texts:?}");
+        assert!(texts.contains(&"-4"), "{texts:?}");
+        assert!(
+            texts.contains(&"Up") && texts.contains(&"Down"),
+            "{texts:?}"
+        );
+    }
+
+    /// Writes a rich `.odp` fixture for external validation
+    /// (e.g. LibreOffice headless conversion) when
+    /// `CRABBY_ODP_FIXTURE` names a path; a no-op otherwise.
+    #[test]
+    fn odp_fixture_for_external_validation() {
+        use crate::slides::{Shape, ShapeKind};
+        let Ok(path) = std::env::var("CRABBY_ODP_FIXTURE") else {
+            return;
+        };
+        let mut deck = Deck::demo();
+        // Line + arrow + triangle on the content slide so the
+        // fixture exercises every shape kind.
+        let mut line = Shape::shape(900, ShapeKind::Line, 90.0, 600.0, 360.0, 60.0, 0x000000);
+        line.fill = None;
+        line.stroke = Some(0xC00000);
+        line.stroke_w = 3.0;
+        deck.slides[1].shapes.push(line);
+        deck.slides[1].shapes.push(Shape::shape(
+            901,
+            ShapeKind::Arrow,
+            560.0,
+            600.0,
+            300.0,
+            56.0,
+            0x0E7C86,
+        ));
+        deck.slides[1].shapes.push(Shape::shape(
+            902,
+            ShapeKind::Triangle,
+            950.0,
+            590.0,
+            120.0,
+            80.0,
+            0xE8A33D,
+        ));
+        std::fs::write(path, export_odp(&deck)).expect("write odp fixture");
     }
 
     /// Writes a rich `.ods` fixture for external validation
