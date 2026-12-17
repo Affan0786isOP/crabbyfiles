@@ -1219,6 +1219,28 @@ nothing here claims real-Windows/Mac proof.
   Light/Dark/Glass `apps/archive/archive-a11y-focus-*.png`
   (gallery 1090 to 1093, Archive 28 to 31).
 
+## Closed 2026-12-17 (Backup a11y, issue #9)
+
+- Backup: keyboard + AT-SPI accessibility wiring on the
+  Clock/Notes pattern (SuiteA11y): semantic hit registry in
+  Tab order (theme radios, header backup, visible job rows
+  with status/schedule/snapshot facts, paging with honest
+  disabled states, detail label, Back up/Verify/Restore/
+  Health, status bar), Tab/Shift+Tab traversal with visible
+  ring, roving-group arrows with selection following focus
+  (job arrows step past visible rows), Alt+B/V/R/H/P/N
+  mnemonics, modal Restore/Health dialogs with focus-on-open
+  and return-on-close, Enter/Space plus AT Action/Focus/
+  Selection commands through the same activate path as
+  pointer clicks, tree published to the AT-SPI bridge on
+  Unix, high-contrast palette honoured. Disabled Previous/
+  Next clicks are now honestly refused instead of drifting
+  the selection. Not verified with a real screen reader;
+  only visible job rows are in the tree and detail/history/
+  health text is summary labels. Light/Dark/Glass
+  `apps/backup/backup-a11y-focus-*.png` (Backup 18 to 21,
+  gallery 1090 to 1093 on this branch).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1308,6 +1330,17 @@ nothing here claims real-Windows/Mac proof.
    refresh of other surfaces still owed.
    unit-tested with synthetic buffers), and a macOS I/O
    counter source (still honestly unsupported).
+6. Screenshot coverage: Notes 36 (incl. issue #11 display-
+   scale set: 100%/125%/150% x Light/Dark/Glass via
+   tools/render-scale-screenshots.sh, visually inspected;
+   fixed Notes markdown spacing/card/button clipping at
+   scale), Clock 27, Clipboard 24, Terminal 27, Task
+   Manager 21, Paint 21, Text Editor 19 after round 4 +
+   Clock a11y + Notes scales/a11y; gallery 1093 PNGs on the Backup-a11y branch (1090 on main), index
+   counts verified against disk, all PNGs referenced in
+   the index; sha256 audit finds only the round-5
+   media-aac-huffman trio byte-identical to media-aac-synth.
+   Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.

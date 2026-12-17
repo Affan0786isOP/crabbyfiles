@@ -287,6 +287,15 @@ Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` reg
 
 Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh backup`.
 
+### backup-a11y-focus-dark.png
+<img src="apps/backup/backup-a11y-focus-dark.png" width="720" alt="backup-a11y-focus-dark.png">
+
+### backup-a11y-focus-glass.png
+<img src="apps/backup/backup-a11y-focus-glass.png" width="720" alt="backup-a11y-focus-glass.png">
+
+### backup-a11y-focus-light.png
+<img src="apps/backup/backup-a11y-focus-light.png" width="720" alt="backup-a11y-focus-light.png">
+
 ### backup-dark.png
 <img src="apps/backup/backup-dark.png" width="720" alt="backup-dark.png">
 

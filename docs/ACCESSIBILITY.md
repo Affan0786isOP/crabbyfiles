@@ -308,6 +308,31 @@ wired into the surfaces instead of sitting beside them:
   the tree, graphs/cards expose summary names not data
   series, and no real screen reader has verified any of it.
 
+- **Crabby Backup** (agent/backup-a11y, following the
+  Clock/Notes pattern): adopted `SuiteA11y` over a semantic
+  hit registry rebuilt each frame in Tab order — theme radios,
+  header Back up / Run demo backup, visible job rows (name,
+  status, schedule, last run, snapshot, files, size) as a
+  roving list, Previous/Next paging with honest disabled
+  states, selected-job detail label, Back up/Verify/Restore/
+  Health, and the status bar. Tab/Shift+Tab traverse with a
+  visible ring, arrows move within theme/job/policy groups
+  (selection follows focus; job arrows step past the visible
+  rows and focus follows), Alt+B/V/R/H/P/N mnemonics,
+  Enter/Space and AT Action/Focus/Selection commands activate
+  through the same `activate` path as pointer clicks, and
+  the tree is published to the AT-SPI bridge on Unix.
+  Restore-plan and Health dialogs are modal in the registry
+  (background controls unregistered), focus lands inside on
+  open and returns on close. Palette resolves through the
+  accessibility settings (high contrast / reduced
+  transparency). Honest limits: only visible job rows are in
+  the tree, detail/history/health text is exposed as summary
+  labels (no caret/selection interface; Backup has no text
+  fields, so EditableText is unhandled), and no real screen
+  reader has verified any of it. Screenshots:
+  `screenshots/apps/backup/backup-a11y-focus-{light,dark,glass}.png`.
+
 Still owed, unchanged: **no verification with a real screen
 reader** (Orca/Accerciser, Narrator, VoiceOver). Nothing here
 claims it.

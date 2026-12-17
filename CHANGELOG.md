@@ -519,6 +519,31 @@ version (currently 0.2.0, pre-release; packaging prep on
   `apps/archive/archive-a11y-focus-*.png` (gallery 1090 to
   1093). No new dependencies.
 
+### Added (Backup keyboard + AT-SPI accessibility, issue #9, 2026-12-17)
+- **Backup**: adopts `SuiteA11y` on the Clock/Notes pattern —
+  every control registers name/role/selected/checked/disabled
+  via `push_semantic` in Tab order (theme radios, header
+  Back up / Run demo backup, visible job rows with status,
+  schedule, last run, snapshot, files and size, Previous/Next
+  paging, selected-job detail, Back up/Verify/Restore/Health,
+  status bar). Tab/Shift+Tab traverse with a visible focus
+  ring, arrows move within theme/job/conflict-policy roving
+  groups with selection following focus (job arrows step past
+  the visible rows), Alt+B/V/R/H/P/N mnemonics, Enter/Space
+  activates, and AT-SPI Action/Focus/Selection commands route
+  through the same activation path as pointer clicks; the
+  audited tree is published to the AT-SPI bridge on Unix
+  (`CRABBY_A11Y_DISABLE=1` opts out). Restore-plan and Health
+  dialogs are modal in the registry with focus-on-open and
+  return-on-close; palette honours high contrast / reduced
+  transparency. Disabled Previous/Next clicks are now refused
+  instead of drifting the selection. New render state
+  `CRABBY_BACKUP_RENDER_STATE=a11y-focus`; Light/Dark/Glass
+  `screenshots/apps/backup/backup-a11y-focus-*.png`. Honest
+  limits: no real Orca/AT-SPI desktop verification, only
+  visible job rows in the tree, detail/history/health as
+  summary labels, no EditableText (Backup has no text fields).
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
