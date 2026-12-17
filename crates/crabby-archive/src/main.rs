@@ -6,11 +6,14 @@
 //! a drag-and-drop queue (the Format button cycles all four).
 //! Password-protected entries are detected and flagged; ZIP
 //! password decryption (traditional ZipCrypto and WinZip AES)
-//! and 7z AES-256 decryption are supported in the model, ZIP
-//! strong/RAR encryption is refused with the reason and never
-//! faked. There is no password prompt in this window yet, so
-//! encrypted entries list and refuse here; the model APIs take
-//! the password.
+//! and 7z AES-256 decryption are supported in the model, and
+//! this window prompts for the password (masked input, wrong-
+//! password retry, cancel) when opening a header-encrypted
+//! archive or previewing / extracting / testing encrypted
+//! entries. The password is used for that one operation only:
+//! never retained, logged, or persisted, so the next encrypted
+//! operation prompts again. ZIP strong/RAR encryption is
+//! refused with the reason and never prompts or fakes success.
 //!
 //! Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]
 //! Drop an archive on the window to open it; drop other files to
@@ -23,7 +26,10 @@
 //! QA hooks: CRABBY_ARCHIVE_RENDER=/path/out.ppm renders headless
 //! and exits; CRABBY_ARCHIVE_DEMO=1 loads the labeled sample,
 //! queues two sample files, and runs the integrity test;
-//! CRABBY_ARCHIVE_DIALOG=preview|inspect|none, CRABBY_ARCHIVE_FILTER=text,
+//! CRABBY_ARCHIVE_DIALOG=preview|inspect|password|password-error|none
+//! (password states preview the first entry, prompting if it is
+//! encrypted; a dummy masked value / rejected attempt is shown
+//! for screenshot QA only), CRABBY_ARCHIVE_FILTER=text,
 //! CRABBY_ARCHIVE_SORT=name|size|modified,
 //! CRABBY_ARCHIVE_FORMAT=zip|tar|tar.gz|7z preselects the create format.
 
@@ -33,9 +39,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crabby_archive::analysis::preflight_create;
+use crabby_archive::password_prompt::{
+    password_required, scrub_password, wrong_password, PasswordPrompt,
+};
 use crabby_archive::{
     analyze_listing, format_label, format_size, looks_like_archive, sample_archive, ArchiveDoc,
-    CreateFormat, CreateSpec, DropQueue, EntryPreview, EntryView, Overwrite, QueueState, SortKey,
+    CreateFormat, CreateSpec, DropQueue, EntryPreview, EntryStatus, EntryView, Overwrite,
+    QueueState, Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -143,6 +153,17 @@ impl Text {
 }
 
 // ---------- app ----------
+/// Operation waiting on the password prompt. Carries everything
+/// needed to retry after a wrong password and to report a
+/// cancel honestly; never carries the password itself.
+#[derive(Clone)]
+enum Pending {
+    Open(PathBuf),
+    Preview { index: usize, name: String },
+    Extract { indices: Vec<usize>, label: String },
+    Test,
+}
+
 struct App {
     theme: Theme,
     doc: ArchiveDoc,
@@ -162,6 +183,9 @@ struct App {
     sort: SortKey,
     overwrite: Overwrite,
     preview: Option<(String, Vec<String>)>,
+    /// Modal password prompt, when an encrypted operation is
+    /// waiting on one. While set, it owns keyboard/clicks.
+    prompt: Option<PasswordPrompt<Pending>>,
 }
 
 impl App {
@@ -183,20 +207,131 @@ impl App {
             sort: SortKey::ArchiveOrder,
             overwrite: Overwrite::Skip,
             preview: None,
+            prompt: None,
         }
     }
     fn open(&mut self, path: PathBuf) {
-        match ArchiveDoc::open_path(&path) {
-            Ok(doc) => {
-                self.status = format!("Opened {} — {}", doc.display_name, doc.listing_summary());
-                self.doc = doc;
-                self.is_sample = false;
-                self.selected.clear();
-                self.scroll = 0;
-                self.preview = None;
+        match self.try_open(&path, None) {
+            Ok(()) => {}
+            Err(e) if password_required(&e) => {
+                // Header-encrypted archive (7z): even the
+                // listing needs the password.
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.show_prompt(
+                    Pending::Open(path),
+                    format!(
+                        "{name} is encrypted, including its file listing. Enter its password to open it."
+                    ),
+                );
             }
             Err(e) => self.status = format!("Could not open {}: {e}", path.display()),
         }
+    }
+    fn try_open(&mut self, path: &PathBuf, password: Option<&[u8]>) -> ArchiveResult<()> {
+        let doc = ArchiveDoc::open_path_with_password(path, password)?;
+        self.status = format!("Opened {} — {}", doc.display_name, doc.listing_summary());
+        self.doc = doc;
+        self.is_sample = false;
+        self.selected.clear();
+        self.scroll = 0;
+        self.preview = None;
+        Ok(())
+    }
+
+    /// Show the modal password prompt for `pending`. The
+    /// password is used for that one operation only and is
+    /// never retained, logged, or persisted.
+    fn show_prompt(&mut self, pending: Pending, detail: String) {
+        self.inspect = false;
+        self.preview = None;
+        self.filter_focused = false;
+        self.prompt = Some(PasswordPrompt::new(pending, "Password required", detail));
+        self.status =
+            "Password required. It is used once and never stored. Enter to unlock, Esc to cancel."
+                .into();
+    }
+
+    /// Enter / Unlock button: run the pending operation with
+    /// the typed password exactly once, scrub our copy, then
+    /// close on success, keep the prompt (error state, empty
+    /// field) on a wrong password, or close and report any
+    /// other failure honestly.
+    fn submit_prompt(&mut self) {
+        let Some(prompt) = &mut self.prompt else {
+            return;
+        };
+        let pending = prompt.action().clone();
+        let mut password = prompt.take_password();
+        let result: ArchiveResult<()> = match &pending {
+            Pending::Open(path) => self.try_open(path, Some(&password)),
+            Pending::Preview { index, .. } => self.try_preview(*index, Some(&password)),
+            Pending::Extract { indices, .. } => self.try_extract(indices, Some(&password)),
+            Pending::Test => {
+                let report = self.doc.test_integrity_with_password(Some(&password));
+                let wrong = report.results.iter().any(
+                    |(_, st)| matches!(st, EntryStatus::Failed(m) if m.contains("wrong password")),
+                );
+                if wrong {
+                    // Synthesized so the shared reject path
+                    // below handles it like the other actions.
+                    Err(crabby_archive::password_prompt::wrong_password_error())
+                } else {
+                    self.status = report.summary();
+                    Ok(())
+                }
+            }
+        };
+        scrub_password(&mut password);
+        match result {
+            Ok(()) => self.prompt = None,
+            Err(e) if wrong_password(&e) => {
+                if let Some(prompt) = &mut self.prompt {
+                    let attempts = prompt.reject(format!(
+                        "That password was rejected ({e}). Check it and try again, or Cancel."
+                    ));
+                    self.status = format!(
+                        "Password rejected (attempt {attempts}). Nothing was decrypted; prompt kept open for retry."
+                    );
+                }
+            }
+            Err(e) => {
+                self.prompt = None;
+                self.status = match &pending {
+                    Pending::Open(path) => {
+                        format!("Could not open {}: {e}", path.display())
+                    }
+                    Pending::Preview { name, .. } => {
+                        format!("Preview unavailable for {name}: {e}")
+                    }
+                    Pending::Extract { .. } => format!("Extract failed: {e}"),
+                    Pending::Test => format!("Test failed: {e}"),
+                };
+            }
+        }
+    }
+
+    /// Esc / Cancel button: discard the typed password and
+    /// say plainly what did not happen.
+    fn cancel_prompt(&mut self) {
+        let Some(prompt) = self.prompt.take() else {
+            return;
+        };
+        self.status = match prompt.cancel() {
+            Pending::Open(path) => format!(
+                "Open cancelled — {} was not opened; current archive unchanged.",
+                path.display()
+            ),
+            Pending::Preview { name, .. } => {
+                format!("Preview cancelled — {name} was not decrypted.")
+            }
+            Pending::Extract { label, .. } => {
+                format!("Extract cancelled — {label} was not extracted; nothing written.")
+            }
+            Pending::Test => "Test cancelled — password-protected entries were not tested.".into(),
+        };
     }
     fn extract_dest(&self) -> PathBuf {
         let base = self
@@ -226,34 +361,75 @@ impl App {
         base.join(format!("{stem}-extracted"))
     }
     fn extract(&mut self, only_selected: bool) {
-        let dest = self.extract_dest();
-        let result = if only_selected {
+        let indices: Vec<usize> = if only_selected {
             if self.selected.is_empty() {
                 self.status = "Select an entry first, or use Extract All.".into();
                 return;
             }
-            self.doc.extract(&self.selected, &dest, self.overwrite)
+            self.selected.clone()
         } else {
-            self.doc.extract_all(&dest, self.overwrite)
+            (0..self.doc.entries.len()).collect()
         };
-        self.status = match result {
-            Ok(r) => format!(
-                "Extracted {} file{} ({}) to {}{}",
-                r.written.len(),
-                if r.written.len() == 1 { "" } else { "s" },
-                format_size(r.bytes_written),
-                dest.display(),
-                if r.skipped.is_empty() {
-                    String::new()
+        match self.try_extract(&indices, None) {
+            Ok(()) => {}
+            Err(e) if password_required(&e) => {
+                let encrypted = indices
+                    .iter()
+                    .filter(|&&i| self.doc.entries[i].encryption.is_encrypted())
+                    .count();
+                let label = if indices.len() == 1 {
+                    self.doc.entries[indices[0]].name.clone()
                 } else {
-                    format!(" — {} already existed, skipped", r.skipped.len())
-                }
-            ),
-            Err(e) => format!("Extract failed: {e}"),
-        };
+                    format!("{} entries", indices.len())
+                };
+                let detail = format!(
+                    "{label} in {} {} password-protected ({encrypted} encrypted). Enter the archive password to extract.",
+                    self.doc.display_name,
+                    if indices.len() == 1 { "is" } else { "include" }
+                );
+                self.show_prompt(Pending::Extract { indices, label }, detail);
+            }
+            Err(e) => self.status = format!("Extract failed: {e}"),
+        }
+    }
+    fn try_extract(&mut self, indices: &[usize], password: Option<&[u8]>) -> ArchiveResult<()> {
+        let dest = self.extract_dest();
+        let r = self
+            .doc
+            .extract_with_password(indices, &dest, self.overwrite, password)?;
+        self.status = format!(
+            "Extracted {} file{} ({}) to {}{}",
+            r.written.len(),
+            if r.written.len() == 1 { "" } else { "s" },
+            format_size(r.bytes_written),
+            dest.display(),
+            if r.skipped.is_empty() {
+                String::new()
+            } else {
+                format!(" — {} already existed, skipped", r.skipped.len())
+            }
+        );
+        Ok(())
     }
     fn test(&mut self) {
-        self.status = self.doc.test_integrity().summary();
+        // Encrypted entries the model can decrypt get a prompt
+        // so they are verified, not skipped. Undecryptable
+        // encryption (ZIP strong/RAR) never prompts.
+        if self.doc.has_decryptable_encrypted() {
+            let detail = format!(
+                "{} password-protected {} in {} will be decrypted and verified. Enter the archive password to test them.",
+                self.doc.encrypted_count(),
+                if self.doc.encrypted_count() == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                },
+                self.doc.display_name
+            );
+            self.show_prompt(Pending::Test, detail);
+        } else {
+            self.status = self.doc.test_integrity().summary();
+        }
     }
     fn create(&mut self) {
         if self.queue.ready_count() == 0 {
@@ -354,16 +530,36 @@ impl App {
             self.status = "Select an entry first, then Preview.".into();
             return;
         };
+        match self.try_preview(index, None) {
+            Ok(()) => {}
+            Err(e) if password_required(&e) => {
+                let name = self.doc.entries[index].name.clone();
+                let detail = format!(
+                    "{name} in {} is password-protected. Enter the archive password to preview it.",
+                    self.doc.display_name
+                );
+                self.show_prompt(Pending::Preview { index, name }, detail);
+            }
+            Err(e) => {
+                let name = self.doc.entries[index].name.clone();
+                self.preview = Some((name, vec![format!("Preview unavailable: {e}")]));
+            }
+        }
+    }
+    fn try_preview(&mut self, index: usize, password: Option<&[u8]>) -> ArchiveResult<()> {
         let name = self.doc.entries[index].name.clone();
-        let lines = match self.doc.preview_entry(index, 64 * 1024) {
-            Ok(EntryPreview::Directory) => {
+        let lines = match self
+            .doc
+            .preview_entry_with_password(index, 64 * 1024, password)?
+        {
+            EntryPreview::Directory => {
                 vec!["Directory entry - nothing to preview.".to_string()]
             }
-            Ok(EntryPreview::Text {
+            EntryPreview::Text {
                 text,
                 truncated,
                 total_bytes,
-            }) => {
+            } => {
                 let mut lines: Vec<String> = text.lines().take(20).map(|l| l.to_string()).collect();
                 if lines.is_empty() {
                     lines.push("(empty file)".into());
@@ -376,16 +572,16 @@ impl App {
                 }
                 lines
             }
-            Ok(EntryPreview::Binary {
+            EntryPreview::Binary {
                 hex_head,
                 total_bytes,
-            }) => vec![
+            } => vec![
                 format!("Binary entry ({}). First bytes:", format_size(total_bytes)),
                 hex_head,
             ],
-            Err(e) => vec![format!("Preview unavailable: {e}")],
         };
         self.preview = Some((name, lines));
+        Ok(())
     }
 
     /// Inspect dialog lines: structural probe + listing health
@@ -611,6 +807,65 @@ fn draw_file(p: &mut Painter, x: f32, y: f32, t: &Theme) {
     p.fill_rect(Rect::new(x + 6.0, y + 5.0, 8.0, 2.0), CRAB);
     p.fill_rect(Rect::new(x + 6.0, y + 9.0, 8.0, 2.0), t.text_faint);
     p.fill_rect(Rect::new(x + 6.0, y + 13.0, 5.0, 2.0), t.text_faint);
+}
+
+/// Word-wrap to at most two lines, ellipsizing overflow, so
+/// dialog text never overlaps or runs past its panel.
+fn wrap_two(text: &Text, s: &str, size: f32, max_w: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let cand = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if text.width(&cand, size) <= max_w {
+            cur = cand;
+        } else {
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+            }
+            cur = word.to_string();
+            if lines.len() == 2 {
+                break;
+            }
+        }
+    }
+    if lines.len() < 2 && !cur.is_empty() {
+        lines.push(cur);
+    }
+    // Ellipsize the second line if words were dropped.
+    let dropped = lines.join(" ").split_whitespace().count() < s.split_whitespace().count();
+    if let Some(last) = lines.last_mut() {
+        if dropped {
+            *last = text.fit(&format!("{last} …"), size, max_w);
+        } else {
+            *last = text.fit(last, size, max_w);
+        }
+    }
+    lines
+}
+
+/// Password dialog geometry shared by draw + click:
+/// (dialog, password field, Unlock button, Cancel button).
+fn prompt_rects(w: f32, h: f32, has_error: bool) -> (Rect, Rect, Rect, Rect) {
+    let dw = (w - 80.0).clamp(360.0, 540.0);
+    let dh = if has_error { 344.0 } else { 292.0 };
+    let d = Rect::new((w - dw) / 2.0, ((h - dh) / 2.0).max(16.0), dw, dh);
+    let field = Rect::new(d.x() + 24.0, d.y() + 154.0, dw - 48.0, 40.0);
+    let unlock = Rect::new(d.right() - 24.0 - 130.0, d.bottom() - 58.0, 130.0, 38.0);
+    let cancel = Rect::new(unlock.x() - 10.0 - 110.0, d.bottom() - 58.0, 110.0, 38.0);
+    (d, field, unlock, cancel)
+}
+
+fn draw_lock(p: &mut Painter, cx: f32, cy: f32, color: Color) {
+    // Shackle: rounded border whose lower half the body covers.
+    p.border(Rect::new(cx - 7.0, cy - 13.0, 14.0, 16.0), 7.0, 3.0, color);
+    // Body + keyhole.
+    p.rounded_rect(Rect::new(cx - 11.0, cy - 2.0, 22.0, 16.0), 3.5, color);
+    p.circle(Point::new(cx, cy + 4.0), 3.0, Color::WHITE);
+    p.fill_rect(Rect::new(cx - 1.2, cy + 5.0, 2.4, 5.0), Color::WHITE);
 }
 
 fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
@@ -1164,6 +1419,174 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         }
     }
 
+    if let Some(prompt) = &app.prompt {
+        // Modal password prompt: opaque panel over a dim
+        // backdrop in every theme (Glass included), matching
+        // the inspect/preview dialogs.
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(140));
+        let (d, field, unlock, cancel) = prompt_rects(w, h, prompt.error().is_some());
+        p.shadow(
+            d,
+            16.0,
+            Point::new(0.0, 8.0),
+            22.0,
+            Color::BLACK.with_alpha(80),
+        );
+        p.rounded_rect(d, 16.0, pal.paper);
+        p.border(d, 16.0, 1.0, pal.border);
+        p.fill_rect(Rect::new(d.x() + 16.0, d.y(), d.width() - 32.0, 4.0), CRAB);
+        // Lock tile + title.
+        let tile = Rect::new(d.x() + 24.0, d.y() + 24.0, 44.0, 44.0);
+        p.rounded_rect(tile, 11.0, pal.accent_soft);
+        draw_lock(&mut p, tile.center().x, tile.center().y + 1.0, CRAB);
+        text.draw(
+            &mut p,
+            &text.fit(&prompt.title, 19.0, d.width() - 190.0),
+            d.x() + 84.0,
+            d.y() + 46.0,
+            19.0,
+            pal.ink,
+        );
+        text.draw(
+            &mut p,
+            "Encrypted archive",
+            d.x() + 84.0,
+            d.y() + 66.0,
+            12.0,
+            pal.muted,
+        );
+        if prompt.attempts() > 0 {
+            let chip_label = format!("Attempt {}", prompt.attempts() + 1);
+            let chip_w = text.width(&chip_label, 11.5) + 20.0;
+            let chip = Rect::new(d.right() - 24.0 - chip_w, d.y() + 28.0, chip_w, 24.0);
+            p.rounded_rect(chip, 12.0, pal.chip);
+            p.border(chip, 12.0, 1.0, pal.border);
+            text.draw(
+                &mut p,
+                &chip_label,
+                chip.x() + 10.0,
+                chip.center().y + 4.0,
+                11.5,
+                pal.muted,
+            );
+        }
+        // What is protected / what will happen (never the password).
+        let mut ly = d.y() + 98.0;
+        for line in wrap_two(text, &prompt.detail, 13.0, d.width() - 48.0) {
+            text.draw(&mut p, &line, d.x() + 24.0, ly, 13.0, pal.ink);
+            ly += 20.0;
+        }
+        text.draw(
+            &mut p,
+            "Password",
+            d.x() + 24.0,
+            d.y() + 146.0,
+            12.0,
+            pal.muted,
+        );
+        // Masked field: bullets only, tail shown when long.
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.5, CRAB);
+        if prompt.is_empty() {
+            text.draw(
+                &mut p,
+                "Archive password",
+                field.x() + 22.0,
+                field.center().y + 5.0,
+                13.5,
+                pal.faint,
+            );
+            p.fill_rect(
+                Rect::new(field.x() + 14.0, field.center().y - 9.0, 1.6, 18.0),
+                CRAB,
+            );
+        } else {
+            let bullet_w = text.width("\u{2022}", 15.0).max(6.0);
+            let max_bullets = (((field.width() - 36.0) / bullet_w).floor() as usize).max(1);
+            let shown = prompt.char_count().min(max_bullets);
+            let masked = "\u{2022}".repeat(shown);
+            text.draw(
+                &mut p,
+                &masked,
+                field.x() + 14.0,
+                field.center().y + 5.5,
+                15.0,
+                pal.ink,
+            );
+            let caret_x = field.x() + 16.0 + text.width(&masked, 15.0);
+            p.fill_rect(Rect::new(caret_x, field.center().y - 9.0, 1.6, 18.0), CRAB);
+        }
+        // Wrong-password error banner with retry guidance.
+        let mut note_y = d.y() + 220.0;
+        if let Some(error) = prompt.error() {
+            let banner = Rect::new(d.x() + 24.0, d.y() + 206.0, d.width() - 48.0, 46.0);
+            p.rounded_rect(banner, 9.0, pal.danger.with_alpha(28));
+            p.border(banner, 9.0, 1.0, pal.danger.with_alpha(120));
+            p.circle(
+                Point::new(banner.x() + 20.0, banner.center().y),
+                9.0,
+                pal.danger,
+            );
+            text.draw(
+                &mut p,
+                "!",
+                banner.x() + 17.5,
+                banner.center().y + 4.5,
+                13.0,
+                Color::WHITE,
+            );
+            let mut ey = banner.y() + 19.0;
+            for line in wrap_two(text, error, 12.5, banner.width() - 52.0) {
+                text.draw(&mut p, &line, banner.x() + 38.0, ey, 12.5, pal.ink);
+                ey += 17.0;
+            }
+            note_y = d.y() + 272.0;
+        }
+        text.draw(
+            &mut p,
+            "Used for this operation only — never stored, logged, or sent anywhere.",
+            d.x() + 24.0,
+            note_y,
+            11.5,
+            pal.faint,
+        );
+        // Cancel / Unlock (Enter), Esc cancels.
+        for (r, label, primary) in [(cancel, "Cancel", false), (unlock, "Unlock", true)] {
+            let style = if primary {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            };
+            let (fg, _) = suite::button_surface(
+                &mut p,
+                r,
+                style,
+                &pal,
+                suite::BtnState {
+                    hover: r.contains(app.hover),
+                    ..Default::default()
+                },
+            );
+            let lw = text.width(label, 13.5);
+            text.draw(
+                &mut p,
+                label,
+                r.center().x - lw / 2.0,
+                r.center().y + 5.0,
+                13.5,
+                fg,
+            );
+        }
+        text.draw(
+            &mut p,
+            "Enter to unlock · Esc to cancel",
+            d.x() + 24.0,
+            d.bottom() - 34.0,
+            11.5,
+            pal.faint,
+        );
+    }
+
     // Status bar: navy chrome matching the title band.
     let pal = suite::palette(t.kind);
     p.rounded_rect_gradient(
@@ -1190,6 +1613,17 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, ctrl: bool) {
     let pt = Point::new(x, y);
+    if let Some(prompt) = &app.prompt {
+        // Modal: only Unlock/Cancel respond; clicks elsewhere
+        // (including the backdrop) never dismiss or leak through.
+        let (_, _, unlock, cancel) = prompt_rects(w, h, prompt.error().is_some());
+        if unlock.contains(pt) {
+            app.submit_prompt();
+        } else if cancel.contains(pt) {
+            app.cancel_prompt();
+        }
+        return;
+    }
     if app.preview.is_some() {
         app.preview = None;
         return;
@@ -1288,7 +1722,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, ctrl: bool) {
                     format!(" · {}", entry.detail)
                 },
                 if entry.encryption.is_encrypted() {
-                    " — password-protected (ZIP password / WinZip AES / 7z AES-256 supported)"
+                    " — password-protected; Preview, Extract and Test will prompt for its password"
                 } else {
                     ""
                 }
@@ -1378,6 +1812,27 @@ fn main() {
             app.open_preview();
         }
         Ok("inspect") => app.inspect = true,
+        Ok("password") | Ok("password-error") => {
+            // Screenshot QA: preview the first file entry so an
+            // encrypted archive raises the real prompt, then show
+            // a dummy masked value (or a rejected attempt) so the
+            // masked/error states can be reviewed headless. The
+            // dummy is not a credential and unlocks nothing.
+            app.inspect = false;
+            if let Some(entry) = app.doc.entries.iter().find(|e| !e.is_dir) {
+                app.selected = vec![entry.index];
+            }
+            app.open_preview();
+            if let Some(prompt) = &mut app.prompt {
+                if std::env::var("CRABBY_ARCHIVE_DIALOG").as_deref() == Ok("password-error") {
+                    prompt.reject(
+                        "That password was rejected (invalid archive: wrong password for encrypted zip entry). Check it and try again, or Cancel.",
+                    );
+                } else {
+                    prompt.push_str("qa-dummy-password");
+                }
+            }
+        }
         Ok("none") => app.inspect = false,
         _ => {}
     }
@@ -1442,18 +1897,24 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                if app.filter_focused && app.preview.is_none() && !app.inspect {
+                if let Some(prompt) = &mut app.prompt {
+                    prompt.push_str(&s);
+                } else if app.filter_focused && app.preview.is_none() && !app.inspect {
                     app.filter.push_str(&s);
                     app.scroll = 0;
                 }
                 dirty = true;
             }
             Some(Event::Wheel { delta_y, .. }) => {
-                let max = app.doc.entries.len().saturating_sub(1);
-                if delta_y > 0.0 {
-                    app.scroll = (app.scroll + 3).min(max);
-                } else if delta_y < 0.0 {
-                    app.scroll = app.scroll.saturating_sub(3);
+                if app.prompt.is_some() {
+                    // Modal prompt: listing does not scroll behind it.
+                } else {
+                    let max = app.doc.entries.len().saturating_sub(1);
+                    if delta_y > 0.0 {
+                        app.scroll = (app.scroll + 3).min(max);
+                    } else if delta_y < 0.0 {
+                        app.scroll = app.scroll.saturating_sub(3);
+                    }
                 }
                 dirty = true;
             }
@@ -1466,7 +1927,13 @@ fn main() {
                 dirty = true;
             }
             Some(Event::DropFiles { paths, .. }) => {
-                app.drop_files(paths);
+                if app.prompt.is_some() {
+                    app.drag_over = false;
+                    app.status =
+                        "Finish or cancel the password prompt before dropping files.".into();
+                } else {
+                    app.drop_files(paths);
+                }
                 dirty = true;
             }
             Some(Event::Key {
@@ -1475,6 +1942,13 @@ fn main() {
                 modifiers,
             }) => {
                 match key {
+                    Key::Escape if app.prompt.is_some() => app.cancel_prompt(),
+                    Key::Enter if app.prompt.is_some() => app.submit_prompt(),
+                    Key::Backspace if app.prompt.is_some() => {
+                        if let Some(prompt) = &mut app.prompt {
+                            prompt.backspace();
+                        }
+                    }
                     Key::Escape if app.preview.is_some() => app.preview = None,
                     Key::Escape if app.inspect => app.inspect = false,
                     Key::Escape if app.filter_focused => {
@@ -1487,7 +1961,10 @@ fn main() {
                         app.scroll = 0;
                     }
                     Key::Down | Key::Up
-                        if !app.filter_focused && app.preview.is_none() && !app.inspect =>
+                        if !app.filter_focused
+                            && app.preview.is_none()
+                            && !app.inspect
+                            && app.prompt.is_none() =>
                     {
                         let entries = app.visible();
                         if !entries.is_empty() {
@@ -1514,16 +1991,22 @@ fn main() {
                             );
                         }
                     }
-                    Key::Char(c) if modifiers.ctrl && c.eq_ignore_ascii_case(&'f') => {
+                    Key::Char(c)
+                        if modifiers.ctrl
+                            && c.eq_ignore_ascii_case(&'f')
+                            && app.prompt.is_none() =>
+                    {
                         app.filter_focused = true;
                     }
-                    Key::Char(c) if !app.filter_focused => match c.to_ascii_lowercase() {
-                        'e' if !app.inspect && app.preview.is_none() => app.extract(false),
-                        't' if !app.inspect && app.preview.is_none() => app.test(),
-                        'i' if app.preview.is_none() => app.inspect = !app.inspect,
-                        'p' if !app.inspect => app.open_preview(),
-                        _ => {}
-                    },
+                    Key::Char(c) if !app.filter_focused && app.prompt.is_none() => {
+                        match c.to_ascii_lowercase() {
+                            'e' if !app.inspect && app.preview.is_none() => app.extract(false),
+                            't' if !app.inspect && app.preview.is_none() => app.test(),
+                            'i' if app.preview.is_none() => app.inspect = !app.inspect,
+                            'p' if !app.inspect => app.open_preview(),
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 }
                 dirty = true;
@@ -1561,6 +2044,156 @@ mod gui_wiring_tests {
             lines.iter().any(|l| l.contains("Sample archive")),
             "{lines:?}"
         );
+    }
+
+    /// Real Info-ZIP traditional-encryption archive (same
+    /// known vector as zipcrypto tests; password
+    /// "crabby-test-password", entry stored.txt).
+    fn encrypted_app() -> App {
+        const HEX: &str = "504b03040a0009000000831822585087c1ad280000001c0000000a00000073746f7265642e747874e3e457d16fee93e68b39ed0a0abdbdc572eb1f9f70955b15cffc08d5a7a3d295649bf7fd6bb4f66d504b07085087c1ad280000001c000000504b01021e030a0009000000831822585087c1ad280000001c0000000a0000000000000000000000b0810000000073746f7265642e747874504b0506000000000100010038000000600000000000";
+        let bytes: Vec<u8> = (0..HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&HEX[i..i + 2], 16).unwrap())
+            .collect();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.doc = ArchiveDoc::open_bytes("stored.zip".into(), bytes).unwrap();
+        app.is_sample = false;
+        app.selected = vec![0];
+        app
+    }
+
+    #[test]
+    fn password_prompt_preview_wrong_retry_then_unlock() {
+        let mut app = encrypted_app();
+        app.open_preview();
+        assert!(app.prompt.is_some(), "encrypted preview must prompt");
+        assert!(app.preview.is_none());
+        // Wrong password: prompt stays, error state, empty field.
+        app.prompt.as_mut().unwrap().push_str("wrong-password");
+        assert_eq!(app.prompt.as_ref().unwrap().masked(), "\u{2022}".repeat(14));
+        app.submit_prompt();
+        let prompt = app.prompt.as_ref().expect("retry prompt kept open");
+        assert_eq!(prompt.attempts(), 1);
+        assert!(prompt.error().unwrap().contains("wrong password"));
+        assert!(prompt.is_empty());
+        assert!(app.preview.is_none(), "wrong password decrypts nothing");
+        assert!(
+            !app.status.contains("wrong-password"),
+            "status never carries the password"
+        );
+        // Correct password on retry: preview opens, prompt gone,
+        // nothing retained (previewing again prompts again).
+        app.prompt
+            .as_mut()
+            .unwrap()
+            .push_str("crabby-test-password");
+        app.submit_prompt();
+        assert!(app.prompt.is_none());
+        let (name, lines) = app.preview.clone().unwrap();
+        assert_eq!(name, "stored.txt");
+        assert!(
+            lines.iter().any(|l| l.contains("stored entry contents")),
+            "{lines:?}"
+        );
+        app.preview = None;
+        app.open_preview();
+        assert!(
+            app.prompt.is_some(),
+            "password not retained between operations"
+        );
+    }
+
+    #[test]
+    fn password_prompt_cancel_extract_and_test() {
+        let mut app = encrypted_app();
+        // Extract prompts; cancel writes nothing and says so.
+        app.extract(false);
+        assert!(app.prompt.is_some(), "encrypted extract must prompt");
+        app.prompt
+            .as_mut()
+            .unwrap()
+            .push_str("crabby-test-password");
+        app.cancel_prompt();
+        assert!(app.prompt.is_none());
+        assert!(app.status.contains("Extract cancelled"), "{}", app.status);
+        assert!(app.status.contains("nothing written"), "{}", app.status);
+        assert!(!app.status.contains("crabby-test-password"));
+        // Test prompts; wrong password rejects, correct verifies.
+        app.test();
+        assert!(app.prompt.is_some(), "encrypted test must prompt");
+        app.prompt.as_mut().unwrap().push_str("nope");
+        app.submit_prompt();
+        assert!(app.prompt.is_some(), "wrong test password keeps prompt");
+        assert_eq!(app.prompt.as_ref().unwrap().attempts(), 1);
+        app.prompt
+            .as_mut()
+            .unwrap()
+            .push_str("crabby-test-password");
+        app.submit_prompt();
+        assert!(app.prompt.is_none());
+        assert!(app.status.contains("1 OK"), "{}", app.status);
+        // Cancel from the test prompt is honest too.
+        app.test();
+        assert!(app.prompt.is_some());
+        app.cancel_prompt();
+        assert!(app.status.contains("not tested"), "{}", app.status);
+    }
+
+    #[test]
+    fn password_prompt_open_header_encrypted_7z() {
+        // Core's header-encrypted 7z fixture (password
+        // "header-pw"): opening prompts before any listing.
+        let hex: String = include_str!("../../core/src/sevenzip_fixture_aes_header.hex")
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let dir =
+            std::env::temp_dir().join(format!("crabby-archive-prompt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("hdr.7z");
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open(path.clone());
+        assert!(app.prompt.is_some(), "header-encrypted open must prompt");
+        assert!(app.is_sample, "nothing opened before unlock");
+        app.prompt.as_mut().unwrap().push_str("wrong");
+        app.submit_prompt();
+        assert!(app.prompt.is_some(), "wrong password keeps prompt");
+        assert!(app.is_sample);
+        app.prompt.as_mut().unwrap().push_str("header-pw");
+        app.submit_prompt();
+        assert!(app.prompt.is_none());
+        assert!(!app.is_sample);
+        assert_eq!(app.doc.entries.len(), 2);
+        assert_eq!(app.doc.entries[0].name, "secret.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_prompt_clicks_are_modal() {
+        let mut app = encrypted_app();
+        app.open_preview();
+        assert!(app.prompt.is_some());
+        // Backdrop / unrelated clicks do not dismiss.
+        click(&mut app, 20.0, 20.0, 1280.0, 800.0, false);
+        assert!(app.prompt.is_some());
+        // Cancel button cancels.
+        let (_, _, _, cancel) = prompt_rects(1280.0, 800.0, false);
+        click(
+            &mut app,
+            cancel.center().x,
+            cancel.center().y,
+            1280.0,
+            800.0,
+            false,
+        );
+        assert!(app.prompt.is_none());
+        assert!(app.status.contains("Preview cancelled"), "{}", app.status);
     }
 
     #[test]

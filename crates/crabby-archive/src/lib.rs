@@ -60,19 +60,20 @@ use std::path::{Path, PathBuf};
 
 use crabby_core::archive::{
     contained_join, create_contained_dir, detect_format, list_archive, list_zip, prepare_dest,
-    read_archive_entry, safe_join, write_contained_file, ArchiveError, ArchiveFormat,
-    ExtractionBudget, ZipWriter,
+    read_archive_entry, safe_join, write_contained_file, ArchiveError, ExtractionBudget, ZipWriter,
 };
 use crabby_core::sevenzip::SevenZipWriter;
 
 pub mod agent;
 pub mod analysis;
+pub mod password_prompt;
 pub mod probe;
 pub mod zipcrypto;
 pub use analysis::{
     analyze_listing, preflight_create, unsafe_entry_name, CreatePreflight, CreateProblem,
     ListingHealth,
 };
+pub use crabby_core::archive::ArchiveFormat;
 use crabby_core::tar::{gzip, TarWriter};
 pub use probe::{probe_archive, ArchiveProbe};
 pub use zipcrypto::{decrypt_zip_entry, zip_entry_encryption, ZipEncryption};
@@ -398,6 +399,25 @@ impl ArchiveDoc {
     }
     pub fn has_encrypted(&self) -> bool {
         self.encrypted_count() > 0
+    }
+
+    /// Whether any encrypted entry can actually be decrypted
+    /// with a password (ZipCrypto / WinZip AES ZIP, AES-256
+    /// 7z). The GUI prompts only when this is true, so ZIP
+    /// strong-encryption / RAR archives never ask for a
+    /// password that cannot help.
+    pub fn has_decryptable_encrypted(&self) -> bool {
+        self.entries.iter().any(|e| {
+            e.encryption.is_encrypted()
+                && match self.format {
+                    ArchiveFormat::SevenZip => true,
+                    ArchiveFormat::Zip => matches!(
+                        zip_entry_encryption(&self.data, e.index),
+                        Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
+                    ),
+                    _ => false,
+                }
+        })
     }
 
     /// One-line listing summary for the status bar, e.g.
