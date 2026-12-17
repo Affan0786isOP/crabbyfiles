@@ -22,6 +22,7 @@
 pub mod agent;
 pub mod encoding;
 pub mod folding;
+pub mod lsp;
 pub mod multicursor;
 pub mod outline;
 pub mod session;
@@ -34,6 +35,11 @@ pub use agent::{
 };
 pub use encoding::{Decoded, Encoding, LineEnding};
 pub use folding::{compute_folds, FoldKind, FoldRange, FoldState};
+pub use lsp::{
+    CompletionItem as LspCompletionItem, Diagnostic as LspDiagnostic, Hover as LspHover,
+    Location as LspLocation, LspClient, LspEvent, Position as LspPosition, Range as LspRange,
+    Severity as LspSeverity,
+};
 pub use multicursor::{MultiCursor, Selection};
 pub use outline::{MinimapKind, MinimapRow, OutlineItem, SymbolKind};
 pub use snippets::{Snippet, TabStop, TabStopSession};

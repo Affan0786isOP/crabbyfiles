@@ -7,6 +7,32 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Text Editor LSP client, 2026-12-17)
+- **Text Editor**: opt-in Language Server Protocol client (new
+  `lsp` module, pure Rust, no new dependencies): own bounded
+  JSON + `Content-Length` JSON-RPC framing, initialize handshake
+  advertising only implemented capabilities (full sync, didSave,
+  publish-diagnostics, hover, completion without snippets,
+  definition with link support, UTF-16 positions),
+  didOpen/didChange/didClose/didSave with version tracking,
+  diagnostics squiggles + gutter dots + Problems panel,
+  Ctrl+Space completion popup, Ctrl+K Ctrl+I hover card, F12
+  go-to-definition. Server requests are answered honestly
+  (`workspace/configuration` nulls, `workspace/applyEdit`
+  refused, unknown methods MethodNotFound). Nothing spawns by
+  default: set `CRABBY_EDIT_LSP_CMD="rust-analyzer"` (whitespace
+  split, no shell quoting); no server is bundled. Verified by
+  9 new unit tests (94 in the crate) with an in-memory fake
+  server plus a real-process probe against an independent
+  Python fake server (initialize/initialized/didOpen); no real
+  language server was available on the VM, so rust-analyzer
+  interop is still owed. Limits: no incremental sync, rename,
+  references, formatting, code actions, semantic tokens or
+  workspace edits; hover/completion/definition block the UI up
+  to their 3 s timeout. Light/Dark/Glass
+  `screenshots/apps/text-editor/editor-lsp-*.png` (labelled
+  sample diagnostics, `CRABBY_EDIT_LSP=1` demo scene).
+
 ### Added (Store disk-space preflight, 2026-12-17)
 - **Store**: verified installs now check disk space before
   downloading anything. New `preflight` module models peak
