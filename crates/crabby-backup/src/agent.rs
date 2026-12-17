@@ -93,6 +93,8 @@ pub struct SnapshotView {
     pub files: usize,
     pub empty_dirs: usize,
     pub symlinks: usize,
+    /// Directories with recorded mode/mtime metadata.
+    pub dirs: usize,
     pub bytes: u64,
 }
 
@@ -172,6 +174,7 @@ impl AgentApi {
                 files: s.manifest.files.len(),
                 empty_dirs: s.manifest.empty_dirs.len(),
                 symlinks: s.manifest.symlinks.len(),
+                dirs: s.manifest.dirs.len(),
                 bytes: s.manifest.total_bytes(),
             })
             .collect())

@@ -525,6 +525,7 @@ mod tests {
                 sources: vec!["/src".into()],
                 empty_dirs: vec![],
                 symlinks: vec![],
+                dirs: vec![],
                 files,
             },
         }
@@ -670,6 +671,7 @@ mod tests {
             sources: vec![],
             empty_dirs: vec![],
             symlinks: vec![],
+            dirs: vec![],
             files: vec![FileEntry {
                 rel_path: "0-docs/a.txt".into(),
                 size: 5,

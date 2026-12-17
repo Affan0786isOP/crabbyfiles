@@ -16,7 +16,8 @@
 
 use crate::{
     plan_restore, BackupError, ConflictPolicy, RestoreActionKind, RestoreDirActionKind,
-    RestoreLinkActionKind, RestorePlan, Result, SnapshotManifest, MANIFEST_NAME,
+    RestoreDirMetaKind, RestoreLinkActionKind, RestorePlan, Result, SnapshotManifest,
+    MANIFEST_NAME,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -43,6 +44,13 @@ pub struct SnapshotDiff {
     pub added_links: Vec<String>,
     pub changed_links: Vec<String>,
     pub deleted_links: Vec<String>,
+    /// Directories recorded in both manifests whose permission
+    /// mode changed. Mtime-only directory changes are not
+    /// listed (folder mtimes move with their contents, which
+    /// the file diff reports); added/deleted directories show
+    /// through the empty-dir and file lists. Legacy manifests
+    /// without `dir` records invent no directory diff.
+    pub changed_dirs: Vec<String>,
     pub added_bytes: u64,
     pub changed_bytes: u64,
     pub deleted_bytes: u64,
@@ -60,6 +68,7 @@ impl SnapshotDiff {
             && self.added_links.is_empty()
             && self.changed_links.is_empty()
             && self.deleted_links.is_empty()
+            && self.changed_dirs.is_empty()
     }
 
     pub fn summary(&self) -> String {
@@ -96,6 +105,9 @@ impl SnapshotDiff {
                 self.changed_links.len(),
                 self.deleted_links.len()
             );
+        }
+        if !self.changed_dirs.is_empty() {
+            s += &format!("; dir modes ~{}", self.changed_dirs.len());
         }
         s
     }
@@ -179,9 +191,17 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
     diff.deleted.sort();
     diff.added_empty_dirs.sort();
     diff.deleted_empty_dirs.sort();
+    for dir in &to.dirs {
+        if let Some(old) = from.get_dir(&dir.rel_path) {
+            if old.mode.is_some() && dir.mode.is_some() && old.mode != dir.mode {
+                diff.changed_dirs.push(dir.rel_path.clone());
+            }
+        }
+    }
     diff.added_links.sort();
     diff.changed_links.sort();
     diff.deleted_links.sort();
+    diff.changed_dirs.sort();
     diff.net_bytes = to.total_bytes() as i64 - from.total_bytes() as i64;
     diff
 }
@@ -246,6 +266,9 @@ pub struct RestoreEstimate {
     pub conflicts: usize,
     /// Recorded empty directories the plan would create.
     pub empty_dirs_to_create: usize,
+    /// Recorded directories whose mode/mtime the plan would
+    /// stamp (created folders and drifted existing ones).
+    pub dir_metadata_to_apply: usize,
     /// Recorded symlinks the plan would create/replace/rename.
     pub links_to_create: usize,
     pub links_to_replace: usize,
@@ -281,6 +304,17 @@ impl RestoreEstimate {
             s += &format!(
                 ", {} symlink(s) to create, {} to replace, {} renamed",
                 self.links_to_create, self.links_to_replace, self.links_renamed
+            );
+        }
+        if self.dir_metadata_to_apply > 0 {
+            s += &format!(
+                ", {} director{} metadata to apply",
+                self.dir_metadata_to_apply,
+                if self.dir_metadata_to_apply == 1 {
+                    "y"
+                } else {
+                    "ies"
+                }
             );
         }
         if self.empty_dirs_to_create > 0 {
@@ -334,6 +368,13 @@ pub fn estimate_plan(plan: &RestorePlan, unmatched: Vec<String>) -> RestoreEstim
             RestoreDirActionKind::Skip => {}
         }
     }
+    for d in &plan.dir_meta {
+        match d.kind {
+            RestoreDirMetaKind::Apply => est.dir_metadata_to_apply += 1,
+            RestoreDirMetaKind::Fail => est.conflicts += 1,
+            RestoreDirMetaKind::Skip => {}
+        }
+    }
     for l in &plan.links {
         match l.kind {
             RestoreLinkActionKind::Create => est.links_to_create += 1,
@@ -349,6 +390,11 @@ pub fn estimate_plan(plan: &RestorePlan, unmatched: Vec<String>) -> RestoreEstim
 /// Plan a selective restore. Classification is delegated to
 /// [`plan_restore`] over the whole snapshot, then filtered to the
 /// selection, so safety rules are identical to a full restore.
+/// Directory metadata follows the selection exactly: a folder's
+/// recorded mode/mtime is stamped only when the folder itself
+/// is selected (exact path or prefix), never merely because a
+/// file inside it was — restoring one file must not restamp
+/// its parent folder.
 pub fn plan_selective_restore(
     snapshot_dir: &Path,
     target_root: &Path,
@@ -361,6 +407,7 @@ pub fn plan_selective_restore(
         if manifest.get(p).is_none()
             && manifest.get_link(p).is_none()
             && !manifest.empty_dirs.contains(p)
+            && manifest.get_dir(p).is_none()
         {
             unmatched.push(p.clone());
         }
@@ -376,6 +423,7 @@ pub fn plan_selective_restore(
                 .iter()
                 .any(|l| probe.includes(&l.rel_path))
             && !manifest.empty_dirs.iter().any(|d| probe.includes(d))
+            && !manifest.dirs.iter().any(|d| probe.includes(&d.rel_path))
         {
             unmatched.push(prefix.clone());
         }
@@ -384,6 +432,7 @@ pub fn plan_selective_restore(
     plan.actions.retain(|a| selection.includes(&a.rel_path));
     plan.empty_dirs.retain(|d| selection.includes(&d.rel_path));
     plan.links.retain(|l| selection.includes(&l.rel_path));
+    plan.dir_meta.retain(|d| selection.includes(&d.rel_path));
     let estimate = estimate_plan(&plan, unmatched);
     Ok((plan, estimate))
 }
@@ -405,6 +454,7 @@ mod tests {
             sources: vec![],
             empty_dirs: vec![],
             symlinks: vec![],
+            dirs: vec![],
             files: files
                 .iter()
                 .map(|(rel, size, hash)| FileEntry {
@@ -514,6 +564,75 @@ mod tests {
             "keep me"
         );
         assert!(!target.join("0-src/sub/skip.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selective_restore_dir_metadata_follows_selection() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "crabby-backup-compare-dirmeta-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/keep.txt"), b"keep me").unwrap();
+        fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o711)).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+        let job = crate::BackupJob::new("Docs", vec![src], root.join("dest"));
+        let report = crate::run_backup(&job, 1_700_000_000).unwrap();
+        let mode_of =
+            |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+
+        // Exact-file selection: the parent folders are created
+        // to hold the file but their recorded metadata is not
+        // stamped — restoring one file must not restamp them.
+        let target = root.join("restore-file");
+        let selection = RestoreSelection {
+            paths: vec!["0-src/sub/keep.txt".into()],
+            prefixes: vec![],
+        };
+        let (plan, estimate) = plan_selective_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+            &selection,
+        )
+        .unwrap();
+        assert!(plan.dir_meta.is_empty(), "{:?}", plan.dir_meta);
+        assert_eq!(estimate.dir_metadata_to_apply, 0);
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!(done.dir_metadata_applied, 0);
+        assert_ne!(mode_of(&target.join("0-src/sub")), 0o711);
+
+        // Prefix selection of the folder: its metadata (and
+        // only its own, not the unselected root's) is stamped.
+        let target2 = root.join("restore-prefix");
+        let selection = RestoreSelection {
+            paths: vec![],
+            prefixes: vec!["0-src/sub".into()],
+        };
+        let (plan, estimate) = plan_selective_restore(
+            &report.snapshot_dir,
+            &target2,
+            ConflictPolicy::FailOnConflict,
+            &selection,
+        )
+        .unwrap();
+        assert_eq!(plan.dir_meta.len(), 1);
+        assert_eq!(plan.dir_meta[0].rel_path, "0-src/sub");
+        assert_eq!(estimate.dir_metadata_to_apply, 1);
+        assert!(
+            estimate.summary().contains("1 directory metadata to apply"),
+            "{}",
+            estimate.summary()
+        );
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!(done.dir_metadata_applied, 1);
+        assert_eq!(mode_of(&target2.join("0-src/sub")), 0o711);
+        assert_ne!(mode_of(&target2.join("0-src")), 0o750);
         let _ = fs::remove_dir_all(&root);
     }
 
