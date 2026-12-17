@@ -34,8 +34,8 @@ nothing here claims real-Windows/Mac proof.
   repeating at the first occurrence's offset; export round-trips
   `VALUE=DATE-TIME` in the imported UTC/TZID/floating form
   (seconds preserved), relative triggers still repeat per
-  occurrence. VALARM `REPEAT` remains unmodelled (warned on
-  import, fires once).
+  occurrence. (VALARM `REPEAT`/`DURATION` was unmodelled at
+  this point; it landed later — see the VALARM entry below.)
 - Explorer: FTP RMD folder delete, RNFR/RNTO rename, and
   recursive folder upload (MKD + STOR) in core and wired in the
   app (mock-server tested; empty folders only for delete, no
@@ -298,9 +298,20 @@ nothing here claims real-Windows/Mac proof.
   hint/validation against the same caps (1000 repeats,
   10 leap-year interval) and save refused on an invalid
   schedule; persistence + ICS export round-trip tested.
-  Limits: only the form's one relative reminder is editable
-  this way — an absolute reminder's repeat schedule is still
-  preserved untouched, not GUI-editable.
+  The absolute reminder's repeat schedule is GUI-editable
+  the same way (its own Repeat count / Repeat every rows,
+  preserved zone form; Light/Dark/Glass shots in
+  `screenshots/apps/calendar/calendar-valarm-repeat*.png`).
+  Hardening (worker, 2026-12-17): one interval-range
+  predicate now governs expansion, span, labels and ICS
+  export, so a programmatically-built over-cap interval
+  fires once everywhere (as `validate()` always claimed)
+  instead of still firing and exporting a pair re-import
+  would drop; `RELATED=END` + `REPEAT` composition and
+  week/combined `DURATION` forms (`P1W`, `P1DT2H30M`) are
+  test-covered. Limits: only the form's first relative and
+  first absolute reminder are editable this way — further
+  reminders are preserved untouched on save.
 - Browser: border-radius clip shaping: shorthand/longhands
   incl. logical, slash elliptical radii, percentages, spec
   corner-overlap scaling, rounded background/border ring, and
