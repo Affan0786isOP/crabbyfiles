@@ -58,7 +58,24 @@
 //! mail), and sync pushes pending local moves/trash to the
 //! server before importing, so a message filed or trashed
 //! locally does not resurrect in its old folder on the next
-//! cycle. SASL
+//! cycle. SPECIAL-USE (RFC 6154): folder listing asks for
+//! `\Sent`/`\Trash`/`\Drafts`/`\Junk`/`\Archive` attributes
+//! (`LIST ... RETURN (SPECIAL-USE)` with LIST-EXTENDED, else a
+//! plain LIST merged with the SPECIAL-USE selection list, which
+//! alone would omit custom folders), so localized folder names
+//! map to system kinds by attribute instead of English-name
+//! guessing; a server refusing the extension form falls back
+//! to the plain listing. Folder counts ride the same listing
+//! when the server advertises LIST-STATUS (RFC 5819):
+//! `RETURN (... STATUS (MESSAGES RECENT UNSEEN UIDNEXT
+//! UIDVALIDITY))` (plus `HIGHESTMODSEQ` with CONDSTORE,
+//! RFC 7162) attaches a [`FolderStatus`] to each
+//! [`RemoteFolder`] from the interleaved untagged STATUS
+//! lines, so unread/total counts and UIDNEXT/UIDVALIDITY are
+//! known without SELECT-ing every folder; a server refusing
+//! the STATUS return option degrades to the SPECIAL-USE /
+//! plain forms above, and `status()` issues the base
+//! RFC 3501 `STATUS` command for one folder on demand. SASL
 //! XOAUTH2 is implemented for IMAP and SMTP and driven by the
 //! OAuth2 flow in `crate::oauth` (docs/CRABBY_MAIL_OAUTH.md),
 //! which completes with a configured client id until Crabby
@@ -642,12 +659,35 @@ fn parse_quoted(s: &str) -> Option<(String, &str)> {
 
 // ---------------------------------------------------------------- IMAP
 
+/// Per-folder counts from an untagged `* STATUS` response
+/// (RFC 3501 section 6.3.10 items, carried on LIST by
+/// RFC 5819 LIST-STATUS). Every field is optional: a server
+/// reports only the items it was asked for and supports, and
+/// an absent item is `None`, never a fabricated zero.
+/// `highest_modseq` is the CONDSTORE (RFC 7162) STATUS item,
+/// requested only when the server advertises CONDSTORE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FolderStatus {
+    pub messages: Option<u64>,
+    pub recent: Option<u64>,
+    pub unseen: Option<u64>,
+    pub uid_next: Option<u64>,
+    pub uid_validity: Option<u64>,
+    pub highest_modseq: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteFolder {
     pub name: String,
     pub delimiter: Option<String>,
     pub attributes: Vec<String>,
     pub kind: FolderKind,
+    /// Counts from LIST-STATUS (RFC 5819) when the server
+    /// advertised it and answered; `None` when not asked
+    /// (no capability), refused, or omitted for this folder
+    /// (e.g. a `\Noselect` parent, which RFC 5819 forbids
+    /// STATUS for). Never synthesized from the local store.
+    pub status: Option<FolderStatus>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1257,6 +1297,20 @@ impl<T: Transport> ImapClient<T> {
     pub fn supports_enable(&self) -> bool {
         self.has_cap("ENABLE")
     }
+    /// RFC 6154 `SPECIAL-USE`: server can label Sent/Trash/
+    /// Drafts/Junk/Archive folders with attributes.
+    pub fn supports_special_use(&self) -> bool {
+        self.has_cap("SPECIAL-USE")
+    }
+    /// RFC 5258 `LIST-EXTENDED`: enables `LIST ... RETURN (...)`.
+    pub fn supports_list_extended(&self) -> bool {
+        self.has_cap("LIST-EXTENDED")
+    }
+    /// RFC 5819 `LIST-STATUS`: `LIST ... RETURN (STATUS (...))`
+    /// returns per-folder counts with the listing.
+    pub fn supports_list_status(&self) -> bool {
+        self.has_cap("LIST-STATUS")
+    }
     /// RFC 7888 `LITERAL+`: non-synchronizing APPEND literals
     /// of any size.
     pub fn supports_literal_plus(&self) -> bool {
@@ -1378,15 +1432,119 @@ impl<T: Transport> ImapClient<T> {
         }
     }
 
+    /// STATUS items asked for, in one place so LIST-STATUS
+    /// and the standalone STATUS command agree. HIGHESTMODSEQ
+    /// is a CONDSTORE item (RFC 7162 section 3.1.2): asking a
+    /// non-CONDSTORE server for it is a BAD, so it is included
+    /// only when advertised.
+    fn status_items(&self) -> &'static str {
+        if self.supports_condstore() {
+            "MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY HIGHESTMODSEQ"
+        } else {
+            "MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY"
+        }
+    }
+
+    /// List every folder, asking for SPECIAL-USE attributes
+    /// (RFC 6154) when the server advertises them so localized
+    /// system folders (e.g. `Papierkorb` with `\Trash`) map by
+    /// attribute, not by English leaf name, and for per-folder
+    /// counts via LIST-STATUS (RFC 5819) when advertised, so
+    /// unread/total and UIDNEXT/UIDVALIDITY are known without
+    /// SELECT-ing every folder. With LIST-EXTENDED (RFC 5258)
+    /// one `LIST "" "*" RETURN (...)` carries both options;
+    /// without it the SPECIAL-USE selection form returns *only*
+    /// special folders, so it is merged into a plain listing
+    /// instead of replacing it (custom folders must not
+    /// vanish), and counts stay unknown (`status: None`).
+    /// A tagged NO/BAD for an extension form (server
+    /// advertised more than it implements) degrades one rung
+    /// at a time -- STATUS+SPECIAL-USE, then SPECIAL-USE,
+    /// then plain+selection -- rather than failing the
+    /// listing; transport errors still propagate.
     pub fn list_folders(&mut self) -> MailResult<Vec<RemoteFolder>> {
-        let lines = self.command("LIST \"\" \"*\"", None)?;
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if self.supports_list_extended()
+            && (self.supports_special_use() || self.supports_list_status())
+        {
+            let mut options: Vec<String> = Vec::new();
+            if self.supports_special_use() {
+                options.push("SPECIAL-USE".to_string());
+            }
+            if self.supports_list_status() {
+                options.push(format!("STATUS ({})", self.status_items()));
+            }
+            // Richest first, then drop STATUS, then drop both
+            // (the plain+selection path below).
+            for keep in (1..=options.len()).rev() {
+                let cmd = format!("LIST \"\" \"*\" RETURN ({})", options[..keep].join(" "));
+                match self.list_folders_cmd(&cmd) {
+                    Ok(folders) => return Ok(folders),
+                    Err(MailError::Server(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let mut folders = self.list_folders_cmd("LIST \"\" \"*\"")?;
+        if self.supports_special_use() {
+            match self.list_folders_cmd("LIST (SPECIAL-USE) \"\" \"*\"") {
+                Ok(special) => merge_special_use(&mut folders, special),
+                Err(MailError::Server(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(folders)
+    }
+
+    fn list_folders_cmd(&mut self, cmd: &str) -> MailResult<Vec<RemoteFolder>> {
+        let lines = self.command(cmd, None)?;
         let mut out = Vec::new();
+        let mut statuses: Vec<(String, FolderStatus)> = Vec::new();
         for line in &lines {
             if let Some(folder) = parse_list_line(&line.text) {
                 out.push(folder);
+            } else if let Some(status) = parse_status_line(&line.text) {
+                statuses.push(status);
+            }
+        }
+        // RFC 5819 interleaves each * STATUS after its * LIST,
+        // but attach by name afterwards so ordering (and a
+        // STATUS for a folder the LIST omitted) cannot
+        // misattribute counts.
+        for (name, status) in statuses {
+            if let Some(folder) = out.iter_mut().find(|f| {
+                f.name == name
+                    || (name.eq_ignore_ascii_case("INBOX") && f.name.eq_ignore_ascii_case("INBOX"))
+            }) {
+                folder.status = Some(status);
             }
         }
         Ok(out)
+    }
+
+    /// Counts for one folder via the base RFC 3501 `STATUS`
+    /// command (same items as LIST-STATUS), without SELECT-ing
+    /// it. Prefer the counts already on [`RemoteFolder`] from
+    /// `list_folders` when present; this is for refreshing a
+    /// single folder. RFC 3501 warns STATUS is not a polling
+    /// substitute for the selected folder (untagged EXISTS /
+    /// flag FETCH already cover that), so callers should not
+    /// point it at the selected mailbox in a loop.
+    pub fn status(&mut self, folder: &str) -> MailResult<FolderStatus> {
+        let cmd = format!("STATUS {} ({})", imap_quote(folder)?, self.status_items());
+        let lines = self.command(&cmd, None)?;
+        for line in &lines {
+            if let Some((name, status)) = parse_status_line(&line.text) {
+                if name == folder
+                    || (name.eq_ignore_ascii_case("INBOX") && folder.eq_ignore_ascii_case("INBOX"))
+                {
+                    return Ok(status);
+                }
+            }
+        }
+        proto(format!("STATUS {folder:?} returned no status line"))
     }
 
     pub fn select(&mut self, folder: &str) -> MailResult<SelectInfo> {
@@ -2682,6 +2840,78 @@ fn folder_kind(name: &str, attributes: &[String]) -> FolderKind {
     }
 }
 
+/// Merge a SPECIAL-USE selection listing into a plain listing:
+/// attributes are unioned (case-insensitively) onto the folder
+/// of the same exact name and its kind recomputed; a special
+/// folder the plain listing omitted is appended.
+fn merge_special_use(folders: &mut Vec<RemoteFolder>, special: Vec<RemoteFolder>) {
+    for sp in special {
+        match folders.iter_mut().find(|f| f.name == sp.name) {
+            Some(existing) => {
+                for attr in sp.attributes {
+                    if !existing
+                        .attributes
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&attr))
+                    {
+                        existing.attributes.push(attr);
+                    }
+                }
+                existing.kind = folder_kind(&existing.name, &existing.attributes);
+                if existing.status.is_none() {
+                    existing.status = sp.status;
+                }
+            }
+            None => folders.push(sp),
+        }
+    }
+}
+
+/// Parse one untagged `* STATUS "name" (MESSAGES n UNSEEN n
+/// ...)` line (RFC 3501 section 6.3.10; also the LIST-STATUS
+/// companion line of RFC 5819). The mailbox name may be a
+/// quoted string (escapes honoured) or a bare atom. Unknown
+/// items (e.g. RFC 8438 `SIZE`, not requested) and malformed
+/// values are skipped per item, never fatal and never
+/// invented; a line with no recognizable item yields a
+/// status of all `None` only when the shape is right, so
+/// callers can tell "server answered, said nothing" from
+/// "not a STATUS line" (`None`).
+fn parse_status_line(text: &str) -> Option<(String, FolderStatus)> {
+    let upper = text.to_ascii_uppercase();
+    let start = upper.find("* STATUS ")? + 9;
+    let rest = text[start..].trim_start();
+    let (name, rest) = if rest.starts_with('"') {
+        parse_quoted(rest)?
+    } else {
+        let end = rest.find(char::is_whitespace)?;
+        (rest[..end].to_string(), &rest[end..])
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix('(')?;
+    let close = rest.rfind(')')?;
+    let mut status = FolderStatus::default();
+    let mut words = rest[..close].split_whitespace();
+    while let Some(item) = words.next() {
+        let Some(value) = words.next() else { break };
+        let Ok(n) = value.parse::<u64>() else {
+            continue;
+        };
+        match item.to_ascii_uppercase().as_str() {
+            "MESSAGES" => status.messages = Some(n),
+            "RECENT" => status.recent = Some(n),
+            "UNSEEN" => status.unseen = Some(n),
+            "UIDNEXT" => status.uid_next = Some(n),
+            "UIDVALIDITY" => status.uid_validity = Some(n),
+            "HIGHESTMODSEQ" => status.highest_modseq = Some(n),
+            _ => {}
+        }
+    }
+    Some((name, status))
+}
+
 fn parse_list_line(text: &str) -> Option<RemoteFolder> {
     // * LIST (\HasNoChildren \Sent) "/" "Sent"
     let upper = text.to_ascii_uppercase();
@@ -2718,6 +2948,7 @@ fn parse_list_line(text: &str) -> Option<RemoteFolder> {
         delimiter,
         attributes,
         kind,
+        status: None,
     })
 }
 
@@ -4579,6 +4810,7 @@ fn sync_with_client_auth_view<T: Transport>(
                     delimiter: None,
                     attributes: Vec::new(),
                     kind: FolderKind::Inbox,
+                    status: None,
                 },
             );
         }
@@ -4944,12 +5176,14 @@ pub fn push_pending_moves_with_client<T: Transport>(
             } else {
                 FolderKind::Custom
             },
+            status: None,
         };
         let dest_remote = RemoteFolder {
             name: dest.clone(),
             delimiter: None,
             attributes: Vec::new(),
             kind: dest_kind,
+            status: None,
         };
         for mv in &ready {
             let dest_uid = result.dest_uid_for(mv.source_uid);
@@ -5683,6 +5917,7 @@ pub fn remote_attachment_ref(store: &MailStore, msg: &Message) -> Option<RemoteA
             name: f.remote_folder.clone(),
             delimiter: None,
             attributes: Vec::new(),
+            status: None,
         })
         .collect();
     candidates.push(RemoteFolder {
@@ -5690,6 +5925,7 @@ pub fn remote_attachment_ref(store: &MailStore, msg: &Message) -> Option<RemoteA
         delimiter: None,
         attributes: Vec::new(),
         kind: FolderKind::Inbox,
+        status: None,
     });
     // The message's current local folder, in case it was filed
     // locally after import and its label names that folder.
@@ -5699,6 +5935,7 @@ pub fn remote_attachment_ref(store: &MailStore, msg: &Message) -> Option<RemoteA
             delimiter: None,
             attributes: Vec::new(),
             kind: folder.kind,
+            status: None,
         });
     }
     for label in &msg.labels {
@@ -9908,6 +10145,7 @@ mod tests {
             delimiter: Some("/".into()),
             attributes: Vec::new(),
             kind: FolderKind::Inbox,
+            status: None,
         }];
         let report =
             push_pending_server_changes_with_client(&mut store, &acc, &mut client, &remote);
@@ -9935,12 +10173,14 @@ mod tests {
                 delimiter: Some("/".into()),
                 attributes: Vec::new(),
                 kind: FolderKind::Inbox,
+                status: None,
             },
             RemoteFolder {
                 name: "[Gmail]/Trash".into(),
                 delimiter: Some("/".into()),
                 attributes: vec!["\\Trash".into()],
                 kind: FolderKind::Trash,
+                status: None,
             },
         ];
         let pending = pending_moves(&store, &acc, &remote);
@@ -10232,5 +10472,404 @@ mod tests {
         server.join().unwrap();
         let st = state.lock().unwrap();
         assert_eq!(st.folders["Trash"], vec![(542, 42)]);
+    }
+
+    /// Mock whose plain LIST carries no special-use attributes
+    /// and whose system folders have localized names, so kinds
+    /// can only come from RFC 6154 attributes. `reject_return`
+    /// makes the RETURN form fail BAD despite being advertised.
+    fn special_use_handler(
+        caps: &'static str,
+        reject_return: bool,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(w, "* OK mock ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains("RETURN (SPECIAL-USE)") {
+                    if reject_return {
+                        send(w, &format!("{tag} BAD return not supported\r\n"));
+                    } else {
+                        send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                        send(
+                            w,
+                            "* LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Gesendet\"\r\n",
+                        );
+                        send(
+                            w,
+                            "* LIST (\\HasNoChildren \\Trash) \"/\" \"Papierkorb\"\r\n",
+                        );
+                        send(w, "* LIST (\\HasChildren) \"/\" \"Projekte\"\r\n");
+                        send(w, &format!("{tag} OK list done\r\n"));
+                    }
+                } else if upper.contains("LIST (SPECIAL-USE)") {
+                    // Selection form: only special folders.
+                    send(
+                        w,
+                        "* LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Gesendet\"\r\n",
+                    );
+                    send(
+                        w,
+                        "* LIST (\\HasNoChildren \\Trash) \"/\" \"Papierkorb\"\r\n",
+                    );
+                    send(
+                        w,
+                        "* LIST (\\HasNoChildren \\Drafts) \"/\" \"Nur Spezial\"\r\n",
+                    );
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" LIST") {
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"[Gmail]/Gesendet\"\r\n");
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"Papierkorb\"\r\n");
+                    send(w, "* LIST (\\HasChildren) \"/\" \"Projekte\"\r\n");
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    fn special_use_folders(caps: &'static str, reject_return: bool) -> (Vec<RemoteFolder>, String) {
+        let (port, transcript, server) = mock_server(special_use_handler(caps, reject_return));
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        let folders = client.list_folders().unwrap();
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        (folders, sent)
+    }
+
+    #[test]
+    fn list_folders_return_special_use_maps_localized_names() {
+        let (folders, sent) = special_use_folders("IMAP4rev1 SPECIAL-USE LIST-EXTENDED", false);
+        assert!(
+            sent.contains("LIST \"\" \"*\" RETURN (SPECIAL-USE)"),
+            "{sent}"
+        );
+        // One listing only: no plain/selection second round-trip.
+        assert_eq!(sent.matches(" LIST").count(), 1, "{sent}");
+        let kinds: Vec<FolderKind> = folders.iter().map(|f| f.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FolderKind::Inbox,
+                FolderKind::Sent,
+                FolderKind::Trash,
+                FolderKind::Custom,
+            ]
+        );
+    }
+
+    #[test]
+    fn list_folders_special_use_selection_merges_into_plain() {
+        // No LIST-EXTENDED: selection form alone would drop
+        // INBOX/Projekte, so it must merge into the plain list.
+        let (folders, sent) = special_use_folders("IMAP4rev1 SPECIAL-USE", false);
+        assert!(sent.contains("LIST (SPECIAL-USE) \"\" \"*\""), "{sent}");
+        assert!(!sent.contains("RETURN"), "{sent}");
+        let kinds: Vec<(&str, FolderKind)> =
+            folders.iter().map(|f| (f.name.as_str(), f.kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("INBOX", FolderKind::Inbox),
+                ("[Gmail]/Gesendet", FolderKind::Sent),
+                ("Papierkorb", FolderKind::Trash),
+                ("Projekte", FolderKind::Custom),
+                // Present only in the selection listing: appended.
+                ("Nur Spezial", FolderKind::Drafts),
+            ]
+        );
+        // Attributes unioned, not duplicated.
+        let sent_folder = &folders[1];
+        assert_eq!(
+            sent_folder
+                .attributes
+                .iter()
+                .filter(|a| a.eq_ignore_ascii_case("\\HasNoChildren"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn list_folders_falls_back_when_special_use_refused() {
+        // Advertised but BAD on RETURN and (here) selection
+        // still works via merge; with no SPECIAL-USE cap at
+        // all, only the plain form is ever sent.
+        let (folders, sent) = special_use_folders("IMAP4rev1 SPECIAL-USE LIST-EXTENDED", true);
+        assert!(sent.contains("RETURN (SPECIAL-USE)"), "{sent}");
+        assert!(sent.contains("LIST (SPECIAL-USE)"), "{sent}");
+        assert_eq!(folders[1].kind, FolderKind::Sent);
+        assert_eq!(folders[2].kind, FolderKind::Trash);
+
+        let (folders, sent) = special_use_folders("IMAP4rev1", false);
+        assert!(!sent.contains("SPECIAL-USE"), "{sent}");
+        assert_eq!(sent.matches(" LIST").count(), 1, "{sent}");
+        // Honest limit without the extension: localized names
+        // stay Custom rather than being guessed.
+        assert_eq!(folders[1].kind, FolderKind::Custom);
+        assert_eq!(folders[2].kind, FolderKind::Custom);
+    }
+
+    /// Mock for RFC 5819 LIST-STATUS: LIST+STATUS returns
+    /// interleaved `* STATUS` lines (lowercase `inbox` name,
+    /// a `\Noselect` parent with no STATUS, and a STATUS for
+    /// a folder the LIST never named). `reject_status_return`
+    /// BADs any LIST asking for STATUS despite advertising
+    /// LIST-STATUS. Special-use attributes are only sent
+    /// when the advertised caps include SPECIAL-USE.
+    fn list_status_handler(
+        caps: &'static str,
+        reject_status_return: bool,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(w, "* OK mock ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                let sent_attr = if caps.contains("SPECIAL-USE") {
+                    "\\Sent "
+                } else {
+                    ""
+                };
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" LIST") && upper.contains("STATUS (") {
+                    if reject_status_return {
+                        send(w, &format!("{tag} BAD status return not supported\r\n"));
+                    } else {
+                        send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                        send(
+                            w,
+                            "* STATUS \"inbox\" (MESSAGES 17 RECENT 2 UNSEEN 3 UIDNEXT 18 UIDVALIDITY 777 HIGHESTMODSEQ 45)\r\n",
+                        );
+                        send(
+                            w,
+                            &format!(
+                                "* LIST (\\HasNoChildren {sent_attr}) \"/\" \"[Gmail]/Gesendet\"\r\n"
+                            ),
+                        );
+                        send(
+                            w,
+                            "* STATUS \"[Gmail]/Gesendet\" (MESSAGES 5 UNSEEN 0 UIDNEXT 9 UIDVALIDITY 888)\r\n",
+                        );
+                        send(
+                            w,
+                            "* LIST (\\HasChildren \\Noselect) \"/\" \"Projekte\"\r\n",
+                        );
+                        send(w, "* LIST (\\HasNoChildren) \"/\" \"Projekte/Alpha\"\r\n");
+                        send(
+                            w,
+                            "* STATUS \"Projekte/Alpha\" (MESSAGES 2 UNSEEN 2 UIDNEXT 3 UIDVALIDITY 555)\r\n",
+                        );
+                        send(
+                            w,
+                            "* STATUS \"Ghost\" (MESSAGES 99 UNSEEN 99 UIDNEXT 100 UIDVALIDITY 1)\r\n",
+                        );
+                        send(w, &format!("{tag} OK list done\r\n"));
+                    }
+                } else if upper.contains(" LIST") {
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                    send(
+                        w,
+                        &format!(
+                            "* LIST (\\HasNoChildren {sent_attr}) \"/\" \"[Gmail]/Gesendet\"\r\n"
+                        ),
+                    );
+                    send(
+                        w,
+                        "* LIST (\\HasChildren \\Noselect) \"/\" \"Projekte\"\r\n",
+                    );
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"Projekte/Alpha\"\r\n");
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" STATUS ") {
+                    send(
+                        w,
+                        "* STATUS \"Papierkorb\" (MESSAGES 4 UNSEEN 1 UIDNEXT 12 UIDVALIDITY 999 HIGHESTMODSEQ 7)\r\n",
+                    );
+                    send(w, &format!("{tag} OK status done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    fn with_list_status(
+        caps: &'static str,
+        reject_status_return: bool,
+        f: impl FnOnce(&mut ImapClient<MockTransport>, &Transcript),
+    ) {
+        let (port, transcript, server) =
+            mock_server(list_status_handler(caps, reject_status_return));
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        f(&mut client, &transcript);
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn list_status_attaches_counts_with_special_use() {
+        with_list_status(
+            "IMAP4rev1 SPECIAL-USE LIST-EXTENDED LIST-STATUS CONDSTORE",
+            false,
+            |client, transcript| {
+                let folders = client.list_folders().unwrap();
+                let sent = transcript.lock().unwrap().join("\n");
+                assert!(
+                    sent.contains(
+                        "LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY HIGHESTMODSEQ))"
+                    ),
+                    "{sent}"
+                );
+                assert_eq!(sent.matches(" LIST").count(), 1, "{sent}");
+                // Ghost STATUS dropped, no folder invented.
+                assert_eq!(folders.len(), 4, "{folders:?}");
+                let inbox = &folders[0];
+                assert_eq!(inbox.kind, FolderKind::Inbox);
+                // STATUS named it lowercase "inbox": still attached.
+                assert_eq!(
+                    inbox.status,
+                    Some(FolderStatus {
+                        messages: Some(17),
+                        recent: Some(2),
+                        unseen: Some(3),
+                        uid_next: Some(18),
+                        uid_validity: Some(777),
+                        highest_modseq: Some(45),
+                    })
+                );
+                let sent_folder = &folders[1];
+                assert_eq!(sent_folder.kind, FolderKind::Sent);
+                assert_eq!(sent_folder.status.unwrap().unseen, Some(0));
+                assert_eq!(sent_folder.status.unwrap().highest_modseq, None);
+                // \Noselect parent: no STATUS, stays None.
+                assert_eq!(folders[2].name, "Projekte");
+                assert_eq!(folders[2].status, None);
+                assert_eq!(folders[3].status.unwrap().messages, Some(2));
+            },
+        );
+    }
+
+    #[test]
+    fn list_status_without_special_use_or_condstore() {
+        with_list_status(
+            "IMAP4rev1 LIST-EXTENDED LIST-STATUS",
+            false,
+            |client, transcript| {
+                let folders = client.list_folders().unwrap();
+                let sent = transcript.lock().unwrap().join("\n");
+                assert!(
+                    sent.contains("RETURN (STATUS (MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY))"),
+                    "{sent}"
+                );
+                // HIGHESTMODSEQ is a CONDSTORE item: never asked
+                // of a server that did not advertise it.
+                assert!(!sent.contains("HIGHESTMODSEQ"), "{sent}");
+                assert!(!sent.contains("SPECIAL-USE"), "{sent}");
+                assert_eq!(folders[0].status.unwrap().unseen, Some(3));
+                // No attribute, localized name: honestly Custom.
+                assert_eq!(folders[1].kind, FolderKind::Custom);
+                assert_eq!(folders[1].status.unwrap().messages, Some(5));
+            },
+        );
+    }
+
+    #[test]
+    fn list_status_refused_degrades_to_special_use() {
+        with_list_status(
+            "IMAP4rev1 SPECIAL-USE LIST-EXTENDED LIST-STATUS CONDSTORE",
+            true,
+            |client, transcript| {
+                let folders = client.list_folders().unwrap();
+                let sent = transcript.lock().unwrap().join("\n");
+                // Richest form BADs, SPECIAL-USE-only succeeds:
+                // listing survives, counts honestly unknown.
+                assert_eq!(sent.matches(" LIST").count(), 2, "{sent}");
+                assert!(sent.contains("RETURN (SPECIAL-USE STATUS ("), "{sent}");
+                assert!(sent.contains("RETURN (SPECIAL-USE)"), "{sent}");
+                assert_eq!(folders.len(), 4);
+                assert_eq!(folders[1].kind, FolderKind::Sent);
+                assert!(folders.iter().all(|f| f.status.is_none()), "{folders:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn standalone_status_command() {
+        with_list_status(
+            "IMAP4rev1 LIST-EXTENDED LIST-STATUS CONDSTORE",
+            false,
+            |client, transcript| {
+                let status = client.status("Papierkorb").unwrap();
+                assert_eq!(status.messages, Some(4));
+                assert_eq!(status.unseen, Some(1));
+                assert_eq!(status.uid_next, Some(12));
+                assert_eq!(status.uid_validity, Some(999));
+                assert_eq!(status.highest_modseq, Some(7));
+                let sent = transcript.lock().unwrap().join("\n");
+                assert!(
+                    sent.contains(
+                        "STATUS \"Papierkorb\" (MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY HIGHESTMODSEQ)"
+                    ),
+                    "{sent}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn parse_status_line_shapes() {
+        // Escaped quote in the mailbox name, unknown SIZE
+        // item (RFC 8438, not requested) skipped.
+        let (name, status) =
+            parse_status_line("* STATUS \"Weird \\\"Q\\\"\" (MESSAGES 1 SIZE 4096 UNSEEN 1)")
+                .unwrap();
+        assert_eq!(name, "Weird \"Q\"");
+        assert_eq!(status.messages, Some(1));
+        assert_eq!(status.unseen, Some(1));
+        // Bare-atom name; malformed value skipped per item.
+        let (name, status) = parse_status_line("* STATUS INBOX (MESSAGES many UNSEEN 2)").unwrap();
+        assert_eq!(name, "INBOX");
+        assert_eq!(status.messages, None);
+        assert_eq!(status.unseen, Some(2));
+        // Right shape, no items: all-None, not a parse failure.
+        let (_, status) = parse_status_line("* STATUS \"INBOX\" ()").unwrap();
+        assert_eq!(status, FolderStatus::default());
+        // Not STATUS lines.
+        assert_eq!(parse_status_line("* LIST (\\Sent) \"/\" \"Sent\""), None);
+        assert_eq!(parse_status_line("* OK [UIDVALIDITY 777] ok"), None);
+        assert_eq!(parse_status_line("* STATUS \"INBOX\""), None);
     }
 }

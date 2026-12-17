@@ -40,6 +40,7 @@
 //!   CRABBY_EDIT_LSP=1        demo: sample LSP diagnostics (QA)
 //!   CRABBY_EDIT_FORMAT=1     demo: sample formatted doc (QA)
 //!   CRABBY_EDIT_REFS=1       demo: sample references panel (QA)
+//!   CRABBY_EDIT_RENAME=1     demo: sample rename prompt (QA)
 //!
 //! Language server (opt-in, nothing spawned by default):
 //!   CRABBY_EDIT_LSP_CMD="rust-analyzer"   server command + args
@@ -47,7 +48,9 @@
 //!   squiggles + a Problems panel; Ctrl+Space completion,
 //!   Ctrl+K Ctrl+I hover, F12 go to definition, Shift+F12 find
 //!   all references (panel: Up/Down + Enter to jump, Esc
-//!   closes), Shift+Alt+F format selection/document. See
+//!   closes), F2 rename symbol (prepareRename when offered;
+//!   edits land in tabs, unsaved, never written silently),
+//!   Shift+Alt+F format selection/document. See
 //!   lsp.rs for the exact protocol subset; no server is bundled.
 //!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm
 //!     demo screenshot states (issue #11)
@@ -67,12 +70,13 @@ use crabby_text_editor::lsp::{
     Range as LspTextRange,
 };
 use crabby_text_editor::session::{
-    default_session_path, SessionState, TabState, ThemeChoice, MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
+    default_session_path, validated_match_start, FindState, SessionState, TabState, ThemeChoice,
+    MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
 };
 use crabby_text_editor::snippets::{by_prefix, TabStopSession};
 use crabby_text_editor::{
     compute_folds, highlight, Document, Editor, Language, LspCompletionItem, LspDiagnostic,
-    LspLocation, LspPosition, LspRange, LspSeverity, MinimapKind, TokenKind,
+    LspLocation, LspPosition, LspRange, LspSeverity, LspWorkspaceEdit, MinimapKind, TokenKind,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -160,6 +164,7 @@ enum Focus {
     Replace,
     Path,
     Goto,
+    Rename,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,6 +209,16 @@ struct RefRow {
 /// Find-all-references results (Shift+F12), shown as a bottom
 /// panel: Up/Down select, Enter jumps (panel stays open so
 /// references can be walked), Esc closes, click jumps.
+/// F2 rename prompt: the symbol as seeded (prepareRename
+/// placeholder/range text, else word at caret), the editable
+/// new name, and the origin the rename request must use even
+/// though the prompt is modal.
+struct RenamePrompt {
+    old: String,
+    uri: String,
+    position: LspPosition,
+}
+
 struct RefsPanel {
     symbol: String,
     rows: Vec<RefRow>,
@@ -275,6 +290,9 @@ struct App {
     lsp_completion: Option<(Vec<LspCompletionItem>, usize)>,
     /// Find-all-references panel (Shift+F12), Esc dismisses.
     lsp_refs: Option<RefsPanel>,
+    /// F2 rename prompt (modal card), Esc cancels.
+    rename: Option<RenamePrompt>,
+    rename_text: String,
 }
 
 impl App {
@@ -323,6 +341,8 @@ impl App {
             lsp_hover: None,
             lsp_completion: None,
             lsp_refs: None,
+            rename: None,
+            rename_text: String::new(),
         }
     }
 
@@ -431,6 +451,25 @@ impl App {
                 merged.truncate(MAX_FILE_FOLDS);
                 merged
             },
+            find: FindState {
+                open: self.find_open,
+                query: self.find_query.clone(),
+                replace: self.replace_text.clone(),
+                case_sensitive: self.case_sensitive,
+                whole_word: self.whole_word,
+                // Current match = the selection sitting exactly
+                // on a match (find_next's anchor=start,
+                // cursor=end convention); anything else is not
+                // a current match worth restoring.
+                current_match_start: {
+                    let doc = self.editor.doc();
+                    let selection = doc.selection();
+                    doc.find_all(&self.find_query, self.case_sensitive, self.whole_word)
+                        .iter()
+                        .find(|&&m| m == selection)
+                        .map(|&(start, _)| start)
+                },
+            },
         }
     }
 
@@ -466,6 +505,15 @@ impl App {
         self.outline_open = state.outline_open;
         self.recent = state.recent.clone();
         self.file_folds = state.file_folds.clone();
+        // Find-bar settings restore always, like theme/font;
+        // focus stays in the editor so relaunch does not steal
+        // typing into the find field.
+        self.find_open = state.find.open;
+        self.find_query = state.find.query.clone();
+        self.replace_text = state.find.replace.clone();
+        self.case_sensitive = state.find.case_sensitive;
+        self.whole_word = state.find.whole_word;
+        self.focus = Focus::Editor;
         if !restore_tabs || state.tabs.is_empty() {
             return "Ready".into();
         }
@@ -535,6 +583,19 @@ impl App {
         }
         self.editor.tabs = tabs;
         self.editor.active = state.active.min(self.editor.tabs.len() - 1);
+        // Re-select the saved current match only if its offset
+        // is still exactly a match start in the restored active
+        // tab; never jump/scroll to another match on restore.
+        let matches =
+            self.editor
+                .doc()
+                .find_all(&self.find_query, self.case_sensitive, self.whole_word);
+        if let Some((start, end)) = validated_match_start(&matches, state.find.current_match_start)
+        {
+            let doc = self.editor.doc_mut();
+            doc.anchor = start;
+            doc.cursor = end;
+        }
         let paths: Vec<PathBuf> = self
             .editor
             .tabs
@@ -870,6 +931,7 @@ impl App {
             "replace-field" => self.focus = Focus::Replace,
             "path-field" => self.focus = Focus::Path,
             "goto-field" => self.focus = Focus::Goto,
+            "rename-field" => self.focus = Focus::Rename,
             _ => {}
         }
     }
@@ -905,7 +967,7 @@ impl App {
         // Typing into a focused text field stays field editing.
         let field_focused = matches!(
             self.a11y.focused_id(),
-            Some("find-field" | "replace-field" | "path-field" | "goto-field")
+            Some("find-field" | "replace-field" | "path-field" | "goto-field" | "rename-field")
         );
         if field_focused && matches!(key, Key::Backspace) {
             return false;
@@ -989,6 +1051,12 @@ impl App {
                         self.goto_open = true;
                         self.goto_text = text;
                         self.focus = Focus::Goto;
+                    }
+                    "rename-field" => {
+                        if self.rename.is_some() {
+                            self.rename_text = text;
+                            self.focus = Focus::Rename;
+                        }
                     }
                     _ => {}
                 },
@@ -1192,7 +1260,7 @@ impl App {
                             .clone()
                             .unwrap_or_else(|| program.clone());
                         self.status = format!(
-                            "LSP: {name} connected \u{b7} Ctrl+Space completion \u{b7} F12 definition \u{b7} Shift+F12 references \u{b7} Shift+Alt+F format"
+                            "LSP: {name} connected \u{b7} Ctrl+Space completion \u{b7} F12 definition \u{b7} Shift+F12 references \u{b7} F2 rename \u{b7} Shift+Alt+F format"
                         );
                         self.lsp_label = Some(name);
                         self.lsp = Some(client);
@@ -1568,6 +1636,261 @@ impl App {
             }
             Err(e) => self.status = e,
         }
+    }
+    /// F2: rename the symbol at the caret via the language
+    /// server. Gated on the server offering rename;
+    /// prepareRename is asked only when the server supports it,
+    /// and a null prepare result means not renameable here (no
+    /// prompt). The prompt is modal; Enter sends the rename.
+    fn lsp_rename_at_caret(&mut self) {
+        let Some((uri, pos)) = self.lsp_position() else {
+            self.status = "LSP rename needs a file-backed tab".into();
+            return;
+        };
+        if self.lsp.is_none() {
+            self.lsp_no_server();
+            return;
+        }
+        self.lsp_sync_active();
+        let client = self.lsp.as_mut().expect("checked above");
+        if !client.supports_rename() {
+            self.status = "Language server does not offer rename".into();
+            return;
+        }
+        let mut seed: Option<String> = None;
+        let mut range: Option<LspRange> = None;
+        if client.supports_prepare_rename() {
+            match client.prepare_rename(&uri, pos, Duration::from_secs(5)) {
+                Ok(None) => {
+                    self.status = "This symbol cannot be renamed here".into();
+                    return;
+                }
+                Ok(Some(prepared)) => {
+                    seed = prepared.placeholder;
+                    range = prepared.range;
+                }
+                Err(e) => {
+                    // prepareSupportDefaultBehavior=Identifier: a
+                    // prepare error still lets the user type a
+                    // name for the word at the caret.
+                    self.status = format!("prepareRename failed ({e}); renaming word at caret");
+                }
+            }
+        }
+        if seed.is_none() {
+            if let Some(range) = range {
+                let doc = self.editor.doc();
+                let (start, end) = (
+                    position_to_offset(&doc.text, range.start),
+                    position_to_offset(&doc.text, range.end),
+                );
+                if end > start && !doc.text[start..end].contains('\n') {
+                    seed = Some(doc.text[start..end].to_string());
+                }
+            }
+        }
+        let seed = match seed {
+            Some(seed) if !seed.is_empty() => seed,
+            _ => {
+                let word = self.symbol_at_caret();
+                // symbol_at_caret falls back to "symbol" off-word.
+                let doc = self.editor.doc();
+                let on_word = doc
+                    .text
+                    .get(doc.cursor..)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    || doc.text[..doc.cursor.min(doc.text.len())]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if !on_word {
+                    self.status = "Place the caret on a symbol to rename".into();
+                    return;
+                }
+                word
+            }
+        };
+        if let Some(range) = range {
+            let doc = self.editor.doc();
+            let (start, end) = (
+                position_to_offset(&doc.text, range.start),
+                position_to_offset(&doc.text, range.end),
+            );
+            if end > start {
+                let doc = self.editor.doc_mut();
+                doc.move_to(end, false);
+                doc.anchor = start;
+                doc.reseed_multi();
+                self.reveal_caret();
+            }
+        }
+        self.rename_text = seed.clone();
+        self.rename = Some(RenamePrompt {
+            old: seed.clone(),
+            uri,
+            position: pos,
+        });
+        self.focus = Focus::Rename;
+        self.status = format!(
+            "Rename '{seed}' \u{2014} Enter renames across files (tabs stay unsaved), Esc cancels"
+        );
+    }
+
+    /// Enter in the rename prompt: ask the server for the
+    /// workspace edit and apply it all-or-nothing across tabs.
+    /// Errors keep the prompt open so the name can be fixed.
+    fn submit_rename(&mut self) {
+        let Some(prompt) = &self.rename else {
+            self.focus = Focus::Editor;
+            return;
+        };
+        let (old, uri, pos) = (prompt.old.clone(), prompt.uri.clone(), prompt.position);
+        let new_name = self.rename_text.trim().to_string();
+        if new_name.is_empty() {
+            self.status = "Rename: type a new name (Esc cancels)".into();
+            return;
+        }
+        if new_name.chars().any(char::is_whitespace) {
+            self.status = "Rename: the new name cannot contain whitespace".into();
+            return;
+        }
+        if new_name == old {
+            self.rename = None;
+            self.focus = Focus::Editor;
+            self.status = format!("'{old}' unchanged");
+            return;
+        }
+        if self.lsp_active_uri().as_deref() != Some(uri.as_str()) {
+            self.rename = None;
+            self.focus = Focus::Editor;
+            self.status = "Rename cancelled: the active file changed".into();
+            return;
+        }
+        self.lsp_sync_active();
+        let Some(client) = &mut self.lsp else {
+            self.lsp_no_server();
+            return;
+        };
+        let edit = match client.rename(&uri, pos, &new_name, Duration::from_secs(10)) {
+            Ok(edit) => edit,
+            Err(e) => {
+                self.status = format!("LSP rename failed: {e}");
+                return;
+            }
+        };
+        if edit.is_empty() {
+            self.rename = None;
+            self.focus = Focus::Editor;
+            self.status = format!("Server returned no edits for '{old}'");
+            return;
+        }
+        match self.apply_workspace_edit(&edit) {
+            Ok((files, edits, sync)) => {
+                self.rename = None;
+                self.focus = Focus::Editor;
+                self.snippet = None;
+                self.lsp_refs = None;
+                if let Some(client) = &mut self.lsp {
+                    for (uri, language, text) in &sync {
+                        let _ = client.did_open(uri, *language, text);
+                    }
+                }
+                self.lsp_sync_active();
+                self.status = format!(
+                    "Renamed '{old}' to '{new_name}' \u{b7} {edits} edit{} in {files} file{} \u{b7} tabs left unsaved, save each to write \u{b7} Ctrl+Z undoes per tab",
+                    if edits == 1 { "" } else { "s" },
+                    if files == 1 { "" } else { "s" }
+                );
+            }
+            Err(e) => {
+                self.status = format!("Rename refused, nothing changed: {e}");
+            }
+        }
+    }
+
+    /// Apply a rename workspace edit to tabs, all-or-nothing:
+    /// every file is loaded (open tab text, else disk) and its
+    /// edits validated against that text before any tab
+    /// mutates. Closed files open as new tabs — rename never
+    /// writes to disk silently; touched tabs stay dirty, one
+    /// undo step each. Returns (files, edits, docs to re-sync
+    /// with the server).
+    fn apply_workspace_edit(
+        &mut self,
+        edit: &LspWorkspaceEdit,
+    ) -> Result<(usize, usize, Vec<(String, Language, String)>), String> {
+        struct Plan {
+            path: PathBuf,
+            tab: Option<usize>,
+            loaded: Option<Document>,
+            new_text: String,
+            cursor: usize,
+            anchor: usize,
+        }
+        let mut plans: Vec<Plan> = Vec::new();
+        for (uri, edits) in &edit.changes {
+            let path = path_for_uri(uri)
+                .ok_or_else(|| format!("rename edit is not a local file: {uri}"))?;
+            let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if plans.iter().any(|plan: &Plan| {
+                std::fs::canonicalize(&plan.path).unwrap_or_else(|_| plan.path.clone()) == canon
+            }) {
+                return Err(format!("rename edits {} twice", path.display()));
+            }
+            let tab = self.editor.tabs.iter().position(|doc| {
+                doc.path.as_ref().is_some_and(|p| {
+                    std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon
+                })
+            });
+            let (text, loaded, cursor, anchor) = match tab {
+                Some(i) => {
+                    let doc = &self.editor.tabs[i];
+                    (doc.text.clone(), None, doc.cursor, doc.anchor)
+                }
+                None => {
+                    let bytes = std::fs::read(&path)
+                        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+                    let doc = Document::from_bytes(path.clone(), &bytes)?;
+                    (doc.text.clone(), Some(doc), 0, 0)
+                }
+            };
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let new_text = apply_text_edits(&text, edits).map_err(|e| format!("{label}: {e}"))?;
+            let cursor = map_offset_through_edits(&text, edits, cursor).unwrap_or(cursor);
+            let anchor = map_offset_through_edits(&text, edits, anchor).unwrap_or(anchor);
+            plans.push(Plan {
+                path,
+                tab,
+                loaded,
+                new_text,
+                cursor,
+                anchor,
+            });
+        }
+        // All validated: now mutate.
+        let files = plans.len();
+        let mut sync = Vec::new();
+        for plan in plans {
+            let idx = match (plan.tab, plan.loaded) {
+                (Some(i), _) => i,
+                (None, Some(doc)) => {
+                    self.editor.tabs.push(doc);
+                    self.stamp_file(&plan.path);
+                    self.note_recent(plan.path.clone());
+                    self.editor.tabs.len() - 1
+                }
+                (None, None) => unreachable!("loaded doc for closed file"),
+            };
+            let doc = &mut self.editor.tabs[idx];
+            doc.apply_formatted_text(plan.new_text, plan.cursor, plan.anchor);
+            doc.reseed_multi();
+            sync.push((uri_for_path(&plan.path), doc.language(), doc.text.clone()));
+        }
+        Ok((files, edit.edit_count(), sync))
     }
 }
 
@@ -2023,7 +2346,7 @@ fn draw(
     app.hits.clear();
     // Path/go-to cards are modal: only their field registers,
     // so keyboard/AT cannot reach covered chrome.
-    let modal = app.path_mode.is_some() || app.goto_open;
+    let modal = app.path_mode.is_some() || app.goto_open || app.rename.is_some();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     p.clear(t.background);
@@ -2723,6 +3046,68 @@ fn draw(
                 t.accent,
             );
         }
+    }
+
+    // ---- rename card (F2, modal like go-to)
+    if let Some(prompt) = &app.rename {
+        let cw = 440.0f32.min(w - 24.0);
+        let card = Rect::new((w - cw) / 2.0, tab_h() + tool_h() + 14.0, cw, 96.0);
+        let field = Rect::new(card.x() + 14.0, card.y() + 32.0, cw - 28.0, 32.0);
+        p.shadow(
+            card,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(card, 10.0, t.dialog_surface());
+        p.border(card, 10.0, 1.0, t.border);
+        ui_text.draw(
+            &mut p,
+            &ui_text.fit(
+                &format!(
+                    "Rename '{}' \u{2014} Enter to rename, Esc to cancel",
+                    prompt.old
+                ),
+                12.5,
+                cw - 28.0,
+            ),
+            card.x() + 14.0,
+            card.y() + 22.0,
+            12.5,
+            t.text_muted,
+        );
+        app.hits.push_semantic(
+            field,
+            "rename-field",
+            HitMeta::button(format!("New name for {}", prompt.old)).role(ui::Role::TextField),
+        );
+        p.rounded_rect(field, 6.0, t.content);
+        p.border(field, 6.0, 2.0, t.accent);
+        let shown = ui_text.fit(&app.rename_text, 13.5, field.width() - 24.0);
+        ui_text.draw(
+            &mut p,
+            &shown,
+            field.x() + 10.0,
+            field.center().y + 4.5,
+            13.5,
+            t.text,
+        );
+        if blink_on {
+            let cx = field.x() + 11.0 + ui_text.width(&shown, 13.5);
+            p.fill_rect(
+                Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
+                t.accent,
+            );
+        }
+        ui_text.draw(
+            &mut p,
+            "Edits land in tabs, unsaved \u{2014} nothing is written to disk",
+            card.x() + 14.0,
+            card.y() + 84.0,
+            11.5,
+            t.text_faint,
+        );
     }
 
     // ---- outline sidebar (lexical symbols, click to jump)
@@ -3560,7 +3945,8 @@ Esc collapse. Folding: Ctrl+Shift+[ / ] at caret, Ctrl+Alt+[ / ] all,\nCtrl+K Ct
 Snippets: type a prefix (fn, impl, for, test...) then Tab.
 LSP (opt-in): CRABBY_EDIT_LSP_CMD=\"rust-analyzer\" enables diagnostics,
 Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 definition,
-Shift+F12 find all references, Shift+Alt+F format (one undo step).
+Shift+F12 find all references, F2 rename symbol (edits land in
+unsaved tabs), Shift+Alt+F format (one undo step).
 Accessibility: F6 chrome-focus (Tab/arrows/Enter), AT-SPI on Unix.
 Outline + minimap: click to jump/scroll."
         );
@@ -3853,6 +4239,32 @@ Outline + minimap: click to jump/scroll."
             "5 references to 'open' in 3 files \u{b7} Up/Down + Enter to jump \u{b7} Esc closes"
                 .into();
     }
+
+    if demo && std::env::var_os("CRABBY_EDIT_RENAME").is_some() {
+        // Screenshot QA: F2 rename prompt with a clearly-labelled
+        // sample (no server); `open` selected at its definition.
+        app.find_open = false;
+        app.editor.active = 0;
+        let start = app.editor.doc().offset_of(11, 11);
+        let end = app.editor.doc().offset_of(11, 15);
+        app.editor.doc_mut().move_to(end, false);
+        app.editor.doc_mut().anchor = start;
+        app.editor.doc_mut().reseed_multi();
+        app.rename = Some(RenamePrompt {
+            old: "open".into(),
+            uri: "file:///crabby_editor.rs".into(),
+            position: LspPosition {
+                line: 11,
+                character: 13,
+            },
+        });
+        app.rename_text = "open_document".into();
+        app.focus = Focus::Rename;
+        app.lsp_label = Some("sample rename (demo, no server)".into());
+        app.status =
+            "Rename 'open' \u{2014} Enter renames across files (tabs stay unsaved), Esc cancels"
+                .into();
+    }
     for arg in &args {
         if !arg.starts_with('-') {
             let path = PathBuf::from(arg);
@@ -4035,7 +4447,13 @@ Outline + minimap: click to jump/scroll."
                 if app.chrome_focus
                     && !matches!(
                         app.a11y.focused_id(),
-                        Some("find-field" | "replace-field" | "path-field" | "goto-field")
+                        Some(
+                            "find-field"
+                                | "replace-field"
+                                | "path-field"
+                                | "goto-field"
+                                | "rename-field"
+                        )
                     )
                 {
                     // Chrome traversal: paste does not edit.
@@ -4048,6 +4466,7 @@ Outline + minimap: click to jump/scroll."
                         Focus::Replace => app.replace_text.push_str(s.trim()),
                         Focus::Path => app.path_text.push_str(s.trim()),
                         Focus::Goto => app.goto_text.push_str(s.trim()),
+                        Focus::Rename => app.rename_text.push_str(s.trim()),
                     }
                 }
                 dirty = true;
@@ -4067,7 +4486,13 @@ Outline + minimap: click to jump/scroll."
                 if app.chrome_focus
                     && !matches!(
                         app.a11y.focused_id(),
-                        Some("find-field" | "replace-field" | "path-field" | "goto-field")
+                        Some(
+                            "find-field"
+                                | "replace-field"
+                                | "path-field"
+                                | "goto-field"
+                                | "rename-field"
+                        )
                     )
                 {
                     // Chrome traversal: typing does not edit.
@@ -4081,6 +4506,7 @@ Outline + minimap: click to jump/scroll."
                         Focus::Replace => app.replace_text.push_str(&clean),
                         Focus::Path => app.path_text.push_str(&clean),
                         Focus::Goto => app.goto_text.push_str(&clean),
+                        Focus::Rename => app.rename_text.push_str(&clean),
                     }
                     app.pending_quit = false;
                     dirty = true;
@@ -4199,7 +4625,7 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
             return;
         }
     }
-    if app.path_mode.is_some() || app.goto_open {
+    if app.path_mode.is_some() || app.goto_open || app.rename.is_some() {
         return; // modal-ish: Esc/Enter only
     }
     if let Some(panel_rect) = refs_panel_rect(app, w, h) {
@@ -4481,6 +4907,7 @@ fn handle_key(
             Focus::Replace => &mut app.replace_text,
             Focus::Path => &mut app.path_text,
             Focus::Goto => &mut app.goto_text,
+            Focus::Rename => &mut app.rename_text,
             Focus::Editor => unreachable!(),
         };
         match key {
@@ -4497,6 +4924,7 @@ fn handle_key(
                     Focus::Replace => app.run_action(Action::ReplaceOne),
                     Focus::Path => app.submit_path(),
                     Focus::Goto => app.submit_goto(),
+                    Focus::Rename => app.submit_rename(),
                     Focus::Editor => {}
                 }
                 return false;
@@ -4506,6 +4934,9 @@ fn handle_key(
                     app.path_mode = None;
                 } else if app.focus == Focus::Goto {
                     app.goto_open = false;
+                } else if app.focus == Focus::Rename {
+                    app.rename = None;
+                    app.status = "Rename cancelled".into();
                 } else {
                     app.find_open = false;
                 }
@@ -4741,12 +5172,19 @@ fn handle_key(
         }
         Key::Left => app.editor.doc_mut().move_left(m.shift),
         Key::Right => app.editor.doc_mut().move_right(m.shift),
+        Key::Up if app.editor.doc().multi.is_multi() => {
+            app.editor.doc_mut().multi_move_vertical(-1, m.shift)
+        }
+        Key::Down if app.editor.doc().multi.is_multi() => {
+            app.editor.doc_mut().multi_move_vertical(1, m.shift)
+        }
         Key::Up => app.editor.doc_mut().move_vertical(-1, m.shift),
         Key::Down => app.editor.doc_mut().move_vertical(1, m.shift),
         Key::Home => app.editor.doc_mut().move_home(m.shift),
         Key::End => app.editor.doc_mut().move_end(m.shift),
         Key::PageUp => app.editor.doc_mut().move_vertical(-24, m.shift),
         Key::PageDown => app.editor.doc_mut().move_vertical(24, m.shift),
+        Key::F(2) => app.lsp_rename_at_caret(),
         Key::F(12) if m.shift => app.lsp_references_at_caret(),
         Key::F(12) => app.lsp_definition_at_caret(),
         Key::F(3) => {
@@ -4883,6 +5321,24 @@ mod a11y_tests {
         let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
         assert_eq!(ids, vec!["path-field"]);
     }
+
+    #[test]
+    fn modal_rename_card_registers_only_its_field() {
+        let mut app = drawn();
+        app.rename = Some(RenamePrompt {
+            old: "open".into(),
+            uri: "file:///crabby_editor.rs".into(),
+            position: LspPosition {
+                line: 11,
+                character: 13,
+            },
+        });
+        app.rename_text = "open_document".into();
+        app.focus = Focus::Rename;
+        redraw(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert_eq!(ids, vec!["rename-field"]);
+    }
 }
 
 #[cfg(test)]
@@ -4976,5 +5432,100 @@ mod render_state_tests {
             truncated: false,
         };
         assert_eq!(refs_window_start(&panel), 15 + 1 - REFS_VISIBLE_ROWS);
+    }
+    fn rename_edit(
+        uri: &str,
+        line: u32,
+        start: u32,
+        end: u32,
+        new: &str,
+    ) -> (String, Vec<crabby_text_editor::lsp::TextEdit>) {
+        (
+            uri.to_string(),
+            vec![crabby_text_editor::lsp::TextEdit {
+                range: LspRange {
+                    start: LspPosition {
+                        line,
+                        character: start,
+                    },
+                    end: LspPosition {
+                        line,
+                        character: end,
+                    },
+                },
+                new_text: new.into(),
+            }],
+        )
+    }
+
+    #[test]
+    fn workspace_edit_applies_across_tabs_without_writing_disk() {
+        let dir = std::env::temp_dir().join(format!("crabby-rename-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        std::fs::write(&a, "fn open() {}\n").unwrap();
+        std::fs::write(&b, "open();\n").unwrap();
+        let mut app = demo_app(ThemeKind::Dark);
+        app.editor.tabs[0] =
+            crabby_text_editor::Document::from_path(a.clone(), "fn open() {}\n".into());
+        app.editor.active = 0;
+        let tabs_before = app.editor.tabs.len();
+        let edit = LspWorkspaceEdit {
+            changes: vec![
+                rename_edit(&uri_for_path(&a), 0, 3, 7, "close"),
+                rename_edit(&uri_for_path(&b), 0, 0, 4, "close"),
+            ],
+        };
+        let (files, edits, sync) = app.apply_workspace_edit(&edit).unwrap();
+        assert_eq!((files, edits), (2, 2));
+        assert_eq!(sync.len(), 2);
+        // Open tab edited in place, closed file opened as a tab;
+        // both dirty, disk untouched.
+        assert_eq!(app.editor.tabs[0].text, "fn close() {}\n");
+        assert!(app.editor.tabs[0].dirty);
+        assert_eq!(app.editor.tabs.len(), tabs_before + 1);
+        let b_tab = app.editor.tabs.last().unwrap();
+        assert_eq!(b_tab.text, "close();\n");
+        assert!(b_tab.dirty);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn open() {}\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "open();\n");
+        // One undo step per tab.
+        app.editor.tabs[0].undo();
+        assert_eq!(app.editor.tabs[0].text, "fn open() {}\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_edit_refusal_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("crabby-rename-refuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        std::fs::write(&b, "open();\n").unwrap();
+        let mut app = demo_app(ThemeKind::Dark);
+        app.editor.tabs[0] =
+            crabby_text_editor::Document::from_path(a.clone(), "fn open() {}\n".into());
+        app.editor.active = 0;
+        let tabs_before = app.editor.tabs.len();
+        // Valid edit for a.rs, out-of-bounds for b.rs: whole
+        // rename refuses, a.rs untouched, no b.rs tab opened.
+        let edit = LspWorkspaceEdit {
+            changes: vec![
+                rename_edit(&uri_for_path(&a), 0, 3, 7, "close"),
+                rename_edit(&uri_for_path(&b), 9, 0, 4, "close"),
+            ],
+        };
+        let err = app.apply_workspace_edit(&edit).unwrap_err();
+        assert!(err.contains("b.rs"), "{err}");
+        assert_eq!(app.editor.tabs[0].text, "fn open() {}\n");
+        assert!(!app.editor.tabs[0].dirty);
+        assert_eq!(app.editor.tabs.len(), tabs_before);
+        // Non-file URI refuses too.
+        let edit = LspWorkspaceEdit {
+            changes: vec![rename_edit("untitled:Untitled-1", 0, 0, 4, "close")],
+        };
+        assert!(app.apply_workspace_edit(&edit).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

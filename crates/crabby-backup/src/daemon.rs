@@ -118,7 +118,10 @@ pub fn run_due_jobs(
 //   schedule manual|hourly|daily HH:MM|weekly <0-6> HH:MM
 //   enabled true|false
 //   retention <keep_last> [keep_days]
-//   exclude <pattern>      (repeatable)
+//   exclude <pattern>      (repeatable; path-aware glob, see
+//                           crate::excludes — bare name prunes at
+//                           any depth, / anchors, trailing / is
+//                           directories-only, ! re-includes)
 //
 // Paths are taken verbatim to end of line (spaces allowed).
 // Unknown keys, missing required fields, duplicate ids and
@@ -444,6 +447,22 @@ enabled false
         assert!(
             parse_jobs_file("job a\nsource /x\ndestination /y\nschedule daily 25:00\n").is_err()
         );
+        // Path-aware exclude patterns ride the same lines and
+        // round-trip; a malformed pattern refuses the whole file
+        // (validation), it does not silently match nothing.
+        let jobs = parse_jobs_file(
+            "job a\nsource /x\ndestination /y\nexclude target\nexclude /build/**\nexclude !/build/keep.txt\n",
+        )
+        .unwrap();
+        assert_eq!(
+            jobs[0].excludes,
+            vec!["target", "/build/**", "!/build/keep.txt"]
+        );
+        assert_eq!(
+            parse_jobs_file(&serialize_jobs_file(&jobs).unwrap()).unwrap(),
+            jobs
+        );
+        assert!(parse_jobs_file("job a\nsource /x\ndestination /y\nexclude a**\n").is_err());
     }
 
     #[test]

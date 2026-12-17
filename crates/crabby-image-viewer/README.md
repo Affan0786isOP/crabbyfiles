@@ -24,11 +24,14 @@ a new copy — PNG by default (shared crabby-suite-ui encoder),
 JPEG, PPM or BMP selectable, with filter/resize options — the
 original is never modified. TIFF photos open too (own baseline decoder, `src/tiff.rs`):
 both byte orders, strips or tiles, chunky or planar,
-uncompressed/LZW (predictor honoured)/PackBits, grayscale
-(incl. WhiteIsZero, 1-bit, 16-bit, signed and float samples),
-RGB, palette and CMYK, alpha from extra samples; multi-page
-files show the first page with a Pages row in Info. BigTIFF,
-JPEG/Deflate/CCITT compression and YCbCr/Lab photometrics are
+uncompressed/LZW/PackBits/Deflate (predictor honoured),
+grayscale (incl. WhiteIsZero, 1-bit, 16-bit, signed and float
+samples), RGB, palette and CMYK, alpha from extra samples.
+Multi-page files page through every IFD with `[` / `]`
+(clamped, canvas chip + Pages row in Info, `--info` lists
+every page); thumbnails and edit sidecars stay on page 0, and
+EXIF orientation is honoured on page 0 only. BigTIFF,
+JPEG/CCITT compression and YCbCr/Lab photometrics are
 named unsupported errors, not silent failures. JPEG export is
 an own baseline
 encoder (`src/jpeg_encode.rs`, ITU T.81/JFIF, pure Rust, no new

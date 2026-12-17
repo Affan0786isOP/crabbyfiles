@@ -17,8 +17,18 @@
 //! and future-version files are refused/ignored explicitly rather
 //! than half-applied: a version we do not understand returns Err
 //! so the caller starts fresh instead of guessing.
+//!
+//! The file is untrusted input on restore (hand-edited, synced,
+//! or written by a shell that set a hostile OSC title), and it
+//! contains working directories and tab titles in plain text.
+//! Restore therefore caps the file size, tab count, cwd length
+//! and title length, strips control characters from titles, and
+//! [`SessionState::save_to`] writes atomically with owner-only
+//! permissions on Unix so a crash cannot truncate the previous
+//! session and other local users cannot read the directories.
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use crate::panes::{PaneFocus, SplitLayout, SplitOrientation};
 use crate::profiles::ProfileKind;
@@ -28,6 +38,19 @@ use crate::profiles::ProfileKind;
 /// grid at an unusable size.
 pub const MIN_FONT_SIZE: f32 = 9.0;
 pub const MAX_FONT_SIZE: f32 = 28.0;
+
+/// Restore caps. Every restored tab respawns a shell, so an
+/// uncapped session file is a fork bomb with a text editor;
+/// 128 tabs is far beyond usable tab-strip geometry. Titles
+/// come from OSC sequences (untrusted shell output) and cwds
+/// from shell integration, so both are length-capped too.
+pub const MAX_TABS: usize = 128;
+pub const MAX_TITLE_CHARS: usize = 256;
+pub const MAX_CWD_BYTES: usize = 4096;
+/// Whole-file cap, enforced by both `parse` and `load_from`
+/// (which reads at most this many bytes plus one). A maximal
+/// legitimate file (128 tabs, capped fields) is well under it.
+pub const MAX_SESSION_BYTES: usize = 1024 * 1024;
 
 /// Clamp a font size to the zoom bounds; non-finite values
 /// (a corrupt/hand-edited session line) fall back to the
@@ -78,48 +101,183 @@ impl SessionState {
 
     pub fn serialize(&self) -> String {
         let mut out = String::from("crabby-terminal-session 1\n");
-        out.push_str(&format!("active {}\n", self.active));
+        let tabs = &self.tabs[..self.tabs.len().min(MAX_TABS)];
+        let active = if tabs.is_empty() {
+            0
+        } else {
+            self.active.min(tabs.len() - 1)
+        };
+        out.push_str(&format!("active {active}\n"));
         out.push_str(&format!(
             "font-size {}\n",
             format_points(clamp_font_size(self.font_size))
         ));
-        for tab in &self.tabs {
+        for tab in tabs {
             out.push_str(&format!(
                 "tab\t{}\t{}\t{}\n",
                 profile_key(tab.profile),
-                escape(&tab.cwd.to_string_lossy()),
-                escape(&tab.title),
+                escape_cwd(&tab.cwd),
+                escape(&sanitize_title(&tab.title)),
             ));
         }
         if let Some(split) = &self.split {
+            // A non-finite ratio (corrupt in-memory layout) must
+            // not serialize as 0 and restore at the minimum.
+            let ratio = if split.layout.ratio.is_finite() {
+                split
+                    .layout
+                    .ratio
+                    .clamp(crate::panes::MIN_RATIO, crate::panes::MAX_RATIO)
+            } else {
+                0.5
+            };
             out.push_str(&format!(
-                "split\t{}\t{}\t{}\t{}\t{}\n",
+                "split\t{}\t{}\t{}\t{}\t{}",
                 match split.layout.orientation {
                     SplitOrientation::SideBySide => "right",
                     SplitOrientation::Stacked => "down",
                 },
-                (split.layout.ratio * 1000.0).round() as i32,
+                (ratio * 1000.0).round() as i32,
                 match split.layout.focus {
                     PaneFocus::Primary => "primary",
                     PaneFocus::Secondary => "secondary",
                 },
                 profile_key(split.secondary.profile),
-                escape(&split.secondary.cwd.to_string_lossy()),
+                escape_cwd(&split.secondary.cwd),
             ));
+            // The secondary title used to be dropped on save.
+            // It rides as an optional seventh field, written only
+            // when non-empty so the common file stays byte-for-
+            // byte what older builds wrote (and can still read;
+            // an older build skips a seven-field split line and
+            // restores the tabs without the split).
+            let title = sanitize_title(&split.secondary.title);
+            if !title.is_empty() {
+                out.push('\t');
+                out.push_str(&escape(&title));
+            }
+            out.push('\n');
         }
         out
     }
 
-    /// Parse a saved session. Err on a missing/foreign header or a
-    /// newer version; malformed individual lines are skipped so
-    /// one bad tab does not lose the rest.
+    /// Atomically save to `path`: write a fresh temp file in the
+    /// same directory (owner-only 0600 on Unix from creation,
+    /// since the file lists working directories and titles),
+    /// sync it, then rename over the destination and best-effort
+    /// sync the directory. A failure at any point leaves the
+    /// previous session file untouched and removes the temp.
+    /// An empty tab set is refused without touching anything,
+    /// so closing the last tab cannot overwrite a restorable
+    /// session with an invalid one.
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if self.tabs.is_empty() {
+            return Err("refusing to save a session with no tabs".to_string());
+        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        std::fs::create_dir_all(&parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "session.txt".to_string());
+        // create_new with a pid+counter suffix: never follow a
+        // pre-planted symlink or clobber another save's temp.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut tmp = None;
+        for _ in 0..16 {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = parent.join(format!(".{name}.tmp-{}-{n}", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    tmp = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!("cannot create {}: {e}", candidate.display()));
+                }
+            }
+        }
+        let Some((tmp_path, mut file)) = tmp else {
+            return Err("cannot allocate a session temp file".to_string());
+        };
+        let result = (|| -> Result<(), String> {
+            use std::io::Write;
+            file.write_all(self.serialize().as_bytes())
+                .map_err(|e| format!("cannot write {}: {e}", tmp_path.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("cannot sync {}: {e}", tmp_path.display()))?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)
+                .map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
+            #[cfg(unix)]
+            if let Ok(dir) = std::fs::File::open(&parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        result
+    }
+
+    /// Load and parse a session file, reading at most
+    /// [`MAX_SESSION_BYTES`] + 1 bytes so a huge or hostile file
+    /// is refused without being read into memory whole.
+    /// Invalid UTF-8 is its own error, not a silent fresh start
+    /// indistinguishable from a missing file.
+    pub fn load_from(path: &Path) -> Result<SessionState, String> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SESSION_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if bytes.len() > MAX_SESSION_BYTES {
+            return Err(format!(
+                "session file is larger than {MAX_SESSION_BYTES} bytes"
+            ));
+        }
+        let text =
+            String::from_utf8(bytes).map_err(|_| "session file is not valid UTF-8".to_string())?;
+        SessionState::parse(&text)
+    }
+
+    /// Parse a saved session. Err on a missing/foreign header, a
+    /// newer version, or an over-cap file; malformed individual
+    /// lines are skipped so one bad tab does not lose the rest.
+    /// Singleton records (`active`, `font-size`, `split`) are
+    /// first-wins: a duplicated or appended record cannot
+    /// override the one the writer emitted.
     pub fn parse(text: &str) -> Result<SessionState, String> {
+        if text.len() > MAX_SESSION_BYTES {
+            return Err(format!(
+                "session file is larger than {MAX_SESSION_BYTES} bytes"
+            ));
+        }
+        // A BOM from a Windows editor must not refuse the file.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut lines = text.lines();
         let header = lines.next().unwrap_or("").trim();
         let version: u32 = header
             .strip_prefix("crabby-terminal-session ")
             .and_then(|v| v.trim().parse().ok())
             .ok_or_else(|| "not a crabby-terminal session file".to_string())?;
+        if version == 0 {
+            return Err("session file version 0 is not supported".to_string());
+        }
         if version != 1 {
             return Err(format!(
                 "session file version {version} is newer than supported (1)"
@@ -131,63 +289,90 @@ impl SessionState {
             split: None,
             font_size: crate::FONT_SIZE,
         };
+        let (mut seen_active, mut seen_font, mut seen_split) = (false, false, false);
         for line in lines {
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.first().copied() {
-                Some("active") => {
-                    // Stored as a plain line, not tab fields.
-                }
-                _ => {}
-            }
             if let Some(rest) = line.strip_prefix("active ") {
-                state.active = rest.trim().parse().unwrap_or(0);
+                if !seen_active {
+                    // Exactly one number: trailing junk is a
+                    // malformed line (skipped), not a reset to 0.
+                    // An overflowing digit string saturates and
+                    // is clamped to the last tab below.
+                    let mut parts = rest.split_whitespace();
+                    if let (Some(num), None) = (parts.next(), parts.next()) {
+                        if let Ok(n) = num.parse::<u64>() {
+                            state.active = usize::try_from(n).unwrap_or(usize::MAX);
+                            seen_active = true;
+                        } else if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                            state.active = usize::MAX;
+                            seen_active = true;
+                        }
+                    }
+                }
                 continue;
             }
             if let Some(rest) = line.strip_prefix("font-size ") {
-                // Malformed value keeps the default; a parsed one
-                // is clamped to the zoom bounds (NaN/inf included).
-                if let Ok(size) = rest.trim().parse::<f32>() {
-                    state.font_size = clamp_font_size(size);
+                if !seen_font {
+                    let mut parts = rest.split_whitespace();
+                    if let (Some(num), None) = (parts.next(), parts.next()) {
+                        if let Ok(size) = num.parse::<f32>() {
+                            state.font_size = clamp_font_size(size);
+                            seen_font = true;
+                        }
+                    }
                 }
                 continue;
             }
+            let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
                 ["tab", profile, cwd, title] => {
+                    if state.tabs.len() >= MAX_TABS {
+                        continue;
+                    }
                     if let Some(kind) = ProfileKind::parse(profile) {
                         state.tabs.push(TabState {
                             profile: kind,
-                            cwd: PathBuf::from(unescape(cwd)),
-                            title: unescape(title),
+                            cwd: parse_cwd(cwd),
+                            title: sanitize_title(&unescape(title)),
                         });
                     }
                 }
-                ["split", orient, ratio, focus, profile, cwd] => {
+                ["split", orient, ratio, focus, profile, cwd]
+                | ["split", orient, ratio, focus, profile, cwd, _]
+                    if !seen_split =>
+                {
+                    let title = fields.get(6).copied().unwrap_or("");
                     let orientation = match *orient {
                         "right" => Some(SplitOrientation::SideBySide),
                         "down" => Some(SplitOrientation::Stacked),
                         _ => None,
                     };
-                    if let (Some(orientation), Some(kind)) =
-                        (orientation, ProfileKind::parse(profile))
-                    {
+                    // Focus and ratio must be exactly what the
+                    // writer emits; a typo'd focus used to mean
+                    // Secondary and a bad ratio silently reset.
+                    let focus = match *focus {
+                        "primary" => Some(PaneFocus::Primary),
+                        "secondary" => Some(PaneFocus::Secondary),
+                        _ => None,
+                    };
+                    if let (Some(orientation), Some(focus), Some(kind), Ok(milli)) = (
+                        orientation,
+                        focus,
+                        ProfileKind::parse(profile),
+                        ratio.parse::<i32>(),
+                    ) {
                         let mut layout = SplitLayout::new(orientation);
-                        if let Ok(milli) = ratio.parse::<i32>() {
-                            layout.ratio = (milli as f32 / 1000.0)
-                                .clamp(crate::panes::MIN_RATIO, crate::panes::MAX_RATIO);
-                        }
-                        layout.focus = if *focus == "primary" {
-                            PaneFocus::Primary
-                        } else {
-                            PaneFocus::Secondary
-                        };
+                        layout.ratio = (milli as f32 / 1000.0)
+                            .clamp(crate::panes::MIN_RATIO, crate::panes::MAX_RATIO);
+                        layout.focus = focus;
                         state.split = Some(SplitState {
                             layout,
                             secondary: TabState {
                                 profile: kind,
-                                cwd: PathBuf::from(unescape(cwd)),
-                                title: String::new(),
+                                cwd: parse_cwd(cwd),
+                                title: sanitize_title(&unescape(title)),
                             },
                         });
+                        seen_split = true;
                     }
                 }
                 _ => {} // unknown/malformed line: skip, keep the rest
@@ -227,25 +412,28 @@ impl SessionState {
 /// `CRABBY_TERMINAL_SESSION=<path>` over this, and
 /// `CRABBY_TERMINAL_SESSION=off` disables persistence entirely.
 pub fn default_session_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("crabby-terminal/session.txt"));
-        }
+    // Only absolute config roots are honoured: a relative
+    // XDG_CONFIG_HOME is invalid per spec, and an empty HOME /
+    // APPDATA used to produce a session path relative to
+    // wherever the terminal happened to be launched from.
+    fn absolute(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+        value.map(PathBuf::from).filter(|p| p.is_absolute())
+    }
+    if let Some(xdg) = absolute(std::env::var_os("XDG_CONFIG_HOME")) {
+        return Some(xdg.join("crabby-terminal/session.txt"));
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("CrabbyTerminal/session.txt"))
+        absolute(std::env::var_os("APPDATA")).map(|d| d.join("CrabbyTerminal/session.txt"))
     }
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|h| {
-            PathBuf::from(h).join("Library/Application Support/CrabbyTerminal/session.txt")
-        })
+        absolute(std::env::var_os("HOME"))
+            .map(|h| h.join("Library/Application Support/CrabbyTerminal/session.txt"))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".config/crabby-terminal/session.txt"))
+        absolute(std::env::var_os("HOME")).map(|h| h.join(".config/crabby-terminal/session.txt"))
     }
 }
 
@@ -287,6 +475,145 @@ fn unescape(s: &str) -> String {
             }
         } else {
             out.push(c);
+        }
+    }
+    out
+}
+
+/// Titles are untrusted OSC output. Control characters (ESC
+/// above all) must not persist into a restored tab label, so
+/// they become spaces on both save and load; tab is kept, as
+/// labels render it harmlessly. Capped at [`MAX_TITLE_CHARS`].
+fn sanitize_title(title: &str) -> String {
+    title
+        .chars()
+        .map(|c| {
+            if c != '\t' && (c.is_control() || ('\u{7f}'..='\u{9f}').contains(&c)) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(MAX_TITLE_CHARS)
+        .collect()
+}
+
+/// Escape a cwd for the tab-separated format. A cwd longer
+/// than [`MAX_CWD_BYTES`] is written empty (restore repairs it
+/// to the fallback directory) rather than truncated into a
+/// different, possibly existing, directory. On Unix a
+/// non-UTF-8 cwd byte-escapes as `\xNN` instead of being
+/// lossy-mangled into a directory that does not exist.
+fn escape_cwd(cwd: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = cwd.as_os_str().as_bytes();
+        if bytes.len() > MAX_CWD_BYTES {
+            return String::new();
+        }
+        if let Some(s) = cwd.to_str() {
+            return escape(s);
+        }
+        let mut out = String::new();
+        for &b in bytes {
+            match b {
+                b'\\' => out.push_str("\\\\"),
+                b'\t' => out.push_str("\\t"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                0x20..=0x7e => out.push(b as char),
+                _ => out.push_str(&format!("\\x{b:02x}")),
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows paths with unpaired surrogates cannot be
+        // represented in this text format; lossy conversion is
+        // the documented limit there.
+        let s = cwd.to_string_lossy();
+        if s.len() > MAX_CWD_BYTES {
+            String::new()
+        } else {
+            escape(&s)
+        }
+    }
+}
+
+/// Inverse of [`escape_cwd`]. An over-cap field becomes the
+/// empty path (repaired to the fallback on restore), never a
+/// truncated directory.
+fn parse_cwd(field: &str) -> PathBuf {
+    let bytes = unescape_bytes(field);
+    if bytes.len() > MAX_CWD_BYTES {
+        return PathBuf::new();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// Byte-level inverse of the field escaping, including the
+/// `\xNN` form [`escape_cwd`] emits for non-UTF-8 Unix paths.
+/// A literal backslash-x in a real path was written `\\x`, so
+/// the two never collide. Unknown escapes keep both bytes,
+/// matching `unescape`.
+fn unescape_bytes(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'x' if i + 3 < bytes.len() => {
+                    let hex = |b: u8| -> Option<u8> {
+                        match b {
+                            b'0'..=b'9' => Some(b - b'0'),
+                            b'a'..=b'f' => Some(b - b'a' + 10),
+                            b'A'..=b'F' => Some(b - b'A' + 10),
+                            _ => None,
+                        }
+                    };
+                    if let (Some(hi), Some(lo)) = (hex(bytes[i + 2]), hex(bytes[i + 3])) {
+                        out.push(hi * 16 + lo);
+                        i += 4;
+                    } else {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+                _ => {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
     }
     out
@@ -352,7 +679,7 @@ mod tests {
         text.push_str("garbage line\ntab\tunknown-profile\t/x\t\n");
         let back = SessionState::parse(&text).unwrap();
         assert_eq!(back.tabs.len(), 2);
-        assert_eq!(back.tabs[0].title, "weird\t title\nline");
+        assert_eq!(back.tabs[0].title, "weird\t title line");
     }
 
     #[test]
@@ -400,6 +727,149 @@ mod tests {
         // Serializing an out-of-range in-memory size clamps too.
         state.font_size = 99.0;
         assert!(state.serialize().contains("font-size 28\n"));
+    }
+
+    #[test]
+    fn caps_and_title_sanitizing() {
+        // Tab flood: parse and serialize both stop at MAX_TABS
+        // (restore respawns a shell per tab).
+        let mut text = String::from("crabby-terminal-session 1\nactive 999\n");
+        for _ in 0..(MAX_TABS + 50) {
+            text.push_str("tab\tbash\t/tmp\t\n");
+        }
+        let back = SessionState::parse(&text).unwrap();
+        assert_eq!(back.tabs.len(), MAX_TABS);
+        assert_eq!(back.active, MAX_TABS - 1);
+        let mut state = sample();
+        state.tabs = (0..MAX_TABS + 10)
+            .map(|_| TabState {
+                profile: ProfileKind::Bash,
+                cwd: PathBuf::from("/tmp"),
+                title: String::new(),
+            })
+            .collect();
+        state.active = usize::MAX;
+        let back = SessionState::parse(&state.serialize()).unwrap();
+        assert_eq!(back.tabs.len(), MAX_TABS);
+        assert_eq!(back.active, MAX_TABS - 1);
+        // Hostile OSC title: ESC/control stripped, length capped,
+        // on both serialize and parse.
+        state.tabs.truncate(1);
+        state.active = 0;
+        state.split = None;
+        state.tabs[0].title = format!("\u{1b}]0;pwned\u{7}{}", "x".repeat(400));
+        let back = SessionState::parse(&state.serialize()).unwrap();
+        assert!(!back.tabs[0].title.contains('\u{1b}'));
+        assert_eq!(back.tabs[0].title.chars().count(), MAX_TITLE_CHARS);
+        let crafted = "crabby-terminal-session 1\ntab\tbash\t/tmp\t\u{1b}[31mred\n";
+        let back = SessionState::parse(crafted).unwrap();
+        assert_eq!(back.tabs[0].title, " [31mred");
+        // Over-cap cwd becomes empty (repaired later), never a
+        // truncated different directory.
+        state.tabs[0].cwd = PathBuf::from(format!("/{}", "a".repeat(MAX_CWD_BYTES)));
+        let back = SessionState::parse(&state.serialize()).unwrap();
+        assert_eq!(back.tabs[0].cwd, PathBuf::new());
+        // Whole-file cap.
+        let huge = format!(
+            "crabby-terminal-session 1\n{}",
+            "x".repeat(MAX_SESSION_BYTES)
+        );
+        assert!(SessionState::parse(&huge).is_err());
+    }
+
+    #[test]
+    fn singletons_first_wins_and_malformed_skipped() {
+        let text = "\u{feff}crabby-terminal-session 1\n\
+                    active 1 junk\nactive 1\nactive 0\n\
+                    font-size 20 junk\nfont-size 20\nfont-size 10\n\
+                    tab\tbash\t/tmp\t\ntab\tbash\t/tmp\t\n\
+                    split\tright\t500\tbogus\tbash\t/tmp\n\
+                    split\tright\tNaN\tprimary\tbash\t/tmp\n\
+                    split\tdown\t350\tprimary\tbash\t/tmp\tsecond title\n\
+                    split\tright\t500\tsecondary\tbash\t/\n";
+        let back = SessionState::parse(text).unwrap();
+        assert_eq!(back.active, 1);
+        assert_eq!(back.font_size, 20.0);
+        let split = back.split.unwrap();
+        assert_eq!(split.layout.orientation, SplitOrientation::Stacked);
+        assert_eq!(split.secondary.title, "second title");
+        // Overflowing active saturates, then clamps.
+        let text = "crabby-terminal-session 1\nactive 99999999999999999999999\ntab\tbash\t/tmp\t\n";
+        assert_eq!(SessionState::parse(text).unwrap().active, 0);
+        // Version 0 is not "newer".
+        let err =
+            SessionState::parse("crabby-terminal-session 0\ntab\tbash\t/tmp\t\n").unwrap_err();
+        assert!(err.contains("version 0"), "{err}");
+        // Split title round-trips; empty title keeps the legacy
+        // six-field line older builds can read.
+        let mut state = sample();
+        state.split.as_mut().unwrap().secondary.title = "pane two".to_string();
+        let back = SessionState::parse(&state.serialize()).unwrap();
+        assert_eq!(back.split.unwrap().secondary.title, "pane two");
+        state.split.as_mut().unwrap().secondary.title = String::new();
+        let text = state.serialize();
+        let split_line = text.lines().find(|l| l.starts_with("split\t")).unwrap();
+        assert_eq!(split_line.split('\t').count(), 6);
+        // Non-finite ratio serializes as an even split.
+        state.split.as_mut().unwrap().layout.ratio = f32::NAN;
+        let back = SessionState::parse(&state.serialize()).unwrap();
+        assert!((back.split.unwrap().layout.ratio - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn save_load_atomic_and_refusals() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-terminal-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested/session.txt");
+        let state = sample();
+        state.save_to(&path).unwrap();
+        let back = SessionState::load_from(&path).unwrap();
+        assert_eq!(back.tabs.len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // No temp file left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        // Empty tab set refuses and leaves the file untouched.
+        let before = std::fs::read_to_string(&path).unwrap();
+        let empty = SessionState::new(Vec::new(), 0);
+        assert!(empty.save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // Invalid UTF-8 and oversized files are distinct errors.
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        let err = SessionState::load_from(&path).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+        std::fs::write(&path, vec![b'x'; MAX_SESSION_BYTES + 1]).unwrap();
+        let err = SessionState::load_from(&path).unwrap_err();
+        assert!(err.contains("larger"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_cwd_round_trips() {
+        use std::os::unix::ffi::OsStringExt;
+        let cwd = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/bad-\xff-dir\\x41".to_vec(),
+        ));
+        let mut state = sample();
+        state.tabs.truncate(1);
+        state.active = 0;
+        state.split = None;
+        state.tabs[0].cwd = cwd.clone();
+        let back = SessionState::parse(&state.serialize()).unwrap();
+        assert_eq!(back.tabs[0].cwd, cwd);
     }
 
     #[test]

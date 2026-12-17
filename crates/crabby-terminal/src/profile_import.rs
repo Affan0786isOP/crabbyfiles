@@ -1,6 +1,12 @@
 //! Import profiles from other terminals' config files:
 //! Windows Terminal `settings.json` (JSONC: comments + trailing
-//! commas), Alacritty `alacritty.toml`, and kitty `kitty.conf`.
+//! commas), VS Code `settings.json`
+//! (`terminal.integrated.profiles.*`), Alacritty `alacritty.toml`,
+//! and kitty `kitty.conf`. [`import_any`] detects the format from
+//! the file name and content instead of guessing from the
+//! extension alone, and every report is normalised/validated
+//! (trimmed names, no empty/control-character commands, empty
+//! cwd dropped, duplicate names renamed with a note).
 //!
 //! Pure text-in / profiles-out, no dependencies: a small JSON
 //! parser (objects/arrays/strings/numbers/bools/null — enough for
@@ -41,10 +47,23 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
+    let mut in_single = false;
     let mut chars = cmd.chars().peekable();
     let mut has_token = false;
     while let Some(c) = chars.next() {
         match c {
+            c if in_single => {
+                if c == '\'' {
+                    in_single = false;
+                } else {
+                    cur.push(c);
+                }
+                has_token = true;
+            }
+            '\'' if !in_quotes => {
+                in_single = true;
+                has_token = true;
+            }
             '\\' if chars.peek() == Some(&'"') => {
                 cur.push('"');
                 chars.next();
@@ -379,6 +398,11 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
         return report;
     };
     let profiles = root.get("profiles");
+    let default_cmdline = profiles
+        .and_then(|p| p.get("defaults"))
+        .and_then(|d| d.get("commandline"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let default_cwd = profiles
         .and_then(|p| p.get("defaults"))
         .and_then(|d| d.get("startingDirectory"))
@@ -406,7 +430,15 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
             report.skipped.push(format!("{name}: hidden profile"));
             continue;
         }
-        let Some(cmdline) = entry.get("commandline").and_then(|v| v.as_str()) else {
+        let mut cmdline_owned = String::new();
+        let Some(cmdline) = entry
+            .get("commandline")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                cmdline_owned = default_cmdline.clone()?;
+                Some(cmdline_owned.as_str())
+            })
+        else {
             report
                 .skipped
                 .push(format!("{name}: no commandline (generated/WSL profile)"));
@@ -425,7 +457,7 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
         if let (Some(guid), Some(entry_guid)) =
             (&default_guid, entry.get("guid").and_then(|v| v.as_str()))
         {
-            if guid == entry_guid {
+            if guid.eq_ignore_ascii_case(entry_guid) {
                 report.default_profile = Some(name.clone());
             }
         }
@@ -436,7 +468,7 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
             source: "windows-terminal",
         });
     }
-    report
+    validate_report(report)
 }
 
 // ------------------------------------------------------------------
@@ -454,8 +486,23 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
     let mut program: Option<String> = None;
     let mut args: Vec<String> = Vec::new();
     let mut cwd: Option<String> = None;
-    for raw in toml.lines() {
-        let line = raw.trim();
+    let mut lines = toml.lines().peekable();
+    while let Some(raw) = lines.next() {
+        // Join a multi-line array value (`args = [` ... `]`).
+        let mut owned;
+        let mut line = raw.trim();
+        if line.contains('[') && !line.contains(']') && line.contains('=') {
+            owned = line.to_string();
+            for next in lines.by_ref() {
+                owned.push(' ');
+                owned.push_str(next.trim());
+                if next.contains(']') {
+                    break;
+                }
+            }
+            line = &owned;
+        }
+        let line = line;
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -468,12 +515,14 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
         };
         let (key, value) = (key.trim(), value.trim());
         match (section.as_str(), key) {
-            ("shell", "program") => program = toml_string(value),
-            ("shell", "args") => args = toml_string_array(value),
+            ("shell", "program") | ("terminal.shell", "program") => program = toml_string(value),
+            ("shell", "args") | ("terminal.shell", "args") => args = toml_string_array(value),
+            ("", "shell.program") | ("", "terminal.shell.program") => program = toml_string(value),
+            ("", "shell.args") | ("", "terminal.shell.args") => args = toml_string_array(value),
             ("", "working_directory") | ("general", "working_directory") => {
                 cwd = toml_string(value)
             }
-            ("", "shell") => {
+            ("", "shell") | ("", "terminal.shell") | ("terminal", "shell") => {
                 // Inline table: shell = { program = "pwsh", args = ["-l"] }
                 if let Some(p) = inline_value(value, "program") {
                     program = toml_string(&p);
@@ -500,19 +549,37 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
             .skipped
             .push("alacritty: no [shell] program configured (login shell)".to_string()),
     }
-    report
+    validate_report(report)
 }
 
 fn toml_string(value: &str) -> Option<String> {
     let v = value.trim().trim_end_matches(',');
-    if v.len() >= 2
-        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
-    {
-        let inner = &v[1..v.len() - 1];
-        Some(inner.replace("\\\"", "\"").replace("\\\\", "\\"))
-    } else {
-        None
+    let quote = v.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
     }
+    // First quoted string wins; a trailing `# comment` is ignored.
+    let mut inner = String::new();
+    let mut chars = v[1..].chars();
+    while let Some(c) = chars.next() {
+        if quote == '"' && c == '\\' {
+            match chars.next()? {
+                '"' => inner.push('"'),
+                '\\' => inner.push('\\'),
+                'n' => inner.push('\n'),
+                't' => inner.push('\t'),
+                other => {
+                    inner.push('\\');
+                    inner.push(other);
+                }
+            }
+        } else if c == quote {
+            return Some(inner);
+        } else {
+            inner.push(c);
+        }
+    }
+    None
 }
 
 fn toml_string_array(value: &str) -> Vec<String> {
@@ -587,6 +654,10 @@ pub fn import_kitty(conf: &str) -> ImportReport {
         };
         if key == "shell" {
             shell = Some(value.trim().to_string());
+        } else if key == "include" {
+            report
+                .skipped
+                .push(format!("kitty: include {} not followed", value.trim()));
         }
     }
     match shell {
@@ -607,7 +678,223 @@ pub fn import_kitty(conf: &str) -> ImportReport {
             .skipped
             .push("kitty: shell is default (.) or unset".to_string()),
     }
+    validate_report(report)
+}
+
+// ------------------------------------------------------------------
+// VS Code settings.json, format detection, validation, merging
+// ------------------------------------------------------------------
+
+/// Import VS Code `terminal.integrated.profiles.{windows,linux,osx}`
+/// from a `settings.json` (JSONC). A profile is
+/// `{ "path": "...", "args": [...], "cwd": "..." }`; `path` may be
+/// an array of candidate paths (first wins, matching VS Code's
+/// fallback order). Profiles declared only by `source` (e.g.
+/// `"source": "PowerShell"`) have no concrete command and are
+/// reported skipped. `terminal.integrated.defaultProfile.*` names
+/// the default.
+pub fn import_vscode(settings_json: &str) -> ImportReport {
+    let mut report = ImportReport::default();
+    let Some(root) = parse_json(settings_json) else {
+        report
+            .skipped
+            .push("settings.json did not parse".to_string());
+        return report;
+    };
+    for os in ["windows", "linux", "osx"] {
+        if let Some(d) = root
+            .get(&format!("terminal.integrated.defaultProfile.{os}"))
+            .and_then(|v| v.as_str())
+        {
+            report.default_profile = Some(d.to_string());
+        }
+        let Some(Json::Obj(entries)) = root.get(&format!("terminal.integrated.profiles.{os}"))
+        else {
+            continue;
+        };
+        for (name, entry) in entries {
+            if entry.as_bool() == Some(false) || entry == &Json::Null {
+                report
+                    .skipped
+                    .push(format!("{name}: profile disabled/removed"));
+                continue;
+            }
+            let path = match entry.get("path") {
+                Some(Json::Str(p)) => Some(p.clone()),
+                Some(Json::Arr(candidates)) => candidates
+                    .iter()
+                    .find_map(|c| c.as_str().map(|s| s.to_string())),
+                _ => None,
+            };
+            let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
+                let why = match entry.get("source").and_then(|v| v.as_str()) {
+                    Some(src) => format!("{name}: source-only profile ({src}), no path"),
+                    None => format!("{name}: no path"),
+                };
+                report.skipped.push(why);
+                continue;
+            };
+            let mut command = vec![path];
+            if let Some(args) = entry.get("args").and_then(|v| v.as_arr()) {
+                command.extend(
+                    args.iter()
+                        .filter_map(|a| a.as_str().map(|s| s.to_string())),
+                );
+            }
+            report.profiles.push(ImportedProfile {
+                name: name.clone(),
+                command,
+                cwd: entry
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                source: "vscode",
+            });
+        }
+    }
+    if report.profiles.is_empty() && report.skipped.is_empty() {
+        report
+            .skipped
+            .push("vscode: no terminal.integrated.profiles.* entries".to_string());
+    }
+    validate_report(report)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileFormat {
+    WindowsTerminal,
+    VsCode,
+    Alacritty,
+    Kitty,
+}
+
+/// Detect the config format from the file name and, for the two
+/// `settings.json` flavours, the content keys. `None` when nothing
+/// recognisable is present — callers must say so rather than
+/// guessing (the CLI used to treat every unknown file as kitty).
+pub fn detect_format(path_hint: &str, content: &str) -> Option<ProfileFormat> {
+    let lower = path_hint.to_ascii_lowercase();
+    let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    if name.contains("alacritty") || lower.ends_with(".toml") {
+        return Some(ProfileFormat::Alacritty);
+    }
+    if name.contains("kitty") || lower.ends_with(".conf") {
+        return Some(ProfileFormat::Kitty);
+    }
+    if lower.ends_with(".json") || content.trim_start().starts_with('{') {
+        if content.contains("terminal.integrated.profiles")
+            || content.contains("terminal.integrated.defaultProfile")
+        {
+            return Some(ProfileFormat::VsCode);
+        }
+        if content.contains("\"profiles\"") || content.contains("defaultProfile") {
+            return Some(ProfileFormat::WindowsTerminal);
+        }
+        // A bare settings.json with neither key set: still JSON,
+        // let the Windows Terminal importer report it honestly.
+        if lower.ends_with(".json") {
+            return Some(ProfileFormat::WindowsTerminal);
+        }
+        return None;
+    }
+    if content.contains("[shell]") || content.contains("[terminal.shell]") {
+        return Some(ProfileFormat::Alacritty);
+    }
+    if content
+        .lines()
+        .any(|l| l.trim_start().starts_with("shell "))
+    {
+        return Some(ProfileFormat::Kitty);
+    }
+    None
+}
+
+/// Import from any supported config, detecting the format.
+/// Unrecognised input yields an empty report whose `skipped`
+/// explains that, instead of a wrong-format parse.
+pub fn import_any(path_hint: &str, content: &str) -> ImportReport {
+    match detect_format(path_hint, content) {
+        Some(ProfileFormat::WindowsTerminal) => import_windows_terminal(content),
+        Some(ProfileFormat::VsCode) => import_vscode(content),
+        Some(ProfileFormat::Alacritty) => import_alacritty(content),
+        Some(ProfileFormat::Kitty) => import_kitty(content),
+        None => ImportReport {
+            profiles: Vec::new(),
+            skipped: vec![format!(
+                "{path_hint}: unrecognised profile config format (expected Windows Terminal/VS Code settings.json, alacritty.toml or kitty.conf)"
+            )],
+            default_profile: None,
+        },
+    }
+}
+
+/// Normalise and validate a report: trim names, drop empty
+/// command tokens and empty cwd, reject entries with control
+/// characters (including NUL — they can never be spawned safely)
+/// or no command, and rename duplicate names (case-insensitive)
+/// with a `skipped` note so importing several files never
+/// silently shadows a profile.
+pub fn validate_report(mut report: ImportReport) -> ImportReport {
+    let mut seen: Vec<String> = Vec::new();
+    let mut kept = Vec::new();
+    for mut p in report.profiles {
+        p.name = p.name.trim().to_string();
+        p.command.retain(|t| !t.trim().is_empty());
+        if let Some(cwd) = &p.cwd {
+            if cwd.trim().is_empty() {
+                p.cwd = None;
+            }
+        }
+        let has_control = p.name.chars().any(|c| c.is_control())
+            || p.command.iter().any(|t| t.chars().any(|c| c.is_control()))
+            || p.cwd
+                .as_deref()
+                .is_some_and(|c| c.chars().any(|ch| ch.is_control()));
+        if p.name.is_empty() || p.command.is_empty() || has_control {
+            report.skipped.push(format!(
+                "{}: invalid profile (empty name/command or control characters)",
+                if p.name.is_empty() {
+                    "(unnamed)"
+                } else {
+                    &p.name
+                }
+            ));
+            continue;
+        }
+        if seen.iter().any(|n| n.eq_ignore_ascii_case(&p.name)) {
+            let base = p.name.clone();
+            let mut n = 2;
+            while seen
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&format!("{base} ({n})")))
+            {
+                n += 1;
+            }
+            p.name = format!("{base} ({n})");
+            report
+                .skipped
+                .push(format!("{base}: duplicate name renamed to {}", p.name));
+        }
+        seen.push(p.name.clone());
+        kept.push(p);
+    }
+    report.profiles = kept;
     report
+}
+
+/// Merge reports from several files, re-validating so duplicate
+/// names across files are renamed, and keeping the first
+/// declared default profile.
+pub fn merge_reports(reports: Vec<ImportReport>) -> ImportReport {
+    let mut merged = ImportReport::default();
+    for r in reports {
+        merged.profiles.extend(r.profiles);
+        merged.skipped.extend(r.skipped);
+        if merged.default_profile.is_none() {
+            merged.default_profile = r.default_profile;
+        }
+    }
+    validate_report(merged)
 }
 
 #[cfg(test)]
@@ -685,5 +972,98 @@ mod tests {
         let kitty = import_kitty("# comment\nfont_size 12\nshell /bin/zsh -l\n");
         assert_eq!(kitty.profiles[0].command, vec!["/bin/zsh", "-l"]);
         assert!(import_kitty("shell .\n").profiles.is_empty());
+    }
+    #[test]
+    fn vscode_profiles_and_detection() {
+        let settings = r#"{
+            // VS Code
+            "terminal.integrated.defaultProfile.linux": "zsh",
+            "terminal.integrated.profiles.linux": {
+                "zsh": { "path": "/bin/zsh", "args": ["-l"], "cwd": "/home/r" },
+                "fallback": { "path": ["/opt/fish", "/bin/fish"] },
+                "PowerShell": { "source": "PowerShell" },
+                "gone": null,
+            },
+            "terminal.integrated.profiles.windows": {
+                "Git Bash": { "path": "C:\\Program Files\\Git\\bin\\bash.exe" }
+            }
+        }"#;
+        let report = import_any("settings.json", settings);
+        assert_eq!(report.default_profile.as_deref(), Some("zsh"));
+        assert_eq!(report.profiles.len(), 3);
+        // windows entries are read first, then linux, then osx
+        assert_eq!(report.profiles[0].name, "Git Bash");
+        assert_eq!(report.profiles[1].command, vec!["/bin/zsh", "-l"]);
+        assert_eq!(report.profiles[1].cwd.as_deref(), Some("/home/r"));
+        assert_eq!(report.profiles[2].command, vec!["/opt/fish"]);
+        assert!(report.skipped.iter().any(|s| s.contains("source-only")));
+        assert!(report.skipped.iter().any(|s| s.contains("disabled")));
+        assert_eq!(detect_format("x.toml", ""), Some(ProfileFormat::Alacritty));
+        assert_eq!(detect_format("kitty.conf", ""), Some(ProfileFormat::Kitty));
+        assert_eq!(detect_format("notes.txt", "hello"), None);
+        let unknown = import_any("notes.txt", "hello");
+        assert!(unknown.profiles.is_empty());
+        assert!(unknown.skipped[0].contains("unrecognised"));
+    }
+
+    #[test]
+    fn validation_dedupes_and_rejects_control_chars() {
+        let report = merge_reports(vec![
+            import_kitty("shell /bin/bash\n"),
+            import_alacritty(
+                "[terminal.shell]\nprogram = \"pwsh\" # comment\nargs = [\n  \"-NoLogo\",\n]\n",
+            ),
+            ImportReport {
+                profiles: vec![
+                    ImportedProfile {
+                        name: "kitty shell".into(),
+                        command: vec!["/bin/zsh".into()],
+                        cwd: Some("  ".into()),
+                        source: "kitty",
+                    },
+                    ImportedProfile {
+                        name: "bad".into(),
+                        command: vec!["evil\u{0}cmd".into()],
+                        cwd: None,
+                        source: "kitty",
+                    },
+                ],
+                skipped: vec![],
+                default_profile: None,
+            },
+        ]);
+        let names: Vec<&str> = report.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["kitty shell", "Alacritty shell", "kitty shell (2)"]
+        );
+        assert_eq!(report.profiles[1].command, vec!["pwsh", "-NoLogo"]);
+        assert_eq!(report.profiles[2].cwd, None);
+        assert!(report.skipped.iter().any(|s| s.contains("renamed")));
+        assert!(report.skipped.iter().any(|s| s.contains("invalid profile")));
+    }
+
+    #[test]
+    fn wt_defaults_commandline_and_single_quotes() {
+        let settings = r#"{
+            "defaultProfile": "{ABC}",
+            "profiles": {
+                "defaults": { "commandline": "pwsh.exe -NoLogo" },
+                "list": [
+                    { "name": "Inherited", "guid": "{abc}" },
+                    { "name": "Inherited", "commandline": "cmd.exe" }
+                ]
+            }
+        }"#;
+        let report = import_windows_terminal(settings);
+        assert_eq!(report.profiles[0].command, vec!["pwsh.exe", "-NoLogo"]);
+        assert_eq!(report.default_profile.as_deref(), Some("Inherited"));
+        assert_eq!(report.profiles[1].name, "Inherited (2)");
+        assert_eq!(
+            split_command_line("bash -c 'echo hi there'"),
+            vec!["bash", "-c", "echo hi there"]
+        );
+        let kitty = import_kitty("include other.conf\nshell /bin/zsh\n");
+        assert!(kitty.skipped.iter().any(|s| s.contains("not followed")));
     }
 }
