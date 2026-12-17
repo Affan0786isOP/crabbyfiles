@@ -60,6 +60,11 @@ caret with the converting clause highlighted and a
 candidate popup where the backend supplies one; the IME
 commit inserts, Esc cancels the composition only, and
 unconverted preedit is never saved into a text object.
+Pasted text is normalised (CRLF/CR/Unicode line separators
+become one line break, tabs become four spaces, bidi/format
+controls are dropped), and Backspace deletes a whole
+grapheme cluster (combining marks, flags, ZWJ emoji,
+keycaps, Indic conjuncts) rather than half of one.
 The font button opens a picker
 over the system family catalog (search, arrow keys, live
 preview rasterized in the chosen face, Use font to apply).
