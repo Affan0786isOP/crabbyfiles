@@ -300,6 +300,12 @@ pub struct Store {
     /// for missed-alarm detection. 0 in legacy files.
     pub last_seen_unix: i64,
     pub prefs: ClockPrefs,
+    /// Whether the loaded store actually carried a prefs
+    /// record (false for legacy/fresh stores, whose prefs are
+    /// defaults). Lets the caller tell a persisted hour-format
+    /// choice from the default. Not serialised: the writer
+    /// always emits a prefs record.
+    pub prefs_present: bool,
     /// Pinned world-clock cities, by name, in pin order.
     pub pinned_cities: Vec<String>,
     pub stopwatch: Option<Stopwatch>,
@@ -486,12 +492,21 @@ pub fn serialize_store(
     )
 }
 
+/// Parse a store with UTC day boundaries (see
+/// [`deserialize_store_at`]).
+pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
+    deserialize_store_at(text, now_ms, 0)
+}
+
 /// Parse a v4/v3/v2 store, or a legacy v1 alarms file (the rest
 /// comes back as defaults). `now_ms` decides whether a running
 /// timer or focus phase already expired while the app was
-/// closed. Unknown or malformed records are errors naming the
-/// line, never guesses.
-pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
+/// closed; `offset_min` is the caller's local UTC offset, so a
+/// focus phase that finished while closed is credited to the
+/// local day it ended on, matching the live poll's local-day
+/// rollover. Unknown or malformed records are errors naming
+/// the line, never guesses.
+pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<Store, String> {
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "clock store text is {} bytes; the limit is {MAX_STORE_BYTES}",
@@ -596,15 +611,16 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                     .ok()
                     .filter(|v| *v <= total)
                     .ok_or_else(|| parse("timer cycles done"))?;
-                // A finished timer has done all its cycles; a
-                // live one has not. Anything else was not
-                // written by the v5 writer. (A running timer
-                // whose end passed while closed restores
-                // Finished with cycles_done < total: that is
-                // the honest "expired while closed" state, so
-                // only the stored state is checked here.)
+                // A live timer has cycles left; a finished one
+                // may have done all of them (ran to completion)
+                // or fewer (a repeating timer whose end passed
+                // while the app was closed restores Finished
+                // with cycles left — the honest "expired while
+                // closed" state the writer then saves back, so
+                // the loader must accept it or the next save
+                // would make the whole store unloadable).
                 let cycles_consistent = match state {
-                    TimerState::Finished => done == total,
+                    TimerState::Finished => done <= total,
                     _ => done < total,
                 };
                 if !cycles_consistent {
@@ -652,6 +668,7 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             }
             seen_prefs = true;
             store.prefs = parse_prefs(rest, version).ok_or_else(|| parse("prefs record"))?;
+            store.prefs_present = true;
         } else if let Some(rest) = line.strip_prefix("pin ") {
             if version < 3 {
                 return Err(parse("pin record"));
@@ -798,27 +815,11 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             f.completed_in_set = completed_in_set as u32;
             f.completed_total = completed_total as u32;
             f.focused_ms_total = focused_ms_total;
-            if parts.len() >= 11 {
-                let remaining = num(9, "focus remaining")?;
-                let ends = num(10, "focus end")?;
-                let phase_ms = f.phase_duration_ms();
-                let consistent = match state {
-                    TimerState::Running => ends >= 0 && remaining <= phase_ms,
-                    TimerState::Paused => ends == -1 && remaining <= phase_ms,
-                    TimerState::Idle => ends == -1 && remaining == phase_ms,
-                    TimerState::Finished => ends == -1 && remaining == 0,
-                };
-                if !(0..=7 * 24 * 60 * 60 * 1000).contains(&remaining)
-                    || !(-1..=MAX_UNIX_MS).contains(&ends)
-                    || !consistent
-                {
-                    return Err(parse("focus remaining/end"));
-                }
-                store.focus_finished_while_closed =
-                    f.restore_state(state, remaining, (ends >= 0).then_some(ends), now_ms);
-            } else {
-                f.restore_state(TimerState::Idle, 0, None, now_ms);
-            }
+            // Daily totals are assigned BEFORE restoring the run
+            // state: a phase that finished while closed advances
+            // on restore, and that advance must add to (or roll
+            // over) the stored daily totals, not be overwritten
+            // by them afterwards.
             if parts.len() == 14 {
                 let completed_today = num(11, "focus completed today")?;
                 let focused_ms_today = num(12, "focus focused today")?;
@@ -837,6 +838,38 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 f.completed_today = completed_today as u32;
                 f.focused_ms_today = focused_ms_today;
                 f.today_stamp = today_stamp;
+            }
+            if parts.len() >= 11 {
+                let remaining = num(9, "focus remaining")?;
+                let ends = num(10, "focus end")?;
+                let phase_ms = f.phase_duration_ms();
+                let consistent = match state {
+                    TimerState::Running => ends >= 0 && remaining <= phase_ms,
+                    TimerState::Paused => ends == -1 && remaining <= phase_ms,
+                    TimerState::Idle => ends == -1 && remaining == phase_ms,
+                    TimerState::Finished => ends == -1 && remaining == 0,
+                };
+                if !(0..=7 * 24 * 60 * 60 * 1000).contains(&remaining)
+                    || !(-1..=MAX_UNIX_MS).contains(&ends)
+                    || !consistent
+                {
+                    return Err(parse("focus remaining/end"));
+                }
+                // Credit a phase that ended while closed to the
+                // local day it ended on (the caller's offset),
+                // not the UTC day or the reopening day.
+                let finished_ms = if ends >= 0 { ends } else { now_ms };
+                let finished_local_day =
+                    (finished_ms + offset_min as i64 * 60_000).div_euclid(86_400_000);
+                store.focus_finished_while_closed = f.restore_state_on_day(
+                    state,
+                    remaining,
+                    (ends >= 0).then_some(ends),
+                    now_ms,
+                    finished_local_day,
+                );
+            } else {
+                f.restore_state(TimerState::Idle, 0, None, now_ms);
             }
             store.focus = Some(f);
         } else {
@@ -1203,12 +1236,18 @@ pub fn save_store(
 /// error returned, so callers can tell "no store yet" (both
 /// missing) from "store exists but is unreadable".
 pub fn load_store(path: &Path, now_ms: i64) -> Result<Store, String> {
-    match load_one_store(path, now_ms) {
+    load_store_at(path, now_ms, 0)
+}
+
+/// [`load_store`] with the caller's local UTC offset, for
+/// focus daily-totals attribution on restore.
+pub fn load_store_at(path: &Path, now_ms: i64, offset_min: i32) -> Result<Store, String> {
+    match load_one_store(path, now_ms, offset_min) {
         Ok(store) => Ok(store),
         // A newer-format primary is never "recovered" from the
         // older backup: the next save would overwrite it.
         Err(primary_error) if is_future_error(&primary_error) => Err(primary_error),
-        Err(primary_error) => match load_one_store(&backup_path(path), now_ms) {
+        Err(primary_error) => match load_one_store(&backup_path(path), now_ms, offset_min) {
             Ok(mut store) => {
                 store.recovered_from_backup = true;
                 store.primary_error = Some(primary_error);
@@ -1224,8 +1263,8 @@ pub fn load_store(path: &Path, now_ms: i64) -> Result<Store, String> {
     }
 }
 
-fn load_one_store(path: &Path, now_ms: i64) -> Result<Store, String> {
-    deserialize_store(&read_store_text(path)?, now_ms)
+fn load_one_store(path: &Path, now_ms: i64, offset_min: i32) -> Result<Store, String> {
+    deserialize_store_at(&read_store_text(path)?, now_ms, offset_min)
 }
 
 /// Bounded read of a regular file only. A directory, FIFO or
@@ -1778,7 +1817,7 @@ mod store_tests {
             "crabby-clock-store 5\nprefs hour12=1 sort=0 custom=5 selected=\n",
             "crabby-clock-store 5\ntimer 1 60000 idle 60000 -1 0 0 Tea\n",
             "crabby-clock-store 5\ntimer 1 60000 idle 60000 -1 4 4 Tea\n",
-            "crabby-clock-store 5\ntimer 1 60000 finished 0 -1 4 2 Tea\n",
+            "crabby-clock-store 5\ntimer 1 60000 finished 0 -1 4 5 Tea\n",
             "crabby-clock-store 5\nfocus 25 5 15 4 focus 0 1 1500000 idle 1500000 -1 2 3000000 20000\n",
             "crabby-clock-store 5\nfocus 25 5 15 4 focus 0 1 1500000 idle 1500000 -1 1 1500000 0\n",
         ] {
@@ -1786,5 +1825,73 @@ mod store_tests {
         }
         let err = deserialize_store("crabby-clock-store 6\nseen 1\n", 0).unwrap_err();
         assert!(err.contains("newer crabby-clock"), "{err}");
+    }
+
+    #[test]
+    fn expired_repeating_timer_and_focus_daily_roundtrip() {
+        // Regression (cross-review #220): a repeating timer
+        // expiring while closed restores Finished with
+        // cycles_done < total; saving that state must produce
+        // a store the loader accepts again (it used to refuse
+        // it, bricking primary and backup).
+        let mut timer = CountdownTimer::new(2, "Intervals", 60_000);
+        timer.set_cycles_total(4);
+        timer.start(0);
+        assert!(timer.poll(60_000)); // cycle 1 done, restarted
+        let store = Store {
+            timers: vec![timer],
+            ..Store::default()
+        };
+        let text = serialize_store_full(&store, 60_000);
+        let back = deserialize_store(&text, 180_000).unwrap();
+        assert_eq!(back.timers[0].state, TimerState::Finished);
+        assert_eq!((back.timers[0].cycles_done, back.timers[0].cycles_total), (1, 4));
+        let text2 = serialize_store_full(&back, 180_000);
+        let back2 = deserialize_store(&text2, 180_000).unwrap();
+        assert_eq!(back2.timers[0].state, TimerState::Finished);
+        assert_eq!((back2.timers[0].cycles_done, back2.timers[0].cycles_total), (1, 4));
+
+        // Regression: a focus phase finishing while closed
+        // adds to the stored daily totals (they used to
+        // overwrite the restore advance), credited to the
+        // local day it ended on. Offset UTC-5: the phase ends
+        // 2026-12-16 04:30 UTC = 2026-12-15 23:30 local, and
+        // the app reopens after UTC midnight; the stored
+        // stamp is the local day (days since epoch at UTC-5).
+        let day_ms = 86_400_000i64;
+        let local_day = 20_800i64;
+        // Local midnight starting local_day, in Unix ms.
+        let local_midnight_ms = local_day * day_ms + 5 * 3_600_000;
+        let ends = local_midnight_ms + 23 * 3_600_000 + 30 * 60_000;
+        let reopen = ends + 2 * 3_600_000; // after both UTC and local midnight
+        let mut focus = FocusSession::new(25, 5, 15, 4);
+        focus.completed_total = 3;
+        focus.focused_ms_total = 75 * 60_000;
+        focus.completed_today = 2;
+        focus.focused_ms_today = 50 * 60_000;
+        focus.today_stamp = local_day;
+        focus.start(ends - 25 * 60_000);
+        let store = Store {
+            focus: Some(focus),
+            ..Store::default()
+        };
+        let text = serialize_store_full(&store, ends - 25 * 60_000);
+        let back = deserialize_store_at(&text, reopen, -300).unwrap();
+        assert!(back.focus_finished_while_closed.is_some());
+        let f = back.focus.unwrap();
+        assert_eq!(f.completed_total, 4);
+        assert_eq!(
+            (f.completed_today, f.focused_ms_today, f.today_stamp),
+            (3, 75 * 60_000, local_day)
+        );
+        // And the advanced state round-trips.
+        let text2 = serialize_store_full(
+            &Store {
+                focus: Some(f),
+                ..Store::default()
+            },
+            reopen,
+        );
+        assert!(deserialize_store_at(&text2, reopen, -300).is_ok());
     }
 }

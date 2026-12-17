@@ -1745,6 +1745,23 @@ impl FocusSession {
         ends_at_ms: Option<i64>,
         now_ms: i64,
     ) -> Option<FocusPhase> {
+        // Legacy shape: UTC day of the phase end. Callers that
+        // know the local offset use restore_state_on_day so
+        // daily totals roll at local midnight.
+        let finished_day = ends_at_ms.unwrap_or(now_ms).div_euclid(86_400_000);
+        self.restore_state_on_day(state, remaining_ms, ends_at_ms, now_ms, finished_day)
+    }
+
+    /// [`Self::restore_state`] with the local day number the
+    /// phase finished on, for daily-totals attribution.
+    pub fn restore_state_on_day(
+        &mut self,
+        state: TimerState,
+        remaining_ms: i64,
+        ends_at_ms: Option<i64>,
+        now_ms: i64,
+        finished_local_day: i64,
+    ) -> Option<FocusPhase> {
         match state {
             TimerState::Running => match ends_at_ms {
                 Some(end) if end > now_ms => {
@@ -1759,7 +1776,7 @@ impl FocusSession {
                 }
                 _ => {
                     let finished = self.phase;
-                    self.advance(finished, true, now_ms.div_euclid(86_400_000));
+                    self.advance(finished, true, finished_local_day);
                     Some(finished)
                 }
             },

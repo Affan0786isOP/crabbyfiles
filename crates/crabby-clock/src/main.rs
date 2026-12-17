@@ -41,8 +41,8 @@ use crabby_clock::time::{
     format_time, OffsetSource,
 };
 use crabby_clock::{
-    backup_path, deserialize_store, effective_offset, encode_png_argb, format_sun_minute,
-    load_store, missed_alarms, relative_day_label, save_store_full, serialize_store_full,
+    backup_path, deserialize_store_at, effective_offset, encode_png_argb, format_sun_minute,
+    load_store, load_store_at, missed_alarms, relative_day_label, save_store_full, serialize_store_full,
     sun_times, ClockPrefs, DayPart, Store, SunTimes,
 };
 use foundation::{Color, Point, Rect};
@@ -355,7 +355,7 @@ impl App {
             app.seed_demo(now_ms);
             app.status = "Demo data: frozen clock, seeded stopwatch, timers and alarms.".into();
         } else if let Some(path) = &app.store_path {
-            match load_store(path, now_ms) {
+            match load_store_at(path, now_ms, app.offset_min) {
                 Ok(mut store) => {
                     // Hostile/legacy stores can carry duplicate,
                     // zero or u64::MAX ids: actions find by id,
@@ -3815,7 +3815,7 @@ fn apply_render_state(app: &mut App, state: &str) {
                 },
                 now_ms,
             );
-            if let Ok(store) = deserialize_store(&text, now_ms + 20 * 60_000) {
+            if let Ok(store) = deserialize_store_at(&text, now_ms + 20 * 60_000, app.offset_min) {
                 if let Some(focus) = store.focus {
                     app.focus = focus;
                 }
