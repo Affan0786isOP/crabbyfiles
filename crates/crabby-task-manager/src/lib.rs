@@ -1722,6 +1722,122 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
     }
 }
 
+// ---------- persisted tree-view preferences ----------
+
+/// Tree-view state persisted between runs: whether tree mode
+/// was on, and which subtrees were collapsed. Collapsed
+/// subtrees are keyed by process *name*, not pid: pids are
+/// reused across restarts, so a stored pid could collapse an
+/// unrelated process, while a name at worst collapses every
+/// same-named parent (documented, and consistent: expanding
+/// one same-named parent expands them all). Names whose
+/// process is not currently running are retained, so a
+/// collapsed daemon stays collapsed when it next starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreePrefs {
+    pub tree_mode: bool,
+    pub collapsed_names: std::collections::BTreeSet<String>,
+}
+
+/// Cap so a corrupt or hand-edited file cannot grow state
+/// without bound.
+pub const MAX_COLLAPSED_NAMES: usize = 256;
+
+/// Lenient `key=value` parse: unknown keys, malformed lines
+/// and comments are ignored, never an error, so a hand-edited
+/// or future-version file still loads what it can.
+pub fn parse_tree_prefs(text: &str) -> TreePrefs {
+    let mut prefs = TreePrefs::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match (key.trim(), value.trim()) {
+            ("tree_mode", v) => prefs.tree_mode = matches!(v, "true" | "1" | "yes" | "on"),
+            ("collapsed", name)
+                if !name.is_empty()
+                    && name.chars().count() <= 128
+                    && prefs.collapsed_names.len() < MAX_COLLAPSED_NAMES =>
+            {
+                prefs.collapsed_names.insert(name.to_string());
+            }
+            _ => {}
+        }
+    }
+    prefs
+}
+
+pub fn serialize_tree_prefs(prefs: &TreePrefs) -> String {
+    let mut out = String::from("# Crabby Task Manager tree-view preferences\n");
+    out.push_str(if prefs.tree_mode {
+        "tree_mode=true\n"
+    } else {
+        "tree_mode=false\n"
+    });
+    for name in &prefs.collapsed_names {
+        // Names come from the process table; a newline in one
+        // would corrupt the line format, so skip such names
+        // rather than writing an unparseable file.
+        if !name.contains(['\n', '\r']) {
+            out.push_str(&format!("collapsed={name}\n"));
+        }
+    }
+    out
+}
+
+/// Where tree preferences live: `$CRABBY_TM_PREFS` override
+/// (empty disables persistence), else
+/// `$XDG_CONFIG_HOME/crabby/task-manager.conf`, else
+/// `~/.config/crabby/task-manager.conf`. `None` when no usable
+/// home/config directory is known; persistence is then off
+/// rather than writing into the working directory.
+pub fn tree_prefs_path_from_env(
+    get: impl Fn(&str) -> Option<String>,
+) -> Option<std::path::PathBuf> {
+    if let Some(v) = get("CRABBY_TM_PREFS") {
+        return if v.trim().is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(v))
+        };
+    }
+    let config = get("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            get("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
+    Some(config.join("crabby").join("task-manager.conf"))
+}
+
+/// Load preferences; a missing or unreadable file is simply
+/// the defaults (first run), never an error dialog.
+pub fn load_tree_prefs(path: &std::path::Path) -> TreePrefs {
+    std::fs::read_to_string(path)
+        .map(|text| parse_tree_prefs(&text))
+        .unwrap_or_default()
+}
+
+/// Save preferences, creating the config directory. Errors
+/// are returned for the status line; saving is best-effort
+/// and must never block the toggle that triggered it.
+pub fn save_tree_prefs(path: &std::path::Path, prefs: &TreePrefs) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, serialize_tree_prefs(prefs))
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
 pub const HELP: &str = "\
 Crabby Task Manager — CPU, memory and processes on the Crabby UI engine
 
@@ -1732,7 +1848,8 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_TM_RENDER works too;
                    CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm|
-                   end-confirm|force-kill-confirm|end-tree-confirm renders the armed
+                   end-confirm|force-kill-confirm|end-tree-confirm|force-tree-confirm
+                   renders the armed
                    confirmation state, arming only; =search renders the
                    filtered process table; =sort-memory|no-selection
                    render those process-table states;
@@ -1744,13 +1861,19 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
   --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance, Resource Monitor or Startup\n                   (F6 cycles tabs in the window)
   --help           This text
 
+Tree view (on/off and collapsed subtrees, by process name) is
+remembered in ~/.config/crabby/task-manager.conf
+($XDG_CONFIG_HOME honoured; CRABBY_TM_PREFS=<path> overrides,
+empty disables).
+
 In the window: Tab/Shift+Tab move through controls, arrows move
 within tab/sort/process groups, Enter/Space activates; type to
 search while search is focused, click a column to sort, Up/Down
 selects from search, Delete ends the selected task, Shift+Delete
-ends its whole process tree (children first; PID 1, this app and
-its ancestors are refused), F5 refreshes. Suspend/Resume,
-Priority +/-, End/Force kill and End tree all ask first: click once to arm,
+ends its whole process tree with SIGTERM and Ctrl+Shift+Delete
+force-kills it with SIGKILL (children first; PID 1, this app and
+its ancestors are refused for both), F5 refreshes. Suspend/Resume,
+Priority +/-, End/Force kill and End/Force tree all ask first: click once to arm,
 again on the same button to confirm (Escape disarms).
 CPU % is per-core: 100% is one fully busy core.
 ";
@@ -1996,6 +2119,73 @@ mod tests {
             },
             cpu_pct: cpu,
         }
+    }
+
+    #[test]
+    fn tree_prefs_parse_serialize_and_path() {
+        // Round-trip, including a name containing '='.
+        let prefs = TreePrefs {
+            tree_mode: true,
+            collapsed_names: ["bash".to_string(), "weird=name".to_string()]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(parse_tree_prefs(&serialize_tree_prefs(&prefs)), prefs);
+        // Lenient: comments, junk, unknown keys, bad values
+        // are ignored; what parses still loads.
+        let parsed = parse_tree_prefs(
+            "# hi\ntree_mode=yes\ncollapsed=bash\ncollapsed=\nunknown=x\nno-equals\ncollapsed=bash\n",
+        );
+        assert!(parsed.tree_mode);
+        assert_eq!(parsed.collapsed_names.len(), 1);
+        assert_eq!(parse_tree_prefs("tree_mode=banana"), TreePrefs::default());
+        assert_eq!(parse_tree_prefs(""), TreePrefs::default());
+        // Cap: a corrupt file cannot grow state without bound.
+        let big: String = (0..1000).map(|i| format!("collapsed=p{i}\n")).collect();
+        assert_eq!(
+            parse_tree_prefs(&big).collapsed_names.len(),
+            MAX_COLLAPSED_NAMES
+        );
+        // Path resolution: override wins, empty disables,
+        // XDG must be absolute, HOME fallback, else None.
+        let env = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| name == k)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+        assert_eq!(
+            tree_prefs_path_from_env(env(&[("CRABBY_TM_PREFS", "/tmp/x.conf")])),
+            Some(std::path::PathBuf::from("/tmp/x.conf"))
+        );
+        assert_eq!(
+            tree_prefs_path_from_env(env(&[("CRABBY_TM_PREFS", "")])),
+            None
+        );
+        assert_eq!(
+            tree_prefs_path_from_env(env(&[("XDG_CONFIG_HOME", "/home/u/.cfg")])),
+            Some(std::path::PathBuf::from(
+                "/home/u/.cfg/crabby/task-manager.conf"
+            ))
+        );
+        assert_eq!(
+            tree_prefs_path_from_env(env(&[("XDG_CONFIG_HOME", "relative"), ("HOME", "/home/u")])),
+            Some(std::path::PathBuf::from(
+                "/home/u/.config/crabby/task-manager.conf"
+            ))
+        );
+        assert_eq!(tree_prefs_path_from_env(env(&[])), None);
+        // Missing file is defaults, not an error.
+        assert_eq!(
+            load_tree_prefs(std::path::Path::new("/nonexistent-dir-xyz/tm.conf")),
+            TreePrefs::default()
+        );
     }
 
     #[test]

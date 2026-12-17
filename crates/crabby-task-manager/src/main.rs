@@ -27,9 +27,13 @@
 //! the no-selection guard prompt.
 //! CRABBY_TM_RENDER_STATE=tree renders the Processes tab in
 //! parent/child tree mode (see below).
-//! CRABBY_TM_RENDER_STATE=end-tree-confirm renders tree mode
-//! with the End tree confirmation armed (descendants listed;
-//! arms only, never signals).
+//! Tree mode and collapsed subtrees (by process name) persist
+//! in ~/.config/crabby/task-manager.conf (CRABBY_TM_PREFS
+//! overrides; empty disables); render/--once never read or
+//! write it, so screenshots stay deterministic.
+//! CRABBY_TM_RENDER_STATE=end-tree-confirm|force-tree-confirm
+//! renders tree mode with the End tree / Force tree confirmation
+//! armed (descendants listed; arms only, never signals).
 //! CRABBY_TM_RENDER_STATE=a11y-focus renders keyboard focus on
 //! End task for screenshot QA. =startup renders the Startup tab
 //! with sample XDG entries and =startup-macos with sample
@@ -51,10 +55,12 @@
 //! searching, collapse is ignored so a match is never hidden
 //! and a match whose parent did not match shows as a root.
 //! End tree (Shift+Delete, Alt+E) ends the selected process
-//! and all its descendants children-first after a confirmation
-//! listing the descendant count and names; PID 1, this app and
-//! its ancestors are refused, and partial failures are
-//! reported per pid instead of as a clean end.
+//! and all its descendants children-first with SIGTERM after a
+//! confirmation listing the descendant count and names; Force
+//! tree (Ctrl+Shift+Delete, Alt+F) is the SIGKILL variant, armed
+//! separately so arming one never confirms the other. PID 1,
+//! this app and its ancestors are refused for both, and partial
+//! failures are reported per pid instead of as a clean end.
 //!
 //! Keyboard / assistive tech (issue #9): Tab/Shift+Tab move
 //! through theme, tabs, search, sort headers, visible process
@@ -192,9 +198,11 @@ impl Text {
 enum ConfirmAction {
     Kill(KillSignal),
     /// End the selected process and all descendants
-    /// (children first, SIGTERM). The plan is rebuilt at
-    /// execute time from the then-current snapshot.
-    EndTree,
+    /// (children first) with this signal: Term = End tree,
+    /// Kill = Force tree. Arming one never confirms the
+    /// other. The plan is rebuilt at execute time from the
+    /// then-current snapshot.
+    EndTree(KillSignal),
     /// Suspend if `stopped` is false, resume if true; the state
     /// is captured at arm time so a process that changed state
     /// in between is re-armed, not toggled blindly.
@@ -235,6 +243,13 @@ struct App {
     tree_mode: bool,
     /// Pids whose subtree is collapsed in tree mode.
     collapsed: HashSet<u32>,
+    /// Collapsed subtrees keyed by process name: the
+    /// persisted form (pids are reused across restarts).
+    /// `collapsed` is this set resolved against current rows.
+    collapsed_names: HashSet<String>,
+    /// Where tree preferences persist; `None` in tests and
+    /// render mode, so neither touches the real config.
+    prefs_path: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -267,6 +282,8 @@ impl App {
             startup_scroll: 0,
             tree_mode: false,
             collapsed: HashSet::new(),
+            collapsed_names: HashSet::new(),
+            prefs_path: None,
         };
         app.refresh();
         app
@@ -283,6 +300,7 @@ impl App {
         self.resources.update(&self.res_snap, dt_secs);
         self.rows = self.tracker.update(&self.snap, dt_secs);
         sort_rows(&mut self.rows, self.sort, self.descending);
+        self.apply_collapsed_names();
         self.last_refresh = Instant::now();
         // Keep selection if the process still exists.
         if let Some(pid) = self.selected {
@@ -398,13 +416,39 @@ impl App {
         } else {
             "Flat view".into()
         };
+        self.save_tree_prefs();
     }
 
     /// Collapse/expand one subtree; selection follows the
     /// collapsed ancestor if it was hidden inside.
     fn toggle_collapsed(&mut self, pid: u32) {
-        if !self.collapsed.remove(&pid) {
+        // Collapsed state is per process name (the persisted
+        // form): toggling one same-named parent toggles them
+        // all, so runtime and persisted state cannot drift.
+        let name = self
+            .rows
+            .iter()
+            .find(|r| r.proc.pid == pid)
+            .map(|r| r.proc.name.clone());
+        if self.collapsed.remove(&pid) {
+            if let Some(name) = &name {
+                self.collapsed_names.remove(name);
+                let same: Vec<u32> = self
+                    .rows
+                    .iter()
+                    .filter(|r| &r.proc.name == name)
+                    .map(|r| r.proc.pid)
+                    .collect();
+                for other in same {
+                    self.collapsed.remove(&other);
+                }
+            }
+        } else {
             self.collapsed.insert(pid);
+            if let Some(name) = &name {
+                self.collapsed_names.insert(name.clone());
+                self.apply_collapsed_names();
+            }
             if let Some(sel) = self.selected {
                 if sel != pid && !self.visible().iter().any(|r| r.proc.pid == sel) {
                     self.select(pid);
@@ -413,6 +457,50 @@ impl App {
         }
         let n = self.visible().len();
         self.scroll = self.scroll.min(n.saturating_sub(1));
+        self.save_tree_prefs();
+    }
+
+    /// Resolve persisted collapsed names against current
+    /// rows. Names with no running process stay in
+    /// `collapsed_names` (retained for when it next starts).
+    fn apply_collapsed_names(&mut self) {
+        if self.collapsed_names.is_empty() {
+            return;
+        }
+        for row in &self.rows {
+            if self.collapsed_names.contains(&row.proc.name) {
+                self.collapsed.insert(row.proc.pid);
+            }
+        }
+    }
+
+    /// Load persisted tree preferences from `path` and apply
+    /// them to the current snapshot. Called only from the
+    /// interactive entry point: tests and render mode keep
+    /// `prefs_path: None` and never touch the real config.
+    fn load_tree_prefs(&mut self, path: std::path::PathBuf) {
+        let prefs = load_tree_prefs(&path);
+        self.prefs_path = Some(path);
+        self.tree_mode = prefs.tree_mode;
+        self.collapsed_names = prefs.collapsed_names.into_iter().collect();
+        self.collapsed.clear();
+        self.apply_collapsed_names();
+    }
+
+    /// Best-effort save after a tree toggle. A failure is
+    /// appended to the status line, never fatal: the toggle
+    /// itself already took effect.
+    fn save_tree_prefs(&mut self) {
+        let Some(path) = self.prefs_path.clone() else {
+            return;
+        };
+        let prefs = TreePrefs {
+            tree_mode: self.tree_mode,
+            collapsed_names: self.collapsed_names.iter().cloned().collect(),
+        };
+        if let Err(e) = save_tree_prefs(&path, &prefs) {
+            self.status = format!("{} (tree preferences not saved: {e})", self.status);
+        }
     }
 
     /// Left/Right in tree mode: Right expands a collapsed
@@ -526,6 +614,7 @@ impl App {
     /// self) come from `end_tree_plan` and never arm.
     fn request_end_tree_with(
         &mut self,
+        signal: KillSignal,
         kill: &mut dyn FnMut(u32, KillSignal) -> Result<String, String>,
     ) -> bool {
         let Some(pid) = self.selected else {
@@ -540,41 +629,47 @@ impl App {
                 return false;
             }
         };
-        if self.confirm == Some((pid, ConfirmAction::EndTree)) {
+        if self.confirm == Some((pid, ConfirmAction::EndTree(signal))) {
             self.confirm = None;
-            self.status = match end_process_tree_with(
-                &self.rows,
-                pid,
-                std::process::id(),
-                KillSignal::Term,
-                kill,
-            ) {
-                Ok(report) => report.summary(),
-                Err(e) => e,
-            };
+            self.status =
+                match end_process_tree_with(&self.rows, pid, std::process::id(), signal, kill) {
+                    Ok(report) => report.summary(),
+                    Err(e) => e,
+                };
             true
         } else {
-            self.confirm = Some((pid, ConfirmAction::EndTree));
+            self.confirm = Some((pid, ConfirmAction::EndTree(signal)));
             let n = plan.descendant_count();
+            let (verb, button, warning) = if signal == KillSignal::Kill {
+                (
+                    "Force-kill tree",
+                    "Force tree",
+                    " SIGKILL cannot be caught; unsaved work lost.",
+                )
+            } else {
+                ("End tree", "End tree", "")
+            };
             self.status = if n == 0 {
                 format!(
-                    "End tree: {} (pid {pid}), no descendants, with SIGTERM? Click End tree again to confirm.",
-                    plan.root_name
+                    "{verb}: {} (pid {pid}), no descendants, with {}?{warning} Click {button} again to confirm.",
+                    plan.root_name,
+                    signal.platform_label()
                 )
             } else {
                 format!(
-                    "End tree: {} (pid {pid}) + {n} descendant{} ({}) with SIGTERM, children first? Click End tree again to confirm.",
+                    "{verb}: {} (pid {pid}) + {n} descendant{} ({}) with {}, children first?{warning} Click {button} again to confirm.",
                     plan.root_name,
                     if n == 1 { "" } else { "s" },
-                    plan.descendant_names(6)
+                    plan.descendant_names(6),
+                    signal.platform_label()
                 )
             };
             false
         }
     }
 
-    fn request_end_tree(&mut self) {
-        if self.request_end_tree_with(&mut kill_process) {
+    fn request_end_tree(&mut self, signal: KillSignal) {
+        if self.request_end_tree_with(signal, &mut kill_process) {
             // Give the tree a moment, then show the result honestly.
             std::thread::sleep(Duration::from_millis(150));
             let status = self.status.clone();
@@ -725,7 +820,12 @@ impl App {
             "prio-down" if self.tab == TabChoice::Processes => self.request_priority_step(false),
             "prio-up" if self.tab == TabChoice::Processes => self.request_priority_step(true),
             "end-task" if self.tab == TabChoice::Processes => self.request_kill(KillSignal::Term),
-            "end-tree" if self.tab == TabChoice::Processes => self.request_end_tree(),
+            "end-tree" if self.tab == TabChoice::Processes => {
+                self.request_end_tree(KillSignal::Term)
+            }
+            "force-tree" if self.tab == TabChoice::Processes => {
+                self.request_end_tree(KillSignal::Kill)
+            }
             "force-kill" if self.tab == TabChoice::Processes => self.request_kill(KillSignal::Kill),
             "startup-toggle" if self.tab == TabChoice::Startup => self.toggle_selected_startup(),
             _ => {}
@@ -899,8 +999,14 @@ impl App {
                 }
                 true
             }
+            Key::Delete
+                if modifiers.shift && modifiers.primary() && self.tab == TabChoice::Processes =>
+            {
+                self.request_end_tree(KillSignal::Kill);
+                true
+            }
             Key::Delete if modifiers.shift && self.tab == TabChoice::Processes => {
-                self.request_end_tree();
+                self.request_end_tree(KillSignal::Term);
                 true
             }
             Key::Delete if self.search_focus && self.tab == TabChoice::Processes => {
@@ -1014,6 +1120,7 @@ struct Layout {
     prio_up_btn: Rect,
     end_btn: Rect,
     end_tree_btn: Rect,
+    force_tree_btn: Rect,
     force_btn: Rect,
     footer: Rect,
 }
@@ -1057,35 +1164,44 @@ fn layout(w: f32, h: f32) -> Layout {
         table.height() - header_h(),
     );
     let footer = Rect::new(pad, h - footer_h - 8.0, w - pad * 2.0, footer_h);
-    let force_btn = Rect::new(footer.right() - 118.0, footer.bottom() - 42.0, 118.0, 38.0);
-    let end_tree_btn = Rect::new(
-        force_btn.x() - 12.0 - 118.0,
+    // Seven footer buttons; widths shrink a little from the
+    // original six so Force tree fits without crowding the
+    // status/hint text on the left.
+    let force_btn = Rect::new(footer.right() - 104.0, footer.bottom() - 42.0, 104.0, 38.0);
+    let force_tree_btn = Rect::new(
+        force_btn.x() - 10.0 - 104.0,
         footer.bottom() - 42.0,
-        118.0,
+        104.0,
+        38.0,
+    );
+    let end_tree_btn = Rect::new(
+        force_tree_btn.x() - 10.0 - 104.0,
+        footer.bottom() - 42.0,
+        104.0,
         38.0,
     );
     let end_btn = Rect::new(
-        end_tree_btn.x() - 12.0 - 150.0,
+        end_tree_btn.x() - 10.0 - 132.0,
         footer.bottom() - 42.0,
-        150.0,
+        132.0,
         38.0,
     );
     let prio_up_btn = Rect::new(
-        end_btn.x() - 12.0 - 104.0,
+        end_btn.x() - 10.0 - 92.0,
         footer.bottom() - 42.0,
-        104.0,
+        92.0,
         38.0,
     );
     let prio_down_btn = Rect::new(
-        prio_up_btn.x() - 8.0 - 104.0,
+        prio_up_btn.x() - 8.0 - 92.0,
         footer.bottom() - 42.0,
-        104.0,
+        92.0,
         38.0,
     );
     let suspend_btn = Rect::new(
-        prio_down_btn.x() - 12.0 - 118.0,
+        prio_down_btn.x() - 10.0 - 104.0,
         footer.bottom() - 42.0,
-        118.0,
+        104.0,
         38.0,
     );
     Layout {
@@ -1103,6 +1219,7 @@ fn layout(w: f32, h: f32) -> Layout {
         prio_up_btn,
         end_btn,
         end_tree_btn,
+        force_tree_btn,
         force_btn,
         footer,
     }
@@ -1369,9 +1486,9 @@ fn register_hits(
                 l.table.width() - 12.0,
                 row_h() - 2.0,
             );
-            // Tree semantics ride in the label (level, child
-            // count, expanded/collapsed): HitMeta has no
-            // expanded/depth fields yet (shared suite-ui).
+            // Tree semantics: machine-readable expanded/level
+            // via HitMeta, plus the same facts in the label
+            // for bridges that only expose name/state.
             let tree_label = if app.tree_mode {
                 format!(
                     ", level {}{}",
@@ -1407,7 +1524,17 @@ fn register_hits(
                     ui::Role::ListItem
                 })
                 .group("Processes")
-                .selected(app.selected == Some(*pid)),
+                .selected(app.selected == Some(*pid))
+                .expanded(if app.tree_mode && *child_count > 0 {
+                    Some(*expanded)
+                } else {
+                    None
+                })
+                .level(if app.tree_mode {
+                    Some(*depth as u32 + 1)
+                } else {
+                    None
+                }),
             );
             if app.tree_mode && *child_count > 0 {
                 let indent = (*depth).min(10) as f32 * 18.0;
@@ -1419,7 +1546,8 @@ fn register_hits(
                         if *expanded { "Collapse" } else { "Expand" }
                     ))
                     .role(ui::Role::ToggleButton)
-                    .checked(*expanded),
+                    .checked(*expanded)
+                    .expanded(Some(*expanded)),
                 );
             }
         }
@@ -1478,23 +1606,50 @@ fn register_hits(
     let armed = |a: ConfirmAction| app.confirm.map(|(_, c)| c) == Some(a);
     // End tree's label names the descendant count so assistive
     // tech hears the blast radius before arming.
-    let end_tree_label = match app.selected {
+    let tree_label = |signal: KillSignal| match app.selected {
         Some(pid) if has_sel => match end_tree_plan(&app.rows, pid, std::process::id()) {
-            Ok(plan) if armed(ConfirmAction::EndTree) => format!(
-                "Confirm end tree, {} plus {} descendants",
+            Ok(plan) if armed(ConfirmAction::EndTree(signal)) => format!(
+                "Confirm {} tree, {} plus {} descendants, {}",
+                if signal == KillSignal::Kill {
+                    "force-kill"
+                } else {
+                    "end"
+                },
                 plan.root_name,
-                plan.descendant_count()
+                plan.descendant_count(),
+                signal.platform_label()
             ),
             Ok(plan) => format!(
-                "End tree, {} plus {} descendants",
+                "{} tree, {} plus {} descendants, {}",
+                if signal == KillSignal::Kill {
+                    "Force-kill"
+                } else {
+                    "End"
+                },
                 plan.root_name,
-                plan.descendant_count()
+                plan.descendant_count(),
+                signal.platform_label()
             ),
-            Err(_) => "End tree, refused for this process".to_string(),
+            Err(_) => format!(
+                "{} tree, refused for this process",
+                if signal == KillSignal::Kill {
+                    "Force-kill"
+                } else {
+                    "End"
+                }
+            ),
         },
-        _ => "End tree".to_string(),
+        _ => {
+            if signal == KillSignal::Kill {
+                "Force tree".to_string()
+            } else {
+                "End tree".to_string()
+            }
+        }
     };
-    let buttons: [(Rect, &str, String, bool); 6] = [
+    let end_tree_label = tree_label(KillSignal::Term);
+    let force_tree_label = tree_label(KillSignal::Kill);
+    let buttons: [(Rect, &str, String, bool); 7] = [
         (
             l.suspend_btn,
             "suspend",
@@ -1542,6 +1697,7 @@ fn register_hits(
             has_sel,
         ),
         (l.end_tree_btn, "end-tree", end_tree_label, has_sel),
+        (l.force_tree_btn, "force-tree", force_tree_label, has_sel),
         (
             l.force_btn,
             "force-kill",
@@ -1558,6 +1714,9 @@ fn register_hits(
             let mut meta = HitMeta::button(label).disabled(!enabled);
             if id == "end-tree" {
                 meta = meta.access_key('e').shortcut("Shift+Delete");
+            }
+            if id == "force-tree" {
+                meta = meta.access_key('f').shortcut("Ctrl+Shift+Delete");
             }
             hits.push_semantic(rect, id, meta);
         }
@@ -3085,7 +3244,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // An armed End tree confirmation lists descendants; it
     // needs the full footer width, so it takes the detail
     // line while armed (the hint line keeps the short prompt).
-    let end_tree_armed = matches!(app.confirm, Some((_, ConfirmAction::EndTree)));
+    let end_tree_armed = matches!(app.confirm, Some((_, ConfirmAction::EndTree(_))));
     let detail = if end_tree_armed {
         app.status.clone()
     } else {
@@ -3105,7 +3264,15 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     // Status / hint line (left of the buttons).
     let hint = if end_tree_armed {
-        "Click End tree again to confirm \u{b7} Escape disarms".to_string()
+        let button = if matches!(
+            app.confirm,
+            Some((_, ConfirmAction::EndTree(KillSignal::Kill)))
+        ) {
+            "Force tree"
+        } else {
+            "End tree"
+        };
+        format!("Click {button} again to confirm \u{b7} Escape disarms")
     } else if app.status.is_empty() {
         if app.tree_mode && app.tab == TabChoice::Processes {
             "Tree view · Left/Right collapse/expand · Alt+T flat · type to search".to_string()
@@ -3227,7 +3394,10 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // End tree (outlined danger, like Force kill: wider blast
     // radius than End task, same SIGTERM).
     let etb = l.end_tree_btn;
-    let end_tree_armed = matches!(app.confirm, Some((_, ConfirmAction::EndTree)));
+    let end_tree_armed = matches!(
+        app.confirm,
+        Some((_, ConfirmAction::EndTree(KillSignal::Term)))
+    );
     p.rounded_rect(
         etb,
         10.0,
@@ -3256,6 +3426,46 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         etb.center().y + 5.0,
         14.0,
         if end_tree_armed {
+            Color::WHITE
+        } else {
+            t.danger.with_alpha(if has_sel { 255 } else { 120 })
+        },
+    );
+    // Force tree (outlined danger; armed = filled, like End
+    // tree, but the label keeps the SIGKILL distinction).
+    let ftb = l.force_tree_btn;
+    let force_tree_armed = matches!(
+        app.confirm,
+        Some((_, ConfirmAction::EndTree(KillSignal::Kill)))
+    );
+    p.rounded_rect(
+        ftb,
+        10.0,
+        if force_tree_armed {
+            Color::rgb(0xdc, 0x26, 0x26).with_alpha(if has_sel { 255 } else { 90 })
+        } else if ftb.contains(app.hover) && has_sel {
+            t.danger.with_alpha(36)
+        } else {
+            t.control
+        },
+    );
+    p.border(
+        ftb,
+        10.0,
+        1.0,
+        t.danger.with_alpha(if has_sel { 255 } else { 90 }),
+    );
+    text.draw_center(
+        p,
+        if force_tree_armed {
+            "Confirm force?"
+        } else {
+            "Force tree"
+        },
+        ftb.center().x,
+        ftb.center().y + 5.0,
+        14.0,
+        if force_tree_armed {
             Color::WHITE
         } else {
             t.danger.with_alpha(if has_sel { 255 } else { 120 })
@@ -3474,7 +3684,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             app.status =
                 "Tree view: children under their parent · Left/Right collapse/expand".into();
         }
-        Some("end-tree-confirm") => {
+        Some(state @ ("end-tree-confirm" | "force-tree-confirm")) => {
             // Tree mode + armed End tree confirmation listing
             // descendants. Arms only: the mock kill proves no
             // signal is sent while rendering.
@@ -3503,7 +3713,12 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 {
                     app.scroll = pos;
                 }
-                let executed = app.request_end_tree_with(&mut |_, _| {
+                let signal = if state == "force-tree-confirm" {
+                    KillSignal::Kill
+                } else {
+                    KillSignal::Term
+                };
+                let executed = app.request_end_tree_with(signal, &mut |_, _| {
                     Err("render state must never signal".into())
                 });
                 debug_assert!(!executed);
@@ -3826,6 +4041,11 @@ fn main() {
     {
         render_png(&mut app, &text, &path);
         return;
+    }
+    // Interactive only: render/--once above never read or
+    // write the user's tree preferences.
+    if let Some(path) = tree_prefs_path_from_env(|k| std::env::var(k).ok()) {
+        app.load_tree_prefs(path);
     }
 
     let config = WindowConfig {
@@ -4209,11 +4429,38 @@ mod tests {
             .hits
             .entries()
             .find(|(_, id, _)| *id == "proc:10")
-            .map(|(_, _, m)| (m.role, m.label.clone()))
+            .map(|(_, _, m)| (m.role, m.label.clone(), m.expanded, m.level))
             .expect("shell row registered");
         assert_eq!(shell.0, ui::Role::TreeItem);
         assert!(shell.1.contains("level 2"), "{}", shell.1);
         assert!(shell.1.contains("2 children, expanded"), "{}", shell.1);
+        assert_eq!(shell.2, Some(true), "machine-readable expanded");
+        assert_eq!(shell.3, Some(2), "machine-readable level");
+        // Leaf rows are not expandable; roots are level 1.
+        let leaf = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "proc:11")
+            .map(|(_, _, m)| (m.expanded, m.level))
+            .expect("leaf row registered");
+        assert_eq!(leaf, (None, Some(3)));
+        // The published semantic tree carries expanded/level
+        // and groups tree items under a Tree, not a List.
+        let (tree, issues) = app
+            .a11y
+            .publish("Task Manager", Rect::new(0.0, 0.0, 1180.0, 760.0));
+        assert!(issues.is_empty(), "{issues:?}");
+        let tree = tree.expect("semantic tree");
+        fn find<'a>(node: &'a ui::A11yNode, id: &str) -> Option<&'a ui::A11yNode> {
+            if node.action_id.as_deref() == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find(c, id))
+        }
+        let group = find(&tree, "group:Processes").expect("processes group");
+        assert_eq!(group.role, ui::Role::Tree);
+        let shell_node = find(&tree, "proc:10").expect("shell node");
+        assert!(shell_node.state.expanded);
         assert!(app
             .hits
             .entries()
@@ -4262,12 +4509,15 @@ mod tests {
         // Arm: confirmation lists count + names, nothing killed.
         app.select(10);
         let mut calls: Vec<u32> = Vec::new();
-        assert!(!app.request_end_tree_with(&mut |pid, _| {
+        assert!(!app.request_end_tree_with(KillSignal::Term, &mut |pid, _| {
             calls.push(pid);
             Ok(String::new())
         }));
         assert!(calls.is_empty());
-        assert_eq!(app.confirm, Some((10, ConfirmAction::EndTree)));
+        assert_eq!(
+            app.confirm,
+            Some((10, ConfirmAction::EndTree(KillSignal::Term)))
+        );
         assert!(
             app.status
                 .contains("+ 3 descendants (lsp, editor, compiler)"),
@@ -4277,15 +4527,17 @@ mod tests {
         assert!(app.status.contains("children first"), "{}", app.status);
         // Execute with a mock: children-first, editor fails,
         // walk continues, status reports the partial end.
-        assert!(app.request_end_tree_with(&mut |pid, sig| {
-            calls.push(pid);
-            assert_eq!(sig, KillSignal::Term);
-            if pid == 11 {
-                Err("permission denied".into())
-            } else {
-                Ok(format!("ok {pid}"))
-            }
-        }));
+        assert!(
+            app.request_end_tree_with(KillSignal::Term, &mut |pid, sig| {
+                calls.push(pid);
+                assert_eq!(sig, KillSignal::Term);
+                if pid == 11 {
+                    Err("permission denied".into())
+                } else {
+                    Ok(format!("ok {pid}"))
+                }
+            })
+        );
         assert_eq!(calls, vec![13, 11, 12, 10]);
         assert!(app.confirm.is_none());
         assert!(app.status.contains("partial: 3/4"), "{}", app.status);
@@ -4293,7 +4545,7 @@ mod tests {
         // Safety: PID 1, self and ancestor-of-self never arm.
         for pid in [1, self_pid, 20] {
             app.select(pid);
-            assert!(!app.request_end_tree_with(&mut |_, _| Ok(String::new())));
+            assert!(!app.request_end_tree_with(KillSignal::Term, &mut |_, _| Ok(String::new())));
             assert!(app.confirm.is_none(), "pid {pid} armed");
             assert!(app.status.contains("Refusing"), "pid {pid}: {}", app.status);
         }
@@ -4309,7 +4561,10 @@ mod tests {
             },
             10
         ));
-        assert_eq!(app.confirm, Some((10, ConfirmAction::EndTree)));
+        assert_eq!(
+            app.confirm,
+            Some((10, ConfirmAction::EndTree(KillSignal::Term)))
+        );
         assert!(app.handle_key(Key::Escape, Modifiers::NONE, 10));
         assert!(app.confirm.is_none());
         // Semantics: button registered with descendant count;
@@ -4323,7 +4578,7 @@ mod tests {
             .find(|(_, id, _)| *id == "end-tree")
             .map(|(_, _, m)| m.label.clone())
             .expect("end-tree button registered");
-        assert_eq!(meta, "End tree, shell plus 3 descendants");
+        assert_eq!(meta, "End tree, shell plus 3 descendants, SIGTERM");
         assert!(app.handle_key(
             Key::Char('e'),
             Modifiers {
@@ -4338,10 +4593,233 @@ mod tests {
         app2.rows = app.rows.clone();
         apply_render_state(&mut app2, Some("end-tree-confirm"));
         assert!(app2.tree_mode);
-        assert_eq!(app2.confirm, Some((10, ConfirmAction::EndTree)));
+        assert_eq!(
+            app2.confirm,
+            Some((10, ConfirmAction::EndTree(KillSignal::Term)))
+        );
         assert!(app2.status.contains("descendants"), "{}", app2.status);
         apply_render_state(&mut app2, Some("nope"));
-        assert_eq!(app2.confirm, Some((10, ConfirmAction::EndTree)));
+        assert_eq!(
+            app2.confirm,
+            Some((10, ConfirmAction::EndTree(KillSignal::Term)))
+        );
+    }
+
+    #[test]
+    fn force_tree_arm_rearm_execute_mock_and_safety() {
+        let mut app = synthetic_app(0);
+        let mk = |pid: u32, ppid: u32, name: &str| ProcRow {
+            proc: ProcInfo {
+                pid,
+                ppid,
+                name: name.into(),
+                state: 'S',
+                threads: 1,
+                ..Default::default()
+            },
+            cpu_pct: 0.0,
+        };
+        let self_pid = std::process::id();
+        app.rows = vec![
+            mk(1, 0, "init"),
+            mk(10, 1, "shell"),
+            mk(11, 10, "editor"),
+            mk(12, 10, "compiler"),
+            mk(20, 1, "daemon"),
+            mk(self_pid, 20, "crabby-task-manager"),
+        ];
+        app.select(10);
+        let mut calls: Vec<(u32, KillSignal)> = Vec::new();
+        // Arming End tree (SIGTERM) then asking Force tree must
+        // re-arm, never execute: the signals are distinct
+        // confirmations.
+        assert!(
+            !app.request_end_tree_with(KillSignal::Term, &mut |pid, sig| {
+                calls.push((pid, sig));
+                Ok(String::new())
+            })
+        );
+        assert_eq!(
+            app.confirm,
+            Some((10, ConfirmAction::EndTree(KillSignal::Term)))
+        );
+        assert!(
+            !app.request_end_tree_with(KillSignal::Kill, &mut |pid, sig| {
+                calls.push((pid, sig));
+                Ok(String::new())
+            })
+        );
+        assert!(calls.is_empty(), "re-arm must not signal: {calls:?}");
+        assert_eq!(
+            app.confirm,
+            Some((10, ConfirmAction::EndTree(KillSignal::Kill)))
+        );
+        assert!(app.status.contains("Force-kill tree"), "{}", app.status);
+        assert!(app.status.contains("SIGKILL"), "{}", app.status);
+        assert!(app.status.contains("cannot be caught"), "{}", app.status);
+        // Execute through the mock: SIGKILL, children first,
+        // partial failure reported, never a clean-end claim.
+        assert!(
+            app.request_end_tree_with(KillSignal::Kill, &mut |pid, sig| {
+                calls.push((pid, sig));
+                if pid == 12 {
+                    Err("permission denied".into())
+                } else {
+                    Ok(format!("ok {pid}"))
+                }
+            })
+        );
+        assert_eq!(
+            calls,
+            vec![
+                (11, KillSignal::Kill),
+                (12, KillSignal::Kill),
+                (10, KillSignal::Kill)
+            ]
+        );
+        assert!(app.status.contains("partial: 2/3"), "{}", app.status);
+        assert!(app.status.contains("SIGKILL"), "{}", app.status);
+        // Safety refusals are identical for the force variant:
+        // PID 1, self and ancestor-of-self never arm, and the
+        // mock is never called.
+        calls.clear();
+        for pid in [1, self_pid, 20] {
+            app.select(pid);
+            assert!(
+                !app.request_end_tree_with(KillSignal::Kill, &mut |pid, sig| {
+                    calls.push((pid, sig));
+                    Ok(String::new())
+                })
+            );
+            assert!(app.confirm.is_none(), "pid {pid} armed");
+            assert!(app.status.contains("Refusing"), "pid {pid}: {}", app.status);
+        }
+        assert!(calls.is_empty());
+        // Keyboard: Ctrl+Shift+Delete arms Force tree only;
+        // plain Shift+Delete then re-arms End tree.
+        app.select(10);
+        app.search_focus = true;
+        assert!(app.handle_key(
+            Key::Delete,
+            Modifiers {
+                shift: true,
+                ctrl: true,
+                ..Modifiers::NONE
+            },
+            10
+        ));
+        assert_eq!(
+            app.confirm,
+            Some((10, ConfirmAction::EndTree(KillSignal::Kill)))
+        );
+        assert!(app.handle_key(
+            Key::Delete,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            10
+        ));
+        assert_eq!(
+            app.confirm,
+            Some((10, ConfirmAction::EndTree(KillSignal::Term)))
+        );
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE, 10));
+        // Semantics: Force tree button names blast radius and
+        // signal; Alt+F focuses it.
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1180, 760);
+        draw(&mut app, &text, &mut fb, 1180.0, 760.0, 1.0);
+        let meta = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "force-tree")
+            .map(|(_, _, m)| m.label.clone())
+            .expect("force-tree button registered");
+        assert_eq!(meta, "Force-kill tree, shell plus 2 descendants, SIGKILL");
+        assert!(app.handle_key(
+            Key::Char('f'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+            10
+        ));
+        assert_eq!(app.a11y.focused_id(), Some("force-tree"));
+        // Render state arms Force tree in tree mode.
+        let mut app2 = synthetic_app(0);
+        app2.rows = app.rows.clone();
+        apply_render_state(&mut app2, Some("force-tree-confirm"));
+        assert!(app2.tree_mode);
+        assert_eq!(
+            app2.confirm,
+            Some((10, ConfirmAction::EndTree(KillSignal::Kill)))
+        );
+        assert!(app2.status.contains("Force-kill tree"), "{}", app2.status);
+    }
+
+    #[test]
+    fn tree_prefs_persist_mode_and_collapsed_names() {
+        // Temp file only: tests never touch the real config.
+        let dir = std::env::temp_dir().join(format!("crabby-tm-prefs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("task-manager.conf");
+        let mk = |pid: u32, ppid: u32, name: &str| ProcRow {
+            proc: ProcInfo {
+                pid,
+                ppid,
+                name: name.into(),
+                state: 'S',
+                threads: 1,
+                ..Default::default()
+            },
+            cpu_pct: 0.0,
+        };
+        let rows = vec![
+            mk(10, 1, "shell"),
+            mk(11, 10, "editor"),
+            mk(20, 1, "shell"),
+            mk(21, 20, "compiler"),
+            mk(30, 1, "daemon"),
+        ];
+        let mut app = synthetic_app(0);
+        app.rows = rows.clone();
+        app.load_tree_prefs(path.clone());
+        assert!(!app.tree_mode, "missing file = defaults");
+        app.toggle_tree_mode();
+        app.toggle_collapsed(10);
+        // Per-name: the other "shell" parent collapses too.
+        assert!(app.collapsed.contains(&10) && app.collapsed.contains(&20));
+        assert!(path.exists(), "toggle must save");
+        // Fresh app (new pids, same names) restores mode and
+        // collapsed state by name; stale names are retained.
+        let mut app2 = synthetic_app(0);
+        app2.rows = vec![
+            mk(110, 1, "shell"),
+            mk(111, 110, "editor"),
+            mk(130, 1, "daemon"),
+        ];
+        app2.load_tree_prefs(path.clone());
+        assert!(app2.tree_mode);
+        assert!(app2.collapsed.contains(&110));
+        assert!(!app2.collapsed.contains(&130));
+        assert_eq!(app2.visible().len(), 2, "editor hidden under shell");
+        // Expanding saves the removal.
+        app2.toggle_collapsed(110);
+        let mut app3 = synthetic_app(0);
+        app3.rows = app2.rows.clone();
+        app3.load_tree_prefs(path.clone());
+        assert!(app3.tree_mode);
+        assert!(app3.collapsed.is_empty());
+        // Malformed file: defaults, no panic, toggles still work.
+        std::fs::write(&path, "garbage\x00\ntree_mode=maybe\n").unwrap();
+        let mut app4 = synthetic_app(0);
+        app4.rows = rows;
+        app4.load_tree_prefs(path.clone());
+        assert!(!app4.tree_mode);
+        app4.toggle_tree_mode();
+        assert!(app4.tree_mode);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
