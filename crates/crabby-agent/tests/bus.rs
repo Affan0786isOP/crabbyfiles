@@ -294,11 +294,11 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 319-action catalog stays host-side (registry.descriptors),
+    // 321-action catalog stays host-side (registry.descriptors),
     // and ungranted/sensitive/unavailable verbs are not
     // disclosed to this caller.
-    assert_eq!(reg.descriptors().len(), 319);
-    assert!(list.len() < 319);
+    assert_eq!(reg.descriptors().len(), 321);
+    assert!(list.len() < 321);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
