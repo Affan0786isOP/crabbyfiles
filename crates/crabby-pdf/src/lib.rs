@@ -14,6 +14,9 @@
 //!   (R2-R6, RC4/AES-128/AES-256): encrypted PDFs are
 //!   authenticated (empty/user/owner password) and rewritten
 //!   in memory for the render/scan layers
+//! - [`linearized`] — linearized ("Fast Web View") dictionary
+//!   validation (Annex F `/L`/`/H`/`/O`/`/E`/`/N`/`/T`) with
+//!   honest warnings for stale dictionaries
 //! - [`cmap`] — ToUnicode CMap parsing so CID-keyed subset
 //!   fonts extract/search as real Unicode
 //! - [`view`] — page navigation, zoom/fit ladder, rotation
@@ -42,8 +45,8 @@
 //!   job planning (odd/even, reverse, collation, booklet
 //!   imposition, N-up; spooler is a later platform slice)
 //! - [`sample`] — generated sample PDFs (plain 3-page,
-//!   object-stream/xref-stream, linearized and encrypted)
-//!   for first run, tests and screenshot QA
+//!   object-stream/xref-stream, hybrid-reference, linearized
+//!   and encrypted) for first run, tests and screenshot QA
 //! - [`json`] — own minimal JSON for the sidecar files
 
 pub mod agent;
@@ -55,6 +58,7 @@ pub mod document;
 pub mod extract;
 pub mod forms;
 pub mod json;
+pub mod linearized;
 pub mod outline_nav;
 pub mod password_prompt;
 pub mod print;
@@ -74,6 +78,7 @@ pub use decrypt::{decrypt_pdf, DecryptError, DecryptedPdf, EncryptionInfo};
 pub use document::{Document, OpenError, MAX_PDF_BYTES};
 pub use extract::{extract_runs, layout_lines, layout_text, TextLine, TextRun, TextWord};
 pub use forms::{parse_form, FieldKind, FieldValue, Form, FormField};
+pub use linearized::{validate_linearized, Linearization};
 pub use outline_nav::{
     active_row, breadcrumb, group_hits_by_page, highlight_segments, next_section_page,
     outline_rows, prev_section_page, search_outline, section_progress, visible_rows, HitGroup,
