@@ -56,7 +56,11 @@
 //!   `documentChanges` text edits (annotated edits included;
 //!   annotations themselves are not honoured — the rename is
 //!   user-initiated and every edit is shown as a dirty tab),
-//!   merged per URI and capped. Resource operations
+//!   merged per URI and capped; `documentChanges` document
+//!   versions are captured (conflicting or malformed versions
+//!   refuse the whole edit) so the binary can refuse an edit
+//!   computed against a stale document version. Resource
+//!   operations
 //!   (create/rename/delete file) are refused by name, never
 //!   half-applied: no `resourceOperations` are advertised, so
 //!   a server sending them is out of contract. The binary
@@ -784,6 +788,11 @@ fn parse_text_edit_items(items: &[Json]) -> Result<Vec<TextEdit>, String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkspaceEdit {
     pub changes: Vec<(String, Vec<TextEdit>)>,
+    /// Document version each `documentChanges` entry was computed
+    /// against, per URI (sorted like `changes`). `None` is the
+    /// spec's "version unknown" (null or absent); URIs that only
+    /// appear in the unversioned `changes` map have no entry.
+    pub versions: Vec<(String, Option<i64>)>,
 }
 
 impl WorkspaceEdit {
@@ -792,6 +801,15 @@ impl WorkspaceEdit {
     }
     pub fn is_empty(&self) -> bool {
         self.edit_count() == 0
+    }
+    /// Version recorded for `uri`: outer `None` = the server gave
+    /// no version information for it at all, inner `None` = it
+    /// explicitly said the version is unknown.
+    pub fn version_for(&self, uri: &str) -> Option<Option<i64>> {
+        self.versions
+            .iter()
+            .find(|(u, _)| u == uri)
+            .map(|(_, version)| *version)
     }
 }
 
@@ -812,6 +830,7 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
         return Err("server returned no rename edit".into());
     }
     let mut by_uri: Vec<(String, Vec<TextEdit>)> = Vec::new();
+    let mut versions: Vec<(String, Option<i64>)> = Vec::new();
     let mut total = 0usize;
     let mut add = |by_uri: &mut Vec<(String, Vec<TextEdit>)>,
                    uri: &str,
@@ -862,6 +881,35 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
                 .and_then(|doc| doc.get("uri"))
                 .and_then(Json::as_str)
                 .ok_or("rename document change has no textDocument uri")?;
+            // VersionedTextDocumentIdentifier: null/absent means
+            // "unknown"; anything else must be a non-negative
+            // integer, and two entries for one URI must agree —
+            // a disagreement means the edit mixes snapshots.
+            let version = match item.get("textDocument").and_then(|doc| doc.get("version")) {
+                None | Some(Json::Null) => None,
+                Some(Json::Num(n))
+                    if n.is_finite() && n.fract() == 0.0 && (0.0..=1e15).contains(n) =>
+                {
+                    Some(*n as i64)
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "rename document change for {uri} has a malformed version"
+                    ))
+                }
+            };
+            match versions.iter_mut().find(|(u, _)| u == uri) {
+                Some((_, existing)) => match (*existing, version) {
+                    (Some(a), Some(b)) if a != b => {
+                        return Err(format!(
+                            "rename edits {uri} at two document versions ({a} and {b}); refused"
+                        ))
+                    }
+                    (None, Some(_)) => *existing = version,
+                    _ => {}
+                },
+                None => versions.push((uri.to_string(), version)),
+            }
             let edits = item
                 .get("edits")
                 .and_then(Json::as_array)
@@ -871,7 +919,12 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
     }
     by_uri.retain(|(_, edits)| !edits.is_empty());
     by_uri.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(WorkspaceEdit { changes: by_uri })
+    versions.retain(|(uri, _)| by_uri.iter().any(|(u, _)| u == uri));
+    versions.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(WorkspaceEdit {
+        changes: by_uri,
+        versions,
+    })
 }
 
 /// `textDocument/prepareRename` result: the range that would be
@@ -1801,6 +1854,13 @@ impl LspClient {
             ]),
         )?;
         Ok(true)
+    }
+
+    /// Version last sent to the server for an open document, if
+    /// it is open. Rename edits carrying a document version are
+    /// checked against this before anything is applied.
+    pub fn document_version(&self, uri: &str) -> Option<i64> {
+        self.open.get(uri).map(|doc| doc.version)
     }
 
     pub fn did_save(&mut self, uri: &str, text: Option<&str>) -> Result<(), String> {
@@ -2852,6 +2912,11 @@ mod tests {
         assert_eq!(edit.changes[0].0, "file:///a.rs");
         assert_eq!(edit.changes[1].1.len(), 2, "b.rs merged from both forms");
         assert!(!edit.is_empty());
+        // Versions captured: a.rs pinned at 2, b.rs unknown (its
+        // documentChanges entry carried none), empty.rs dropped.
+        assert_eq!(edit.version_for("file:///a.rs"), Some(Some(2)));
+        assert_eq!(edit.version_for("file:///b.rs"), Some(None));
+        assert_eq!(edit.version_for("file:///empty.rs"), None);
         // Applied through the same atomic path as formatting.
         assert_eq!(
             apply_text_edits("fn open() {}\nopen();", &edit.changes[1].1[..1]).unwrap(),
@@ -2865,6 +2930,15 @@ mod tests {
             r#"{"documentChanges":[{"kind":"rename","oldUri":"file:///a.rs","newUri":"file:///b.rs"}]}"#,
             r#"{"documentChanges":[{"kind":"create","uri":"file:///b.rs"}]}"#,
             r#"{"documentChanges":[{"edits":[]}]}"#,
+            // Malformed / conflicting document versions refuse.
+            r#"{"documentChanges":[{"textDocument":{"uri":"file:///a.rs","version":-1},"edits":[]}]}"#,
+            r#"{"documentChanges":[{"textDocument":{"uri":"file:///a.rs","version":1.5},"edits":[]}]}"#,
+            r#"{"documentChanges":[{"textDocument":{"uri":"file:///a.rs","version":"2"},"edits":[]}]}"#,
+            r#"{"documentChanges":[
+                 {"textDocument":{"uri":"file:///a.rs","version":2},
+                  "edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"x"}]},
+                 {"textDocument":{"uri":"file:///a.rs","version":3},
+                  "edits":[{"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":3}},"newText":"y"}]}]}"#,
         ] {
             let parsed = parse_workspace_edit(&Json::parse(bad).unwrap());
             assert!(parsed.is_err(), "should refuse {bad}");
