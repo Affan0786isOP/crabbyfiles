@@ -1,0 +1,80 @@
+<!doctype html>
+<html>
+<head>
+<title>Crabby Map and Set Demo</title>
+<style>
+  body { background: #f3efe4; color: #223; font-family: Arial, sans-serif; }
+  .card { background: #ffffff; border: 1px solid #d8d2c4; padding: 20px 24px; max-width: 680px; margin: 14px auto; }
+  .card h1 { color: navy; font-size: 27px; margin: 4px 0 8px 0; }
+  .card h2 { color: #b34a12; font-size: 17px; margin: 14px 0 6px 0; }
+  #status { background: rgb(255, 243, 214); padding: 10px 12px; }
+  .row { padding: 5px 0; border-bottom: 1px solid #eee5d2; }
+  .note { color: #5a6472; font-size: 13px; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #141a24; color: #e8e4d8; }
+    .card { background: #1e2735; border-color: #33415a; }
+    .card h1 { color: #9db8e8; }
+    .card h2 { color: #f08a4b; }
+    #status { background: #2c2a1e; }
+    .row { border-bottom-color: #2c3850; }
+    .note { color: #9aa7ba; }
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="headline">Map/Set demo has not run yet</h1>
+  <p id="status">Waiting for the script below to run in the Crabby JS subset.</p>
+  <h2>What ran on this page</h2>
+  <div id="rows"></div>
+  <p class="note">Offline fixture: every row is produced by page script
+  using real Map/Set collections with insertion order, SameValueZero
+  keys, live iterators and the ES2025 set operations.</p>
+</div>
+<script>
+  function row(label, detail) {
+    const div = document.createElement("div");
+    div.className = "row";
+    div.textContent = label + " -- " + detail;
+    document.getElementById("rows").appendChild(div);
+  }
+  const tides = new Map([["tide", 1], ["pool", 2], ["rock", 3]]);
+  row("Map order", [...tides].map(e => e.join("=")).join(", ") +
+      " (size " + tides.size + ")");
+
+  const key = {pool: "north"};
+  const special = new Map([[key, "object"], [NaN, "nan"], [-0, "zero"]]);
+  row("SameValueZero", special.get(key) + " and " + special.get(NaN) +
+      " keys, -0 stored as +" + (1 / [...special.keys()][2] > 0 ? "0" : "?"));
+
+  row("Set dedupe", [...new Set([1, 2, 2, 3, 1])].join(",") + " from 1,2,2,3,1");
+
+  const live = new Map([["a", 1], ["b", 2], ["c", 3]]);
+  const seen = [];
+  live.forEach((v, k) => {
+    seen.push(k);
+    if (k === "a") { live.delete("b"); live.set("d", 4); }
+  });
+  row("live iterator", seen.join(",") + " after deleting b and adding d mid-loop");
+
+  const a = new Set([1, 2, 3]);
+  const b = new Set([3, 2, 4]);
+  row("set operations", "union " + [...a.union(b)].join(",") +
+      "; intersection " + [...a.intersection(b)].join(","));
+
+  const parity = Map.groupBy([1, 2, 3, 4], n => n % 2 === 0 ? "even" : "odd");
+  row("groupBy", "odd " + parity.get("odd").join(",") +
+      "; even " + parity.get("even").join(","));
+
+  const [first, ...rest] = new Set(["x", "y", "z"]);
+  row("spread + destructuring", "max " + Math.max(...new Set([3, 9, 4])) +
+      ", first " + first + ", rest " + rest.join(","));
+
+  document.getElementById("headline").textContent = "Map and Set are real";
+  document.getElementById("status").textContent =
+    "Insertion-ordered Map/Set with SameValueZero keys, live " +
+    "keys/values/entries iterators, forEach, ES2025 set operations " +
+    "and groupBy all ran in the Crabby JS subset.";
+</script>
+</body>
+</html>
