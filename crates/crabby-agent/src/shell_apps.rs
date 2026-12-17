@@ -3032,6 +3032,8 @@ impl SemanticApp for DiskmgrApp {
     }
     fn descriptors(&self) -> Vec<ActionDescriptor> {
         vec![
+            desc("diskmgr", "health", "Disk/partition/volume counts and attention summary", false, false, schema(&[])),
+            desc("diskmgr", "fstab", "Parsed /etc/fstab entries (read-only model)", false, false, schema(&[])),
             desc("diskmgr", "list", "List disks and volumes from the live snapshot", false, false, schema(&[])),
             desc("diskmgr", "actions_for", "Actions for a disk/partition/mount id with permission and risk", false, false, schema(&[("id", "string", true)])),
             desc("diskmgr", "plan", "Plan a disk action without executing; destructive kinds are disabled in the facade", false, false, schema(&[("kind", "string", true), ("id", "string", true)])),
@@ -3063,6 +3065,25 @@ impl SemanticApp for DiskmgrApp {
     ) -> Result<CallOutcome, BusError> {
         guard_args(args)?;
         match action {
+            "health" => read(Json::obj(vec![(
+                "summary",
+                Json::s(self.manager.health_summary()),
+            )])),
+            "fstab" => read(Json::obj(vec![(
+                "entries",
+                Json::Arr(
+                    crabby_diskmgr::read_fstab()
+                        .iter()
+                        .map(|e| {
+                            Json::obj(vec![
+                                ("spec", Json::s(&e.spec)),
+                                ("mount_point", Json::s(&e.mount_point)),
+                                ("fs_type", Json::s(&e.fs_type)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            )])),
             "list" => read(Json::obj(vec![
                 (
                     "disks",
