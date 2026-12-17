@@ -4802,6 +4802,24 @@ fn sync_with_client_auth_view<T: Transport>(
                 }
             }
         }
+        // Record the server-reported counts (LIST-STATUS) on the
+        // matching local folders for the sidebar badges. The
+        // mapping mirrors the sync loop below: system kinds by
+        // kind, custom folders by name. A listing without counts
+        // clears any stale badge instead of leaving it behind.
+        for remote in &remote_folders {
+            let local = store.folders.iter_mut().find(|f| {
+                f.account_id == account_id
+                    && if remote.kind != FolderKind::Custom {
+                        f.kind == remote.kind
+                    } else {
+                        f.kind == FolderKind::Custom && f.name.eq_ignore_ascii_case(&remote.name)
+                    }
+            });
+            if let Some(folder) = local {
+                folder.remote_status = remote.status;
+            }
+        }
         if !remote_folders.iter().any(|f| f.kind == FolderKind::Inbox) {
             remote_folders.insert(
                 0,
@@ -10847,6 +10865,90 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn sync_records_list_status_counts_on_local_folders() {
+        // Full sync against a LIST-STATUS server: counts land on
+        // the matching local folders (Inbox by kind, Archive by
+        // SPECIAL-USE kind) for the sidebar badges, and persist.
+        let handler = |r: &mut BufReader<TcpStream>, w: &mut TcpStream, t: &Transcript| {
+            send(w, "* OK mock ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(
+                        w,
+                        "* CAPABILITY IMAP4rev1 SPECIAL-USE LIST-EXTENDED LIST-STATUS\r\n",
+                    );
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" LIST") {
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                    send(
+                        w,
+                        "* STATUS \"INBOX\" (MESSAGES 17 RECENT 2 UNSEEN 3 UIDNEXT 18 UIDVALIDITY 777)\r\n",
+                    );
+                    send(
+                        w,
+                        "* LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"\r\n",
+                    );
+                    send(
+                        w,
+                        "* STATUS \"Archive\" (MESSAGES 2048 UNSEEN 12 UIDNEXT 3000 UIDVALIDITY 888)\r\n",
+                    );
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 0 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("UID SEARCH") {
+                    send(w, "* SEARCH\r\n");
+                    send(w, &format!("{tag} OK search done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} OK done\r\n"));
+                }
+            }
+        };
+        let (port, _transcript, server) = mock_server(handler);
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        client.logout().unwrap();
+        server.join().unwrap();
+        let inbox = store.system_folder(&acc, FolderKind::Inbox).unwrap();
+        assert_eq!(
+            inbox.remote_status,
+            Some(FolderStatus {
+                messages: Some(17),
+                recent: Some(2),
+                unseen: Some(3),
+                uid_next: Some(18),
+                uid_validity: Some(777),
+                highest_modseq: None,
+            })
+        );
+        let archive = store.system_folder(&acc, FolderKind::Archive).unwrap();
+        assert_eq!(archive.remote_status.unwrap().messages, Some(2048));
+        assert_eq!(archive.remote_status.unwrap().unseen, Some(12));
+        // Folders the server did not list keep no counts.
+        let trash = store.system_folder(&acc, FolderKind::Trash).unwrap();
+        assert_eq!(trash.remote_status, None);
+        // Counts survive the JSON store round-trip.
+        let restored = MailStore::deserialize(&store.serialize()).unwrap();
+        let inbox = restored.system_folder(&acc, FolderKind::Inbox).unwrap();
+        assert_eq!(inbox.remote_status.unwrap().unseen, Some(3));
     }
 
     #[test]

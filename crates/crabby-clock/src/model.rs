@@ -35,7 +35,11 @@ impl Stopwatch {
         self.started_at_ms.is_some()
     }
     pub fn elapsed_ms(&self, now_ms: i64) -> i64 {
-        self.accumulated_ms + self.started_at_ms.map(|s| (now_ms - s).max(0)).unwrap_or(0)
+        self.accumulated_ms.saturating_add(
+            self.started_at_ms
+                .map(|s| now_ms.saturating_sub(s).max(0))
+                .unwrap_or(0),
+        )
     }
     pub fn start(&mut self, now_ms: i64) {
         if self.started_at_ms.is_none() {
@@ -61,9 +65,12 @@ impl Stopwatch {
             return None;
         }
         let prev_total = self.laps.last().map(|l| l.total_ms).unwrap_or(0);
+        if total <= prev_total {
+            return None;
+        }
         let lap = Lap {
             index: self.laps.len() + 1,
-            lap_ms: total - prev_total,
+            lap_ms: total.saturating_sub(prev_total),
             total_ms: total,
         };
         self.laps.push(lap);
@@ -100,7 +107,10 @@ impl Stopwatch {
         if self.laps.is_empty() {
             None
         } else {
-            Some(self.laps.iter().map(|l| l.lap_ms).sum::<i64>() / self.laps.len() as i64)
+            Some(
+                (self.laps.iter().map(|l| l.lap_ms as i128).sum::<i128>() / self.laps.len() as i128)
+                    as i64,
+            )
         }
     }
 }
@@ -139,7 +149,10 @@ impl CountdownTimer {
     pub fn remaining_ms(&self, now_ms: i64) -> i64 {
         match self.state {
             TimerState::Idle => self.duration_ms,
-            TimerState::Running => self.ends_at_ms.map(|e| (e - now_ms).max(0)).unwrap_or(0),
+            TimerState::Running => self
+                .ends_at_ms
+                .map(|e| e.saturating_sub(now_ms).max(0))
+                .unwrap_or(0),
             TimerState::Paused => self.remaining_when_paused_ms,
             TimerState::Finished => 0,
         }
@@ -156,7 +169,7 @@ impl CountdownTimer {
             TimerState::Paused => self.remaining_when_paused_ms,
             _ => self.duration_ms,
         };
-        self.ends_at_ms = Some(now_ms + remaining);
+        self.ends_at_ms = Some(now_ms.saturating_add(remaining));
         self.state = TimerState::Running;
     }
     pub fn pause(&mut self, now_ms: i64) {
@@ -295,15 +308,17 @@ impl Alarm {
                 return Some(snooze);
             }
         }
-        let local_now = now_unix + offset_min as i64 * 60;
+        let local_now = now_unix.checked_add(offset_min as i64 * 60)?;
         let today = local_now.div_euclid(86_400);
         for ahead in 0..8 {
-            let day = today + ahead;
+            let day = today.checked_add(ahead)?;
             if self.repeats() && !self.days[weekday_from_days(day) as usize] {
                 continue;
             }
-            let trigger_local = day * 86_400 + self.hour as i64 * 3600 + self.minute as i64 * 60;
-            let trigger = trigger_local - offset_min as i64 * 60;
+            let trigger_local = day
+                .checked_mul(86_400)?
+                .checked_add(self.hour as i64 * 3600 + self.minute as i64 * 60)?;
+            let trigger = trigger_local.checked_sub(offset_min as i64 * 60)?;
             if trigger > now_unix {
                 return Some(trigger);
             }
@@ -328,18 +343,28 @@ impl Alarm {
             }
         }
         // Walk candidate days covering the window.
-        let local_from = from_unix + offset_min as i64 * 60;
-        let first_day = local_from.div_euclid(86_400) - 1;
+        let Some(local_from) = from_unix.checked_add(offset_min as i64 * 60) else {
+            return false;
+        };
+        let first_day = local_from.div_euclid(86_400).saturating_sub(1);
         // Cover the whole window (missed-alarm checks span the
         // time the app was closed), capped at a month.
-        let days = ((to_unix - from_unix) / 86_400 + 3).clamp(4, 34);
+        let span_days = (to_unix as i128 - from_unix as i128) / 86_400;
+        let days = (span_days + 3).clamp(4, 34) as i64;
         for ahead in 0..days {
-            let day = first_day + ahead;
+            let Some(day) = first_day.checked_add(ahead) else {
+                return false;
+            };
             if self.repeats() && !self.days[weekday_from_days(day) as usize] {
                 continue;
             }
-            let trigger = day * 86_400 + self.hour as i64 * 3600 + self.minute as i64 * 60
-                - offset_min as i64 * 60;
+            let Some(trigger) = day
+                .checked_mul(86_400)
+                .and_then(|t| t.checked_add(self.hour as i64 * 3600 + self.minute as i64 * 60))
+                .and_then(|t| t.checked_sub(offset_min as i64 * 60))
+            else {
+                return false;
+            };
             if trigger > from_unix && trigger <= to_unix {
                 return true;
             }
@@ -348,7 +373,7 @@ impl Alarm {
     }
 
     pub fn snooze(&mut self, now_unix: i64, minutes: i64) {
-        self.snooze_until_unix = Some(now_unix + minutes.max(1) * 60);
+        self.snooze_until_unix = Some(now_unix.saturating_add(minutes.clamp(1, 10_080) * 60));
     }
 
     /// Acknowledge a ring: clears snooze; one-shot alarms
@@ -380,7 +405,7 @@ pub fn missed_alarms<'a>(
     if last_seen_unix <= 0 || now_unix <= last_seen_unix {
         return Vec::new();
     }
-    let from = last_seen_unix.max(now_unix - 86_400);
+    let from = last_seen_unix.max(now_unix.saturating_sub(86_400));
     alarms
         .iter()
         .filter(|a| a.triggered_between(from, now_unix, offset_min))
@@ -566,7 +591,11 @@ impl Stopwatch {
     /// How far each lap was from the fastest, ms (0 = fastest).
     pub fn lap_deltas_ms(&self) -> Vec<i64> {
         match self.fastest_lap() {
-            Some(f) => self.laps.iter().map(|l| l.lap_ms - f.lap_ms).collect(),
+            Some(f) => self
+                .laps
+                .iter()
+                .map(|l| l.lap_ms.saturating_sub(f.lap_ms))
+                .collect(),
             None => Vec::new(),
         }
     }
@@ -587,16 +616,16 @@ impl CountdownTimer {
         match self.state {
             TimerState::Running => {
                 if let Some(end) = self.ends_at_ms {
-                    self.ends_at_ms = Some(end + extra);
+                    self.ends_at_ms = Some(end.saturating_add(extra));
                 }
-                self.duration_ms += extra;
+                self.duration_ms = self.duration_ms.saturating_add(extra);
             }
             TimerState::Paused => {
-                self.remaining_when_paused_ms += extra;
-                self.duration_ms += extra;
+                self.remaining_when_paused_ms = self.remaining_when_paused_ms.saturating_add(extra);
+                self.duration_ms = self.duration_ms.saturating_add(extra);
             }
             TimerState::Idle => {
-                self.duration_ms += extra;
+                self.duration_ms = self.duration_ms.saturating_add(extra);
                 self.remaining_when_paused_ms = self.duration_ms;
             }
             TimerState::Finished => {}
@@ -633,7 +662,13 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
             if v < 0 || (i > 0 && v >= 60) {
                 return Err("minutes/seconds must be under 60".into());
             }
-            secs = secs * 60 + v;
+            secs = secs
+                .checked_mul(60)
+                .and_then(|s| s.checked_add(v))
+                .ok_or_else(|| "duration is over 7 days".to_string())?;
+            if secs > 7 * 86_400 {
+                return Err("duration is over 7 days".into());
+            }
         }
         secs * 1000
     } else {
@@ -667,7 +702,13 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
             if value < 0.0 {
                 return Err("duration cannot be negative".into());
             }
-            total += (value * factor_ms).round() as i64;
+            let contribution = (value * factor_ms).round();
+            if !contribution.is_finite() || contribution > (7 * 86_400_000) as f64 {
+                return Err("duration is over 7 days".into());
+            }
+            total = total
+                .checked_add(contribution as i64)
+                .ok_or_else(|| "duration is over 7 days".to_string())?;
             any = true;
             rest = &rest[unit_len..];
         }
@@ -703,9 +744,13 @@ impl Alarm {
             }
         }
         let (offset, _) = crate::dst::effective_offset(city, now_unix);
-        let today = (now_unix + offset as i64 * 60).div_euclid(86_400);
+        let today = now_unix
+            .saturating_add(offset as i64 * 60)
+            .div_euclid(86_400);
         for ahead in 0..8 {
-            let day = today + ahead;
+            let Some(day) = today.checked_add(ahead) else {
+                return None;
+            };
             if self.repeats() && !self.days[weekday_from_days(day) as usize] {
                 continue;
             }
@@ -858,7 +903,10 @@ impl FocusSession {
     pub fn remaining_ms(&self, now_ms: i64) -> i64 {
         match self.state {
             TimerState::Idle => self.phase_duration_ms(),
-            TimerState::Running => self.ends_at_ms.map(|e| (e - now_ms).max(0)).unwrap_or(0),
+            TimerState::Running => self
+                .ends_at_ms
+                .map(|e| e.saturating_sub(now_ms).max(0))
+                .unwrap_or(0),
             TimerState::Paused => self.remaining_when_paused_ms,
             TimerState::Finished => 0,
         }
@@ -877,7 +925,7 @@ impl FocusSession {
             TimerState::Paused => self.remaining_when_paused_ms,
             _ => self.phase_duration_ms(),
         };
-        self.ends_at_ms = Some(now_ms + remaining);
+        self.ends_at_ms = Some(now_ms.saturating_add(remaining));
         self.state = TimerState::Running;
     }
 
@@ -914,9 +962,11 @@ impl FocusSession {
         self.phase = match finished {
             FocusPhase::Focus => {
                 if count_focus {
-                    self.focused_ms_total += self.focus_minutes * 60_000;
+                    self.focused_ms_total = self
+                        .focused_ms_total
+                        .saturating_add(self.focus_minutes * 60_000);
                 }
-                self.completed_total += 1;
+                self.completed_total = self.completed_total.saturating_add(1);
                 self.completed_in_set += 1;
                 if self.completed_in_set >= self.cycles_before_long {
                     self.completed_in_set = 0;
@@ -967,8 +1017,9 @@ impl FocusSession {
                     self.ends_at_ms = Some(end);
                     // Keep the paused snapshot consistent if the
                     // user pauses immediately after restoring.
-                    self.remaining_when_paused_ms =
-                        (end - now_ms).clamp(0, self.phase_duration_ms());
+                    self.remaining_when_paused_ms = end
+                        .saturating_sub(now_ms)
+                        .clamp(0, self.phase_duration_ms());
                     None
                 }
                 _ => {
@@ -1385,5 +1436,32 @@ mod tests {
         assert_eq!(search_cities("york").len(), 1);
         assert_eq!(search_cities("").len(), WORLD_CITIES.len());
         assert!(search_cities("atlantis").is_empty());
+    }
+    #[test]
+    fn extreme_values_saturate_or_refuse_instead_of_wrapping() {
+        let mut sw = Stopwatch::restore(i64::MAX - 10, Some(0), Vec::new());
+        assert_eq!(sw.elapsed_ms(i64::MAX), i64::MAX);
+        sw.pause(i64::MAX);
+        assert_eq!(sw.accumulated_ms(), i64::MAX);
+        let mut t = CountdownTimer::new(1, "huge", i64::MAX);
+        t.start(i64::MAX - 5);
+        assert_eq!(t.ends_at_ms(), Some(i64::MAX));
+        assert_eq!(t.extend(i64::MAX, i64::MAX), 0);
+        let mut a = Alarm::new(1, "x", 7, 30);
+        a.snooze(i64::MAX - 10, i64::MAX);
+        assert_eq!(a.snooze_until_unix, Some(i64::MAX));
+        assert_eq!(a.next_trigger(i64::MAX - 10, 840), Some(i64::MAX));
+        a.snooze_until_unix = None;
+        assert_eq!(a.next_trigger(i64::MAX, 840), None);
+        assert!(!a.triggered_between(i64::MIN, i64::MAX, 840));
+        assert!(parse_duration("999999999999999999h").is_err());
+        assert!(parse_duration("999999999999999999:00").is_err());
+        assert!(parse_duration("1h 999999999999999999m").is_err());
+        assert_eq!(parse_duration("7d").unwrap(), 7 * 86_400_000);
+        // Duplicate lap at same total is not a zero lap.
+        let mut sw = Stopwatch::new();
+        sw.start(0);
+        assert!(sw.lap(1000).is_some());
+        assert!(sw.lap(1000).is_none());
     }
 }

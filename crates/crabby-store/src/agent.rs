@@ -92,6 +92,8 @@ pub struct AppView {
 pub struct ManifestSummary {
     pub channel: String,
     pub generated_at: String,
+    /// Publisher expiry, when the signed manifest carries one.
+    pub expires_at: Option<String>,
     pub entries: usize,
     /// Publisher staged-rollout wave (100 = all devices).
     pub rollout_percent: u8,
@@ -152,10 +154,11 @@ impl AgentApi {
         app_id: &str,
         installed: Option<&crate::Version>,
     ) -> Option<String> {
-        // Below the signed security floor the wave does not
-        // defer, matching GUI offer evaluation.
+        // Below the signed security floor, or running a yanked
+        // build, the wave does not defer, matching GUI offer
+        // evaluation.
         if let (Some(installed), Some(entry)) = (installed, manifest.entry(app_id)) {
-            if entry.below_security_floor(installed) {
+            if entry.below_security_floor(installed) || entry.is_revoked(installed) {
                 return None;
             }
         }
@@ -238,6 +241,24 @@ impl AgentApi {
                     .is_none()
             })
             .collect())
+    }
+
+    /// Installed builds the last verified manifest yanks,
+    /// including when no replacement is offered yet.
+    pub fn revoked_installed(&self) -> Result<Vec<crate::RevokedInstalled>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let Some(manifest) = &self.verified_manifest else {
+            return Ok(Vec::new());
+        };
+        let installed: Vec<(String, crate::Version)> = self
+            .store
+            .installed()
+            .into_iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        Ok(crate::revoked_installed(&installed, manifest))
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
@@ -347,6 +368,7 @@ impl AgentApi {
         ManifestSummary {
             channel: manifest.channel.clone(),
             generated_at: manifest.generated_at.clone(),
+            expires_at: manifest.expires_at.clone(),
             entries: manifest.entries.len(),
             rollout_percent: manifest.effective_rollout_percent(),
             digest_hex: crate::hex_encode(&foundation::crypto::sha256(&manifest.canonical_bytes())),
@@ -412,6 +434,9 @@ impl AgentApi {
                 return Err(
                     "manifest is older than the last accepted manifest; refusing rollback".into(),
                 );
+            }
+            ManifestFreshness::Expired { .. } => {
+                return Err("manifest is past its publisher-signed expiry; refusing".into());
             }
             ManifestFreshness::Fresh { .. } | ManifestFreshness::Stale { .. } => {}
         }
@@ -540,6 +565,17 @@ impl AgentApi {
                 format!("refused: no manifest entry for {app_id:?}"),
             ));
         };
+        // A yanked offered build is never installed, fresh or
+        // as an update, however valid its artifact hash is.
+        if let Some(r) = entry.revocation(&entry.version) {
+            return Err(refuse(
+                self,
+                format!(
+                    "refused: {app_id} v{} was revoked by the publisher ({})",
+                    entry.version, r.reason
+                ),
+            ));
+        }
         if let Some(installed) = self.store.state(app_id).installed_version().cloned() {
             if entry.version <= installed {
                 return Err(refuse(self, format!("refused: manifest version {} is not newer than installed {installed} (no downgrade/reinstall)", entry.version)));
@@ -652,6 +688,7 @@ mod tests {
         let manifest = Manifest {
             channel: channel.into(),
             generated_at: generated_at.into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
@@ -662,6 +699,7 @@ mod tests {
                 release_notes: "Bug fixes".into(),
                 deltas: Vec::new(),
                 security_floor: None,
+                revoked: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -746,6 +784,7 @@ mod tests {
             let manifest = Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-16T00:00:00Z".into(),
+                expires_at: None,
                 rollout_percent: None,
                 entries: vec![ManifestEntry {
                     app_id: "com.crabbyfiles.files".into(),
@@ -756,6 +795,7 @@ mod tests {
                     release_notes: "Older build, same stamp".into(),
                     deltas: Vec::new(),
                     security_floor: None,
+                    revoked: Vec::new(),
                 }],
             };
             let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -798,6 +838,7 @@ mod tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-17T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: Some(65),
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
@@ -808,6 +849,7 @@ mod tests {
                 release_notes: "Security".into(),
                 deltas: Vec::new(),
                 security_floor: Some(Version::parse("0.1.5").unwrap()),
+                revoked: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -824,6 +866,105 @@ mod tests {
             let offers = api.update_offers().unwrap();
             assert_eq!(offers.len(), 1, "device {device:?}");
             assert!(offers[0].below_security_floor());
+            api.install("com.crabbyfiles.files", ARTIFACT, true, now + 1)
+                .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoked_builds_are_refused_and_revoked_installed_bypasses_wave() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-agent-revoked-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let now = 1_797_379_200 + 90_000;
+        let entry = |version: &str, revoked: Vec<crate::RevokedVersion>| ManifestEntry {
+            app_id: "com.crabbyfiles.files".into(),
+            version: Version::parse(version).unwrap(),
+            size_bytes: ARTIFACT.len() as u64,
+            sha256_hex: crate::hex_encode(&foundation::crypto::sha256(ARTIFACT)),
+            url: "https://crabbyfiles.com/releases/crabbyfiles.zip".into(),
+            release_notes: "fixture".into(),
+            deltas: Vec::new(),
+            security_floor: None,
+            revoked,
+        };
+        let write = |name: &str, rollout: Option<u8>, e: ManifestEntry| {
+            let signed = SignedManifest::sign(
+                Manifest {
+                    channel: "stable".into(),
+                    generated_at: "2026-12-17T00:00:00Z".into(),
+                    expires_at: None,
+                    rollout_percent: rollout,
+                    entries: vec![e],
+                },
+                &SEED,
+            )
+            .unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, signed.to_text()).unwrap();
+            path
+        };
+
+        // Emergency yank of the offered build itself: fresh
+        // install refused however valid the artifact is, and
+        // an installed copy is named with no replacement.
+        let yanked = write(
+            "manifest-yanked.txt",
+            None,
+            entry(
+                "0.1.6",
+                vec![crate::RevokedVersion {
+                    version: Version::parse("0.1.6").unwrap(),
+                    reason: "compromised artifact".into(),
+                }],
+            ),
+        );
+        let mut api = AgentApi::new(Some(pubkey), "stable", perms);
+        api.load_manifest(&yanked, true, now).unwrap();
+        let err = api
+            .install("com.crabbyfiles.files", ARTIFACT, true, now + 1)
+            .unwrap_err();
+        assert!(err.contains("revoked"), "{err}");
+        api.store
+            .set_installed("com.crabbyfiles.files", Version::parse("0.1.6").unwrap());
+        assert!(api.update_offers().unwrap().is_empty());
+        let named = api.revoked_installed().unwrap();
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].replacement, None);
+
+        // Installed yanked build, good replacement behind a
+        // 65% wave this device is outside (bucket 69): the
+        // escape update is still offered and installable, with
+        // or without a configured device id.
+        let escape = write(
+            "manifest-escape.txt",
+            Some(65),
+            entry(
+                "0.1.6",
+                vec![crate::RevokedVersion {
+                    version: Version::parse("0.1.5").unwrap(),
+                    reason: "data loss on save".into(),
+                }],
+            ),
+        );
+        for device in [Some("demo-device-0001"), None] {
+            let mut api = AgentApi::new(Some(pubkey), "stable", perms);
+            if let Some(id) = device {
+                api = api.with_device_id(id);
+            }
+            api.store
+                .set_installed("com.crabbyfiles.files", Version::parse("0.1.5").unwrap());
+            api.load_manifest(&escape, true, now).unwrap();
+            let offers = api.update_offers().unwrap();
+            assert_eq!(offers.len(), 1, "device {device:?}");
+            assert!(offers[0].installed_revoked());
             api.install("com.crabbyfiles.files", ARTIFACT, true, now + 1)
                 .unwrap();
         }
@@ -856,6 +997,7 @@ mod tests {
             let manifest = Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-17T00:00:00Z".into(),
+                expires_at: None,
                 rollout_percent: Some(65),
                 entries: vec![ManifestEntry {
                     app_id: "com.crabbyfiles.files".into(),
@@ -866,6 +1008,7 @@ mod tests {
                     release_notes: "Staged".into(),
                     deltas: Vec::new(),
                     security_floor: None,
+                    revoked: Vec::new(),
                 }],
             };
             let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -905,6 +1048,60 @@ mod tests {
         fresh
             .install("com.crabbyfiles.files", ARTIFACT, true, now + 7)
             .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_manifest_refused_by_agent_gate() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-expiry-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(Some(pubkey), "stable", perms);
+        let mut manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: Some("2026-12-20T00:00:00Z".into()),
+            rollout_percent: None,
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: Version::parse("0.1.4").unwrap(),
+                size_bytes: ARTIFACT.len() as u64,
+                sha256_hex: crate::hex_encode(&foundation::crypto::sha256(ARTIFACT)),
+                url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.4.zip".into(),
+                release_notes: String::new(),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+            }],
+        };
+        let path = dir.join("manifest-expiry.txt");
+        let signed = SignedManifest::sign(manifest.clone(), &SEED).unwrap();
+        std::fs::write(&path, signed.to_text()).unwrap();
+        let gen = crate::generated_at_epoch("2026-12-16T00:00:00Z").unwrap();
+        // Summary carries the expiry for the approver.
+        let summary = api.preview_manifest(&path, gen + 60).unwrap();
+        assert_eq!(summary.expires_at.as_deref(), Some("2026-12-20T00:00:00Z"));
+        // After expiry both preview and load refuse, and no
+        // manifest is accepted.
+        let after = crate::generated_at_epoch("2026-12-21T00:00:00Z").unwrap();
+        let err = api.preview_manifest(&path, after).unwrap_err();
+        assert!(err.contains("expiry"), "{err}");
+        assert!(api.load_manifest(&path, true, after).is_err());
+        assert!(api.verified_manifest_summary().is_none());
+        // The same manifest without an expiry line loads fine
+        // at that later time (stale is labeled, not refused).
+        manifest.expires_at = None;
+        let signed = SignedManifest::sign(manifest, &SEED).unwrap();
+        std::fs::write(&path, signed.to_text()).unwrap();
+        api.load_manifest(&path, true, after).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
