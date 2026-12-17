@@ -125,8 +125,9 @@ impl Library {
             };
             if options.attach_subtitles && track.kind == MediaKind::Video {
                 // Sidecars first (their cues actually parse),
-                // then embedded Matroska/WebM tracks (listed
-                // with flags; cue extraction not implemented).
+                // then embedded Matroska/WebM tracks (text
+                // cues extracted) and MP4 text tracks (listed;
+                // cue extraction not implemented).
                 track.subtitles = discover_sidecars(&track.path);
                 track.subtitles.extend(discover_embedded(&track.path));
             }
@@ -398,6 +399,42 @@ mod tests {
             movie.subtitles[0].format,
             crate::subtitles::SubtitleFormat::Embedded
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_probes_mp4_and_m4a_metadata_and_subtitles() {
+        let dir = temp_dir("mp4");
+        fs::write(
+            dir.join("harbor.mp4"),
+            crate::mp4::test_fixtures::sample_mp4(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("song.m4a"),
+            crate::mp4::test_fixtures::sample_m4a_moov_at_end(2048),
+        )
+        .unwrap();
+        let mut lib = Library::new();
+        let report = lib.scan(&[dir.clone()], &ScanOptions::default());
+        assert_eq!((report.audio, report.video), (1, 1));
+        let movie = lib
+            .tracks()
+            .iter()
+            .find(|t| t.kind == MediaKind::Video)
+            .unwrap();
+        assert_eq!(movie.duration_secs, Some(10.0));
+        assert_eq!(movie.subtitles.len(), 1);
+        assert_eq!(movie.subtitles[0].language, "spa");
+        let song = lib
+            .tracks()
+            .iter()
+            .find(|t| t.kind == MediaKind::Audio)
+            .unwrap();
+        assert_eq!(song.title, "Blue in Green");
+        assert_eq!(song.artist, "Miles Davis");
+        assert_eq!(song.album, "Kind of Blue");
+        assert_eq!(song.duration_secs, Some(187.0));
         let _ = fs::remove_dir_all(&dir);
     }
 

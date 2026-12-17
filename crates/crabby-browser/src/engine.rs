@@ -22,7 +22,9 @@
 //!   against the applied property set, `@layer` flattened, and
 //!   `@container` approximated against the viewport; cascade by
 //!   specificity then order; inherited text properties; box model
-//!   (margin/padding/width/height/max-width/border/background),
+//!   (margin/padding/width/height/max-width/border/background/
+//!   border-radius with elliptical/percentage radii, overlap
+//!   scaling, and rounded overflow clipping),
 //!   block layout and inline flow with word wrap, lists, tables
 //!   (equal-width columns), `pre`, headings, links, plus a
 //!   flex/grid subset: `flex-direction` (row/column + reverses),
@@ -2315,6 +2317,15 @@ fn supports_condition(cond: &str) -> bool {
         "place-self",
         "border-top",
         "border-bottom",
+        "border-radius",
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+        "border-start-start-radius",
+        "border-start-end-radius",
+        "border-end-end-radius",
+        "border-end-start-radius",
     ];
     KNOWN.contains(&property.as_str())
 }
@@ -2878,6 +2889,143 @@ impl Offset {
     }
 }
 
+/// One `border-radius` component: a length, or a percentage
+/// (horizontal radii resolve against the border-box width,
+/// vertical against its height, per CSS Backgrounds 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RadiusValue {
+    #[default]
+    Zero,
+    Px(f32),
+    Pct(f32),
+}
+
+impl RadiusValue {
+    pub fn resolve(&self, basis: f32) -> f32 {
+        match self {
+            RadiusValue::Zero => 0.0,
+            RadiusValue::Px(px) => *px,
+            RadiusValue::Pct(pct) => basis * pct / 100.0,
+        }
+        .max(0.0)
+    }
+    fn is_zero(&self) -> bool {
+        matches!(self, RadiusValue::Zero)
+            || matches!(self, RadiusValue::Px(px) | RadiusValue::Pct(px) if *px <= 0.0)
+    }
+}
+
+/// Computed `border-radius`: per-corner elliptical radii in
+/// CSS corner order (top-left, top-right, bottom-right,
+/// bottom-left), each `(horizontal, vertical)`. Not inherited.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BorderRadius {
+    pub corners: [(RadiusValue, RadiusValue); 4],
+}
+
+/// Resolved corner radii in px, same corner order: what paint
+/// items and clips carry (already zoom-scaled there).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CornerRadii {
+    pub corners: [(f32, f32); 4],
+}
+
+impl CornerRadii {
+    pub const ZERO: CornerRadii = CornerRadii {
+        corners: [(0.0, 0.0); 4],
+    };
+    pub fn is_zero(&self) -> bool {
+        self.corners.iter().all(|&(rx, ry)| !(rx > 0.0 && ry > 0.0))
+    }
+    /// Radii shrunk by a uniform inset (border width, or
+    /// border+padding for the content box): the inner curve.
+    /// A corner whose radius does not exceed the inset
+    /// becomes square, per spec.
+    pub fn inset(&self, by: f32) -> CornerRadii {
+        self.inset_xy(by, by)
+    }
+    pub fn inset_xy(&self, by_x: f32, by_y: f32) -> CornerRadii {
+        let mut corners = [(0.0, 0.0); 4];
+        for (out, &(rx, ry)) in corners.iter_mut().zip(&self.corners) {
+            let (rx, ry) = ((rx - by_x).max(0.0), (ry - by_y).max(0.0));
+            if rx > 0.0 && ry > 0.0 {
+                *out = (rx, ry);
+            }
+        }
+        CornerRadii { corners }
+    }
+    pub fn scaled(&self, k: f32) -> CornerRadii {
+        let mut corners = [(0.0, 0.0); 4];
+        for (out, &(rx, ry)) in corners.iter_mut().zip(&self.corners) {
+            if rx > 0.0 && ry > 0.0 {
+                *out = (rx * k, ry * k);
+            }
+        }
+        CornerRadii { corners }
+    }
+    /// Point containment for a rounded rect at `(x, y, w, h)`
+    /// with these radii: inside the rect and outside every
+    /// corner cutout (ellipse equation per corner).
+    pub fn contains(&self, x: f32, y: f32, w: f32, h: f32, px: f32, py: f32) -> bool {
+        if px < x || px >= x + w || py < y || py >= y + h {
+            return false;
+        }
+        let [tl, tr, br, bl] = self.corners;
+        let cut = |rx: f32, ry: f32, cx: f32, cy: f32| {
+            rx > 0.0 && ry > 0.0 && ((px - cx) / rx).powi(2) + ((py - cy) / ry).powi(2) > 1.0
+        };
+        !(px < x + tl.0 && py < y + tl.1 && cut(tl.0, tl.1, x + tl.0, y + tl.1)
+            || px >= x + w - tr.0 && py < y + tr.1 && cut(tr.0, tr.1, x + w - tr.0, y + tr.1)
+            || px >= x + w - br.0
+                && py >= y + h - br.1
+                && cut(br.0, br.1, x + w - br.0, y + h - br.1)
+            || px < x + bl.0 && py >= y + h - bl.1 && cut(bl.0, bl.1, x + bl.0, y + h - bl.1))
+    }
+}
+
+impl BorderRadius {
+    pub fn is_zero(&self) -> bool {
+        self.corners
+            .iter()
+            .all(|(rx, ry)| rx.is_zero() || ry.is_zero())
+    }
+    /// Resolve against a border box of `w` x `h`, applying
+    /// the corner-overlap rule (CSS Backgrounds 3 section
+    /// 4.5): when adjacent radii overflow a side, every
+    /// radius scales by the smallest side ratio, so curves
+    /// meet but never cross. A corner with either radius
+    /// zero is square.
+    pub fn resolve(&self, w: f32, h: f32) -> CornerRadii {
+        let (w, h) = (w.max(0.0), h.max(0.0));
+        let mut corners = [(0.0, 0.0); 4];
+        for (out, (rx, ry)) in corners.iter_mut().zip(&self.corners) {
+            let (rx, ry) = (rx.resolve(w), ry.resolve(h));
+            if rx > 0.0 && ry > 0.0 {
+                *out = (rx, ry);
+            }
+        }
+        let [tl, tr, br, bl] = corners;
+        let mut f = 1.0f32;
+        for (side, sum) in [
+            (w, tl.0 + tr.0),
+            (h, tr.1 + br.1),
+            (w, bl.0 + br.0),
+            (h, tl.1 + bl.1),
+        ] {
+            if sum > side && sum > 0.0 {
+                f = f.min(side / sum);
+            }
+        }
+        if f < 1.0 {
+            for corner in &mut corners {
+                corner.0 *= f;
+                corner.1 *= f;
+            }
+        }
+        CornerRadii { corners }
+    }
+}
+
 /// One axis of `overflow`. `Hidden`, `Auto` and `Scroll` are
 /// the scrollable values: they clip descendants to the padding
 /// box and establish a block formatting context. `Auto` shows
@@ -3111,6 +3259,10 @@ pub struct ComputedStyle {
     pub line_height: f32,
     pub border_width: f32,
     pub border_color: Option<CssColor>,
+    /// `border-radius` (not inherited): rounds the
+    /// background/border painting and, with non-visible
+    /// overflow, the descendant clip shape.
+    pub border_radius: BorderRadius,
     pub monospace: bool,
 }
 
@@ -3174,6 +3326,7 @@ impl Default for ComputedStyle {
             line_height: 1.35,
             border_width: 0.0,
             border_color: None,
+            border_radius: BorderRadius::default(),
             monospace: false,
         }
     }
@@ -3380,6 +3533,96 @@ fn parse_length(v: &str, font_size: f32) -> Option<f32> {
     v.parse::<f32>().ok()
 }
 
+/// One `border-radius` component token: a non-negative
+/// length or percentage. `calc()` and other functions are
+/// outside the subset and reject the whole declaration, as
+/// a negative radius does in CSS.
+fn parse_radius_value(token: &str, font_size: f32) -> Option<RadiusValue> {
+    let t = token.trim().to_ascii_lowercase();
+    if t.is_empty() || t.contains('(') {
+        return None;
+    }
+    if let Some(pct) = t.strip_suffix('%') {
+        let pct: f32 = pct.parse().ok()?;
+        if !pct.is_finite() || pct < 0.0 {
+            return None;
+        }
+        return Some(if pct == 0.0 {
+            RadiusValue::Zero
+        } else {
+            RadiusValue::Pct(pct.min(1000.0))
+        });
+    }
+    let px = parse_length(&t, font_size)?;
+    if !px.is_finite() || px < 0.0 {
+        return None;
+    }
+    Some(if px == 0.0 {
+        RadiusValue::Zero
+    } else {
+        RadiusValue::Px(px.min(10000.0))
+    })
+}
+
+/// Expand 1-4 radius values to corner order (TL, TR, BR, BL)
+/// per the shorthand rules: 2 values pair TL/BR and TR/BL,
+/// 3 values pair TR/BL.
+fn expand_radius_values(values: &[RadiusValue]) -> Option<[RadiusValue; 4]> {
+    Some(match values {
+        [a] => [*a; 4],
+        [a, b] => [*a, *b, *a, *b],
+        [a, b, c] => [*a, *b, *c, *b],
+        [a, b, c, d] => [*a, *b, *c, *d],
+        _ => return None,
+    })
+}
+
+/// Parse the `border-radius` shorthand:
+/// `<length-percentage>{1,4} [ / <length-percentage>{1,4} ]?`
+/// (horizontal radii, then vertical after the slash; without
+/// a slash vertical equals horizontal). The slash may hug
+/// its neighbors (`10px/20px`). Any invalid token rejects
+/// the declaration whole, leaving earlier values in place.
+fn parse_border_radius(v: &str, font_size: f32) -> Option<BorderRadius> {
+    let mut sides = v.split('/');
+    let horizontal = sides.next()?;
+    let vertical = sides.next();
+    if sides.next().is_some() {
+        return None;
+    }
+    let parse_side = |side: &str| -> Option<[RadiusValue; 4]> {
+        let values: Option<Vec<RadiusValue>> = side
+            .split_whitespace()
+            .map(|t| parse_radius_value(t, font_size))
+            .collect();
+        expand_radius_values(&values?)
+    };
+    let horizontal = parse_side(horizontal)?;
+    let vertical = match vertical {
+        Some(side) => parse_side(side)?,
+        None => horizontal,
+    };
+    let mut corners = [(RadiusValue::Zero, RadiusValue::Zero); 4];
+    for (i, corner) in corners.iter_mut().enumerate() {
+        *corner = (horizontal[i], vertical[i]);
+    }
+    Some(BorderRadius { corners })
+}
+
+/// Parse a corner longhand: `<length-percentage>{1,2}`
+/// (horizontal, then vertical when present).
+fn parse_corner_radius(v: &str, font_size: f32) -> Option<(RadiusValue, RadiusValue)> {
+    let values: Option<Vec<RadiusValue>> = v
+        .split_whitespace()
+        .map(|t| parse_radius_value(t, font_size))
+        .collect();
+    match values?.as_slice() {
+        [a] => Some((*a, *a)),
+        [a, b] => Some((*a, *b)),
+        _ => None,
+    }
+}
+
 fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
     for (name, value) in decls {
         let v = value.as_str();
@@ -3522,6 +3765,33 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                 }
             }
             "border-color" => style.border_color = CssColor::parse(v),
+            "border-radius" => {
+                if let Some(radius) = parse_border_radius(v, style.font_size) {
+                    style.border_radius = radius;
+                }
+            }
+            // Corner longhands; logical names map under the
+            // engine's LTR assumption (start=left, end=right).
+            "border-top-left-radius" | "border-start-start-radius" => {
+                if let Some(corner) = parse_corner_radius(v, style.font_size) {
+                    style.border_radius.corners[0] = corner;
+                }
+            }
+            "border-top-right-radius" | "border-start-end-radius" => {
+                if let Some(corner) = parse_corner_radius(v, style.font_size) {
+                    style.border_radius.corners[1] = corner;
+                }
+            }
+            "border-bottom-right-radius" | "border-end-end-radius" => {
+                if let Some(corner) = parse_corner_radius(v, style.font_size) {
+                    style.border_radius.corners[2] = corner;
+                }
+            }
+            "border-bottom-left-radius" | "border-end-start-radius" => {
+                if let Some(corner) = parse_corner_radius(v, style.font_size) {
+                    style.border_radius.corners[3] = corner;
+                }
+            }
             "height" => {
                 if let Some(pct) = v.trim().strip_suffix('%') {
                     style.height_pct = pct.parse::<f32>().ok();
@@ -4434,6 +4704,10 @@ pub struct ScrollBox {
     /// Ancestor overflow clip, if any: the part of this box
     /// that actually paints / can be hit.
     pub clip: Option<ClipRect>,
+    /// Inner (padding-box) corner radii from the box's
+    /// `border-radius`, zoomed px: scrollbar tracks/thumbs
+    /// paint inside this curve and corner cutouts do not hit.
+    pub radii: CornerRadii,
 }
 
 impl ScrollBox {
@@ -4453,11 +4727,11 @@ impl ScrollBox {
             || (self.overflow_x == Overflow::Auto && self.max_x() > 0.0)
     }
     pub fn contains(&self, px: f32, py: f32) -> bool {
-        if !(px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h) {
+        if !self.radii.contains(self.x, self.y, self.w, self.h, px, py) {
             return false;
         }
         match self.clip {
-            Some(c) => px >= c.x && px < c.right() && py >= c.y && py < c.bottom(),
+            Some(c) => c.contains(px, py),
             None => true,
         }
     }
@@ -4468,12 +4742,12 @@ impl ScrollBox {
             return None;
         }
         let corner = if self.shows_hbar() { SCROLLBAR_W } else { 0.0 };
-        Some(ClipRect {
-            x: self.x + self.w - SCROLLBAR_W,
-            y: self.y,
-            w: SCROLLBAR_W,
-            h: (self.h - corner).max(0.0),
-        })
+        Some(ClipRect::new(
+            self.x + self.w - SCROLLBAR_W,
+            self.y,
+            SCROLLBAR_W,
+            (self.h - corner).max(0.0),
+        ))
     }
     /// Horizontal track strip at the padding box's bottom edge.
     pub fn hbar_track(&self) -> Option<ClipRect> {
@@ -4481,32 +4755,22 @@ impl ScrollBox {
             return None;
         }
         let corner = if self.shows_vbar() { SCROLLBAR_W } else { 0.0 };
-        Some(ClipRect {
-            x: self.x,
-            y: self.y + self.h - SCROLLBAR_W,
-            w: (self.w - corner).max(0.0),
-            h: SCROLLBAR_W,
-        })
+        Some(ClipRect::new(
+            self.x,
+            self.y + self.h - SCROLLBAR_W,
+            (self.w - corner).max(0.0),
+            SCROLLBAR_W,
+        ))
     }
     pub fn vbar_thumb(&self) -> Option<ClipRect> {
         let track = self.vbar_track()?;
         let (start, len) = scrollbar_thumb(track.h, self.h, self.content_h, self.scroll_y);
-        Some(ClipRect {
-            x: track.x,
-            y: track.y + start,
-            w: track.w,
-            h: len,
-        })
+        Some(ClipRect::new(track.x, track.y + start, track.w, len))
     }
     pub fn hbar_thumb(&self) -> Option<ClipRect> {
         let track = self.hbar_track()?;
         let (start, len) = scrollbar_thumb(track.w, self.w, self.content_w, self.scroll_x);
-        Some(ClipRect {
-            x: track.x + start,
-            y: track.y,
-            w: len,
-            h: track.h,
-        })
+        Some(ClipRect::new(track.x + start, track.y, len, track.h))
     }
     /// Scrollbar part under a point, if any. Points clipped
     /// away by an ancestor overflow box do not hit.
@@ -4546,8 +4810,7 @@ impl ScrollBox {
         out.x += dx;
         out.y += dy;
         if let Some(clip) = &mut out.clip {
-            clip.x += dx;
-            clip.y += dy;
+            clip.shift(dx, dy);
         }
         out
     }
@@ -4562,32 +4825,127 @@ impl ScrollBox {
 /// bracket. The shell rasterizes each item under this clip,
 /// so backgrounds, borders, text glyphs, images, and form
 /// controls all crop (never squash) at the padding edge.
+/// When an ancestor has `border-radius`, its clip is the
+/// rounded padding-box shape: the rect fields stay the
+/// bounding intersection (culling, hit shrinking, scroll
+/// extents) and `shapes` carries up to
+/// [`MAX_ROUNDED_CLIPS`] rounded shapes the shell also cuts
+/// by, innermost first. Deeper rounded nesting than the cap
+/// keeps the rect clip for the outer boxes (labeled limit).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipRect {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    pub shapes: [Option<RoundedClip>; MAX_ROUNDED_CLIPS],
+}
+
+/// Rounded shapes one clip can carry (see [`ClipRect`]).
+pub const MAX_ROUNDED_CLIPS: usize = 4;
+
+/// One ancestor's rounded overflow clip: its padding box
+/// with inner corner radii, in zoomed document px.
+/// `clip_x`/`clip_y` are false for one-axis clipping
+/// (`overflow-x: clip`, `overflow-y: visible`): the curve
+/// then cuts only where the point is inside the box on the
+/// visible axis too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoundedClip {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub radii: CornerRadii,
+    pub clip_x: bool,
+    pub clip_y: bool,
+}
+
+impl RoundedClip {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        let inside_x = px >= self.x && px < self.x + self.w;
+        let inside_y = py >= self.y && py < self.y + self.h;
+        if self.clip_x && !inside_x || self.clip_y && !inside_y {
+            return false;
+        }
+        if !inside_x || !inside_y {
+            // Past the box on a visible axis: no cut.
+            return true;
+        }
+        self.radii.contains(self.x, self.y, self.w, self.h, px, py)
+    }
+    fn shift(&mut self, dx: f32, dy: f32) {
+        self.x += dx;
+        self.y += dy;
+    }
 }
 
 impl ClipRect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> ClipRect {
+        ClipRect {
+            x,
+            y,
+            w,
+            h,
+            shapes: [None; MAX_ROUNDED_CLIPS],
+        }
+    }
     pub fn right(&self) -> f32 {
         self.x + self.w
     }
     pub fn bottom(&self) -> f32 {
         self.y + self.h
     }
+    pub fn is_rounded(&self) -> bool {
+        self.shapes.iter().any(Option::is_some)
+    }
+    pub fn rounded_shapes(&self) -> impl Iterator<Item = &RoundedClip> {
+        self.shapes.iter().filter_map(Option::as_ref)
+    }
+    /// This clip with one more rounded shape intersected in
+    /// (dropped when the cap is full or already present).
+    pub fn with_shape(mut self, shape: RoundedClip) -> ClipRect {
+        if shape.radii.is_zero() || self.shapes.contains(&Some(shape)) {
+            return self;
+        }
+        if let Some(slot) = self.shapes.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(shape);
+        }
+        self
+    }
+    /// Point containment: bounding rect plus every rounded
+    /// shape's corner cutouts.
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x
+            && px < self.right()
+            && py >= self.y
+            && py < self.bottom()
+            && self.rounded_shapes().all(|shape| shape.contains(px, py))
+    }
+    pub fn shift(&mut self, dx: f32, dy: f32) {
+        self.x += dx;
+        self.y += dy;
+        for shape in self.shapes.iter_mut().flatten() {
+            shape.shift(dx, dy);
+        }
+    }
     /// Intersection; an empty result keeps zero width/height
-    /// at the clamped origin so nothing paints.
+    /// at the clamped origin so nothing paints. Rounded
+    /// shapes from both sides carry over (innermost -- this
+    /// clip's -- first).
     pub fn intersect(&self, other: ClipRect) -> ClipRect {
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
-        ClipRect {
+        let mut out = ClipRect::new(
             x,
             y,
-            w: (self.right().min(other.right()) - x).max(0.0),
-            h: (self.bottom().min(other.bottom()) - y).max(0.0),
+            (self.right().min(other.right()) - x).max(0.0),
+            (self.bottom().min(other.bottom()) - y).max(0.0),
+        );
+        for shape in self.rounded_shapes().chain(other.rounded_shapes()) {
+            out = out.with_shape(*shape);
         }
+        out
     }
 }
 
@@ -4599,6 +4957,10 @@ pub enum Paint {
         w: f32,
         h: f32,
         color: CssColor,
+        /// Per-corner radii when this fill is a box background
+        /// with `border-radius` (zoomed px); zero for plain
+        /// rectangular fills.
+        radii: CornerRadii,
         /// Stacking key: layout stable-sorts paint by this, so
         /// floats/positioned boxes layer over in-flow content
         /// and z-index orders positioned siblings. Approximates
@@ -4606,6 +4968,21 @@ pub enum Paint {
         /// engine docs); 0 = ordinary in-flow fill.
         z: i32,
         /// Ancestor overflow clip, if any (see [`ClipRect`]).
+        clip: Option<ClipRect>,
+    },
+    /// Border ring of a box with `border-radius`: the area
+    /// between the outer curve (`radii`) and the inner curve
+    /// shrunk by `width`. Square-corner borders keep the
+    /// older four-strip `Fill` painting.
+    Border {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        width: f32,
+        color: CssColor,
+        radii: CornerRadii,
+        z: i32,
         clip: Option<ClipRect>,
     },
     Text {
@@ -4666,6 +5043,7 @@ impl Paint {
     pub fn clip(&self) -> Option<ClipRect> {
         match self {
             Paint::Fill { clip, .. }
+            | Paint::Border { clip, .. }
             | Paint::Text { clip, .. }
             | Paint::Image { clip, .. }
             | Paint::Control { clip, .. } => *clip,
@@ -4674,6 +5052,7 @@ impl Paint {
     fn clip_mut(&mut self) -> &mut Option<ClipRect> {
         match self {
             Paint::Fill { clip, .. }
+            | Paint::Border { clip, .. }
             | Paint::Text { clip, .. }
             | Paint::Image { clip, .. }
             | Paint::Control { clip, .. } => clip,
@@ -4682,6 +5061,7 @@ impl Paint {
     pub fn z(&self) -> i32 {
         match self {
             Paint::Fill { z, .. }
+            | Paint::Border { z, .. }
             | Paint::Text { z, .. }
             | Paint::Image { z, .. }
             | Paint::Control { z, .. } => *z,
@@ -4695,13 +5075,9 @@ impl Paint {
 fn paint_bounds(item: &Paint) -> ClipRect {
     match item {
         Paint::Fill { x, y, w, h, .. }
+        | Paint::Border { x, y, w, h, .. }
         | Paint::Image { x, y, w, h, .. }
-        | Paint::Control { x, y, w, h, .. } => ClipRect {
-            x: *x,
-            y: *y,
-            w: *w,
-            h: *h,
-        },
+        | Paint::Control { x, y, w, h, .. } => ClipRect::new(*x, *y, *w, *h),
         Paint::Text {
             x,
             y,
@@ -4709,12 +5085,12 @@ fn paint_bounds(item: &Paint) -> ClipRect {
             size,
             bold,
             ..
-        } => ClipRect {
-            x: *x,
-            y: y - size,
-            w: approx_measure(text, *size, *bold, None),
-            h: size * 1.35,
-        },
+        } => ClipRect::new(
+            *x,
+            y - size,
+            approx_measure(text, *size, *bold, None),
+            size * 1.35,
+        ),
     }
 }
 
@@ -4766,6 +5142,12 @@ pub struct Layout {
     pub viewport_overflow_source: ViewportOverflowSource,
     /// Body background if the page set one.
     pub background: Option<CssColor>,
+    /// Corner radii (zoomed px) for the viewport clip when
+    /// the element whose overflow propagated to the viewport
+    /// has `border-radius` and a viewport axis is `hidden`:
+    /// page paint and the canvas background round to this
+    /// curve. Zero otherwise.
+    pub viewport_radii: CornerRadii,
     /// Fragment targets: element `id` (and `<a name>`) to its
     /// zoomed y offset, first in document order wins. The shell
     /// scrolls here for `#fragment` navigation.
@@ -4872,6 +5254,12 @@ pub fn approx_measure(
 struct Atomic {
     w: f32,
     h: f32,
+    /// Element `border-radius`: replaced/control content
+    /// clips to the curve even with visible overflow (the
+    /// avatar-image case). Resolved against the placed size
+    /// at emit time; block-level atomics re-resolve against
+    /// the border box in `layout_block_inner`.
+    radius: BorderRadius,
     kind: AtomicKind,
 }
 
@@ -5368,6 +5756,7 @@ pub fn layout_document_viewport_with_scroll(
         .map(|item| {
             let bottom = match item {
                 Paint::Fill { y, h, .. }
+                | Paint::Border { y, h, .. }
                 | Paint::Image { y, h, .. }
                 | Paint::Control { y, h, .. } => y + h,
                 Paint::Text { y, size, .. } => y + size * 0.35,
@@ -5406,31 +5795,59 @@ pub fn layout_document_viewport_with_scroll(
     // extent for the shell's page scroll. Extents above were
     // measured first, so `Layout::width/height` still report
     // the full scrollable size.
+    // Border-radius on the element whose overflow propagated
+    // to the viewport rounds the viewport clip itself (the
+    // root path of overflow clipping): the shape is the
+    // viewport rect with that element's radii resolved
+    // against it, cutting only the hidden axes.
+    let viewport_radii = if root_overflow.viewport_x == Overflow::Hidden
+        || root_overflow.viewport_y == Overflow::Hidden
+    {
+        let source_style = match root_overflow.source {
+            ViewportOverflowSource::Body => &body_style,
+            _ => &parent_style,
+        };
+        source_style
+            .border_radius
+            .resolve(width, height_vp)
+            .scaled(zoom)
+    } else {
+        CornerRadii::ZERO
+    };
     if root_overflow.viewport_x == Overflow::Hidden || root_overflow.viewport_y == Overflow::Hidden
     {
         const SPAN: f32 = 1_000_000.0;
-        let rect = ClipRect {
-            x: if root_overflow.viewport_x == Overflow::Hidden {
+        let rect = ClipRect::new(
+            if root_overflow.viewport_x == Overflow::Hidden {
                 0.0
             } else {
                 -SPAN
             },
-            y: if root_overflow.viewport_y == Overflow::Hidden {
+            if root_overflow.viewport_y == Overflow::Hidden {
                 0.0
             } else {
                 -SPAN
             },
-            w: if root_overflow.viewport_x == Overflow::Hidden {
+            if root_overflow.viewport_x == Overflow::Hidden {
                 width * zoom
             } else {
                 SPAN * 2.0
             },
-            h: if root_overflow.viewport_y == Overflow::Hidden {
+            if root_overflow.viewport_y == Overflow::Hidden {
                 height_vp * zoom
             } else {
                 SPAN * 2.0
             },
-        };
+        )
+        .with_shape(RoundedClip {
+            x: 0.0,
+            y: 0.0,
+            w: width * zoom,
+            h: height_vp * zoom,
+            radii: viewport_radii,
+            clip_x: root_overflow.viewport_x == Overflow::Hidden,
+            clip_y: root_overflow.viewport_y == Overflow::Hidden,
+        });
         for item in &mut ctx.items {
             let clip = item.clip_mut();
             *clip = Some(match *clip {
@@ -5439,26 +5856,14 @@ pub fn layout_document_viewport_with_scroll(
             });
         }
         for link in &mut ctx.links {
-            let hit = ClipRect {
-                x: link.x,
-                y: link.y,
-                w: link.w,
-                h: link.h,
-            }
-            .intersect(rect);
+            let hit = ClipRect::new(link.x, link.y, link.w, link.h).intersect(rect);
             link.x = hit.x;
             link.y = hit.y;
             link.w = hit.w;
             link.h = hit.h;
         }
         for control in &mut ctx.controls {
-            let hit = ClipRect {
-                x: control.x,
-                y: control.y,
-                w: control.w,
-                h: control.h,
-            }
-            .intersect(rect);
+            let hit = ClipRect::new(control.x, control.y, control.w, control.h).intersect(rect);
             control.x = hit.x;
             control.y = hit.y;
             control.w = hit.w;
@@ -5489,6 +5894,7 @@ pub fn layout_document_viewport_with_scroll(
         viewport_overflow_y: root_overflow.viewport_y,
         viewport_overflow_source: root_overflow.source,
         background,
+        viewport_radii,
         anchors: ctx
             .anchors
             .into_iter()
@@ -5985,7 +6391,9 @@ impl Ctx<'_> {
                     } else {
                         atomic.h
                     };
+                    let emitted = self.items.len();
                     self.emit_atomic(&atomic, content_x, content_y, aw, ah);
+                    self.fix_atomic_radius(emitted, &style, box_x, box_y, box_w, ah);
                     ah
                 }
                 None => 0.0,
@@ -5994,7 +6402,9 @@ impl Ctx<'_> {
             match self.control_atomic(el, &style) {
                 Some(atomic) => {
                     let aw = atomic.w.min(content_w.max(24.0));
+                    let emitted = self.items.len();
                     self.emit_atomic(&atomic, content_x, content_y, aw, atomic.h);
+                    self.fix_atomic_radius(emitted, &style, box_x, box_y, box_w, atomic.h);
                     atomic.h
                 }
                 None => 0.0,
@@ -6078,12 +6488,12 @@ impl Ctx<'_> {
         let mut pending_scroll_box = None;
         if eff_x.is_user_scrollable() || eff_y.is_user_scrollable() {
             let bw = style.border_width;
-            let pad = ClipRect {
-                x: (box_x + bw) * self.zoom,
-                y: (box_y + bw) * self.zoom,
-                w: (box_w - bw * 2.0).max(0.0) * self.zoom,
-                h: (box_h - bw * 2.0).max(0.0) * self.zoom,
-            };
+            let pad = ClipRect::new(
+                (box_x + bw) * self.zoom,
+                (box_y + bw) * self.zoom,
+                (box_w - bw * 2.0).max(0.0) * self.zoom,
+                (box_h - bw * 2.0).max(0.0) * self.zoom,
+            );
             let natural_h = (style.padding[0] + natural_content_h + style.padding[2]) * self.zoom;
             let (content_w, content_h) = self.scrollable_extent(clip_start, pad, natural_h);
             let idx = self
@@ -6129,6 +6539,11 @@ impl Ctx<'_> {
                 overflow_y: eff_y,
                 z: self.z_key(3),
                 clip: None,
+                radii: style
+                    .border_radius
+                    .resolve(box_w, box_h)
+                    .inset(bw)
+                    .scaled(self.zoom),
             });
         }
         self.apply_overflow_clip(clip_start, &style, box_x, box_y, box_w, box_h);
@@ -6138,6 +6553,12 @@ impl Ctx<'_> {
             // apply_overflow_clip's scroll-box pass.
             self.scroll_boxes.push(scroll_box);
         }
+        // Border-radius resolves against the border box once
+        // its size is final (percentages + overlap scaling);
+        // background and border paint follow the outer curve,
+        // the overflow clip in apply_overflow_clip follows
+        // the inner (padding-box) curve.
+        let radii = style.border_radius.resolve(box_w, box_h).scaled(self.zoom);
         if let Some(bg) = style.background {
             self.items.insert(
                 insert_at,
@@ -6147,6 +6568,7 @@ impl Ctx<'_> {
                     w: box_w * self.zoom,
                     h: box_h * self.zoom,
                     color: bg,
+                    radii,
                     z: self.z_key(0),
                     clip: None,
                 },
@@ -6157,13 +6579,27 @@ impl Ctx<'_> {
                 .border_color
                 .unwrap_or(CssColor::rgb(0x99, 0x99, 0x99));
             let bw = style.border_width;
-            for (fx, fy, fw, fh) in [
-                (box_x, box_y, box_w, bw),
-                (box_x, box_y + box_h - bw, box_w, bw),
-                (box_x, box_y, bw, box_h),
-                (box_x + box_w - bw, box_y, bw, box_h),
-            ] {
-                self.fill(fx, fy, fw, fh, color);
+            if radii.is_zero() {
+                for (fx, fy, fw, fh) in [
+                    (box_x, box_y, box_w, bw),
+                    (box_x, box_y + box_h - bw, box_w, bw),
+                    (box_x, box_y, bw, box_h),
+                    (box_x + box_w - bw, box_y, bw, box_h),
+                ] {
+                    self.fill(fx, fy, fw, fh, color);
+                }
+            } else {
+                self.items.push(Paint::Border {
+                    x: box_x * self.zoom,
+                    y: box_y * self.zoom,
+                    w: box_w * self.zoom,
+                    h: box_h * self.zoom,
+                    width: bw * self.zoom,
+                    color,
+                    radii,
+                    z: self.z_key(0),
+                    clip: None,
+                });
             }
         }
         self.last_block_box = (box_w, box_h);
@@ -6421,14 +6857,14 @@ impl Ctx<'_> {
         for item in &mut self.items[start.0..end.0] {
             match item {
                 Paint::Fill { x, y, clip, .. }
+                | Paint::Border { x, y, clip, .. }
                 | Paint::Text { x, y, clip, .. }
                 | Paint::Image { x, y, clip, .. }
                 | Paint::Control { x, y, clip, .. } => {
                     *x += dx;
                     *y += dy;
                     if let Some(clip) = clip {
-                        clip.x += dx;
-                        clip.y += dy;
+                        clip.shift(dx, dy);
                     }
                 }
             }
@@ -6445,8 +6881,7 @@ impl Ctx<'_> {
             b.x += dx;
             b.y += dy;
             if let Some(clip) = &mut b.clip {
-                clip.x += dx;
-                clip.y += dy;
+                clip.shift(dx, dy);
             }
         }
     }
@@ -6485,6 +6920,23 @@ impl Ctx<'_> {
                 let rel_y = clip.y - top;
                 if (rel_y + clip.h - ih_z).abs() < 2.0 && clip.h > ih_z * 0.5 {
                     clip.h = target_z - rel_y;
+                    // The rounded shape of a stretched overflow
+                    // box grows with it (its radii were resolved
+                    // against the natural height; percentages
+                    // against the stretched height are not
+                    // re-resolved -- labeled approximation).
+                    for shape in clip.shapes.iter_mut().flatten() {
+                        let shape_rel_y = shape.y - top;
+                        if (shape_rel_y + shape.h - ih_z).abs() < 2.0 && shape.h > ih_z * 0.5 {
+                            shape.h = target_z - shape_rel_y;
+                        }
+                    }
+                }
+            }
+            if let Paint::Border { y, h, .. } = item {
+                let rel_y = *y - top;
+                if (rel_y + *h - ih_z).abs() < 2.0 && *h > ih_z * 0.5 {
+                    *h = target_z - rel_y;
                 }
             }
             if let Paint::Fill { y, h, .. } = item {
@@ -6540,37 +6992,16 @@ impl Ctx<'_> {
             grow(paint_bounds(item), item.clip());
         }
         for link in &self.links[start.1..] {
-            grow(
-                ClipRect {
-                    x: link.x,
-                    y: link.y,
-                    w: link.w,
-                    h: link.h,
-                },
-                None,
-            );
+            grow(ClipRect::new(link.x, link.y, link.w, link.h), None);
         }
         for control in &self.controls[start.2..] {
             grow(
-                ClipRect {
-                    x: control.x,
-                    y: control.y,
-                    w: control.w,
-                    h: control.h,
-                },
+                ClipRect::new(control.x, control.y, control.w, control.h),
                 None,
             );
         }
         for b in &self.scroll_boxes[start.3..] {
-            grow(
-                ClipRect {
-                    x: b.x,
-                    y: b.y,
-                    w: b.w,
-                    h: b.h,
-                },
-                b.clip,
-            );
+            grow(ClipRect::new(b.x, b.y, b.w, b.h), b.clip);
         }
         ((right - pad.x).max(pad.w), (bottom - pad.y).max(pad.h))
     }
@@ -6604,28 +7035,45 @@ impl Ctx<'_> {
         }
         const SPAN: f32 = 1_000_000.0;
         let bw = style.border_width;
-        let rect = ClipRect {
-            x: if clip_x {
+        // Rounded padding-box shape: inner radii are the
+        // outer curve shrunk by the border width. One-axis
+        // clipping keeps the curve only on the clipped axis.
+        let shape = RoundedClip {
+            x: (box_x + bw) * self.zoom,
+            y: (box_y + bw) * self.zoom,
+            w: (box_w - bw * 2.0).max(0.0) * self.zoom,
+            h: (box_h - bw * 2.0).max(0.0) * self.zoom,
+            radii: style
+                .border_radius
+                .resolve(box_w, box_h)
+                .inset(bw)
+                .scaled(self.zoom),
+            clip_x,
+            clip_y,
+        };
+        let rect = ClipRect::new(
+            if clip_x {
                 (box_x + bw) * self.zoom
             } else {
                 -SPAN
             },
-            y: if clip_y {
+            if clip_y {
                 (box_y + bw) * self.zoom
             } else {
                 -SPAN
             },
-            w: if clip_x {
+            if clip_x {
                 (box_w - bw * 2.0).max(0.0) * self.zoom
             } else {
                 SPAN * 2.0
             },
-            h: if clip_y {
+            if clip_y {
                 (box_h - bw * 2.0).max(0.0) * self.zoom
             } else {
                 SPAN * 2.0
             },
-        };
+        )
+        .with_shape(shape);
         for item in &mut self.items[start.0..] {
             let clip = item.clip_mut();
             *clip = Some(match *clip {
@@ -6634,26 +7082,14 @@ impl Ctx<'_> {
             });
         }
         for link in &mut self.links[start.1..] {
-            let hit = ClipRect {
-                x: link.x,
-                y: link.y,
-                w: link.w,
-                h: link.h,
-            }
-            .intersect(rect);
+            let hit = ClipRect::new(link.x, link.y, link.w, link.h).intersect(rect);
             link.x = hit.x;
             link.y = hit.y;
             link.w = hit.w;
             link.h = hit.h;
         }
         for control in &mut self.controls[start.2..] {
-            let hit = ClipRect {
-                x: control.x,
-                y: control.y,
-                w: control.w,
-                h: control.h,
-            }
-            .intersect(rect);
+            let hit = ClipRect::new(control.x, control.y, control.w, control.h).intersect(rect);
             control.x = hit.x;
             control.y = hit.y;
             control.w = hit.w;
@@ -7883,6 +8319,7 @@ impl Ctx<'_> {
         Atomic {
             w: w.clamp(1.0, 4000.0),
             h: h.clamp(1.0, 4000.0),
+            radius: style.border_radius,
             kind: AtomicKind::Image {
                 alt: collapse_ws(el.attr("alt").unwrap_or("")),
                 image,
@@ -8191,6 +8628,7 @@ impl Ctx<'_> {
         Some(Atomic {
             w: w.clamp(12.0, 2000.0),
             h: h.clamp(12.0, 2000.0),
+            radius: style.border_radius,
             kind: AtomicKind::Control {
                 hit: ControlHit {
                     x: 0.0,
@@ -8227,9 +8665,75 @@ impl Ctx<'_> {
         )
     }
 
+    /// Re-resolve a block-level atomic's radius clip: the
+    /// curve belongs to the border box, so the content-box
+    /// shape is the outer radii shrunk by border+padding on
+    /// each axis (emit_atomic resolved against the atomic
+    /// size alone, right for inline replaced boxes whose
+    /// border box is the atomic box).
+    fn fix_atomic_radius(
+        &mut self,
+        item: usize,
+        style: &ComputedStyle,
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        content_h: f32,
+    ) {
+        if style.border_radius.is_zero() {
+            return;
+        }
+        let box_h = content_h + style.padding[0] + style.padding[2] + style.border_width * 2.0;
+        let radii = style
+            .border_radius
+            .resolve(box_w, box_h)
+            .inset_xy(
+                style.border_width + style.padding[3].max(style.padding[1]),
+                style.border_width + style.padding[0].max(style.padding[2]),
+            )
+            .scaled(self.zoom);
+        let content = ClipRect::new(
+            (box_x + style.border_width + style.padding[3]) * self.zoom,
+            (box_y + style.border_width + style.padding[0]) * self.zoom,
+            (box_w - style.border_width * 2.0 - style.padding[1] - style.padding[3]).max(0.0)
+                * self.zoom,
+            content_h * self.zoom,
+        );
+        if let Some(item) = self.items.get_mut(item) {
+            *item.clip_mut() = Some(content.with_shape(RoundedClip {
+                x: content.x,
+                y: content.y,
+                w: content.w,
+                h: content.h,
+                radii,
+                clip_x: true,
+                clip_y: true,
+            }));
+        }
+    }
+
     /// Emit an atomic at (x, y) sized w x h (unzoomed coords);
     /// registers the control hit box when applicable.
     fn emit_atomic(&mut self, atomic: &Atomic, x: f32, y: f32, w: f32, h: f32) {
+        // Replaced/control content clips to its own
+        // border-radius curve. Ancestor overflow clips
+        // intersect with this shape later; block-level
+        // atomics have the shape re-resolved against the
+        // border box by the caller.
+        let clip = if atomic.radius.is_zero() {
+            None
+        } else {
+            let rect = ClipRect::new(x * self.zoom, y * self.zoom, w * self.zoom, h * self.zoom);
+            Some(rect.with_shape(RoundedClip {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+                radii: atomic.radius.resolve(w, h).scaled(self.zoom),
+                clip_x: true,
+                clip_y: true,
+            }))
+        };
         match &atomic.kind {
             AtomicKind::Image { alt, image } => {
                 self.items.push(Paint::Image {
@@ -8240,7 +8744,7 @@ impl Ctx<'_> {
                     alt: alt.clone(),
                     image: image.clone(),
                     z: self.z_key(1),
-                    clip: None,
+                    clip,
                 });
             }
             AtomicKind::Control {
@@ -8260,7 +8764,7 @@ impl Ctx<'_> {
                     disabled: hit.disabled,
                     focused: *focused,
                     z: self.z_key(1),
-                    clip: None,
+                    clip,
                 });
                 let mut hit = hit.clone();
                 hit.z = self.z_key(1);
@@ -8639,6 +9143,7 @@ impl Ctx<'_> {
             w: w * self.zoom,
             h: h * self.zoom,
             color,
+            radii: CornerRadii::ZERO,
             z: self.z_key(0),
             clip: None,
         });
@@ -11235,12 +11740,7 @@ mod tests {
         assert_eq!((kx, ky, kw, kh), (75.0, 15.0, 400.0, 300.0));
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(255, 0, 0)),
-            Some(ClipRect {
-                x: 5.0,
-                y: 5.0,
-                w: 220.0,
-                h: 120.0
-            }),
+            Some(ClipRect::new(5.0, 5.0, 220.0, 120.0)),
             "kid clipped to the padding box, not the border or content box"
         );
         assert_eq!(fill_clip(&layout, CssColor::rgb(255, 255, 0)), None);
@@ -11277,21 +11777,11 @@ mod tests {
         let (_doc, layout) = laid_out(html, "https://example.com/");
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(255, 0, 0)),
-            Some(ClipRect {
-                x: 150.0,
-                y: 100.0,
-                w: 150.0,
-                h: 100.0
-            })
+            Some(ClipRect::new(150.0, 100.0, 150.0, 100.0))
         );
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(0, 0, 255)),
-            Some(ClipRect {
-                x: 0.0,
-                y: 0.0,
-                w: 300.0,
-                h: 200.0
-            })
+            Some(ClipRect::new(0.0, 0.0, 300.0, 200.0))
         );
     }
 
@@ -11308,12 +11798,7 @@ mod tests {
             <p class=\"shift\"><a href=\"/x\">ShiftedOut</a></p>\
             <p>BelowOut</p></div></body></html>";
         let (_doc, layout) = laid_out(html, "https://example.com/");
-        let clip = Some(ClipRect {
-            x: 0.0,
-            y: 0.0,
-            w: 200.0,
-            h: 30.0,
-        });
+        let clip = Some(ClipRect::new(0.0, 0.0, 200.0, 30.0));
         assert_eq!(text_clip(&layout, "Inside"), clip);
         assert_eq!(text_clip(&layout, "ShiftedOut"), clip);
         assert_eq!(text_clip(&layout, "BelowOut"), clip);
@@ -11344,12 +11829,7 @@ mod tests {
         // Scroller sits below the 100px reopen box.
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(0, 128, 0)),
-            Some(ClipRect {
-                x: 0.0,
-                y: 100.0,
-                w: 200.0,
-                h: 100.0
-            })
+            Some(ClipRect::new(0.0, 100.0, 200.0, 100.0))
         );
         let xclip = fill_clip(&layout, CssColor::rgb(0, 0, 255)).expect("x clip");
         assert_eq!((xclip.x, xclip.w), (0.0, 200.0));
@@ -11445,12 +11925,7 @@ mod tests {
         assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, 0.0);
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(255, 0, 0)),
-            Some(ClipRect {
-                x: 0.0,
-                y: 0.0,
-                w: 200.0,
-                h: 100.0
-            })
+            Some(ClipRect::new(0.0, 0.0, 200.0, 100.0))
         );
 
         // Scrolled 60px: kid translates up under the same
@@ -11463,12 +11938,7 @@ mod tests {
         assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, -60.0);
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(255, 0, 0)),
-            Some(ClipRect {
-                x: 0.0,
-                y: 0.0,
-                w: 200.0,
-                h: 100.0
-            }),
+            Some(ClipRect::new(0.0, 0.0, 200.0, 100.0)),
             "clip stays on the padding box while content moves"
         );
         let thumb = b.vbar_thumb().expect("v thumb");
@@ -11654,15 +12124,7 @@ mod tests {
             .expect("outer box")
             .clone();
         assert_eq!(inner.y, 60.0);
-        assert_eq!(
-            inner.clip,
-            Some(ClipRect {
-                x: 0.0,
-                y: 0.0,
-                w: 300.0,
-                h: 120.0
-            })
-        );
+        assert_eq!(inner.clip, Some(ClipRect::new(0.0, 0.0, 300.0, 120.0)));
         let mut state = ScrollState::new();
         state.set(&outer.key, 0.0, 50.0);
         state.set(&inner.key, 0.0, 30.0);
@@ -11680,12 +12142,7 @@ mod tests {
         // (inner moved to y=10..90, outer 0..120).
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(255, 0, 0)),
-            Some(ClipRect {
-                x: 0.0,
-                y: 10.0,
-                w: 200.0,
-                h: 80.0
-            })
+            Some(ClipRect::new(0.0, 10.0, 200.0, 80.0))
         );
     }
 
@@ -12011,12 +12468,7 @@ mod tests {
         assert_eq!((yw, yh), (120.0, 40.0), "chip keeps its size");
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(255, 0, 0)),
-            Some(ClipRect {
-                x: yx,
-                y: yy,
-                w: 120.0,
-                h: 40.0
-            }),
+            Some(ClipRect::new(yx, yy, 120.0, 40.0)),
             "kid clipped to the chip, no paint escape"
         );
         assert!(layout.scroll_boxes.is_empty());
@@ -12064,12 +12516,7 @@ mod tests {
         assert_eq!((kx, ky), (b.x - 60.0, b.y - 50.0));
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(255, 0, 0)),
-            Some(ClipRect {
-                x: b.x,
-                y: b.y,
-                w: 120.0,
-                h: 40.0
-            })
+            Some(ClipRect::new(b.x, b.y, 120.0, 40.0))
         );
         // Wheel routing finds the chip.
         assert!(layout.scroll_box_at(b.x + 10.0, b.y + 10.0).is_some());
@@ -12106,12 +12553,7 @@ mod tests {
             })
             .collect();
         assert!(
-            red_clips.contains(&Some(ClipRect {
-                x: bx,
-                y: by,
-                w: bw,
-                h: bh
-            })),
+            red_clips.contains(&Some(ClipRect::new(bx, by, bw, bh))),
             "clip chip clips its kid: {red_clips:?}"
         );
         // Shrink-to-fit: green chip is text + padding, and
@@ -12181,12 +12623,7 @@ mod tests {
         assert_eq!(chip.y, 60.0);
         assert_eq!(
             chip.clip,
-            Some(ClipRect {
-                x: 0.0,
-                y: 0.0,
-                w: 400.0,
-                h: 100.0
-            }),
+            Some(ClipRect::new(0.0, 0.0, 400.0, 100.0)),
             "chip clipped by outer scroller"
         );
         let mut state = ScrollState::new();
@@ -12205,12 +12642,7 @@ mod tests {
         assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, -20.0);
         assert_eq!(
             fill_clip(&layout, CssColor::rgb(255, 0, 0)),
-            Some(ClipRect {
-                x: 0.0,
-                y: 10.0,
-                w: 120.0,
-                h: 40.0
-            })
+            Some(ClipRect::new(0.0, 10.0, 120.0, 40.0))
         );
     }
 
@@ -12477,5 +12909,409 @@ mod tests {
         assert!(layout.anchor_y("legacy").is_some());
         assert!(layout.anchor_y("with%20space").is_some());
         assert!(layout.anchor_y("missing").is_none());
+    }
+
+    fn fill_radii(layout: &Layout, color: CssColor) -> CornerRadii {
+        layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Fill {
+                    color: c, radii, ..
+                } if *c == color => Some(*radii),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("fill {color:?}"))
+    }
+
+    #[test]
+    fn border_radius_shorthand_expansion_and_slash() {
+        let px = |v: f32| RadiusValue::Px(v);
+        // 1 value: all corners.
+        let r = parse_border_radius("10px", 16.0).expect("one");
+        assert_eq!(r.corners, [(px(10.0), px(10.0)); 4]);
+        // 2 values: TL/BR, TR/BL.
+        let r = parse_border_radius("10px 20px", 16.0).expect("two");
+        assert_eq!(
+            r.corners,
+            [
+                (px(10.0), px(10.0)),
+                (px(20.0), px(20.0)),
+                (px(10.0), px(10.0)),
+                (px(20.0), px(20.0))
+            ]
+        );
+        // 3 values: TL, TR/BL, BR.
+        let r = parse_border_radius("10px 20px 30px", 16.0).expect("three");
+        assert_eq!(
+            r.corners,
+            [
+                (px(10.0), px(10.0)),
+                (px(20.0), px(20.0)),
+                (px(30.0), px(30.0)),
+                (px(20.0), px(20.0))
+            ]
+        );
+        // 4 values + slash vertical list (elliptical).
+        let r = parse_border_radius("10px 20px 30px 40px / 1px 2px", 16.0).expect("slash");
+        assert_eq!(
+            r.corners,
+            [
+                (px(10.0), px(1.0)),
+                (px(20.0), px(2.0)),
+                (px(30.0), px(1.0)),
+                (px(40.0), px(2.0))
+            ]
+        );
+        // Slash hugging its neighbors, percentages, em, zero.
+        let r = parse_border_radius("50%/25%", 16.0).expect("pct slash");
+        assert_eq!(
+            r.corners,
+            [(RadiusValue::Pct(50.0), RadiusValue::Pct(25.0)); 4]
+        );
+        let r = parse_border_radius("1em 0", 20.0).expect("em");
+        assert_eq!(r.corners[0], (px(20.0), px(20.0)));
+        assert_eq!(r.corners[1], (RadiusValue::Zero, RadiusValue::Zero));
+        // Longhands: one value is circular, two elliptical.
+        assert_eq!(
+            parse_corner_radius("12px", 16.0),
+            Some((px(12.0), px(12.0)))
+        );
+        assert_eq!(
+            parse_corner_radius("12px 6px", 16.0),
+            Some((px(12.0), px(6.0)))
+        );
+        // Invalid declarations reject whole.
+        for bad in [
+            "-4px",
+            "10px 20px 30px 40px 50px",
+            "calc(10px)",
+            "10px /",
+            "/ 10px",
+            "10px / 20px / 30px",
+            "banana",
+            "",
+        ] {
+            assert_eq!(parse_border_radius(bad, 16.0), None, "{bad:?}");
+        }
+        assert_eq!(parse_corner_radius("1px 2px 3px", 16.0), None);
+        assert_eq!(parse_corner_radius("-1px", 16.0), None);
+    }
+
+    #[test]
+    fn border_radius_percentages_and_overlap_scaling() {
+        // Percentages: horizontal against width, vertical
+        // against height (50% / 25% on 200x100 -> 100x25).
+        let r = parse_border_radius("50% / 25%", 16.0).unwrap();
+        assert_eq!(r.resolve(200.0, 100.0).corners, [(100.0, 25.0); 4]);
+        // Overlap: 150px on 200x100 overflows every side;
+        // f = min(200/300, 100/300) = 1/3, so 50px everywhere
+        // (CSS Backgrounds 3 section 4.5).
+        let r = parse_border_radius("150px", 16.0).unwrap();
+        assert_eq!(r.resolve(200.0, 100.0).corners, [(50.0, 50.0); 4]);
+        // Asymmetric: only the top side overflows
+        // (180+60 > 200), f = 200/240 scales every radius.
+        let r = parse_border_radius("180px 60px 10px 10px / 20px", 16.0).unwrap();
+        let resolved = r.resolve(200.0, 100.0);
+        let f = 200.0 / 240.0;
+        assert!((resolved.corners[0].0 - 180.0 * f).abs() < 0.001);
+        assert!((resolved.corners[1].0 - 60.0 * f).abs() < 0.001);
+        assert!((resolved.corners[2].0 - 10.0 * f).abs() < 0.001);
+        assert!((resolved.corners[0].1 - 20.0 * f).abs() < 0.001);
+        // No overflow: untouched. Zero on either axis squares
+        // the corner.
+        let r = parse_border_radius("30px 0px / 20px 40px", 16.0).unwrap();
+        let resolved = r.resolve(200.0, 100.0);
+        assert_eq!(resolved.corners[0], (30.0, 20.0));
+        assert_eq!(resolved.corners[1], (0.0, 0.0));
+        // Inner curve shrinks by the border width and squares
+        // corners that do not exceed it.
+        let inner = CornerRadii {
+            corners: [(30.0, 20.0), (5.0, 20.0), (0.0, 0.0), (30.0, 8.0)],
+        }
+        .inset(10.0);
+        assert_eq!(inner.corners[0], (20.0, 10.0));
+        assert_eq!(inner.corners[1], (0.0, 0.0));
+        assert_eq!(inner.corners[3], (0.0, 0.0));
+    }
+
+    #[test]
+    fn corner_radii_contains_elliptical_corners() {
+        let radii = CornerRadii {
+            corners: [(80.0, 20.0); 4],
+        };
+        // Corner cutout vs just inside the ellipse.
+        assert!(!radii.contains(0.0, 0.0, 200.0, 100.0, 2.0, 2.0));
+        assert!(radii.contains(0.0, 0.0, 200.0, 100.0, 79.0, 2.0));
+        assert!(radii.contains(0.0, 0.0, 200.0, 100.0, 5.0, 16.0));
+        assert!(!radii.contains(0.0, 0.0, 200.0, 100.0, 198.0, 98.0));
+        assert!(radii.contains(0.0, 0.0, 200.0, 100.0, 100.0, 50.0));
+        assert!(!radii.contains(0.0, 0.0, 200.0, 100.0, 200.0, 50.0));
+        // Square corners contain the rect corner.
+        assert!(CornerRadii::ZERO.contains(0.0, 0.0, 200.0, 100.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn border_radius_paints_background_and_border_ring() {
+        let html = "<html><head><style>body{margin:0}\
+            .card{width:200px;height:100px;background:red;\
+            border:10px solid blue;border-radius:30px}\
+            .plain{width:200px;height:50px;background:green;\
+            border:4px solid blue}</style></head><body>\
+            <div class=\"card\"></div><div class=\"plain\"></div>\
+            </body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        // Background fill carries the resolved radii (border
+        // box 220x120, no overlap scaling at 30px).
+        assert_eq!(
+            fill_radii(&layout, CssColor::rgb(255, 0, 0)).corners,
+            [(30.0, 30.0); 4]
+        );
+        assert_eq!(
+            fill_radii(&layout, CssColor::rgb(0, 128, 0)),
+            CornerRadii::ZERO
+        );
+        // Rounded border is one ring item; the square border
+        // keeps its four blue strips (4 fills + 1 ring).
+        let rings: Vec<_> = layout
+            .items
+            .iter()
+            .filter_map(|p| match p {
+                Paint::Border {
+                    width,
+                    color,
+                    radii,
+                    ..
+                } => Some((*width, *color, *radii)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rings.len(), 1);
+        assert_eq!(rings[0].0, 10.0);
+        assert_eq!(rings[0].1, CssColor::rgb(0, 0, 255));
+        assert_eq!(rings[0].2.corners, [(30.0, 30.0); 4]);
+        let blue_fills = layout
+            .items
+            .iter()
+            .filter(
+                |p| matches!(p, Paint::Fill { color, .. } if *color == CssColor::rgb(0, 0, 255)),
+            )
+            .count();
+        assert_eq!(blue_fills, 4, "square border strips unchanged");
+        // Longhand after shorthand overrides one corner;
+        // logical longhand maps LTR; invalid later declaration
+        // leaves the earlier value in place.
+        let html = "<html><head><style>body{margin:0}\
+            .a{width:200px;height:100px;background:red;border-radius:10px;\
+            border-top-left-radius:30px 12px;\
+            border-end-end-radius:44px;\
+            border-radius:-9px}</style></head><body>\
+            <div class=\"a\"></div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(
+            fill_radii(&layout, CssColor::rgb(255, 0, 0)).corners,
+            [(30.0, 12.0), (10.0, 10.0), (44.0, 44.0), (10.0, 10.0)]
+        );
+        // Zoom scales resolved radii with the display list.
+        let doc = parse_html(html, "https://example.com/");
+        let layout = layout_document_viewport(
+            &doc,
+            1600.0,
+            1200.0,
+            2.0,
+            &approx_measure,
+            &FormState::default(),
+        );
+        assert_eq!(
+            fill_radii(&layout, CssColor::rgb(255, 0, 0)).corners[0],
+            (60.0, 24.0)
+        );
+    }
+
+    #[test]
+    fn overflow_hidden_clips_to_rounded_padding_box() {
+        let html = "<html><head><style>body{margin:0}\
+            .clip{width:200px;height:100px;padding:10px;\
+            border:5px solid black;border-radius:40px;\
+            overflow:hidden;background:yellow}\
+            .kid{width:400px;height:300px;background:red}</style></head><body>\
+            <div class=\"clip\"><div class=\"kid\">KidText</div></div>\
+            </body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("kid clip");
+        // Bounding rect is the padding box (5,5,220,120); the
+        // shape is the same box with inner radii 40-5=35.
+        assert_eq!((clip.x, clip.y, clip.w, clip.h), (5.0, 5.0, 220.0, 120.0));
+        let shapes: Vec<_> = clip.rounded_shapes().collect();
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(
+            (shapes[0].x, shapes[0].y, shapes[0].w, shapes[0].h),
+            (5.0, 5.0, 220.0, 120.0)
+        );
+        assert_eq!(shapes[0].radii.corners, [(35.0, 35.0); 4]);
+        assert!(shapes[0].clip_x && shapes[0].clip_y);
+        // Corner cutout does not contain; edge-center does.
+        assert!(!clip.contains(7.0, 7.0));
+        assert!(clip.contains(40.0, 7.0));
+        assert!(clip.contains(115.0, 65.0));
+        // Text inside carries the same rounded clip.
+        let text_clip = text_clip(&layout, "KidText").expect("text clip");
+        assert_eq!(text_clip, clip);
+        // The box's own background is not clipped by its own
+        // overflow and rounds at the outer 40px curve.
+        assert_eq!(fill_clip(&layout, CssColor::rgb(255, 255, 0)), None);
+        assert_eq!(
+            fill_radii(&layout, CssColor::rgb(255, 255, 0)).corners,
+            [(40.0, 40.0); 4]
+        );
+        // Visible overflow: background rounds, kid spills
+        // unclipped.
+        let html = html.replace("overflow:hidden", "overflow:visible");
+        let (_doc, layout) = laid_out(&html, "https://example.com/");
+        assert_eq!(fill_clip(&layout, CssColor::rgb(255, 0, 0)), None);
+        assert_eq!(
+            fill_radii(&layout, CssColor::rgb(255, 255, 0)).corners,
+            [(40.0, 40.0); 4]
+        );
+    }
+
+    #[test]
+    fn overflow_auto_scroll_clip_and_one_axis_rounded() {
+        for (overflow, scrolls) in [("auto", true), ("scroll", true), ("clip", false)] {
+            let html = format!(
+                "<html><head><style>body{{margin:0}}\
+                 .box{{width:200px;height:100px;border-radius:36px;\
+                 overflow:{overflow};background:yellow}}\
+                 .kid{{width:400px;height:300px;background:red}}</style></head><body>\
+                 <div class=\"box\"><div class=\"kid\"></div></div></body></html>"
+            );
+            let layout = laid_out_scroll(&html, &ScrollState::default());
+            let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("kid clip");
+            let shapes: Vec<_> = clip.rounded_shapes().collect();
+            assert_eq!(shapes.len(), 1, "{overflow}");
+            assert_eq!(shapes[0].radii.corners, [(36.0, 36.0); 4], "{overflow}");
+            assert!(!clip.contains(3.0, 3.0), "{overflow} corner cut");
+            if scrolls {
+                assert_eq!(layout.scroll_boxes.len(), 1, "{overflow}");
+                let b = &layout.scroll_boxes[0];
+                assert_eq!(b.radii.corners, [(36.0, 36.0); 4], "{overflow}");
+                assert!(!b.contains(3.0, 3.0), "{overflow} bar corner miss");
+                assert!(b.contains(100.0, 50.0));
+            } else {
+                assert!(layout.scroll_boxes.is_empty(), "clip never scrolls");
+            }
+        }
+        // One-axis: overflow-x:clip + overflow-y:visible cuts
+        // the curve only inside the box vertically; content
+        // above the box on the visible axis is untouched.
+        let html = "<html><head><style>body{margin:0}\
+            .box{width:200px;height:100px;border-radius:40px;\
+            overflow-x:clip;overflow-y:visible;background:yellow}\
+            .kid{position:relative;top:-60px;width:400px;height:300px;\
+            background:red}</style></head><body>\
+            <div class=\"box\"><div class=\"kid\"></div></div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("kid clip");
+        let shape = clip.rounded_shapes().next().expect("shape");
+        assert!(shape.clip_x && !shape.clip_y);
+        assert!(!clip.contains(3.0, 3.0), "corner cut inside box");
+        assert!(clip.contains(3.0, -50.0), "visible axis spills");
+        assert!(!clip.contains(250.0, 50.0), "clipped axis cuts");
+    }
+
+    #[test]
+    fn nested_rounded_clips_and_inline_block_and_root() {
+        // Nested rounded overflow boxes: both shapes ride the
+        // kid clip, innermost first.
+        let html = "<html><head><style>body{margin:0}\
+            .outer{width:300px;height:200px;border-radius:48px;\
+            overflow:hidden;background:yellow}\
+            .inner{width:200px;height:120px;margin:20px;\
+            border-radius:30px;overflow:hidden;background:green}\
+            .kid{width:400px;height:300px;background:red}</style></head><body>\
+            <div class=\"outer\"><div class=\"inner\">\
+            <div class=\"kid\"></div></div></div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("kid clip");
+        let radii: Vec<_> = clip
+            .rounded_shapes()
+            .map(|shape| shape.radii.corners[0])
+            .collect();
+        assert_eq!(radii, vec![(30.0, 30.0), (48.0, 48.0)]);
+        assert!(!clip.contains(22.0, 22.0), "inner corner cut");
+        // Inline-block chip: rounded overflow clip in the line.
+        let html = "<html><head><style>body{margin:0}\
+            .chip{display:inline-block;width:120px;height:40px;\
+            border-radius:20px;overflow:hidden;background:yellow}\
+            .kid{width:300px;height:80px;background:red}</style></head><body>\
+            <p>Before <span class=\"chip\"><div class=\"kid\"></div></span> after</p>\
+            </body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("chip kid clip");
+        let shape = clip.rounded_shapes().next().expect("chip shape");
+        assert_eq!(shape.radii.corners, [(20.0, 20.0); 4]);
+        assert!(!clip.contains(shape.x + 2.0, shape.y + 2.0));
+        assert!(clip.contains(shape.x + 60.0, shape.y + 20.0));
+        // Root: html overflow:hidden + radius rounds the
+        // viewport clip and reports viewport radii.
+        let html = "<html><head><style>\
+            html{overflow:hidden;border-radius:36px}\
+            body{margin:0}.kid{width:900px;height:700px;background:red}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 800.0, 600.0, &ScrollState::default());
+        assert_eq!(layout.viewport_radii.corners, [(36.0, 36.0); 4]);
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("root clip");
+        assert!(!clip.contains(3.0, 3.0));
+        assert!(clip.contains(400.0, 300.0));
+        // Body as propagation source rounds it too.
+        let html = "<html><head><style>body{margin:0;overflow:hidden;\
+            border-radius:24px}.kid{width:900px;height:700px;\
+            background:red}</style></head><body>\
+            <div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 800.0, 600.0, &ScrollState::default());
+        assert_eq!(layout.viewport_radii.corners, [(24.0, 24.0); 4]);
+        // No hidden viewport axis: no viewport rounding.
+        let html = "<html><head><style>html{border-radius:36px}\
+            body{margin:0}.kid{height:50px;background:red}\
+            </style></head><body><div class=\"kid\"></div></body></html>";
+        let layout = laid_out_vp(html, 800.0, 600.0, &ScrollState::default());
+        assert_eq!(layout.viewport_radii, CornerRadii::ZERO);
+    }
+
+    #[test]
+    fn replaced_and_control_content_clip_to_radius() {
+        // Avatar image: 50% radius clips the image paint to a
+        // circle even with visible overflow.
+        let html = "<html><head><style>body{margin:0}\
+            img{width:100px;height:100px;border-radius:50%}\
+            input{width:160px;height:36px;border-radius:18px}\
+            </style></head><body>\
+            <img alt=\"avatar\"><input type=\"text\" value=\"hi\">\
+            </body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let image_clip = layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Image { clip, .. } => Some(*clip),
+                _ => None,
+            })
+            .expect("image paint")
+            .expect("image rounded clip");
+        let shape = image_clip.rounded_shapes().next().expect("shape");
+        assert_eq!(shape.radii.corners, [(50.0, 50.0); 4]);
+        assert!(!image_clip.contains(shape.x + 3.0, shape.y + 3.0));
+        assert!(image_clip.contains(shape.x + 50.0, shape.y + 50.0));
+        let control_clip = layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Control { clip, .. } => Some(*clip),
+                _ => None,
+            })
+            .expect("control paint")
+            .expect("control rounded clip");
+        let shape = control_clip.rounded_shapes().next().expect("shape");
+        assert_eq!(shape.radii.corners, [(18.0, 18.0); 4]);
     }
 }

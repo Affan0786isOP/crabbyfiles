@@ -54,8 +54,9 @@ pub use ics::{
     merge_import, parse_ics, write_ics, write_invitation_ics, IcsError, IcsImport, MergeReport,
 };
 pub use model::{
-    Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence, RecurrenceRule, Reminder,
-    ReminderAction, ReminderDue, ReminderTrigger, WeekdayRule,
+    format_interval_seconds, Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence,
+    RecurrenceRule, Reminder, ReminderAction, ReminderDue, ReminderRepeat, ReminderTrigger,
+    WeekdayRule, MAX_REMINDER_REPEATS, MAX_REMINDER_REPEAT_INTERVAL_SECONDS,
 };
 pub use persist::{
     app_data_dir, default_store_path, deserialize_store, deserialize_store_with_meta, load_store,

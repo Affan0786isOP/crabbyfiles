@@ -75,8 +75,9 @@ impl ReminderAction {
 /// once at that instant even on a recurring event — nothing in the
 /// RFC re-anchors an absolute instant to later occurrences, and
 /// copying the first occurrence's offset onto the rest would invent
-/// alarms the source never specified. (Repeated alarms are what
-/// VALARM `REPEAT`/`DURATION` are for; those are not modelled yet.)
+/// alarms the source never specified. (Repeated firings of one
+/// alarm are what VALARM `REPEAT`/`DURATION` are for; see
+/// [`ReminderRepeat`].)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ReminderTrigger {
     /// Minutes before the occurrence start; negative fires after
@@ -88,11 +89,110 @@ pub enum ReminderTrigger {
     Absolute { at: DateTime, timezone: TimeZone },
 }
 
+/// Cap on VALARM `REPEAT` (additional firings after the initial
+/// trigger). Real alarms repeat a handful of times; the cap keeps
+/// a hostile or corrupt import (`REPEAT:100000000`) from expanding
+/// into an unbounded firing schedule. Import warns and caps at
+/// this value rather than silently dropping the repeats.
+pub const MAX_REMINDER_REPEATS: u32 = 1_000;
+
+/// Cap on the VALARM `DURATION` interval between repeated
+/// firings: ten (leap) years. Longer intervals are not a reminder
+/// schedule anyone can act on, and capping keeps firing-time
+/// arithmetic far from overflow. Import warns and drops the
+/// repeat (the initial firing still happens) above this.
+pub const MAX_REMINDER_REPEAT_INTERVAL_SECONDS: i64 = 10 * 366 * 86_400;
+
+/// Repeated firings of one VALARM (RFC 5545 `REPEAT` + `DURATION`,
+/// §3.8.6.2/§3.8.6.3): after the initial trigger, the alarm fires
+/// again `count` more times, each `interval_seconds` after the
+/// previous firing. So `REPEAT:4` with `DURATION:PT15M` fires five
+/// times in total, 15 minutes apart. The RFC requires the two
+/// properties together — a `REPEAT` without `DURATION` (or vice
+/// versa) is invalid and import warns and keeps only the initial
+/// firing, never inventing the missing half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReminderRepeat {
+    /// Additional firings after the initial trigger (`REPEAT`).
+    /// `0` is representable (and round-trips) but fires once.
+    pub count: u32,
+    /// Seconds between successive firings (`DURATION`); must be
+    /// positive — the RFC duration here is a forward interval.
+    pub interval_seconds: i64,
+}
+
+impl ReminderRepeat {
+    /// `None` when the pair cannot be a firing schedule: count
+    /// above [`MAX_REMINDER_REPEATS`] or a non-positive / absurd
+    /// interval. Callers that import untrusted values warn on
+    /// `None` instead of guessing.
+    pub fn new(count: u32, interval_seconds: i64) -> Option<ReminderRepeat> {
+        if count > MAX_REMINDER_REPEATS
+            || interval_seconds <= 0
+            || interval_seconds > MAX_REMINDER_REPEAT_INTERVAL_SECONDS
+        {
+            return None;
+        }
+        Some(ReminderRepeat {
+            count,
+            interval_seconds,
+        })
+    }
+
+    /// Seconds from the initial trigger to the last repeat
+    /// (0 when `count` is 0 or the interval is invalid).
+    pub fn span_seconds(&self) -> i64 {
+        if self.interval_seconds <= 0 {
+            return 0;
+        }
+        i64::from(self.count.min(MAX_REMINDER_REPEATS)).saturating_mul(self.interval_seconds)
+    }
+
+    /// `repeats 2 more times every 5 minutes`; empty when the
+    /// repeat never actually re-fires (`count == 0` or an invalid
+    /// interval), so labels never promise firings that will not
+    /// happen.
+    pub fn describe(&self) -> String {
+        if self.count == 0 || self.interval_seconds <= 0 {
+            return String::new();
+        }
+        format!(
+            "repeats {} more time{} every {}",
+            self.count,
+            if self.count == 1 { "" } else { "s" },
+            format_interval_seconds(self.interval_seconds)
+        )
+    }
+}
+
+/// Exact human interval: `5 minutes`, `1 hour 30 minutes`,
+/// `90 seconds` decomposes as `1 minute 30 seconds`.
+pub fn format_interval_seconds(seconds: i64) -> String {
+    if seconds <= 0 {
+        return "0 seconds".into();
+    }
+    let parts = [
+        (seconds / 86_400, "day"),
+        ((seconds % 86_400) / 3600, "hour"),
+        ((seconds % 3600) / 60, "minute"),
+        (seconds % 60, "second"),
+    ];
+    let shown: Vec<String> = parts
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, unit)| format!("{n} {unit}{}", if *n == 1 { "" } else { "s" }))
+        .collect();
+    shown.join(" ")
+}
+
 /// One VALARM-style reminder on an event.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Reminder {
     pub trigger: ReminderTrigger,
     pub action: ReminderAction,
+    /// Repeated firings after the initial trigger (VALARM
+    /// `REPEAT`/`DURATION`); `None` fires once per trigger.
+    pub repeat: Option<ReminderRepeat>,
 }
 
 impl Reminder {
@@ -102,16 +202,52 @@ impl Reminder {
         Reminder {
             trigger: ReminderTrigger::Relative { minutes_before },
             action: ReminderAction::Display,
+            repeat: None,
         }
     }
 
-    /// Absolute display reminder firing once at wall time `at`
-    /// in `timezone`.
+    /// Absolute display reminder firing at wall time `at` in
+    /// `timezone` (once, unless [`Reminder::with_repeat`] adds
+    /// repeated firings after that instant).
     pub fn display_at(at: DateTime, timezone: TimeZone) -> Reminder {
         Reminder {
             trigger: ReminderTrigger::Absolute { at, timezone },
             action: ReminderAction::Display,
+            repeat: None,
         }
+    }
+
+    /// Attach repeated firings (VALARM `REPEAT`/`DURATION`):
+    /// `count` additional firings, `interval_seconds` apart,
+    /// after the initial trigger. An invalid pair (see
+    /// [`ReminderRepeat::new`]) leaves the reminder firing once
+    /// rather than inventing a schedule.
+    pub fn with_repeat(mut self, count: u32, interval_seconds: i64) -> Reminder {
+        self.repeat = ReminderRepeat::new(count, interval_seconds);
+        self
+    }
+
+    /// Additional firings after the initial trigger that will
+    /// actually happen: the modelled count, defensively capped,
+    /// and 0 when there is no repeat or its interval is invalid
+    /// (a programmatically-built invalid repeat fires once;
+    /// `Event::validate` reports it).
+    pub fn repeat_count(&self) -> u32 {
+        match self.repeat {
+            Some(r) if r.interval_seconds > 0 => r.count.min(MAX_REMINDER_REPEATS),
+            _ => 0,
+        }
+    }
+
+    /// Every firing instant for one initial trigger, in order:
+    /// the trigger itself, then each repeat one interval after
+    /// the previous firing. Length is `repeat_count() + 1`.
+    pub fn firing_times(&self, initial_trigger: DateTime) -> Vec<DateTime> {
+        let count = self.repeat_count();
+        let interval = self.repeat.map(|r| r.interval_seconds).unwrap_or(0);
+        (0..=count)
+            .map(|k| initial_trigger.add_seconds(i64::from(k).saturating_mul(interval)))
+            .collect()
     }
 
     pub fn is_absolute(&self) -> bool {
@@ -131,7 +267,7 @@ impl Reminder {
     /// Relative: offset from `occurrence_start`. Absolute: the
     /// stored instant converted into `event_timezone`'s wall time
     /// (the same value for every occurrence — callers expanding a
-    /// series must emit it once, see
+    /// series must emit it once per firing schedule, see
     /// [`CalendarStore::reminders_between`]). `None` when an
     /// absolute instant cannot be related to the event's frame
     /// (e.g. a UTC instant against a floating event, or an
@@ -154,8 +290,18 @@ impl Reminder {
 
     /// `15 minutes before`, `1 hour before`, `At start`, or for an
     /// absolute trigger `At 16 Dec 2026 2:30 PM UTC` — never a
-    /// relative phrasing that would imply it repeats per occurrence.
+    /// relative phrasing that would imply it repeats per
+    /// occurrence. A repeating alarm appends its schedule:
+    /// `15 minutes before, repeats 2 more times every 5 minutes`.
     pub fn label(&self) -> String {
+        let base = self.trigger_label();
+        match self.repeat {
+            Some(r) if !r.describe().is_empty() => format!("{base}, {}", r.describe()),
+            _ => base,
+        }
+    }
+
+    fn trigger_label(&self) -> String {
         let m = match &self.trigger {
             ReminderTrigger::Relative { minutes_before } => *minutes_before,
             ReminderTrigger::Absolute { at, timezone } => {
@@ -488,6 +634,22 @@ impl Event {
             }
         }
         for reminder in &self.reminders {
+            if let Some(r) = reminder.repeat {
+                if r.count > MAX_REMINDER_REPEATS {
+                    problems.push(format!(
+                        "reminder repeat count {} exceeds the cap of {MAX_REMINDER_REPEATS}; extra repeats will not fire",
+                        r.count
+                    ));
+                }
+                if r.interval_seconds <= 0
+                    || r.interval_seconds > MAX_REMINDER_REPEAT_INTERVAL_SECONDS
+                {
+                    problems.push(
+                        "reminder repeat interval must be a positive duration; reminder will fire once"
+                            .into(),
+                    );
+                }
+            }
             if let ReminderTrigger::Absolute { at, timezone } = &reminder.trigger {
                 if absolute_trigger_wall(*at, timezone, &self.timezone).is_none() {
                     problems.push(format!(
@@ -866,11 +1028,12 @@ impl Occurrence {
 }
 
 /// A reminder that will fire (or fired) for a concrete occurrence.
-/// For an absolute trigger there is exactly one of these per
-/// reminder (not one per occurrence); `occurrence_start` is the
-/// occurrence it is associated with for display/dismissal — the
-/// first live occurrence not yet ended at the trigger instant, or
-/// DTSTART when the series has none at/after it (see
+/// For an absolute trigger there is one of these per firing of the
+/// alarm (initial plus any `REPEAT` repeats), not one per
+/// occurrence; `occurrence_start` is the occurrence it is
+/// associated with for display/dismissal — the first live
+/// occurrence not yet ended at the trigger instant, or DTSTART
+/// when the series has none at/after it (see
 /// [`CalendarStore::reminders_between`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReminderDue {
@@ -884,24 +1047,52 @@ pub struct ReminderDue {
     /// ones, truncating any seconds remainder toward zero).
     pub minutes_before: i64,
     /// True when this firing came from an absolute (DATE-TIME)
-    /// trigger: it fires once at `trigger`, not per occurrence.
+    /// trigger: it fires at `trigger`, not per occurrence.
     pub absolute: bool,
     pub action: ReminderAction,
+    /// Which firing of a repeating alarm this is: 0 = the initial
+    /// trigger, 1..=`repeat_count` = the `REPEAT` repeats, each
+    /// one `DURATION` after the previous.
+    pub repeat_index: u32,
+    /// Additional firings after the initial trigger in this
+    /// alarm's schedule (0 = fires once per trigger).
+    pub repeat_count: u32,
 }
 
 impl ReminderDue {
     /// `15 minutes before` for relative firings; `once, at
     /// 16 Dec 2026 2:30 PM` for absolute ones, so no surface
-    /// implies an absolute reminder repeats with the series.
+    /// implies an absolute reminder repeats with the series. A
+    /// firing from a repeating alarm (`REPEAT`/`DURATION`) says
+    /// which firing it is — `15 minutes before (firing 2 of 3)`,
+    /// `at 16 Dec 2026 2:30 PM (firing 2 of 3)` — and never
+    /// claims `once` when more firings are scheduled.
     pub fn label(&self) -> String {
-        if self.absolute {
-            format!(
-                "once, at {} {}",
-                self.trigger.date.pretty(),
-                self.trigger.time.pretty12()
-            )
+        let base = if self.absolute {
+            if self.repeat_count == 0 {
+                format!(
+                    "once, at {} {}",
+                    self.trigger.date.pretty(),
+                    self.trigger.time.pretty12()
+                )
+            } else {
+                format!(
+                    "at {} {}",
+                    self.trigger.date.pretty(),
+                    self.trigger.time.pretty12()
+                )
+            }
         } else {
             Reminder::display(self.minutes_before).label()
+        };
+        if self.repeat_count == 0 {
+            base
+        } else {
+            format!(
+                "{base} (firing {} of {})",
+                self.repeat_index + 1,
+                self.repeat_count + 1
+            )
         }
     }
 }
@@ -1008,27 +1199,56 @@ impl CalendarStore {
     }
 
     /// Reminders whose trigger falls in `[from, to)`, sorted by
-    /// trigger. Relative triggers fire once per occurrence
-    /// (occurrences are expanded over a window widened by the
-    /// largest relative lead so a reminder for an event just after
-    /// `to` is not missed when its trigger is inside). Absolute
-    /// triggers fire exactly once at their instant, however many
-    /// occurrences the series has; the firing is associated with
-    /// the first live occurrence not yet ended at that instant
-    /// (EXDATEs honoured), falling back to DTSTART when the series
-    /// has no such occurrence within ten years after the trigger
-    /// (e.g. the instant is past the end of a finite series).
-    /// Cancelled events and absolute instants that cannot be
-    /// related to the event's timezone never fire.
+    /// trigger. Relative triggers fire per occurrence (occurrences
+    /// are expanded over a window widened by the largest relative
+    /// lead so a reminder for an event just after `to` is not
+    /// missed when its trigger is inside, and widened backwards by
+    /// the longest repeat span so a repeat firing inside the
+    /// window is found even when its initial trigger — and its
+    /// occurrence — precede `from`). Absolute triggers fire at
+    /// their instant however many occurrences the series has; each
+    /// firing is associated with the first live occurrence not yet
+    /// ended at that instant (EXDATEs honoured), falling back to
+    /// DTSTART when the series has no such occurrence within ten
+    /// years after the trigger (e.g. the instant is past the end
+    /// of a finite series).
+    ///
+    /// A repeating alarm (VALARM `REPEAT`/`DURATION`) expands to
+    /// its initial firing plus `count` repeats, one interval
+    /// apart, for relative triggers per occurrence and for
+    /// absolute triggers after the named instant. Cancelled
+    /// events and absolute instants that cannot be related to the
+    /// event's timezone never fire.
     pub fn reminders_between(&self, from: DateTime, to: DateTime) -> Vec<ReminderDue> {
-        let max_lead = self
+        let relative: Vec<&Reminder> = self
             .events
             .iter()
-            .flat_map(|e| e.reminders.iter().filter_map(|r| r.minutes_before()))
+            .flat_map(|e| e.reminders.iter())
+            .filter(|r| r.minutes_before().is_some())
+            .collect();
+        let max_lead = relative
+            .iter()
+            .filter_map(|r| r.minutes_before())
             .max()
             .unwrap_or(0)
             .max(0);
-        let occ_end = to.add_minutes(max_lead + 1);
+        let occ_end = to.add_minutes(max_lead.saturating_add(1));
+        // Earliest occurrence that could produce a firing at or
+        // after `from`: occurrence = firing + lead - k*interval,
+        // minimised by the smallest lead and the longest repeat
+        // span. One extra day covers occurrences_between's
+        // overlap semantics for long events.
+        let min_occ_offset = relative
+            .iter()
+            .map(|r| {
+                let lead = r.minutes_before().unwrap_or(0).saturating_mul(60);
+                let span = r.repeat.map(|rep| rep.span_seconds()).unwrap_or(0);
+                lead.saturating_sub(span)
+            })
+            .min()
+            .unwrap_or(0)
+            .min(0);
+        let occ_from = from.add_seconds(min_occ_offset.saturating_sub(86_400));
         let mut out = Vec::new();
         for event in &self.events {
             if event.reminders.is_empty() || event.status == EventStatus::Cancelled {
@@ -1041,48 +1261,55 @@ impl CalendarStore {
             {
                 continue;
             }
-            // Absolute triggers: one firing each, independent of
-            // occurrence expansion.
+            // Absolute triggers: one firing schedule each,
+            // independent of occurrence expansion.
             for r in &event.reminders {
                 if !r.is_absolute() {
                     continue;
                 }
-                let Some(trigger) = r.trigger_for(event.start, &event.timezone) else {
+                let Some(initial) = r.trigger_for(event.start, &event.timezone) else {
                     continue; // unrelatable frame; validate() reports it
                 };
-                if trigger < from || trigger >= to {
-                    continue;
+                for (k, trigger) in firing_window(initial, r, from, to) {
+                    let occurrence_start = associated_occurrence_start(event, trigger);
+                    out.push(ReminderDue {
+                        event_id: event.id.clone(),
+                        title: event.title.clone(),
+                        occurrence_start,
+                        trigger,
+                        minutes_before: trigger.seconds_until(occurrence_start) / 60,
+                        absolute: true,
+                        action: r.action,
+                        repeat_index: k,
+                        repeat_count: r.repeat_count(),
+                    });
                 }
-                let occurrence_start = associated_occurrence_start(event, trigger);
-                out.push(ReminderDue {
-                    event_id: event.id.clone(),
-                    title: event.title.clone(),
-                    occurrence_start,
-                    trigger,
-                    minutes_before: trigger.seconds_until(occurrence_start) / 60,
-                    absolute: true,
-                    action: r.action,
-                });
             }
-            // Relative triggers: one firing per occurrence.
+            // Relative triggers: one firing schedule per occurrence.
             if event.reminders.iter().all(|r| r.is_absolute()) {
                 continue;
             }
-            for occ in event.occurrences_between(from.add_days(-1), occ_end) {
+            for occ in event.occurrences_between(occ_from, occ_end) {
                 for r in &event.reminders {
                     let Some(minutes_before) = r.minutes_before() else {
                         continue;
                     };
-                    let trigger = occ.start.add_minutes(-minutes_before);
-                    if trigger >= from && trigger < to {
+                    let initial = occ.start.add_minutes(-minutes_before);
+                    for (k, trigger) in firing_window(initial, r, from, to) {
                         out.push(ReminderDue {
                             event_id: event.id.clone(),
                             title: event.title.clone(),
                             occurrence_start: occ.start,
                             trigger,
-                            minutes_before,
+                            // This firing's own offset from the
+                            // occurrence (repeats fire closer to
+                            // — or after — the start), truncating
+                            // any seconds remainder toward zero.
+                            minutes_before: trigger.seconds_until(occ.start) / 60,
                             absolute: false,
                             action: r.action,
+                            repeat_index: k,
+                            repeat_count: r.repeat_count(),
                         });
                     }
                 }
@@ -1092,6 +1319,8 @@ impl CalendarStore {
             a.trigger
                 .cmp(&b.trigger)
                 .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.occurrence_start.cmp(&b.occurrence_start))
+                .then_with(|| a.repeat_index.cmp(&b.repeat_index))
         });
         out
     }
@@ -1121,6 +1350,50 @@ impl CalendarStore {
         }
         pairs
     }
+}
+
+/// The firings of one alarm schedule (initial trigger plus
+/// `REPEAT` repeats) whose instants fall in `[from, to)`, as
+/// `(repeat_index, trigger)` pairs. Computed arithmetically so a
+/// large repeat count never materialises firings outside the
+/// window; the count itself is already capped by
+/// [`Reminder::repeat_count`].
+fn firing_window(
+    initial: DateTime,
+    reminder: &Reminder,
+    from: DateTime,
+    to: DateTime,
+) -> Vec<(u32, DateTime)> {
+    let count = i64::from(reminder.repeat_count());
+    let interval = reminder.repeat.map(|r| r.interval_seconds).unwrap_or(0);
+    if count == 0 || interval <= 0 {
+        return if initial >= from && initial < to {
+            vec![(0, initial)]
+        } else {
+            Vec::new()
+        };
+    }
+    let t0 = initial.epoch_seconds_as_utc();
+    let from_s = from.epoch_seconds_as_utc();
+    let to_s = to.epoch_seconds_as_utc();
+    // Smallest k with t0 + k*interval >= from; largest k with
+    // t0 + k*interval < to. Both clamped to [0, count].
+    let k_min = if from_s <= t0 {
+        0
+    } else {
+        (from_s - t0 + interval - 1) / interval
+    };
+    if to_s <= t0 {
+        return Vec::new();
+    }
+    let k_max = (to_s - 1 - t0) / interval;
+    let (k_min, k_max) = (k_min.max(0), k_max.min(count));
+    if k_min > k_max {
+        return Vec::new();
+    }
+    (k_min..=k_max)
+        .map(|k| (k as u32, initial.add_seconds(k.saturating_mul(interval))))
+        .collect()
 }
 
 /// Occurrence an absolute firing is associated with: the first
@@ -1509,6 +1782,137 @@ mod tests {
     }
 
     #[test]
+    fn repeating_relative_reminder_expands_per_occurrence() {
+        // Weekly series (4 occurrences, 15:00 UTC), alarm 15 min
+        // before repeating twice more every 5 minutes: each
+        // occurrence gets 14:45 / 14:50 / 14:55.
+        let store = weekly_store(vec![Reminder::display(15).with_repeat(2, 300)]);
+        let due = store.reminders_between(dt(2026, 12, 1, 0, 0), dt(2027, 2, 1, 0, 0));
+        assert_eq!(due.len(), 12, "{due:?}");
+        let first: Vec<_> = due.iter().take(3).collect();
+        assert_eq!(
+            first.iter().map(|r| r.trigger.iso()).collect::<Vec<_>>(),
+            vec!["2026-12-14 14:45", "2026-12-14 14:50", "2026-12-14 14:55"]
+        );
+        assert_eq!(
+            first.iter().map(|r| r.repeat_index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(first.iter().all(|r| r.repeat_count == 2));
+        // minutes_before is each firing's own offset.
+        assert_eq!(
+            first.iter().map(|r| r.minutes_before).collect::<Vec<_>>(),
+            vec![15, 10, 5]
+        );
+        assert_eq!(first[1].label(), "10 minutes before (firing 2 of 3)");
+        assert!(due.iter().all(|r| r.occurrence_start.time.hour == 15));
+        // Window slicing picks out a single repeat firing.
+        let slice = store.reminders_between(dt(2026, 12, 14, 14, 50), dt(2026, 12, 14, 14, 55));
+        assert_eq!(slice.len(), 1);
+        assert_eq!(slice[0].repeat_index, 1);
+    }
+
+    #[test]
+    fn repeating_reminder_found_when_initial_trigger_precedes_window() {
+        // Alarm at start, repeating every 10 minutes 4 more
+        // times: firings 15:00..15:40. A window that starts
+        // after the occurrence must still find the later
+        // repeats (occurrence expansion widens by the span).
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#1E3A5F"));
+        let mut e = Event::new(
+            "ev",
+            "work",
+            "Review",
+            dt(2026, 12, 14, 15, 0),
+            dt(2026, 12, 14, 16, 0),
+        );
+        e.reminders = vec![Reminder::display(0).with_repeat(4, 600)];
+        store.add_event(e);
+        let due = store.reminders_between(dt(2026, 12, 14, 15, 25), dt(2026, 12, 14, 16, 0));
+        assert_eq!(
+            due.iter().map(|r| r.trigger.iso()).collect::<Vec<_>>(),
+            vec!["2026-12-14 15:30", "2026-12-14 15:40"]
+        );
+        assert_eq!(due[0].occurrence_start.iso(), "2026-12-14 15:00");
+        assert_eq!(due[0].repeat_index, 3);
+        // Long-span repeat: initial trigger two days before the
+        // window, the repeat lands inside it.
+        store.events[0].reminders = vec![Reminder::display(15).with_repeat(1, 2 * 86_400)];
+        let due = store.reminders_between(dt(2026, 12, 16, 0, 0), dt(2026, 12, 17, 0, 0));
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(due[0].trigger.iso(), "2026-12-16 14:45");
+        assert_eq!(due[0].repeat_index, 1);
+    }
+
+    #[test]
+    fn repeating_absolute_reminder_fires_after_named_instant() {
+        // Absolute 14:30 UTC on the first occurrence, repeating
+        // twice every 30 minutes: 14:30 / 15:00 / 15:30, once
+        // each — not re-anchored to later weekly occurrences.
+        let store = weekly_store(vec![Reminder::display_at(
+            dt(2026, 12, 14, 14, 30),
+            TimeZone::utc(),
+        )
+        .with_repeat(2, 1800)]);
+        let due = store.reminders_between(dt(2026, 12, 1, 0, 0), dt(2027, 2, 1, 0, 0));
+        assert_eq!(
+            due.iter().map(|r| r.trigger.iso()).collect::<Vec<_>>(),
+            vec!["2026-12-14 14:30", "2026-12-14 15:00", "2026-12-14 15:30"]
+        );
+        assert!(due.iter().all(|r| r.absolute && r.repeat_count == 2));
+        assert!(due
+            .iter()
+            .all(|r| r.occurrence_start.iso() == "2026-12-14 15:00"));
+        assert_eq!(due[0].label(), "at Mon 14 Dec 2026 2:30 PM (firing 1 of 3)");
+        assert!(!due[0].label().contains("once"));
+    }
+
+    #[test]
+    fn invalid_repeat_is_capped_or_fires_once_and_validates() {
+        // Programmatically-built over-cap count: expansion caps,
+        // validate() says so.
+        let mut e = Event::new(
+            "ev",
+            "work",
+            "Review",
+            dt(2026, 12, 14, 15, 0),
+            dt(2026, 12, 14, 16, 0),
+        );
+        e.reminders = vec![Reminder {
+            trigger: ReminderTrigger::Relative { minutes_before: 15 },
+            action: ReminderAction::Display,
+            repeat: Some(ReminderRepeat {
+                count: MAX_REMINDER_REPEATS + 5,
+                interval_seconds: 60,
+            }),
+        }];
+        assert_eq!(e.reminders[0].repeat_count(), MAX_REMINDER_REPEATS);
+        assert_eq!(
+            e.reminders[0].firing_times(dt(2026, 12, 14, 14, 45)).len(),
+            (MAX_REMINDER_REPEATS + 1) as usize
+        );
+        assert!(e.validate().iter().any(|p| p.contains("cap")));
+        // Non-positive interval: fires once, validate() reports.
+        e.reminders[0].repeat = Some(ReminderRepeat {
+            count: 3,
+            interval_seconds: 0,
+        });
+        assert_eq!(e.reminders[0].repeat_count(), 0);
+        assert!(e.validate().iter().any(|p| p.contains("positive")));
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#1E3A5F"));
+        store.add_event(e);
+        let due = store.reminders_between(dt(2026, 12, 14, 0, 0), dt(2026, 12, 15, 0, 0));
+        assert_eq!(due.len(), 1, "{due:?}");
+        // The checked constructor refuses invalid pairs outright.
+        assert!(ReminderRepeat::new(2, 0).is_none());
+        assert!(ReminderRepeat::new(2, -60).is_none());
+        assert!(ReminderRepeat::new(MAX_REMINDER_REPEATS + 1, 60).is_none());
+        assert!(ReminderRepeat::new(0, 60).is_some());
+    }
+
+    #[test]
     fn reminder_labels_and_rule_describe() {
         assert_eq!(Reminder::display(15).label(), "15 minutes before");
         assert_eq!(Reminder::display(60).label(), "1 hour before");
@@ -1518,6 +1922,21 @@ mod tests {
             Reminder::display_at(dt(2026, 12, 16, 14, 30), TimeZone::utc()).label(),
             "At Wed 16 Dec 2026 2:30 PM UTC"
         );
+        // Repeating alarms describe their schedule in the label
+        // (detail view / upcoming list surface this verbatim).
+        assert_eq!(
+            Reminder::display(15).with_repeat(2, 300).label(),
+            "15 minutes before, repeats 2 more times every 5 minutes"
+        );
+        assert_eq!(
+            Reminder::display_at(dt(2026, 12, 16, 14, 30), TimeZone::utc())
+                .with_repeat(1, 3600)
+                .label(),
+            "At Wed 16 Dec 2026 2:30 PM UTC, repeats 1 more time every 1 hour"
+        );
+        assert_eq!(format_interval_seconds(90), "1 minute 30 seconds");
+        assert_eq!(format_interval_seconds(86_400), "1 day");
+        assert_eq!(format_interval_seconds(0), "0 seconds");
         let mut r = RecurrenceRule::every(Frequency::Weekly, 2);
         r.by_weekday = vec![
             WeekdayRule::every(Weekday::Mon),

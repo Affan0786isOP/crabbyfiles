@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|radius|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -34,7 +34,7 @@ use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
-use render::{Framebuffer, Painter};
+use render::{CornerRadii as RenderRadii, Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
@@ -639,6 +639,8 @@ const OVERFLOW_DEMO_HTML: &str = include_str!("../tests/fixtures/overflow.html")
 const OVERFLOW_DEMO_URL: &str = "https://example.com/overflow.html";
 const ROOT_OVERFLOW_DEMO_HTML: &str = include_str!("../tests/fixtures/root-overflow.html");
 const ROOT_OVERFLOW_DEMO_URL: &str = "https://example.com/root-overflow.html";
+const RADIUS_DEMO_HTML: &str = include_str!("../tests/fixtures/border-radius.html");
+const RADIUS_DEMO_URL: &str = "https://example.com/border-radius.html";
 const CSSMEDIA_DEMO_URL: &str = "https://example.com/cssmedia.html";
 const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
@@ -1025,6 +1027,28 @@ impl App {
     /// scripts run and again at draw time (resize/theme change
     /// re-evaluates CSS; already-run scripts keep the env they
     /// saw, and matchMedia listeners are not fired yet).
+    /// Border-radius fixture for screenshot QA (--page
+    /// radius). Seeds the auto scroller/chip partway
+    /// scrolled, like the overflow fixture, so bars show
+    /// inside the rounded clip.
+    fn load_radius_demo_page(&mut self) {
+        self.load_fixture_page(RADIUS_DEMO_HTML, RADIUS_DEMO_URL);
+        if let Some(page) = &self.page {
+            let layout = layout_document_viewport(
+                &page.doc,
+                1180.0,
+                640.0,
+                1.0,
+                &approx_measure,
+                &self.form_state,
+            );
+            for b in &layout.scroll_boxes {
+                self.scroll_state
+                    .set(&b.key, b.max_x() * 0.4, b.max_y() * 0.45);
+            }
+        }
+    }
+
     fn apply_media_env(&self, doc: &mut Document) {
         doc.set_media_env(
             self.viewport.0,
@@ -3910,6 +3934,32 @@ fn draw_control(
     }
 }
 
+/// Engine corner radii -> painter corner radii (same CSS
+/// corner order, same px space).
+fn render_radii(radii: CornerRadii) -> RenderRadii {
+    RenderRadii {
+        corners: radii.corners,
+    }
+}
+
+/// Push an item's overflow clip: the bounding rect plus one
+/// rounded shape per rounded ancestor (offset by the page
+/// origin). Returns how many pops balance the pushes.
+fn push_item_clip(p: &mut Painter, clip: ClipRect, ox: f32, oy: f32) -> usize {
+    p.push_clip(Rect::new(ox + clip.x, oy + clip.y, clip.w, clip.h));
+    let mut pushes = 1;
+    for shape in clip.rounded_shapes() {
+        p.push_rounded_clip_axes(
+            Rect::new(ox + shape.x, oy + shape.y, shape.w, shape.h),
+            render_radii(shape.radii),
+            shape.clip_x,
+            shape.clip_y,
+        );
+        pushes += 1;
+    }
+    pushes
+}
+
 fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     // Opaque limits banner in every theme (dialog rule for Glass).
@@ -3991,7 +4041,13 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         (layout, page.doc.webfonts.clone())
     };
     let bg = layout.background.map(css_color).unwrap_or(Color::WHITE);
-    p.fill_rect(canvas, bg);
+    if layout.viewport_radii.is_zero() {
+        p.fill_rect(canvas, bg);
+    } else {
+        // Root border-radius + propagated hidden overflow:
+        // the canvas background itself rounds to the curve.
+        p.rounded_rect_corners(canvas, render_radii(layout.viewport_radii), bg);
+    }
     if let Some(fragment) = app.pending_anchor.take() {
         if fragment.is_empty() {
             app.page_scroll = 0.0;
@@ -4031,6 +4087,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         // with the canvas clip above.
         let culled = match item {
             Paint::Fill { x, y, w, h, .. }
+            | Paint::Border { x, y, w, h, .. }
             | Paint::Image { x, y, w, h, .. }
             | Paint::Control { x, y, w, h, .. } => {
                 *y + *h < scroll
@@ -4048,14 +4105,43 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         if culled {
             continue;
         }
-        if let Some(clip) = item.clip() {
-            p.push_clip(Rect::new(ox + clip.x, oy + clip.y, clip.w, clip.h));
-        }
+        let clip_pushes = match item.clip() {
+            Some(clip) => push_item_clip(p, clip, ox, oy),
+            None => 0,
+        };
         match item {
             Paint::Fill {
-                x, y, w, h, color, ..
+                x,
+                y,
+                w,
+                h,
+                color,
+                radii,
+                ..
             } => {
-                p.fill_rect(Rect::new(ox + x, oy + y, *w, *h), css_color(*color));
+                let rect = Rect::new(ox + x, oy + y, *w, *h);
+                if radii.is_zero() {
+                    p.fill_rect(rect, css_color(*color));
+                } else {
+                    p.rounded_rect_corners(rect, render_radii(*radii), css_color(*color));
+                }
+            }
+            Paint::Border {
+                x,
+                y,
+                w,
+                h,
+                width,
+                color,
+                radii,
+                ..
+            } => {
+                p.border_corners(
+                    Rect::new(ox + x, oy + y, *w, *h),
+                    render_radii(*radii),
+                    *width,
+                    css_color(*color),
+                );
             }
             Paint::Text {
                 x,
@@ -4140,7 +4226,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 );
             }
         }
-        if item.clip().is_some() {
+        for _ in 0..clip_pushes {
             p.pop_clip();
         }
     }
@@ -4157,8 +4243,14 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         {
             continue;
         }
-        if let Some(clip) = b.clip {
-            p.push_clip(Rect::new(clip.x, clip.y, clip.w, clip.h));
+        let mut clip_pushes = match b.clip {
+            Some(clip) => push_item_clip(p, clip, 0.0, 0.0),
+            None => 0,
+        };
+        if !b.radii.is_zero() {
+            // Tracks/thumbs stay inside the box's own curve.
+            p.push_rounded_clip(Rect::new(b.x, b.y, b.w, b.h), render_radii(b.radii));
+            clip_pushes += 1;
         }
         let dark_page = matches!(app.theme.kind, ThemeKind::Dark | ThemeKind::Glass);
         let track_color = if dark_page {
@@ -4218,7 +4310,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             );
             p.rounded_rect(thumb, thumb.height() / 2.0, thumb_color);
         }
-        if b.clip.is_some() {
+        for _ in 0..clip_pushes {
             p.pop_clip();
         }
     }
@@ -5751,6 +5843,7 @@ fn apply_page(app: &mut App, page: &str) {
         "cssmedia" => app.load_cssmedia_demo_page(),
         "overflow" => app.load_overflow_demo_page(),
         "rootoverflow" => app.load_root_overflow_demo_page(),
+        "radius" => app.load_radius_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;

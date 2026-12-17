@@ -8,7 +8,10 @@
 //! [`CueSheet`] by [`load_embedded_cues`]; unsupported embedded
 //! codecs (bitmap PGS/VobSub/DVB, WebVTT-in-Matroska) are
 //! labeled as not extracted and yield no cue sheet. Embedded
-//! MP4 subtitle listing is not implemented yet.
+//! MP4/M4A text/subtitle tracks (`tx3g`/`stpp`/`wvtt`/...)
+//! are listed from the [`crate::mp4`] probe with language
+//! flags; their cue payloads are not extracted yet and the
+//! label says so.
 
 use std::path::{Path, PathBuf};
 
@@ -40,8 +43,9 @@ pub struct SubtitleTrack {
     pub format: SubtitleFormat,
     /// Sidecar file, or `None` for an embedded stream.
     pub path: Option<PathBuf>,
-    /// Matroska track number for an embedded stream, `None`
-    /// for a sidecar. Paired with the media file path at load
+    /// Container track number/id for an embedded stream
+    /// (Matroska track number, MP4 track id), `None` for a
+    /// sidecar. Paired with the media file path at load
     /// time ([`load_embedded_cues`]).
     pub embedded_track: Option<u64>,
     pub forced: bool,
@@ -215,9 +219,46 @@ pub fn embedded_from_matroska(info: &crate::matroska::MatroskaInfo) -> Vec<Subti
         .collect()
 }
 
-/// Discover embedded Matroska/WebM subtitle tracks for a media
-/// file by probing its head window (metadata sits before the
-/// first Cluster). Non-EBML files yield an empty list.
+/// Embedded subtitle tracks declared by an MP4/M4A
+/// container probe, in track order. Cue payloads are not
+/// extracted yet, which the label states; these tracks
+/// yield no cue sheet from [`load_embedded_cues`].
+pub fn embedded_from_mp4(info: &crate::mp4::Mp4Info) -> Vec<SubtitleTrack> {
+    info.subtitle_tracks()
+        .map(|track| {
+            let language = track
+                .extended_language
+                .clone()
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| track.language.clone());
+            let base = match track.name.as_deref().filter(|n| !n.is_empty()) {
+                Some(name) => name.to_string(),
+                None if !language.is_empty() && language != "und" => language_name(&language),
+                None => "Subtitles".to_string(),
+            };
+            SubtitleTrack {
+                language,
+                label: format!(
+                    "{base} (embedded, {}, cues not extracted)",
+                    track.codec_label
+                ),
+                format: SubtitleFormat::Embedded,
+                path: None,
+                embedded_track: Some(track.id as u64),
+                // MP4 carries no standard forced/HI flag at
+                // probe level; do not invent one.
+                forced: false,
+                hearing_impaired: false,
+            }
+        })
+        .collect()
+}
+
+/// Discover embedded subtitle tracks for a media file:
+/// Matroska/WebM from its head window (metadata sits before
+/// the first Cluster), MP4/M4A via the seek-walking probe
+/// (moov may sit at the end). Other files yield an empty
+/// list.
 pub fn discover_embedded(media_path: &Path) -> Vec<SubtitleTrack> {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(media_path) else {
@@ -228,13 +269,19 @@ pub fn discover_embedded(media_path: &Path) -> Vec<SubtitleTrack> {
         return Vec::new();
     };
     head.truncate(n);
-    if !crate::matroska::looks_like_ebml(&head) {
-        return Vec::new();
+    if crate::matroska::looks_like_ebml(&head) {
+        return match crate::matroska::parse_matroska(&head) {
+            Ok(info) => embedded_from_matroska(&info),
+            Err(_) => Vec::new(),
+        };
     }
-    match crate::matroska::parse_matroska(&head) {
-        Ok(info) => embedded_from_matroska(&info),
-        Err(_) => Vec::new(),
+    if crate::mp4::looks_like_isobmff(&head) || crate::track::is_isobmff_path(media_path) {
+        return match crate::mp4::probe_mp4_path(media_path) {
+            Ok(info) => embedded_from_mp4(&info),
+            Err(_) => Vec::new(),
+        };
     }
+    Vec::new()
 }
 
 /// Extract the cue sheet for an embedded Matroska/WebM
@@ -671,6 +718,21 @@ mod tests {
         sel.cycle(2);
         assert_eq!(sel.active, None);
     }
+    #[test]
+    fn embedded_mp4_subtitles_are_listed_not_extracted() {
+        let info = crate::mp4::parse_mp4(&crate::mp4::test_fixtures::sample_mp4()).unwrap();
+        let tracks = embedded_from_mp4(&info);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].embedded_track, Some(3));
+        assert_eq!(tracks[0].language, "spa");
+        assert!(
+            tracks[0].label.contains("cues not extracted"),
+            "{}",
+            tracks[0].label
+        );
+        assert!(tracks[0].path.is_none());
+    }
+
     #[test]
     fn embedded_matroska_subtitles_are_listed_with_track_numbers() {
         let info =

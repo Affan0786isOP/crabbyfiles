@@ -429,6 +429,8 @@ mod tests {
             minutes_before: before,
             absolute: false,
             action: ReminderAction::Display,
+            repeat_index: 0,
+            repeat_count: 0,
         }
     }
 
@@ -517,6 +519,26 @@ mod tests {
             absolute: false,
         };
         assert_eq!(old.state(&key), Some(ReminderState::Dismissed));
+    }
+
+    #[test]
+    fn repeat_firings_are_distinct_keys() {
+        // Initial firing and its REPEAT repeat for the same
+        // occurrence: dismissing the first must not dismiss the
+        // repeat, and each fires at its own trigger.
+        let mut e = ReminderEngine::new();
+        let first = due("a", dt(10, 0), 15); // 09:45
+        let mut repeat = due("a", dt(10, 0), 10); // 09:50
+        repeat.repeat_index = 1;
+        repeat.repeat_count = 1;
+        assert_ne!(ReminderKey::of(&first), ReminderKey::of(&repeat));
+        assert_eq!(e.poll(&[first.clone(), repeat.clone()], dt(9, 45)).len(), 1);
+        e.dismiss(&ReminderKey::of(&first));
+        assert_eq!(
+            e.poll(&[first, repeat], dt(9, 50)).len(),
+            1,
+            "repeat still fires after the initial was dismissed"
+        );
     }
 
     #[test]

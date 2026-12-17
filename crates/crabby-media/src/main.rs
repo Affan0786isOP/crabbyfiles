@@ -14,7 +14,11 @@
 //! lists their real container/track/chapter/duration info,
 //! shows the active embedded text-subtitle cue (extracted
 //! from Clusters) at the transport position, and says plainly
-//! that video decoding is not implemented yet.
+//! that video decoding is not implemented yet. MP4/M4A files
+//! probe the same way (brands, tracks with esds-resolved
+//! codecs, ilst metadata, chapters, faststart layout) in
+//! the library, the video panel and `--probe`; AAC/ALAC and
+//! inter-frame video decoding stay named stubs.
 //! The transport label always says which path is active. With no
 //! folder arguments the catalog is built-in demo data (stub
 //! output) and the title bar labels it "Demo data".
@@ -667,10 +671,16 @@ impl App {
         if dec.info().decodable {
             return None;
         }
-        // Matroska/WebM: show the real demuxed track list and
-        // duration above the honest decode-status line.
-        if let Some(mkv) = &dec.info().matroska {
-            let mut lines = mkv.summary_lines();
+        // Matroska/WebM and MP4: show the real demuxed track
+        // list and duration above the honest decode-status
+        // line.
+        let summary = dec
+            .info()
+            .matroska
+            .as_ref()
+            .map(|mkv| mkv.summary_lines())
+            .or_else(|| dec.info().mp4.as_ref().map(|mp4| mp4.summary_lines()));
+        if let Some(mut lines) = summary {
             if lines.len() > 9 {
                 let hidden = lines.len() - 9;
                 lines.truncate(9);
@@ -2693,6 +2703,16 @@ fn probe(
         Ok(buf)
     });
     if let Ok(head) = head {
+        if crabby_media::looks_like_isobmff(&head) {
+            // Container probe lines (brands/tracks/metadata/
+            // chapters/layout) for MP4 and audio-only M4A
+            // alike; decoding status follows below.
+            if let Ok(info) = crabby_media::probe_mp4_path(path) {
+                for line in info.summary_lines() {
+                    println!("{}: {line}", path.display());
+                }
+            }
+        }
         if crabby_media::looks_like_video_container(&head) {
             if let Ok(dec) = open_video(path) {
                 let info = dec.info();
