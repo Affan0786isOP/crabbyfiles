@@ -19,7 +19,7 @@
 //!   crabby-image-viewer --list folder        (print gallery, exit)
 //!
 //! Headless screenshot QA (same pattern as crabby-shell):
-//!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom
+//!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom|empty|error|slideshow
 //!   CRABBY_IMAGE_THEME=light|dark|glass (or --theme)
 //!   crabby-image-viewer --demo --render out.ppm --view exif
 
@@ -3191,6 +3191,149 @@ fn parse_args() -> Args {
     args
 }
 
+/// Headless screenshot render-state selection (issue #11),
+/// same pattern as Clock/Notes/Terminal: a named state drives
+/// the real app model into the surface being captured, and
+/// unknown names are inert. States: viewer (default), gallery,
+/// albums, library, edit, anim, apng, exif/info, zoom, empty,
+/// error, slideshow.
+fn apply_render_state(app: &mut App, state: &str) {
+    match state {
+        "gallery" | "grid" => app.grid = true,
+        "albums" => app.albums_open = true,
+        "library" => {
+            // Albums search/filter surface with a live query:
+            // demo "coast" tag, 4+ stars, sorted by rating.
+            app.albums_open = true;
+            app.search_text = "coast".into();
+            app.min_rating = 4;
+            app.sort = PhotoSort::Rating;
+            app.status = "Library search: coast, 4+ stars, sorted by rating".into();
+        }
+        "edit" => {
+            app.edit_open = true;
+            // A representative edit so screenshots show the real
+            // pipeline (crop + adjustments + vignette + straighten).
+            let mut stack = EditStack::default();
+            if let Some(img) = &app.image {
+                stack.crop = CropRect::centered_aspect(img.width, img.height, Some(1.5));
+            }
+            stack.adj.exposure_ev = 0.35;
+            stack.adj.contrast = 0.18;
+            stack.adj.saturation = 0.22;
+            stack.adj.temperature = 0.15;
+            stack.adj.vignette = 0.35;
+            stack.straighten_deg = -1.5;
+            app.history.apply("Crop 3:2", stack);
+            app.filter = Filter::Sharpen {
+                amount: 1.2,
+                sigma: 1.0,
+            };
+            app.export_format = ExportFormat::Jpeg;
+            app.export_jpeg_quality = DEFAULT_JPEG_QUALITY;
+            app.export_max_dim = 2048;
+            app.status =
+                "Non-destructive edit + Sharpen filter · export JPG Q90 · original untouched"
+                    .into();
+        }
+        "anim" | "apng" => {
+            // Synthetic 3-frame animation (labelled demo frames)
+            // so screenshot QA shows the real chip + info rows;
+            // real GIF/WebP/APNG files take the decode_animation
+            // path. The "apng" view shows the APNG chip/info rows.
+            let frames: Vec<AnimFrame> = (0..3)
+                .map(|i| AnimFrame {
+                    image: synthetic_photo(i, 1600, 1067),
+                    delay_ms: 400,
+                })
+                .collect();
+            let anim = Animation {
+                kind: if state == "apng" {
+                    AnimKind::Apng
+                } else {
+                    AnimKind::WebP
+                },
+                width: 1600,
+                height: 1067,
+                frames,
+                loop_count: None,
+            };
+            app.image = Some(anim.frames[1].image.clone());
+            let mut player = Player::new(anim);
+            player.frame = 1;
+            app.status = "Demo animation (synthetic frames) \u{b7} P pauses".into();
+            app.anim = Some(player);
+            app.info = true;
+        }
+        "exif" | "info" => app.info = true,
+        "zoom" => {
+            app.fit_mode = false;
+            app.fit_pending = false;
+            // Applied after first layout below via a marker status.
+            app.status = "__zoom__".into();
+        }
+        "empty" => {
+            // Launch state with nothing open: the real
+            // draw_empty surface (drop/paste hint + demo
+            // button), status reads "No image open".
+            app.items.clear();
+            app.index = 0;
+            app.image = None;
+            app.anim = None;
+            app.fields.clear();
+            app.error = None;
+            app.thumbs.clear();
+            app.grid = false;
+            app.albums_open = false;
+            app.edit_open = false;
+            app.info = false;
+            app.slideshow = false;
+            app.album_filter = None;
+            app.album_title.clear();
+            app.status.clear();
+            app.rebuild_library();
+        }
+        "error" => {
+            // Corrupt/unsupported file inside a gallery: run
+            // the real decoder over corrupt bytes so the card
+            // carries the same wording load_current produces,
+            // with neighbours still in the filmstrip.
+            let detail = decode_image(b"not an image")
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unrecognized format".into());
+            if let Some(item) = app.items.get_mut(app.index) {
+                item.name = "corrupt-photo.jpg".into();
+                item.path = Some(PathBuf::from("/demo/corrupt-photo.jpg"));
+                item.demo = None;
+            }
+            app.image = None;
+            app.anim = None;
+            app.fields.clear();
+            app.error = Some(format!(
+                "Could not decode corrupt-photo.jpg ({detail}). Supported: PNG, JPEG, GIF, WebP, BMP, PPM/PGM."
+            ));
+            app.grid = false;
+            app.albums_open = false;
+            app.edit_open = false;
+            app.info = false;
+            app.slideshow = false;
+            app.status.clear();
+            app.rebuild_library();
+        }
+        "slideshow" => {
+            // Playing slideshow through the real toolbar
+            // action: Pause button active, status + deadline
+            // exactly as Space/Play sets them.
+            if !app.slideshow {
+                let vp = app.last_vp;
+                app.do_action(Action::Slideshow, vp);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = parse_args();
@@ -3267,83 +3410,7 @@ fn main() {
             app.rebuild_library();
         }
     }
-    match args.view.as_str() {
-        "gallery" | "grid" => app.grid = true,
-        "albums" => app.albums_open = true,
-        "library" => {
-            // Albums search/filter surface with a live query:
-            // demo "coast" tag, 4+ stars, sorted by rating.
-            app.albums_open = true;
-            app.search_text = "coast".into();
-            app.min_rating = 4;
-            app.sort = PhotoSort::Rating;
-            app.status = "Library search: coast, 4+ stars, sorted by rating".into();
-        }
-        "edit" => {
-            app.edit_open = true;
-            // A representative edit so screenshots show the real
-            // pipeline (crop + adjustments + vignette + straighten).
-            let mut stack = EditStack::default();
-            if let Some(img) = &app.image {
-                stack.crop = CropRect::centered_aspect(img.width, img.height, Some(1.5));
-            }
-            stack.adj.exposure_ev = 0.35;
-            stack.adj.contrast = 0.18;
-            stack.adj.saturation = 0.22;
-            stack.adj.temperature = 0.15;
-            stack.adj.vignette = 0.35;
-            stack.straighten_deg = -1.5;
-            app.history.apply("Crop 3:2", stack);
-            app.filter = Filter::Sharpen {
-                amount: 1.2,
-                sigma: 1.0,
-            };
-            app.export_format = ExportFormat::Jpeg;
-            app.export_jpeg_quality = DEFAULT_JPEG_QUALITY;
-            app.export_max_dim = 2048;
-            app.status =
-                "Non-destructive edit + Sharpen filter · export JPG Q90 · original untouched"
-                    .into();
-        }
-        "anim" | "apng" => {
-            // Synthetic 3-frame animation (labelled demo frames)
-            // so screenshot QA shows the real chip + info rows;
-            // real GIF/WebP/APNG files take the decode_animation
-            // path. The "apng" view shows the APNG chip/info rows.
-            let frames: Vec<AnimFrame> = (0..3)
-                .map(|i| AnimFrame {
-                    image: synthetic_photo(i, 1600, 1067),
-                    delay_ms: 400,
-                })
-                .collect();
-            let anim = Animation {
-                kind: if args.view == "apng" {
-                    AnimKind::Apng
-                } else {
-                    AnimKind::WebP
-                },
-                width: 1600,
-                height: 1067,
-                frames,
-                loop_count: None,
-            };
-            app.image = Some(anim.frames[1].image.clone());
-            let mut player = Player::new(anim);
-            player.frame = 1;
-            app.status = "Demo animation (synthetic frames) \u{b7} P pauses".into();
-            app.anim = Some(player);
-            app.info = true;
-        }
-        "exif" | "info" => app.info = true,
-        "zoom" => {
-            app.fit_mode = false;
-            app.fit_pending = false;
-            // Applied after first layout below via a marker status.
-            app.status = "__zoom__".into();
-        }
-        _ => {}
-    }
-
+    apply_render_state(&mut app, &args.view);
     let text = Text::load();
     if let Some(path) = &args.render {
         let (w, h) = args.size;
@@ -3713,5 +3780,53 @@ mod gui_wiring_tests {
         // Sidecar carries the curation for real galleries.
         let sidecar = app.library.to_sidecar();
         assert!(sidecar.contains("keeper"));
+    }
+    #[test]
+    fn render_states_drive_empty_error_slideshow_and_unknown_is_inert() {
+        // Empty: launch surface, nothing open.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        apply_render_state(&mut app, "empty");
+        assert!(app.items.is_empty());
+        assert!(app.image.is_none() && app.error.is_none());
+        assert!(!app.grid && !app.albums_open && !app.info && !app.slideshow);
+
+        // Error: corrupt file card inside the gallery, with
+        // the real decoder's wording and neighbours retained.
+        let mut app = App::new(suite::theme_for(ThemeKind::Dark));
+        app.open_demo();
+        let neighbours = app.items.len();
+        apply_render_state(&mut app, "error");
+        assert_eq!(app.items.len(), neighbours);
+        assert!(app.image.is_none());
+        let err = app.error.clone().expect("error card state");
+        assert!(err.contains("Could not decode corrupt-photo.jpg"), "{err}");
+        assert!(err.contains("Supported: PNG, JPEG"), "{err}");
+        assert_eq!(app.current().unwrap().name, "corrupt-photo.jpg");
+
+        // Slideshow: playing via the real toolbar action.
+        let mut app = App::new(suite::theme_for(ThemeKind::Glass));
+        app.open_demo();
+        apply_render_state(&mut app, "slideshow");
+        assert!(app.slideshow);
+        assert_eq!(app.status, "Slideshow playing (Space to pause)");
+        assert!(app.image.is_some());
+
+        // Unknown names are inert.
+        let index = app.index;
+        let status = app.status.clone();
+        apply_render_state(&mut app, "no-such-state");
+        assert_eq!(app.index, index);
+        assert_eq!(app.status, status);
+        assert!(app.slideshow);
+
+        // Pre-existing states still select their surfaces.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        apply_render_state(&mut app, "library");
+        assert!(app.albums_open);
+        assert_eq!(app.search_text, "coast");
+        apply_render_state(&mut app, "exif");
+        assert!(app.info);
     }
 }
