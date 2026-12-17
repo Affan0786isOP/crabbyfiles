@@ -1,0 +1,31 @@
+{
+  "generated_from": "apps/calculator/app.toml",
+  "name": "Crabby Calculator",
+  "slug": "calculator",
+  "tier": 3,
+  "pitch": "Standard and scientific calculator with unit converter and programmer mode.",
+  "category": "calculator",
+  "accent": "#334155",
+  "icon_master": "assets/icons/suite/crabby-calculator.svg",
+  "path": "/apps/calculator",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/calculator",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-calculator",
+  "honest_limits": [
+    "Companion app (tier 3): page + bundled download, no solo launch.",
+    "No currency conversion: live rates need a network service, and none is contacted.",
+    "Graphing and roots/integrals are numeric sampling, not symbolic algebra; results are estimates within the stated ranges.",
+    "Chrome is localized en/es/fr/de; expression syntax, unit symbols and numbers stay canonical ASCII (no locale decimal separator), and engine status text stays English pending native-speaker review.",
+    "No file associations are claimed; the app opens no document format.",
+    "Not yet released as a standalone download; real Windows/macOS/Linux and screen-reader proof is still owed."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Calculator is the suite calculator in one pure-Rust app on the suite's own UI engine, with no frameworks and no telemetry: standard and scientific keypads over a real expression engine (implicit multiplication, multi-argument functions, gamma-based factorial, angle modes), a history tape and memory register, a unit converter across length, mass, temperature, data, frequency and more, programmer mode with bases, word sizes, bitwise operations and a clickable bit grid, multi-function graphing of expressions in x with roots, intersections and integrals, and a date, statistics and loan tab. Chrome is localized in English, Spanish, French and German while expression syntax and numbers stay canonical ASCII, so copied results parse the same everywhere. Agents get the same maths through gated, audited semantic verbs with bounded expression size and complexity. Honest limits: there is no currency conversion because live rates need a network service, graphing is numeric sampling rather than symbolic algebra, the semantics tree is published on Unix but not yet verified with a real screen reader, and it is not yet released as a standalone download."
+}

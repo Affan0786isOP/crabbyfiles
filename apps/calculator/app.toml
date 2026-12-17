@@ -19,6 +19,9 @@ crate_name = "crabby-calculator"
 binary_name = "crabby-calculator"
 
 [associations]
+# Honest: the Calculator claims no file association. It opens
+# no document format; expressions arrive by typing, paste or
+# agent verbs, so no extension/MIME/default is proposed.
 status = "proposed-owner-confirm"  # not yet registered with any OS
 extensions = []
 mime_types = []
@@ -30,8 +33,9 @@ status = "not-yet-standalone-released"
 
 [listing]
 short_description = "Standard and scientific calculator with unit converter and programmer mode."
-long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
-keywords = ["calculator", "unit converter"]
+long_description_status = "hand-written"
+long_description = "Crabby Calculator is the suite calculator in one pure-Rust app on the suite's own UI engine, with no frameworks and no telemetry: standard and scientific keypads over a real expression engine (implicit multiplication, multi-argument functions, gamma-based factorial, angle modes), a history tape and memory register, a unit converter across length, mass, temperature, data, frequency and more, programmer mode with bases, word sizes, bitwise operations and a clickable bit grid, multi-function graphing of expressions in x with roots, intersections and integrals, and a date, statistics and loan tab. Chrome is localized in English, Spanish, French and German while expression syntax and numbers stay canonical ASCII, so copied results parse the same everywhere. Agents get the same maths through gated, audited semantic verbs with bounded expression size and complexity. Honest limits: there is no currency conversion because live rates need a network service, graphing is numeric sampling rather than symbolic algebra, the semantics tree is published on Unix but not yet verified with a real screen reader, and it is not yet released as a standalone download."
+keywords = ["calculator", "scientific calculator", "unit converter", "graphing", "programmer calculator", "crabby suite"]
 license = "MIT"
 homepage = "https://crabbyfiles.com"
 page_url = "https://crabbyfiles.com/apps/calculator"
@@ -49,7 +53,7 @@ update_channel = "calculator-stable"
 tag_prefix = "calculator-v"
 
 [limits]
-honest_limits = ["Companion app (tier 3): page + bundled download, no solo launch.", "Not yet released as a standalone download."]
+honest_limits = ["Companion app (tier 3): page + bundled download, no solo launch.", "No currency conversion: live rates need a network service, and none is contacted.", "Graphing and roots/integrals are numeric sampling, not symbolic algebra; results are estimates within the stated ranges.", "Chrome is localized en/es/fr/de; expression syntax, unit symbols and numbers stay canonical ASCII (no locale decimal separator), and engine status text stays English pending native-speaker review.", "No file associations are claimed; the app opens no document format.", "Not yet released as a standalone download; real Windows/macOS/Linux and screen-reader proof is still owed."]
 
 [owner]
-todo = ["Confirm accent color (proposal)."]
+todo = ["Confirm accent color (proposal).", "Approve long listing copy and standalone release/signing route."]
