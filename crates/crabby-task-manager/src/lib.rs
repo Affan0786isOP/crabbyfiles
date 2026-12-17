@@ -1332,8 +1332,11 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
                    env CRABBY_TM_THEME works too)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_TM_RENDER works too;
-                   CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm
-                   renders the armed confirmation state, arming only)
+                   CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm|end-confirm
+                   renders the armed confirmation state, arming only;
+                   =search renders the filtered process table;
+                   =io-unsupported|io-unreadable|io-sampling renders
+                   the Resource Monitor counter states)
   --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance or Resource Monitor\n                   (F6 cycles tabs in the window)
   --help           This text
 
