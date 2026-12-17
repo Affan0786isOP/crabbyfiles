@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Archive 7z third-party interop, 2026-12-16)
+- **Archive**: third-party 7z interop verified in both
+  directions. Pinned fixtures written by py7zr 1.1.4 — plain
+  solid LZMA, solid LZMA2+AES-256 encrypted entries, and an
+  AES-encrypted header ("encrypt file names") — list, read,
+  and extract through core and the Archive app, with honest
+  no-password and wrong-password-or-corrupt refusals. A
+  wrong password on a digest-less encrypted header (the
+  shape py7zr writes) now reports wrong-password-or-corrupt
+  instead of a bare header parse error. Crabby-written 7z
+  (Copy/Deflate/LZMA, via the new `sevenzip_write_sample`
+  core example) was extracted with exact contents by
+  libarchive 3.7.2 and integrity-tested by py7zr; py7zr
+  1.1.4 `extractall` still fails on solid archives carrying
+  a folder digest (its CRC check fires mid-folder), and no
+  real 7-Zip-binary archive has been read yet. No UI change,
+  no new product dependencies (py7zr/libarchive-c were
+  fixture/verification tools only).
+
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
   grid (standalone Crabby Terminal and the embedded
