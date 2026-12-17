@@ -590,6 +590,53 @@ pub struct ImportedNote {
     pub tags: Vec<String>,
     pub pinned: bool,
     pub archived: bool,
+    /// Front-matter timestamps, when present and sane. `None`
+    /// (plain markdown, or a bogus value) means the import time
+    /// is used, as before.
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+}
+
+/// Parse an RFC 3339 UTC timestamp (`2023-11-14T22:13:20Z`,
+/// optional fractional seconds) to Unix seconds. Only the `Z`
+/// form our own exporter writes; anything else is `None`.
+fn parse_rfc3339_utc(s: &str) -> Option<i64> {
+    let s = yaml_unquote(s);
+    let (date, time) = s.split_once('T')?;
+    let time = time.strip_suffix('Z')?;
+    let time = time.split('.').next()?;
+    let mut d = date.split('-');
+    let (year, month, day): (i64, i64, i64) = (
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+    );
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut t = time.split(':');
+    let (hh, mm, ss): (i64, i64, i64) = (
+        t.next()?.parse().ok()?,
+        t.next()?.parse().ok()?,
+        t.next()?.parse().ok()?,
+    );
+    if t.next().is_some() || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days since the epoch (Howard Hinnant's civil algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// A front-matter timestamp: epoch seconds, sane range only.
+fn parse_epoch(s: &str) -> Option<i64> {
+    s.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
 pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote {
@@ -598,6 +645,8 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
     let mut tags: Vec<String> = Vec::new();
     let mut pinned = false;
     let mut archived = false;
+    let mut created_at = None;
+    let mut updated_at = None;
     let mut body = text;
 
     if let Some(rest) = text
@@ -624,6 +673,13 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
                     }
                     "pinned" => pinned = value == "true",
                     "archived" => archived = value == "true",
+                    // Epoch fields are authoritative; the RFC
+                    // 3339 `created`/`updated` pair (written by
+                    // newer exporters) is the fallback.
+                    "created_at" => created_at = parse_epoch(value).or(created_at),
+                    "updated_at" => updated_at = parse_epoch(value).or(updated_at),
+                    "created" => created_at = created_at.or_else(|| parse_rfc3339_utc(value)),
+                    "updated" => updated_at = updated_at.or_else(|| parse_rfc3339_utc(value)),
                     _ => {}
                 }
             }
@@ -660,6 +716,8 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
         tags,
         pinned,
         archived,
+        created_at,
+        updated_at,
     }
 }
 
@@ -681,6 +739,18 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
     if imported.archived {
         store.set_archived(id, true, now);
     }
+    // Restore the exported timestamps last, after the mutations
+    // above bumped `updated_at` to the import time. A lone
+    // created/updated fills the other; updated never precedes
+    // created.
+    if imported.created_at.is_some() || imported.updated_at.is_some() {
+        let created = imported.created_at.or(imported.updated_at).unwrap();
+        let updated = imported.updated_at.unwrap_or(created).max(created);
+        if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
+            note.created_at = created;
+            note.updated_at = updated;
+        }
+    }
     id
 }
 
@@ -689,10 +759,63 @@ fn export_notes_markdown<'a>(
     dir: &Path,
     notes: impl Iterator<Item = &'a Note>,
 ) -> Result<Vec<PathBuf>> {
+/// What an export-all run wrote: the note files, the attachment
+/// files copied alongside them, and the attachment paths that
+/// could not be copied (missing on disk, or an unsafe recorded
+/// path). Missing attachments never abort the export — the notes
+/// still export and the caller reports the gap honestly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportReport {
+    pub notes: Vec<PathBuf>,
+    pub attachments_copied: Vec<PathBuf>,
+    pub attachments_missing: Vec<String>,
+}
+
+/// A recorded attachment path is only ever copied when it is a
+/// plain relative path: no absolute paths, no `..` traversal out
+/// of the attachment folder or the export folder.
+fn safe_attachment_rel(path: &str) -> Option<PathBuf> {
+    let p = Path::new(path);
+    if path.is_empty() || p.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for component in p.components() {
+        match component {
+            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+/// Export every non-trashed note to `<dir>/<slug>.md`, suffixing
+/// `-2`, `-3`, … on slug collisions. Returns the written paths.
+pub fn export_all_markdown(store: &Store, dir: &Path) -> Result<Vec<PathBuf>> {
+    Ok(export_all_markdown_with_attachments(store, dir, None)?.notes)
+}
+
+/// Like [`export_all_markdown`], and when `source_root` (the
+/// folder the store file lives in, so recorded
+/// `attachments/…` paths resolve) is given, also copy each
+/// exported note's attachment files to the same relative path
+/// inside the export folder — so `![x](attachments/x.png)` in an
+/// exported body still resolves. A file shared by several notes
+/// is copied once; an already-existing destination is never
+/// overwritten (counted as missing so the caller can say so).
+pub fn export_all_markdown_with_attachments(
+    store: &Store,
+    dir: &Path,
+    source_root: Option<&Path>,
+) -> Result<ExportReport> {
     std::fs::create_dir_all(dir)?;
+    let mut report = ExportReport::default();
     let mut used: HashSet<String> = HashSet::new();
     let mut written = Vec::new();
     for note in notes {
+    let mut copied: HashSet<PathBuf> = HashSet::new();
+    for note in store.notes.iter().filter(|n| !n.trashed) {
         let base = slugify(note.display_title());
         let mut name = format!("{base}.md");
         let mut n = 2;
@@ -702,9 +825,33 @@ fn export_notes_markdown<'a>(
         }
         let path = dir.join(name);
         std::fs::write(&path, export_note_markdown(store, note))?;
-        written.push(path);
+        report.notes.push(path);
+        let Some(root) = source_root else { continue };
+        for att in &note.attachments {
+            let Some(rel) = safe_attachment_rel(&att.relative_path) else {
+                report.attachments_missing.push(att.relative_path.clone());
+                continue;
+            };
+            if !copied.insert(rel.clone()) {
+                continue; // shared attachment, already copied
+            }
+            let dest = dir.join(&rel);
+            let src = root.join(&rel);
+            let copied_ok = !dest.exists()
+                && src.is_file()
+                && dest
+                    .parent()
+                    .map(|p| std::fs::create_dir_all(p).is_ok())
+                    .unwrap_or(true)
+                && std::fs::copy(&src, &dest).is_ok();
+            if copied_ok {
+                report.attachments_copied.push(dest);
+            } else {
+                report.attachments_missing.push(att.relative_path.clone());
+            }
+        }
     }
-    Ok(written)
+    Ok(report)
 }
 
 /// Export every non-trashed note (archived included, flagged in
@@ -873,6 +1020,57 @@ mod tests {
     }
 
     #[test]
+    fn import_preserves_exported_timestamps() {
+        // Round trip: exported epoch timestamps survive import,
+        // even though tagging/archiving bump updated_at to `now`.
+        let mut store = Store::new();
+        let id = store.create_note("Old note", "body\n", None, 1_000_000);
+        store.add_tag(id, "demo", 1_000_000);
+        store.set_archived(id, true, 2_000_000);
+        let md = export_note_markdown(&store, store.note(id).unwrap());
+        let mut fresh = Store::new();
+        let new_id = import_into(&mut fresh, parse_imported_markdown(&md, "x"), 9_999_999);
+        let note = fresh.note(new_id).unwrap();
+        assert_eq!(note.created_at, 1_000_000);
+        assert_eq!(note.updated_at, 2_000_000);
+        assert!(note.archived);
+
+        // RFC 3339 fallback (newer exporters), epoch wins when
+        // both are present, bogus values fall back to import time.
+        let rfc = parse_imported_markdown(
+            "---\ntitle: T\ncreated: \"2023-11-14T22:13:20Z\"\nupdated: \"2023-11-15T22:13:20Z\"\n---\n\nbody\n",
+            "x",
+        );
+        assert_eq!(rfc.created_at, Some(1_700_000_000));
+        assert_eq!(rfc.updated_at, Some(1_700_086_400));
+        let both = parse_imported_markdown(
+            "---\ntitle: T\ncreated: \"2023-11-14T22:13:20Z\"\ncreated_at: 42\n---\n\nbody\n",
+            "x",
+        );
+        assert_eq!(both.created_at, Some(42));
+        let bogus = parse_imported_markdown(
+            "---\ntitle: T\ncreated_at: -5\nupdated_at: soon\ncreated: yesterday\n---\n\nbody\n",
+            "x",
+        );
+        assert_eq!(bogus.created_at, None);
+        assert_eq!(bogus.updated_at, None);
+        let mut fresh = Store::new();
+        let new_id = import_into(&mut fresh, bogus, 777);
+        assert_eq!(fresh.note(new_id).unwrap().created_at, 777);
+
+        // updated before created is clamped, lone updated fills
+        // created.
+        let skewed = parse_imported_markdown(
+            "---\ntitle: T\ncreated_at: 500\nupdated_at: 400\n---\n\nbody\n",
+            "x",
+        );
+        let mut fresh = Store::new();
+        let new_id = import_into(&mut fresh, skewed, 777);
+        let note = fresh.note(new_id).unwrap();
+        assert_eq!((note.created_at, note.updated_at), (500, 500));
+    }
+
+    #[test]
     fn plain_markdown_import_fallbacks() {
         let with_h1 = parse_imported_markdown("# My Heading\n\nbody\n", "file-name");
         assert_eq!(with_h1.title, "My Heading");
@@ -977,6 +1175,64 @@ mod tests {
         assert_eq!(fresh.notes[0].title, "Live");
         assert!(fresh.notebooks.iter().any(|n| n.name == "Work"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_copies_attachments_and_reports_missing() {
+        let root = std::env::temp_dir().join(format!("crabby-notes-att-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store_dir = root.join("store");
+        let export_dir = root.join("export");
+        std::fs::create_dir_all(store_dir.join("attachments")).unwrap();
+        std::fs::write(store_dir.join("attachments/chart.png"), b"png-bytes").unwrap();
+
+        let mut store = Store::new();
+        let a = store.create_note("With chart", "![c](attachments/chart.png)\n", None, 10);
+        store.add_attachment(a, "chart.png", 9, None, "attachments/chart.png", 10);
+        // Same file attached to a second note: copied once.
+        let b = store.create_note("Also chart", "see chart\n", None, 11);
+        store.add_attachment(b, "chart.png", 9, None, "attachments/chart.png", 11);
+        // Missing on disk and an unsafe recorded path: reported,
+        // never abort the export, never escape the folders.
+        let c = store.create_note("Gaps", "x\n", None, 12);
+        store.add_attachment(c, "gone.pdf", 3, None, "attachments/gone.pdf", 12);
+        store.add_attachment(c, "evil", 3, None, "../evil.txt", 12);
+        // Trashed notes export nothing, attachments included.
+        let d = store.create_note("Trashed", "x\n", None, 13);
+        store.add_attachment(d, "chart.png", 9, None, "attachments/chart.png", 13);
+        store.trash(d, 14);
+
+        let report =
+            export_all_markdown_with_attachments(&store, &export_dir, Some(&store_dir)).unwrap();
+        assert_eq!(report.notes.len(), 3);
+        assert_eq!(
+            report.attachments_copied,
+            vec![export_dir.join("attachments/chart.png")]
+        );
+        assert_eq!(
+            std::fs::read(export_dir.join("attachments/chart.png")).unwrap(),
+            b"png-bytes"
+        );
+        assert_eq!(
+            report.attachments_missing,
+            vec![
+                "attachments/gone.pdf".to_string(),
+                "../evil.txt".to_string()
+            ]
+        );
+        assert!(!root.join("evil.txt").exists());
+
+        // Re-export into the same folder never overwrites the
+        // attachment already there.
+        std::fs::write(export_dir.join("attachments/chart.png"), b"keep me").unwrap();
+        let again =
+            export_all_markdown_with_attachments(&store, &export_dir, Some(&store_dir)).unwrap();
+        assert!(again.attachments_copied.is_empty());
+        assert_eq!(
+            std::fs::read(export_dir.join("attachments/chart.png")).unwrap(),
+            b"keep me"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
