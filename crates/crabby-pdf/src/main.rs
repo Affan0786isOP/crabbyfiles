@@ -11,9 +11,31 @@
 //! Ctrl+plus/minus/0 zoom, Ctrl+P print setup, Ctrl+S save
 //! annotations sidecar, Ctrl+B bake annotations into a copy of
 //! the PDF (<name>.annotated.pdf, original untouched),
-//! Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate. The sidebar
+//! Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate, Ctrl+L
+//! Layers tab (Tab cycles sidebar tabs; in Layers, Up/Down
+//! move between layer toggles in the document's /Order
+//! display-tree order -- headings shown indented, unlisted
+//! layers appended -- and Space/Enter flips the focused
+//! layer for this session only). The sidebar
 //! Document tools card wires Forms (fill + XFDF export), text
 //! and notes export, rotate and undo/redo.
+//! Keyboard / assistive tech (issue #9): Tab and Shift+Tab move
+//! through every control (toolbar, sidebar tabs, the visible
+//! outline/page/annotation rows as roving groups, document
+//! tools, page view, search bar) with a visible focus ring;
+//! arrows/Home/End move within groups, Alt+letter mnemonics
+//! jump to toolbar controls, Enter or Space activates the
+//! focused control. Controls register accessible
+//! names/roles/states via `push_semantic`, so the same registry
+//! serves pointer, keyboard and the semantics tree published
+//! to the AT-SPI bridge on Unix. Dialogs (print/note/open/
+//! forms/password) are modal in the registry: only their own
+//! controls are reachable while open, focus lands inside on
+//! open and returns on close. The password field's accessible
+//! name carries only a character count — the password itself
+//! never reaches the tree, a status string, or a log. Not yet
+//! verified with a real screen reader (Orca/Accerciser pass
+//! still owed).
 //! Password-protected PDFs (non-empty user password) raise a
 //! masked modal prompt: wrong passwords retry in place with
 //! an attempt count, Cancel leaves the current document
@@ -28,12 +50,22 @@
 //! opens a dialog (password states open the locked sample so
 //! the real prompt shows, with a dummy masked value / a real
 //! rejected attempt, for screenshot QA only);
+//! CRABBY_PDF_RENDER_STATE=demo|forms|print|print-setup|open|
+//! password|password-error|search-no-matches|notes selects a
+//! screenshot-QA state through `apply_render_state` (unknown
+//! names are inert);
 //! CRABBY_PDF_THEME=light|dark|glass;
-//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized
+//! CRABBY_PDF_RENDER_STATE=a11y-focus renders the keyboard-
+//! focus state for screenshots;
+//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers
 //! opens the object-stream/xref-stream, hybrid-reference
 //! (table + /XRefStm stream), owner-restricted encrypted,
-//! password-protected (prompt), or linearized sample instead
-//! of the plain one.
+//! password-protected (prompt), linearized, or layered
+//! (optional-content) sample instead of the plain one;
+//! CRABBY_PDF_TAB=outline|pages|notes|layers picks the
+//! sidebar tab; CRABBY_PDF_LAYERS_DEMO=1 opens the layered
+//! sample with the Layers tab up and the draft layer toggled
+//! on through the real toggle path, for screenshot QA.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -52,11 +84,12 @@ use crabby_pdf::{
     RecentFiles, SearchOptions, SearchSession, ViewState, ZoomMode, MAX_PDF_BYTES,
 };
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Image, Painter};
-use ui::{Theme, ThemeKind};
+use ui::{Role, Theme, ThemeKind};
 
 // Brand: navy / crab orange / paper.
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
@@ -156,6 +189,7 @@ enum SidebarTab {
     Outline,
     Pages,
     Notes,
+    Layers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -258,10 +292,25 @@ struct App {
     /// to open. While set, it owns keyboard/clicks/drops.
     prompt: Option<PasswordPrompt<PendingOpen>>,
     sidebar_scroll: f32,
+    /// Focused row in the Layers tab (keyboard toggle target).
+    layer_focus: usize,
     drag_start: Option<Point>,
     drag_now: Option<Point>,
     page_cache: Option<(usize, i32, u16, Image)>,
     thumbs: Vec<Option<Image>>,
+    /// Semantic hit registry rebuilt each frame in Tab order:
+    /// the single source for pointer, keyboard and AT.
+    hits: Hits,
+    /// Keyboard focus / semantics / high-contrast wiring over
+    /// the shared hit registry (see `crabby_suite_ui::a11y`).
+    a11y: SuiteA11y,
+    /// Bridge rendezvous: published tree snapshot + AT command
+    /// queue for the AT-SPI server thread.
+    a11y_shared: ui::A11yShared,
+    /// Focus to restore when a modal dialog closes, and focus
+    /// to apply once its control registers next frame.
+    return_focus: Option<String>,
+    pending_focus: Option<String>,
 }
 
 fn now_unix() -> u64 {
@@ -274,6 +323,18 @@ fn now_unix() -> u64 {
 impl App {
     fn new(theme: Theme, doc: Document) -> App {
         let page_count = doc.page_count();
+        let a11y = SuiteA11y::load();
+        // Accessibility settings (high contrast, reduced
+        // transparency) resolve through SuiteA11y, not beside it.
+        let theme = a11y.theme(theme.kind);
+        // Keyboard focus starts on the first layer in
+        // /Order display order, not registration order.
+        let layer_focus = doc
+            .optional_content()
+            .display_group_order()
+            .first()
+            .copied()
+            .unwrap_or(0);
         App {
             theme,
             view: ViewState::new(page_count),
@@ -298,9 +359,15 @@ impl App {
             status: String::new(),
             prompt: None,
             sidebar_scroll: 0.0,
+            layer_focus,
             drag_start: None,
             drag_now: None,
             page_cache: None,
+            hits: Hits::default(),
+            a11y,
+            a11y_shared: ui::A11yShared::new(),
+            return_focus: None,
+            pending_focus: None,
         }
     }
 
@@ -337,6 +404,13 @@ impl App {
         self.history = EditHistory::new();
         self.form_selected = 0;
         self.sidebar_scroll = 0.0;
+        self.layer_focus = self
+            .doc
+            .optional_content()
+            .display_group_order()
+            .first()
+            .copied()
+            .unwrap_or(0);
         if self.status.is_empty() {
             self.status = self.doc.summary();
         }
@@ -662,11 +736,12 @@ impl App {
     }
 
     fn cycle_theme(&mut self) {
-        self.theme = match self.theme.kind {
-            ThemeKind::Light => suite::theme_for(ThemeKind::Dark),
-            ThemeKind::Dark => suite::theme_for(ThemeKind::Glass),
-            ThemeKind::Glass => suite::theme_for(ThemeKind::Light),
+        let next = match self.theme.kind {
+            ThemeKind::Light => ThemeKind::Dark,
+            ThemeKind::Dark => ThemeKind::Glass,
+            ThemeKind::Glass => ThemeKind::Light,
         };
+        self.theme = self.a11y.theme(next);
     }
 
     fn theme_label(&self) -> &'static str {
@@ -677,9 +752,55 @@ impl App {
         }
     }
 
-    fn seed_demo(&mut self) {
+    /// Flip one layer through the document model and refresh
+    /// everything derived from visibility: page render,
+    /// thumbnails and (when open) search results.
+    fn toggle_layer(&mut self, index: usize) {
+        let Some(group) = self.doc.optional_content().groups().get(index).cloned() else {
+            return;
+        };
+        self.layer_focus = index;
+        let name = layer_display_name(&group);
+        if group.locked {
+            self.status =
+                format!("Layer '{name}' is locked by the document and cannot be toggled.");
+            return;
+        }
+        if !self.doc.optional_content().is_toggleable(&group) {
+            self.status = format!(
+                "Layer '{name}' has {} intent, so it stays visible in the viewing context.",
+                group.intents.join("/")
+            );
+            return;
+        }
+        let now_visible = !self.doc.optional_content().effective_visible(&group);
+        if self.doc.set_layer_visible(group.object, now_visible) {
+            self.page_cache = None;
+            self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
+            if self.search_open {
+                self.run_search();
+            }
+            self.status = format!(
+                "Layer '{name}' {} (this session only; Reset restores the document default)",
+                if now_visible { "shown" } else { "hidden" }
+            );
+        }
+    }
+
+    fn reset_layers(&mut self) {
+        if self.doc.reset_layers() {
+            self.page_cache = None;
+            self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
+            if self.search_open {
+                self.run_search();
+            }
+            self.status = "Layers reset to the document's default configuration.".into();
+        }
+    }
+
+    fn seed_annotations(&mut self) {
         // Screenshot QA: a real highlight + note through the
-        // same model the tools use, search open on "crabby".
+        // same model the tools use.
         self.annotations.add_highlight(
             0,
             vec![PageRect::new(56.0, 258.0, 500.0, 64.0)],
@@ -710,6 +831,10 @@ impl App {
             now_unix(),
         );
         self.annotations_dirty = false;
+    }
+
+    fn seed_demo(&mut self) {
+        self.seed_annotations();
         // Fill the sample AcroForm through the validated model.
         let _ = self.doc.form.set_value("full_name", "Sample User");
         let _ = self.doc.form.set_value("agree", "Yes");
@@ -811,9 +936,9 @@ fn zoom_label_rect() -> Rect {
     )
 }
 
-fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 3] {
+fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 4] {
     let y = toolbar_h() + 10.0;
-    let w = (SIDEBAR_W - 24.0) / 3.0;
+    let w = (SIDEBAR_W - 24.0) / 4.0;
     [
         (Rect::new(12.0, y, w, 30.0), SidebarTab::Outline, "Outline"),
         (Rect::new(12.0 + w, y, w, 30.0), SidebarTab::Pages, "Pages"),
@@ -822,7 +947,161 @@ fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 3] {
             SidebarTab::Notes,
             "Notes",
         ),
+        (
+            Rect::new(12.0 + w * 3.0, y, w, 30.0),
+            SidebarTab::Layers,
+            "Layers",
+        ),
     ]
+}
+
+/// Display name for a layer row (unnamed groups fall back to
+/// their object number rather than a blank row).
+fn layer_display_name(group: &crabby_pdf::OptionalContentGroup) -> String {
+    if group.name.trim().is_empty() {
+        format!("Layer {} 0 R", group.object)
+    } else {
+        group.name.clone()
+    }
+}
+
+struct LayerRow {
+    rect: Rect,
+    /// Group index for toggle rows; `None` for `/Order`
+    /// heading rows (presentation only, never toggleable).
+    index: Option<usize>,
+    name: String,
+    /// Indentation level from the `/Order` tree.
+    depth: usize,
+    /// Heading/parent labels above this row, outermost
+    /// first, for accessible names.
+    path: Vec<String>,
+    visible: bool,
+    toggleable: bool,
+    locked: bool,
+    intents: Vec<String>,
+    modified: bool,
+}
+
+/// Layers-tab row geometry + state, shared by drawing,
+/// pointer clicks, keyboard focus and the semantic registry
+/// so all four see the same controls. Rows follow the
+/// `/Order` display tree: headings are short label rows,
+/// groups are toggle rows indented by nesting depth, and
+/// groups `/Order` omitted trail in registration order.
+fn layer_rows(app: &App) -> Vec<LayerRow> {
+    let oc = app.doc.optional_content();
+    let top = toolbar_h() + 50.0;
+    let mut y = top + 30.0 - app.sidebar_scroll;
+    let mut rows = Vec::new();
+    for row in oc.display_rows() {
+        let indent = row.depth().min(6) as f32 * 14.0;
+        match row {
+            crabby_pdf::LayerDisplayRow::Heading { label, depth, path } => {
+                rows.push(LayerRow {
+                    rect: Rect::new(8.0 + indent, y, SIDEBAR_W - 16.0 - indent, 24.0),
+                    index: None,
+                    name: label.clone(),
+                    depth: *depth,
+                    path: path.clone(),
+                    visible: false,
+                    toggleable: false,
+                    locked: false,
+                    intents: Vec::new(),
+                    modified: false,
+                });
+                y += 28.0;
+            }
+            crabby_pdf::LayerDisplayRow::Group { index, depth, path } => {
+                let group = &oc.groups()[*index];
+                rows.push(LayerRow {
+                    rect: Rect::new(8.0 + indent, y, SIDEBAR_W - 16.0 - indent, 44.0),
+                    index: Some(*index),
+                    name: layer_display_name(group),
+                    depth: *depth,
+                    path: path.clone(),
+                    visible: oc.effective_visible(group),
+                    toggleable: oc.is_toggleable(group),
+                    locked: group.locked,
+                    intents: group.intents.clone(),
+                    modified: oc.override_for(group.object).is_some(),
+                });
+                y += 48.0;
+            }
+        }
+    }
+    rows
+}
+
+/// "Reset to document defaults" button under the layer rows,
+/// present only while a session toggle is in effect.
+fn layer_reset_rect(app: &App) -> Option<Rect> {
+    if !app.doc.optional_content().has_overrides() {
+        return None;
+    }
+    let rows = layer_rows(app);
+    let bottom = rows
+        .last()
+        .map(|row| row.rect.bottom())
+        .unwrap_or_else(|| toolbar_h() + 80.0 - app.sidebar_scroll);
+    Some(Rect::new(8.0, bottom + 8.0, SIDEBAR_W - 16.0, 32.0))
+}
+
+/// Semantic registry entries for the Layers tab: each toggle
+/// is a CheckBox (checked = visible, disabled = locked or
+/// intent-exempt) in one roving "Layers" group, so keyboard
+/// and assistive technology see the same controls the
+/// pointer hits. `/Order` headings are Group entries, and a
+/// toggle nested under headings names its group path, so
+/// the tree structure survives without the indentation.
+/// (App-wide AT-SPI publishing is a separate slice; these
+/// entries are registry-ready.)
+fn layer_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
+    let mut out: Vec<(Rect, String, suite::HitMeta)> = layer_rows(app)
+        .into_iter()
+        .enumerate()
+        .map(|(position, row)| match row.index {
+            None => {
+                let label = if row.path.is_empty() {
+                    format!("Layer group {}", row.name)
+                } else {
+                    format!("Layer group {}, in {}", row.name, row.path.join(" > "))
+                };
+                let meta = suite::HitMeta::button(label).role(Role::Group);
+                (row.rect, format!("layer-heading-{position}"), meta)
+            }
+            Some(index) => {
+                let state = if row.locked {
+                    "locked by the document"
+                } else if !row.toggleable {
+                    "always visible in the viewing context"
+                } else if row.visible {
+                    "visible"
+                } else {
+                    "hidden"
+                };
+                let label = if row.path.is_empty() {
+                    format!("Layer {}, {state}", row.name)
+                } else {
+                    format!("Layer {}, in {}, {state}", row.name, row.path.join(" > "))
+                };
+                let meta = suite::HitMeta::button(label)
+                    .role(Role::CheckBox)
+                    .checked(row.visible)
+                    .disabled(!row.toggleable)
+                    .group("Layers");
+                (row.rect, format!("layer-{index}"), meta)
+            }
+        })
+        .collect();
+    if let Some(rect) = layer_reset_rect(app) {
+        out.push((
+            rect,
+            "layer-reset".into(),
+            suite::HitMeta::button("Reset layers to document defaults").group("Layers"),
+        ));
+    }
+    out
 }
 
 /// Document-tools card pinned to the sidebar bottom: Forms,
@@ -961,6 +1240,759 @@ fn rotate_image(img: &Image, rotation: u16) -> Image {
     }
 }
 
+// ---------- accessibility registry (issue #9) ----------
+// One registry for pointer, keyboard and AT: build_hits
+// registers every visible control with its accessible
+// name/role/state in Tab order each frame; modal dialogs
+// register only their own controls, so traversal is trapped
+// inside while open. Activation by id is the single path
+// shared by pointer clicks, Enter/Space and AT commands.
+
+fn action_id(action: Action) -> &'static str {
+    match action {
+        Action::Open => "action:open",
+        Action::Prev => "action:prev-page",
+        Action::Next => "action:next-page",
+        Action::ZoomOut => "action:zoom-out",
+        Action::ZoomIn => "action:zoom-in",
+        Action::FitPage => "action:fit-page",
+        Action::FitWidth => "action:fit-width",
+        Action::Search => "action:search",
+        Action::HighlightTool => "action:highlight-tool",
+        Action::NoteTool => "action:note-tool",
+        Action::Save => "action:save",
+        Action::Bake => "action:bake",
+        Action::Print => "action:print",
+        Action::ThemeCycle => "action:theme",
+    }
+}
+
+fn tool_action_id(action: ToolAction) -> &'static str {
+    match action {
+        ToolAction::Forms => "tool:forms",
+        ToolAction::ExportText => "tool:export-text",
+        ToolAction::ExportNotes => "tool:export-notes",
+        ToolAction::Rotate => "tool:rotate",
+        ToolAction::Undo => "tool:undo",
+        ToolAction::Redo => "tool:redo",
+    }
+}
+
+fn build_hits(app: &mut App, w: f32, h: f32) {
+    app.hits.clear();
+    // Modal password prompt: only its own controls exist.
+    if let Some(prompt) = &app.prompt {
+        let (_, field, unlock, cancel) = prompt_rects(w, h, prompt.error().is_some());
+        // Character count only: the password itself never
+        // reaches the semantics tree.
+        app.hits.push_semantic(
+            field,
+            "password-field",
+            HitMeta::button(format!(
+                "Password, {} characters entered",
+                prompt.char_count()
+            ))
+            .role(ui::Role::TextField),
+        );
+        app.hits.push_semantic(
+            cancel,
+            "password-cancel",
+            HitMeta::button("Cancel").access_key('c').shortcut("Esc"),
+        );
+        app.hits.push_semantic(
+            unlock,
+            "password-unlock",
+            HitMeta::button("Unlock").access_key('u').shortcut("Enter"),
+        );
+        return;
+    }
+    match &app.dialog {
+        Dialog::Print => {
+            let rect = print_dialog_rect(w, h);
+            let value_x = rect.right() - 222.0;
+            let rows_y = rect.y() + 66.0;
+            let row = |i: usize| Rect::new(value_x, rows_y + i as f32 * 44.0, 200.0, 32.0);
+            let orientation = match app.print.orientation {
+                crabby_pdf::print::Orientation::Portrait => "Portrait",
+                crabby_pdf::print::Orientation::Landscape => "Landscape",
+                crabby_pdf::print::Orientation::Auto => "Auto",
+            };
+            let range = match &app.print.range {
+                PageRange::All => "All pages".to_string(),
+                PageRange::Current(pg) => format!("Current page ({})", pg + 1),
+                PageRange::Custom(s) if s.is_empty() => "Custom, type a range".to_string(),
+                PageRange::Custom(s) => format!("Custom: {s}"),
+            };
+            let scale = match app.print.scale {
+                crabby_pdf::print::PrintScale::FitToPage => "Fit to page",
+                crabby_pdf::print::PrintScale::ActualSize => "Actual size",
+                crabby_pdf::print::PrintScale::Custom(_) => "Custom",
+            };
+            let color = match app.print.color {
+                ColorMode::Color => "Color",
+                ColorMode::Grayscale => "Grayscale",
+            };
+            let sides = match app.print.duplex {
+                Duplex::OneSided => "One sided",
+                Duplex::LongEdge => "Two sided, long edge",
+                Duplex::ShortEdge => "Two sided, short edge",
+            };
+            for (i, id, label) in [
+                (
+                    0,
+                    "print:paper",
+                    format!("Paper: {}", app.print.paper.label()),
+                ),
+                (
+                    1,
+                    "print:orientation",
+                    format!("Orientation: {orientation}"),
+                ),
+                (3, "print:pages", format!("Pages: {range}")),
+                (4, "print:scale", format!("Scale: {scale}")),
+                (5, "print:color", format!("Color: {color}")),
+                (6, "print:sides", format!("Sides: {sides}")),
+            ] {
+                app.hits
+                    .push_semantic(row(i), id, HitMeta::button(label).group("Print setup"));
+            }
+            app.hits.push_semantic(
+                Rect::new(value_x, rows_y + 88.0, 36.0, 32.0),
+                "print:copies-minus",
+                HitMeta::button(format!("Copies: {}, fewer", app.print.copies))
+                    .group("Print setup"),
+            );
+            app.hits.push_semantic(
+                Rect::new(rect.right() - 58.0, rows_y + 88.0, 36.0, 32.0),
+                "print:copies-plus",
+                HitMeta::button(format!("Copies: {}, more", app.print.copies)).group("Print setup"),
+            );
+            app.hits.push_semantic(
+                Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0),
+                "print:cancel",
+                HitMeta::button("Cancel").shortcut("Esc"),
+            );
+            app.hits.push_semantic(
+                Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0),
+                "print:print",
+                HitMeta::button("Print"),
+            );
+            return;
+        }
+        Dialog::Note(_) => {
+            let rect = Rect::new((w - 440.0) / 2.0, (h - 240.0) / 2.0, 440.0, 240.0);
+            let field = Rect::new(rect.x() + 22.0, rect.y() + 58.0, rect.width() - 44.0, 96.0);
+            app.hits.push_semantic(
+                field,
+                "note-field",
+                HitMeta::button(format!("Note text: {}", app.note_draft)).role(ui::Role::TextField),
+            );
+            app.hits.push_semantic(
+                Rect::new(rect.x() + 22.0, rect.bottom() - 52.0, 96.0, 36.0),
+                "note:delete",
+                HitMeta::button("Delete note"),
+            );
+            app.hits.push_semantic(
+                Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0),
+                "note:cancel",
+                HitMeta::button("Cancel").shortcut("Esc"),
+            );
+            app.hits.push_semantic(
+                Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0),
+                "note:save",
+                HitMeta::button("Save note").shortcut("Enter"),
+            );
+            return;
+        }
+        Dialog::OpenRecent => {
+            let rect = Rect::new((w - 520.0) / 2.0, (h - 420.0) / 2.0, 520.0, 420.0);
+            let x = rect.x() + 22.0;
+            let mut y = rect.y() + 78.0;
+            app.hits.push_semantic(
+                Rect::new(x, y, rect.width() - 44.0, 40.0),
+                "recent:sample",
+                HitMeta::button("Crabby PDF Sample, generated sample document")
+                    .role(ui::Role::ListItem)
+                    .group("Recent files"),
+            );
+            y += 46.0;
+            for (i, entry) in app.recent.entries.iter().enumerate() {
+                if y > rect.bottom() - 90.0 {
+                    break;
+                }
+                app.hits.push_semantic(
+                    Rect::new(x, y, rect.width() - 44.0, 40.0),
+                    format!("recent:{i}"),
+                    HitMeta::button(format!(
+                        "{}, page {}",
+                        entry.display_name(),
+                        entry.last_page + 1
+                    ))
+                    .role(ui::Role::ListItem)
+                    .group("Recent files"),
+                );
+                y += 46.0;
+            }
+            app.hits.push_semantic(
+                Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0),
+                "recent:close",
+                HitMeta::button("Close").shortcut("Esc"),
+            );
+            return;
+        }
+        Dialog::Forms => {
+            let rect = forms_dialog_rect(app, w, h);
+            for (idx, row) in form_rows(app, w, h) {
+                let field = &app.doc.form.fields[idx];
+                let raw = field.value.as_text();
+                // Password form fields publish a count only.
+                let shown = if field.password && !raw.is_empty() {
+                    format!("{} characters entered", raw.chars().count())
+                } else if raw.is_empty() {
+                    match field.kind {
+                        FieldKind::Button => "Off".to_string(),
+                        FieldKind::Signature => "Not signed".to_string(),
+                        FieldKind::PushButton => "Push button".to_string(),
+                        _ => "Empty".to_string(),
+                    }
+                } else {
+                    raw
+                };
+                let mut label = field.label();
+                if field.required {
+                    label.push_str(", required");
+                }
+                let meta = HitMeta::button(format!("{label}: {shown}"))
+                    .group("Form fields")
+                    .selected(idx == app.form_selected);
+                let meta = match field.kind {
+                    FieldKind::Text => meta.role(ui::Role::TextField),
+                    FieldKind::Button => meta.role(ui::Role::CheckBox).checked(
+                        !field.value.as_text().is_empty()
+                            && !field.value.as_text().eq_ignore_ascii_case("off"),
+                    ),
+                    _ => meta,
+                };
+                app.hits.push_semantic(row, format!("form:{idx}"), meta);
+            }
+            let x = rect.x() + 22.0;
+            app.hits.push_semantic(
+                Rect::new(x, rect.bottom() - 52.0, 96.0, 36.0),
+                "forms:reset",
+                HitMeta::button("Reset form").disabled(app.doc.form.fields.is_empty()),
+            );
+            app.hits.push_semantic(
+                Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0),
+                "forms:close",
+                HitMeta::button("Close").shortcut("Esc"),
+            );
+            app.hits.push_semantic(
+                Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 104.0, 36.0),
+                "forms:export",
+                HitMeta::button("Export XFDF"),
+            );
+            return;
+        }
+        Dialog::None => {}
+    }
+
+    // Toolbar (one roving Tab stop, arrows move inside).
+    for (rect, action, _label, enabled, active) in toolbar_buttons(w, app) {
+        let (name, key, shortcut): (String, Option<char>, Option<&str>) = match action {
+            Action::Open => ("Open recent files".into(), Some('o'), None),
+            Action::Prev => ("Previous page".into(), None, Some("PageUp")),
+            Action::Next => ("Next page".into(), None, Some("PageDown")),
+            Action::ZoomOut => ("Zoom out".into(), None, Some("Ctrl+-")),
+            Action::ZoomIn => ("Zoom in".into(), None, Some("Ctrl++")),
+            Action::FitPage => ("Fit page".into(), Some('f'), None),
+            Action::FitWidth => ("Fit width".into(), Some('w'), None),
+            Action::Search => ("Search".into(), Some('s'), Some("Ctrl+F")),
+            Action::HighlightTool => ("Highlight tool".into(), Some('h'), None),
+            Action::NoteTool => ("Note tool".into(), Some('n'), None),
+            Action::Save => ("Save annotations".into(), Some('v'), Some("Ctrl+S")),
+            Action::Bake => (
+                "Bake annotations into a copy".into(),
+                Some('b'),
+                Some("Ctrl+B"),
+            ),
+            Action::Print => ("Print".into(), Some('p'), Some("Ctrl+P")),
+            Action::ThemeCycle => (format!("Theme: {}", app.theme_label()), Some('t'), None),
+        };
+        let toggle = matches!(
+            action,
+            Action::FitPage
+                | Action::FitWidth
+                | Action::Search
+                | Action::HighlightTool
+                | Action::NoteTool
+        );
+        let mut meta = HitMeta::button(name)
+            .group("Toolbar")
+            .disabled(!enabled)
+            .selected(active)
+            .checked(active);
+        if toggle {
+            meta = meta.role(ui::Role::ToggleButton);
+        }
+        if let Some(k) = key {
+            meta = meta.access_key(k);
+        }
+        if let Some(sc) = shortcut {
+            meta = meta.shortcut(sc);
+        }
+        app.hits.push_semantic(rect, action_id(action), meta);
+    }
+    // Sidebar tabs (roving group).
+    for (rect, tab, label) in sidebar_tabs() {
+        app.hits.push_semantic(
+            rect,
+            format!("tab:{}", label.to_ascii_lowercase()),
+            HitMeta::button(label)
+                .role(ui::Role::Tab)
+                .group("Sidebar")
+                .selected(app.tab == tab),
+        );
+    }
+    // Visible sidebar rows (roving group per tab).
+    let top = toolbar_h() + 50.0;
+    let bottom = h - status_h() - 144.0;
+    let visible = |rect: Rect| rect.bottom() > top && rect.y() < bottom;
+    match app.tab {
+        SidebarTab::Outline => {
+            let mut flat = Vec::new();
+            crabby_pdf::OutlineItem::flatten(app.doc.outline(), &mut flat);
+            let mut y = top + 4.0 - app.sidebar_scroll;
+            for (i, item) in flat.iter().enumerate() {
+                let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 32.0);
+                if visible(rect) {
+                    let label = match item.page {
+                        Some(page) => format!("{}, page {}", item.title, page + 1),
+                        None => item.title.clone(),
+                    };
+                    app.hits.push_semantic(
+                        rect,
+                        format!("outline:{i}"),
+                        HitMeta::button(label)
+                            .role(ui::Role::ListItem)
+                            .group("Outline")
+                            .selected(item.page == Some(app.view.page))
+                            .disabled(item.page.is_none()),
+                    );
+                }
+                y += 34.0;
+            }
+        }
+        SidebarTab::Pages => {
+            let mut y = top + 6.0 - app.sidebar_scroll;
+            for page in 0..app.doc.page_count() {
+                let card = Rect::new(52.0, y, 150.0, 168.0);
+                if visible(card) {
+                    app.hits.push_semantic(
+                        card,
+                        format!("page-thumb:{page}"),
+                        HitMeta::button(format!("Page {} of {}", page + 1, app.doc.page_count()))
+                            .role(ui::Role::ListItem)
+                            .group("Pages")
+                            .selected(page == app.view.page),
+                    );
+                }
+                y += 178.0;
+            }
+        }
+        SidebarTab::Layers => {
+            for (rect, id, meta) in layer_semantics(app) {
+                if visible(rect) {
+                    app.hits.push_semantic(rect, id, meta);
+                }
+            }
+        }
+        SidebarTab::Notes => {
+            let mut y = top + 4.0 - app.sidebar_scroll;
+            for item in app.annotations.sorted() {
+                let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 44.0);
+                if visible(rect) {
+                    app.hits.push_semantic(
+                        rect,
+                        format!("annotation:{}", item.id),
+                        HitMeta::button(format!(
+                            "{}: {}, page {}",
+                            item.kind.name(),
+                            item.label(),
+                            item.page + 1
+                        ))
+                        .role(ui::Role::ListItem)
+                        .group("Annotations")
+                        .selected(item.page == app.view.page),
+                    );
+                }
+                y += 48.0;
+            }
+        }
+    }
+    // Document tools card (roving group).
+    for (rect, action, label, enabled, active) in sidebar_tools(h, app) {
+        let name = match action {
+            ToolAction::Forms => format!("Form fields, {}", label),
+            ToolAction::Rotate => format!("Rotate view, currently {} degrees", app.view.rotation),
+            _ => label,
+        };
+        app.hits.push_semantic(
+            rect,
+            tool_action_id(action),
+            HitMeta::button(name)
+                .group("Document tools")
+                .disabled(!enabled)
+                .selected(active),
+        );
+    }
+    // Page view: one Tab stop naming the current page.
+    let (disp, _, _) = page_display(app, w, h);
+    app.hits.push_semantic(
+        disp,
+        "page",
+        HitMeta::button(format!(
+            "Page {} of {}: {}",
+            app.view.page + 1,
+            app.doc.page_count(),
+            app.doc.title
+        ))
+        .role(ui::Role::Image),
+    );
+    // Search bar (after page so Tab reaches it last; opening
+    // search moves focus into the field explicitly).
+    if app.search_open {
+        let rect = search_bar_rect(w);
+        let field = Rect::new(rect.x() + 10.0, rect.y() + 7.0, 200.0, 30.0);
+        app.hits.push_semantic(
+            field,
+            "search-field",
+            HitMeta::button(format!(
+                "Search document: {}, {}",
+                app.search_query,
+                app.search.status_label()
+            ))
+            .role(ui::Role::TextField)
+            .shortcut("Ctrl+F"),
+        );
+        let names = [
+            "Match case",
+            "Whole word",
+            "Previous match",
+            "Next match",
+            "Close search",
+        ];
+        let ids = [
+            "search:case",
+            "search:whole-word",
+            "search:prev",
+            "search:next",
+            "search:close",
+        ];
+        let actives = [
+            app.search_options.case_sensitive,
+            app.search_options.whole_word,
+            false,
+            false,
+            false,
+        ];
+        for (i, b) in search_bar_buttons(w).iter().enumerate() {
+            let mut meta = HitMeta::button(names[i])
+                .group("Search options")
+                .selected(actives[i])
+                .checked(actives[i]);
+            if i < 2 {
+                meta = meta.role(ui::Role::ToggleButton);
+            }
+            app.hits.push_semantic(*b, ids[i], meta);
+        }
+    }
+}
+
+/// First control of the open modal, if any (focus lands here).
+fn modal_first_id(app: &App) -> Option<String> {
+    if app.prompt.is_some() {
+        return Some("password-field".into());
+    }
+    match &app.dialog {
+        Dialog::Print => Some("print:paper".into()),
+        Dialog::Note(_) => Some("note-field".into()),
+        Dialog::OpenRecent => Some("recent:sample".into()),
+        Dialog::Forms => {
+            if app.doc.form.fields.is_empty() {
+                Some("forms:close".into())
+            } else {
+                Some(format!("form:{}", app.form_selected))
+            }
+        }
+        Dialog::None => None,
+    }
+}
+
+fn handle_tool_action(app: &mut App, action: ToolAction) {
+    match action {
+        ToolAction::Forms => app.dialog = Dialog::Forms,
+        ToolAction::ExportText => app.export_text(),
+        ToolAction::ExportNotes => app.export_notes(),
+        ToolAction::Rotate => {
+            app.view.rotate_clockwise();
+            app.page_cache = None;
+            app.status = format!("View rotated to {} degrees", app.view.rotation);
+        }
+        ToolAction::Undo => app.undo_annotations(),
+        ToolAction::Redo => app.redo_annotations(),
+    }
+}
+
+/// Activate a control by semantic id: the one path shared by
+/// pointer, Enter/Space and AT commands.
+fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
+    // Dialog row controls reuse the geometry click handlers at
+    // the registered rect centre, so pointer/keyboard/AT can
+    // never drift apart.
+    let centre = app
+        .hits
+        .entries()
+        .find(|(_, hid, _)| *hid == id)
+        .map(|(r, _, _)| r.center());
+    match id {
+        "password-field" | "note-field" | "search-field" | "page" => {}
+        "password-unlock" => app.submit_prompt(),
+        "password-cancel" => app.cancel_prompt(),
+        "print:cancel" => app.dialog = Dialog::None,
+        "note:save" => {
+            if let Dialog::Note(note_id) = app.dialog {
+                let draft = app.note_draft.clone();
+                app.checkpoint();
+                app.annotations.update_note_text(note_id, draft);
+                app.annotations_dirty = true;
+                app.dialog = Dialog::None;
+                app.status = "Note saved (Ctrl+S writes the sidecar)".into();
+            }
+        }
+        "note:delete" => {
+            if let Dialog::Note(note_id) = app.dialog {
+                app.checkpoint();
+                app.annotations.remove(note_id);
+                app.annotations_dirty = true;
+                app.dialog = Dialog::None;
+            }
+        }
+        "note:cancel" => app.dialog = Dialog::None,
+        "recent:sample" => {
+            app.dialog = Dialog::None;
+            app.status.clear();
+            app.open_document(Document::sample());
+        }
+        "recent:close" | "forms:close" => app.dialog = Dialog::None,
+        "search:case" => {
+            app.search_options.case_sensitive = !app.search_options.case_sensitive;
+            app.run_search();
+        }
+        "search:whole-word" => {
+            app.search_options.whole_word = !app.search_options.whole_word;
+            app.run_search();
+        }
+        "search:prev" => app.search_step(false),
+        "search:next" => app.search_step(true),
+        "search:close" => {
+            app.search_open = false;
+            app.pending_focus = Some("action:search".into());
+        }
+        _ => {
+            if let Some(action) = [
+                Action::Open,
+                Action::Prev,
+                Action::Next,
+                Action::ZoomOut,
+                Action::ZoomIn,
+                Action::FitPage,
+                Action::FitWidth,
+                Action::Search,
+                Action::HighlightTool,
+                Action::NoteTool,
+                Action::Save,
+                Action::Bake,
+                Action::Print,
+                Action::ThemeCycle,
+            ]
+            .into_iter()
+            .find(|a| action_id(*a) == id)
+            {
+                handle_action(app, action, w, h);
+                if action == Action::Search && app.search_open {
+                    app.pending_focus = Some("search-field".into());
+                }
+            } else if let Some(action) = [
+                ToolAction::Forms,
+                ToolAction::ExportText,
+                ToolAction::ExportNotes,
+                ToolAction::Rotate,
+                ToolAction::Undo,
+                ToolAction::Redo,
+            ]
+            .into_iter()
+            .find(|a| tool_action_id(*a) == id)
+            {
+                handle_tool_action(app, action);
+            } else if let Some(tab) = id.strip_prefix("tab:") {
+                app.tab = match tab {
+                    "pages" => SidebarTab::Pages,
+                    "notes" => SidebarTab::Notes,
+                    _ => SidebarTab::Outline,
+                };
+                app.sidebar_scroll = 0.0;
+            } else if let Some(rest) = id.strip_prefix("outline:") {
+                if let Ok(i) = rest.parse::<usize>() {
+                    let mut flat = Vec::new();
+                    crabby_pdf::OutlineItem::flatten(app.doc.outline(), &mut flat);
+                    if let Some(page) = flat.get(i).and_then(|item| item.page) {
+                        app.goto_page(page);
+                    }
+                }
+            } else if let Some(rest) = id.strip_prefix("page-thumb:") {
+                if let Ok(page) = rest.parse::<usize>() {
+                    app.goto_page(page);
+                }
+            } else if let Some(rest) = id.strip_prefix("annotation:") {
+                if let Ok(ann_id) = rest.parse::<u64>() {
+                    if let Some(item) = app
+                        .annotations
+                        .sorted()
+                        .into_iter()
+                        .find(|a| a.id == ann_id)
+                    {
+                        app.goto_page(item.page);
+                    }
+                }
+            } else if let Some(rest) = id.strip_prefix("recent:") {
+                if let Ok(i) = rest.parse::<usize>() {
+                    if let Some(entry) = app.recent.entries.get(i) {
+                        let path = entry.path.clone();
+                        app.dialog = Dialog::None;
+                        app.open_path(path);
+                    }
+                }
+            } else if id.starts_with("print:") {
+                if let Some(pt) = centre {
+                    print_dialog_click(app, pt, w, h);
+                }
+            } else if id.starts_with("form:") || id.starts_with("forms:") {
+                if let Some(pt) = centre {
+                    forms_dialog_click(app, pt, w, h);
+                }
+            }
+        }
+    }
+}
+
+/// After keyboard/AT focus moves: form selection follows focus
+/// in the forms dialog.
+fn after_focus_move(app: &mut App, outcome: &A11yKeyOutcome) {
+    if let A11yKeyOutcome::Focused(id) = outcome {
+        if let Some(rest) = id.strip_prefix("form:") {
+            if let Ok(idx) = rest.parse::<usize>() {
+                if idx < app.doc.form.fields.len() {
+                    app.form_selected = idx;
+                }
+            }
+        }
+    }
+}
+
+/// Drain AT commands queued by the bridge through the same
+/// activation paths as keyboard input. Password/form-password
+/// text is accepted into the masked buffers only and never
+/// published back. Returns true when anything changed.
+fn poll_a11y_commands(app: &mut App, w: f32, h: f32) -> bool {
+    let commands = app.a11y_shared.drain_commands();
+    if commands.is_empty() {
+        return false;
+    }
+    for command in commands {
+        match command {
+            ui::A11yCommand::Activate { action_id } => {
+                let disabled = app
+                    .hits
+                    .entries()
+                    .find(|(_, id, _)| *id == action_id)
+                    .map(|(_, _, meta)| meta.disabled)
+                    .unwrap_or(true);
+                if !disabled {
+                    app.a11y.pointer_focus(&action_id);
+                    activate_id(app, &action_id, w, h);
+                }
+            }
+            ui::A11yCommand::Focus { action_id } => {
+                if app.a11y.focus(&action_id) {
+                    after_focus_move(app, &A11yKeyOutcome::Focused(action_id));
+                }
+            }
+            ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                "search-field" => {
+                    app.search_query = text.chars().take(256).collect();
+                    app.run_search();
+                }
+                "note-field" => app.note_draft = text,
+                "password-field" => {
+                    if let Some(prompt) = &mut app.prompt {
+                        while !prompt.is_empty() {
+                            prompt.backspace();
+                        }
+                        prompt.push_str(&text);
+                    }
+                }
+                "print:pages" => {
+                    app.print_range_text = text
+                        .chars()
+                        .filter(|c| c.is_ascii_digit() || *c == '-' || *c == ',' || *c == ' ')
+                        .collect();
+                    app.print.range = PageRange::Custom(app.print_range_text.clone());
+                }
+                _ => {
+                    if let Some(rest) = action_id.strip_prefix("form:") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if let Some(field) = app.doc.form.fields.get(idx).cloned() {
+                                if field.kind == FieldKind::Text {
+                                    if let Err(e) = app.doc.form.set_value(&field.name, &text) {
+                                        app.status = e.to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            ui::A11yCommand::SelectChild {
+                action_id, index, ..
+            } => {
+                let tree = app
+                    .a11y
+                    .semantic_tree("Crabby PDF", Rect::new(0.0, 0.0, w, h));
+                let mut stack = vec![&tree];
+                let mut target = None;
+                while let Some(node) = stack.pop() {
+                    if node.action_id.as_deref() == Some(action_id.as_str()) {
+                        target = node.children.get(index).and_then(|c| c.action_id.clone());
+                        break;
+                    }
+                    stack.extend(node.children.iter());
+                }
+                if let Some(id) = target {
+                    app.a11y.pointer_focus(&id);
+                    activate_id(app, &id, w, h);
+                }
+            }
+            // No range values, multi-selection or caret control
+            // in PDF: honestly unhandled.
+            ui::A11yCommand::SetTextSelection { .. }
+            | ui::A11yCommand::SetValue { .. }
+            | ui::A11yCommand::SelectAll { .. }
+            | ui::A11yCommand::ClearSelection { .. } => {}
+        }
+    }
+    true
+}
+
 // ---------- drawing ----------
 fn button(
     p: &mut Painter,
@@ -1001,6 +2033,9 @@ fn button(
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    // Register this frame's controls (Tab order) before
+    // painting; modal dialogs register only their own.
+    build_hits(app, w, h);
     let theme = app.theme.clone();
     let t = &theme;
     let mut p = Painter::new(fb);
@@ -1156,6 +2191,51 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.prompt.is_some() {
         draw_password_prompt(app, text, &mut p, w, h);
+    }
+    // Sync focus with this frame's registry, land focus inside
+    // a modal on open, restore it on close, paint the ring on
+    // top and publish the audited snapshot for the AT-SPI
+    // bridge. Publishing never blocks drawing.
+    // Capture the pre-modal focus before sync drops it.
+    if modal_first_id(app).is_some() && app.return_focus.is_none() {
+        if let Some(id) = app.a11y.focused_id() {
+            if !app.hits.entries().any(|(_, hid, _)| hid == id) {
+                app.return_focus = Some(id.to_string());
+            }
+        }
+    }
+    app.a11y.sync_hits(&app.hits);
+    if let Some(id) = app.pending_focus.take() {
+        app.a11y.focus(&id);
+    }
+    match modal_first_id(app) {
+        Some(first) => {
+            let inside = app
+                .a11y
+                .focused_id()
+                .map(|id| app.hits.entries().any(|(_, hid, _)| hid == id))
+                .unwrap_or(false);
+            if !inside {
+                if app.return_focus.is_none() {
+                    app.return_focus = app.a11y.focused_id().map(str::to_string);
+                }
+                app.a11y.focus(&first);
+            }
+        }
+        None => {
+            if app.a11y.focused_id().is_none() {
+                if let Some(id) = app.return_focus.take() {
+                    app.a11y.focus(&id);
+                }
+            } else {
+                app.return_focus = None;
+            }
+        }
+    }
+    let pal = app.a11y.palette(t.kind);
+    app.a11y.draw_focus_ring(&mut p, &pal);
+    if let (Some(node), _issues) = app.a11y.publish("Crabby PDF", Rect::new(0.0, 0.0, w, h)) {
+        app.a11y_shared.set(node);
     }
 }
 
@@ -1526,6 +2606,156 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     t.text_faint,
                 );
                 y += 48.0;
+            }
+        }
+        SidebarTab::Layers => {
+            let oc = app.doc.optional_content();
+            if oc.groups().is_empty() {
+                wrap_text(
+                    text,
+                    p,
+                    "This document has no layers (optional content). Layered PDFs list their groups here with visibility toggles.",
+                    16.0,
+                    top + 18.0,
+                    SIDEBAR_W - 32.0,
+                    12.5,
+                    t.text_muted,
+                );
+            } else {
+                let visible = oc
+                    .groups()
+                    .iter()
+                    .filter(|g| oc.effective_visible(g))
+                    .count();
+                text.draw(
+                    p,
+                    &format!(
+                        "{} layer{} - {visible} visible",
+                        oc.groups().len(),
+                        if oc.groups().len() == 1 { "" } else { "s" }
+                    ),
+                    16.0,
+                    top + 18.0,
+                    12.5,
+                    t.text_muted,
+                );
+                for row in layer_rows(app) {
+                    if row.depth > 0 {
+                        // Faint tree guide at the parent
+                        // level, so nesting reads at a glance.
+                        let guide_x = row.rect.x() - 7.0;
+                        p.line(
+                            Point::new(guide_x, row.rect.y() - 2.0),
+                            Point::new(guide_x, row.rect.bottom() + 2.0),
+                            1.0,
+                            t.border,
+                        );
+                    }
+                    if row.index.is_none() {
+                        // /Order heading: a small-caps label
+                        // with a rule, indented by depth. Not
+                        // a control -- no checkbox, no focus.
+                        let label =
+                            text.fit(&row.name.to_uppercase(), 11.0, row.rect.width() - 24.0);
+                        text.draw(
+                            p,
+                            &label,
+                            row.rect.x() + 12.0,
+                            row.rect.y() + 16.0,
+                            11.0,
+                            t.text_muted,
+                        );
+                        let rule_x = row.rect.x() + 20.0 + text.width(&label, 11.0);
+                        if rule_x < row.rect.right() - 8.0 {
+                            p.line(
+                                Point::new(rule_x, row.rect.y() + 12.0),
+                                Point::new(row.rect.right() - 8.0, row.rect.y() + 12.0),
+                                1.0,
+                                t.border,
+                            );
+                        }
+                        continue;
+                    }
+                    let focused = row.index == Some(app.layer_focus);
+                    suite::list_row(
+                        p,
+                        row.rect,
+                        &suite::palette(t.kind),
+                        row.rect.contains(app.hover),
+                        focused,
+                    );
+                    if focused {
+                        p.border(row.rect, 6.0, 2.0, CRAB);
+                    }
+                    // Checkbox: filled + check when visible.
+                    let box_rect = Rect::new(row.rect.x() + 12.0, row.rect.y() + 13.0, 18.0, 18.0);
+                    if row.visible {
+                        p.rounded_rect(
+                            box_rect,
+                            4.0,
+                            if row.toggleable { CRAB } else { t.text_faint },
+                        );
+                        let c = box_rect.center();
+                        p.line(
+                            Point::new(c.x - 5.0, c.y),
+                            Point::new(c.x - 1.5, c.y + 4.0),
+                            2.0,
+                            Color::WHITE,
+                        );
+                        p.line(
+                            Point::new(c.x - 1.5, c.y + 4.0),
+                            Point::new(c.x + 5.5, c.y - 4.5),
+                            2.0,
+                            Color::WHITE,
+                        );
+                    } else {
+                        p.border(box_rect, 4.0, 1.5, t.text_faint);
+                    }
+                    let ink = if row.toggleable { t.text } else { t.text_muted };
+                    let label = text.fit(&row.name, 13.0, row.rect.width() - 52.0);
+                    text.draw(
+                        p,
+                        &label,
+                        row.rect.x() + 40.0,
+                        row.rect.y() + 20.0,
+                        13.0,
+                        ink,
+                    );
+                    let sub = if row.locked {
+                        "Locked by document".to_string()
+                    } else if !row.toggleable {
+                        format!("{} intent - always shown", row.intents.join("/"))
+                    } else if row.modified {
+                        format!(
+                            "{} - changed this session",
+                            if row.visible { "Visible" } else { "Hidden" }
+                        )
+                    } else {
+                        if row.visible { "Visible" } else { "Hidden" }.to_string()
+                    };
+                    text.draw(
+                        p,
+                        &sub,
+                        row.rect.x() + 40.0,
+                        row.rect.y() + 37.0,
+                        11.5,
+                        t.text_faint,
+                    );
+                }
+                if let Some(rect) = layer_reset_rect(app) {
+                    let pal = suite::palette(t.kind);
+                    let (color, _) = suite::button_surface(
+                        p,
+                        rect,
+                        suite::Btn::Normal,
+                        &pal,
+                        suite::BtnState {
+                            hover: rect.contains(app.hover),
+                            ..Default::default()
+                        },
+                    );
+                    text.draw_centered(p, "Reset to document defaults", rect, 12.5, color);
+                }
             }
         }
     }
@@ -2361,6 +3591,33 @@ fn handle_action(app: &mut App, action: Action, w: f32, h: f32) {
 
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
+    // Registry-first: the last drawn frame's controls are the
+    // single source for pointer, keyboard and AT. Disabled
+    // controls ignore clicks; text fields take focus only;
+    // the page view falls through so note pins and highlight
+    // dragging keep their geometry. With no registry yet
+    // (unit tests calling click directly) the geometry path
+    // below still applies.
+    if let Some(id) = app.hits.hit(pt).map(str::to_string) {
+        let disabled = app
+            .hits
+            .entries()
+            .find(|(_, hid, _)| *hid == id)
+            .map(|(_, _, meta)| meta.disabled)
+            .unwrap_or(false);
+        if disabled {
+            return;
+        }
+        app.a11y.pointer_focus(&id);
+        match id.as_str() {
+            "page" => {}
+            "password-field" | "note-field" | "search-field" => return,
+            _ => {
+                activate_id(app, &id, w, h);
+                return;
+            }
+        }
+    }
     if let Some(prompt) = &app.prompt {
         // Modal: only Unlock/Cancel respond; clicks elsewhere
         // (including the backdrop) never dismiss or leak through.
@@ -2576,6 +3833,23 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
                 y += 178.0;
             }
         }
+        SidebarTab::Layers => {
+            // Pointer goes through the same semantic registry
+            // keyboard/AT see, never a parallel geometry.
+            for (rect, id, _meta) in layer_semantics(app) {
+                if rect.contains(pt) {
+                    if id == "layer-reset" {
+                        app.reset_layers();
+                    } else if let Some(index) = id
+                        .strip_prefix("layer-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        app.toggle_layer(index);
+                    }
+                    return;
+                }
+            }
+        }
         SidebarTab::Notes => {
             let items: Vec<(u64, usize)> = app
                 .annotations
@@ -2694,6 +3968,85 @@ fn mouse_up(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
+/// Screenshot-QA states (issue #11), driving the same fields
+/// and model calls the toolbar, dialogs, search bar and
+/// sidebar tabs use. The pre-existing demo/dialog states keep
+/// their exact behaviour; print-setup, search-no-matches and
+/// notes are the new trios. Unknown names change nothing.
+fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
+    match state {
+        Some("demo") => {
+            app.seed_demo();
+            true
+        }
+        Some("forms") => {
+            app.dialog = Dialog::Forms;
+            app.search_open = false;
+            true
+        }
+        Some("print") => {
+            app.dialog = Dialog::Print;
+            true
+        }
+        Some("print-setup") => {
+            // Print dialog with a real non-default setup:
+            // custom range, two copies, two-sided, grayscale.
+            app.print.copies = 2;
+            app.print.range = PageRange::Custom("1-2".into());
+            app.print_range_text = "1-2".into();
+            app.print.duplex = Duplex::LongEdge;
+            app.print.color = ColorMode::Grayscale;
+            app.dialog = Dialog::Print;
+            app.search_open = false;
+            true
+        }
+        Some("open") => {
+            app.dialog = Dialog::OpenRecent;
+            true
+        }
+        Some(name @ ("password" | "password-error")) => {
+            // Screenshot QA: open the locked sample so the
+            // real prompt shows, then a dummy masked value
+            // (or a real rejected attempt, then retry typing)
+            // so the masked/error states can be reviewed
+            // headless. The dummy is not a credential.
+            if app.prompt.is_none() {
+                app.open_bytes_named(
+                    "locked-sample.pdf".into(),
+                    crabby_pdf::sample::password_sample_pdf(),
+                );
+            }
+            if name == "password-error" {
+                if let Some(prompt) = &mut app.prompt {
+                    prompt.push_str("qa-dummy-password");
+                }
+                app.submit_prompt();
+            }
+            if let Some(prompt) = &mut app.prompt {
+                prompt.push_str("qa-dummy-password");
+            }
+            true
+        }
+        Some("search-no-matches") => {
+            app.dialog = Dialog::None;
+            app.search_open = true;
+            app.search_query = "zzz-no-match".into();
+            app.run_search();
+            true
+        }
+        Some("notes") => {
+            app.seed_annotations();
+            app.tab = SidebarTab::Notes;
+            app.dialog = Dialog::None;
+            app.search_open = false;
+            app.goto_page(0);
+            app.status = format!("{} annotation(s) - Notes tab", app.annotations.items.len());
+            true
+        }
+        _ => false,
+    }
+}
+
 // ---------- main ----------
 fn parse_args() -> (Option<PathBuf>, Theme) {
     let mut file = None;
@@ -2739,6 +4092,10 @@ fn main() {
                 crabby_pdf::sample::password_sample_pdf(),
             )),
             Ok("linearized") => Some(("sample.pdf", crabby_pdf::sample::linearized_sample_pdf())),
+            Ok("layers") => Some((
+                "layers-sample.pdf",
+                crabby_pdf::sample::layered_sample_pdf(),
+            )),
             _ => None,
         };
         if let Some((name, bytes)) = sample {
@@ -2760,38 +4117,47 @@ fn main() {
         }
     }
     if std::env::var_os("CRABBY_PDF_DEMO").is_some() {
-        app.seed_demo();
+        apply_render_state(&mut app, Some("demo"));
     }
-    match std::env::var("CRABBY_PDF_DIALOG").as_deref() {
-        Ok("forms") => {
-            app.dialog = Dialog::Forms;
-            app.search_open = false;
+    // Pre-existing dialog hook, same states as before; only
+    // the five historical names are honoured here.
+    if let Ok(dialog) = std::env::var("CRABBY_PDF_DIALOG") {
+        if matches!(
+            dialog.as_str(),
+            "forms" | "print" | "open" | "password" | "password-error"
+        ) {
+            apply_render_state(&mut app, Some(&dialog));
         }
-        Ok("print") => app.dialog = Dialog::Print,
-        Ok("open") => app.dialog = Dialog::OpenRecent,
-        Ok("password") | Ok("password-error") => {
-            // Screenshot QA: open the locked sample so the
-            // real prompt shows, then a dummy masked value
-            // (or a real rejected attempt, then retry typing)
-            // so the masked/error states can be reviewed
-            // headless. The dummy is not a credential.
-            if app.prompt.is_none() {
-                app.open_bytes_named(
-                    "locked-sample.pdf".into(),
-                    crabby_pdf::sample::password_sample_pdf(),
-                );
-            }
-            if std::env::var("CRABBY_PDF_DIALOG").as_deref() == Ok("password-error") {
-                if let Some(prompt) = &mut app.prompt {
-                    prompt.push_str("qa-dummy-password");
-                }
-                app.submit_prompt();
-            }
-            if let Some(prompt) = &mut app.prompt {
-                prompt.push_str("qa-dummy-password");
-            }
-        }
+    }
+    apply_render_state(
+        &mut app,
+        std::env::var("CRABBY_PDF_RENDER_STATE").ok().as_deref(),
+    );
+    match std::env::var("CRABBY_PDF_TAB").as_deref() {
+        Ok("pages") => app.tab = SidebarTab::Pages,
+        Ok("notes") => app.tab = SidebarTab::Notes,
+        Ok("layers") => app.tab = SidebarTab::Layers,
         _ => {}
+    }
+    if std::env::var_os("CRABBY_PDF_LAYERS_DEMO").is_some() {
+        // Screenshot QA: layered sample, Layers tab up, draft
+        // layer toggled on through the real toggle path.
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "layers-sample.pdf".into(),
+                crabby_pdf::sample::layered_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        if let Some(index) = app
+            .doc
+            .optional_content()
+            .groups()
+            .iter()
+            .position(|g| g.name == "Draft watermark")
+        {
+            app.toggle_layer(index);
+        }
     }
     if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
         if let Ok(n) = page.parse::<usize>() {
@@ -2802,6 +4168,27 @@ fn main() {
     if let Ok(path) = std::env::var("CRABBY_PDF_RENDER") {
         let (w, h) = (1280u32, 800u32);
         let mut fb = Framebuffer::new(w, h);
+        if std::env::var("CRABBY_PDF_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+            app.dialog = Dialog::None;
+            app.status = "Keyboard focus on Search. Tab moves, Enter or Space activates.".into();
+            // Warm draw registers the controls; Tab to Search so
+            // the focus ring is visible in the shot.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            for _ in 0..24 {
+                if app.a11y.focused_id() == Some("action:search") {
+                    break;
+                }
+                // Toolbar is one roving Tab stop: Tab into it,
+                // then arrow across to Search.
+                let in_toolbar = app
+                    .a11y
+                    .focused_id()
+                    .map(|id| id.starts_with("action:"))
+                    .unwrap_or(false);
+                let key = if in_toolbar { Key::Right } else { Key::Tab };
+                handle_key(&mut app, key, false, false, false, w as f32, h as f32);
+            }
+        }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for px in fb.pixels() {
@@ -2829,6 +4216,23 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge (issue #9): serves the published tree and
+    // queues Action/EditableText/Selection commands back to
+    // the app. Graceful when no a11y bus is present;
+    // CRABBY_A11Y_DISABLE=1 opts out, as in Archive.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby PDF"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
+    // Register controls before the first event so an early
+    // click/keyboard/AT command already has a registry.
+    build_hits(&mut app, w as f32, h as f32);
+    app.a11y.sync_hits(&app.hits);
     let mut dirty = true;
     loop {
         match window.next_event(Duration::from_millis(50)) {
@@ -2915,12 +4319,23 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                if let Some(prompt) = &mut app.prompt {
-                    prompt.push_str(&s);
+                // Text goes to the focused field (or the modal's
+                // field when nothing is focused yet), never to a
+                // field behind a focused button.
+                let focus = app.a11y.focused_id().map(str::to_string);
+                let field_focused = |id: &str| focus.is_none() || focus.as_deref() == Some(id);
+                if app.prompt.is_some() {
+                    if field_focused("password-field") {
+                        if let Some(prompt) = &mut app.prompt {
+                            prompt.push_str(&s);
+                        }
+                    }
                 } else {
                     match &app.dialog {
-                        Dialog::Note(_) => app.note_draft.push_str(&s),
-                        Dialog::Print => {
+                        Dialog::Note(_) if field_focused("note-field") => {
+                            app.note_draft.push_str(&s)
+                        }
+                        Dialog::Print if field_focused("print:pages") => {
                             if matches!(app.print.range, PageRange::Custom(_)) {
                                 for ch in s.chars() {
                                     if ch.is_ascii_digit() || ch == '-' || ch == ',' || ch == ' ' {
@@ -2930,7 +4345,11 @@ fn main() {
                                 app.print.range = PageRange::Custom(app.print_range_text.clone());
                             }
                         }
-                        Dialog::Forms => {
+                        Dialog::Forms
+                            if focus.is_none()
+                                || focus.as_deref()
+                                    == Some(format!("form:{}", app.form_selected).as_str()) =>
+                        {
                             if let Some(field) = app.doc.form.fields.get(app.form_selected).cloned()
                             {
                                 if field.kind == FieldKind::Text {
@@ -2941,7 +4360,7 @@ fn main() {
                                 }
                             }
                         }
-                        Dialog::None if app.search_open => {
+                        Dialog::None if app.search_open && field_focused("search-field") => {
                             app.search_query.push_str(&s);
                             app.run_search();
                         }
@@ -2960,12 +4379,16 @@ fn main() {
                     key,
                     modifiers.ctrl,
                     modifiers.shift,
+                    modifiers.alt,
                     w as f32,
                     h as f32,
                 );
                 dirty = true;
             }
             _ => {}
+        }
+        if poll_a11y_commands(&mut app, w as f32, h as f32) {
+            dirty = true;
         }
         if dirty {
             let scale = window.scale_factor();
@@ -2978,39 +4401,118 @@ fn main() {
     }
 }
 
-fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) {
-    // Modal password prompt owns the keyboard: Enter unlocks,
-    // Esc cancels, Backspace edits; every other key (Ctrl
-    // shortcuts included) is swallowed so nothing acts on the
-    // document behind it.
+/// Route a navigation key through the shared focus model.
+/// Returns true when the key was consumed (focus moved,
+/// activation fired, or traversal trapped in a modal).
+fn a11y_nav(app: &mut App, key: Key, shift: bool, w: f32, h: f32) -> bool {
+    let akey = match key {
+        Key::Tab if shift => A11yKey::ShiftTab,
+        Key::Tab => A11yKey::Tab,
+        Key::Left => A11yKey::Left,
+        Key::Right => A11yKey::Right,
+        Key::Up => A11yKey::Up,
+        Key::Down => A11yKey::Down,
+        Key::Home => A11yKey::Home,
+        Key::End => A11yKey::End,
+        Key::PageUp => A11yKey::PageUp,
+        Key::PageDown => A11yKey::PageDown,
+        _ => return false,
+    };
+    match app.a11y.handle_key(akey) {
+        A11yKeyOutcome::Focused(id) => {
+            after_focus_move(app, &A11yKeyOutcome::Focused(id));
+            true
+        }
+        A11yKeyOutcome::Activate(id) => {
+            activate_id(app, &id, w, h);
+            true
+        }
+        A11yKeyOutcome::Trapped => true,
+        A11yKeyOutcome::Unhandled => false,
+    }
+}
+
+/// Enter/Space on the focused control, if it is an activatable
+/// (non-text-field, non-page) control.
+fn activate_focused(app: &mut App, w: f32, h: f32) -> bool {
+    let Some(id) = app.a11y.focused_id().map(str::to_string) else {
+        return false;
+    };
+    if matches!(
+        id.as_str(),
+        "page" | "search-field" | "note-field" | "password-field"
+    ) {
+        return false;
+    }
+    activate_id(app, &id, w, h);
+    true
+}
+
+fn focused_is(app: &App, id: &str) -> bool {
+    app.a11y.focused_id() == Some(id)
+}
+
+fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f32, h: f32) {
+    // Modal password prompt owns the keyboard: Tab traverses
+    // field/Cancel/Unlock, Enter unlocks (or cancels when
+    // Cancel is focused), Esc cancels, Backspace edits the
+    // field; every other key (Ctrl shortcuts included) is
+    // swallowed so nothing acts on the document behind it.
     if app.prompt.is_some() {
         match key {
             Key::Escape => app.cancel_prompt(),
-            Key::Enter => app.submit_prompt(),
+            Key::Tab => {
+                a11y_nav(app, key, shift, w, h);
+            }
+            Key::Enter | Key::Space => {
+                if focused_is(app, "password-cancel") {
+                    app.cancel_prompt();
+                } else if key == Key::Enter || focused_is(app, "password-unlock") {
+                    app.submit_prompt();
+                }
+                // Space in the field is password text (Text event).
+            }
             Key::Backspace => {
-                if let Some(prompt) = &mut app.prompt {
-                    prompt.backspace();
+                if app.a11y.focused_id().is_none() || focused_is(app, "password-field") {
+                    if let Some(prompt) = &mut app.prompt {
+                        prompt.backspace();
+                    }
+                }
+            }
+            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+                a11y_nav(app, key, shift, w, h);
+            }
+            Key::Char(c) if alt => {
+                if let A11yKeyOutcome::Activate(id) = app.a11y.handle_key(A11yKey::AccessKey(c)) {
+                    activate_id(app, &id, w, h);
                 }
             }
             _ => {}
         }
         return;
     }
-    // Dialog text editing first.
+    // Dialogs are modal in the registry: Tab/arrows traverse
+    // only dialog controls, Enter/Space activates the focused
+    // one, Esc closes, text editing stays focus-aware.
     match &app.dialog {
-        Dialog::Note(id) => {
-            let id = *id;
+        Dialog::Note(_) => {
             match key {
                 Key::Escape => app.dialog = Dialog::None,
+                Key::Tab => {
+                    a11y_nav(app, key, shift, w, h);
+                }
                 Key::Enter => {
-                    let draft = app.note_draft.clone();
-                    app.checkpoint();
-                    app.annotations.update_note_text(id, draft);
-                    app.annotations_dirty = true;
-                    app.dialog = Dialog::None;
+                    if !activate_focused(app, w, h) {
+                        activate_id(app, "note:save", w, h);
+                    }
+                }
+                Key::Space => {
+                    activate_focused(app, w, h);
                 }
                 Key::Backspace => {
-                    app.note_draft.pop();
+                    if app.a11y.focused_id().is_none() || focused_is(app, "note-field") {
+                        app.note_draft.pop();
+                    }
                 }
                 _ => {}
             }
@@ -3019,10 +4521,26 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
         Dialog::Print => {
             match key {
                 Key::Escape => app.dialog = Dialog::None,
+                Key::Tab
+                | Key::Left
+                | Key::Right
+                | Key::Up
+                | Key::Down
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown => {
+                    a11y_nav(app, key, shift, w, h);
+                }
+                Key::Enter | Key::Space => {
+                    activate_focused(app, w, h);
+                }
                 Key::Backspace => {
-                    app.print_range_text.pop();
-                    if matches!(app.print.range, PageRange::Custom(_)) {
-                        app.print.range = PageRange::Custom(app.print_range_text.clone());
+                    if app.a11y.focused_id().is_none() || focused_is(app, "print:pages") {
+                        app.print_range_text.pop();
+                        if matches!(app.print.range, PageRange::Custom(_)) {
+                            app.print.range = PageRange::Custom(app.print_range_text.clone());
+                        }
                     }
                 }
                 _ => {}
@@ -3030,8 +4548,23 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
             return;
         }
         Dialog::OpenRecent => {
-            if key == Key::Escape {
-                app.dialog = Dialog::None;
+            match key {
+                Key::Escape => app.dialog = Dialog::None,
+                Key::Tab
+                | Key::Left
+                | Key::Right
+                | Key::Up
+                | Key::Down
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown => {
+                    a11y_nav(app, key, shift, w, h);
+                }
+                Key::Enter | Key::Space => {
+                    activate_focused(app, w, h);
+                }
+                _ => {}
             }
             return;
         }
@@ -3039,19 +4572,45 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
             let count = app.doc.form.fields.len();
             match key {
                 Key::Escape => app.dialog = Dialog::None,
-                Key::Tab | Key::Down if count > 0 => {
-                    app.form_selected = (app.form_selected + 1) % count;
+                Key::Tab => {
+                    // Registry traversal (fields, then buttons);
+                    // fall back to field cycling with no registry.
+                    if !a11y_nav(app, key, shift, w, h) && count > 0 {
+                        app.form_selected = if shift {
+                            (app.form_selected + count - 1) % count
+                        } else {
+                            (app.form_selected + 1) % count
+                        };
+                    }
                 }
-                Key::Up if count > 0 => {
-                    app.form_selected = (app.form_selected + count - 1) % count;
+                Key::Down | Key::Up | Key::Home | Key::End | Key::PageUp | Key::PageDown => {
+                    if !a11y_nav(app, key, shift, w, h) && count > 0 {
+                        app.form_selected = match key {
+                            Key::Up => (app.form_selected + count - 1) % count,
+                            Key::Home => 0,
+                            Key::End => count - 1,
+                            _ => (app.form_selected + 1) % count,
+                        };
+                    }
+                }
+                Key::Enter | Key::Space => {
+                    activate_focused(app, w, h);
                 }
                 Key::Backspace => {
-                    if let Some(field) = app.doc.form.fields.get(app.form_selected).cloned() {
-                        if field.kind == FieldKind::Text {
-                            let mut value = field.value.as_text();
-                            value.pop();
-                            if let Err(e) = app.doc.form.set_value(&field.name, &value) {
-                                app.status = e.to_string();
+                    let editing = app.a11y.focused_id().is_none()
+                        || app
+                            .a11y
+                            .focused_id()
+                            .map(|id| id == format!("form:{}", app.form_selected))
+                            .unwrap_or(false);
+                    if editing {
+                        if let Some(field) = app.doc.form.fields.get(app.form_selected).cloned() {
+                            if field.kind == FieldKind::Text {
+                                let mut value = field.value.as_text();
+                                value.pop();
+                                if let Err(e) = app.doc.form.set_value(&field.name, &value) {
+                                    app.status = e.to_string();
+                                }
                             }
                         }
                     }
@@ -3068,8 +4627,13 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
             Key::Char(c) if c.eq_ignore_ascii_case(&'f') => {
                 app.search_open = true;
                 app.run_search();
+                app.pending_focus = Some("search-field".into());
             }
             Key::Char(c) if c.eq_ignore_ascii_case(&'p') => app.dialog = Dialog::Print,
+            Key::Char(c) if c.eq_ignore_ascii_case(&'l') => {
+                app.tab = SidebarTab::Layers;
+                app.sidebar_scroll = 0.0;
+            }
             Key::Char(c) if c.eq_ignore_ascii_case(&'s') => app.save_annotations(),
             Key::Char(c) if c.eq_ignore_ascii_case(&'b') => app.bake_annotations(),
             Key::Char(c) if c.eq_ignore_ascii_case(&'z') && shift => app.redo_annotations(),
@@ -3083,10 +4647,28 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
         return;
     }
 
-    if app.search_open {
+    // Alt+letter mnemonics jump to / activate toolbar controls.
+    if alt {
+        if let Key::Char(c) = key {
+            match app.a11y.handle_key(A11yKey::AccessKey(c)) {
+                A11yKeyOutcome::Activate(id) => activate_id(app, &id, w, h),
+                outcome => after_focus_move(app, &outcome),
+            }
+        }
+        return;
+    }
+
+    // Tab traversal over the whole window.
+    if key == Key::Tab {
+        a11y_nav(app, key, shift, w, h);
+        return;
+    }
+
+    if app.search_open && (app.a11y.focused_id().is_none() || focused_is(app, "search-field")) {
         match key {
             Key::Escape => {
                 app.search_open = false;
+                app.pending_focus = Some("action:search".into());
                 return;
             }
             Key::Enter => {
@@ -3098,12 +4680,79 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
                 app.run_search();
                 return;
             }
+            // Typing (including Space and 'r') belongs to the
+            // query via Text events, never to page shortcuts.
+            Key::Char(_) | Key::Space => return,
+            _ => {}
+        }
+    }
+
+    // Arrows/Home/End/PageUp/PageDown move within a focused
+    // roving group; on the page view (or with no focus) they
+    // keep their legacy page-navigation meaning.
+    let in_group = app
+        .a11y
+        .focused_id()
+        .and_then(|id| {
+            app.hits
+                .entries()
+                .find(|(_, hid, _)| *hid == id)
+                .map(|(_, _, meta)| meta.group.is_some())
+        })
+        .unwrap_or(false);
+    if in_group
+        && matches!(
+            key,
+            Key::Left
+                | Key::Right
+                | Key::Up
+                | Key::Down
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown
+        )
+        && a11y_nav(app, key, shift, w, h)
+    {
+        return;
+    }
+
+    if app.tab == SidebarTab::Layers && !app.search_open {
+        // Traversal follows the /Order display tree
+        // (headings skipped), not registration order.
+        let order = app.doc.optional_content().display_group_order();
+        let position = order.iter().position(|index| *index == app.layer_focus);
+        match key {
+            Key::Down if !order.is_empty() => {
+                let next = position.map_or(0, |pos| (pos + 1).min(order.len() - 1));
+                app.layer_focus = order[next];
+                return;
+            }
+            Key::Up if !order.is_empty() => {
+                let prev = position.map_or(0, |pos| pos.saturating_sub(1));
+                app.layer_focus = order[prev];
+                return;
+            }
+            Key::Space | Key::Enter if !order.is_empty() => {
+                let index = position.map_or(order[0], |pos| order[pos]);
+                app.toggle_layer(index);
+                return;
+            }
             _ => {}
         }
     }
 
     match key {
-        Key::PageDown | Key::Down | Key::Right | Key::Space => {
+        Key::Enter => {
+            activate_focused(app, w, h);
+        }
+        Key::Space => {
+            if !activate_focused(app, w, h) {
+                let page = app.view.page + 1;
+                app.goto_page(page);
+            }
+        }
+        Key::PageDown | Key::Down | Key::Right => {
             let page = app.view.page + 1;
             app.goto_page(page);
         }
@@ -3301,11 +4950,11 @@ mod gui_wiring_tests {
         assert!(app.dialog == Dialog::None);
         // Keys behind the modal do nothing; Backspace edits.
         app.prompt.as_mut().unwrap().push_str("abc");
-        handle_key(&mut app, Key::Backspace, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Backspace, false, false, false, 1280.0, 800.0);
         assert_eq!(app.prompt.as_ref().unwrap().char_count(), 2);
-        handle_key(&mut app, Key::PageDown, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::PageDown, false, false, false, 1280.0, 800.0);
         assert_eq!(app.view.page, 0);
-        handle_key(&mut app, Key::Char('p'), true, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Char('p'), true, false, false, 1280.0, 800.0);
         assert!(app.dialog == Dialog::None, "Ctrl+P swallowed by modal");
         assert!(app.prompt.is_some());
         // Unlock button submits (wrong here: retry state).
@@ -3335,8 +4984,189 @@ mod gui_wiring_tests {
             "locked-sample.pdf".into(),
             crabby_pdf::sample::password_sample_pdf(),
         );
-        handle_key(&mut app, Key::Escape, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Escape, false, false, false, 1280.0, 800.0);
         assert!(app.prompt.is_none());
+    }
+
+    #[test]
+    fn render_states_drive_print_setup_search_no_matches_notes_and_unknown_is_inert() {
+        // Print setup: real non-default settings in the dialog.
+        let mut app = app();
+        assert!(apply_render_state(&mut app, Some("print-setup")));
+        assert!(app.dialog == Dialog::Print);
+        assert_eq!(app.print.copies, 2);
+        assert_eq!(app.print.range, PageRange::Custom("1-2".into()));
+        assert_eq!(app.print.duplex, Duplex::LongEdge);
+        assert_eq!(app.print.color, ColorMode::Grayscale);
+        assert!(
+            app.print
+                .summary(app.doc.page_count())
+                .contains("x 2 copies"),
+            "{}",
+            app.print.summary(app.doc.page_count())
+        );
+        // Search with no matches: bar open, honest label.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        assert!(apply_render_state(&mut app, Some("search-no-matches")));
+        assert!(app.search_open);
+        assert!(app.search.hits.is_empty());
+        assert_eq!(app.search.status_label(), "No results");
+        // Notes tab: seeded annotations listed, search closed.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        assert!(apply_render_state(&mut app, Some("notes")));
+        assert!(app.tab == SidebarTab::Notes);
+        assert_eq!(app.annotations.items.len(), 4);
+        assert!(!app.search_open);
+        assert!(app.dialog == Dialog::None);
+        // Pre-existing states preserved.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        assert!(apply_render_state(&mut app, Some("forms")));
+        assert!(app.dialog == Dialog::Forms);
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        assert!(apply_render_state(&mut app, Some("demo")));
+        assert!(app.search_open);
+        assert_eq!(app.search_query, "crabby");
+        assert!(!app.search.hits.is_empty());
+        assert_eq!(app.annotations.items.len(), 4);
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        assert!(apply_render_state(&mut app, Some("print")));
+        assert!(app.dialog == Dialog::Print);
+        assert_eq!(app.print.copies, 1, "plain print keeps defaults");
+        // Unknown / absent names change nothing.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        let status = app.status.clone();
+        assert!(!apply_render_state(&mut app, Some("bogus")));
+        assert!(!apply_render_state(&mut app, None));
+        assert!(app.dialog == Dialog::None);
+        assert!(!app.search_open);
+        assert!(app.annotations.items.is_empty());
+        assert_eq!(app.status, status);
+    }
+
+    #[test]
+    fn layers_tab_toggles_click_keyboard_and_semantics() {
+        let doc = Document::open_bytes(&crabby_pdf::sample::layered_sample_pdf()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
+        app.tab = SidebarTab::Layers;
+        assert_eq!(sidebar_tabs().len(), 4);
+        // /Order tree: Artwork heading, Base, Review
+        // heading, Annotations, Draft, Locked, then Print
+        // marks appended (unlisted in /Order).
+        let rows = layer_rows(&app);
+        assert_eq!(rows.len(), 7);
+        let shape: Vec<(&str, usize)> = rows.iter().map(|r| (r.name.as_str(), r.depth)).collect();
+        assert_eq!(
+            shape,
+            [
+                ("Artwork", 0),
+                ("Base artwork", 1),
+                ("Review", 1),
+                ("Annotations", 2),
+                ("Draft watermark", 2),
+                ("Locked frame", 0),
+                ("Print marks", 0),
+            ]
+        );
+        assert!(
+            rows[0].index.is_none() && rows[2].index.is_none(),
+            "headings"
+        );
+        assert!(
+            rows[3].rect.x() > rows[1].rect.x() && rows[1].rect.x() > rows[5].rect.x(),
+            "indentation follows nesting"
+        );
+        assert_eq!(app.layer_focus, 0, "first display group");
+        assert!(!app.doc.page_text(0).contains("Draft layer secret"));
+
+        // Semantics: CheckBox role, checked/disabled honest.
+        let sem = layer_semantics(&app);
+        assert_eq!(sem.len(), 7, "5 toggles + 2 headings, no reset yet");
+        let heading = sem
+            .iter()
+            .find(|(_, id, _)| id.starts_with("layer-heading-"))
+            .unwrap();
+        assert_eq!(heading.2.role, Role::Group);
+        assert_eq!(heading.2.label, "Layer group Artwork");
+        let draft = sem.iter().find(|(_, id, _)| id == "layer-2").unwrap();
+        assert_eq!(draft.2.role, Role::CheckBox);
+        assert!(!draft.2.checked && !draft.2.disabled);
+        assert_eq!(draft.2.group.as_deref(), Some("Layers"));
+        assert_eq!(
+            draft.2.label, "Layer Draft watermark, in Artwork > Review, hidden",
+            "accessible name carries the /Order group path"
+        );
+        let locked = sem.iter().find(|(_, id, _)| id == "layer-3").unwrap();
+        assert!(locked.2.checked && locked.2.disabled);
+        let marks = sem.iter().find(|(_, id, _)| id == "layer-4").unwrap();
+        assert!(marks.2.checked && marks.2.disabled, "intent-exempt");
+
+        // Clicking a heading toggles nothing.
+        let rows = layer_rows(&app);
+        click(
+            &mut app,
+            rows[0].rect.center().x,
+            rows[0].rect.center().y,
+            1280.0,
+            800.0,
+        );
+        assert!(!app.doc.optional_content().has_overrides());
+
+        // Click the draft row: layer shows, text follows,
+        // reset entry appears in the registry.
+        let rows = layer_rows(&app);
+        let draft_row = rows.iter().find(|r| r.index == Some(2)).unwrap();
+        click(
+            &mut app,
+            draft_row.rect.center().x,
+            draft_row.rect.center().y,
+            1280.0,
+            800.0,
+        );
+        assert!(app.doc.page_text(0).contains("Draft layer secret"));
+        assert!(app.status.contains("shown"), "{}", app.status);
+        assert_eq!(app.layer_focus, 2);
+        assert!(layer_semantics(&app)
+            .iter()
+            .any(|(_, id, _)| id == "layer-reset"));
+
+        // Locked row click explains, changes nothing.
+        let rows = layer_rows(&app);
+        let locked_row = rows.iter().find(|r| r.index == Some(3)).unwrap();
+        click(
+            &mut app,
+            locked_row.rect.center().x,
+            locked_row.rect.center().y,
+            1280.0,
+            800.0,
+        );
+        assert!(app.status.contains("locked"), "{}", app.status);
+        assert!(app.doc.page_text(0).contains("Locked frame"));
+
+        // Keyboard: Up to Annotations, Space hides it; Down
+        // back to Draft, Enter hides the draft again.
+        handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.layer_focus, 2, "focus was on locked row 3");
+        handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.layer_focus, 1);
+        handle_key(&mut app, Key::Space, false, false, false, 1280.0, 800.0);
+        assert!(!app.doc.page_text(0).contains("Annotation layer"));
+        assert_eq!(app.view.page, 0, "Space toggles, never pages");
+        handle_key(&mut app, Key::Down, false, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(!app.doc.page_text(0).contains("Draft layer secret"));
+
+        // Reset button restores defaults.
+        let rect = layer_reset_rect(&app).expect("reset offered");
+        click(&mut app, rect.center().x, rect.center().y, 1280.0, 800.0);
+        assert!(app.doc.page_text(0).contains("Annotation layer"));
+        assert!(!app.doc.optional_content().has_overrides());
+        assert!(layer_reset_rect(&app).is_none());
+
+        // Ctrl+L lands on Layers. (Tab is a11y traversal on
+        // current main, not tab cycling.)
+        app.tab = SidebarTab::Outline;
+        handle_key(&mut app, Key::Char('l'), true, false, false, 1280.0, 800.0);
+        assert!(app.tab == SidebarTab::Layers);
     }
 
     #[test]
@@ -3352,5 +5182,240 @@ mod gui_wiring_tests {
         app.search_options.case_sensitive = false;
         app.run_search();
         assert!(app.search.hits.len() > sensitive);
+    }
+
+    fn warm(app: &mut App) {
+        build_hits(app, 1280.0, 800.0);
+        app.a11y.sync_hits(&app.hits);
+    }
+
+    fn meta<'a>(app: &'a App, id: &str) -> &'a HitMeta {
+        app.hits
+            .entries()
+            .find(|(_, hid, _)| *hid == id)
+            .map(|(_, _, meta)| meta)
+            .unwrap_or_else(|| panic!("no control {id}"))
+    }
+
+    #[test]
+    fn a11y_registry_roles_labels_states_and_audit() {
+        let mut app = app();
+        app.seed_demo();
+        warm(&mut app);
+        assert_eq!(meta(&app, "action:search").label, "Search");
+        assert_eq!(meta(&app, "action:search").role, ui::Role::ToggleButton);
+        assert!(meta(&app, "action:search").checked, "demo search open");
+        assert_eq!(meta(&app, "tab:outline").role, ui::Role::Tab);
+        assert!(meta(&app, "tab:outline").selected);
+        assert_eq!(meta(&app, "page").role, ui::Role::Image);
+        assert!(
+            meta(&app, "page").label.starts_with("Page 1 of "),
+            "{}",
+            meta(&app, "page").label
+        );
+        assert_eq!(meta(&app, "search-field").role, ui::Role::TextField);
+        assert!(meta(&app, "search:case").label.contains("Match case"));
+        assert!(meta(&app, "tool:forms").label.starts_with("Form fields"));
+        // Outline rows are tree items naming their page.
+        let outline = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| id.starts_with("outline:"))
+            .expect("outline row");
+        assert_eq!(outline.2.role, ui::Role::ListItem);
+        assert!(outline.2.label.contains("page"), "{}", outline.2.label);
+        // Published tree audits clean.
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby PDF", Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert!(node.is_some());
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn a11y_tab_traversal_groups_and_activation() {
+        let mut app = app();
+        warm(&mut app);
+        // Tab enters the toolbar roving group at its selected
+        // member; Home/arrows move inside it without leaving.
+        handle_key(&mut app, Key::Tab, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.a11y.focused_id(), Some("action:fit-page"));
+        handle_key(&mut app, Key::Home, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.a11y.focused_id(), Some("action:open"));
+        // Right skips disabled Previous page on page 1.
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.a11y.focused_id(), Some("action:next-page"));
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.view.page, 1);
+        // Tab moves on to the sidebar tab list; arrows + Enter
+        // switch tabs.
+        handle_key(&mut app, Key::Tab, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.a11y.focused_id(), Some("tab:outline"));
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.a11y.focused_id(), Some("tab:pages"));
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(matches!(app.tab, SidebarTab::Pages));
+        // Shift+Tab walks back to the toolbar group.
+        handle_key(&mut app, Key::Tab, false, true, false, 1280.0, 800.0);
+        assert!(
+            app.a11y
+                .focused_id()
+                .map(|id| id.starts_with("action:"))
+                .unwrap_or(false),
+            "{:?}",
+            app.a11y.focused_id()
+        );
+    }
+
+    #[test]
+    fn a11y_alt_mnemonic_and_disabled_skipped() {
+        let mut app = app();
+        warm(&mut app);
+        // Alt+S mnemonic focuses Search (landed pattern);
+        // Enter then opens the search bar.
+        handle_key(&mut app, Key::Char('s'), false, false, true, 1280.0, 800.0);
+        assert_eq!(app.a11y.focused_id(), Some("action:search"));
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(app.search_open);
+        // Save is disabled with no dirty annotations: pointer
+        // and AT activation are both ignored.
+        assert!(meta(&app, "action:save").disabled);
+        activate_id(&mut app, "action:save", 1280.0, 800.0);
+        assert!(!app.annotations_dirty);
+    }
+
+    #[test]
+    fn a11y_page_focus_keeps_legacy_navigation() {
+        let mut app = app();
+        warm(&mut app);
+        assert!(app.a11y.focus("page"));
+        handle_key(&mut app, Key::Down, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.view.page, 1);
+        handle_key(&mut app, Key::Space, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.view.page, 2);
+        handle_key(&mut app, Key::Home, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.view.page, 0);
+    }
+
+    #[test]
+    fn a11y_dialogs_are_modal_in_registry() {
+        let mut app = app();
+        app.dialog = Dialog::Print;
+        warm(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.iter().all(|id| id.starts_with("print:")), "{ids:?}");
+        assert!(meta(&app, "print:paper").label.starts_with("Paper:"));
+        // Tab stays inside the dialog; Enter on Cancel closes.
+        handle_key(&mut app, Key::Tab, false, false, false, 1280.0, 800.0);
+        assert!(app
+            .a11y
+            .focused_id()
+            .map(|id| id.starts_with("print:"))
+            .unwrap_or(false));
+        assert!(app.a11y.focus("print:cancel"));
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(matches!(app.dialog, Dialog::None));
+        // Forms dialog: only form controls, selection follows
+        // focus, Space toggles a checkbox field.
+        app.dialog = Dialog::Forms;
+        warm(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(
+            ids.iter()
+                .all(|id| id.starts_with("form:") || id.starts_with("forms:")),
+            "{ids:?}"
+        );
+        if app.doc.form.fields.len() > 1 {
+            assert!(app.a11y.focus("form:1"));
+            handle_key(&mut app, Key::Down, false, false, false, 1280.0, 800.0);
+            assert_eq!(
+                app.a11y.focused_id(),
+                Some(format!("form:{}", app.form_selected).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a11y_password_prompt_trap_and_nonleak() {
+        let mut app = app();
+        app.open_bytes_named(
+            "locked-sample.pdf".into(),
+            crabby_pdf::sample::password_sample_pdf(),
+        );
+        assert!(app.prompt.is_some());
+        if let Some(prompt) = &mut app.prompt {
+            prompt.push_str("hunter2-secret");
+        }
+        warm(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert_eq!(
+            ids,
+            ["password-field", "password-cancel", "password-unlock"]
+        );
+        let label = &meta(&app, "password-field").label;
+        assert!(label.contains("14 characters"), "{label}");
+        assert!(!label.contains("hunter2"), "password leaked: {label}");
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby PDF", Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert!(node.is_some() && issues.is_empty(), "{issues:?}");
+        // Tab cycles inside the prompt only; Enter on Cancel
+        // cancels instead of submitting.
+        assert!(app.a11y.focus("password-cancel"));
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(app.prompt.is_none(), "cancelled, not submitted");
+    }
+
+    #[test]
+    fn a11y_search_field_focus_and_typing_guard() {
+        let mut app = app();
+        app.search_open = true;
+        app.search_query = "crabby".into();
+        app.run_search();
+        warm(&mut app);
+        assert!(app.a11y.focus("search-field"));
+        // 'r' while editing must not rotate the page.
+        let rotation = app.view.rotation;
+        handle_key(&mut app, Key::Char('r'), false, false, false, 1280.0, 800.0);
+        assert_eq!(app.view.rotation, rotation);
+        // Enter steps hits; Esc closes and queues focus return.
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Escape, false, false, false, 1280.0, 800.0);
+        assert!(!app.search_open);
+        assert_eq!(app.pending_focus.as_deref(), Some("action:search"));
+    }
+
+    #[test]
+    fn a11y_at_commands_route_through_activation() {
+        let mut app = app();
+        warm(&mut app);
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "action:next-page".into(),
+        });
+        assert!(poll_a11y_commands(&mut app, 1280.0, 800.0));
+        assert_eq!(app.view.page, 1);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "search-field".into(),
+            text: "crabby".into(),
+        });
+        assert!(poll_a11y_commands(&mut app, 1280.0, 800.0));
+        assert_eq!(app.search_query, "crabby");
+        assert!(!poll_a11y_commands(&mut app, 1280.0, 800.0), "drained");
+    }
+
+    #[test]
+    fn a11y_pointer_click_focuses_and_activates() {
+        let mut app = app();
+        warm(&mut app);
+        let (rect, _, _) = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "action:next-page")
+            .map(|(r, id, m)| (r, id.to_string(), m.clone()))
+            .unwrap();
+        let c = rect.center();
+        click(&mut app, c.x, c.y, 1280.0, 800.0);
+        assert_eq!(app.view.page, 1);
+        assert_eq!(app.a11y.focused_id(), Some("action:next-page"));
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! Lexical, not a parser — same honesty rule as the highlighter:
 //! declarations are recognised by line shape per language family,
-//! so a `fn` inside a string or comment can appear. That is the
+//! so a `fn` inside a string can appear (comment lines are
+//! skipped). That is the
 //! standard trade for a Notepad-class editor and it is labelled as
 //! such in the UI ("Outline" from line shapes, click to jump).
 //! Markdown fenced code and YAML front matter are tracked, since
@@ -460,6 +461,38 @@ fn js_line(s: &str, depth: usize) -> Option<(String, SymbolKind, usize)> {
             }
         }
     }
+    // Class/object methods: `name(args) {`, `async name()`,
+    // `get name()`, `static name()`, `constructor()` (from main).
+    {
+        let m = strip_qualifiers(
+            s,
+            &[
+                "public",
+                "private",
+                "protected",
+                "static",
+                "async",
+                "get",
+                "set",
+                "readonly",
+            ],
+        );
+        let m = m.strip_prefix('*').unwrap_or(m);
+        if let Some(name) = first_ident(m) {
+            let tail = m[name.len()..].trim_start();
+            const NOT_METHOD: &[&str] = &[
+                "if", "for", "while", "switch", "catch", "return", "function", "class", "new",
+                "typeof", "else", "do",
+            ];
+            if tail.starts_with('(')
+                && (s.trim_end().ends_with('{') || s.trim_end().ends_with("){"))
+                && !NOT_METHOD.contains(&name.as_str())
+                && depth >= 1
+            {
+                return Some((name, SymbolKind::Function, depth));
+            }
+        }
+    }
     // const name = (…) => … / const name = function … / const enum
     for word in ["const", "let", "var"] {
         if let Some(rest) = kw(s, word) {
@@ -524,7 +557,7 @@ fn go_line(s: &str, depth: usize) -> Option<(String, SymbolKind, usize)> {
 }
 
 /// C/C++ function definition by line shape: `ret name(args) {`,
-/// `Foo::bar(args) const {`, `~Foo() {`. Prototypes (`;`) and
+/// `Foo::bar(args) const {`, `~Foo() {}`. Prototypes (`;`) and
 /// control statements are excluded.
 fn c_function(s: &str, depth: usize) -> Option<(String, SymbolKind, usize)> {
     if s.starts_with('#') || kw(s, "typedef").is_some() {
@@ -553,9 +586,10 @@ fn c_function(s: &str, depth: usize) -> Option<(String, SymbolKind, usize)> {
     {
         return None;
     }
-    // Need a return type / qualifier before the name, or a
-    // qualified `Foo::bar` — a bare `name(args) {` is a call.
-    if prefix.is_empty() && !name.contains("::") {
+    // Need a return type / qualifier before the name, a
+    // qualified `Foo::bar`, or a destructor `~Foo` — a bare
+    // `name(args) {` is a call.
+    if prefix.is_empty() && !name.contains("::") && !name.starts_with('~') {
         return None;
     }
     let close = matching_paren(&s[open..])? + open;
@@ -808,6 +842,26 @@ fn html_line(s: &str) -> Option<(String, SymbolKind, usize)> {
             }
         }
     }
+    // Landmark elements with an id: `<main id="app">` (from main).
+    for tag in [
+        "main", "section", "article", "nav", "header", "footer", "form", "aside",
+    ] {
+        let open = format!("<{tag}");
+        if lower.starts_with(&open)
+            && matches!(lower[open.len()..].chars().next(), Some('>' | ' ' | '\t'))
+            && (lower.contains(" id=\"") || lower.contains(" id='"))
+        {
+            if let Some(pos) = lower.find("id=") {
+                let rest = &s[pos + 3..];
+                let quote = rest.chars().next().unwrap_or('"');
+                if let Some(id) = rest[1..].split(quote).next() {
+                    if !id.is_empty() {
+                        return Some((format!("{tag}#{id}"), SymbolKind::Section, 0));
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
@@ -815,6 +869,22 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
     let depth = indent_depth(raw);
     let s = raw.trim_start();
     if s.is_empty() {
+        return None;
+    }
+    // Comment lines never declare symbols (a `fn` mentioned in a
+    // doc comment is prose). Markdown headings start with '#'
+    // too, so that family is exempt.
+    if lang != Language::Markdown
+        && (s.starts_with("//")
+            || s.starts_with("/*")
+            || s.starts_with('*')
+            || s.starts_with("<!--")
+            || (s.starts_with('#')
+                && matches!(
+                    lang,
+                    Language::Python | Language::Shell | Language::Toml | Language::Yaml
+                )))
+    {
         return None;
     }
     match lang {
@@ -828,7 +898,14 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
         Language::Toml => toml_line(s),
         Language::Yaml => yaml_line(raw, s),
         Language::Json => json_line(raw, s),
-        Language::Css => css_line(s, depth),
+        Language::Css => css_line(
+            s,
+            if raw.starts_with(char::is_whitespace) {
+                depth.max(1)
+            } else {
+                depth
+            },
+        ),
         Language::Html => html_line(s),
         Language::Plain => None,
     }
@@ -1109,6 +1186,94 @@ mod tests {
         );
         let names: Vec<String> = js.outline().into_iter().map(|i| i.name).collect();
         assert_eq!(names, ["go", "run", "Shape"]);
+    }
+
+    #[test]
+    fn c_cpp_outline_functions_and_types() {
+        let d = doc(
+            "a.cpp",
+            "#include <vector>\nnamespace app {\nenum class Mode { A };\nclass Editor {\npublic:\n    void open(const char* path) {\n    }\n    ~Editor() {}\n};\nint compute(int x) {\n    if (x) {\n    }\n    return x;\n}\nvoid helper();\n}\n",
+        );
+        let names: Vec<String> = d.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(
+            names,
+            ["app", "Mode", "Editor", "open", "~Editor", "compute"]
+        );
+    }
+
+    #[test]
+    fn outline_depth_across_languages() {
+        // Rust static, Python constant, JS type alias + method,
+        // Go const/var, shell function forms; comment mentions
+        // never outline.
+        let rs = doc(
+            "a.rs",
+            "// fn ghost() {}\nstatic MAX: usize = 9;\nstatic mut COUNT: usize = 0;\n",
+        );
+        let names: Vec<String> = rs.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["MAX", "COUNT"]);
+
+        let py = doc("a.py", "# def ghost():\nMAX_SIZE = 10\nx = 1\n");
+        let names: Vec<String> = py.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["MAX_SIZE"]);
+
+        let ts = doc(
+            "a.ts",
+            "type Shape = { x: number };\nclass App {\n    async run() {\n    }\n    get title() {\n        return '';\n    }\n}\n",
+        );
+        let names: Vec<String> = ts.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["Shape", "App", "run", "title"]);
+
+        let go = doc(
+            "a.go",
+            "package main\nconst Limit = 3\nvar cache = map[string]int{}\n",
+        );
+        let names: Vec<String> = go.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["Limit", "cache"]);
+
+        let sh = doc("a.sh", "function build {\n}\ntest_it() {\n}\n");
+        let names: Vec<String> = sh.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["build", "test_it"]);
+    }
+
+    #[test]
+    fn outline_sections_and_landmarks() {
+        let css = doc(
+            "a.css",
+            "@media (min-width: 600px) {\n  .card:hover {\n    color: red;\n  }\n}\n",
+        );
+        let items = css.outline();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "@media (min-width: 600px)");
+        assert_eq!((items[1].name.as_str(), items[1].depth), (".card:hover", 1));
+
+        let html = doc(
+            "a.html",
+            "<main id=\"app\">\n<h1>Title</h1>\n<section id='news'>\n<h2>News</h2>\n</section>\n</main>\n",
+        );
+        let names: Vec<String> = html.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["main#app", "Title", "section#news", "News"]);
+
+        let toml = doc(
+            "a.toml",
+            "[package]\nname = \"x\"\n[[bin]]\nname = \"y\"\n[deps.serde]\n",
+        );
+        let items = toml.outline();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["package", "[[bin]]", "deps.serde"]);
+        assert_eq!(items[2].depth, 1);
+
+        let yaml = doc(
+            "a.yaml",
+            "server:\n  host: localhost\n  tls:\n    enabled: true\n",
+        );
+        let names: Vec<String> = yaml.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["server", "host", "tls", "enabled"]);
+
+        // Fenced markdown headings are code, not outline.
+        let md = doc("a.md", "# Real\n```\n# ghost\n```\n");
+        let names: Vec<String> = md.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["Real"]);
     }
 
     #[test]

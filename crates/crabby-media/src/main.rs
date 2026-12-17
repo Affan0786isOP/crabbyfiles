@@ -48,6 +48,14 @@
 //!   CRABBY_MEDIA_SEEK_SECS=n            seek before headless render
 //!   CRABBY_MEDIA_THEME=light|dark|glass
 //!   CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent|smart
+//!   CRABBY_UI_SCALE=<pct> (shared suite density override) also
+//!   scales the headless framebuffer: 125% renders 1600x1000 and
+//!   150% renders 1920x1200 physical pixels for the same
+//!   1280x800 logical window (issue #11 display-scale QA). Layout
+//!   geometry grows sub-linearly (sqrt of scale) while text grows
+//!   linearly, so labels keep fitting at 125%/150%.
+//!   CRABBY_MEDIA_RENDER_STATE=search-no-matches|queue-shuffle|recent
+//!     (screenshot states; unknown names are inert)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -175,7 +183,7 @@ impl Text {
 }
 
 // ---------- app state ----------
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Library,
     Songs,
@@ -743,34 +751,77 @@ impl App {
 }
 
 // ---------- layout ----------
+/// Effective text scale: UI scale and text scale compose in
+/// `text()`, so spacing derived from it tracks both sliders.
+fn scale_s() -> f32 {
+    crabby_suite_ui::current_density()
+        .text()
+        .max(crabby_suite_ui::current_density().ui())
+}
+/// Layout geometry scale: grows sub-linearly (sqrt) so chrome
+/// keeps fitting the fixed logical window while text grows
+/// linearly with `scale_s()`. Exactly 1.0 at 100% scale, so the
+/// canonical 100% layout is unchanged (issue #11).
+fn layout_s() -> f32 {
+    scale_s().max(0.25).sqrt()
+}
+/// Headless render geometry for a UI-scale percent: logical
+/// window stays 1280x800, framebuffer (physical px) and the
+/// painter scale grow with the percent, mirroring a HiDPI
+/// window at that display scale. 100% is the historical size.
+fn render_dimensions(ui_scale_pct: u16) -> (u32, u32, f32) {
+    let scale = ui_scale_pct as f32 / 100.0;
+    (
+        (1280.0 * scale).round() as u32,
+        (800.0 * scale).round() as u32,
+        scale,
+    )
+}
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
-    52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+    52.0 * layout_s()
 }
 fn side_w() -> f32 {
-    216.0 * crabby_suite_ui::density_metrics().sidebar_w / 232.0
+    216.0 * layout_s()
 }
-const RIGHT_W: f32 = 264.0;
-const NOW_H: f32 = 118.0;
+fn right_w() -> f32 {
+    264.0 * layout_s()
+}
+fn now_h() -> f32 {
+    118.0 * layout_s()
+}
 /// Density-scaled nav row height (34px at 100%).
 fn nav_row_h() -> f32 {
-    34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    34.0 * layout_s()
 }
 /// Density-scaled (was const 42.0 at 100%).
 fn row_h() -> f32 {
-    42.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    42.0 * layout_s()
+}
+/// Pill height: text inside grows linearly, so the pill tracks
+/// layout scale with a floor from the scaled glyph size.
+fn pill_h() -> f32 {
+    20.0 * layout_s()
+}
+fn pill_w(text: &Text, label: &str) -> f32 {
+    text.width(label, 11.0) + 18.0 * layout_s()
+}
+/// Action-chip height (control metric, capped to layout scale
+/// so chips never swallow the column header at 150%).
+fn chip_h() -> f32 {
+    (crabby_suite_ui::density_metrics().control_h * 0.82).min(34.0 * layout_s())
 }
 
 fn right_panel(w: f32) -> Option<Rect> {
     if w >= 1080.0 {
-        Some(Rect::new(w - RIGHT_W, title_h(), RIGHT_W, 0.0))
+        Some(Rect::new(w - right_w(), title_h(), right_w(), 0.0))
     } else {
         None
     }
 }
 fn main_rect(w: f32, h: f32) -> Rect {
     let right = if right_panel(w).is_some() {
-        RIGHT_W
+        right_w()
     } else {
         0.0
     };
@@ -778,12 +829,16 @@ fn main_rect(w: f32, h: f32) -> Rect {
         side_w(),
         title_h(),
         w - side_w() - right,
-        h - title_h() - NOW_H,
+        h - title_h() - now_h(),
     )
+}
+/// Column-header baseline: below the action chips at any scale.
+fn head_y(main: Rect) -> f32 {
+    main.y() + 78.0 * layout_s() + chip_h() + 18.0 * layout_s()
 }
 fn rows_top(h: f32) -> f32 {
     let _ = h;
-    title_h() + 138.0
+    title_h() + 78.0 * layout_s() + chip_h() + 30.0 * layout_s()
 }
 
 /// Action chip labels for the current view (see `App::action`).
@@ -801,42 +856,68 @@ fn action_labels(view: View) -> &'static [&'static str] {
     }
 }
 fn action_chip_rect(main: Rect, i: usize) -> Rect {
+    // Chip widths stay fixed: labels still fit at 150% (checked
+    // in the scale renders) and growing them would push the
+    // fifth Playlists chip out of the main column.
     let widths = [76.0f32, 104.0, 148.0, 128.0, 132.0];
-    let mut x = main.x() + 24.0;
+    let mut x = main.x() + 24.0 * layout_s();
     for w in &widths[..i] {
         x += w + 8.0;
     }
-    Rect::new(
-        x,
-        main.y() + 78.0,
-        widths[i],
-        crabby_suite_ui::density_metrics().control_h * 0.82,
-    )
+    Rect::new(x, main.y() + 78.0 * layout_s(), widths[i], chip_h())
 }
 fn nav_rect(i: usize) -> Rect {
     Rect::new(
-        12.0,
-        title_h() + 56.0 + i as f32 * (nav_row_h() + 6.0),
-        side_w() - 24.0,
+        12.0 * layout_s(),
+        title_h() + 56.0 * layout_s() + i as f32 * (nav_row_h() + 6.0 * layout_s()),
+        side_w() - 24.0 * layout_s(),
         nav_row_h(),
     )
 }
+fn titlebar_control_h() -> f32 {
+    (crabby_suite_ui::density_metrics().control_h * 0.9).min(36.0 * layout_s())
+}
 fn theme_seg_rect(w: f32, i: usize) -> Rect {
-    let h = crabby_suite_ui::density_metrics().control_h * 0.9;
-    Rect::new(w - 252.0 + i as f32 * 76.0, (title_h() - h) / 2.0, 70.0, h)
+    let v = layout_s();
+    let h = titlebar_control_h();
+    Rect::new(
+        w - 222.0 * v + i as f32 * 76.0 * v,
+        (title_h() - h) / 2.0,
+        70.0 * v,
+        h,
+    )
 }
 fn search_rect(w: f32) -> Rect {
-    let h = crabby_suite_ui::density_metrics().control_h * 0.9;
-    Rect::new(w - 252.0 - 268.0, (title_h() - h) / 2.0, 252.0, h)
+    let v = layout_s();
+    let h = titlebar_control_h();
+    Rect::new(
+        w - 222.0 * v - 16.0 * v - 252.0 * v,
+        (title_h() - h) / 2.0,
+        252.0 * v,
+        h,
+    )
 }
 fn transport_cx(w: f32) -> f32 {
-    w / 2.0 + 30.0
+    w / 2.0 + 30.0 * layout_s()
 }
 fn play_rect(w: f32, h: f32) -> Rect {
-    Rect::new(transport_cx(w) - 26.0, h - NOW_H + 14.0, 52.0, 52.0)
+    let v = layout_s();
+    Rect::new(
+        transport_cx(w) - 26.0 * v,
+        h - now_h() + 14.0 * v,
+        52.0 * v,
+        52.0 * v,
+    )
 }
 fn progress_rect(w: f32, h: f32) -> Rect {
-    Rect::new(transport_cx(w) - 210.0, h - NOW_H + 76.0, 420.0, 14.0)
+    // Width stays 420 logical px so the track never runs under
+    // the volume/subtitle cluster at 150%.
+    Rect::new(
+        transport_cx(w) - 210.0,
+        h - now_h() + 76.0 * layout_s(),
+        420.0,
+        14.0 * layout_s(),
+    )
 }
 
 // ---------- icons (vector, no emoji) ----------
@@ -1061,9 +1142,11 @@ fn icon_volume(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
 }
 
 fn pill(p: &mut Painter, text: &Text, label: &str, x: f32, y: f32, fill: Color, fg: Color) -> f32 {
-    let w = text.width(label, 11.0) + 18.0;
-    p.rounded_rect(Rect::new(x, y, w, 20.0), 10.0, fill);
-    text.draw(p, label, x + 9.0, y + 14.5, 11.0, fg);
+    let v = layout_s();
+    let w = pill_w(text, label);
+    let h = pill_h();
+    p.rounded_rect(Rect::new(x, y, w, h), h / 2.0, fill);
+    text.draw(p, label, x + 9.0 * v, y + h / 2.0 + 4.5 * v, 11.0, fg);
     w
 }
 
@@ -1121,7 +1204,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     draw_main(app, text, &mut p, main, ink, muted, line_c, dark);
 
     if let Some(mut right) = right_panel(w) {
-        right = Rect::new(right.x(), title_h(), RIGHT_W, h - title_h() - NOW_H);
+        right = Rect::new(right.x(), title_h(), right_w(), h - title_h() - now_h());
         if glass {
             p.glass_panel(right, 0.0, NAVY.with_alpha(170), 6.0);
         } else {
@@ -1136,7 +1219,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         }
         p.line(
             Point::new(right.x(), title_h()),
-            Point::new(right.x(), h - NOW_H),
+            Point::new(right.x(), h - now_h()),
             1.0,
             line_c,
         );
@@ -1147,16 +1230,24 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 }
 
 fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
+    let v = layout_s();
     p.fill_rect(Rect::new(0.0, 0.0, w, title_h()), NAVY_DEEP);
-    crab_mark(p, 30.0, 27.0, 15.0);
-    text.draw(p, "Crabby Media", 56.0, 33.0, 17.0, Color::WHITE);
+    crab_mark(p, 30.0 * v, title_h() / 2.0, 15.0 * v);
+    text.draw(
+        p,
+        "Crabby Media",
+        56.0 * v,
+        title_h() / 2.0 + 7.0 * v,
+        17.0,
+        Color::WHITE,
+    );
     if app.demo {
         pill(
             p,
             text,
             "DEMO DATA",
-            56.0 + text.width("Crabby Media", 17.0) + 12.0,
-            16.0,
+            56.0 * v + text.width("Crabby Media", 17.0) + 12.0 * v,
+            (title_h() - pill_h()) / 2.0,
             CRAB,
             Color::WHITE,
         );
@@ -1176,38 +1267,43 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     );
     // magnifier
     p.circle_border(
-        Point::new(sr.x() + 16.0, sr.y() + 15.0),
-        6.0,
+        Point::new(sr.x() + 16.0 * v, sr.center().y - 1.0 * v),
+        6.0 * v,
         1.8,
         Color::WHITE.with_alpha(190),
     );
     p.line(
-        Point::new(sr.x() + 20.5, sr.y() + 19.5),
-        Point::new(sr.x() + 25.0, sr.y() + 24.0),
+        Point::new(sr.x() + 20.5 * v, sr.center().y + 3.5 * v),
+        Point::new(sr.x() + 25.0 * v, sr.center().y + 8.0 * v),
         1.8,
         Color::WHITE.with_alpha(190),
     );
     if app.query.is_empty() {
-        text.draw(
+        // Fitted: the placeholder outgrows the field at 150%.
+        text.draw_fit(
             p,
             if app.search_focus {
                 "Type to search - Esc clears"
+            } else if v > 1.05 {
+                // Shorter placeholder fits whole at 125%/150%.
+                "Search title or artist"
             } else {
                 "Search title, artist, album (Ctrl+F)"
             },
-            sr.x() + 34.0,
-            sr.center().y + 4.5,
+            sr.x() + 34.0 * v,
+            sr.center().y + 4.5 * v,
             13.0,
+            sr.width() - 42.0 * v,
             Color::WHITE.with_alpha(95),
         );
     } else {
         text.draw_fit(
             p,
             &app.query,
-            sr.x() + 34.0,
-            sr.center().y + 4.5,
+            sr.x() + 34.0 * v,
+            sr.center().y + 4.5 * v,
             13.0,
-            sr.width() - 42.0,
+            sr.width() - 42.0 * v,
             Color::WHITE,
         );
     }
@@ -1238,7 +1334,7 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
             p,
             label,
             r.x() + (r.width() - tw) / 2.0,
-            r.y() + 21.0,
+            r.center().y + 4.5 * v,
             12.5,
             if active {
                 Color::WHITE
@@ -1250,7 +1346,8 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
 }
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
-    let side = Rect::new(0.0, title_h(), side_w(), h - title_h() - NOW_H);
+    let v = layout_s();
+    let side = Rect::new(0.0, title_h(), side_w(), h - title_h() - now_h());
     if glass {
         p.glass_panel(side, 0.0, NAVY.with_alpha(165), 6.0);
     } else {
@@ -1259,8 +1356,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
     text.draw(
         p,
         "BROWSE",
-        20.0,
-        title_h() + 34.0,
+        20.0 * v,
+        title_h() + 34.0 * v,
         11.0,
         Color::WHITE.with_alpha(140),
     );
@@ -1286,46 +1383,74 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
         } else {
             Color::WHITE.with_alpha(215)
         };
-        let (cx, cy) = (r.x() + 20.0, r.y() + r.height() / 2.0);
+        let (cx, cy) = (r.x() + 20.0 * v, r.y() + r.height() / 2.0);
         match view {
-            View::Library => icon_list(p, cx, cy, 11.0, fg),
-            View::Songs => icon_note(p, cx, cy, 11.0, fg),
-            View::Videos => icon_film(p, cx, cy, 11.0, fg),
-            View::Albums => icon_disc(p, cx, cy, 11.0, fg),
-            View::Artists => icon_person(p, cx, cy, 11.0, fg),
-            View::Playlists => icon_list(p, cx, cy, 11.0, fg),
-            View::Recent => icon_clock(p, cx, cy, 11.0, fg),
-            View::Smart => icon_shuffle(p, cx, cy, 11.0, fg),
+            View::Library => icon_list(p, cx, cy, 11.0 * v, fg),
+            View::Songs => icon_note(p, cx, cy, 11.0 * v, fg),
+            View::Videos => icon_film(p, cx, cy, 11.0 * v, fg),
+            View::Albums => icon_disc(p, cx, cy, 11.0 * v, fg),
+            View::Artists => icon_person(p, cx, cy, 11.0 * v, fg),
+            View::Playlists => icon_list(p, cx, cy, 11.0 * v, fg),
+            View::Recent => icon_clock(p, cx, cy, 11.0 * v, fg),
+            View::Smart => icon_shuffle(p, cx, cy, 11.0 * v, fg),
         }
-        text.draw(p, label, r.x() + 42.0, r.y() + 22.0, 13.5, fg);
+        text.draw(
+            p,
+            label,
+            r.x() + 42.0 * v,
+            r.y() + r.height() / 2.0 + 5.0 * v,
+            13.5,
+            fg,
+        );
         text.draw_right(
             p,
             &count.to_string(),
-            r.right() - 12.0,
-            r.y() + 22.0,
+            r.right() - 12.0 * v,
+            r.y() + r.height() / 2.0 + 5.0 * v,
             12.5,
             fg.with_alpha(180),
         );
     }
 
-    // Honest stub card at the sidebar foot.
-    let card = Rect::new(12.0, h - NOW_H - 118.0, side_w() - 24.0, 106.0);
+    // Honest stub card at the sidebar foot. Height tracks layout
+    // scale; nav rows above are compressed enough at 150% that
+    // the card no longer overlaps Smart playlists.
+    let card_h = 100.0 * v;
+    let card = Rect::new(
+        12.0 * v,
+        h - now_h() - 12.0 * v - card_h,
+        side_w() - 24.0 * v,
+        card_h,
+    );
     p.rounded_rect(card, 10.0, Color::WHITE.with_alpha(18));
     p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(44));
     pill(
         p,
         text,
         "PURE RUST",
-        card.x() + 12.0,
-        card.y() + 12.0,
+        card.x() + 12.0 * v,
+        card.y() + 10.0 * v,
         CRAB,
         Color::WHITE,
     );
-    let (line1, line2, line3) = if app.demo {
+    // Re-wrapped at scale so no line truncates in the card.
+    let (line1, line2, line3) = if app.demo && v > 1.05 {
+        (
+            "Demo catalog: stub",
+            "output. Open a folder",
+            "to play real audio.",
+        )
+    } else if app.demo {
         (
             "Demo catalog: stub output.",
             "Open a folder to play",
             "real audio and video.",
+        )
+    } else if v > 1.05 {
+        (
+            "Audio + MJPEG/raw",
+            "video in pure Rust.",
+            "Label shows output.",
         )
     } else {
         (
@@ -1334,30 +1459,21 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
             "Label shows output path.",
         )
     };
-    text.draw(
-        p,
-        line1,
-        card.x() + 12.0,
-        card.y() + 52.0,
-        12.5,
-        Color::WHITE,
-    );
-    text.draw(
-        p,
-        line2,
-        card.x() + 12.0,
-        card.y() + 70.0,
-        12.5,
-        Color::WHITE.with_alpha(190),
-    );
-    text.draw(
-        p,
-        line3,
-        card.x() + 12.0,
-        card.y() + 88.0,
-        12.5,
-        Color::WHITE.with_alpha(190),
-    );
+    for (i, line) in [line1, line2, line3].iter().enumerate() {
+        text.draw_fit(
+            p,
+            line,
+            card.x() + 12.0 * v,
+            card.y() + (48.0 + i as f32 * 18.0) * v,
+            12.5,
+            card.width() - 24.0 * v,
+            if i == 0 {
+                Color::WHITE
+            } else {
+                Color::WHITE.with_alpha(190)
+            },
+        );
+    }
 }
 
 fn draw_main(
@@ -1370,8 +1486,9 @@ fn draw_main(
     line_c: Color,
     dark: bool,
 ) {
-    let x = main.x() + 24.0;
-    text.draw(p, app.view.title(), x, main.y() + 42.0, 26.0, ink);
+    let v = layout_s();
+    let x = main.x() + 24.0 * v;
+    text.draw(p, app.view.title(), x, main.y() + 42.0 * v, 26.0, ink);
     if app.view == View::Smart {
         draw_smart(app, text, p, main, ink, muted, line_c, dark);
         return;
@@ -1411,9 +1528,10 @@ fn draw_main(
         p,
         &subtitle,
         x,
-        main.y() + 66.0,
+        main.y() + 66.0 * v,
         13.0,
-        main.width() - 48.0,
+        // Reserve room for the right-aligned position label.
+        main.width() - 48.0 * v - 110.0 * v,
         muted,
     );
 
@@ -1433,18 +1551,18 @@ fn draw_main(
             p,
             label,
             r.center().x - tw / 2.0,
-            r.center().y + 4.5,
+            r.center().y + 4.5 * v,
             12.5,
             if primary { Color::WHITE } else { ink },
         );
     }
 
-    // Column header
-    let head_y = main.y() + 126.0;
-    let col_title = x + 34.0;
+    // Column header (below the chips at any scale)
+    let head_y = head_y(main);
+    let col_title = x + 34.0 * v;
     let col_artist = main.x() + main.width() * 0.46;
     let col_album = main.x() + main.width() * 0.68;
-    let col_time = main.right() - 24.0;
+    let col_time = main.right() - 24.0 * v;
     for (label, cx) in [
         ("Title", col_title),
         ("Artist", col_artist),
@@ -1454,8 +1572,8 @@ fn draw_main(
     }
     text.draw_right(p, "Time", col_time, head_y, 11.5, muted);
     p.line(
-        Point::new(x, head_y + 10.0),
-        Point::new(main.right() - 24.0, head_y + 10.0),
+        Point::new(x, head_y + 10.0 * v),
+        Point::new(main.right() - 24.0 * v, head_y + 10.0 * v),
         1.0,
         line_c,
     );
@@ -1480,7 +1598,12 @@ fn draw_main(
     let scroll = app.scroll.min(visible.len().saturating_sub(1));
     for (i, track) in visible.iter().skip(scroll).take(max_rows).enumerate() {
         let ry = top + i as f32 * row_h();
-        let row = Rect::new(main.x() + 12.0, ry, main.width() - 24.0, row_h() - 4.0);
+        let row = Rect::new(
+            main.x() + 12.0 * v,
+            ry,
+            main.width() - 24.0 * v,
+            row_h() - 4.0,
+        );
         let is_current = current == Some(track.id);
         let is_selected = app.selected == Some(track.id);
         suite::list_row(
@@ -1501,30 +1624,48 @@ fn draw_main(
                 },
             );
         }
-        let base = ry + 25.0;
+        let base = ry + (row_h() - 4.0) / 2.0 + 6.0 * v;
         // Kind / playing glyph
-        let (gx, gy) = (x + 10.0, ry + row_h() / 2.0 - 2.0);
+        let (gx, gy) = (x + 10.0 * v, ry + row_h() / 2.0 - 2.0);
         if is_current && app.player.state == PlaybackState::Playing {
             // Equalizer bars
             for (j, bh) in [8.0, 14.0, 10.0].iter().enumerate() {
                 p.rounded_rect(
-                    Rect::new(gx - 8.0 + j as f32 * 6.0, gy + 7.0 - bh, 3.5, *bh),
+                    Rect::new(
+                        gx - 8.0 * v + j as f32 * 6.0 * v,
+                        gy + 7.0 * v - bh * v,
+                        3.5 * v,
+                        bh * v,
+                    ),
                     1.5,
                     CRAB,
                 );
             }
         } else if track.kind == MediaKind::Video {
-            icon_film(p, gx, gy, 10.0, muted);
+            icon_film(p, gx, gy, 10.0 * v, muted);
         } else {
-            icon_note(p, gx, gy, 10.0, muted);
+            icon_note(p, gx, gy, 10.0 * v, muted);
         }
         let title_color = if is_current { CRAB } else { ink };
-        // Reserve badge space only on rows that actually show badges.
-        let badge_reserve = match (track.kind == MediaKind::Video, !track.subtitles.is_empty()) {
-            (true, true) => 116.0,
-            (true, false) => 72.0,
-            (false, true) => 52.0,
-            (false, false) => 14.0,
+        // Badge block is right-aligned to the Artist column with
+        // measured pill widths, so VIDEO/CC never run under the
+        // artist text at 150% (fixed offsets did).
+        let mut badges: Vec<(&str, Color)> = Vec::new();
+        if !track.subtitles.is_empty() {
+            badges.push(("CC", CRAB));
+        }
+        if track.kind == MediaKind::Video {
+            badges.push(("VIDEO", NAVY));
+        }
+        let badge_block: f32 = badges
+            .iter()
+            .map(|(label, _)| pill_w(text, label) + 6.0 * v)
+            .sum();
+        let badge_reserve = if badges.is_empty() {
+            14.0 * v
+        } else {
+            // Extra gap so a truncated title never touches a badge.
+            badge_block + 18.0 * v
         };
         text.draw_fit(
             p,
@@ -1535,15 +1676,18 @@ fn draw_main(
             col_artist - col_title - badge_reserve,
             title_color,
         );
-        // Badges after the title block: VIDEO / CC, with a clear gap
-        // before the Artist column.
-        let mut badge_x = col_artist - 66.0;
-        if track.kind == MediaKind::Video {
-            pill(p, text, "VIDEO", badge_x, ry + 9.0, NAVY, Color::WHITE);
-            badge_x -= 46.0;
-        }
-        if !track.subtitles.is_empty() {
-            pill(p, text, "CC", badge_x, ry + 9.0, CRAB, Color::WHITE);
+        let mut badge_x = col_artist - 10.0 * v - badge_block;
+        for (label, fill) in &badges {
+            let w = pill(
+                p,
+                text,
+                label,
+                badge_x,
+                ry + (row_h() - 4.0 - pill_h()) / 2.0,
+                *fill,
+                Color::WHITE,
+            );
+            badge_x += w + 6.0 * v;
         }
         text.draw_fit(
             p,
@@ -1551,7 +1695,7 @@ fn draw_main(
             col_artist,
             base,
             13.5,
-            col_album - col_artist - 14.0,
+            col_album - col_artist - 14.0 * v,
             muted,
         );
         text.draw_fit(
@@ -1560,13 +1704,13 @@ fn draw_main(
             col_album,
             base,
             13.5,
-            col_time - col_album - 64.0,
+            col_time - col_album - text.width(&track.duration_label(), 13.5) - 16.0 * v,
             muted,
         );
         text.draw_right(p, &track.duration_label(), col_time, base, 13.5, muted);
     }
     if visible.is_empty() {
-        text.draw(p, "Nothing here yet.", x, top + 32.0, 14.0, muted);
+        text.draw(p, "Nothing here yet.", x, top + 32.0 * v, 14.0, muted);
         text.draw(
             p,
             if app.view == View::Playlists {
@@ -1577,7 +1721,7 @@ fn draw_main(
                 "No matches - Esc clears the search."
             },
             x,
-            top + 56.0,
+            top + 56.0 * v,
             13.0,
             muted,
         );
@@ -1602,7 +1746,14 @@ fn draw_main(
             (scroll + max_rows).min(visible.len()),
             visible.len()
         );
-        text.draw_right(p, &label, main.right() - 24.0, main.y() + 66.0, 12.0, muted);
+        text.draw_right(
+            p,
+            &label,
+            main.right() - 24.0 * v,
+            main.y() + 66.0 * v,
+            12.0,
+            muted,
+        );
     }
     if panel_h > 0.0 {
         draw_video_panel(app, text, p, main, panel_h, video, video_gap);
@@ -1620,10 +1771,11 @@ fn draw_video_panel(
     video: Option<(render::image::Image, String)>,
     gap: Option<String>,
 ) {
+    let v = layout_s();
     let panel = Rect::new(
-        main.x() + 24.0,
-        main.bottom() - panel_h - 12.0,
-        main.width() - 48.0,
+        main.x() + 24.0 * v,
+        main.bottom() - panel_h - 12.0 * v,
+        main.width() - 48.0 * v,
         panel_h,
     );
     p.rounded_rect(panel, 12.0, Color::rgb(0x05, 0x08, 0x0d));
@@ -1631,10 +1783,10 @@ fn draw_video_panel(
         Some((img, label)) => {
             // Letterbox: fit inside the panel, keep aspect.
             let avail = Rect::new(
-                panel.x() + 10.0,
-                panel.y() + 30.0,
-                panel.width() - 20.0,
-                panel.height() - 42.0,
+                panel.x() + 10.0 * v,
+                panel.y() + 34.0 * v,
+                panel.width() - 20.0 * v,
+                panel.height() - 46.0 * v,
             );
             let scale = (avail.width() / img.width as f32).min(avail.height() / img.height as f32);
             let dw = img.width as f32 * scale;
@@ -1650,18 +1802,18 @@ fn draw_video_panel(
                 p,
                 text,
                 "VIDEO",
-                panel.x() + 12.0,
-                panel.y() + 8.0,
+                panel.x() + 12.0 * v,
+                panel.y() + 8.0 * v,
                 CRAB,
                 Color::WHITE,
             );
             text.draw_fit(
                 p,
                 &label,
-                panel.x() + 76.0,
-                panel.y() + 22.0,
+                panel.x() + 12.0 * v + pill_w(text, "VIDEO") + 10.0 * v,
+                panel.y() + 22.0 * v,
                 12.5,
-                panel.width() - 92.0,
+                panel.width() - pill_w(text, "VIDEO") - 34.0 * v,
                 Color::WHITE.with_alpha(220),
             );
             if let Some(cue) = app.current_cue() {
@@ -1671,16 +1823,16 @@ fn draw_video_panel(
         None => {
             icon_film(
                 p,
-                panel.x() + 34.0,
-                panel.y() + 34.0,
-                16.0,
+                panel.x() + 34.0 * v,
+                panel.y() + 34.0 * v,
+                16.0 * v,
                 Color::WHITE.with_alpha(200),
             );
             text.draw(
                 p,
                 "Video indexed only",
-                panel.x() + 62.0,
-                panel.y() + 40.0,
+                panel.x() + 62.0 * v,
+                panel.y() + 40.0 * v,
                 16.0,
                 Color::WHITE,
             );
@@ -1688,12 +1840,12 @@ fn draw_video_panel(
                 // One line for indexed-only codecs; Matroska/
                 // WebM passes a multi-line demux summary. Long
                 // lines wrap instead of truncating mid-word.
-                let max_w = panel.width() - 48.0;
-                let mut line_y = panel.y() + 72.0;
+                let max_w = panel.width() - 48.0 * v;
+                let mut line_y = panel.y() + 72.0 * v;
                 'lines: for line in gap.lines() {
                     let mut rest = line;
                     loop {
-                        if line_y > panel.bottom() - 52.0 {
+                        if line_y > panel.bottom() - 52.0 * v {
                             // reserve cue strip
                             break 'lines;
                         }
@@ -1701,12 +1853,12 @@ fn draw_video_panel(
                             text.draw(
                                 p,
                                 rest,
-                                panel.x() + 24.0,
+                                panel.x() + 24.0 * v,
                                 line_y,
                                 13.0,
                                 Color::WHITE.with_alpha(205),
                             );
-                            line_y += 21.0;
+                            line_y += 21.0 * v;
                             break;
                         }
                         // Wrap at the last space that fits.
@@ -1726,7 +1878,7 @@ fn draw_video_panel(
                                     13.0,
                                     Color::WHITE.with_alpha(205),
                                 );
-                                line_y += 21.0;
+                                line_y += 21.0 * v;
                                 rest = rest[i + 1..].trim_start();
                             }
                             _ => {
@@ -1739,7 +1891,7 @@ fn draw_video_panel(
                                     max_w,
                                     Color::WHITE.with_alpha(205),
                                 );
-                                line_y += 21.0;
+                                line_y += 21.0 * v;
                                 break;
                             }
                         }
@@ -1759,37 +1911,42 @@ fn draw_video_panel(
 /// bottom of `area`. Multi-line cues show their first line
 /// (the strip is one line tall).
 fn draw_cue_strip(p: &mut Painter, text: &Text, area: &Rect, cue: &str) {
+    let v = layout_s();
     let cue = cue.lines().next().unwrap_or(cue);
-    let cue_w = (text.width(cue, 15.0) + 28.0).min(area.width() - 16.0);
+    let cue_w = (text.width(cue, 15.0) + 28.0 * v).min(area.width() - 16.0 * v);
     let strip = Rect::new(
         area.x() + (area.width() - cue_w) / 2.0,
-        area.bottom() - 40.0,
+        area.bottom() - 40.0 * v,
         cue_w,
-        30.0,
+        30.0 * v,
     );
     p.rounded_rect(strip, 6.0, Color::BLACK.with_alpha(185));
-    let tw = text.width(cue, 15.0).min(cue_w - 20.0);
+    let tw = text.width(cue, 15.0).min(cue_w - 20.0 * v);
     text.draw_fit(
         p,
         cue,
         strip.x() + (cue_w - tw) / 2.0,
-        strip.y() + 21.0,
+        strip.y() + 21.0 * v,
         15.0,
-        cue_w - 20.0,
+        cue_w - 20.0 * v,
         Color::WHITE,
     );
 }
 
 fn smart_card_rect(main: Rect, i: usize) -> Rect {
+    let v = layout_s();
     let cols = 3usize;
-    let gap = 12.0;
-    let cw = (main.width() - 48.0 - gap * (cols as f32 - 1.0)) / cols as f32;
+    let gap = 12.0 * v;
+    let cw = (main.width() - 48.0 * v - gap * (cols as f32 - 1.0)) / cols as f32;
     Rect::new(
-        main.x() + 24.0 + (i % cols) as f32 * (cw + gap),
-        main.y() + 78.0 + (i / cols) as f32 * 86.0,
+        main.x() + 24.0 * v + (i % cols) as f32 * (cw + gap),
+        main.y() + 78.0 * v + (i / cols) as f32 * 86.0 * v,
         cw,
-        76.0,
+        76.0 * v,
     )
+}
+fn smart_list_top(main: Rect) -> f32 {
+    main.y() + (78.0 + 2.0 * 86.0 + 14.0) * layout_s()
 }
 
 fn spec_color(intensity: f32) -> Color {
@@ -1823,16 +1980,17 @@ fn draw_smart(
     line_c: Color,
     dark: bool,
 ) {
-    let x = main.x() + 24.0;
+    let v = layout_s();
+    let x = main.x() + 24.0 * v;
     let stats = app.stats();
     let now = now_secs();
     text.draw_fit(
         p,
         "Rule-based playlists that update themselves as your library and listening change.",
         x,
-        main.y() + 66.0,
+        main.y() + 66.0 * v,
         13.0,
-        main.width() - 48.0,
+        main.width() - 48.0 * v,
         muted,
     );
     // Preset cards with live match counts and rule summaries.
@@ -1860,17 +2018,17 @@ fn draw_smart(
         text.draw_fit(
             p,
             &playlist.name,
-            r.x() + 14.0,
-            r.y() + 26.0,
+            r.x() + 14.0 * v,
+            r.y() + 26.0 * v,
             15.0,
-            r.width() - 70.0,
+            r.width() - 70.0 * v,
             ink,
         );
         text.draw_right(
             p,
             &count.to_string(),
-            r.right() - 14.0,
-            r.y() + 26.0,
+            r.right() - 14.0 * v,
+            r.y() + 26.0 * v,
             16.0,
             CRAB,
         );
@@ -1886,27 +2044,27 @@ fn draw_smart(
         text.draw_fit(
             p,
             &line1,
-            r.x() + 14.0,
-            r.y() + 48.0,
+            r.x() + 14.0 * v,
+            r.y() + 48.0 * v,
             11.5,
-            r.width() - 28.0,
+            r.width() - 28.0 * v,
             muted,
         );
         if !line2.is_empty() {
             text.draw_fit(
                 p,
                 &line2,
-                r.x() + 14.0,
-                r.y() + 64.0,
+                r.x() + 14.0 * v,
+                r.y() + 64.0 * v,
                 11.5,
-                r.width() - 28.0,
+                r.width() - 28.0 * v,
                 muted,
             );
         }
     }
 
     // Selected playlist tracks (compact rows).
-    let list_top = main.y() + 78.0 + 2.0 * 86.0 + 14.0;
+    let list_top = smart_list_top(main);
     let selected_name = app
         .smart
         .get(app.smart_selected)
@@ -1917,18 +2075,19 @@ fn draw_smart(
     text.draw_right(
         p,
         &format!("{} tracks", visible.len()),
-        main.right() - 24.0,
+        main.right() - 24.0 * v,
         list_top,
         12.5,
         muted,
     );
-    let spec_h = 118.0;
-    let rows_area_bottom = main.bottom() - spec_h - 16.0;
-    let max_rows = (((rows_area_bottom - (list_top + 12.0)) / 34.0).floor() as usize).max(1);
+    let spec_h = 118.0 * v;
+    let rows_area_bottom = main.bottom() - spec_h - 16.0 * v;
+    let max_rows =
+        (((rows_area_bottom - (list_top + 12.0 * v)) / (34.0 * v)).floor() as usize).max(1);
     let current = app.player.current_id();
     for (i, track) in visible.iter().skip(app.scroll).take(max_rows).enumerate() {
-        let ry = list_top + 12.0 + i as f32 * 34.0;
-        let row = Rect::new(main.x() + 12.0, ry, main.width() - 24.0, 30.0);
+        let ry = list_top + 12.0 * v + i as f32 * 34.0 * v;
+        let row = Rect::new(main.x() + 12.0 * v, ry, main.width() - 24.0 * v, 30.0 * v);
         suite::list_row(
             p,
             row,
@@ -1936,12 +2095,12 @@ fn draw_smart(
             app.selected == Some(track.id),
             current == Some(track.id),
         );
-        icon_note(p, x + 10.0, ry + 15.0, 9.0, muted);
+        icon_note(p, x + 10.0 * v, ry + 15.0 * v, 9.0 * v, muted);
         text.draw_fit(
             p,
             &track.title,
-            x + 30.0,
-            ry + 20.0,
+            x + 30.0 * v,
+            ry + 20.0 * v,
             13.5,
             main.width() * 0.36,
             ink,
@@ -1950,7 +2109,7 @@ fn draw_smart(
             p,
             track.display_artist(),
             main.x() + main.width() * 0.46,
-            ry + 20.0,
+            ry + 20.0 * v,
             12.5,
             main.width() * 0.24,
             muted,
@@ -1961,12 +2120,19 @@ fn draw_smart(
         } else {
             "never played".to_string()
         };
-        text.draw_right(p, &meta, main.right() - 92.0, ry + 20.0, 12.0, muted);
+        text.draw_right(
+            p,
+            &meta,
+            main.right() - 92.0 * v,
+            ry + 20.0 * v,
+            12.0,
+            muted,
+        );
         text.draw_right(
             p,
             &track.duration_label(),
-            main.right() - 24.0,
-            ry + 20.0,
+            main.right() - 24.0 * v,
+            ry + 20.0 * v,
             12.5,
             muted,
         );
@@ -1976,7 +2142,7 @@ fn draw_smart(
             p,
             "No tracks match these rules yet.",
             x,
-            list_top + 36.0,
+            list_top + 36.0 * v,
             13.0,
             muted,
         );
@@ -1986,39 +2152,47 @@ fn draw_smart(
     let strip = Rect::new(
         x,
         main.bottom() - spec_h,
-        main.width() - 48.0,
-        spec_h - 12.0,
+        main.width() - 48.0 * v,
+        spec_h - 12.0 * v,
     );
     p.rounded_rect(strip, 12.0, Color::rgb(0x0d, 0x1f, 0x36));
     let title = format!("Spectrogram · {}", app.spec_label);
+    let info = app.spec_loud.as_ref().map(|loud| {
+        format!(
+            "peak {:.1} dBFS · RMS {:.1} dBFS · crest {:.1} dB",
+            loud.peak_db, loud.rms_db, loud.crest_db
+        )
+    });
+    // Measured reserve so the title never runs under the
+    // loudness readout at scale.
+    let info_w = info
+        .as_ref()
+        .map(|info| text.width(info, 11.5) + 20.0 * v)
+        .unwrap_or(0.0);
     text.draw_fit(
         p,
         &title,
-        strip.x() + 14.0,
-        strip.y() + 22.0,
+        strip.x() + 14.0 * v,
+        strip.y() + 22.0 * v,
         12.5,
-        strip.width() - 240.0,
+        strip.width() - 28.0 * v - info_w,
         Color::WHITE,
     );
-    if let Some(loud) = &app.spec_loud {
-        let info = format!(
-            "peak {:.1} dBFS · RMS {:.1} dBFS · crest {:.1} dB",
-            loud.peak_db, loud.rms_db, loud.crest_db
-        );
+    if let Some(info) = &info {
         text.draw_right(
             p,
-            &info,
-            strip.right() - 14.0,
-            strip.y() + 22.0,
+            info,
+            strip.right() - 14.0 * v,
+            strip.y() + 22.0 * v,
             11.5,
             Color::WHITE.with_alpha(200),
         );
     }
     let plot = Rect::new(
-        strip.x() + 14.0,
-        strip.y() + 32.0,
-        strip.width() - 28.0,
-        strip.height() - 46.0,
+        strip.x() + 14.0 * v,
+        strip.y() + 32.0 * v,
+        strip.width() - 28.0 * v,
+        strip.height() - 46.0 * v,
     );
     if let Some(spec) = &app.spec {
         if !spec.frames.is_empty() {
@@ -2063,7 +2237,7 @@ fn draw_smart(
             p,
             "30 Hz",
             plot.x(),
-            plot.bottom() + 12.0,
+            plot.bottom() + 12.0 * v,
             10.0,
             Color::WHITE.with_alpha(160),
         );
@@ -2071,7 +2245,7 @@ fn draw_smart(
             p,
             &format!("{:.0} kHz", spec.max_hz / 1000.0),
             plot.right(),
-            plot.bottom() + 12.0,
+            plot.bottom() + 12.0 * v,
             10.0,
             Color::WHITE.with_alpha(160),
         );
@@ -2097,110 +2271,110 @@ fn draw_right(
     line_c: Color,
     _dark: bool,
 ) {
-    let x = right.x() + 20.0;
-    let inner_w = right.width() - 40.0;
-    let mut y = right.y() + 36.0;
+    let v = layout_s();
+    let x = right.x() + 20.0 * v;
+    let inner_w = right.width() - 40.0 * v;
+    let mut y = right.y() + 36.0 * v;
     text.draw(p, "Up next", x, y, 16.0, ink);
     if app.player.shuffle {
         pill(
             p,
             text,
             "SHUFFLE",
-            right.right() - 92.0,
-            y - 16.0,
+            right.right() - 20.0 * v - pill_w(text, "SHUFFLE"),
+            y - pill_h() + 4.0 * v,
             CRAB,
             Color::WHITE,
         );
     }
-    y += 16.0;
-    let up_next = app.player.up_next(5);
+    y += 16.0 * v;
+    // Entries pitch with layout scale; show fewer Up-next rows
+    // at 125%/150% so Playlists/Subtitles still fit the panel
+    // instead of running under the now bar. 5 at 100%, 4 at
+    // 125%, 3 at 150% for the 1280x800 logical window.
+    let pitch = 44.0 * v;
+    let reserve = 332.0 * v;
+    let max_up = (((right.height() - reserve) / pitch).floor() as i32).clamp(1, 5) as usize;
+    let up_next = app.player.up_next(max_up);
     if up_next.is_empty() {
-        text.draw(p, "Queue is empty", x, y + 18.0, 13.0, muted);
-        y += 34.0;
+        text.draw(p, "Queue is empty", x, y + 18.0 * v, 13.0, muted);
+        y += 34.0 * v;
     }
     for id in &up_next {
         if let Some(track) = app.library.get(*id) {
-            icon_note(p, x + 8.0, y + 16.0, 9.0, muted);
+            let dur = track.duration_label();
+            // Measured reserve: titles never collide with the
+            // duration at scale (fixed 76px reserve did).
+            let fit_w = inner_w - 26.0 * v - text.width(&dur, 12.5) - 12.0 * v;
+            icon_note(p, x + 8.0 * v, y + 16.0 * v, 9.0 * v, muted);
             text.draw_fit(
                 p,
                 &track.title,
-                x + 26.0,
-                y + 15.0,
+                x + 26.0 * v,
+                y + 15.0 * v,
                 13.5,
-                inner_w - 76.0,
+                fit_w,
                 ink,
             );
             text.draw_fit(
                 p,
                 track.display_artist(),
-                x + 26.0,
-                y + 33.0,
+                x + 26.0 * v,
+                y + 33.0 * v,
                 12.0,
-                inner_w - 76.0,
+                fit_w,
                 muted,
             );
-            text.draw_right(
-                p,
-                &track.duration_label(),
-                right.right() - 20.0,
-                y + 15.0,
-                12.5,
-                muted,
-            );
+            text.draw_right(p, &dur, right.right() - 20.0 * v, y + 15.0 * v, 12.5, muted);
         }
-        y += 44.0;
+        y += pitch;
     }
 
-    y += 10.0;
+    y += 10.0 * v;
     p.line(
         Point::new(x, y),
-        Point::new(right.right() - 20.0, y),
+        Point::new(right.right() - 20.0 * v, y),
         1.0,
         line_c,
     );
-    y += 32.0;
+    y += 32.0 * v;
     text.draw(p, "Playlists", x, y, 16.0, ink);
-    y += 14.0;
+    y += 14.0 * v;
     for pl in &app.playlists {
         let (secs, _) = pl.total_duration(&app.library);
-        icon_list(p, x + 8.0, y + 16.0, 9.0, muted);
-        text.draw_fit(p, &pl.name, x + 26.0, y + 15.0, 13.5, inner_w - 90.0, ink);
+        let dur = format_duration(Some(secs));
+        let fit_w = inner_w - 26.0 * v - text.width(&dur, 12.5) - 12.0 * v;
+        icon_list(p, x + 8.0 * v, y + 16.0 * v, 9.0 * v, muted);
+        text.draw_fit(p, &pl.name, x + 26.0 * v, y + 15.0 * v, 13.5, fit_w, ink);
         text.draw_fit(
             p,
             &format!("{} tracks", pl.track_ids.len()),
-            x + 26.0,
-            y + 33.0,
+            x + 26.0 * v,
+            y + 33.0 * v,
             12.0,
-            inner_w - 90.0,
+            fit_w,
             muted,
         );
-        text.draw_right(
-            p,
-            &format_duration(Some(secs)),
-            right.right() - 20.0,
-            y + 15.0,
-            12.5,
-            muted,
-        );
-        y += 44.0;
+        text.draw_right(p, &dur, right.right() - 20.0 * v, y + 15.0 * v, 12.5, muted);
+        y += pitch;
     }
 
-    y += 10.0;
+    y += 10.0 * v;
     p.line(
         Point::new(x, y),
-        Point::new(right.right() - 20.0, y),
+        Point::new(right.right() - 20.0 * v, y),
         1.0,
         line_c,
     );
-    y += 32.0;
+    y += 32.0 * v;
     text.draw(p, "Subtitles", x, y, 16.0, ink);
-    y += 22.0;
+    y += 22.0 * v;
     // Show subtitle tracks for the current item when it has any,
     // else for the first video in the library (labeled as such).
     let (owner, tracks) = subtitle_owner(app);
     if let Some(owner) = owner {
         text.draw_fit(p, &owner, x, y, 12.5, inner_w, muted);
-        y += 10.0;
+        y += 10.0 * v;
         for (i, sub) in tracks.iter().enumerate() {
             let active = app.player.subtitles.active == Some(i)
                 && app
@@ -2209,14 +2383,14 @@ fn draw_right(
                     .map(|t| t.title.clone())
                     .as_deref()
                     == Some(owner.as_str());
-            let row = Rect::new(x, y, inner_w, 30.0);
+            let row = Rect::new(x, y, inner_w, 30.0 * v);
             suite::list_row(p, row, &suite::palette(app.theme.kind), false, active);
             pill(
                 p,
                 text,
                 "CC",
-                x + 6.0,
-                y + 5.0,
+                x + 6.0 * v,
+                y + (30.0 * v - pill_h()) / 2.0,
                 if active {
                     CRAB
                 } else if app.theme.kind == ThemeKind::Light {
@@ -2226,8 +2400,16 @@ fn draw_right(
                 },
                 Color::WHITE,
             );
-            text.draw_fit(p, &sub.label, x + 48.0, y + 20.0, 13.0, inner_w - 56.0, ink);
-            y += 36.0;
+            text.draw_fit(
+                p,
+                &sub.label,
+                x + 6.0 * v + pill_w(text, "CC") + 10.0 * v,
+                y + 20.0 * v,
+                13.0,
+                inner_w - pill_w(text, "CC") - 24.0 * v,
+                ink,
+            );
+            y += 36.0 * v;
         }
     } else {
         text.draw(p, "No subtitle tracks found", x, y, 12.5, muted);
@@ -2260,7 +2442,8 @@ fn draw_nowbar(
     dark: bool,
     glass: bool,
 ) {
-    let bar = Rect::new(0.0, h - NOW_H, w, NOW_H);
+    let v = layout_s();
+    let bar = Rect::new(0.0, h - now_h(), w, now_h());
     if glass {
         p.glass_panel(bar, 0.0, NAVY_DEEP.with_alpha(215), 7.0);
     } else {
@@ -2274,8 +2457,8 @@ fn draw_nowbar(
         );
     }
     p.line(
-        Point::new(0.0, h - NOW_H),
-        Point::new(w, h - NOW_H),
+        Point::new(0.0, h - now_h()),
+        Point::new(w, h - now_h()),
         1.0,
         line_c,
     );
@@ -2290,7 +2473,7 @@ fn draw_nowbar(
     // Album art tile: real embedded/folder cover when the
     // track has one (decoded, center-cropped square), else a
     // generated gradient + glyph (never a fake cover).
-    let art = Rect::new(20.0, h - NOW_H + 17.0, 84.0, 84.0);
+    let art = Rect::new(20.0 * v, h - now_h() + 17.0 * v, 84.0 * v, 84.0 * v);
     let cover = current.as_ref().and_then(|t| {
         let mut cache = app.cover_img.borrow_mut();
         if cache.as_ref().map(|(id, _)| *id) != Some(t.id) {
@@ -2321,9 +2504,9 @@ fn draw_nowbar(
             p.rounded_rect_gradient(art, 10.0, NAVY, CRAB);
             match current.as_ref().map(|t| t.kind) {
                 Some(MediaKind::Video) => {
-                    icon_film(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE)
+                    icon_film(p, art.center().x, art.center().y, 22.0 * v, Color::WHITE)
                 }
-                _ => icon_note(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE),
+                _ => icon_note(p, art.center().x, art.center().y, 22.0 * v, Color::WHITE),
             }
         }
     }
@@ -2331,8 +2514,27 @@ fn draw_nowbar(
         Some(t) => (t.title.clone(), t.display_artist().to_string()),
         None => ("Nothing playing".to_string(), "Pick a track".to_string()),
     };
-    text.draw_fit(p, &title, 120.0, h - NOW_H + 48.0, 16.0, 250.0, bar_ink);
-    text.draw_fit(p, &artist, 120.0, h - NOW_H + 70.0, 13.0, 250.0, bar_muted);
+    let meta_x = art.right() + 16.0 * v;
+    // Title/artist fit between the art tile and the transport.
+    let meta_w = (transport_cx(w) - 160.0 * v - meta_x).max(80.0);
+    text.draw_fit(
+        p,
+        &title,
+        meta_x,
+        h - now_h() + 48.0 * v,
+        16.0,
+        meta_w,
+        bar_ink,
+    );
+    text.draw_fit(
+        p,
+        &artist,
+        meta_x,
+        h - now_h() + 70.0 * v,
+        13.0,
+        meta_w,
+        bar_muted,
+    );
     let state_word = match app.player.state {
         PlaybackState::Playing => "Playing",
         PlaybackState::Paused => "Paused",
@@ -2350,34 +2552,34 @@ fn draw_nowbar(
         p,
         text,
         state_label,
-        120.0,
-        h - NOW_H + 80.0,
+        meta_x,
+        h - now_h() + 80.0 * v,
         CRAB,
         Color::WHITE,
     );
 
     // Transport
     let cx = transport_cx(w);
-    let cy = h - NOW_H + 40.0;
+    let cy = h - now_h() + 40.0 * v;
     let shuffle_c = if app.player.shuffle { CRAB } else { bar_muted };
-    icon_shuffle(p, cx - 128.0, cy, 13.0, shuffle_c);
-    icon_next(p, cx - 72.0, cy, 15.0, bar_ink, true);
+    icon_shuffle(p, cx - 128.0 * v, cy, 13.0 * v, shuffle_c);
+    icon_next(p, cx - 72.0 * v, cy, 15.0 * v, bar_ink, true);
     let pr = play_rect(w, h);
-    p.circle(Point::new(pr.x() + 26.0, pr.y() + 26.0), 26.0, CRAB);
+    p.circle(pr.center(), pr.width() / 2.0, CRAB);
     if app.player.state == PlaybackState::Playing {
-        icon_pause(p, pr.x() + 26.0, pr.y() + 26.0, 13.0, Color::WHITE);
+        icon_pause(p, pr.center().x, pr.center().y, 13.0 * v, Color::WHITE);
     } else {
-        icon_play(p, pr.x() + 27.0, pr.y() + 26.0, 13.0, Color::WHITE);
+        icon_play(p, pr.center().x + v, pr.center().y, 13.0 * v, Color::WHITE);
     }
-    icon_next(p, cx + 72.0, cy, 15.0, bar_ink, false);
+    icon_next(p, cx + 72.0 * v, cy, 15.0 * v, bar_ink, false);
     let repeat_c = if app.player.repeat != RepeatMode::Off {
         CRAB
     } else {
         bar_muted
     };
-    icon_repeat(p, cx + 128.0, cy, 13.0, repeat_c);
+    icon_repeat(p, cx + 128.0 * v, cy, 13.0 * v, repeat_c);
     if app.player.repeat == RepeatMode::One {
-        text.draw(p, "1", cx + 138.0, cy - 8.0, 11.0, CRAB);
+        text.draw(p, "1", cx + 138.0 * v, cy - 8.0 * v, 11.0, CRAB);
     }
 
     // Progress: decoded waveform when the engine has one, else a
@@ -2386,8 +2588,8 @@ fn draw_nowbar(
     let frac = app.player.progress(&app.library);
     match app.player.output.waveform() {
         Some(peaks) if !peaks.is_empty() => {
-            let mid_y = prog.y() + 7.0;
-            let max_half = 13.0f32;
+            let mid_y = prog.y() + 7.0 * v;
+            let max_half = 13.0 * v;
             let bar_w = prog.width() / peaks.len() as f32;
             for (i, (lo, hi)) in peaks.iter().enumerate() {
                 let x = prog.x() + i as f32 * bar_w;
@@ -2407,24 +2609,28 @@ fn draw_nowbar(
             if let Some(f) = frac {
                 let x = prog.x() + prog.width() * f;
                 p.line(
-                    Point::new(x, prog.y() - 6.0),
-                    Point::new(x, prog.y() + 20.0),
+                    Point::new(x, prog.y() - 6.0 * v),
+                    Point::new(x, prog.y() + 20.0 * v),
                     2.0,
                     CRAB,
                 );
             }
         }
         _ => {
-            let track_y = prog.y() + 5.0;
+            let track_y = prog.y() + 5.0 * v;
             p.rounded_rect(
-                Rect::new(prog.x(), track_y, prog.width(), 5.0),
+                Rect::new(prog.x(), track_y, prog.width(), 5.0 * v),
                 2.5,
                 bar_muted.with_alpha(90),
             );
             if let Some(frac) = frac {
                 let fill_w = (prog.width() * frac).max(5.0);
-                p.rounded_rect(Rect::new(prog.x(), track_y, fill_w, 5.0), 2.5, CRAB);
-                p.circle(Point::new(prog.x() + fill_w, track_y + 2.5), 7.0, CRAB);
+                p.rounded_rect(Rect::new(prog.x(), track_y, fill_w, 5.0 * v), 2.5, CRAB);
+                p.circle(
+                    Point::new(prog.x() + fill_w, track_y + 2.5 * v),
+                    7.0 * v,
+                    CRAB,
+                );
             }
         }
     }
@@ -2432,7 +2638,7 @@ fn draw_nowbar(
         p,
         &format_duration(Some(app.player.position_secs)),
         prog.x(),
-        prog.y() + 30.0,
+        prog.y() + 30.0 * v,
         12.0,
         bar_muted,
     );
@@ -2440,10 +2646,17 @@ fn draw_nowbar(
         .as_ref()
         .map(|t| t.duration_label())
         .unwrap_or_else(|| "--:--".to_string());
-    text.draw_right(p, &total, prog.right(), prog.y() + 30.0, 12.0, bar_muted);
+    text.draw_right(
+        p,
+        &total,
+        prog.right(),
+        prog.y() + 30.0 * v,
+        12.0,
+        bar_muted,
+    );
 
     // Right cluster: subtitles, volume, output honesty
-    let rx = w - 300.0;
+    let rx = w - 300.0 * v;
     let sub_label = match &current {
         Some(t) if !t.subtitles.is_empty() => app.player.subtitles.label(&t.subtitles),
         _ => "Subtitles: none for this track".to_string(),
@@ -2453,7 +2666,7 @@ fn draw_nowbar(
         text,
         "CC",
         rx,
-        h - NOW_H + 22.0,
+        h - now_h() + 22.0 * v,
         if dark || glass {
             Color::WHITE.with_alpha(38)
         } else {
@@ -2464,14 +2677,20 @@ fn draw_nowbar(
     text.draw_fit(
         p,
         &sub_label,
-        rx + 44.0,
-        h - NOW_H + 37.0,
+        rx + pill_w(text, "CC") + 10.0 * v,
+        h - now_h() + 37.0 * v,
         12.5,
-        230.0,
+        300.0 * v - pill_w(text, "CC") - 30.0 * v,
         bar_muted,
     );
-    icon_volume(p, rx + 14.0, h - NOW_H + 66.0, 13.0, bar_muted);
-    let vol = Rect::new(rx + 40.0, h - NOW_H + 63.0, 120.0, 5.0);
+    icon_volume(
+        p,
+        rx + 14.0 * v,
+        h - now_h() + 66.0 * v,
+        13.0 * v,
+        bar_muted,
+    );
+    let vol = Rect::new(rx + 40.0 * v, h - now_h() + 63.0 * v, 120.0 * v, 5.0 * v);
     p.rounded_rect(vol, 2.5, bar_muted.with_alpha(90));
     let level = if app.player.muted {
         0.0
@@ -2479,15 +2698,15 @@ fn draw_nowbar(
         app.player.volume
     };
     p.rounded_rect(
-        Rect::new(vol.x(), vol.y(), (vol.width() * level).max(0.0), 5.0),
+        Rect::new(vol.x(), vol.y(), (vol.width() * level).max(0.0), 5.0 * v),
         2.5,
         CRAB,
     );
     text.draw(
         p,
         if app.player.muted { "Muted" } else { "Volume" },
-        rx + 172.0,
-        h - NOW_H + 70.0,
+        rx + 172.0 * v,
+        h - now_h() + 70.0 * v,
         12.0,
         bar_muted,
     );
@@ -2495,9 +2714,9 @@ fn draw_nowbar(
         p,
         &app.player.output.label(),
         rx,
-        h - NOW_H + 98.0,
+        h - now_h() + 98.0 * v,
         11.5,
-        280.0,
+        280.0 * v,
         bar_muted,
     );
 }
@@ -2552,25 +2771,26 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     // Transport
+    let v = layout_s();
     let cx = transport_cx(w);
-    let cy = h - NOW_H + 40.0;
+    let cy = h - now_h() + 40.0 * v;
     let near = |tx: f32, ty: f32, r: f32| (x - tx).abs() < r && (y - ty).abs() < r;
     if play_rect(w, h).contains(pt) {
         app.player.toggle(&app.library, &mut app.recent, now_secs());
         return;
     }
-    if near(cx - 72.0, cy, 24.0) {
+    if near(cx - 72.0 * v, cy, 24.0 * v) {
         app.player
             .previous(&app.library, &mut app.recent, now_secs());
         app.selected = app.player.current_id();
         return;
     }
-    if near(cx + 72.0, cy, 24.0) {
+    if near(cx + 72.0 * v, cy, 24.0 * v) {
         app.player.next(&app.library, &mut app.recent, now_secs());
         app.selected = app.player.current_id();
         return;
     }
-    if near(cx - 128.0, cy, 24.0) {
+    if near(cx - 128.0 * v, cy, 24.0 * v) {
         let on = !app.player.shuffle;
         app.player.set_shuffle(on);
         app.mark_state_dirty();
@@ -2581,7 +2801,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         };
         return;
     }
-    if near(cx + 128.0, cy, 24.0) {
+    if near(cx + 128.0 * v, cy, 24.0 * v) {
         app.player.repeat = app.player.repeat.cycle();
         app.status = app.player.repeat.label().into();
         app.mark_state_dirty();
@@ -2601,14 +2821,19 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     // Volume bar + mute toggle on the speaker icon.
-    let vol = Rect::new(w - 300.0 + 40.0, h - NOW_H + 54.0, 120.0, 24.0);
+    let vol = Rect::new(
+        w - 300.0 * v + 40.0 * v,
+        h - now_h() + 54.0 * v,
+        120.0 * v,
+        24.0 * v,
+    );
     if vol.contains(pt) {
         app.player
             .set_volume(((x - vol.x()) / vol.width()).clamp(0.0, 1.0));
         app.mark_state_dirty();
         return;
     }
-    if Rect::new(w - 300.0, h - NOW_H + 52.0, 36.0, 28.0).contains(pt) {
+    if Rect::new(w - 300.0 * v, h - now_h() + 52.0 * v, 36.0 * v, 28.0 * v).contains(pt) {
         app.player.toggle_mute();
         app.status = if app.player.muted {
             "Muted".into()
@@ -2619,7 +2844,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     // CC pill cycles subtitle tracks for the current item.
-    if Rect::new(w - 300.0, h - NOW_H + 18.0, 150.0, 28.0).contains(pt) {
+    if Rect::new(w - 300.0 * v, h - now_h() + 18.0 * v, 150.0 * v, 28.0 * v).contains(pt) {
         let count = app
             .player
             .current(&app.library)
@@ -2648,9 +2873,10 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
-        let list_top = main.y() + 78.0 + 2.0 * 86.0 + 14.0;
-        if main.contains(pt) && y >= list_top + 12.0 {
-            let idx = app.scroll + ((y - (list_top + 12.0)) / 34.0) as usize;
+        let list_top = smart_list_top(main);
+        if main.contains(pt) && y >= list_top + 12.0 * layout_s() {
+            let idx =
+                app.scroll + ((y - (list_top + 12.0 * layout_s())) / (34.0 * layout_s())) as usize;
             let visible = app.visible();
             if let Some(track) = visible.get(idx) {
                 let id = track.id;
@@ -3036,6 +3262,62 @@ Left/Right seek 10s, M mute, CC pill cycles subtitles. Real
 folders restore the last session paused - never autoplay.
 ";
 
+/// Screenshot render states (`CRABBY_MEDIA_RENDER_STATE`), the
+/// same tested pattern as Clock/Archive/Backup: drive real
+/// model state for Light/Dark/Glass gallery trios. Unknown
+/// names are inert and return `false`.
+fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
+    match state {
+        // Focused search with a query nothing matches: empty
+        // list with the "No matches - Esc clears" hint.
+        Some("search-no-matches") => {
+            app.view = View::Songs;
+            app.query = "xylophone-zzz".into();
+            app.search_focus = true;
+            app.scroll = 0;
+            app.selected = None;
+            app.status = "No matches - Esc clears the search.".into();
+            true
+        }
+        // Shuffle + repeat-one transport with a full Up-next
+        // queue (SHUFFLE pill, repeat "1" badge).
+        Some("queue-shuffle") => {
+            app.view = View::Library;
+            app.query.clear();
+            app.search_focus = false;
+            app.scroll = 0;
+            app.player.set_shuffle(true);
+            app.player.repeat = RepeatMode::One;
+            app.status = "Shuffle on - repeat one.".into();
+            true
+        }
+        // Recently played view, populated by actually playing
+        // the first few audio tracks through the player.
+        Some("recent") => {
+            app.view = View::Songs;
+            app.query.clear();
+            app.search_focus = false;
+            let ids: Vec<u64> = app
+                .library
+                .tracks()
+                .iter()
+                .filter(|t| t.kind == MediaKind::Audio)
+                .take(4)
+                .map(|t| t.id)
+                .collect();
+            for id in ids {
+                app.play_track(id);
+            }
+            app.view = View::Recent;
+            app.scroll = 0;
+            app.selected = app.player.current_id();
+            app.status = "Recently played.".into();
+            true
+        }
+        _ => false,
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -3114,6 +3396,10 @@ fn main() {
         }
     }
     let mut app = App::new(view, kind, &folders, state_path);
+    apply_render_state(
+        &mut app,
+        std::env::var("CRABBY_MEDIA_RENDER_STATE").ok().as_deref(),
+    );
     let text = Text::load();
 
     if let Ok(path) = std::env::var("CRABBY_MEDIA_RENDER") {
@@ -3137,9 +3423,12 @@ fn main() {
                 }
             }
         }
-        let (w, h) = (1280u32, 800u32);
+        // Display-scale QA (issue #11): logical window stays
+        // 1280x800; framebuffer + painter scale grow with
+        // CRABBY_UI_SCALE (125% -> 1600x1000, 150% -> 1920x1200).
+        let (w, h, scale) = render_dimensions(crabby_suite_ui::current_density().ui_scale_pct);
         let mut fb = Framebuffer::new(w, h);
-        draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
+        draw(&app, &text, &mut fb, 1280.0, 800.0, scale);
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
@@ -3293,4 +3582,65 @@ fn main() {
         window.present(fb.pixels(), pw, ph);
     }
     app.save_state_now();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        App::new(View::Library, ThemeKind::Light, &[], None)
+    }
+
+    #[test]
+    fn render_dimensions_scale_framebuffer_not_logical_window() {
+        // 100% is the historical headless size.
+        assert_eq!(render_dimensions(100), (1280, 800, 1.0));
+        // Issue #11 display-scale QA sizes: same 1280x800
+        // logical window, larger physical framebuffer.
+        assert_eq!(render_dimensions(125), (1600, 1000, 1.25));
+        assert_eq!(render_dimensions(150), (1920, 1200, 1.5));
+        // Aspect ratio is preserved at every scale.
+        for pct in [75u16, 100, 125, 150, 200] {
+            let (w, h, scale) = render_dimensions(pct);
+            assert_eq!(w * 800, h * 1280, "aspect at {pct}%");
+            assert!((scale - pct as f32 / 100.0).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn render_states_drive_search_queue_recent_and_unknown_is_inert() {
+        // Unknown / absent states change nothing.
+        let mut app = demo_app();
+        let (view, query, shuffle) = (app.view, app.query.clone(), app.player.shuffle);
+        assert!(!apply_render_state(&mut app, Some("no-such-state")));
+        assert!(!apply_render_state(&mut app, None));
+        assert_eq!(app.view, view);
+        assert_eq!(app.query, query);
+        assert_eq!(app.player.shuffle, shuffle);
+
+        // Search with no matches: focused query, empty list.
+        let mut app = demo_app();
+        assert!(apply_render_state(&mut app, Some("search-no-matches")));
+        assert_eq!(app.view, View::Songs);
+        assert!(app.search_focus);
+        assert!(!app.query.is_empty());
+        assert!(app.visible().is_empty());
+
+        // Shuffle + repeat-one with a non-empty Up-next queue.
+        let mut app = demo_app();
+        assert!(apply_render_state(&mut app, Some("queue-shuffle")));
+        assert!(app.player.shuffle);
+        assert_eq!(app.player.repeat, RepeatMode::One);
+        assert!(!app.player.up_next(5).is_empty());
+        assert!(app.player.current_id().is_some());
+
+        // Recently played: playing tracks populates the view.
+        let mut app = demo_app();
+        assert!(apply_render_state(&mut app, Some("recent")));
+        assert_eq!(app.view, View::Recent);
+        assert!(app.recent.ids().len() >= 4);
+        assert_eq!(app.visible().len(), app.recent.ids().len());
+        assert_eq!(app.selected, app.player.current_id());
+    }
 }

@@ -8,13 +8,29 @@
 //! in history where they could be persisted; masking is
 //! preserved by never producing the transformed secret at all.
 //!
-//! Honest limits: JSON pretty-printing is a structural
-//! re-indent that validates brackets/strings, not a full JSON
-//! parser (numbers/keywords are not validated). HTML stripping
+//! `apply` re-detects sensitivity from the text instead of
+//! trusting the stored flag alone, so a hand-built entry with
+//! the flag cleared still cannot be transformed.
+//!
+//! Honest limits: JSON minify validates with a strict
+//! recursive-descent parser (depth-capped) and copies string,
+//! number, and literal tokens verbatim; pretty-printing runs
+//! the same validation, then structurally re-indents. Hex
+//! decode accepts only an unseparated even-length hex string
+//! (outer whitespace trimmed); embedded whitespace, `0x`
+//! prefixes, and separators are refused as ambiguous. HTML stripping
 //! removes tags and decodes the common entities; it is not a
 //! sanitizer and must not be used as one.
 
-use crate::model::Entry;
+use crate::model::{looks_sensitive, Entry};
+use std::collections::HashSet;
+
+/// Input cap for `apply_text` (entries themselves cap at
+/// 256 KiB; this bounds direct library callers).
+pub const MAX_TRANSFORM_INPUT_BYTES: usize = 1024 * 1024;
+/// Output cap: expanding transforms (HTML escape, base64,
+/// quoting) refuse rather than flooding history.
+pub const MAX_TRANSFORM_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transform {
@@ -34,16 +50,30 @@ pub enum Transform {
     ExtractEmails,
     ExtractNumbers,
     JsonPretty,
+    JsonMinify,
     Base64Encode,
     Base64Decode,
+    HexEncode,
+    HexDecode,
     UrlEncode,
     UrlDecode,
     QuoteLines,
     MarkdownLink,
+    PascalCase,
+    ConstantCase,
+    HtmlEscape,
+    HtmlUnescape,
+    Base64UrlEncode,
+    Base64UrlDecode,
+    RemoveBlankLines,
+    TrimLines,
+    JoinLines,
+    NormalizeLineEndings,
+    SortLinesNatural,
 }
 
 impl Transform {
-    pub const ALL: [Transform; 22] = [
+    pub const ALL: [Transform; 36] = [
         Transform::Trim,
         Transform::Uppercase,
         Transform::Lowercase,
@@ -60,12 +90,26 @@ impl Transform {
         Transform::ExtractEmails,
         Transform::ExtractNumbers,
         Transform::JsonPretty,
+        Transform::JsonMinify,
         Transform::Base64Encode,
         Transform::Base64Decode,
+        Transform::HexEncode,
+        Transform::HexDecode,
         Transform::UrlEncode,
         Transform::UrlDecode,
         Transform::QuoteLines,
         Transform::MarkdownLink,
+        Transform::PascalCase,
+        Transform::ConstantCase,
+        Transform::HtmlEscape,
+        Transform::HtmlUnescape,
+        Transform::Base64UrlEncode,
+        Transform::Base64UrlDecode,
+        Transform::RemoveBlankLines,
+        Transform::TrimLines,
+        Transform::JoinLines,
+        Transform::NormalizeLineEndings,
+        Transform::SortLinesNatural,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -85,12 +129,26 @@ impl Transform {
             Transform::ExtractEmails => "Extract emails",
             Transform::ExtractNumbers => "Extract numbers",
             Transform::JsonPretty => "Pretty-print JSON",
+            Transform::JsonMinify => "Minify JSON",
             Transform::Base64Encode => "Base64 encode",
             Transform::Base64Decode => "Base64 decode",
+            Transform::HexEncode => "Hex encode",
+            Transform::HexDecode => "Hex decode",
             Transform::UrlEncode => "URL encode",
             Transform::UrlDecode => "URL decode",
             Transform::QuoteLines => "Quote lines",
             Transform::MarkdownLink => "Markdown link",
+            Transform::PascalCase => "PascalCase",
+            Transform::ConstantCase => "CONSTANT_CASE",
+            Transform::HtmlEscape => "HTML escape",
+            Transform::HtmlUnescape => "HTML unescape",
+            Transform::Base64UrlEncode => "Base64url encode",
+            Transform::Base64UrlDecode => "Base64url decode",
+            Transform::RemoveBlankLines => "Remove blank lines",
+            Transform::TrimLines => "Trim each line",
+            Transform::JoinLines => "Join lines",
+            Transform::NormalizeLineEndings => "Normalize line endings (LF)",
+            Transform::SortLinesNatural => "Sort lines (natural)",
         }
     }
 }
@@ -98,13 +156,19 @@ impl Transform {
 /// Apply to an entry, refusing sensitive entries (see module
 /// docs). Errors name the problem; nothing is mutated.
 pub fn apply(entry: &Entry, transform: Transform) -> Result<String, String> {
-    if entry.sensitive {
+    if entry.sensitive || looks_sensitive(&entry.text) {
         return Err("sensitive entries cannot be transformed".into());
     }
     apply_text(&entry.text, transform)
 }
 
 pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
+    if text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds {} KiB transform cap",
+            MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
     let out = match transform {
         Transform::Trim => text.trim().to_string(),
         Transform::Uppercase => text.to_uppercase(),
@@ -136,13 +200,14 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
             lines.join("\n")
         }
         Transform::DedupeLines => {
-            let mut seen: Vec<&str> = Vec::new();
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut kept: Vec<&str> = Vec::new();
             for line in text.lines() {
-                if !seen.contains(&line) {
-                    seen.push(line);
+                if seen.insert(line) {
+                    kept.push(line);
                 }
             }
-            seen.join("\n")
+            kept.join("\n")
         }
         Transform::ReverseLines => text.lines().rev().collect::<Vec<_>>().join("\n"),
         Transform::StripHtml => strip_html(text),
@@ -150,27 +215,77 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
         Transform::ExtractEmails => extract(text, is_email_token).join("\n"),
         Transform::ExtractNumbers => extract_numbers(text).join("\n"),
         Transform::JsonPretty => json_pretty(text)?,
+        Transform::JsonMinify => json_minify(text)?,
         Transform::Base64Encode => base64_encode(text.as_bytes()),
-        Transform::Base64Decode => {
-            let bytes = base64_decode(text.trim())?;
-            String::from_utf8(bytes).map_err(|_| "decoded bytes are not UTF-8 text".to_string())?
-        }
+        Transform::Base64Decode => ensure_text(base64_decode(text.trim())?)?,
+        Transform::HexEncode => hex_encode(text.as_bytes()),
+        Transform::HexDecode => ensure_text(hex_decode(text)?)?,
         Transform::UrlEncode => url_encode(text),
         Transform::UrlDecode => url_decode(text)?,
         Transform::QuoteLines => text
             .lines()
-            .map(|l| format!("\"{}\"", l.replace('"', "\\\"")))
+            .map(|l| format!("\"{}\"", l.replace('\\', "\\\\").replace('"', "\\\"")))
             .collect::<Vec<_>>()
             .join("\n"),
         Transform::MarkdownLink => {
             let t = text.trim();
             if is_url_token(t) {
-                format!("[{t}]({t})")
+                let label = t.replace('[', "\\[").replace(']', "\\]");
+                let dest = t.replace('(', "%28").replace(')', "%29");
+                format!("[{label}]({dest})")
             } else {
                 return Err("entry is not a single URL".into());
             }
         }
+        Transform::PascalCase => words(text)
+            .iter()
+            .map(|w| {
+                let lower = w.to_lowercase();
+                let mut chars = lower.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect(),
+        Transform::ConstantCase => words(text).join("_").to_uppercase(),
+        Transform::HtmlEscape => html_escape(text),
+        Transform::HtmlUnescape => decode_entities(text, true)?,
+        Transform::Base64UrlEncode => base64_encode(text.as_bytes())
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_string(),
+        Transform::Base64UrlDecode => ensure_text(base64url_decode(text.trim())?)?,
+        Transform::RemoveBlankLines => text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Transform::TrimLines => text
+            .lines()
+            .map(|l| l.trim())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Transform::JoinLines => text
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        Transform::NormalizeLineEndings => text.replace("\r\n", "\n").replace('\r', "\n"),
+        Transform::SortLinesNatural => {
+            let mut lines: Vec<&str> = text.lines().collect();
+            lines.sort_by(|a, b| natural_cmp(a, b));
+            lines.join("\n")
+        }
     };
+    if out.len() > MAX_TRANSFORM_OUTPUT_BYTES {
+        return Err(format!(
+            "result exceeds {} MiB transform cap",
+            MAX_TRANSFORM_OUTPUT_BYTES / (1024 * 1024)
+        ));
+    }
     if out.is_empty() && !text.trim().is_empty() {
         return Err(format!("{} found nothing to keep", transform.label()));
     }
@@ -178,22 +293,29 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
 }
 
 /// Split into alphanumeric words, also breaking camelCase humps.
+
 fn words(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut current = String::new();
-    let mut prev_lower = false;
-    for c in text.chars() {
+    for (i, &c) in chars.iter().enumerate() {
         if c.is_alphanumeric() {
-            if prev_lower && c.is_uppercase() && !current.is_empty() {
+            let prev = current.chars().last();
+            // camelCase hump, and acronym boundary: "XMLHttp"
+            // splits as XML + Http.
+            let boundary = match prev {
+                Some(p) if (p.is_lowercase() || p.is_ascii_digit()) && c.is_uppercase() => true,
+                Some(p) if p.is_uppercase() && c.is_uppercase() => {
+                    chars.get(i + 1).map(|n| n.is_lowercase()).unwrap_or(false)
+                }
+                _ => false,
+            };
+            if boundary && !current.is_empty() {
                 out.push(std::mem::take(&mut current));
             }
-            prev_lower = c.is_lowercase() || c.is_ascii_digit();
             current.push(c);
-        } else {
-            prev_lower = false;
-            if !current.is_empty() {
-                out.push(std::mem::take(&mut current));
-            }
+        } else if !current.is_empty() {
+            out.push(std::mem::take(&mut current));
         }
     }
     if !current.is_empty() {
@@ -203,30 +325,54 @@ fn words(text: &str) -> Vec<String> {
 }
 
 fn title_case(text: &str) -> String {
-    text.split_inclusive(char::is_whitespace)
-        .map(|chunk| {
-            let mut chars = chunk.chars();
-            match chars.next() {
-                Some(first) => {
-                    first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
-                }
-                None => String::new(),
+    let mut out = String::with_capacity(text.len());
+    let mut word_start = true;
+    let mut prev_alpha = false;
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            if word_start {
+                out.extend(c.to_uppercase());
+            } else {
+                out.extend(c.to_lowercase());
             }
-        })
-        .collect()
+            word_start = false;
+            prev_alpha = c.is_alphabetic();
+        } else {
+            out.push(c);
+            // Apostrophe inside a word ("don't") does not start
+            // a new word; other punctuation does.
+            word_start = !(c == '\'' && prev_alpha);
+            prev_alpha = false;
+        }
+    }
+    out
 }
 
 fn sentence_case(text: &str) -> String {
     let lower = text.to_lowercase();
+    let chars: Vec<char> = lower.chars().collect();
     let mut out = String::with_capacity(lower.len());
     let mut capitalize = true;
-    for c in lower.chars() {
+    for (i, &c) in chars.iter().enumerate() {
         if capitalize && c.is_alphabetic() {
             out.extend(c.to_uppercase());
             capitalize = false;
         } else {
             out.push(c);
-            if matches!(c, '.' | '!' | '?') {
+            // Sentence end only when followed by whitespace or
+            // end of text, so "3.14 and" and "e.g. this" do
+            // not capitalise the next word.
+            // A dot after a single letter is an abbreviation
+            // or initial ("e.g. this", "J. Smith"), not a
+            // sentence end.
+            let abbrev_dot = c == '.'
+                && i >= 1
+                && chars[i - 1].is_alphabetic()
+                && (i < 2 || !chars[i - 2].is_alphabetic());
+            if matches!(c, '.' | '!' | '?')
+                && !abbrev_dot
+                && chars.get(i + 1).map(|n| n.is_whitespace()).unwrap_or(true)
+            {
                 capitalize = true;
             }
         }
@@ -239,22 +385,245 @@ fn slugify(text: &str) -> String {
 }
 
 fn strip_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_tag = false;
-    for c in text.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
+    let lower = text.to_lowercase();
+    let mut raw = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if lower[i..].starts_with("<!--") {
+                match lower[i + 4..].find("-->") {
+                    Some(end) => {
+                        i += 4 + end + 3;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            // Tag: scan to '>' respecting quoted attributes.
+            let mut j = i + 1;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                match (quote, bytes[j]) {
+                    (Some(q), b) if b == q => quote = None,
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(bytes[j]),
+                    (None, b'>') => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                // Unterminated '<' is literal text.
+                raw.push_str(&text[i..]);
+                break;
+            }
+            let tag = lower[i + 1..j].trim_start().to_string();
+            i = j + 1;
+            // Drop script/style bodies entirely.
+            for name in ["script", "style"] {
+                if tag == name
+                    || tag.starts_with(&format!("{name} "))
+                    || tag.starts_with(&format!("{name}\t"))
+                {
+                    let close = format!("</{name}");
+                    match lower[i..].find(&close) {
+                        Some(end) => {
+                            i += end;
+                            if let Some(gt) = lower[i..].find('>') {
+                                i += gt + 1;
+                            } else {
+                                i = bytes.len();
+                            }
+                        }
+                        None => i = bytes.len(),
+                    }
+                }
+            }
+        } else {
+            let next = text[i..].find('<').map(|n| i + n).unwrap_or(bytes.len());
+            raw.push_str(&text[i..next]);
+            i = next;
         }
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
+    // Single-pass entity decode: "&amp;lt;" stays "&lt;",
+    // it must not double-decode to "<".
+    decode_entities(&raw, false).unwrap_or(raw)
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn named_entity(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{00a0}",
+        "copy" => "\u{00a9}",
+        "reg" => "\u{00ae}",
+        "trade" => "\u{2122}",
+        "hellip" => "\u{2026}",
+        "mdash" => "\u{2014}",
+        "ndash" => "\u{2013}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "ldquo" => "\u{201c}",
+        "rdquo" => "\u{201d}",
+        "laquo" => "\u{00ab}",
+        "raquo" => "\u{00bb}",
+        "deg" => "\u{00b0}",
+        "plusmn" => "\u{00b1}",
+        "times" => "\u{00d7}",
+        "divide" => "\u{00f7}",
+        "euro" => "\u{20ac}",
+        "pound" => "\u{00a3}",
+        "yen" => "\u{00a5}",
+        "cent" => "\u{00a2}",
+        "sect" => "\u{00a7}",
+        "para" => "\u{00b6}",
+        "middot" => "\u{00b7}",
+        "bull" => "\u{2022}",
+        "dagger" => "\u{2020}",
+        "permil" => "\u{2030}",
+        "prime" => "\u{2032}",
+        "Prime" => "\u{2033}",
+        "minus" => "\u{2212}",
+        "infin" => "\u{221e}",
+        "ne" => "\u{2260}",
+        "le" => "\u{2264}",
+        "ge" => "\u{2265}",
+        "alpha" => "\u{03b1}",
+        "beta" => "\u{03b2}",
+        "pi" => "\u{03c0}",
+        "Omega" => "\u{03a9}",
+        "check" => "\u{2713}",
+        "cross" => "\u{2717}",
+        "star" => "\u{2605}",
+        "heart" => "\u{2665}",
+        _ => return None,
+    })
+}
+
+/// Decode HTML entities in one pass. Numeric references
+/// (decimal/hex) must name a valid non-control scalar;
+/// in strict mode a malformed numeric reference is an
+/// error, otherwise (and for unknown names) the source
+/// text is left literal. A semicolon is required.
+fn decode_entities(text: &str, strict: bool) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let Some(semi) = tail.find(';') else {
+            out.push_str(tail);
+            return Ok(out);
+        };
+        let body = &tail[1..semi];
+        if body.is_empty()
+            || body.len() > 10
+            || !body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
+        {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        }
+        if let Some(num) = body.strip_prefix('#') {
+            let parsed = if let Some(hex) = num.strip_prefix(['x', 'X']) {
+                u32::from_str_radix(hex, 16)
+            } else {
+                num.parse::<u32>()
+            };
+            let decoded = parsed
+                .ok()
+                .and_then(char::from_u32)
+                .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'));
+            match decoded {
+                Some(c) => out.push(c),
+                None if strict => {
+                    return Err(format!("invalid numeric character reference &{body};"))
+                }
+                None => out.push_str(&tail[..=semi]),
+            }
+        } else if let Some(named) = named_entity(body) {
+            out.push_str(named);
+        } else {
+            // Unknown name: leave literal, never guess.
+            out.push_str(&tail[..=semi]);
+        }
+        rest = &tail[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Natural ordering: digit runs compare numerically
+/// ("file2" < "file10"), other text case-insensitively.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let (mut x, mut y) = (i, j);
+            while x < a.len() && a[x].is_ascii_digit() {
+                x += 1;
+            }
+            while y < b.len() && b[y].is_ascii_digit() {
+                y += 1;
+            }
+            let na = &a[i..x];
+            let nb = &b[j..y];
+            let ta = na.iter().take_while(|d| **d == b'0').count();
+            let tb = nb.iter().take_while(|d| **d == b'0').count();
+            let (sa, sb) = (&na[ta..], &nb[tb..]);
+            let ord = sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i = x;
+            j = y;
+        } else {
+            // Compare one char each, case-folded. Byte-wise
+            // fallback keeps ordering total on UTF-8.
+            let ca = std::str::from_utf8(&a[i..])
+                .ok()
+                .and_then(|s| s.chars().next());
+            let cb = std::str::from_utf8(&b[j..])
+                .ok()
+                .and_then(|s| s.chars().next());
+            match (ca, cb) {
+                (Some(ca), Some(cb)) => {
+                    let ord = ca
+                        .to_lowercase()
+                        .collect::<String>()
+                        .cmp(&cb.to_lowercase().collect::<String>());
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                    i += ca.len_utf8();
+                    j += cb.len_utf8();
+                }
+                _ => return a[i].cmp(&b[j]),
+            }
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
 }
 
 fn tokens(text: &str) -> Vec<&str> {
@@ -294,26 +663,69 @@ fn extract(text: &str, keep: fn(&str) -> bool) -> Vec<String> {
 }
 
 fn extract_numbers(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
-    let mut current = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_ascii_digit()
-            || (c == '.' && current.chars().any(|d| d.is_ascii_digit()))
-            || (c == '-'
-                && current.is_empty()
-                && chars.peek().map(|n| n.is_ascii_digit()).unwrap_or(false))
-        {
-            current.push(c);
-        } else {
-            if current.chars().any(|d| d.is_ascii_digit()) {
-                out.push(current.trim_end_matches('.').to_string());
-            }
-            current.clear();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let start = i;
+        let negative = chars[i] == '-'
+            && i + 1 < chars.len()
+            && (chars[i + 1].is_ascii_digit()
+                || (chars[i + 1] == '.'
+                    && chars
+                        .get(i + 2)
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)))
+            && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '.'));
+        if negative {
+            i += 1;
         }
-    }
-    if current.chars().any(|d| d.is_ascii_digit()) {
-        out.push(current.trim_end_matches('.').to_string());
+        let int_start = i;
+        while i < chars.len()
+            && (chars[i].is_ascii_digit()
+                || (chars[i] == ','
+                    && chars
+                        .get(i + 1)
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)
+                    && i > int_start))
+        {
+            i += 1;
+        }
+        let has_int = i > int_start;
+        let mut has_frac = false;
+        if i < chars.len()
+            && chars[i] == '.'
+            && chars
+                .get(i + 1)
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+        {
+            has_frac = true;
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if !has_int && !has_frac {
+            i = start + 1;
+            continue;
+        }
+        // Exponent, only when well-formed ("1e5", "2.5e-3");
+        // a bare "1e" keeps just "1".
+        if i < chars.len() && matches!(chars[i], 'e' | 'E') {
+            let mut j = i + 1;
+            if j < chars.len() && matches!(chars[j], '+' | '-') {
+                j += 1;
+            }
+            if j < chars.len() && chars[j].is_ascii_digit() {
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                i = j;
+            }
+        }
+        out.push(chars[start..i].iter().collect());
     }
     out
 }
@@ -322,6 +734,9 @@ fn extract_numbers(text: &str) -> Vec<String> {
 /// balance and string termination; rejects trailing content
 /// after the top-level value. Not a full parser (see docs).
 pub fn json_pretty(text: &str) -> Result<String, String> {
+    // Strict validation first (numbers, keywords, bracket
+    // matching); the re-indent below is purely structural.
+    json_minify(text)?;
     let t = text.trim();
     if t.is_empty() {
         return Err("empty input".into());
@@ -402,6 +817,276 @@ pub fn json_pretty(text: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Maximum JSON nesting depth accepted by `json_minify`;
+/// deeper input is refused instead of recursing unboundedly.
+const JSON_MAX_DEPTH: usize = 128;
+
+/// Validate JSON strictly and return it minified: whitespace
+/// outside strings is removed, while string contents (including
+/// escapes), number spellings, and literals are copied verbatim.
+/// Invalid input is refused with the reason; nothing is
+/// partially emitted. Duplicate object keys are preserved.
+pub fn json_minify(text: &str) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut out = String::with_capacity(text.len());
+    json_skip_ws(bytes, &mut pos);
+    if pos >= bytes.len() {
+        return Err("empty input".into());
+    }
+    json_value(bytes, &mut pos, 0, &mut out)?;
+    json_skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err("trailing content after JSON value".into());
+    }
+    Ok(out)
+}
+
+fn json_skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+        *pos += 1;
+    }
+}
+
+fn json_peek(bytes: &[u8], pos: usize) -> Result<u8, String> {
+    bytes
+        .get(pos)
+        .copied()
+        .ok_or_else(|| "unexpected end of JSON input".to_string())
+}
+
+fn json_value(bytes: &[u8], pos: &mut usize, depth: usize, out: &mut String) -> Result<(), String> {
+    if depth > JSON_MAX_DEPTH {
+        return Err(format!("JSON nested deeper than {JSON_MAX_DEPTH} levels"));
+    }
+    match json_peek(bytes, *pos)? {
+        b'{' => {
+            *pos += 1;
+            out.push('{');
+            json_skip_ws(bytes, pos);
+            if json_peek(bytes, *pos)? == b'}' {
+                *pos += 1;
+                out.push('}');
+                return Ok(());
+            }
+            loop {
+                json_skip_ws(bytes, pos);
+                if json_peek(bytes, *pos)? != b'"' {
+                    return Err("object key must be a string".into());
+                }
+                json_string(bytes, pos, out)?;
+                json_skip_ws(bytes, pos);
+                if json_peek(bytes, *pos)? != b':' {
+                    return Err("expected ':' after object key".into());
+                }
+                *pos += 1;
+                out.push(':');
+                json_skip_ws(bytes, pos);
+                json_value(bytes, pos, depth + 1, out)?;
+                json_skip_ws(bytes, pos);
+                match json_peek(bytes, *pos)? {
+                    b',' => {
+                        *pos += 1;
+                        out.push(',');
+                    }
+                    b'}' => {
+                        *pos += 1;
+                        out.push('}');
+                        return Ok(());
+                    }
+                    _ => return Err("expected ',' or '}' in object".into()),
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            out.push('[');
+            json_skip_ws(bytes, pos);
+            if json_peek(bytes, *pos)? == b']' {
+                *pos += 1;
+                out.push(']');
+                return Ok(());
+            }
+            loop {
+                json_skip_ws(bytes, pos);
+                json_value(bytes, pos, depth + 1, out)?;
+                json_skip_ws(bytes, pos);
+                match json_peek(bytes, *pos)? {
+                    b',' => {
+                        *pos += 1;
+                        out.push(',');
+                    }
+                    b']' => {
+                        *pos += 1;
+                        out.push(']');
+                        return Ok(());
+                    }
+                    _ => return Err("expected ',' or ']' in array".into()),
+                }
+            }
+        }
+        b'"' => json_string(bytes, pos, out),
+        b't' => json_literal(bytes, pos, "true", out),
+        b'f' => json_literal(bytes, pos, "false", out),
+        b'n' => json_literal(bytes, pos, "null", out),
+        b'-' | b'0'..=b'9' => json_number(bytes, pos, out),
+        other => Err(format!("unexpected character {:?} in JSON", other as char)),
+    }
+}
+
+fn json_literal(
+    bytes: &[u8],
+    pos: &mut usize,
+    literal: &str,
+    out: &mut String,
+) -> Result<(), String> {
+    if bytes[*pos..].starts_with(literal.as_bytes()) {
+        *pos += literal.len();
+        out.push_str(literal);
+        Ok(())
+    } else {
+        Err(format!("invalid JSON literal, expected {literal}"))
+    }
+}
+
+/// Validate a string token and copy it verbatim, escapes and
+/// all, so minifying never changes string contents.
+fn json_string(bytes: &[u8], pos: &mut usize, out: &mut String) -> Result<(), String> {
+    let start = *pos;
+    *pos += 1; // opening quote, checked by caller
+    loop {
+        let b = json_peek(bytes, *pos).map_err(|_| "unterminated string".to_string())?;
+        match b {
+            b'"' => {
+                *pos += 1;
+                // The slice is a substring of a &str cut only at
+                // ASCII quote boundaries, so it is valid UTF-8.
+                out.push_str(std::str::from_utf8(&bytes[start..*pos]).unwrap_or_default());
+                return Ok(());
+            }
+            b'\\' => {
+                *pos += 1;
+                match json_peek(bytes, *pos).map_err(|_| "unterminated string".to_string())? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => *pos += 1,
+                    b'u' => {
+                        *pos += 1;
+                        let unit = json_hex4(bytes, pos)?;
+                        if (0xD800..0xDC00).contains(&unit) {
+                            // High surrogate must pair with a low one.
+                            if bytes.get(*pos) == Some(&b'\\') && bytes.get(*pos + 1) == Some(&b'u')
+                            {
+                                *pos += 2;
+                                let low = json_hex4(bytes, pos)?;
+                                if !(0xDC00..0xE000).contains(&low) {
+                                    return Err("unpaired surrogate in \\u escape".into());
+                                }
+                            } else {
+                                return Err("unpaired surrogate in \\u escape".into());
+                            }
+                        } else if (0xDC00..0xE000).contains(&unit) {
+                            return Err("unpaired surrogate in \\u escape".into());
+                        }
+                    }
+                    _ => return Err("invalid escape in string".into()),
+                }
+            }
+            0x00..=0x1F => return Err("unescaped control character in string".into()),
+            _ => *pos += 1,
+        }
+    }
+}
+
+fn json_hex4(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let mut value = 0u32;
+    for _ in 0..4 {
+        let b = json_peek(bytes, *pos).map_err(|_| "truncated \\u escape".to_string())?;
+        let digit = (b as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex digit in \\u escape".to_string())?;
+        value = value * 16 + digit;
+        *pos += 1;
+    }
+    Ok(value)
+}
+
+fn json_number(bytes: &[u8], pos: &mut usize, out: &mut String) -> Result<(), String> {
+    let start = *pos;
+    if json_peek(bytes, *pos)? == b'-' {
+        *pos += 1;
+    }
+    match json_peek(bytes, *pos)? {
+        b'0' => *pos += 1,
+        b'1'..=b'9' => {
+            while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+                *pos += 1;
+            }
+        }
+        _ => return Err("invalid JSON number".into()),
+    }
+    if bytes.get(*pos) == Some(&b'.') {
+        *pos += 1;
+        if !matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            return Err("invalid JSON number: fraction needs a digit".into());
+        }
+        while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            *pos += 1;
+        }
+    }
+    if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
+        *pos += 1;
+        if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
+            *pos += 1;
+        }
+        if !matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            return Err("invalid JSON number: exponent needs a digit".into());
+        }
+        while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+            *pos += 1;
+        }
+    }
+    out.push_str(std::str::from_utf8(&bytes[start..*pos]).unwrap_or_default());
+    Ok(())
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+pub fn hex_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() * 2);
+    for b in data {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Decode an unseparated hex string. Outer whitespace is
+/// trimmed; embedded whitespace, separators, and `0x` prefixes
+/// are refused as ambiguous rather than guessed at.
+pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("empty hex input".into());
+    }
+    if t.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("hex input contains whitespace; remove separators first".into());
+    }
+    if t.len() % 2 != 0 {
+        return Err("hex length must be even".into());
+    }
+    let bytes = t.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex character {:?}", pair[0] as char))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex character {:?}", pair[1] as char))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(data: &[u8]) -> String {
@@ -429,40 +1114,103 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+/// Decoded bytes must be usable clipboard text: UTF-8 and
+/// free of control characters other than tab/newline/CR,
+/// so a decode cannot smuggle NULs or escape sequences
+/// into history.
+fn ensure_text(bytes: Vec<u8>) -> Result<String, String> {
+    let text =
+        String::from_utf8(bytes).map_err(|_| "decoded bytes are not UTF-8 text".to_string())?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return Err("decoded text contains control characters".into());
+    }
+    Ok(text)
+}
+
+fn b64_val(b: u8, url_safe: bool) -> Result<u32, String> {
+    match b {
+        b'A'..=b'Z' => Ok((b - b'A') as u32),
+        b'a'..=b'z' => Ok((b - b'a' + 26) as u32),
+        b'0'..=b'9' => Ok((b - b'0' + 52) as u32),
+        b'+' if !url_safe => Ok(62),
+        b'/' if !url_safe => Ok(63),
+        b'-' if url_safe => Ok(62),
+        b'_' if url_safe => Ok(63),
+        _ => Err(format!("invalid base64 character {:?}", b as char)),
+    }
+}
+
+/// Strict decode: padding only as a 1-2 char suffix of the
+/// final group, and the unused pad bits must be zero
+/// (canonical encoding), so "Zg=a", "=Zg=" and "Zh==" are
+/// refused instead of silently reinterpreted.
+fn base64_decode_inner(text: &str, url_safe: bool) -> Result<Vec<u8>, String> {
     let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.len() % 4 != 0 {
+    let pad = clean.iter().rev().take_while(|b| **b == b'=').count();
+    if pad > 2 {
+        return Err("too much base64 padding".into());
+    }
+    if clean[..clean.len() - pad].contains(&b'=') {
+        return Err("base64 padding only allowed at the end".into());
+    }
+    if url_safe && pad == 0 {
+        // Unpadded base64url: a lone trailing char (length
+        // % 4 == 1) cannot encode a whole byte.
+        if clean.len() % 4 == 1 {
+            return Err("invalid base64url length".into());
+        }
+    } else if clean.len() % 4 != 0 {
         return Err("base64 length must be a multiple of 4".into());
     }
-    let val = |b: u8| -> Result<u32, String> {
-        match b {
-            b'A'..=b'Z' => Ok((b - b'A') as u32),
-            b'a'..=b'z' => Ok((b - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((b - b'0' + 52) as u32),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err(format!("invalid base64 character {:?}", b as char)),
-        }
-    };
-    let mut out = Vec::new();
-    for chunk in clean.chunks(4) {
-        let pad = chunk.iter().filter(|b| **b == b'=').count();
-        if pad > 2 {
-            return Err("too much base64 padding".into());
-        }
-        let mut n = 0u32;
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3 + 3);
+    let mut chunks = clean.chunks(4).peekable();
+    while let Some(chunk) = chunks.next() {
+        let last = chunks.peek().is_none();
+        let chunk_pad = if last { pad } else { 0 };
+        let mut vals = [0u32; 4];
         for (i, b) in chunk.iter().enumerate() {
-            n |= if *b == b'=' { 0 } else { val(*b)? } << (18 - 6 * i);
+            if *b != b'=' {
+                vals[i] = b64_val(*b, url_safe)?;
+            }
         }
+        if chunk_pad == 2 && vals[1] & 0x0f != 0 {
+            return Err("non-canonical base64 pad bits".into());
+        }
+        if chunk_pad == 1 && vals[2] & 0x03 != 0 {
+            return Err("non-canonical base64 pad bits".into());
+        }
+        // Unpadded final group of 2-3 chars (base64url):
+        // the missing chars act as padding, pad bits in
+        // the last present char must still be zero.
+        if url_safe && pad == 0 && last && chunk.len() < 4 {
+            if chunk.len() == 2 && vals[1] & 0x0f != 0 {
+                return Err("non-canonical base64 pad bits".into());
+            }
+            if chunk.len() == 3 && vals[2] & 0x03 != 0 {
+                return Err("non-canonical base64 pad bits".into());
+            }
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
         out.push((n >> 16) as u8);
-        if pad < 2 {
+        if chunk.len() > 2 && chunk_pad < 2 {
             out.push((n >> 8) as u8);
         }
-        if pad < 1 {
+        if chunk.len() > 3 && chunk_pad < 1 {
             out.push(n as u8);
         }
     }
     Ok(out)
+}
+
+pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    base64_decode_inner(text, false)
+}
+
+pub fn base64url_decode(text: &str) -> Result<Vec<u8>, String> {
+    base64_decode_inner(text, true)
 }
 
 fn url_encode(text: &str) -> String {
@@ -505,7 +1253,7 @@ fn url_decode(text: &str) -> Result<String, String> {
             }
         }
     }
-    String::from_utf8(out).map_err(|_| "decoded bytes are not UTF-8 text".to_string())
+    ensure_text(out)
 }
 
 #[cfg(test)]
@@ -592,6 +1340,239 @@ mod tests {
         assert!(json_pretty("{").is_err());
         assert!(json_pretty(r#"{"a":"x}"#).is_err());
         assert!(json_pretty("{} extra").is_err());
+    }
+
+    #[test]
+    fn hex_roundtrip_and_refusals() {
+        assert_eq!(hex_encode(b"foo"), "666f6f");
+        assert_eq!(hex_encode(b""), "");
+        assert_eq!(
+            apply_text("héllo", Transform::HexEncode).unwrap(),
+            "68c3a96c6c6f"
+        );
+        assert_eq!(hex_decode("666F6f").unwrap(), b"foo");
+        assert_eq!(
+            apply_text(" 68656c6c6f\n", Transform::HexDecode).unwrap(),
+            "hello"
+        );
+        // Odd length, non-hex, embedded whitespace/separators,
+        // 0x prefix, and empty input are refused, never guessed.
+        for bad in [
+            "666", "66zz", "66 6f", "66\n6f", "66:6f", "0x666f", "", "  ",
+        ] {
+            assert!(hex_decode(bad).is_err(), "{bad:?} must be refused");
+        }
+        // Valid hex that is not UTF-8 text is refused as text.
+        assert!(apply_text("fffe", Transform::HexDecode).is_err());
+    }
+
+    #[test]
+    fn json_minify_preserves_tokens_and_refuses_invalid() {
+        assert_eq!(
+            json_minify(r#"{ "a" : [ 1 , 2.50e+3 , true , null ] , "b" : { } }"#).unwrap(),
+            r#"{"a":[1,2.50e+3,true,null],"b":{}}"#
+        );
+        // String contents are copied exactly: spaces, escapes,
+        // and \u sequences survive untouched.
+        assert_eq!(
+            json_minify(r#"{ "s" : "a b \"q\" \u0041\n" }"#).unwrap(),
+            r#"{"s":"a b \"q\" \u0041\n"}"#
+        );
+        assert_eq!(json_minify(" [ ] ").unwrap(), "[]");
+        assert_eq!(json_minify("-0.5E-2").unwrap(), "-0.5E-2");
+        assert_eq!(
+            apply_text(r#"{ "a" : 1 }"#, Transform::JsonMinify).unwrap(),
+            r#"{"a":1}"#
+        );
+        for bad in [
+            "",
+            "{",
+            r#"{"a":1,}"#,
+            "{'a':1}",
+            "{a:1}",
+            "[1,]",
+            "01",
+            "+1",
+            ".5",
+            "1.",
+            "1e",
+            "NaN",
+            "tru",
+            "{} extra",
+            "1 2",
+            "{[}]",
+            r#"{"a":"x}"#,
+            r#"{"a":"\x"}"#,
+            r#"{"a":"\ud800"}"#,
+            r#"{"a":"\udc00"}"#,
+            "[1 2]",
+            r#"{"a" 1}"#,
+        ] {
+            assert!(json_minify(bad).is_err(), "{bad:?} must be refused");
+        }
+        // Unescaped control character inside a string.
+        assert!(json_minify("{\"a\":\"x\ty\"}").is_err());
+        // Deep nesting is refused, not a stack overflow.
+        let deep = "[".repeat(JSON_MAX_DEPTH + 10);
+        assert!(json_minify(&deep).is_err());
+        // Pretty-printing shares the strict validation now.
+        assert!(json_pretty("{[}]").is_err());
+        assert!(json_pretty(r#"{"a":01}"#).is_err());
+    }
+
+    #[test]
+    fn new_case_and_line_transforms() {
+        assert_eq!(
+            apply_text("hello brave_world", Transform::PascalCase).unwrap(),
+            "HelloBraveWorld"
+        );
+        assert_eq!(
+            apply_text("maxRetryCount", Transform::ConstantCase).unwrap(),
+            "MAX_RETRY_COUNT"
+        );
+        // Acronym boundary: XMLHttp -> XML + Http.
+        assert_eq!(
+            apply_text("XMLHttpRequest", Transform::SnakeCase).unwrap(),
+            "xml_http_request"
+        );
+        assert_eq!(
+            apply_text("hello-world don't", Transform::TitleCase).unwrap(),
+            "Hello-World Don't"
+        );
+        assert_eq!(
+            apply_text(
+                "pi is 3.14 and e.g. done. next one",
+                Transform::SentenceCase
+            )
+            .unwrap(),
+            "Pi is 3.14 and e.g. done. Next one"
+        );
+        assert_eq!(
+            apply_text("a\n\n  \nb\n", Transform::RemoveBlankLines).unwrap(),
+            "a\nb"
+        );
+        assert_eq!(
+            apply_text("  a  \n b\t", Transform::TrimLines).unwrap(),
+            "a\nb"
+        );
+        assert_eq!(
+            apply_text("one\n  two \n\nthree", Transform::JoinLines).unwrap(),
+            "one two three"
+        );
+        assert_eq!(
+            apply_text("a\r\nb\rc\n", Transform::NormalizeLineEndings).unwrap(),
+            "a\nb\nc\n"
+        );
+        assert_eq!(
+            apply_text("file10\nfile2\nFile1", Transform::SortLinesNatural).unwrap(),
+            "File1\nfile2\nfile10"
+        );
+        assert_eq!(
+            apply_text("say \"hi\" \\ ok", Transform::QuoteLines).unwrap(),
+            "\"say \\\"hi\\\" \\\\ ok\""
+        );
+    }
+
+    #[test]
+    fn html_escape_unescape_and_strip() {
+        let esc = apply_text("<a href=\"x\">&'</a>", Transform::HtmlEscape).unwrap();
+        assert_eq!(esc, "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;");
+        assert_eq!(
+            apply_text(&esc, Transform::HtmlUnescape).unwrap(),
+            "<a href=\"x\">&'</a>"
+        );
+        assert_eq!(
+            apply_text(
+                "caf&#233; &#x263A; &copy; &unknown;",
+                Transform::HtmlUnescape
+            )
+            .unwrap(),
+            "caf\u{e9} \u{263a} \u{a9} &unknown;"
+        );
+        // Single pass: no double decode.
+        assert_eq!(
+            apply_text("&amp;lt;", Transform::HtmlUnescape).unwrap(),
+            "&lt;"
+        );
+        assert!(apply_text("&#0;", Transform::HtmlUnescape).is_err());
+        assert!(apply_text("&#xD800;", Transform::HtmlUnescape).is_err());
+        assert!(apply_text("&#99999999;", Transform::HtmlUnescape).is_err());
+        // Strip: script/style bodies and comments dropped,
+        // quoted '>' in attributes respected, entities once.
+        assert_eq!(
+            apply_text(
+                "<p title=\"a>b\">Hi</p><script>var x = '<b>';</script><!-- gone -->&amp;lt;",
+                Transform::StripHtml
+            )
+            .unwrap(),
+            "Hi&lt;"
+        );
+    }
+
+    #[test]
+    fn base64_strict_and_url_safe() {
+        // Padding placement and pad bits are strict.
+        for bad in ["Zg=a", "=Zg=", "Zh==", "Zm9=", "Z===", "Zm9v===="] {
+            assert!(base64_decode(bad).is_err(), "{bad} must be refused");
+        }
+        assert_eq!(base64_decode("Zg==").unwrap(), b"f");
+        assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");
+        // URL-safe alphabet, unpadded, roundtrip.
+        let enc = apply_text("subjects?d", Transform::Base64UrlEncode).unwrap();
+        assert!(!enc.contains(['+', '/', '=']), "{enc}");
+        assert_eq!(
+            apply_text(&enc, Transform::Base64UrlDecode).unwrap(),
+            "subjects?d"
+        );
+        assert_eq!(base64url_decode("Zg").unwrap(), b"f");
+        assert_eq!(base64url_decode("Zg==").unwrap(), b"f");
+        assert!(base64url_decode("Z").is_err());
+        assert!(base64url_decode("Zh").is_err(), "pad bits");
+        assert!(
+            base64url_decode("Zm9v+").is_err(),
+            "standard alphabet refused"
+        );
+        // Decoded control characters are refused.
+        assert!(apply_text("AAE=", Transform::Base64Decode).is_err());
+        assert!(apply_text("%00abc", Transform::UrlDecode).is_err());
+    }
+
+    #[test]
+    fn extract_numbers_depth() {
+        assert_eq!(
+            apply_text(
+                "paid 1,500.25, rate 2.5e-3, count .5, temp -4, ver 1.2.3 end",
+                Transform::ExtractNumbers
+            )
+            .unwrap(),
+            "1,500.25\n2.5e-3\n.5\n-4\n1.2\n.3"
+        );
+    }
+
+    #[test]
+    fn transform_caps() {
+        let big = "x".repeat(MAX_TRANSFORM_INPUT_BYTES + 1);
+        assert!(apply_text(&big, Transform::Trim).is_err());
+        // HTML escape expansion beyond the output cap refuses.
+        let amps = "&".repeat(MAX_TRANSFORM_INPUT_BYTES);
+        assert!(apply_text(&amps, Transform::HtmlEscape).is_err());
+    }
+
+    #[test]
+    fn unflagged_sensitive_entry_is_refused() {
+        // Hand-built entry with the flag cleared: apply must
+        // re-detect from text, not trust the flag.
+        let mut h = History::new(10);
+        h.add("hello world", Source::Manual, 100);
+        let mut entry = h.entries[0].clone();
+        entry.text = ["ghp", "_1234567890abcdef"].concat();
+        entry.sensitive = false;
+        for t in Transform::ALL {
+            assert!(
+                apply(&entry, t).is_err(),
+                "{t:?} must refuse unflagged secret"
+            );
+        }
     }
 
     #[test]

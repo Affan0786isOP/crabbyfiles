@@ -2273,7 +2273,7 @@ fn xlsx_sheet(
 /// `None` when it uses a function/reference the evaluator
 /// cannot run (the caller then keeps the cached value and
 /// warns). Excel stores newer functions with the `_xlfn.`
-/// future-function prefix; XLOOKUP and MAXIFS/MINIFS are
+/// future-function prefix; XLOOKUP, XMATCH and MAXIFS/MINIFS are
 /// implemented, so their prefix is stripped (also the
 /// `_xlfn._xlws.` dynamic-array spelling). Any other
 /// `_xlfn.` function, or an external
@@ -2316,7 +2316,7 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                 if starts_ci(j, "_xlws.") {
                     j += "_xlws.".len();
                 }
-                let implemented = ["XLOOKUP", "MAXIFS", "MINIFS"]
+                let implemented = ["XLOOKUP", "XMATCH", "MAXIFS", "MINIFS"]
                     .into_iter()
                     .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
                 if let Some(name) = implemented {
@@ -3366,6 +3366,10 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     && ident.eq_ignore_ascii_case("COM.MICROSOFT.MINIFS")
                 {
                     out.push_str("MINIFS");
+                } else if chars.get(i) == Some(&'(')
+                    && ident.eq_ignore_ascii_case("COM.MICROSOFT.XMATCH")
+                {
+                    out.push_str("XMATCH");
                 } else {
                     out.push_str(&ident);
                 }
@@ -4258,6 +4262,11 @@ mod tests {
             normalize_xlsx_formula("_xlfn.MINIFS(B1:B3,A1:A3,\"x\")").as_deref(),
             Some("MINIFS(B1:B3,A1:A3,\"x\")")
         );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.XMATCH(\"pear\",A1:A3,0,-1)").as_deref(),
+            Some("XMATCH(\"pear\",A1:A3,0,-1)")
+        );
+        assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.SORT(A1:A3)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.XLOOKUPX(A1)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.MAXIFSX(A1)"), None);
