@@ -90,7 +90,7 @@ failure learning) — each under `crates/<name>`.
 | Crate | Role |
 |---|---|
 | `crates/crabby-agent-types` | Shared vocabulary: permission levels, action info, plans/confirmation, audit entries, error taxonomy, quotas (zero dependencies) |
-| `crates/crabby-agent` | Semantic action bus: unified registry (391 actions at last count), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
+| `crates/crabby-agent` | Semantic action bus: unified registry (393 actions at last count), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
 | `crates/crabby-agent-host` | GUI approval window + MCP stdio hosting against live suite app state |
 
 Excluded from the workspace (quarantined, own lockfiles):

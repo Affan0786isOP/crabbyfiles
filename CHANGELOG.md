@@ -16,10 +16,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   tokens), the Office facade registered for the first time
   (11 verbs, sensitive reads, confirmation-gated writes),
   `files.redo` exposed, and Backup job management wired
-  behind a host opt-in: 339 to 391 registry actions.
+  behind a host opt-in: 339 to 393 registry actions (union with Task Manager whole-app).
   Calculator/Clock/Paint/Clipboard descriptors are derived
   from facade catalogs so they cannot drift silently again.
 
+### Task Manager whole-app run (2026-12-17)
+- **Task Manager**: Windows Startup-folder backend (user
+  entries toggle via a `Disabled` subfolder, common entries
+  read-only; Run keys/`StartupApproved` not read, `.lnk`
+  targets unresolved, never run on real Windows); agent
+  suspend/resume + priority set/step as separate default-off
+  grants with ancestor refusal and full audit; CSV/JSON
+  snapshot export (GUI + `--export-csv/--export-json`, never
+  overwrites, unavailable I/O is null/empty never 0);
+  sort/tab persistence; process Details panel; en/fr/de/es
+  tab/action labels from the POSIX locale. Gallery +9 PNGs
+  (details/locale-fr/startup-windows trios), processes-tab
+  shots recaptured for the new Details/Export buttons.
 ### Store whole-app run (chief, 2026-12-17)
 - **Store**: local catalog completed to all 19 core suite apps
   plus Shell/Widgets (no stale Planned labels), scrolling
