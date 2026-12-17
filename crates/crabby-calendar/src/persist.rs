@@ -944,6 +944,32 @@ mod tests {
     }
 
     #[test]
+    fn by_hour_rule_survives_store_round_trip() {
+        // The store shares the ICS RRULE text, so BYHOUR/BYMINUTE
+        // times of day persist losslessly.
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#2563EB"));
+        let mut event = Event::new(
+            "checks",
+            "work",
+            "Twice-daily checks",
+            dt(2026, 12, 15, 9, 0),
+            dt(2026, 12, 15, 9, 30),
+        );
+        let mut rule = RecurrenceRule::new(Frequency::Daily);
+        rule.by_hour = vec![9, 17];
+        rule.by_minute = vec![0, 30];
+        rule.by_set_pos = vec![1, -1];
+        event.recurrence = Some(rule);
+        store.add_event(event);
+        let text = serialize_store(&store);
+        assert!(text.contains("BYHOUR=9,17"), "{text}");
+        assert!(text.contains("BYMINUTE=0,30"), "{text}");
+        let back = deserialize_store(&text).unwrap();
+        assert_eq!(back, store);
+    }
+
+    #[test]
     fn reminder_repeat_suffix_and_old_shape() {
         // Plain alarms keep the original v1 record shape; a
         // repeating alarm appends count + interval seconds.
