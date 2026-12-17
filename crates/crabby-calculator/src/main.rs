@@ -3225,7 +3225,8 @@ fn draw_date_stats_tab(
                             format_number((r.slope * 1000.0).round() / 1000.0),
                             if r.intercept < 0.0 { "-" } else { "+" },
                             format_number((r.intercept.abs() * 1000.0).round() / 1000.0),
-                            format_number((r.r * 1000.0).round() / 1000.0)
+                            r.r.map(|v| format_number((v * 1000.0).round() / 1000.0))
+                                .unwrap_or_else(|| "n/a (constant)".into())
                         ),
                         None => "n/a".into(),
                     }
