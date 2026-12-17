@@ -31,8 +31,14 @@
 //! vertical text groups by its transformed baseline only;
 //! `Tm` rotation/scale beyond translation is not modelled
 //! (font size/width come from `Tf`/`Tz` and the CTM scale).
-//! Optional-content (layer) visibility is not evaluated: text
-//! in a hidden layer extracts like visible text. That is
+//! Optional-content (layer) visibility is evaluated when
+//! the caller supplies it ([`extract_runs_with_optional_content`]):
+//! text inside a hidden `/OC … BDC … EMC` sequence (nested
+//! sequences AND together), or inside a Form XObject whose
+//! `/OC` entry is hidden, produces no runs — but still
+//! advances the text position, so following visible text
+//! keeps its true coordinates. The bare entry points have no
+//! layer model and extract everything. That is
 //! enough for the overwhelmingly common single-column and
 //! simple two-column documents; complex magazine layout will
 //! still interleave.
@@ -125,6 +131,13 @@ pub struct ResolvedForm {
     pub content: Vec<u8>,
     pub fonts: HashMap<String, ToUnicode>,
     pub matrix: [f32; 6],
+    /// `/Properties` visibility inside the form (its own
+    /// shadowing the page's, like fonts): resource name ->
+    /// visible. Names absent here are visible.
+    pub properties: HashMap<String, bool>,
+    /// The form dictionary's own `/OC` entry evaluates
+    /// hidden: the whole form is skipped at `Do`.
+    pub hidden: bool,
 }
 
 /// Resolves a `Do` name to a Form XObject. The first argument
@@ -136,6 +149,12 @@ pub struct ResolvedForm {
 /// PS XObject, unknown name, unreadable stream) skips the
 /// `Do` silently.
 pub type FormResolver<'a> = dyn FnMut(Option<u32>, &str) -> Option<ResolvedForm> + 'a;
+
+/// Evaluates an inline marked-content property dictionary
+/// (`/OC << /Type /OCMD … >> BDC`) to a visibility verdict.
+/// The scan layer supplies one backed by the document's
+/// optional-content model; returning true keeps the content.
+pub type PropertyDictResolver<'a> = dyn FnMut(&str) -> bool + 'a;
 
 /// PDF affine matrix `[a b c d e f]`:
 /// `x' = a*x + c*y + e`, `y' = b*x + d*y + f`.
@@ -206,6 +225,9 @@ enum Tok {
     Word(String),
     Open,
     Close,
+    /// Inline dictionary operand (`<< … >>`), kept as latin-1
+    /// text for marked-content property evaluation.
+    Dict(String),
 }
 
 fn tokenize(content: &[u8]) -> Vec<Tok> {
@@ -218,6 +240,11 @@ fn tokenize(content: &[u8]) -> Vec<Tok> {
                 let (bytes, used) = read_literal(content, i + 1);
                 toks.push(Tok::Str(bytes));
                 i += 1 + used;
+            }
+            b'<' if content.get(i + 1) == Some(&b'<') => {
+                let (text, used) = read_balanced_dict(content, i);
+                toks.push(Tok::Dict(text));
+                i += used;
             }
             b'<' if content.get(i + 1) != Some(&b'<') => {
                 let end = content[i..]
@@ -268,6 +295,51 @@ fn tokenize(content: &[u8]) -> Vec<Tok> {
     toks
 }
 
+/// Balanced `<< … >>` at `start` as latin-1 text plus bytes
+/// consumed; literal/hex strings inside are skipped as units
+/// so a `>>` inside a string cannot close the dictionary.
+/// Unterminated input consumes the rest (never spins).
+pub(crate) fn read_balanced_dict(content: &[u8], start: usize) -> (String, usize) {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < content.len() {
+        match content[i] {
+            b'(' => {
+                let (_, used) = read_literal(content, i + 1);
+                i += 1 + used;
+            }
+            b'<' if content.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if content.get(i + 1) == Some(&b'>') => {
+                depth = depth.saturating_sub(1);
+                i += 2;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b'<' => {
+                while i < content.len() && content[i] != b'>' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'%' => {
+                while i < content.len() && content[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    let end = i.min(content.len());
+    (
+        content[start..end].iter().map(|&b| b as char).collect(),
+        end - start,
+    )
+}
+
 /// Extract positioned runs from a content stream. `Do` is
 /// inert here (no object map); use
 /// [`extract_runs_with_forms`] for page extraction.
@@ -287,17 +359,38 @@ pub fn extract_runs_with_forms(
     fonts: &HashMap<String, ToUnicode>,
     resolve: &mut FormResolver<'_>,
 ) -> Vec<TextRun> {
+    extract_runs_with_optional_content(content, fonts, &HashMap::new(), resolve, &mut |_| true)
+}
+
+/// As [`extract_runs_with_forms`], evaluating optional-content
+/// (layer) visibility: `properties` maps the page's
+/// `/Resources /Properties` names to visibility verdicts from
+/// the document's default configuration, and
+/// `resolve_property_dict` evaluates inline property
+/// dictionaries. Text in a hidden `/OC … BDC … EMC` sequence
+/// (or a form whose `/OC` entry is hidden) yields no runs but
+/// still advances the text position. See
+/// [`crate::optional_content`].
+pub fn extract_runs_with_optional_content(
+    content: &[u8],
+    fonts: &HashMap<String, ToUnicode>,
+    properties: &HashMap<String, bool>,
+    resolve: &mut FormResolver<'_>,
+    resolve_property_dict: &mut PropertyDictResolver<'_>,
+) -> Vec<TextRun> {
     let mut runs = Vec::new();
     let mut budget = MAX_FORM_EXPANSION_BYTES;
     extract_into(
         content,
         fonts,
+        properties,
         State::default(),
         None,
         0,
         &mut Vec::new(),
         &mut budget,
         resolve,
+        resolve_property_dict,
         &mut runs,
     );
     runs
@@ -307,12 +400,14 @@ pub fn extract_runs_with_forms(
 fn extract_into(
     content: &[u8],
     fonts: &HashMap<String, ToUnicode>,
+    properties: &HashMap<String, bool>,
     mut state: State,
     enclosing: Option<u32>,
     depth: usize,
     stack: &mut Vec<u32>,
     budget: &mut usize,
     resolve: &mut FormResolver<'_>,
+    resolve_property_dict: &mut PropertyDictResolver<'_>,
     runs: &mut Vec<TextRun>,
 ) {
     let decode = |bytes: &[u8], font: &Option<String>| -> String {
@@ -321,7 +416,7 @@ fn extract_into(
             None => decode_pdf_string(bytes),
         }
     };
-    let show = |runs: &mut Vec<TextRun>, text: String, state: &mut State| {
+    let show = |runs: &mut Vec<TextRun>, text: String, state: &mut State, visible: bool| {
         if text.is_empty() {
             return;
         }
@@ -338,22 +433,31 @@ fn extract_into(
         // from a 12pt Tf).
         let x_scale = (state.ctm[0] * state.ctm[0] + state.ctm[1] * state.ctm[1]).sqrt();
         let y_scale = (state.ctm[2] * state.ctm[2] + state.ctm[3] * state.ctm[3]).sqrt();
-        runs.push(TextRun {
-            text,
-            x: px,
-            y: py,
-            font_size: state.font_size * y_scale,
-            width: width * x_scale,
-        });
+        if visible {
+            runs.push(TextRun {
+                text,
+                x: px,
+                y: py,
+                font_size: state.font_size * y_scale,
+                width: width * x_scale,
+            });
+        }
+        // Hidden text still advances the text position: the
+        // operators execute, only the painting is suppressed.
         state.x += width;
     };
 
     let mut saved: Vec<State> = Vec::new();
     let mut nums: Vec<f32> = Vec::new();
     let mut last_str: Option<Vec<u8>> = None;
-    let mut last_name: Option<String> = None;
+    let mut names: Vec<String> = Vec::new();
+    let mut last_dict: Option<String> = None;
     let mut array: Vec<Tok> = Vec::new();
     let mut in_array = false;
+    // Marked-content visibility stack (cumulative AND); the
+    // form-local stack starts visible because a hidden `Do`
+    // never enters the form.
+    let mut marked: Vec<bool> = Vec::new();
 
     for tok in tokenize(content) {
         match tok {
@@ -365,7 +469,10 @@ fn extract_into(
             Tok::Str(s) if in_array => array.push(Tok::Str(s)),
             Tok::Num(n) if in_array => array.push(Tok::Num(n)),
             Tok::Str(s) => last_str = Some(s),
-            Tok::Name(n) => last_name = Some(n),
+            Tok::Name(n) if !in_array => names.push(n),
+            Tok::Name(_) => {}
+            Tok::Dict(d) if !in_array => last_dict = Some(d),
+            Tok::Dict(_) => {}
             Tok::Num(n) => nums.push(n),
             Tok::Word(w) => {
                 match w.as_str() {
@@ -389,11 +496,49 @@ fn extract_into(
                         }
                     }
                     "Do" => {
-                        if let Some(name) = last_name.take() {
-                            enter_form(
-                                &name, &state, enclosing, depth, stack, budget, resolve, runs,
-                            );
+                        if marked.last().copied().unwrap_or(true) {
+                            if let Some(name) = names.last().cloned() {
+                                enter_form(
+                                    &name,
+                                    &state,
+                                    enclosing,
+                                    depth,
+                                    stack,
+                                    budget,
+                                    resolve,
+                                    resolve_property_dict,
+                                    runs,
+                                );
+                            }
                         }
+                    }
+                    "BDC" => {
+                        let parent = marked.last().copied().unwrap_or(true);
+                        let own = if names.first().map(String::as_str) == Some("OC") {
+                            match (names.get(1), &last_dict) {
+                                (Some(name), _) => properties.get(name).copied().unwrap_or(true),
+                                (None, Some(dict)) => resolve_property_dict(dict),
+                                (None, None) => true,
+                            }
+                        } else if let Some(dict) = &last_dict {
+                            // A property dictionary on another tag
+                            // may still carry an /OC entry.
+                            resolve_property_dict(dict)
+                        } else {
+                            true
+                        };
+                        if marked.len() < MAX_GSTATE_STACK {
+                            marked.push(parent && own);
+                        }
+                    }
+                    "BMC" => {
+                        let parent = marked.last().copied().unwrap_or(true);
+                        if marked.len() < MAX_GSTATE_STACK {
+                            marked.push(parent);
+                        }
+                    }
+                    "EMC" => {
+                        marked.pop();
                     }
                     "BT" => {
                         state.x = 0.0;
@@ -402,7 +547,7 @@ fn extract_into(
                         state.line_y = 0.0;
                     }
                     "Tf" => {
-                        state.current_font = last_name.take();
+                        state.current_font = names.last().cloned();
                         if let Some(size) = nums.last() {
                             state.font_size = *size;
                         }
@@ -444,7 +589,12 @@ fn extract_into(
                     "Tj" => {
                         if let Some(s) = last_str.take() {
                             let text = decode(&s, &state.current_font);
-                            show(runs, text, &mut state);
+                            show(
+                                runs,
+                                text,
+                                &mut state,
+                                marked.last().copied().unwrap_or(true),
+                            );
                         }
                     }
                     "TJ" => {
@@ -452,7 +602,12 @@ fn extract_into(
                             match item {
                                 Tok::Str(s) => {
                                     let text = decode(&s, &state.current_font);
-                                    show(runs, text, &mut state);
+                                    show(
+                                        runs,
+                                        text,
+                                        &mut state,
+                                        marked.last().copied().unwrap_or(true),
+                                    );
                                 }
                                 // Kern adjustment in thousandths of em;
                                 // negative moves right.
@@ -473,13 +628,19 @@ fn extract_into(
                         state.y = state.line_y;
                         if let Some(s) = last_str.take() {
                             let text = decode(&s, &state.current_font);
-                            show(runs, text, &mut state);
+                            show(
+                                runs,
+                                text,
+                                &mut state,
+                                marked.last().copied().unwrap_or(true),
+                            );
                         }
                     }
                     _ => {}
                 }
                 nums.clear();
-                last_name = None;
+                names.clear();
+                last_dict = None;
             }
         }
     }
@@ -502,6 +663,7 @@ fn enter_form(
     stack: &mut Vec<u32>,
     budget: &mut usize,
     resolve: &mut FormResolver<'_>,
+    resolve_property_dict: &mut PropertyDictResolver<'_>,
     runs: &mut Vec<TextRun>,
 ) {
     if depth >= MAX_FORM_DEPTH || *budget == 0 {
@@ -510,7 +672,7 @@ fn enter_form(
     let Some(form) = resolve(enclosing, name) else {
         return;
     };
-    if stack.contains(&form.id) || form.content.len() > *budget {
+    if form.hidden || stack.contains(&form.id) || form.content.len() > *budget {
         return;
     }
     if !form.matrix.iter().all(|v| v.is_finite()) {
@@ -523,12 +685,14 @@ fn enter_form(
     extract_into(
         &form.content,
         &form.fonts,
+        &form.properties,
         state,
         Some(form.id),
         depth + 1,
         stack,
         budget,
         resolve,
+        resolve_property_dict,
         runs,
     );
     stack.pop();
@@ -723,12 +887,16 @@ mod tests {
                 content: b"q BT /F1 12 Tf 72 0 Td <0001> Tj ET /Inner Do".to_vec(),
                 fonts: form_fonts.clone(),
                 matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 720.0],
+                properties: HashMap::new(),
+                hidden: false,
             }),
             (Some(5), "Inner") => Some(ResolvedForm {
                 id: 9,
                 content: b"BT /F1 12 Tf 200 0 Td (inner) Tj ET".to_vec(),
                 fonts: HashMap::new(),
                 matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                properties: HashMap::new(),
+                hidden: false,
             }),
             _ => None,
         };
@@ -755,17 +923,63 @@ mod tests {
                 content: b"BT (alpha) Tj ET /A Do /B Do".to_vec(),
                 fonts: HashMap::new(),
                 matrix: IDENTITY,
+                properties: HashMap::new(),
+                hidden: false,
             }),
             "B" => Some(ResolvedForm {
                 id: 6,
                 content: b"BT (beta) Tj ET /A Do".to_vec(),
                 fonts: HashMap::new(),
                 matrix: IDENTITY,
+                properties: HashMap::new(),
+                hidden: false,
             }),
             _ => None,
         };
         let runs = extract_runs_with_forms(b"/A Do /A Do", &HashMap::new(), &mut resolve);
         let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(texts, ["alpha", "beta", "alpha", "beta"]);
+    }
+    #[test]
+    fn hidden_optional_content_yields_no_runs_but_advances() {
+        // /Off layer hidden, /On visible; nested hidden inside
+        // visible; inline property dict evaluated by resolver;
+        // a hidden form skipped at Do. Hidden text in the same
+        // text object still advances x for the visible tail.
+        let mut properties = HashMap::new();
+        properties.insert("On".to_string(), true);
+        properties.insert("Off".to_string(), false);
+        let mut resolve = |_enclosing: Option<u32>, name: &str| match name {
+            "HiddenForm" => Some(ResolvedForm {
+                id: 5,
+                content: b"BT (form secret) Tj ET".to_vec(),
+                fonts: HashMap::new(),
+                matrix: IDENTITY,
+                properties: HashMap::new(),
+                hidden: true,
+            }),
+            _ => None,
+        };
+        let content = b"BT /F1 12 Tf 72 720 Td (Always) Tj ET \
+                        /OC /Off BDC BT /F1 12 Tf 72 700 Td (Secret) Tj ET EMC \
+                        /OC /On BDC BT /F1 12 Tf 72 680 Td (Shown) Tj ET \
+                        /OC /Off BDC BT /F1 12 Tf 72 660 Td (Nested) Tj ET EMC \
+                        BT /F1 12 Tf 72 640 Td (Back) Tj ET EMC \
+                        /OC << /Type /OCMD /OCGs [7 0 R] >> BDC \
+                        BT /F1 12 Tf 72 620 Td (Inline) Tj ET EMC \
+                        /HiddenForm Do \
+                        BT /F1 12 Tf 72 600 Td /OC /Off BDC (HiddenPrefix) Tj EMC (Tail) Tj ET";
+        let runs = extract_runs_with_optional_content(
+            content,
+            &HashMap::new(),
+            &properties,
+            &mut resolve,
+            &mut |dict| !dict.contains("OCMD"),
+        );
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["Always", "Shown", "Back", "Tail"], "{runs:?}");
+        // Tail starts after the hidden prefix's advance.
+        assert!(runs[3].x > 72.0, "{runs:?}");
+        assert_eq!(layout_text(&runs), "Always\n\nShown\n\nBack\n\nTail");
     }
 }

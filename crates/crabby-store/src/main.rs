@@ -1752,6 +1752,7 @@ impl App {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
@@ -1810,6 +1811,7 @@ impl App {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
@@ -1874,6 +1876,7 @@ impl App {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![
                 entry("com.crabbyfiles.files", "0.1.4"),
@@ -1933,6 +1936,7 @@ impl App {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: Some(65),
             entries: vec![
                 entry("com.crabbyfiles.files", "0.1.4"),
@@ -1994,6 +1998,7 @@ impl App {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: Some(65),
             entries: vec![
                 entry("com.crabbyfiles.files", "0.1.4", Some("0.1.3")),
@@ -3848,6 +3853,7 @@ fn demo_manifest() -> Manifest {
     Manifest {
         channel: "stable".into(),
         generated_at: "2026-12-15T00:00:00Z".into(),
+        expires_at: None,
         rollout_percent: None,
         entries: vec![ManifestEntry {
             app_id: "com.crabbyfiles.files".into(),
@@ -4842,6 +4848,7 @@ mod gui_wiring_tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: Vec::new(),
         };
@@ -5050,6 +5057,7 @@ mod gui_wiring_tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: Some(65),
             entries: Vec::new(),
         };
@@ -5102,6 +5110,7 @@ mod gui_wiring_tests {
         app.remote_manifest = Some(Manifest {
             channel: manifest_channel.into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),

@@ -380,11 +380,10 @@ impl Store {
         true
     }
 
+    /// Sidebar badge for a notebook: exactly the Notebook view's
+    /// list length (archived/trashed notes excluded).
     pub fn notebook_note_count(&self, id: Id) -> usize {
-        self.notes
-            .iter()
-            .filter(|n| n.notebook_id == Some(id) && !n.trashed && !n.archived)
-            .count()
+        self.count(&View::Notebook(id))
     }
 
     // ----- notes -----
@@ -684,10 +683,13 @@ impl Store {
         }
     }
 
-    /// All tags in use (live notes only) with counts, sorted by name.
+    /// All tags in use with sidebar badge counts, sorted by name.
+    /// Counts match the Tag view's list exactly: archived and
+    /// trashed notes are excluded, so a tag carried only by such
+    /// notes does not appear at all.
     pub fn tag_counts(&self) -> Vec<(String, usize)> {
         let mut counts: Vec<(String, usize)> = Vec::new();
-        for note in self.notes.iter().filter(|n| !n.trashed) {
+        for note in self.notes.iter().filter(|n| !n.trashed && !n.archived) {
             for tag in &note.tags {
                 match counts.iter_mut().find(|(t, _)| t == tag) {
                     Some((_, c)) => *c += 1,
@@ -1004,6 +1006,69 @@ mod tests {
         assert_eq!(s.count(&View::Tag("deep-work".into())), 2);
         assert!(s.remove_tag(a, "#Deep Work", 4));
         assert!(!s.add_tag(a, "   ", 5));
+    }
+
+    #[test]
+    fn sidebar_badges_match_live_lists() {
+        // Every sidebar badge must equal the length of the list it
+        // opens, with archived/trashed notes in play on every
+        // surface (All/Pinned/Unfiled/notebook/tag/Archived/Trash).
+        let mut s = Store::new();
+        let nb = s.create_notebook("Work", 0x2f6fed);
+        let live_nb = s.create_note("Live filed", "b", Some(nb), 100);
+        let live_unfiled = s.create_note("Live unfiled", "b", None, 200);
+        let archived = s.create_note("Archived", "b", Some(nb), 300);
+        let trashed = s.create_note("Trashed", "b", None, 400);
+        for id in [live_nb, live_unfiled, archived, trashed] {
+            s.add_tag(id, "demo", 500);
+        }
+        s.add_tag(archived, "archived-only", 500);
+        s.add_tag(trashed, "trashed-only", 500);
+        s.set_pinned(live_nb, true);
+        s.set_pinned(archived, true);
+        s.set_pinned(trashed, true);
+        s.set_archived(archived, true, 600);
+        s.trash(trashed, 700);
+
+        for view in [
+            View::All,
+            View::Pinned,
+            View::Unfiled,
+            View::Notebook(nb),
+            View::Tag("demo".into()),
+            View::Archived,
+            View::Trash,
+        ] {
+            assert_eq!(s.count(&view), s.list(&view).len(), "{view:?} badge");
+        }
+        assert_eq!(s.count(&View::All), 2);
+        assert_eq!(s.count(&View::Pinned), 1);
+        assert_eq!(s.count(&View::Unfiled), 1);
+        assert_eq!(s.count(&View::Archived), 1);
+        assert_eq!(s.count(&View::Trash), 1);
+        // Notebook and tag badges use their own helpers in the UI.
+        assert_eq!(s.notebook_note_count(nb), s.list(&View::Notebook(nb)).len());
+        assert_eq!(s.notebook_note_count(nb), 1);
+        assert_eq!(s.tag_counts(), vec![("demo".to_string(), 2)]);
+        assert_eq!(s.tag_counts()[0].1, s.list(&View::Tag("demo".into())).len());
+
+        // Demo seed: the #demo badge must match the tag-view list
+        // (an archived and a trashed note also carry #demo).
+        let demo = demo_store(1_000_000);
+        let demo_tag = demo
+            .tag_counts()
+            .into_iter()
+            .find(|(t, _)| t == "demo")
+            .map(|(_, c)| c);
+        assert_eq!(demo_tag, Some(demo.list(&View::Tag("demo".into())).len()));
+        for nb in &demo.notebooks {
+            assert_eq!(
+                demo.notebook_note_count(nb.id),
+                demo.list(&View::Notebook(nb.id)).len(),
+                "demo notebook {} badge",
+                nb.name
+            );
+        }
     }
 
     #[test]

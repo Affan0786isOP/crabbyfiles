@@ -273,6 +273,14 @@ impl Document {
         self.scan.error.as_deref()
     }
 
+    /// Optional-content (layer) model: registered groups
+    /// with default-configuration visibility. Hidden layer
+    /// content is already excluded from page text, layout
+    /// runs and rendering. See [`crate::optional_content`].
+    pub fn optional_content(&self) -> &crate::optional_content::OptionalContent {
+        &self.scan.optional_content
+    }
+
     /// Objects recovered from object streams (0 for plain PDFs).
     pub fn compressed_objects(&self) -> usize {
         self.scan.compressed_objects

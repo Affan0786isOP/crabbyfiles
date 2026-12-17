@@ -58,9 +58,21 @@ right; click an entry to reuse its result.
   real screen reader.
 - Multi-argument functions by typing/paste (also in graphing
   expressions and the agent API): variadic `min`/`max`/`gcd`/
-  `lcm`/`hypot`, and two-argument `ncr`/`npr`/`atan2` (angle
-  mode honoured)/`logb(x, base)`/`nthroot(x, n)` (negative x
-  needs an odd integer index)/`pow`. Inside these calls a comma
+  `lcm`/`hypot`/`sum`/`mean`/`avg`/`product`/`median`,
+  two-argument `ncr`/`npr`/`atan2` (angle mode honoured)/
+  `logb(x, base)`/`nthroot(x, n)` (negative x needs an odd
+  integer index)/`pow`, and `clamp(x, lo, hi)`. Aggregates are
+  overflow-safe where the true result is in range
+  (`mean(1e308,1e308)` is `1e308`); intermediate overflow
+  elsewhere is a typed error, never laundered back into range
+  by an enclosing call (`min(10^400,5)` errors).
+- Single-argument depth by typing/paste: reciprocal trig
+  `sec`/`csc`/`cot` and inverses `asec`/`acsc`/`acot` (angle
+  mode honoured, poles are domain errors), reciprocal
+  hyperbolic `sech`/`csch`/`coth`, `log10`, `exp2`, `expm1`,
+  `log1p` (small-argument precision), and `deg`/`rad` angle
+  conversion independent of the angle mode. Constants `pi`,
+  `e`, `tau`, `phi`, `egamma`. Inside these calls a comma
   separates arguments, so thousands grouping is not recognised
   there (`min(1,234)` is 1; write `min(1234, 5)`); everywhere
   else commas still group thousands (`1,234+1`, `sqrt(1,234)`).
@@ -74,7 +86,8 @@ right; click an entry to reuse its result.
   (`2+3` then `sqrt` gives `sqrt(2+3)`), or insert an open
   call at an operand start. Equals auto-closes parentheses.
 - Units: Length, Mass, Temperature (affine), Area, Volume,
-  Speed, Data, Time, Energy.
+  Speed, Data, Time, Energy, Pressure, Power, Force, Angle,
+  Frequency (Hz, kHz, MHz, GHz, THz, rpm), Fuel economy.
 - Programmer: HEX/DEC/OCT/BIN, 8/16/32/64-bit words with
   two's-complement DEC display, AND/OR/XOR/NOT/shifts, and a
   64-bit grid you can click to toggle bits in the word.
@@ -87,11 +100,22 @@ right; click an entry to reuse its result.
   pairs get numerically computed intersections (markers plus
   a list), including tangential touches where curves kiss
   without crossing; asymptotes break curves instead of
-  drawing through them. Graph functions, visibility, selection and range
+  drawing through them, steep continuous stretches are
+  adaptively subdivided rather than broken, and sampling /
+  table sizes are capped. Roots reject jump discontinuities
+  (a function zero across the range reports none), extrema
+  reject poles, the derivative readout refuses kinks and
+  jumps instead of inventing a slope, and integrals use a
+  magnitude-scaled tolerance with an evaluation budget. Graph functions, visibility, selection and range
   persist in the store file alongside history/memory.
 - Date & Stats: Gregorian date difference/breakdown, add-days,
   fixed-rate loan payment, and dataset statistics (mean,
-  median, mode, quartiles, population/sample stdev).
+  median, mode, quartiles, population/sample stdev,
+  P10/P90/P99 percentiles, 10% trimmed mean, median absolute
+  deviation, standard error of the mean, Spearman rank
+  correlation vs index; the analysis library also has
+  weighted mean, skewness/kurtosis, covariance, histogram,
+  outliers, normal/binomial helpers).
 - Input honesty: paste and assistive-tech text setting are
   bounded (500-char expression, 120-char graph, 400-char
   dataset, 18-char unit value) and refused whole when over
@@ -113,14 +137,15 @@ right; click an entry to reuse its result.
   on a 1000-cell grid refined by bisection (x tolerance about
   1e-11 relative), with magnitude/continuity guards that
   reject asymptote and jump-discontinuity sign changes.
-  Tangential touches are same-sign local minima of the
-  difference, ternary-refined then derivative-bisected, and
-  reported only when the refined gap collapses to ~0, so
-  near-misses stay unreported; a touch at the very endpoint
-  of the range still needs a grid point on it, a near-miss
-  gap below ~1e-9 relative is indistinguishable from a
-  touch, coincident functions are not listed as points,
-  and crossings narrower than a grid cell can be missed.
+  Tangential touches (e.g. `x^2` vs `0`) are found as
+  same-sign local minima of the absolute difference,
+  ternary/derivative refined and reported only when the refined
+  difference is at most 1e-9 and at most 1e-7 of the
+  neighbouring magnitude, so near misses such as
+  `x^2 + 1e-6` are not reported. Coincident functions are
+  not listed as points, crossings/touches narrower than a
+  grid cell can be missed, and a touch at a range endpoint
+  is only found when exact there.
 - No currency conversion: live exchange rates need a network
   service, and invented rates would be dishonest.
 - The agent API is a library facade with permissions,
@@ -150,10 +175,26 @@ right; click an entry to reuse its result.
   derivative/integral, and multi-function state
   (`GraphState`, max 4) with pairwise intersection solving.
 - `persist` — strict line store: history, memory, angle and
-  graph functions (additive v1 records, atomic save).
+  graph functions (additive v1 records, atomic save, private
+  0600 temp file on Unix). Loads are size-capped (256 KiB,
+  enforced while reading), duplicate or trailing-junk
+  singleton records fail the whole load with state untouched,
+  and serializing never writes a store the loader would
+  refuse: history expressions are sanitized on save (no
+  record injection), non-finite/empty/overlong history
+  entries are skipped, history keeps the newest 200, graph
+  expressions truncate at 120 chars, and graph
+  selection/range clamp to loadable values. BOM, CRLF, blank
+  lines, any record order and pre-graph stores still load; a
+  future store version is refused by name.
 - `agent` — semantic facade: `evaluate` / `convert` /
   `history` / `memory` reads, `clear_history` / `set_memory`
-  control behind permissions + confirmation, audit trail.
+  control behind permissions + confirmation, bounded audit
+  trail (1024 entries, dropped count, caller text sanitised
+  and capped). Agent expressions are capped at 4 KiB and a
+  recursion depth of 64 counting parenthesis nesting plus
+  unary/power/bare-function chains; conversions and the
+  memory register refuse non-finite values/results.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests
