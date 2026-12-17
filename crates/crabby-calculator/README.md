@@ -103,14 +103,15 @@ right; click an entry to reuse its result.
   on a 1000-cell grid refined by bisection (x tolerance about
   1e-11 relative), with magnitude/continuity guards that
   reject asymptote and jump-discontinuity sign changes.
-  Tangential touches are same-sign local minima of the
-  difference, ternary-refined then derivative-bisected, and
-  reported only when the refined gap collapses to ~0, so
-  near-misses stay unreported; a touch at the very endpoint
-  of the range still needs a grid point on it, a near-miss
-  gap below ~1e-9 relative is indistinguishable from a
-  touch, coincident functions are not listed as points,
-  and crossings narrower than a grid cell can be missed.
+  Tangential touches (e.g. `x^2` vs `0`) are found as
+  same-sign local minima of the absolute difference,
+  ternary/derivative refined and reported only when the refined
+  difference is at most 1e-9 and at most 1e-7 of the
+  neighbouring magnitude, so near misses such as
+  `x^2 + 1e-6` are not reported. Coincident functions are
+  not listed as points, crossings/touches narrower than a
+  grid cell can be missed, and a touch at a range endpoint
+  is only found when exact there.
 - No currency conversion: live exchange rates need a network
   service, and invented rates would be dishonest.
 - The agent API is a library facade with permissions,
