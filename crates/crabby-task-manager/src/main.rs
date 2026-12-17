@@ -25,6 +25,8 @@
 //! renders the process table sorted by memory, the armed
 //! Force kill confirmation (arms only, never signals), and
 //! the no-selection guard prompt.
+//! CRABBY_TM_RENDER_STATE=tree renders the Processes tab in
+//! parent/child tree mode (see below).
 //! CRABBY_TM_RENDER_STATE=a11y-focus renders keyboard focus on
 //! End task for screenshot QA. =startup renders the Startup tab
 //! with sample XDG entries and =startup-macos with sample
@@ -39,6 +41,13 @@
 //! read-only). Windows has no startup backend yet and the tab
 //! says so instead of showing an empty list.
 //!
+//! The Processes tab has a Tree toggle (Alt+T): rows group by
+//! ppid with indentation, triangle expanders collapse/expand a
+//! subtree, and Left/Right collapse/expand (or move to the
+//! parent / first child). The sort key orders siblings; while
+//! searching, collapse is ignored so a match is never hidden
+//! and a match whose parent did not match shows as a root.
+//!
 //! Keyboard / assistive tech (issue #9): Tab/Shift+Tab move
 //! through theme, tabs, search, sort headers, visible process
 //! rows and the process actions with a visible focus ring;
@@ -50,7 +59,7 @@
 //! with a real screen reader.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
@@ -210,6 +219,10 @@ struct App {
     startup: StartupScan,
     startup_selected: Option<String>,
     startup_scroll: usize,
+    /// Parent/child grouping of the process table (ppid tree).
+    tree_mode: bool,
+    /// Pids whose subtree is collapsed in tree mode.
+    collapsed: HashSet<u32>,
 }
 
 impl App {
@@ -240,6 +253,8 @@ impl App {
             startup: scan_startup(),
             startup_selected: None,
             startup_scroll: 0,
+            tree_mode: false,
+            collapsed: HashSet::new(),
         };
         app.refresh();
         app
@@ -331,8 +346,100 @@ impl App {
         self.rescan_startup();
     }
 
+    /// Rows in display order. Flat mode is the sorted, filtered
+    /// list; tree mode flattens the ppid hierarchy (siblings in
+    /// sort order, collapsed subtrees hidden). While searching,
+    /// collapse is ignored so matches are never hidden, and a
+    /// match whose parent did not match becomes a root.
+    fn visible_entries(&self) -> Vec<TreeRow<'_>> {
+        let filtered = filter_rows(&self.rows, &self.query);
+        if !self.tree_mode {
+            return filtered
+                .into_iter()
+                .map(|row| TreeRow {
+                    row,
+                    depth: 0,
+                    child_count: 0,
+                    expanded: true,
+                })
+                .collect();
+        }
+        let refs = filtered;
+        let empty = HashSet::new();
+        let collapsed = if self.query.trim().is_empty() {
+            &self.collapsed
+        } else {
+            &empty
+        };
+        tree_rows_refs(&refs, collapsed)
+    }
+
     fn visible(&self) -> Vec<&ProcRow> {
-        filter_rows(&self.rows, &self.query)
+        self.visible_entries().into_iter().map(|e| e.row).collect()
+    }
+
+    fn toggle_tree_mode(&mut self) {
+        self.tree_mode = !self.tree_mode;
+        self.scroll = 0;
+        self.status = if self.tree_mode {
+            "Tree view: children under their parent · Left/Right collapse/expand".into()
+        } else {
+            "Flat view".into()
+        };
+    }
+
+    /// Collapse/expand one subtree; selection follows the
+    /// collapsed ancestor if it was hidden inside.
+    fn toggle_collapsed(&mut self, pid: u32) {
+        if !self.collapsed.remove(&pid) {
+            self.collapsed.insert(pid);
+            if let Some(sel) = self.selected {
+                if sel != pid && !self.visible().iter().any(|r| r.proc.pid == sel) {
+                    self.select(pid);
+                }
+            }
+        }
+        let n = self.visible().len();
+        self.scroll = self.scroll.min(n.saturating_sub(1));
+    }
+
+    /// Left/Right in tree mode: Right expands a collapsed
+    /// parent, else moves to its first child; Left collapses
+    /// an expanded parent, else moves to the parent row.
+    fn tree_arrow(&mut self, expand: bool) -> bool {
+        let Some(pid) = self.selected else {
+            return false;
+        };
+        let entries = self.visible_entries();
+        let Some(pos) = entries.iter().position(|e| e.row.proc.pid == pid) else {
+            return false;
+        };
+        let entry = entries[pos];
+        if expand {
+            if entry.child_count > 0 && !entry.expanded {
+                self.toggle_collapsed(pid);
+            } else if entry.child_count > 0 {
+                if let Some(child) = entries.get(pos + 1) {
+                    let cpid = child.row.proc.pid;
+                    self.select(cpid);
+                    self.a11y.focus(&format!("proc:{cpid}"));
+                }
+            }
+        } else if entry.child_count > 0 && entry.expanded && self.query.trim().is_empty() {
+            self.toggle_collapsed(pid);
+        } else if entry.depth > 0 {
+            // Nearest preceding row one level up is the parent.
+            if let Some(parent) = entries[..pos]
+                .iter()
+                .rev()
+                .find(|e| e.depth + 1 == entry.depth)
+            {
+                let ppid = parent.row.proc.pid;
+                self.select(ppid);
+                self.a11y.focus(&format!("proc:{ppid}"));
+            }
+        }
+        true
     }
 
     fn selected_row(&self) -> Option<&ProcRow> {
@@ -510,11 +617,20 @@ impl App {
             self.select(pid);
             return;
         }
+        if let Some(pid) = id
+            .strip_prefix("tree-expander:")
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            self.select(pid);
+            self.toggle_collapsed(pid);
+            return;
+        }
         if let Some(id) = id.strip_prefix("startup:") {
             self.startup_selected = Some(id.to_string());
             return;
         }
         match id {
+            "tree-toggle" if self.tab == TabChoice::Processes => self.toggle_tree_mode(),
             "refresh" => {
                 self.refresh();
                 self.status = "Refreshed".into();
@@ -584,6 +700,23 @@ impl App {
                     }
                     _ => false,
                 }
+            }
+            Key::Left | Key::Right
+                if self.tree_mode
+                    && self.tab == TabChoice::Processes
+                    && (self.search_focus
+                        || self
+                            .a11y
+                            .focused_id()
+                            .is_some_and(|id| id.starts_with("proc:"))) =>
+            {
+                if self.selected.is_none() {
+                    if let Some(first) = self.visible().first() {
+                        let pid = first.proc.pid;
+                        self.select(pid);
+                    }
+                }
+                self.tree_arrow(key == Key::Right)
             }
             Key::Left
             | Key::Right
@@ -790,6 +923,7 @@ struct Layout {
     cards: [Rect; 4],
     tabs: [Rect; 4],
     search: Rect,
+    tree_btn: Rect,
     table: Rect,
     header: Rect,
     rows_area: Rect,
@@ -828,6 +962,7 @@ fn layout(w: f32, h: f32) -> Layout {
         Rect::new(pad + 514.0, tab_y, 130.0, 38.0),
     ];
     let search = Rect::new(pad, tab_y + 50.0, 360.0, 38.0);
+    let tree_btn = Rect::new(search.right() + 12.0, tab_y + 50.0, 104.0, 38.0);
     let footer_h = 84.0;
     let table_y = search.bottom() + 14.0;
     let table = Rect::new(pad, table_y, w - pad * 2.0, h - table_y - footer_h - 16.0);
@@ -870,6 +1005,7 @@ fn layout(w: f32, h: f32) -> Layout {
         cards,
         tabs,
         search,
+        tree_btn,
         table,
         header,
         rows_area,
@@ -1000,7 +1136,7 @@ fn meter(p: &mut Painter, r: Rect, pct: f32, fill: Color, track: Color) {
 fn register_hits(
     app: &App,
     l: &Layout,
-    rows: &[(u32, String, f32, u64, String)],
+    rows: &[(u32, String, f32, u64, String, usize, usize, bool)],
     hits: &mut suite::Hits,
 ) {
     hits.clear();
@@ -1095,6 +1231,15 @@ fn register_hits(
         .access_key('s'),
     );
     if app.tab == TabChoice::Processes {
+        hits.push_semantic(
+            l.tree_btn,
+            "tree-toggle",
+            HitMeta::button("Tree view, group processes by parent")
+                .role(ui::Role::ToggleButton)
+                .checked(app.tree_mode)
+                .selected(app.tree_mode)
+                .access_key('t'),
+        );
         let cols = columns(l.table, l.header.y());
         for (key, zone) in cols.zones {
             let id = match key {
@@ -1125,24 +1270,68 @@ fn register_hits(
                 .selected(app.sort == key),
             );
         }
-        for (i, (pid, name, cpu, rss, state)) in rows.iter().enumerate() {
+        for (i, (pid, name, cpu, rss, state, depth, child_count, expanded)) in
+            rows.iter().enumerate()
+        {
             let rect = Rect::new(
                 l.table.x() + 6.0,
                 l.rows_area.y() + 4.0 + i as f32 * row_h(),
                 l.table.width() - 12.0,
                 row_h() - 2.0,
             );
+            // Tree semantics ride in the label (level, child
+            // count, expanded/collapsed): HitMeta has no
+            // expanded/depth fields yet (shared suite-ui).
+            let tree_label = if app.tree_mode {
+                format!(
+                    ", level {}{}",
+                    depth + 1,
+                    if *child_count > 0 {
+                        format!(
+                            ", {} {}, {}",
+                            child_count,
+                            if *child_count == 1 {
+                                "child"
+                            } else {
+                                "children"
+                            },
+                            if *expanded { "expanded" } else { "collapsed" }
+                        )
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                String::new()
+            };
             hits.push_semantic(
                 rect,
                 format!("proc:{pid}"),
                 HitMeta::button(format!(
-                    "{name}, pid {pid}, {state}, CPU {cpu:.1} percent, memory {}",
+                    "{name}, pid {pid}, {state}, CPU {cpu:.1} percent, memory {}{tree_label}",
                     human_kb(*rss)
                 ))
-                .role(ui::Role::ListItem)
+                .role(if app.tree_mode {
+                    ui::Role::TreeItem
+                } else {
+                    ui::Role::ListItem
+                })
                 .group("Processes")
                 .selected(app.selected == Some(*pid)),
             );
+            if app.tree_mode && *child_count > 0 {
+                let indent = (*depth).min(10) as f32 * 18.0;
+                hits.push_semantic(
+                    Rect::new(cols.name_x + indent, rect.y(), 20.0, rect.height()),
+                    format!("tree-expander:{pid}"),
+                    HitMeta::button(format!(
+                        "{} {name} subtree",
+                        if *expanded { "Collapse" } else { "Expand" }
+                    ))
+                    .role(ui::Role::ToggleButton)
+                    .checked(*expanded),
+                );
+            }
         }
     }
     if app.tab == TabChoice::Startup {
@@ -1346,10 +1535,25 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             t.text,
         );
     }
-    let vis = app.visible();
+    let entries = app.visible_entries();
+    let vis: Vec<&ProcRow> = entries.iter().map(|e| e.row).collect();
     let count_label = match app.tab {
         TabChoice::Processes if app.query.is_empty() => {
-            format!("{} processes · sorted by {}", vis.len(), app.sort.label())
+            if app.tree_mode && vis.len() < app.rows.len() {
+                format!(
+                    "{} of {} processes shown · sorted by {} · tree",
+                    vis.len(),
+                    app.rows.len(),
+                    app.sort.label()
+                )
+            } else {
+                format!(
+                    "{} processes · sorted by {}{}",
+                    vis.len(),
+                    app.sort.label(),
+                    if app.tree_mode { " · tree" } else { "" }
+                )
+            }
         }
         TabChoice::Processes => format!("{} of {} processes match", vis.len(), app.rows.len()),
         TabChoice::Performance => format!(
@@ -1370,38 +1574,81 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // unavailable-reason summary must not draw over the filter.
     text.draw_right(
         &mut p,
-        &text.fit(&count_label, 13.0, l.table.right() - s.right() - 16.0),
+        &text.fit(
+            &count_label,
+            13.0,
+            l.table.right()
+                - if app.tab == TabChoice::Processes {
+                    l.tree_btn.right()
+                } else {
+                    s.right()
+                }
+                - 16.0,
+        ),
         l.table.right(),
         s.center().y + 5.0,
         13.0,
         t.text_muted,
     );
 
+    if app.tab == TabChoice::Processes {
+        let b = l.tree_btn;
+        if app.tree_mode {
+            suite::button_surface(
+                &mut p,
+                b,
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
+            );
+        } else {
+            p.rounded_rect(b, 10.0, t.control);
+            p.border(b, 10.0, 1.0, t.border);
+        }
+        text.draw_center(
+            &mut p,
+            if app.tree_mode { "Tree on" } else { "Tree" },
+            b.center().x,
+            b.center().y + 5.0,
+            14.0,
+            if app.tree_mode {
+                Color::WHITE
+            } else {
+                t.text_muted
+            },
+        );
+    }
+
     match app.tab {
-        TabChoice::Processes => draw_table(app, text, &mut p, &l, &vis),
+        TabChoice::Processes => draw_table(app, text, &mut p, &l, &entries),
         TabChoice::Performance => draw_performance(app, text, &mut p, &l),
         TabChoice::Resource => draw_resource(app, text, &mut p, &l),
         TabChoice::Startup => draw_startup(app, text, &mut p, &l),
     }
     draw_footer(app, text, &mut p, &l);
     let page = visible_count(&l);
-    let row_infos: Vec<(u32, String, f32, u64, String)> = if app.tab == TabChoice::Processes {
-        vis.iter()
-            .skip(app.scroll)
-            .take(page)
-            .map(|r| {
-                (
-                    r.proc.pid,
-                    r.proc.name.clone(),
-                    r.cpu_pct,
-                    r.proc.rss_kb,
-                    r.proc.state_label().to_string(),
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let row_infos: Vec<(u32, String, f32, u64, String, usize, usize, bool)> =
+        if app.tab == TabChoice::Processes {
+            entries
+                .iter()
+                .skip(app.scroll)
+                .take(page)
+                .map(|e| {
+                    (
+                        e.row.proc.pid,
+                        e.row.proc.name.clone(),
+                        e.row.cpu_pct,
+                        e.row.proc.rss_kb,
+                        e.row.proc.state_label().to_string(),
+                        e.depth,
+                        e.child_count,
+                        e.expanded,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
     let mut hits = std::mem::take(&mut app.hits);
     register_hits(app, &l, &row_infos, &mut hits);
     app.hits = hits;
@@ -2118,7 +2365,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
 }
 
-fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&ProcRow]) {
+fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[TreeRow<'_>]) {
     let t = &app.theme;
     panel(app, p, l.table, t.radius_lg);
     let cols = columns(l.table, l.header.y());
@@ -2185,6 +2432,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&ProcR
         t.border,
     );
 
+    let vis: Vec<&ProcRow> = entries.iter().map(|e| e.row).collect();
     if vis.is_empty() {
         let owned;
         let msg = if app.rows.is_empty() {
@@ -2216,7 +2464,8 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&ProcR
         l.rows_area.width() - 2.0,
         l.rows_area.height() - 4.0,
     ));
-    for (i, row) in vis.iter().skip(app.scroll).take(page).enumerate() {
+    for (i, entry) in entries.iter().skip(app.scroll).take(page).enumerate() {
+        let row = entry.row;
         let idx = app.scroll + i;
         let r = Rect::new(
             l.table.x() + 6.0,
@@ -2262,10 +2511,52 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&ProcR
             'T' | 't' => Color::rgb(0xa7, 0x8b, 0xfa),
             _ => t.text_faint,
         };
-        p.circle(Point::new(cols.name_x + 4.0, r.center().y), 4.0, dot);
-        let name = text.fit(&row.proc.name, 14.0, cols.name_w - 18.0);
-        text.draw(p, &name, cols.name_x + 16.0, base, 14.0, t.text);
-        let cmd_x = cols.name_x + 16.0 + text.width(&name, 14.0) + 12.0;
+        // Tree mode indents by depth (capped so deep chains
+        // keep a readable name column) with a triangle
+        // expander for parents; flat mode is unchanged.
+        let indent = if app.tree_mode {
+            entry.depth.min(10) as f32 * 18.0
+        } else {
+            0.0
+        };
+        let shift = if app.tree_mode { 14.0 } else { 0.0 };
+        if app.tree_mode && entry.child_count > 0 {
+            let cx = cols.name_x + indent + 7.0;
+            let cy = r.center().y;
+            let tri = if entry.expanded {
+                [
+                    Point::new(cx - 4.0, cy - 3.0),
+                    Point::new(cx + 4.0, cy - 3.0),
+                    Point::new(cx, cy + 3.5),
+                ]
+            } else {
+                [
+                    Point::new(cx - 3.0, cy - 4.0),
+                    Point::new(cx - 3.0, cy + 4.0),
+                    Point::new(cx + 3.5, cy),
+                ]
+            };
+            p.polygon(&tri, t.text_muted);
+        }
+        p.circle(
+            Point::new(cols.name_x + indent + shift + 4.0, r.center().y),
+            4.0,
+            dot,
+        );
+        let name = text.fit(
+            &row.proc.name,
+            14.0,
+            (cols.name_w - 18.0 - indent - shift).max(40.0),
+        );
+        text.draw(
+            p,
+            &name,
+            cols.name_x + indent + shift + 16.0,
+            base,
+            14.0,
+            t.text,
+        );
+        let cmd_x = cols.name_x + indent + shift + 16.0 + text.width(&name, 14.0) + 12.0;
         let cmd_max = cols.name_x + cols.name_w - cmd_x;
         if cmd_max > 60.0 && row.proc.cmdline != row.proc.name {
             text.draw(
@@ -2688,7 +2979,11 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     // Status / hint line (left of the buttons).
     let hint = if app.status.is_empty() {
-        "Tab controls · F6 tabs · type to search · F5 refresh · buttons ask first".to_string()
+        if app.tree_mode && app.tab == TabChoice::Processes {
+            "Tree view · Left/Right collapse/expand · Alt+T flat · type to search".to_string()
+        } else {
+            "Tab controls · F6 tabs · type to search · F5 refresh · buttons ask first".to_string()
+        }
     } else {
         app.status.clone()
     };
@@ -2986,6 +3281,33 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                     _ => app.request_kill(KillSignal::Term),
                 }
             }
+        }
+        Some("tree") => {
+            app.tab = TabChoice::Processes;
+            app.query.clear();
+            app.tree_mode = true;
+            app.sort = SortKey::Name;
+            app.descending = false;
+            sort_rows(&mut app.rows, app.sort, app.descending);
+            app.scroll = 0;
+            // Select the first root that has children and
+            // collapse the next such root, so the shot shows
+            // indentation plus both expander states when the
+            // live process table has them.
+            let entries = app.visible_entries();
+            let parents: Vec<u32> = entries
+                .iter()
+                .filter(|e| e.depth == 0 && e.child_count > 0)
+                .map(|e| e.row.proc.pid)
+                .collect();
+            if let Some(first) = parents.first() {
+                app.select(*first);
+            }
+            if let Some(second) = parents.get(1) {
+                app.collapsed.insert(*second);
+            }
+            app.status =
+                "Tree view: children under their parent · Left/Right collapse/expand".into();
         }
         Some("a11y-focus") => {
             app.tab = TabChoice::Processes;
@@ -3606,6 +3928,111 @@ mod tests {
         assert_eq!(app.selected, None);
         assert_eq!(app.scroll, 0);
         assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn tree_mode_grouping_keyboard_search_and_semantics() {
+        // Deterministic hierarchy: 1 -> {10 -> {11, 12}, 20},
+        // plus orphan 30 (parent absent).
+        let mut app = synthetic_app(0);
+        let mk = |pid: u32, ppid: u32, name: &str| ProcRow {
+            proc: ProcInfo {
+                pid,
+                ppid,
+                name: name.into(),
+                state: 'S',
+                threads: 1,
+                ..Default::default()
+            },
+            cpu_pct: 0.0,
+        };
+        app.rows = vec![
+            mk(1, 0, "init"),
+            mk(10, 1, "shell"),
+            mk(11, 10, "editor"),
+            mk(12, 10, "compiler"),
+            mk(20, 1, "daemon"),
+            mk(30, 99, "orphan"),
+        ];
+        app.activate("tree-toggle");
+        assert!(app.tree_mode);
+        let flat: Vec<(u32, usize)> = app
+            .visible_entries()
+            .iter()
+            .map(|e| (e.row.proc.pid, e.depth))
+            .collect();
+        assert_eq!(
+            flat,
+            vec![(1, 0), (10, 1), (11, 2), (12, 2), (20, 1), (30, 0)]
+        );
+        // Left collapses the selected parent; selection inside a
+        // collapsed subtree moves to the ancestor.
+        app.select(11);
+        app.toggle_collapsed(10);
+        assert_eq!(app.selected, Some(10));
+        assert_eq!(
+            app.visible().iter().map(|r| r.proc.pid).collect::<Vec<_>>(),
+            vec![1, 10, 20, 30]
+        );
+        // Search ignores collapse: the hidden match reappears,
+        // rooted because its parent did not match.
+        app.query = "editor".into();
+        let found = app.visible_entries();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].row.proc.pid, found[0].depth), (11, 0));
+        app.query.clear();
+        // Keyboard: Right expands, Right again goes to first
+        // child, Left returns to the parent, Left collapses.
+        app.search_focus = true;
+        app.select(10);
+        assert!(app.handle_key(Key::Right, Modifiers::NONE, 10));
+        assert!(!app.collapsed.contains(&10));
+        assert!(app.handle_key(Key::Right, Modifiers::NONE, 10));
+        assert_eq!(app.selected, Some(11));
+        assert!(app.handle_key(Key::Left, Modifiers::NONE, 10));
+        assert_eq!(app.selected, Some(10));
+        assert!(app.handle_key(Key::Left, Modifiers::NONE, 10));
+        assert!(app.collapsed.contains(&10));
+        // Sort orders siblings, not the whole table.
+        app.collapsed.clear();
+        app.set_sort(SortKey::Pid); // descending (numeric default)
+        assert_eq!(
+            app.visible().iter().map(|r| r.proc.pid).collect::<Vec<_>>(),
+            vec![30, 1, 20, 10, 12, 11]
+        );
+        // Semantics: TreeItem role + level/expanded in label,
+        // expander and toggle registered.
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1180, 760);
+        draw(&mut app, &text, &mut fb, 1180.0, 760.0, 1.0);
+        let shell = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "proc:10")
+            .map(|(_, _, m)| (m.role, m.label.clone()))
+            .expect("shell row registered");
+        assert_eq!(shell.0, ui::Role::TreeItem);
+        assert!(shell.1.contains("level 2"), "{}", shell.1);
+        assert!(shell.1.contains("2 children, expanded"), "{}", shell.1);
+        assert!(app
+            .hits
+            .entries()
+            .any(|(_, id, _)| id == "tree-expander:10"));
+        assert!(app
+            .hits
+            .entries()
+            .any(|(_, id, m)| id == "tree-toggle" && m.checked));
+        // Expander activation collapses via the same path.
+        app.activate("tree-expander:10");
+        assert!(app.collapsed.contains(&10));
+        // Render state drives the real fields; unknown is inert.
+        let mut app2 = synthetic_app(0);
+        app2.rows = app.rows.clone();
+        apply_render_state(&mut app2, Some("tree"));
+        assert!(app2.tree_mode);
+        assert_eq!(app2.sort, SortKey::Name);
+        apply_render_state(&mut app2, Some("nope"));
+        assert!(app2.tree_mode);
     }
 
     #[test]

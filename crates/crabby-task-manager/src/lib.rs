@@ -956,6 +956,92 @@ pub fn descendant_count(rows: &[ProcRow], pid: u32) -> usize {
     count
 }
 
+/// One row of the flattened process tree: the process plus its
+/// depth (0 = root), whether it has children in this snapshot,
+/// and whether those children are currently shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TreeRow<'a> {
+    pub row: &'a ProcRow,
+    pub depth: usize,
+    pub child_count: usize,
+    pub expanded: bool,
+}
+
+/// Flatten `rows` into parent/child (ppid) tree order.
+///
+/// Sibling order is the input order, so the caller's sort key
+/// orders siblings (and roots) while children always follow
+/// their parent. A process is a root when its ppid is 0, equals
+/// its own pid, or names a pid absent from `rows` (orphan, or a
+/// search-filtered set whose parent did not match). Pids in
+/// `collapsed` keep their row but hide their descendants.
+/// Cycle-safe: members of a ppid loop unreachable from any root
+/// are appended as extra roots in input order, and every pid is
+/// emitted at most once, so corrupt data cannot hang or
+/// duplicate rows.
+pub fn tree_rows<'a>(
+    rows: &'a [ProcRow],
+    collapsed: &std::collections::HashSet<u32>,
+) -> Vec<TreeRow<'a>> {
+    tree_rows_refs(&rows.iter().collect::<Vec<_>>(), collapsed)
+}
+
+/// `tree_rows` over borrowed rows (e.g. a search-filtered set).
+pub fn tree_rows_refs<'a>(
+    rows: &[&'a ProcRow],
+    collapsed: &std::collections::HashSet<u32>,
+) -> Vec<TreeRow<'a>> {
+    use std::collections::{HashMap, HashSet};
+    let present: HashSet<u32> = rows.iter().map(|r| r.proc.pid).collect();
+    let mut children: HashMap<u32, Vec<&ProcRow>> = HashMap::new();
+    let mut roots: Vec<&ProcRow> = Vec::new();
+    for &r in rows {
+        if r.proc.ppid == 0 || r.proc.ppid == r.proc.pid || !present.contains(&r.proc.ppid) {
+            roots.push(r);
+        } else {
+            children.entry(r.proc.ppid).or_default().push(r);
+        }
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut seen: HashSet<u32> = HashSet::new();
+    // Iterative DFS; stack entries are (row, depth). Children
+    // are pushed in reverse so they pop in input order.
+    let mut visit = |start: &'a ProcRow, out: &mut Vec<TreeRow<'a>>, seen: &mut HashSet<u32>| {
+        // (row, depth, emit): descendants of a collapsed node
+        // are walked with emit=false so they count as seen and
+        // are not mistaken for cycle leftovers below.
+        let mut stack = vec![(start, 0usize, true)];
+        while let Some((r, depth, emit)) = stack.pop() {
+            if !seen.insert(r.proc.pid) {
+                continue;
+            }
+            let kids: &[&ProcRow] = children.get(&r.proc.pid).map(Vec::as_slice).unwrap_or(&[]);
+            let expanded = !collapsed.contains(&r.proc.pid);
+            if emit {
+                out.push(TreeRow {
+                    row: r,
+                    depth,
+                    child_count: kids.len(),
+                    expanded,
+                });
+            }
+            for kid in kids.iter().rev() {
+                stack.push((kid, depth + 1, emit && expanded));
+            }
+        }
+    };
+    for root in roots {
+        visit(root, &mut out, &mut seen);
+    }
+    // Anything left is in (or hangs below) a ppid cycle.
+    for &r in rows {
+        if !seen.contains(&r.proc.pid) {
+            visit(r, &mut out, &mut seen);
+        }
+    }
+    out
+}
+
 /// Windows-style priority class for a nice value, for display
 /// next to the raw number (nice -20..=19, lower is higher).
 pub fn priority_label(nice: i32) -> &'static str {
@@ -1891,6 +1977,50 @@ mod tests {
         // ppid cycle cannot hang.
         let cyclic = vec![row(1, 2), row(2, 1)];
         assert_eq!(descendant_count(&cyclic, 1), 1);
+        // Flattened tree: depth, sibling input order, collapse.
+        let flat = tree_rows(&rows, &std::collections::HashSet::new());
+        assert_eq!(
+            flat.iter()
+                .map(|t| (t.row.proc.pid, t.depth))
+                .collect::<Vec<_>>(),
+            vec![(1, 0), (10, 1), (11, 2), (13, 3), (12, 2), (20, 1)]
+        );
+        assert_eq!(flat[1].child_count, 2);
+        assert!(flat[1].expanded);
+        let collapsed: std::collections::HashSet<u32> = [10].into_iter().collect();
+        let flat = tree_rows(&rows, &collapsed);
+        assert_eq!(
+            flat.iter().map(|t| t.row.proc.pid).collect::<Vec<_>>(),
+            vec![1, 10, 20]
+        );
+        assert!(!flat[1].expanded);
+        // Orphans (absent parent), self-parent and ppid=0 are roots;
+        // cycle members are emitted once, as extra roots.
+        let odd = vec![
+            row(5, 99),
+            row(6, 5),
+            row(7, 7),
+            row(8, 0),
+            row(9, 10),
+            row(10, 9),
+            row(11, 9),
+        ];
+        let flat = tree_rows(&odd, &std::collections::HashSet::new());
+        assert_eq!(
+            flat.iter()
+                .map(|t| (t.row.proc.pid, t.depth))
+                .collect::<Vec<_>>(),
+            vec![(5, 0), (6, 1), (7, 0), (8, 0), (9, 0), (10, 1), (11, 1)]
+        );
+        // Sibling order follows the input sort, children stay
+        // under their parent even when the parent sorts last.
+        let mut sorted = rows.clone();
+        sort_rows(&mut sorted, SortKey::Pid, true);
+        let flat = tree_rows(&sorted, &std::collections::HashSet::new());
+        assert_eq!(
+            flat.iter().map(|t| t.row.proc.pid).collect::<Vec<_>>(),
+            vec![1, 20, 10, 12, 11, 13]
+        );
         assert_eq!(priority_label(-20), "Realtime-ish");
         assert_eq!(priority_label(-5), "High");
         assert_eq!(priority_label(0), "Normal");
