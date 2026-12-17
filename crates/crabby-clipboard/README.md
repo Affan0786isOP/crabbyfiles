@@ -24,7 +24,10 @@ cargo run --manifest-path crates/crabby-clipboard/Cargo.toml -- --theme glass --
 
 Capture/copy go through the platform clipboard
 (`request_clipboard_text` / `set_clipboard_text`). Search
-supports words (AND), `kind:url` and `#pin`. Ctrl+F search,
+supports words (AND, Unicode case-insensitive),
+`"quoted phrases"`, `-exclude`, `kind:url` (also
+`kind:color`), `source:manual` and `#pin`; the GUI's
+ranked search adds fuzzy subsequence matching. Ctrl+F search,
 Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
 The detail pane previews the selected transform (or its
 refusal for sensitive entries) before Apply adds a new
@@ -34,10 +37,14 @@ entries and retention with a prune-now action.
 ## Privacy and honest limits
 
 - Entries that look like secrets (known token prefixes,
-  JWTs, private keys, Luhn-valid card numbers, high-entropy
+  JWTs, private keys, Luhn-valid card numbers and SSNs
+  embedded in text, embedded-password URLs, high-entropy
   tokens, `api_key = ...` shapes) are masked in lists,
   excluded from search content matching, and **never
   written to the store file**. Reveal is explicit per entry.
+  Sensitivity is re-detected from the text wherever the
+  model masks, searches, merges, prunes or counts, so a
+  cleared stored flag cannot unmask a secret.
 - Detection is heuristic and cannot catch everything. The
   store file is plain text (owner-only `0600` on Unix);
   point `--store` somewhere private. A sensitive-looking
