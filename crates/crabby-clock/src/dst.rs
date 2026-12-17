@@ -2,8 +2,9 @@
 //!
 //! This is a small rule engine, not a timezone database: each
 //! city carries the rule family its jurisdiction uses today
-//! (US, EU/UK, Australia, New Zealand, or none) and the offset
-//! in force at any instant is computed from the current rules.
+//! (US, EU/UK, Australia, New Zealand, Egypt, or none) and
+//! the offset in force at any instant is computed from the
+//! current rules.
 //! Historical rule changes and one-off government decisions are
 //! NOT modelled, so times far in the past/future may differ
 //! from a full tz database. The UI labels this honestly.
@@ -374,6 +375,68 @@ mod tests {
         // Ends last Thu of Oct 2026 (29th) 24:00 +3 = 29 Oct 21:00 UTC.
         assert_eq!(effective_offset(cairo, utc(2026, 10, 29, 20)).1, true);
         assert_eq!(effective_offset(cairo, utc(2026, 10, 29, 21)).1, false);
+    }
+
+    #[test]
+    fn egypt_dst_edge_years() {
+        let cairo = city("Cairo");
+        // 2024: last Thursday of October is the 31st, so the
+        // season end rolls into 1 Nov local daylight time;
+        // 31 Oct 24:00 +3 = 31 Oct 21:00 UTC.
+        assert_eq!(effective_offset(cairo, utc(2024, 10, 31, 20)), (180, true));
+        assert_eq!(effective_offset(cairo, utc(2024, 10, 31, 21)), (120, false));
+        // 2024 start: last Fri of Apr (26th) 00:00 +2 =
+        // 25 Apr 22:00 UTC.
+        assert_eq!(effective_offset(cairo, utc(2024, 4, 25, 21)).1, false);
+        assert_eq!(effective_offset(cairo, utc(2024, 4, 25, 22)).1, true);
+        // 2023, the first year of the reintroduced rule:
+        // 28 Apr 00:00 +2 = 27 Apr 22:00 UTC start, and
+        // 26 Oct 24:00 +3 = 26 Oct 21:00 UTC end.
+        assert_eq!(effective_offset(cairo, utc(2023, 4, 27, 22)), (180, true));
+        assert_eq!(effective_offset(cairo, utc(2023, 10, 26, 21)), (120, false));
+        // Second precision at both 2026 boundaries: the
+        // start instant is already DST, the end instant is
+        // already standard time.
+        assert_eq!(effective_offset(cairo, utc(2026, 4, 23, 22) - 1).1, false);
+        assert_eq!(effective_offset(cairo, utc(2026, 4, 23, 22)).1, true);
+        assert_eq!(effective_offset(cairo, utc(2026, 10, 29, 21) - 1).1, true);
+        assert_eq!(effective_offset(cairo, utc(2026, 10, 29, 21)).1, false);
+    }
+
+    #[test]
+    fn egypt_local_resolution() {
+        let cairo = city("Cairo");
+        // Ordinary summer time is unique (12:00 +3 = 09:00 UTC).
+        match resolve_local(cairo, 2026, 7, 15, 12, 0, 0).unwrap() {
+            LocalResolution::Unique(t) => assert_eq!(t, utc(2026, 7, 15, 9)),
+            other => panic!("{other:?}"),
+        }
+        // 24 Apr 2026 00:30 never happens: clocks jump from
+        // 00:00 +2 straight to 01:00 +3 that Friday.
+        match resolve_local(cairo, 2026, 4, 24, 0, 30, 0).unwrap() {
+            LocalResolution::Nonexistent(t) => assert_eq!(t, utc(2026, 4, 23, 22)),
+            other => panic!("{other:?}"),
+        }
+        // 29 Oct 2026 23:30 happens twice (EEST then EET) as
+        // clocks fall back at 24:00 daylight time.
+        match resolve_local(cairo, 2026, 10, 29, 23, 30, 0).unwrap() {
+            LocalResolution::Ambiguous(a, b) => {
+                assert_eq!(a, utc(2026, 10, 29, 20) + 1800);
+                assert_eq!(b - a, 3600);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn egypt_next_transition() {
+        let cairo = city("Cairo");
+        let (when, after) = next_transition(cairo, utc(2026, 1, 15, 12)).unwrap();
+        assert!(after);
+        assert_eq!(when, utc(2026, 4, 23, 22));
+        let (when, after) = next_transition(cairo, utc(2026, 7, 15, 12)).unwrap();
+        assert!(!after);
+        assert_eq!(when, utc(2026, 10, 29, 21));
     }
 
     #[test]

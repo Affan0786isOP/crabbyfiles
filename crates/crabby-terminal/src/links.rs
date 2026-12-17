@@ -61,6 +61,10 @@ fn is_token_char(c: char) -> bool {
                 | '='
                 | '%'
                 | '\\'
+                | '['
+                | ']'
+                | '{'
+                | '}'
         )
 }
 
@@ -75,6 +79,7 @@ fn trim_token(token: &str) -> &str {
             // Unbalanced closing bracket belongs to the prose.
             ')' => t.matches('(').count() < t.matches(')').count(),
             ']' => t.matches('[').count() < t.matches(']').count(),
+            '}' => t.matches('{').count() < t.matches('}').count(),
             _ => false,
         };
         if !strip {
@@ -101,10 +106,14 @@ pub fn find_links(line: &str) -> Vec<Link> {
             let raw: String = chars[i..j].iter().collect();
             // Leading brackets/quotes belong to the prose:
             // `(https://x.dev)` / `'src/main.rs:1'`.
-            let lead = raw
-                .chars()
-                .take_while(|c| matches!(c, '(' | '[' | '{' | '\'' | '"'))
-                .count();
+            // …but a bracketed IPv6 host `[::1]:8080/x` keeps its `[`.
+            let lead = if raw.starts_with('[') && raw.contains("]:") {
+                0
+            } else {
+                raw.chars()
+                    .take_while(|c| matches!(c, '(' | '[' | '{' | '\'' | '"'))
+                    .count()
+            };
             let token = trim_token(
                 &raw[raw
                     .char_indices()
@@ -112,7 +121,8 @@ pub fn find_links(line: &str) -> Vec<Link> {
                     .map(|(i, _)| i)
                     .unwrap_or(raw.len())..],
             );
-            if let Some(link) = classify(i + lead, token) {
+            if let Some(link) = classify(i + lead, token).or_else(|| embedded_link(i + lead, token))
+            {
                 i += link.len;
                 out.push(link);
                 continue;
@@ -125,6 +135,64 @@ pub fn find_links(line: &str) -> Vec<Link> {
     out
 }
 
+/// A link embedded in prose punctuation that tokenisation kept
+/// together, e.g. Markdown `[docs](https://x.dev/a)`: find a
+/// scheme / `mailto:` / `www.` start inside the token and classify
+/// from there (trailing prose brackets trimmed first).
+fn embedded_link(col: usize, token: &str) -> Option<Link> {
+    let lower = token.to_ascii_lowercase();
+    let mut starts: Vec<usize> = Vec::new();
+    for scheme in URL_SCHEMES.iter().chain(&["mailto:", "www."]) {
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(scheme) {
+            starts.push(from + pos);
+            from += pos + scheme.len();
+        }
+    }
+    starts.sort_unstable();
+    for start in starts.into_iter().filter(|&s| s > 0) {
+        // Only when glued to prose punctuation, not mid-word
+        // (`xhttps://…` is one word, not a link).
+        let prev = token[..start].chars().last()?;
+        if prev.is_alphanumeric() {
+            continue;
+        }
+        let suffix = trim_token(&token[start..]);
+        if let Some(link) = classify(col + token[..start].chars().count(), suffix) {
+            return Some(link);
+        }
+    }
+    None
+}
+
+fn valid_email(addr: &str) -> bool {
+    let Some((user, domain)) = addr.split_once('@') else {
+        return false;
+    };
+    if addr.matches('@').count() != 1
+        || user.is_empty()
+        || user.starts_with('.')
+        || user.ends_with('.')
+        || user.contains("..")
+        || !user
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '%'))
+    {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+        && labels
+            .last()
+            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
+}
+
 fn classify(col: usize, token: &str) -> Option<Link> {
     if token.len() < 4 {
         return None;
@@ -135,6 +203,27 @@ fn classify(col: usize, token: &str) -> Option<Link> {
         let after_scheme = token.split("://").nth(1).unwrap_or("");
         if after_scheme.is_empty() || !after_scheme.contains(|c: char| c.is_alphanumeric()) {
             return None;
+        }
+        // Bracketed IPv6 host: http://[::1]:8080/path — the bracket
+        // must close and hold an address (contains ':'), and what
+        // follows is empty, :port, or a path/query/fragment.
+        if let Some(rest) = after_scheme.strip_prefix('[') {
+            let Some((addr, tail)) = rest.split_once(']') else {
+                return None;
+            };
+            if !addr.contains(':')
+                || !addr
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
+                || !(tail.is_empty()
+                    || tail.starts_with(['/', '?', '#'])
+                    || (tail.starts_with(':')
+                        && tail[1..].split(['/', '?', '#']).next().is_some_and(|port| {
+                            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                        })))
+            {
+                return None;
+            }
         }
         return Some(Link {
             col,
@@ -155,29 +244,68 @@ fn classify(col: usize, token: &str) -> Option<Link> {
             column: None,
         });
     }
-    // E-mail: one @, dotted domain, no slash.
-    if token.matches('@').count() == 1 && !token.contains('/') && !token.contains('\\') {
-        let (user, domain) = token.split_once('@').unwrap();
-        if !user.is_empty()
-            && domain.contains('.')
-            && domain
-                .rsplit('.')
-                .next()
-                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
-        {
+    // mailto: address (query kept; the opener re-adds `mailto:`).
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        let addr = &token[token.len() - rest.len()..];
+        let bare = addr.split('?').next().unwrap_or("");
+        if valid_email(bare) {
             return Some(Link {
                 col,
                 len: token.chars().count(),
                 kind: LinkKind::Email,
-                target: token.to_string(),
+                target: addr.to_string(),
                 line: None,
                 column: None,
             });
         }
+        return None;
+    }
+    // scp-like git remote: git@github.com:user/repo.git — a URL,
+    // not an e-mail and not a local path.
+    if let Some((user_host, path)) = token.split_once(':') {
+        if let Some((user, host)) = user_host.split_once('@') {
+            if !user.is_empty()
+                && host.contains('.')
+                && !path.is_empty()
+                && !path.starts_with('/')
+                && path.contains('/')
+            {
+                return Some(Link {
+                    col,
+                    len: token.chars().count(),
+                    kind: LinkKind::Url,
+                    target: format!("ssh://{user}@{host}/{path}"),
+                    line: None,
+                    column: None,
+                });
+            }
+        }
+    }
+    // Bare host:port/path (dev servers): localhost:3000/app,
+    // 127.0.0.1:8080/x, [::1]:8080/x, example.com:8443/x.
+    // A port AND a path are both required, so times (12:30),
+    // ratios and plain hostnames stay unlinked.
+    if let Some(link) = bare_host_port(col, token) {
+        return Some(link);
+    }
+    // E-mail: one @, dotted domain, no slash.
+    if !token.contains('/') && !token.contains('\\') && valid_email(token) {
+        return Some(Link {
+            col,
+            len: token.chars().count(),
+            kind: LinkKind::Email,
+            target: token.to_string(),
+            line: None,
+            column: None,
+        });
     }
     // File path: absolute, ~/…, ./…, ../…, Windows drive, or a
     // relative path containing a slash and a file extension, each
     // optionally suffixed with :line[:col].
+    // MSVC style: C:\src\main.cpp(142,9) / src/main.rs(142)
+    if let Some(link) = msvc_path(col, token) {
+        return Some(link);
+    }
     let (path, line_no, column) = split_line_col(token);
     if is_path(path) {
         return Some(Link {
@@ -190,6 +318,84 @@ fn classify(col: usize, token: &str) -> Option<Link> {
         });
     }
     None
+}
+
+fn bare_host_port(col: usize, token: &str) -> Option<Link> {
+    let (host, rest) = if let Some(r) = token.strip_prefix('[') {
+        let (addr, tail) = r.split_once(']')?;
+        if !addr.contains(':') {
+            return None;
+        }
+        (format!("[{addr}]"), tail.strip_prefix(':')?)
+    } else {
+        let (host, rest) = token.split_once(':')?;
+        let is_ipv4 = host.split('.').count() == 4
+            && host
+                .split('.')
+                .all(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit()));
+        let is_name = host == "localhost"
+            || (host.contains('.')
+                && host
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|t| t.len() >= 2 && t.chars().all(|c| c.is_alphabetic()))
+                && host
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-')));
+        if !is_ipv4 && !is_name {
+            return None;
+        }
+        (host.to_string(), rest)
+    };
+    let (port, path) = rest.split_once('/')?;
+    if port.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u32>().is_ok_and(|p| p > 65535)
+    {
+        return None;
+    }
+    let local = host == "localhost" || host.starts_with("127.") || host == "[::1]";
+    Some(Link {
+        col,
+        len: token.chars().count(),
+        kind: LinkKind::Url,
+        target: format!(
+            "{}://{host}:{port}/{path}",
+            if local { "http" } else { "https" }
+        ),
+        line: None,
+        column: None,
+    })
+}
+
+fn msvc_path(col: usize, token: &str) -> Option<Link> {
+    let inner = token.strip_suffix(')')?;
+    let (path, nums) = inner.rsplit_once('(')?;
+    let (line_no, column) = match nums.split_once(',') {
+        Some((l, c))
+            if !l.is_empty()
+                && !c.is_empty()
+                && l.bytes().all(|b| b.is_ascii_digit())
+                && c.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (l.parse().ok(), c.parse().ok())
+        }
+        None if !nums.is_empty() && nums.bytes().all(|b| b.is_ascii_digit()) => {
+            (nums.parse().ok(), None)
+        }
+        _ => return None,
+    };
+    if !is_path(path) {
+        return None;
+    }
+    Some(Link {
+        col,
+        len: token.chars().count(),
+        kind: LinkKind::FilePath,
+        target: path.to_string(),
+        line: line_no,
+        column,
+    })
 }
 
 /// Split `path:line:col` / `path:line` suffixes. A Windows drive
@@ -227,6 +433,24 @@ fn is_path(path: &str) -> bool {
     {
         return true;
     }
+    // UNC: \\server\share\file.txt (two leading backslashes,
+    // at least server + share components).
+    if let Some(rest) = path.strip_prefix("\\\\") {
+        let parts: Vec<&str> = rest.split('\\').filter(|p| !p.is_empty()).collect();
+        return parts.len() >= 2 && parts.iter().all(|p| p.chars().any(|c| c.is_alphanumeric()));
+    }
+    // Root-relative Windows: \Users\roshan\notes.md
+    if path.starts_with('\\') {
+        return path.matches('\\').count() >= 2
+            && path.chars().filter(|c| c.is_alphanumeric()).count() >= 2;
+    }
+    // ~user/path, $HOME/path, %USERPROFILE%\path
+    if (path.starts_with('~') && path.contains('/'))
+        || (path.starts_with('$') && path.contains('/'))
+        || (path.starts_with('%') && path[1..].contains('%'))
+    {
+        return path.chars().filter(|c| c.is_alphanumeric()).count() >= 3;
+    }
     if path.starts_with('/')
         || path.starts_with("~/")
         || path.starts_with("./")
@@ -236,9 +460,10 @@ fn is_path(path: &str) -> bool {
         // at least one more path-ish character beyond the prefix.
         return path.chars().filter(|c| c.is_alphanumeric()).count() >= 2;
     }
-    // Relative path with a directory and an extension: src/main.rs
-    if path.contains('/') {
-        let last = path.rsplit('/').next().unwrap_or("");
+    // Relative path with a directory and an extension:
+    // src/main.rs or src\\main.rs
+    if path.contains('/') || path.contains('\\') {
+        let last = path.rsplit(['/', '\\']).next().unwrap_or("");
         if let Some((stem, ext)) = last.rsplit_once('.') {
             return !stem.is_empty()
                 && (1..=10).contains(&ext.len())
@@ -345,6 +570,92 @@ mod tests {
         assert!(link_at(&links, 40).is_none());
         // git ssh remote is not an e-mail (contains slash after @… actually colon form)
         assert!(find_links("user@localhost").is_empty());
+    }
+
+    #[test]
+    fn ipv6_mailto_and_embedded_urls() {
+        let links = find_links("dev at http://[::1]:8080/app?x=1 and https://[2001:db8::1]/docs.");
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].target, "http://[::1]:8080/app?x=1");
+        assert_eq!(links[1].target, "https://[2001:db8::1]/docs");
+        // Bracketed non-IPv6 / unclosed hosts are not URLs.
+        assert!(find_links("http://[example]/x http://[::1/x").is_empty());
+        // Query array brackets stay in the URL; prose brackets don't.
+        let links = find_links("[see https://x.dev/?a[]=1]");
+        assert_eq!(links[0].target, "https://x.dev/?a[]=1");
+        // Markdown-embedded and quoted URLs.
+        let links = find_links("read [the docs](https://x.dev/guide) or \"https://y.dev/a\".");
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].target, "https://x.dev/guide");
+        assert_eq!(links[0].col, 16);
+        assert_eq!(links[1].target, "https://y.dev/a");
+        // mailto: is an e-mail link, target without the scheme.
+        let links = find_links("write mailto:hello@crabbyfiles.com?subject=Hi today");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].kind, LinkKind::Email);
+        assert_eq!(links[0].target, "hello@crabbyfiles.com?subject=Hi");
+        assert!(find_links("mailto:not-an-address").is_empty());
+    }
+
+    #[test]
+    fn windows_unc_msvc_and_relative_backslash_paths() {
+        let links =
+            find_links(r"copy \\server\share\docs\report.txt and C:\src\main.cpp(142,9) done");
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].kind, LinkKind::FilePath);
+        assert_eq!(links[0].target, r"\\server\share\docs\report.txt");
+        assert_eq!(links[1].target, r"C:\src\main.cpp");
+        assert_eq!(links[1].line, Some(142));
+        assert_eq!(links[1].column, Some(9));
+        let links =
+            find_links(r"err src\main.rs:10:2 and src/lib.rs(7) and \Users\roshan\notes.md");
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].target, r"src\main.rs");
+        assert_eq!(links[0].line, Some(10));
+        assert_eq!(links[1].line, Some(7));
+        assert_eq!(links[2].target, r"\Users\roshan\notes.md");
+        // Windows drive with line:col (both suffixes).
+        let links = find_links(r"C:\project\main.rs:142:9: error");
+        assert_eq!(links[0].target, r"C:\project\main.rs");
+        assert_eq!(links[0].column, Some(9));
+        let links = find_links("open ~roshan/notes.md $HOME/todo.txt %USERPROFILE%\\file.txt");
+        assert_eq!(links.len(), 3);
+    }
+
+    #[test]
+    fn bare_host_port_and_scp_remote() {
+        let links = find_links("serving localhost:3000/app and 127.0.0.1:8080/x and [::1]:9000/y");
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].target, "http://localhost:3000/app");
+        assert_eq!(links[1].target, "http://127.0.0.1:8080/x");
+        assert_eq!(links[2].target, "http://[::1]:9000/y");
+        let links = find_links("prod example.com:8443/admin");
+        assert_eq!(links[0].target, "https://example.com:8443/admin");
+        let links = find_links("origin git@github.com:crabbyfiles/crabbyfiles.git (fetch)");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].kind, LinkKind::Url);
+        assert_eq!(
+            links[0].target,
+            "ssh://git@github.com/crabbyfiles/crabbyfiles.git"
+        );
+    }
+
+    #[test]
+    fn no_false_positives_on_plain_text() {
+        for line in [
+            "time 12:30:45 ratio 16/9 version 1.2.3 count 1,000.00",
+            "array [1, 2, 3] map {key:value} a[b]=c x=1;y=2",
+            "localhost:3000 no path, example.com no port or path",
+            "bad emails .a@b.com a.@b.com a@b..com a@-b.com a@b.c",
+            "call foo(142,9) and bar.rs(abc) plain file.txt",
+            "score 3:2 at 10:15, range 1..10, pi=3.14159",
+        ] {
+            assert!(
+                find_links(line).is_empty(),
+                "false positive in {line:?}: {:?}",
+                find_links(line)
+            );
+        }
     }
 
     #[test]
