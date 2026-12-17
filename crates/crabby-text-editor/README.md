@@ -70,7 +70,17 @@ cargo run -p crabby-text-editor -- [FILE...]
   a crash or accidental quit recovers unsaved buffers, clearly
   labelled "not yet saved to disk" (recovery is not autosave;
   the file on disk changes only when you save). Recovery copies
-  cap at 2 MiB per tab. Tabs restore only when no files are
+  cap at 2 MiB per tab and 16 MiB in total, tabs at 128, and
+  the session file itself at 40 MiB in both directions, so a
+  crafted or runaway file cannot make restore allocate or
+  reopen files without bound. Control characters are escaped
+  in the file, non-UTF-8 Unix paths round-trip losslessly, and
+  only absolute config/home roots are honoured for the default
+  location. `SessionState::save_to`/`load_from` provide an
+  atomic owner-only (0600 on Unix) write and a capped read;
+  the GUI still writes via its own tmp+rename, so wiring it to
+  `save_to` is the follow-up for end-to-end 0600. Tabs restore
+  only when no files are
   named on the command line; settings/recent always restore.
   `CRABBY_EDIT_SESSION=<path>` relocates the file,
   `CRABBY_EDIT_SESSION=off` disables persistence. Collapsed folds
