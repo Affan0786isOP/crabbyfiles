@@ -11,7 +11,12 @@
 //! Ctrl+plus/minus/0 zoom, Ctrl+P print setup, Ctrl+S save
 //! annotations sidecar, Ctrl+B bake annotations into a copy of
 //! the PDF (<name>.annotated.pdf, original untouched),
-//! Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate. The sidebar
+//! Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate, Ctrl+L
+//! Layers tab (Tab cycles sidebar tabs; in Layers, Up/Down
+//! move between layer toggles in the document's /Order
+//! display-tree order -- headings shown indented, unlisted
+//! layers appended -- and Space/Enter flips the focused
+//! layer for this session only). The sidebar
 //! Document tools card wires Forms (fill + XFDF export), text
 //! and notes export, rotate and undo/redo.
 //! Keyboard / assistive tech (issue #9): Tab and Shift+Tab move
@@ -52,11 +57,15 @@
 //! CRABBY_PDF_THEME=light|dark|glass;
 //! CRABBY_PDF_RENDER_STATE=a11y-focus renders the keyboard-
 //! focus state for screenshots;
-//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized
+//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers
 //! opens the object-stream/xref-stream, hybrid-reference
 //! (table + /XRefStm stream), owner-restricted encrypted,
-//! password-protected (prompt), or linearized sample instead
-//! of the plain one.
+//! password-protected (prompt), linearized, or layered
+//! (optional-content) sample instead of the plain one;
+//! CRABBY_PDF_TAB=outline|pages|notes|layers picks the
+//! sidebar tab; CRABBY_PDF_LAYERS_DEMO=1 opens the layered
+//! sample with the Layers tab up and the draft layer toggled
+//! on through the real toggle path, for screenshot QA.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -80,7 +89,7 @@ use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Image, Painter};
-use ui::{Theme, ThemeKind};
+use ui::{Role, Theme, ThemeKind};
 
 // Brand: navy / crab orange / paper.
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
@@ -180,6 +189,7 @@ enum SidebarTab {
     Outline,
     Pages,
     Notes,
+    Layers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -282,6 +292,8 @@ struct App {
     /// to open. While set, it owns keyboard/clicks/drops.
     prompt: Option<PasswordPrompt<PendingOpen>>,
     sidebar_scroll: f32,
+    /// Focused row in the Layers tab (keyboard toggle target).
+    layer_focus: usize,
     drag_start: Option<Point>,
     drag_now: Option<Point>,
     page_cache: Option<(usize, i32, u16, Image)>,
@@ -315,6 +327,14 @@ impl App {
         // Accessibility settings (high contrast, reduced
         // transparency) resolve through SuiteA11y, not beside it.
         let theme = a11y.theme(theme.kind);
+        // Keyboard focus starts on the first layer in
+        // /Order display order, not registration order.
+        let layer_focus = doc
+            .optional_content()
+            .display_group_order()
+            .first()
+            .copied()
+            .unwrap_or(0);
         App {
             theme,
             view: ViewState::new(page_count),
@@ -339,6 +359,7 @@ impl App {
             status: String::new(),
             prompt: None,
             sidebar_scroll: 0.0,
+            layer_focus,
             drag_start: None,
             drag_now: None,
             page_cache: None,
@@ -383,6 +404,13 @@ impl App {
         self.history = EditHistory::new();
         self.form_selected = 0;
         self.sidebar_scroll = 0.0;
+        self.layer_focus = self
+            .doc
+            .optional_content()
+            .display_group_order()
+            .first()
+            .copied()
+            .unwrap_or(0);
         if self.status.is_empty() {
             self.status = self.doc.summary();
         }
@@ -724,6 +752,52 @@ impl App {
         }
     }
 
+    /// Flip one layer through the document model and refresh
+    /// everything derived from visibility: page render,
+    /// thumbnails and (when open) search results.
+    fn toggle_layer(&mut self, index: usize) {
+        let Some(group) = self.doc.optional_content().groups().get(index).cloned() else {
+            return;
+        };
+        self.layer_focus = index;
+        let name = layer_display_name(&group);
+        if group.locked {
+            self.status =
+                format!("Layer '{name}' is locked by the document and cannot be toggled.");
+            return;
+        }
+        if !self.doc.optional_content().is_toggleable(&group) {
+            self.status = format!(
+                "Layer '{name}' has {} intent, so it stays visible in the viewing context.",
+                group.intents.join("/")
+            );
+            return;
+        }
+        let now_visible = !self.doc.optional_content().effective_visible(&group);
+        if self.doc.set_layer_visible(group.object, now_visible) {
+            self.page_cache = None;
+            self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
+            if self.search_open {
+                self.run_search();
+            }
+            self.status = format!(
+                "Layer '{name}' {} (this session only; Reset restores the document default)",
+                if now_visible { "shown" } else { "hidden" }
+            );
+        }
+    }
+
+    fn reset_layers(&mut self) {
+        if self.doc.reset_layers() {
+            self.page_cache = None;
+            self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
+            if self.search_open {
+                self.run_search();
+            }
+            self.status = "Layers reset to the document's default configuration.".into();
+        }
+    }
+
     fn seed_annotations(&mut self) {
         // Screenshot QA: a real highlight + note through the
         // same model the tools use.
@@ -862,9 +936,9 @@ fn zoom_label_rect() -> Rect {
     )
 }
 
-fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 3] {
+fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 4] {
     let y = toolbar_h() + 10.0;
-    let w = (SIDEBAR_W - 24.0) / 3.0;
+    let w = (SIDEBAR_W - 24.0) / 4.0;
     [
         (Rect::new(12.0, y, w, 30.0), SidebarTab::Outline, "Outline"),
         (Rect::new(12.0 + w, y, w, 30.0), SidebarTab::Pages, "Pages"),
@@ -873,7 +947,161 @@ fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 3] {
             SidebarTab::Notes,
             "Notes",
         ),
+        (
+            Rect::new(12.0 + w * 3.0, y, w, 30.0),
+            SidebarTab::Layers,
+            "Layers",
+        ),
     ]
+}
+
+/// Display name for a layer row (unnamed groups fall back to
+/// their object number rather than a blank row).
+fn layer_display_name(group: &crabby_pdf::OptionalContentGroup) -> String {
+    if group.name.trim().is_empty() {
+        format!("Layer {} 0 R", group.object)
+    } else {
+        group.name.clone()
+    }
+}
+
+struct LayerRow {
+    rect: Rect,
+    /// Group index for toggle rows; `None` for `/Order`
+    /// heading rows (presentation only, never toggleable).
+    index: Option<usize>,
+    name: String,
+    /// Indentation level from the `/Order` tree.
+    depth: usize,
+    /// Heading/parent labels above this row, outermost
+    /// first, for accessible names.
+    path: Vec<String>,
+    visible: bool,
+    toggleable: bool,
+    locked: bool,
+    intents: Vec<String>,
+    modified: bool,
+}
+
+/// Layers-tab row geometry + state, shared by drawing,
+/// pointer clicks, keyboard focus and the semantic registry
+/// so all four see the same controls. Rows follow the
+/// `/Order` display tree: headings are short label rows,
+/// groups are toggle rows indented by nesting depth, and
+/// groups `/Order` omitted trail in registration order.
+fn layer_rows(app: &App) -> Vec<LayerRow> {
+    let oc = app.doc.optional_content();
+    let top = toolbar_h() + 50.0;
+    let mut y = top + 30.0 - app.sidebar_scroll;
+    let mut rows = Vec::new();
+    for row in oc.display_rows() {
+        let indent = row.depth().min(6) as f32 * 14.0;
+        match row {
+            crabby_pdf::LayerDisplayRow::Heading { label, depth, path } => {
+                rows.push(LayerRow {
+                    rect: Rect::new(8.0 + indent, y, SIDEBAR_W - 16.0 - indent, 24.0),
+                    index: None,
+                    name: label.clone(),
+                    depth: *depth,
+                    path: path.clone(),
+                    visible: false,
+                    toggleable: false,
+                    locked: false,
+                    intents: Vec::new(),
+                    modified: false,
+                });
+                y += 28.0;
+            }
+            crabby_pdf::LayerDisplayRow::Group { index, depth, path } => {
+                let group = &oc.groups()[*index];
+                rows.push(LayerRow {
+                    rect: Rect::new(8.0 + indent, y, SIDEBAR_W - 16.0 - indent, 44.0),
+                    index: Some(*index),
+                    name: layer_display_name(group),
+                    depth: *depth,
+                    path: path.clone(),
+                    visible: oc.effective_visible(group),
+                    toggleable: oc.is_toggleable(group),
+                    locked: group.locked,
+                    intents: group.intents.clone(),
+                    modified: oc.override_for(group.object).is_some(),
+                });
+                y += 48.0;
+            }
+        }
+    }
+    rows
+}
+
+/// "Reset to document defaults" button under the layer rows,
+/// present only while a session toggle is in effect.
+fn layer_reset_rect(app: &App) -> Option<Rect> {
+    if !app.doc.optional_content().has_overrides() {
+        return None;
+    }
+    let rows = layer_rows(app);
+    let bottom = rows
+        .last()
+        .map(|row| row.rect.bottom())
+        .unwrap_or_else(|| toolbar_h() + 80.0 - app.sidebar_scroll);
+    Some(Rect::new(8.0, bottom + 8.0, SIDEBAR_W - 16.0, 32.0))
+}
+
+/// Semantic registry entries for the Layers tab: each toggle
+/// is a CheckBox (checked = visible, disabled = locked or
+/// intent-exempt) in one roving "Layers" group, so keyboard
+/// and assistive technology see the same controls the
+/// pointer hits. `/Order` headings are Group entries, and a
+/// toggle nested under headings names its group path, so
+/// the tree structure survives without the indentation.
+/// (App-wide AT-SPI publishing is a separate slice; these
+/// entries are registry-ready.)
+fn layer_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
+    let mut out: Vec<(Rect, String, suite::HitMeta)> = layer_rows(app)
+        .into_iter()
+        .enumerate()
+        .map(|(position, row)| match row.index {
+            None => {
+                let label = if row.path.is_empty() {
+                    format!("Layer group {}", row.name)
+                } else {
+                    format!("Layer group {}, in {}", row.name, row.path.join(" > "))
+                };
+                let meta = suite::HitMeta::button(label).role(Role::Group);
+                (row.rect, format!("layer-heading-{position}"), meta)
+            }
+            Some(index) => {
+                let state = if row.locked {
+                    "locked by the document"
+                } else if !row.toggleable {
+                    "always visible in the viewing context"
+                } else if row.visible {
+                    "visible"
+                } else {
+                    "hidden"
+                };
+                let label = if row.path.is_empty() {
+                    format!("Layer {}, {state}", row.name)
+                } else {
+                    format!("Layer {}, in {}, {state}", row.name, row.path.join(" > "))
+                };
+                let meta = suite::HitMeta::button(label)
+                    .role(Role::CheckBox)
+                    .checked(row.visible)
+                    .disabled(!row.toggleable)
+                    .group("Layers");
+                (row.rect, format!("layer-{index}"), meta)
+            }
+        })
+        .collect();
+    if let Some(rect) = layer_reset_rect(app) {
+        out.push((
+            rect,
+            "layer-reset".into(),
+            suite::HitMeta::button("Reset layers to document defaults").group("Layers"),
+        ));
+    }
+    out
 }
 
 /// Document-tools card pinned to the sidebar bottom: Forms,
@@ -1369,6 +1597,13 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                     );
                 }
                 y += 178.0;
+            }
+        }
+        SidebarTab::Layers => {
+            for (rect, id, meta) in layer_semantics(app) {
+                if visible(rect) {
+                    app.hits.push_semantic(rect, id, meta);
+                }
             }
         }
         SidebarTab::Notes => {
@@ -2371,6 +2606,156 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     t.text_faint,
                 );
                 y += 48.0;
+            }
+        }
+        SidebarTab::Layers => {
+            let oc = app.doc.optional_content();
+            if oc.groups().is_empty() {
+                wrap_text(
+                    text,
+                    p,
+                    "This document has no layers (optional content). Layered PDFs list their groups here with visibility toggles.",
+                    16.0,
+                    top + 18.0,
+                    SIDEBAR_W - 32.0,
+                    12.5,
+                    t.text_muted,
+                );
+            } else {
+                let visible = oc
+                    .groups()
+                    .iter()
+                    .filter(|g| oc.effective_visible(g))
+                    .count();
+                text.draw(
+                    p,
+                    &format!(
+                        "{} layer{} - {visible} visible",
+                        oc.groups().len(),
+                        if oc.groups().len() == 1 { "" } else { "s" }
+                    ),
+                    16.0,
+                    top + 18.0,
+                    12.5,
+                    t.text_muted,
+                );
+                for row in layer_rows(app) {
+                    if row.depth > 0 {
+                        // Faint tree guide at the parent
+                        // level, so nesting reads at a glance.
+                        let guide_x = row.rect.x() - 7.0;
+                        p.line(
+                            Point::new(guide_x, row.rect.y() - 2.0),
+                            Point::new(guide_x, row.rect.bottom() + 2.0),
+                            1.0,
+                            t.border,
+                        );
+                    }
+                    if row.index.is_none() {
+                        // /Order heading: a small-caps label
+                        // with a rule, indented by depth. Not
+                        // a control -- no checkbox, no focus.
+                        let label =
+                            text.fit(&row.name.to_uppercase(), 11.0, row.rect.width() - 24.0);
+                        text.draw(
+                            p,
+                            &label,
+                            row.rect.x() + 12.0,
+                            row.rect.y() + 16.0,
+                            11.0,
+                            t.text_muted,
+                        );
+                        let rule_x = row.rect.x() + 20.0 + text.width(&label, 11.0);
+                        if rule_x < row.rect.right() - 8.0 {
+                            p.line(
+                                Point::new(rule_x, row.rect.y() + 12.0),
+                                Point::new(row.rect.right() - 8.0, row.rect.y() + 12.0),
+                                1.0,
+                                t.border,
+                            );
+                        }
+                        continue;
+                    }
+                    let focused = row.index == Some(app.layer_focus);
+                    suite::list_row(
+                        p,
+                        row.rect,
+                        &suite::palette(t.kind),
+                        row.rect.contains(app.hover),
+                        focused,
+                    );
+                    if focused {
+                        p.border(row.rect, 6.0, 2.0, CRAB);
+                    }
+                    // Checkbox: filled + check when visible.
+                    let box_rect = Rect::new(row.rect.x() + 12.0, row.rect.y() + 13.0, 18.0, 18.0);
+                    if row.visible {
+                        p.rounded_rect(
+                            box_rect,
+                            4.0,
+                            if row.toggleable { CRAB } else { t.text_faint },
+                        );
+                        let c = box_rect.center();
+                        p.line(
+                            Point::new(c.x - 5.0, c.y),
+                            Point::new(c.x - 1.5, c.y + 4.0),
+                            2.0,
+                            Color::WHITE,
+                        );
+                        p.line(
+                            Point::new(c.x - 1.5, c.y + 4.0),
+                            Point::new(c.x + 5.5, c.y - 4.5),
+                            2.0,
+                            Color::WHITE,
+                        );
+                    } else {
+                        p.border(box_rect, 4.0, 1.5, t.text_faint);
+                    }
+                    let ink = if row.toggleable { t.text } else { t.text_muted };
+                    let label = text.fit(&row.name, 13.0, row.rect.width() - 52.0);
+                    text.draw(
+                        p,
+                        &label,
+                        row.rect.x() + 40.0,
+                        row.rect.y() + 20.0,
+                        13.0,
+                        ink,
+                    );
+                    let sub = if row.locked {
+                        "Locked by document".to_string()
+                    } else if !row.toggleable {
+                        format!("{} intent - always shown", row.intents.join("/"))
+                    } else if row.modified {
+                        format!(
+                            "{} - changed this session",
+                            if row.visible { "Visible" } else { "Hidden" }
+                        )
+                    } else {
+                        if row.visible { "Visible" } else { "Hidden" }.to_string()
+                    };
+                    text.draw(
+                        p,
+                        &sub,
+                        row.rect.x() + 40.0,
+                        row.rect.y() + 37.0,
+                        11.5,
+                        t.text_faint,
+                    );
+                }
+                if let Some(rect) = layer_reset_rect(app) {
+                    let pal = suite::palette(t.kind);
+                    let (color, _) = suite::button_surface(
+                        p,
+                        rect,
+                        suite::Btn::Normal,
+                        &pal,
+                        suite::BtnState {
+                            hover: rect.contains(app.hover),
+                            ..Default::default()
+                        },
+                    );
+                    text.draw_centered(p, "Reset to document defaults", rect, 12.5, color);
+                }
             }
         }
     }
@@ -3448,6 +3833,23 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
                 y += 178.0;
             }
         }
+        SidebarTab::Layers => {
+            // Pointer goes through the same semantic registry
+            // keyboard/AT see, never a parallel geometry.
+            for (rect, id, _meta) in layer_semantics(app) {
+                if rect.contains(pt) {
+                    if id == "layer-reset" {
+                        app.reset_layers();
+                    } else if let Some(index) = id
+                        .strip_prefix("layer-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        app.toggle_layer(index);
+                    }
+                    return;
+                }
+            }
+        }
         SidebarTab::Notes => {
             let items: Vec<(u64, usize)> = app
                 .annotations
@@ -3690,6 +4092,10 @@ fn main() {
                 crabby_pdf::sample::password_sample_pdf(),
             )),
             Ok("linearized") => Some(("sample.pdf", crabby_pdf::sample::linearized_sample_pdf())),
+            Ok("layers") => Some((
+                "layers-sample.pdf",
+                crabby_pdf::sample::layered_sample_pdf(),
+            )),
             _ => None,
         };
         if let Some((name, bytes)) = sample {
@@ -3727,6 +4133,32 @@ fn main() {
         &mut app,
         std::env::var("CRABBY_PDF_RENDER_STATE").ok().as_deref(),
     );
+    match std::env::var("CRABBY_PDF_TAB").as_deref() {
+        Ok("pages") => app.tab = SidebarTab::Pages,
+        Ok("notes") => app.tab = SidebarTab::Notes,
+        Ok("layers") => app.tab = SidebarTab::Layers,
+        _ => {}
+    }
+    if std::env::var_os("CRABBY_PDF_LAYERS_DEMO").is_some() {
+        // Screenshot QA: layered sample, Layers tab up, draft
+        // layer toggled on through the real toggle path.
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "layers-sample.pdf".into(),
+                crabby_pdf::sample::layered_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        if let Some(index) = app
+            .doc
+            .optional_content()
+            .groups()
+            .iter()
+            .position(|g| g.name == "Draft watermark")
+        {
+            app.toggle_layer(index);
+        }
+    }
     if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
         if let Ok(n) = page.parse::<usize>() {
             app.goto_page(n.saturating_sub(1));
@@ -4198,6 +4630,10 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
                 app.pending_focus = Some("search-field".into());
             }
             Key::Char(c) if c.eq_ignore_ascii_case(&'p') => app.dialog = Dialog::Print,
+            Key::Char(c) if c.eq_ignore_ascii_case(&'l') => {
+                app.tab = SidebarTab::Layers;
+                app.sidebar_scroll = 0.0;
+            }
             Key::Char(c) if c.eq_ignore_ascii_case(&'s') => app.save_annotations(),
             Key::Char(c) if c.eq_ignore_ascii_case(&'b') => app.bake_annotations(),
             Key::Char(c) if c.eq_ignore_ascii_case(&'z') && shift => app.redo_annotations(),
@@ -4279,6 +4715,31 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
         && a11y_nav(app, key, shift, w, h)
     {
         return;
+    }
+
+    if app.tab == SidebarTab::Layers && !app.search_open {
+        // Traversal follows the /Order display tree
+        // (headings skipped), not registration order.
+        let order = app.doc.optional_content().display_group_order();
+        let position = order.iter().position(|index| *index == app.layer_focus);
+        match key {
+            Key::Down if !order.is_empty() => {
+                let next = position.map_or(0, |pos| (pos + 1).min(order.len() - 1));
+                app.layer_focus = order[next];
+                return;
+            }
+            Key::Up if !order.is_empty() => {
+                let prev = position.map_or(0, |pos| pos.saturating_sub(1));
+                app.layer_focus = order[prev];
+                return;
+            }
+            Key::Space | Key::Enter if !order.is_empty() => {
+                let index = position.map_or(order[0], |pos| order[pos]);
+                app.toggle_layer(index);
+                return;
+            }
+            _ => {}
+        }
     }
 
     match key {
@@ -4580,6 +5041,132 @@ mod gui_wiring_tests {
         assert!(!app.search_open);
         assert!(app.annotations.items.is_empty());
         assert_eq!(app.status, status);
+    }
+
+    #[test]
+    fn layers_tab_toggles_click_keyboard_and_semantics() {
+        let doc = Document::open_bytes(&crabby_pdf::sample::layered_sample_pdf()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
+        app.tab = SidebarTab::Layers;
+        assert_eq!(sidebar_tabs().len(), 4);
+        // /Order tree: Artwork heading, Base, Review
+        // heading, Annotations, Draft, Locked, then Print
+        // marks appended (unlisted in /Order).
+        let rows = layer_rows(&app);
+        assert_eq!(rows.len(), 7);
+        let shape: Vec<(&str, usize)> = rows.iter().map(|r| (r.name.as_str(), r.depth)).collect();
+        assert_eq!(
+            shape,
+            [
+                ("Artwork", 0),
+                ("Base artwork", 1),
+                ("Review", 1),
+                ("Annotations", 2),
+                ("Draft watermark", 2),
+                ("Locked frame", 0),
+                ("Print marks", 0),
+            ]
+        );
+        assert!(
+            rows[0].index.is_none() && rows[2].index.is_none(),
+            "headings"
+        );
+        assert!(
+            rows[3].rect.x() > rows[1].rect.x() && rows[1].rect.x() > rows[5].rect.x(),
+            "indentation follows nesting"
+        );
+        assert_eq!(app.layer_focus, 0, "first display group");
+        assert!(!app.doc.page_text(0).contains("Draft layer secret"));
+
+        // Semantics: CheckBox role, checked/disabled honest.
+        let sem = layer_semantics(&app);
+        assert_eq!(sem.len(), 7, "5 toggles + 2 headings, no reset yet");
+        let heading = sem
+            .iter()
+            .find(|(_, id, _)| id.starts_with("layer-heading-"))
+            .unwrap();
+        assert_eq!(heading.2.role, Role::Group);
+        assert_eq!(heading.2.label, "Layer group Artwork");
+        let draft = sem.iter().find(|(_, id, _)| id == "layer-2").unwrap();
+        assert_eq!(draft.2.role, Role::CheckBox);
+        assert!(!draft.2.checked && !draft.2.disabled);
+        assert_eq!(draft.2.group.as_deref(), Some("Layers"));
+        assert_eq!(
+            draft.2.label, "Layer Draft watermark, in Artwork > Review, hidden",
+            "accessible name carries the /Order group path"
+        );
+        let locked = sem.iter().find(|(_, id, _)| id == "layer-3").unwrap();
+        assert!(locked.2.checked && locked.2.disabled);
+        let marks = sem.iter().find(|(_, id, _)| id == "layer-4").unwrap();
+        assert!(marks.2.checked && marks.2.disabled, "intent-exempt");
+
+        // Clicking a heading toggles nothing.
+        let rows = layer_rows(&app);
+        click(
+            &mut app,
+            rows[0].rect.center().x,
+            rows[0].rect.center().y,
+            1280.0,
+            800.0,
+        );
+        assert!(!app.doc.optional_content().has_overrides());
+
+        // Click the draft row: layer shows, text follows,
+        // reset entry appears in the registry.
+        let rows = layer_rows(&app);
+        let draft_row = rows.iter().find(|r| r.index == Some(2)).unwrap();
+        click(
+            &mut app,
+            draft_row.rect.center().x,
+            draft_row.rect.center().y,
+            1280.0,
+            800.0,
+        );
+        assert!(app.doc.page_text(0).contains("Draft layer secret"));
+        assert!(app.status.contains("shown"), "{}", app.status);
+        assert_eq!(app.layer_focus, 2);
+        assert!(layer_semantics(&app)
+            .iter()
+            .any(|(_, id, _)| id == "layer-reset"));
+
+        // Locked row click explains, changes nothing.
+        let rows = layer_rows(&app);
+        let locked_row = rows.iter().find(|r| r.index == Some(3)).unwrap();
+        click(
+            &mut app,
+            locked_row.rect.center().x,
+            locked_row.rect.center().y,
+            1280.0,
+            800.0,
+        );
+        assert!(app.status.contains("locked"), "{}", app.status);
+        assert!(app.doc.page_text(0).contains("Locked frame"));
+
+        // Keyboard: Up to Annotations, Space hides it; Down
+        // back to Draft, Enter hides the draft again.
+        handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.layer_focus, 2, "focus was on locked row 3");
+        handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.layer_focus, 1);
+        handle_key(&mut app, Key::Space, false, false, false, 1280.0, 800.0);
+        assert!(!app.doc.page_text(0).contains("Annotation layer"));
+        assert_eq!(app.view.page, 0, "Space toggles, never pages");
+        handle_key(&mut app, Key::Down, false, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert!(!app.doc.page_text(0).contains("Draft layer secret"));
+
+        // Reset button restores defaults.
+        let rect = layer_reset_rect(&app).expect("reset offered");
+        click(&mut app, rect.center().x, rect.center().y, 1280.0, 800.0);
+        assert!(app.doc.page_text(0).contains("Annotation layer"));
+        assert!(!app.doc.optional_content().has_overrides());
+        assert!(layer_reset_rect(&app).is_none());
+
+        // Ctrl+L lands on Layers. (Tab is a11y traversal on
+        // current main, not tab cycling.)
+        app.tab = SidebarTab::Outline;
+        handle_key(&mut app, Key::Char('l'), true, false, false, 1280.0, 800.0);
+        assert!(app.tab == SidebarTab::Layers);
     }
 
     #[test]

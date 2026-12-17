@@ -19,7 +19,7 @@
 //!   crabby-image-viewer --list folder        (print gallery, exit)
 //!
 //! Headless screenshot QA (same pattern as crabby-shell):
-//!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom|empty|error|slideshow
+//!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom|zoom-pan|empty|error|slideshow
 //!   CRABBY_IMAGE_THEME=light|dark|glass (or --theme)
 //!   crabby-image-viewer --demo --render out.ppm --view exif
 //!   CRABBY_UI_SCALE=125|150 --demo --render out.ppm
@@ -272,6 +272,7 @@ struct App {
     edit_drag: Option<(usize, EditStack)>,
     chrome: bool,
     slideshow: bool,
+    slide_paused: bool,
     slide_deadline: Instant,
     /// Agent facade whose slideshow flag the host window
     /// applies (gap: flag was settable but never wired).
@@ -364,6 +365,7 @@ impl App {
             edit_drag: None,
             chrome: true,
             slideshow: false,
+            slide_paused: false,
             slide_deadline: Instant::now(),
             agent: AgentApi::empty(AgentPermissions::default()),
             shuffle: false,
@@ -608,8 +610,59 @@ impl App {
         if index < self.items.len() && index != self.index {
             self.index = index;
             self.load_current();
+            self.slide_deadline = Instant::now() + Duration::from_secs(self.settings.interval_secs);
         }
     }
+
+    fn slideshow_status(&self) -> String {
+        let state = if !self.slideshow {
+            "stopped"
+        } else if self.slide_paused {
+            "paused"
+        } else {
+            "playing"
+        };
+        format!(
+            "Slideshow {state} \u{b7} {}s \u{b7} loop {} \u{b7} shuffle {} \u{b7} Space {} \u{b7} ,/. interval \u{b7} L loop \u{b7} S shuffle",
+            self.settings.interval_secs,
+            if self.settings.loop_on { "on" } else { "off" },
+            if self.shuffle { "on" } else { "off" },
+            if self.slideshow && !self.slide_paused {
+                "pause"
+            } else {
+                "play"
+            },
+        )
+    }
+
+    fn toggle_slideshow(&mut self) {
+        if !self.slideshow {
+            self.set_slideshow(true);
+        } else {
+            // Pause/resume: the show (and agent flag) stays
+            // active; Esc stops outright.
+            self.slide_paused = !self.slide_paused;
+            self.slide_deadline = Instant::now() + Duration::from_secs(self.settings.interval_secs);
+        }
+        self.status = self.slideshow_status();
+    }
+
+    fn stop_slideshow(&mut self) {
+        self.set_slideshow(false);
+        self.status = self.slideshow_status();
+    }
+
+    fn adjust_slide_interval(&mut self, delta: i64) {
+        self.settings.interval_secs = (self.settings.interval_secs as i64 + delta)
+            .clamp(MIN_INTERVAL_SECS as i64, MAX_INTERVAL_SECS as i64)
+            as u64;
+        if self.slideshow && !self.slide_paused {
+            self.slide_deadline = Instant::now() + Duration::from_secs(self.settings.interval_secs);
+        }
+        self.persist_slideshow_settings();
+        self.status = self.slideshow_status();
+    }
+
     fn step(&mut self, delta: i32) {
         if self.items.len() < 2 {
             return;
@@ -680,12 +733,46 @@ impl App {
         self.fit_pending = false;
     }
 
+    fn zoom_label(&self) -> String {
+        format!("{}%", (self.transform.scale * 100.0).round() as i64)
+    }
+
     fn zoom_by(&mut self, vp: Rect, anchor: Point, factor: f32) {
         if let Some(img) = &self.image {
             let (w, h) = (img.width, img.height);
             self.transform.zoom_at(vp, w, h, anchor, factor);
             self.fit_mode = false;
+            self.status = format!(
+                "Zoom {} \u{b7} +/\u{2212} zoom \u{b7} arrows pan \u{b7} 0 fit \u{b7} 1 actual size",
+                self.zoom_label()
+            );
         }
+    }
+
+    /// Arrow-key pan: `dx`/`dy` are the direction the view moves
+    /// (ArrowRight reveals the right side, so the image shifts
+    /// left). Returns false when that axis fits the viewport, so
+    /// the caller can fall back to photo navigation. Pan is
+    /// clamped to the image edges by `clamp_pan`.
+    fn pan_by(&mut self, vp: Rect, dx: f32, dy: f32) -> bool {
+        let Some(img) = &self.image else { return false };
+        let (w, h) = (img.width, img.height);
+        let (dw, dh) = self.transform.displayed_size(w, h);
+        let pannable =
+            (dx != 0.0 && dw > vp.width() + 0.5) || (dy != 0.0 && dh > vp.height() + 0.5);
+        if !pannable {
+            return false;
+        }
+        const STEP: f32 = 64.0;
+        self.transform.pan.x -= dx * STEP;
+        self.transform.pan.y -= dy * STEP;
+        self.transform.clamp_pan(vp, w, h);
+        self.fit_mode = false;
+        self.status = format!(
+            "Zoom {} \u{b7} arrows pan \u{b7} 0 fit \u{b7} 1 actual size",
+            self.zoom_label()
+        );
+        true
     }
 
     fn do_action(&mut self, action: Action, vp: Rect) {
@@ -721,12 +808,20 @@ impl App {
             Action::ZoomLabel | Action::Fit => {
                 self.fit_mode = true;
                 self.fit_pending = true;
+                if let Some(img) = &self.image {
+                    let fit = fit_scale(vp, img.width, img.height, self.transform.rotation);
+                    self.status = format!(
+                        "Fit {}% \u{b7} +/\u{2212} zoom \u{b7} 1 actual size",
+                        (fit * 100.0).round() as i64
+                    );
+                }
             }
             Action::Actual => {
                 if let Some(img) = &self.image {
                     let (w, h) = (img.width, img.height);
                     self.transform.set_scale_at(vp, w, h, center, 1.0);
                     self.fit_mode = false;
+                    self.status = "Actual size 100% \u{b7} arrows pan \u{b7} 0 fit".into();
                 }
             }
             Action::Rotate => {
@@ -744,10 +839,7 @@ impl App {
                     self.edit_open = false;
                 }
             }
-            Action::Slideshow => {
-                let on = !self.slideshow;
-                self.set_slideshow(on);
-            }
+            Action::Slideshow => self.toggle_slideshow(),
             Action::Theme => {
                 let next = match self.theme.kind {
                     ThemeKind::Glass => ThemeKind::Dark,
@@ -765,6 +857,7 @@ impl App {
     fn set_slideshow(&mut self, on: bool) {
         self.slideshow = on;
         self.agent.slideshow = on;
+        self.slide_paused = false;
         self.slide_deadline = Instant::now() + Duration::from_secs(self.settings.interval_secs);
         self.status = if on {
             format!(
@@ -818,7 +911,11 @@ impl App {
                 dirty = true;
             }
         }
-        if self.slideshow && self.items.len() > 1 && Instant::now() >= self.slide_deadline {
+        if self.slideshow
+            && !self.slide_paused
+            && self.items.len() > 1
+            && Instant::now() >= self.slide_deadline
+        {
             let at_end = if self.shuffle {
                 self.shuffle_bag.remaining() == 0
             } else {
@@ -826,7 +923,7 @@ impl App {
             };
             if at_end && !self.settings.loop_on {
                 self.set_slideshow(false);
-                self.status = "Slideshow ended (loop off) \u{b7} Space to replay, L loop".into();
+                self.status = "Slideshow ended (loop off) \u{b7} Space replay \u{b7} L loop".into();
             } else if self.shuffle {
                 let next = self.shuffle_bag.next(self.items.len(), self.index);
                 self.goto(next);
@@ -1343,8 +1440,10 @@ fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
         (Action::Info, "Info".into(), 52.0),
         (
             Action::Slideshow,
-            if app.slideshow {
+            if app.slideshow && !app.slide_paused {
                 "Pause".into()
+            } else if app.slideshow {
+                "Resume".into()
             } else {
                 "Play".into()
             },
@@ -2180,7 +2279,7 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
             Action::Albums => app.albums_open,
             Action::Edit => app.edit_open,
             Action::Info => app.info,
-            Action::Slideshow => app.slideshow,
+            Action::Slideshow => app.slideshow && !app.slide_paused,
             Action::Fit => app.fit_mode,
             _ => false,
         };
@@ -3696,7 +3795,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else if app.grid {
         "Click to select · double-click or Enter to open · G back to viewer".into()
     } else {
-        "Scroll zoom · drag pan · double-click fit/100% · arrows navigate · I info · V favorite · G gallery"
+        "+/− zoom · arrows pan when zoomed (navigate when fit) · 0 fit · 1 actual · I info · G gallery"
             .into()
     };
     let right = if app.image.is_none() {
@@ -4375,7 +4474,9 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
     }
     match key {
         Key::Escape => {
-            if app.edit_open {
+            if app.slideshow {
+                app.stop_slideshow();
+            } else if app.edit_open {
                 app.edit_open = false;
                 app.pending_focus = Some("action:edit".into());
             } else if app.albums_open {
@@ -4392,6 +4493,13 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
                 app.pending_focus = Some("action:info".into());
             }
         }
+        // Zoomed past the viewport: arrows pan (clamped). When the
+        // image fits, in the grid, or during a slideshow,
+        // Left/Right still navigate.
+        Key::Left if !app.grid && !app.slideshow && app.pan_by(vp, -1.0, 0.0) => {}
+        Key::Right if !app.grid && !app.slideshow && app.pan_by(vp, 1.0, 0.0) => {}
+        Key::Up if !app.grid && !app.slideshow && app.pan_by(vp, 0.0, -1.0) => {}
+        Key::Down if !app.grid && !app.slideshow && app.pan_by(vp, 0.0, 1.0) => {}
         Key::Left => app.step(-1),
         Key::Right => app.step(1),
         Key::Home => app.goto(0),
@@ -4567,7 +4675,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow, S shuffle, L loop, ,/. interval, P pause/replay animation,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll/+/- zoom, drag pan, double-click fit/100%, arrows pan when zoomed (navigate when fit),\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow play/pause, Esc stop,\n,/. slideshow interval, L loop, S shuffle, P pause/replay animation,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -4660,7 +4768,8 @@ fn demo_multipage_tiff() -> Vec<u8> {
 /// the real app model into the surface being captured, and
 /// unknown names are inert. States: viewer (default), gallery,
 /// albums, library, edit, anim, apng, exif/info, zoom, empty,
-/// error, slideshow, tiff-pages, edit-crop.
+/// error, slideshow, slideshow-controls, slideshow-settings,
+/// tiff-pages, edit-crop.
 fn apply_render_state(app: &mut App, state: &str) {
     match state {
         "gallery" | "grid" => app.grid = true,
@@ -4772,6 +4881,13 @@ fn apply_render_state(app: &mut App, state: &str) {
             // Applied after first layout below via a marker status.
             app.status = "__zoom__".into();
         }
+        "zoom-pan" => {
+            app.fit_mode = false;
+            app.fit_pending = false;
+            // Keyboard zoom + arrow pan, applied after first
+            // layout below via a marker status.
+            app.status = "__zoom_pan__".into();
+        }
         "empty" => {
             // Launch state with nothing open: the real
             // draw_empty surface (drop/paste hint + demo
@@ -4788,6 +4904,7 @@ fn apply_render_state(app: &mut App, state: &str) {
             app.edit_open = false;
             app.info = false;
             app.slideshow = false;
+            app.slide_paused = false;
             app.album_filter = None;
             app.album_title.clear();
             app.status.clear();
@@ -4818,8 +4935,23 @@ fn apply_render_state(app: &mut App, state: &str) {
             app.edit_open = false;
             app.info = false;
             app.slideshow = false;
+            app.slide_paused = false;
             app.status.clear();
             app.rebuild_library();
+        }
+        "slideshow-controls" => {
+            // Drive the real keyboard path: start, interval
+            // 3s -> 5s, shuffle on, loop off.
+            app.slideshow = false;
+            app.slide_paused = false;
+            app.settings = SlideshowSettings::default();
+            app.shuffle = false;
+            let vp = app.last_vp;
+            key(app, Key::Space, false, vp);
+            key(app, Key::Char('.'), false, vp);
+            key(app, Key::Char('.'), false, vp);
+            key(app, Key::Char('s'), false, vp);
+            key(app, Key::Char('l'), false, vp);
         }
         "edit-crop" => {
             // Crop/rotate edit state driven through the real
@@ -5005,6 +5137,19 @@ fn main() {
                 3.0,
             );
             app.info = true;
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+        }
+        if app.status == "__zoom_pan__" {
+            app.status.clear();
+            let vp = viewport(&app, w as f32, h as f32);
+            app.apply_fit(vp);
+            // Drive the real keyboard path: zoom in, then pan.
+            for _ in 0..4 {
+                key(&mut app, Key::Char('+'), false, vp);
+            }
+            key(&mut app, Key::Right, false, vp);
+            key(&mut app, Key::Right, false, vp);
+            key(&mut app, Key::Down, false, vp);
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         }
         let mut ppm = format!("P6\n{pw} {ph}\n255\n").into_bytes();
@@ -5356,6 +5501,76 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn keyboard_zoom_pan_clamp_and_reset() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        let vp = Rect::new(0.0, top_h(), 900.0, 600.0);
+        app.apply_fit(vp);
+        let fit = app.transform.scale;
+        assert!(app.fit_mode || app.transform.pan == Point::ZERO);
+        // Fit: Left/Right navigate photos, no pan.
+        let idx = app.index;
+        key(&mut app, Key::Right, false, vp);
+        assert_eq!(app.index, idx + 1);
+        assert_eq!(app.transform.pan, Point::ZERO);
+        app.apply_fit(vp);
+        // '+' zooms in with a status label; '=' is the same key.
+        key(&mut app, Key::Char('+'), false, vp);
+        assert!(app.transform.scale > fit && !app.fit_mode);
+        assert!(app.status.starts_with("Zoom "), "{}", app.status);
+        let zoomed = app.transform.scale;
+        key(&mut app, Key::Char('-'), false, vp);
+        assert!(app.transform.scale < zoomed);
+        // '1' is actual size.
+        key(&mut app, Key::Char('1'), false, vp);
+        assert!((app.transform.scale - 1.0).abs() < 1e-6);
+        assert!(app.status.contains("Actual size 100%"), "{}", app.status);
+        // Zoom well past the viewport, then arrows pan (clamped),
+        // and do not navigate.
+        for _ in 0..6 {
+            key(&mut app, Key::Char('+'), false, vp);
+        }
+        let idx = app.index;
+        key(&mut app, Key::Right, false, vp);
+        assert_eq!(app.index, idx, "zoomed arrows pan, not navigate");
+        assert!(app.transform.pan.x < 0.0, "Right reveals right side");
+        key(&mut app, Key::Down, false, vp);
+        assert!(app.transform.pan.y < 0.0, "Down reveals bottom");
+        assert!(app.status.contains("arrows pan"), "{}", app.status);
+        for _ in 0..100 {
+            key(&mut app, Key::Right, false, vp);
+            key(&mut app, Key::Down, false, vp);
+        }
+        let (dw, dh) = app.transform.displayed_size(
+            app.image.as_ref().unwrap().width,
+            app.image.as_ref().unwrap().height,
+        );
+        assert!(
+            (app.transform.pan.x + (dw - vp.width()) / 2.0).abs() < 0.5,
+            "pan clamped x"
+        );
+        assert!(
+            (app.transform.pan.y + (dh - vp.height()) / 2.0).abs() < 0.5,
+            "pan clamped y"
+        );
+        // '0' resets to fit: pending fit reapplies centred.
+        key(&mut app, Key::Char('0'), false, vp);
+        assert!(app.fit_mode && app.fit_pending);
+        assert!(app.status.starts_with("Fit "), "{}", app.status);
+        app.apply_fit(vp);
+        assert_eq!(app.transform.pan, Point::ZERO);
+        assert!((app.transform.scale - fit).abs() < 1e-6);
+        // Grid arrows still navigate even when zoomed.
+        for _ in 0..6 {
+            key(&mut app, Key::Char('+'), false, vp);
+        }
+        app.grid = true;
+        let idx = app.index;
+        key(&mut app, Key::Right, false, vp);
+        assert_eq!(app.index, idx + 1, "grid Right navigates");
+    }
+
+    #[test]
     fn edit_panel_keyboard_depth_focus_coarse_reset_aspect_flip_rotate_undo() {
         let mut app = App::new(suite::theme_for(ThemeKind::Light));
         app.open_demo();
@@ -5536,6 +5751,79 @@ mod gui_wiring_tests {
         let sidecar = app.library.to_sidecar();
         assert!(sidecar.contains("keeper"));
     }
+
+    #[test]
+    fn keyboard_slideshow_controls_pause_interval_loop_shuffle() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        let vp = Rect::new(0.0, top_h(), 1180.0, 600.0);
+        assert!(app.items.len() > 2);
+        // Space starts; status carries interval/loop/shuffle.
+        key(&mut app, Key::Space, false, vp);
+        assert!(app.slideshow && !app.slide_paused);
+        assert!(app.status.contains("3s"), "{}", app.status);
+        assert!(app.status.contains("loop on"), "{}", app.status);
+        // Interval keys clamp 1..=30.
+        key(&mut app, Key::Char('.'), false, vp);
+        assert_eq!(app.settings.interval_secs, 4);
+        key(&mut app, Key::Char(','), false, vp);
+        key(&mut app, Key::Char(','), false, vp);
+        key(&mut app, Key::Char(','), false, vp);
+        assert_eq!(app.settings.interval_secs, 1);
+        app.adjust_slide_interval(100);
+        assert_eq!(app.settings.interval_secs, 30);
+        app.adjust_slide_interval(-27);
+        assert_eq!(app.settings.interval_secs, 3);
+        // Space pauses (tick does not advance), Space resumes.
+        key(&mut app, Key::Space, false, vp);
+        assert!(app.slideshow && app.slide_paused);
+        assert!(app.status.contains("paused"), "{}", app.status);
+        let idx = app.index;
+        app.slide_deadline = Instant::now() - Duration::from_secs(1);
+        app.tick();
+        assert_eq!(app.index, idx);
+        // Manual next/prev still work while paused.
+        key(&mut app, Key::Right, false, vp);
+        assert_eq!(app.index, (idx + 1) % app.items.len());
+        key(&mut app, Key::Left, false, vp);
+        assert_eq!(app.index, idx);
+        key(&mut app, Key::Space, false, vp);
+        assert!(!app.slide_paused);
+        // Loop off: advance past last ends the show.
+        key(&mut app, Key::Char('l'), false, vp);
+        assert!(!app.settings.loop_on);
+        app.goto(app.items.len() - 1);
+        app.slide_deadline = Instant::now() - Duration::from_secs(1);
+        app.tick();
+        assert!(!app.slideshow);
+        assert!(app.status.contains("ended (loop off)"), "{}", app.status);
+        // Loop on wraps.
+        key(&mut app, Key::Char('l'), false, vp);
+        key(&mut app, Key::Space, false, vp);
+        app.slide_deadline = Instant::now() - Duration::from_secs(1);
+        app.tick();
+        assert_eq!(app.index, 0);
+        assert!(app.slideshow);
+        // Shuffle advance never repeats current.
+        key(&mut app, Key::Char('s'), false, vp);
+        assert!(app.shuffle);
+        for _ in 0..12 {
+            let before = app.index;
+            app.slide_deadline = Instant::now() - Duration::from_secs(1);
+            app.tick();
+            assert_ne!(app.index, before);
+        }
+        // Escape stops outright (distinct from pause).
+        key(&mut app, Key::Escape, false, vp);
+        assert!(!app.slideshow && !app.slide_paused);
+        assert!(app.status.contains("stopped"), "{}", app.status);
+        // Render state drives the same keys.
+        apply_render_state(&mut app, "slideshow-controls");
+        assert!(app.slideshow && !app.slide_paused);
+        assert_eq!(app.settings.interval_secs, 5);
+        assert!(app.shuffle && !app.settings.loop_on);
+    }
+
     #[test]
     fn agent_slideshow_flag_is_applied_by_host_and_gui_syncs_back() {
         let mut app = App::new(suite::theme_for(ThemeKind::Light));
@@ -5553,11 +5841,14 @@ mod gui_wiring_tests {
             "{}",
             app.status
         );
-        // GUI Space pause syncs back into the agent flag.
+        // GUI Space pauses (show and agent flag stay active);
+        // Esc stops and syncs back into the agent flag.
         let vp = app.last_vp;
         key(&mut app, Key::Space, false, vp);
+        assert!(app.slideshow && app.slide_paused && app.agent.slideshow);
+        assert!(app.status.contains("paused"), "{}", app.status);
+        key(&mut app, Key::Escape, false, vp);
         assert!(!app.slideshow && !app.agent.slideshow);
-        assert_eq!(app.status, "Slideshow paused");
         // Agent stop/start round-trip; no-change tick is inert
         // for the flag (deadline in future, no advance).
         app.agent.set_slideshow(true, false, 1_700_000_001).unwrap();
