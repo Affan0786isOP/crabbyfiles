@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
-    export_all_markdown_with_attachments, export_note_markdown,
+    export_all_markdown_with_attachments, export_note_markdown_to_new_file,
     export_notebook_markdown_with_attachments, import_markdown_dir_with_attachments, link_summary,
     load_store, now_unix, orphan_notes, outgoing_links, parse_markdown, related_notes,
     relative_date, rename_note, restore_revision_rewriting_links, rewrite_inbound_links,
@@ -1237,21 +1237,16 @@ impl App {
                 }
             }
             _ => {
-                let file = format!("{}.md", slugify(note.display_title()));
                 let dir = self
                     .store_path
                     .as_ref()
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                     .unwrap_or_else(|| PathBuf::from("."));
-                // Never silently overwrite an earlier export.
-                let mut path = dir.join(&file);
-                let mut n = 2;
-                while path.exists() {
-                    path = dir.join(format!("{}-{n}.md", slugify(note.display_title())));
-                    n += 1;
-                }
-                match std::fs::write(&path, export_note_markdown(&self.store, &note)) {
-                    Ok(()) => self.status = format!("Exported markdown to {}", path.display()),
+                // Never overwrite an earlier export or follow a
+                // planted symlink: create_new private file with
+                // slug suffixing inside the helper.
+                match export_note_markdown_to_new_file(&self.store, &note, &dir) {
+                    Ok(path) => self.status = format!("Exported markdown to {}", path.display()),
                     Err(e) => self.status = format!("Export failed: {e}"),
                 }
             }

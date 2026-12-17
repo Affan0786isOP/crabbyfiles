@@ -50,11 +50,11 @@ pub use model::{
 };
 pub use persist::{
     deserialize_store, export_all_markdown, export_all_markdown_with_attachments,
-    export_live_markdown, export_note_markdown, export_notebook_markdown,
-    export_notebook_markdown_with_attachments, import_into, import_markdown_dir,
-    import_markdown_dir_with_attachments, load_store, parse_imported_markdown, save_store,
-    serialize_store, slugify, ExportReport, ImportReport, ImportedAttachment, ImportedNote,
-    StoreError,
+    export_live_markdown, export_note_markdown, export_note_markdown_to_new_file,
+    export_notebook_markdown, export_notebook_markdown_with_attachments, import_into,
+    import_markdown_dir, import_markdown_dir_with_attachments, load_store, parse_imported_markdown,
+    save_store, serialize_store, slugify, ExportReport, ImportReport, ImportedAttachment,
+    ImportedNote, StoreError,
 };
 pub use png::encode_png_argb;
 pub use search::{parse_query, phrase_occurrences, FieldFilter, Hit, ParsedQuery, SearchIndex};
