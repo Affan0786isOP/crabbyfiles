@@ -8,6 +8,23 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-17 (chief batch A + round 16 landing)
+
+- Worker PRs #105/#106/#107/#108/#110/#113 (Terminal find
+  modes, Calculator statistics depth, Paint screenshot
+  trios, Clipboard byte budget, Clock saturating model,
+  Paint zoom clipping; #103 already merged upstream) plus
+  round-16 Explorer FTP SIZE/REST resume, Browser
+  hsl()/hwb()/modern rgb(), Mail LIST-STATUS sidebar
+  badges, Calendar BYHOUR/BYMINUTE/BYSECOND, Backup sparse
+  zero-chunk storage, Office Sheets XMATCH and Store signed
+  manifest expiry merged (see CHANGELOG "chief batch A +
+  round 16 landing"). Gallery 1519 PNGs, refs == disk, no
+  new exact duplicates (pre-existing
+  media-aac-huffman/synth trio byte-identical). Still open:
+  real-server FTP/IMAP proof and real-Windows/Mac proof
+  (mock/synthetic fixtures only).
+
 ## Closed 2026-12-17 (chief round 14 landing)
 
 - Worker PRs #72-#86, #88-#93 plus round-14 Backup/Office/
