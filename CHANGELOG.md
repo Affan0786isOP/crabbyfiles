@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Paint screenshot coverage, 2026-12-16)
+- **Paint**: screenshot QA states for the radial gradient
+  (`--view gradient`, applied through the real
+  `gradient_fill` drag-commit path), filled shapes
+  (`--view shapes`: rounded rectangle, ellipse, triangle,
+  star with Fill shapes on) and the existing selected
+  editable-text state (`--view text-selected`, previously
+  uncaptured), each in Light/Dark/Glass
+  (`paint-{gradient,shapes,text-selected}-{light,dark,glass}.png`,
+  Paint 21 to 30 shots, gallery 1066 to 1075). All nine
+  visually inspected; no clipping or overlap. Screenshot
+  states only — no Paint behaviour changed. Headless VM
+  renders at fixed 1280x820; no real-hardware/high-DPI
+  claim.
+
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
   cross-validated, closing the linearized placeholder limit.
