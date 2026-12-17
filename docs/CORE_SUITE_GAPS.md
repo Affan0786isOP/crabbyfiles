@@ -339,7 +339,7 @@ nothing here claims real-Windows/Mac proof.
 7. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
    coverage as those apps deepen. (Archive 25, Paint 18,
-   Explorer properties 10 after this round; gallery 961 PNGs,
+   Explorer properties 10 after this round; gallery 964 PNGs,
    index recounted.)
 8. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
