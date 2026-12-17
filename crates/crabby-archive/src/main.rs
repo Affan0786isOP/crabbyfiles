@@ -63,6 +63,10 @@
 //! CRABBY_ARCHIVE_FORMAT=zip|tar|tar.gz|7z preselects the create format,
 //! CRABBY_ARCHIVE_RENDER_STATE=filtered|multi-select|no-matches
 //! drives the sample into those listing states for screenshot QA.
+//! CRABBY_UI_SCALE=<pct> (shared suite density override) also
+//! scales the headless framebuffer: 125% renders 1600x1000 and
+//! 150% renders 1920x1200 physical pixels for the same
+//! 1280x800 logical window (issue #11 display-scale QA).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -101,7 +105,33 @@ fn cmd_h() -> f32 {
 fn status_h() -> f32 {
     30.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
 }
-const SIDE_W: f32 = 272.0;
+/// Effective layout scale: UI scale and text scale compose in
+/// `text()`, so spacing derived from it tracks both sliders.
+fn scale_s() -> f32 {
+    crabby_suite_ui::current_density()
+        .text()
+        .max(crabby_suite_ui::current_density().ui())
+}
+/// Sidebar width grows sub-linearly with scale: enough for the
+/// larger info labels without starving the listing table.
+fn side_width_for(s: f32) -> f32 {
+    (272.0 * s.max(0.5).sqrt()).min(360.0)
+}
+fn side_w() -> f32 {
+    side_width_for(scale_s())
+}
+/// Headless render geometry for a UI-scale percent: logical
+/// window stays 1280x800, framebuffer (physical px) and the
+/// painter scale grow with the percent, mirroring a HiDPI
+/// window at that display scale. 100% is the historical size.
+fn render_dimensions(ui_scale_pct: u16) -> (u32, u32, f32) {
+    let scale = ui_scale_pct as f32 / 100.0;
+    (
+        (1280.0 * scale).round() as u32,
+        (800.0 * scale).round() as u32,
+        scale,
+    )
+}
 /// Density-scaled (was const 34.0 at 100%).
 fn row_h() -> f32 {
     34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
@@ -1201,12 +1231,13 @@ enum Btn {
 
 fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
     // (id, rect, label, primary)
-    let y = title_h() + 8.0;
+    let y = title_h() + 8.0 * scale_s();
     let mut x = 14.0;
     let mut out = Vec::new();
     let mut push =
         |id: Btn, label: String, width: f32, primary: bool, gap: f32, out: &mut Vec<_>| {
-            out.push((id, Rect::new(x, y, width, 32.0), label, primary));
+            let width = width * scale_s().sqrt();
+            out.push((id, Rect::new(x, y, width, 32.0 * scale_s()), label, primary));
             x += width + 8.0 + gap;
         };
     push(
@@ -1261,7 +1292,12 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
     );
     out.push((
         Btn::Theme,
-        Rect::new(w - 132.0, 10.0, 118.0, 32.0),
+        Rect::new(
+            w - 14.0 - 118.0 * scale_s().sqrt(),
+            10.0,
+            118.0 * scale_s().sqrt(),
+            32.0 * scale_s(),
+        ),
         format!("Theme: {}", app.theme_label()),
         false,
     ));
@@ -1270,23 +1306,25 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
 
 fn table_rect(w: f32, h: f32) -> Rect {
     Rect::new(
-        SIDE_W + 14.0,
-        title_h() + cmd_h() + 58.0,
-        (w - SIDE_W - 28.0).max(200.0),
-        (h - title_h() - cmd_h() - status_h() - 70.0).max(120.0),
+        side_w() + 14.0,
+        title_h() + cmd_h() + 58.0 * scale_s(),
+        (w - side_w() - 28.0).max(200.0),
+        (h - title_h() - cmd_h() - status_h() - 70.0 * scale_s()).max(120.0),
     )
 }
 
 /// Listing controls row above the table: filter field, Sort,
 /// Preview, overwrite mode. (filter, sort, preview, overwrite)
 fn listing_controls(w: f32) -> (Rect, Rect, Rect, Rect) {
-    let x = SIDE_W + 14.0;
-    let y = title_h() + cmd_h() + 12.0;
-    let table_w = (w - SIDE_W - 28.0).max(200.0);
-    let filter = Rect::new(x, y, (table_w - 560.0).max(160.0), 34.0);
-    let sort = Rect::new(filter.right() + 8.0, y, 196.0, 34.0);
-    let preview = Rect::new(sort.right() + 8.0, y, 104.0, 34.0);
-    let overwrite = Rect::new(preview.right() + 8.0, y, 220.0, 34.0);
+    let x = side_w() + 14.0;
+    let y = title_h() + cmd_h() + 12.0 * scale_s();
+    let table_w = (w - side_w() - 28.0).max(200.0);
+    let ch = 34.0 * scale_s();
+    let cw = scale_s().sqrt();
+    let filter = Rect::new(x, y, (table_w - 560.0 * cw).max(160.0), ch);
+    let sort = Rect::new(filter.right() + 8.0, y, 196.0 * cw, ch);
+    let preview = Rect::new(sort.right() + 8.0, y, 104.0 * cw, ch);
+    let overwrite = Rect::new(preview.right() + 8.0, y, 220.0 * cw, ch);
     (filter, sort, preview, overwrite)
 }
 
@@ -1294,15 +1332,15 @@ fn listing_controls(w: f32) -> (Rect, Rect, Rect, Rect) {
 fn sidebar_rect(h: f32) -> Rect {
     Rect::new(
         14.0,
-        title_h() + cmd_h() + 12.0,
-        SIDE_W - 14.0,
-        h - title_h() - cmd_h() - status_h() - 24.0,
+        title_h() + cmd_h() + 12.0 * scale_s(),
+        side_w() - 14.0,
+        h - title_h() - cmd_h() - status_h() - 24.0 * scale_s(),
     )
 }
 
 /// Baseline y of the first create-queue row in the sidebar.
 fn queue_first_baseline(h: f32) -> f32 {
-    sidebar_rect(h).y() + 216.0
+    sidebar_rect(h).y() + 216.0 * scale_s()
 }
 
 // ---------- drawing ----------
@@ -1380,21 +1418,26 @@ fn draw_lock(p: &mut Painter, cx: f32, cy: f32, color: Color) {
 
 /// Inspect dialog geometry shared by draw + registry.
 fn inspect_rect(app: &App, w: f32, h: f32) -> Rect {
-    let dw = (w - 160.0).min(640.0);
-    let dh = (92.0 + app.inspect_lines().len() as f32 * 24.0).min(h - 120.0);
+    let dw = (w - 80.0).min(640.0 * scale_s().sqrt());
+    let dh = ((92.0 + app.inspect_lines().len() as f32 * 24.0) * scale_s()).min(h - 40.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
 /// Preview dialog geometry shared by draw + registry.
 fn preview_rect(lines: usize, w: f32, h: f32) -> Rect {
-    let dw = (w - 160.0).min(760.0);
-    let dh = (120.0 + lines as f32 * 20.0).min(h - 120.0);
+    let dw = (w - 80.0).min(760.0 * scale_s().sqrt());
+    let dh = ((120.0 + lines as f32 * 20.0) * scale_s()).min(h - 40.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
 /// Visible Close button in inspect/preview dialogs.
 fn dialog_close_rect(d: Rect) -> Rect {
-    Rect::new(d.right() - 110.0, d.y() + 16.0, 86.0, 30.0)
+    Rect::new(
+        d.right() - 24.0 - 86.0 * scale_s().sqrt(),
+        d.y() + 16.0 * scale_s(),
+        86.0 * scale_s().sqrt(),
+        30.0 * scale_s(),
+    )
 }
 
 /// Paint the visible Close button shared by inspect/preview.
@@ -1526,8 +1569,13 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         let side = sidebar_rect(h);
         let first = queue_first_baseline(h);
         for (i, item) in app.queue.items.iter().take(9).enumerate() {
-            let baseline = first + i as f32 * 24.0;
-            let remove = Rect::new(side.right() - 32.0, baseline - 16.0, 20.0, 20.0);
+            let baseline = first + i as f32 * 24.0 * scale_s();
+            let remove = Rect::new(
+                side.right() - 32.0,
+                baseline - 16.0 * scale_s(),
+                20.0 * scale_s(),
+                20.0 * scale_s(),
+            );
             app.hits.push_semantic(
                 remove,
                 format!("queue-remove:{i}"),
@@ -1579,10 +1627,12 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
     {
         let table = table_rect(w, h);
         let entries = app.visible();
-        let visible = ((table.height() - 48.0) / row_h()).floor().max(1.0) as usize;
+        let visible = ((table.height() - 48.0 * scale_s()) / row_h())
+            .floor()
+            .max(1.0) as usize;
         let start = app.scroll.min(entries.len().saturating_sub(1));
         for (vi, entry) in entries.iter().skip(start).take(visible).enumerate() {
-            let ry = table.y() + 42.0 + vi as f32 * row_h();
+            let ry = table.y() + 42.0 * scale_s() + vi as f32 * row_h();
             let row = Rect::new(table.x() + 8.0, ry, table.width() - 16.0, row_h() - 2.0);
             let label = if entry.is_dir {
                 format!("{}, folder", entry.name)
@@ -1634,13 +1684,25 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     p.fill_rect(Rect::new(0.0, title_h() - 1.0, w, 1.0), pal.accent);
     suite::button_surface(
         &mut p,
-        Rect::new(14.0, 10.0, 32.0, 32.0),
+        Rect::new(14.0, 10.0, 32.0 * scale_s(), 32.0 * scale_s()),
         suite::Btn::Accent,
         &pal,
         suite::BtnState::default(),
     );
-    suite::crab_mark(&mut p, Point::new(30.0, 27.0), 9.0, Color::WHITE);
-    text.draw(&mut p, "Crabby Archive", 56.0, 25.0, 16.0, Color::WHITE);
+    suite::crab_mark(
+        &mut p,
+        Point::new(14.0 + 16.0 * scale_s(), 10.0 + 17.0 * scale_s()),
+        9.0 * scale_s(),
+        Color::WHITE,
+    );
+    text.draw(
+        &mut p,
+        "Crabby Archive",
+        14.0 + 42.0 * scale_s(),
+        25.0 * scale_s(),
+        16.0,
+        Color::WHITE,
+    );
     let sub = format!(
         "{}  ·  {}  ·  {} files  ·  {}{}",
         app.doc.display_name,
@@ -1651,9 +1713,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     text.draw(
         &mut p,
-        &text.fit(&sub, 12.0, w - 430.0),
-        56.0,
-        43.0,
+        &text.fit(&sub, 12.0, w - 430.0 * scale_s().sqrt()),
+        14.0 + 42.0 * scale_s(),
+        43.0 * scale_s(),
         12.0,
         Color::rgb(0xb4, 0xc4, 0xd8),
     );
@@ -1677,13 +1739,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 ..Default::default()
             },
         );
-        let label = text.fit(&label, 13.0, r.width() - 14.0);
+        let label = text.fit(&label, 13.0, r.width() - 8.0);
         let lw = text.width(&label, 13.0);
         text.draw(
             &mut p,
             &label,
             r.center().x - lw / 2.0,
-            r.center().y + 4.5,
+            r.center().y + 4.5 * scale_s(),
             13.0,
             fg,
         );
@@ -1698,9 +1760,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         p.border(side, 10.0, 1.0, t.border);
     }
     let sx = side.x() + 16.0;
-    let mut sy = side.y() + 30.0;
+    let mut sy = side.y() + 30.0 * scale_s();
     text.draw(&mut p, "Archive", sx, sy, 14.0, t.text);
-    sy += 12.0;
+    sy += 12.0 * scale_s();
     let info: Vec<(String, String)> = vec![
         ("Format".into(), format_label(app.doc.format).into()),
         ("Archive size".into(), format_size(app.doc.archive_size)),
@@ -1716,42 +1778,66 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         ),
     ];
     for (k, v) in info {
-        sy += 22.0;
-        text.draw(&mut p, &k, sx, sy, 12.5, t.text_muted);
+        sy += 22.0 * scale_s();
+        // Fit the label against the value so long labels
+        // ("Password-protected") never run under it at scale.
+        let label = text.fit(
+            &k,
+            12.5,
+            (side.width() - 40.0 - text.width(&v, 12.5)).max(40.0),
+        );
+        text.draw(&mut p, &label, sx, sy, 12.5, t.text_muted);
         text.draw_right(&mut p, &v, side.right() - 16.0, sy, 12.5, t.text);
     }
-    sy += 34.0;
-    p.fill_rect(Rect::new(sx, sy - 14.0, side.width() - 32.0, 1.0), t.border);
-    text.draw(&mut p, "Create queue", sx, sy + 8.0, 14.0, t.text);
-    sy += 30.0;
+    sy += 34.0 * scale_s();
+    p.fill_rect(
+        Rect::new(sx, sy - 14.0 * scale_s(), side.width() - 32.0, 1.0),
+        t.border,
+    );
+    text.draw(
+        &mut p,
+        "Create queue",
+        sx,
+        sy + 8.0 * scale_s(),
+        14.0,
+        t.text,
+    );
+    sy += 30.0 * scale_s();
     if app.queue.items.is_empty() {
-        let hint = Rect::new(sx, sy, side.width() - 32.0, 86.0);
+        // Cap the hint above the pinned health card; line
+        // offsets below scale with the capped height.
+        let hint_h =
+            (86.0 * scale_s()).min((side.bottom() - 108.0 * scale_s() - 12.0 - sy).max(48.0));
+        let hint = Rect::new(sx, sy, side.width() - 32.0, hint_h);
         p.rounded_rect(hint, 8.0, t.control);
         p.border(hint, 8.0, 1.0, if app.drag_over { CRAB } else { t.border });
-        text.draw(
-            &mut p,
-            "Drop files here to queue",
-            sx + 14.0,
-            sy + 30.0,
-            12.5,
-            t.text_muted,
-        );
-        text.draw(
-            &mut p,
-            "them for a new archive.",
-            sx + 14.0,
-            sy + 50.0,
-            12.5,
-            t.text_muted,
-        );
-        text.draw(
-            &mut p,
-            "Drop an archive to open it.",
-            sx + 14.0,
-            sy + 70.0,
-            12.5,
-            t.text_faint,
-        );
+        // Two lines when the capped hint is too short for
+        // three scaled baselines without overlap.
+        let hint_lines: [(&str, f32, Color); 3] = if hint_h < 80.0 * scale_s() {
+            [
+                ("Drop files here to queue.", 36.0, t.text_muted),
+                ("Drop an archive to open it.", 62.0, t.text_faint),
+                ("", 86.0, t.text_faint),
+            ]
+        } else {
+            [
+                ("Drop files here to queue", 30.0, t.text_muted),
+                ("them for a new archive.", 50.0, t.text_muted),
+                ("Drop an archive to open it.", 70.0, t.text_faint),
+            ]
+        };
+        for (line, off, color) in hint_lines {
+            if !line.is_empty() {
+                text.draw(
+                    &mut p,
+                    &text.fit(line, 12.5, hint.width() - 24.0),
+                    sx + 14.0,
+                    sy + hint_h * off / 86.0,
+                    12.5,
+                    color,
+                );
+            }
+        }
     } else {
         for item in app.queue.items.iter().take(9) {
             let (mark, color) = match item.state {
@@ -1769,7 +1855,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             text.draw(&mut p, &name, sx + 28.0, sy, 12.5, t.text);
             text.draw_right(&mut p, mark, side.right() - 38.0, sy, 11.5, color);
             // Remove control for this queue row.
-            let remove = Rect::new(side.right() - 32.0, sy - 16.0, 20.0, 20.0);
+            let remove = Rect::new(
+                side.right() - 32.0,
+                sy - 16.0 * scale_s(),
+                20.0 * scale_s(),
+                20.0 * scale_s(),
+            );
             if remove.contains(app.hover) {
                 p.rounded_rect(remove, 5.0, t.surface_hover);
             }
@@ -1781,7 +1872,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 12.0,
                 t.text_muted,
             );
-            sy += 24.0;
+            sy += 24.0 * scale_s();
         }
         if app.queue.items.len() > 9 {
             text.draw(
@@ -1799,7 +1890,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // duplicates / case collisions / unsafe names / savings.
     {
         let health = analyze_listing(&app.doc.entries);
-        let card = Rect::new(sx, side.bottom() - 108.0, side.width() - 32.0, 92.0);
+        let card = Rect::new(
+            sx,
+            side.bottom() - 108.0 * scale_s(),
+            side.width() - 32.0,
+            92.0 * scale_s(),
+        );
         p.rounded_rect(card, 10.0, t.control);
         p.border(card, 10.0, 1.0, t.border);
         p.fill_rect(
@@ -1814,7 +1910,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut p,
             "LISTING HEALTH",
             card.x() + 14.0,
-            card.y() + 24.0,
+            card.y() + 24.0 * scale_s(),
             11.0,
             t.text_faint,
         );
@@ -1823,7 +1919,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut p,
             &verdict,
             card.x() + 14.0,
-            card.y() + 46.0,
+            card.y() + 46.0 * scale_s(),
             12.5,
             t.text,
         );
@@ -1840,12 +1936,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut p,
             &detail,
             card.x() + 14.0,
-            card.y() + 68.0,
+            card.y() + 68.0 * scale_s(),
             11.5,
             t.text_muted,
         );
         let queue_line = if app.queue.items.is_empty() {
-            "Create preflight runs before writing".to_string()
+            if scale_s() > 1.3 {
+                "Preflight before writing".to_string()
+            } else {
+                "Create preflight runs before writing".to_string()
+            }
         } else {
             format!("{} queued for create preflight", app.queue.ready_count())
         };
@@ -1854,7 +1954,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut p,
             &queue_line,
             card.x() + 14.0,
-            card.y() + 84.0,
+            card.y() + 84.0 * scale_s(),
             11.5,
             t.text_faint,
         );
@@ -1884,7 +1984,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut p,
             &text.fit(&shown, 13.0, filter.width() - 20.0),
             filter.x() + 12.0,
-            filter.center().y + 5.0,
+            filter.center().y + 5.0 * scale_s(),
             13.0,
             color,
         );
@@ -1919,7 +2019,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 &mut p,
                 &label,
                 r.center().x - lw / 2.0,
-                r.center().y + 4.5,
+                r.center().y + 4.5 * scale_s(),
                 12.5,
                 fg,
             );
@@ -1945,7 +2045,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let tx = table.x() + 16.0;
     let tw = table.width() - 32.0;
     let col_x = |off: f32| tx + off.min(tw - 60.0) * (tw / 860.0).min(1.0);
-    let header_y = table.y() + 26.0;
+    let header_y = table.y() + 26.0 * scale_s();
     for (label, off, right) in cols {
         if right {
             text.draw_right(
@@ -1963,7 +2063,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     p.fill_rect(
         Rect::new(
             table.x() + 12.0,
-            table.y() + 36.0,
+            table.y() + 36.0 * scale_s(),
             table.width() - 24.0,
             1.0,
         ),
@@ -1976,15 +2076,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut p,
             &format!("No entries match filter {:?}.", app.filter),
             tx,
-            table.y() + 72.0,
+            table.y() + 72.0 * scale_s(),
             13.0,
             t.text_muted,
         );
     }
-    let visible = ((table.height() - 48.0) / row_h()).floor().max(1.0) as usize;
+    let visible = ((table.height() - 48.0 * scale_s()) / row_h())
+        .floor()
+        .max(1.0) as usize;
     let start = app.scroll.min(entries.len().saturating_sub(1));
     for (vi, entry) in entries.iter().skip(start).take(visible).enumerate() {
-        let ry = table.y() + 42.0 + vi as f32 * row_h();
+        let ry = table.y() + 42.0 * scale_s() + vi as f32 * row_h();
         let row = Rect::new(table.x() + 8.0, ry, table.width() - 16.0, row_h() - 2.0);
         suite::list_row(
             &mut p,
@@ -1993,7 +2095,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             row.contains(app.hover),
             app.selected.contains(&entry.index),
         );
-        let base = ry + 21.0;
+        let base = ry + 21.0 * scale_s();
         if entry.is_dir {
             draw_folder(&mut p, tx, ry + 7.0);
         } else {
@@ -2088,12 +2190,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut p,
             "Inspect archive",
             d.x() + 24.0,
-            d.y() + 38.0,
+            d.y() + 38.0 * scale_s(),
             19.0,
             pal.ink,
         );
         draw_dialog_close(app, text, &mut p, d, &pal);
-        let mut ly = d.y() + 72.0;
+        let mut ly = d.y() + 72.0 * scale_s();
         for line in &lines {
             if ly > d.bottom() - 20.0 {
                 break;
@@ -2106,7 +2208,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 13.0,
                 pal.ink,
             );
-            ly += 24.0;
+            ly += 24.0 * scale_s();
         }
     }
 
@@ -2134,7 +2236,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             pal.ink,
         );
         draw_dialog_close(app, text, &mut p, d, &pal);
-        let mut ly = d.y() + 70.0;
+        let mut ly = d.y() + 70.0 * scale_s();
         for line in lines {
             if ly > d.bottom() - 18.0 {
                 break;
@@ -2147,7 +2249,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 12.5,
                 pal.ink,
             );
-            ly += 20.0;
+            ly += 20.0 * scale_s();
         }
     }
 
@@ -2331,13 +2433,26 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Rect::new(0.0, h - status_h(), w, 1.0),
         pal.accent.with_alpha(160),
     );
-    let status = text.fit(&app.status, 12.0, w - 470.0);
-    text.draw(&mut p, &status, 14.0, h - 10.0, 12.0, pal.on_chrome);
+    let keys = if scale_s() > 1.3 {
+        "Tab · E extract · T test · I inspect · P preview"
+    } else {
+        "Tab focus  ·  E extract  ·  T test  ·  I inspect  ·  P preview  ·  Ctrl+F filter"
+    };
+    let keys_w = text.width(keys, 12.0);
+    let status = text.fit(&app.status, 12.0, (w - keys_w - 42.0).max(80.0));
+    text.draw(
+        &mut p,
+        &status,
+        14.0,
+        h - 10.0 * scale_s(),
+        12.0,
+        pal.on_chrome,
+    );
     text.draw_right(
         &mut p,
-        "Tab focus  ·  E extract  ·  T test  ·  I inspect  ·  P preview  ·  Ctrl+F filter",
+        keys,
         w - 14.0,
-        h - 10.0,
+        h - 10.0 * scale_s(),
         12.0,
         pal.on_chrome_muted,
     );
@@ -2605,7 +2720,12 @@ fn main() {
     );
 
     if let Ok(path) = std::env::var("CRABBY_ARCHIVE_RENDER") {
-        let (w, h) = (1280u32, 800u32);
+        // Logical window is always 1280x800; the framebuffer
+        // grows with the UI/display scale (CRABBY_UI_SCALE),
+        // like a HiDPI window, so scale QA shots carry real
+        // physical pixels instead of an upscaled 100% render.
+        let (w, h, render_scale) =
+            render_dimensions(crabby_suite_ui::current_density().ui_scale_pct);
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_ARCHIVE_RENDER_STATE").as_deref() == Ok("a11y-focus") {
             app.inspect = false;
@@ -2613,7 +2733,7 @@ fn main() {
                 "Keyboard focus on Extract All. Tab moves, Enter or Space activates.".into();
             // Warm draw registers the controls; Tab to Extract
             // All so the focus ring is visible in the shot.
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            draw(&mut app, &text, &mut fb, 1280.0, 800.0, render_scale);
             for _ in 0..24 {
                 if app.a11y.focused_id() == Some("extract-all") {
                     break;
@@ -2621,7 +2741,7 @@ fn main() {
                 app.handle_key(Key::Tab, Modifiers::NONE);
             }
         }
-        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        draw(&mut app, &text, &mut fb, 1280.0, 800.0, render_scale);
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
@@ -3193,6 +3313,21 @@ mod gui_wiring_tests {
                 "{issues:?}"
             );
         }
+    }
+
+    #[test]
+    fn display_scale_dimensions_and_sidebar_grow() {
+        // Issue #11: logical window fixed, physical framebuffer
+        // and painter scale track the UI-scale percent exactly.
+        assert_eq!(render_dimensions(100), (1280, 800, 1.0));
+        assert_eq!(render_dimensions(125), (1600, 1000, 1.25));
+        assert_eq!(render_dimensions(150), (1920, 1200, 1.5));
+        // Sidebar widens sub-linearly and is capped, so scaled
+        // info labels fit without starving the listing table.
+        assert_eq!(side_width_for(1.0), 272.0);
+        assert!(side_width_for(1.25) > side_width_for(1.0));
+        assert!(side_width_for(1.5) > side_width_for(1.25));
+        assert_eq!(side_width_for(4.0), 360.0);
     }
 
     #[test]
