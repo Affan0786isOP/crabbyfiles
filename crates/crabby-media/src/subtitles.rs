@@ -8,10 +8,12 @@
 //! [`CueSheet`] by [`load_embedded_cues`]; unsupported embedded
 //! codecs (bitmap PGS/VobSub/DVB, WebVTT-in-Matroska) are
 //! labeled as not extracted and yield no cue sheet. Embedded
-//! MP4/M4A text/subtitle tracks (`tx3g`/`stpp`/`wvtt`/...)
-//! are listed from the [`crate::mp4`] probe with language
-//! flags; their cue payloads are not extracted yet and the
-//! label says so.
+//! MP4/M4A text/subtitle tracks are listed from the
+//! [`crate::mp4`] probe with language flags, and
+//! `tx3g`/`text`/`wvtt`/`stpp` cues are extracted from the
+//! sample tables by [`load_embedded_cues`]; other entries
+//! (`clcp`, generic `sbtl`/`subt`, ...) and fragmented-MP4
+//! samples are labeled as not extracted and yield no sheet.
 
 use std::path::{Path, PathBuf};
 
@@ -220,9 +222,12 @@ pub fn embedded_from_matroska(info: &crate::matroska::MatroskaInfo) -> Vec<Subti
 }
 
 /// Embedded subtitle tracks declared by an MP4/M4A
-/// container probe, in track order. Cue payloads are not
-/// extracted yet, which the label states; these tracks
-/// yield no cue sheet from [`load_embedded_cues`].
+/// container probe, in track order. Tracks whose sample
+/// entry extracts (`tx3g`/`text`/`wvtt`/`stpp`) yield a cue
+/// sheet from [`load_embedded_cues`]; the rest say so in
+/// their label. A fragmented file's subtitle samples live
+/// in `moof` fragments and are not extracted, which the
+/// label also states.
 pub fn embedded_from_mp4(info: &crate::mp4::Mp4Info) -> Vec<SubtitleTrack> {
     info.subtitle_tracks()
         .map(|track| {
@@ -236,12 +241,19 @@ pub fn embedded_from_mp4(info: &crate::mp4::Mp4Info) -> Vec<SubtitleTrack> {
                 None if !language.is_empty() && language != "und" => language_name(&language),
                 None => "Subtitles".to_string(),
             };
-            SubtitleTrack {
-                language,
-                label: format!(
+            let extractable = crate::mp4::embedded_subtitle_codec_supported(&track.sample_entry)
+                && !(info.fragmented && track.sample_count == 0);
+            let label = if extractable {
+                format!("{base} (embedded, {})", track.codec_label)
+            } else {
+                format!(
                     "{base} (embedded, {}, cues not extracted)",
                     track.codec_label
-                ),
+                )
+            };
+            SubtitleTrack {
+                language,
+                label,
                 format: SubtitleFormat::Embedded,
                 path: None,
                 embedded_track: Some(track.id as u64),
@@ -284,17 +296,26 @@ pub fn discover_embedded(media_path: &Path) -> Vec<SubtitleTrack> {
     Vec::new()
 }
 
-/// Extract the cue sheet for an embedded Matroska/WebM
-/// subtitle track from its media file. Reads the whole file
-/// (cluster walk), like the video opener. `None` when the
-/// track is a sidecar, the file cannot be read/parsed, or the
-/// track's codec is not extracted.
+/// Extract the cue sheet for an embedded subtitle track
+/// from its media file: Matroska/WebM by cluster walk,
+/// MP4/M4A/MOV by sample-table walk. Reads the whole file,
+/// like the video opener. `None` when the track is a
+/// sidecar, the file cannot be read/parsed, or the track's
+/// codec is not extracted.
 pub fn load_embedded_cues(media_path: &Path, track: &SubtitleTrack) -> Option<CueSheet> {
     let track_number = track.embedded_track?;
     let data = std::fs::read(media_path).ok()?;
-    let extraction = crate::matroska::extract_subtitle_cues(&data).ok()?;
-    let cues = extraction.track(track_number)?;
-    Some(CueSheet::from_matroska(cues, extraction.duration_secs))
+    if crate::matroska::looks_like_ebml(&data) {
+        let extraction = crate::matroska::extract_subtitle_cues(&data).ok()?;
+        let cues = extraction.track(track_number)?;
+        return Some(CueSheet::from_matroska(cues, extraction.duration_secs));
+    }
+    if crate::mp4::looks_like_isobmff(&data) || crate::track::is_isobmff_path(media_path) {
+        let extraction = crate::mp4::extract_subtitle_cues(&data).ok()?;
+        let cues = extraction.track(track_number as u32)?;
+        return Some(CueSheet::from_mp4(cues, extraction.duration_secs));
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -353,6 +374,44 @@ impl CueSheet {
                         .filter(|ns| *ns > 0)
                         .map(|ns| cue.start_secs + ns as f64 / 1_000_000_000.0)
                 })
+                .or_else(|| {
+                    track.cues[i + 1..]
+                        .iter()
+                        .map(|next| next.start_secs)
+                        .find(|start| *start > cue.start_secs)
+                })
+                .or_else(|| container_duration_secs.filter(|end| *end > cue.start_secs));
+            let Some(end_secs) = end_secs.filter(|end| *end > cue.start_secs) else {
+                continue;
+            };
+            cues.push(Cue {
+                start_secs: cue.start_secs,
+                end_secs,
+                text,
+            });
+        }
+        cues.sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
+        Self { cues }
+    }
+
+    /// Build a display cue sheet from extracted MP4 cues:
+    /// markup is cleaned for display, and a zero-delta cue
+    /// (end unknown) is bounded by the next cue's start,
+    /// else by the container duration; a cue with no usable
+    /// bound is dropped rather than shown forever. Explicit
+    /// sample ends are kept as stored.
+    pub fn from_mp4(
+        track: &crate::mp4::Mp4SubtitleCues,
+        container_duration_secs: Option<f64>,
+    ) -> Self {
+        let mut cues = Vec::new();
+        for (i, cue) in track.cues.iter().enumerate() {
+            let text = strip_markup(&cue.text);
+            if text.is_empty() {
+                continue;
+            }
+            let end_secs = cue
+                .end_secs
                 .or_else(|| {
                     track.cues[i + 1..]
                         .iter()
@@ -719,18 +778,72 @@ mod tests {
         assert_eq!(sel.active, None);
     }
     #[test]
-    fn embedded_mp4_subtitles_are_listed_not_extracted() {
-        let info = crate::mp4::parse_mp4(&crate::mp4::test_fixtures::sample_mp4()).unwrap();
+    fn embedded_mp4_subtitles_are_listed_and_extracted() {
+        let data = crate::mp4::test_fixtures::sample_mp4();
+        let info = crate::mp4::parse_mp4(&data).unwrap();
         let tracks = embedded_from_mp4(&info);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].embedded_track, Some(3));
         assert_eq!(tracks[0].language, "spa");
         assert!(
-            tracks[0].label.contains("cues not extracted"),
+            !tracks[0].label.contains("cues not extracted"),
             "{}",
             tracks[0].label
         );
         assert!(tracks[0].path.is_none());
+
+        // The sample's tx3g samples (cue, gap, cue, gap)
+        // load through the same surface as Matroska cues.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-media-mp4-subs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("harbor.mp4");
+        std::fs::write(&movie, &data).unwrap();
+        assert_eq!(discover_embedded(&movie).len(), 1);
+        let sheet = load_embedded_cues(&movie, &tracks[0]).unwrap();
+        assert_eq!(sheet.cues.len(), 2, "{:?}", sheet.cues);
+        assert_eq!(sheet.cue_at(1.0).unwrap().text, "Hola");
+        assert!(sheet.cue_at(3.0).is_none(), "gap sample");
+        assert_eq!(sheet.cue_at(6.0).unwrap().text, "Segundo\nlinea");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_mp4_unsupported_entry_is_labeled_not_extracted() {
+        use crate::mp4::test_fixtures::{subtitle_mp4, tx3g_sample};
+        // clcp closed captions: listed, honestly not extracted.
+        let data = subtitle_mp4(b"clcp", b"sbtl", 1000, &[(2000, tx3g_sample("CC"))]);
+        let info = crate::mp4::parse_mp4(&data).unwrap();
+        let tracks = embedded_from_mp4(&info);
+        assert_eq!(tracks.len(), 1);
+        assert!(
+            tracks[0].label.contains("cues not extracted"),
+            "{}",
+            tracks[0].label
+        );
+        let dir =
+            std::env::temp_dir().join(format!("crabby-media-clcp-subs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("captions.mp4");
+        std::fs::write(&movie, &data).unwrap();
+        assert!(load_embedded_cues(&movie, &tracks[0]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_mp4_ffmpeg_fixture_cues_clean_for_display() {
+        // Same ffmpeg-generated mov_text fixture as the mp4
+        // cross-check (tx3g track, Spanish).
+        let data = include_bytes!("../tests/fixtures/subs-movtext-ffmpeg.mp4");
+        let extraction = crate::mp4::extract_subtitle_cues(data).unwrap();
+        assert_eq!(extraction.tracks.len(), 1);
+        let sheet = CueSheet::from_mp4(&extraction.tracks[0], extraction.duration_secs);
+        assert_eq!(sheet.cues.len(), 3);
+        assert_eq!(sheet.cue_at(1.0).unwrap().text, "Hello harbor");
+        assert!(sheet.cue_at(2.5).is_none());
+        assert_eq!(sheet.cue_at(3.5).unwrap().text, "Second line\ntwo rows");
+        assert_eq!(sheet.cue_at(6.0).unwrap().text, "Third cue");
+        assert!(sheet.cue_at(6.5).is_none());
     }
 
     #[test]
