@@ -196,6 +196,11 @@ struct App {
     /// Explicit `--view audit` demo fixture: in-memory audit
     /// findings for screenshot QA; reclaim refuses, nothing deletes.
     audit_demo: bool,
+    /// Explicit `--view policy` demo fixture: in-memory
+    /// pin/skip/hold policy plus a test-signed manifest so the
+    /// held-offer decisions can be screenshot/QA'd. Policy
+    /// buttons refuse in this mode and nothing persists.
+    policy_demo: bool,
     /// Persisted real state (installed/history/channel/anti-
     /// rollback clock). Preview seed state is never written here.
     state: StoreState,
@@ -254,6 +259,13 @@ fn store_home() -> PathBuf {
     std::env::var_os("CRABBY_STORE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("crabby-store"))
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl App {
@@ -356,6 +368,7 @@ impl App {
             library_audit: None,
             reclaim_armed: false,
             audit_demo: false,
+            policy_demo: false,
             state,
             persisted,
             state_blocked,
@@ -396,6 +409,155 @@ impl App {
         if self.persisted {
             self.persist();
         }
+    }
+
+    /// Persist a policy mutation the same way channel changes
+    /// persist: only once a real state file exists, so preview
+    /// policy never creates one. Returns the honesty suffix.
+    fn policy_changed(&mut self, what: String) {
+        if self.persisted {
+            if self.persist() {
+                self.status = what;
+            }
+        } else {
+            self.status = format!("{what} (preview only; not persisted)");
+        }
+    }
+
+    fn policy_guard(&mut self) -> bool {
+        if self.policy_demo {
+            self.status =
+                "Demo policy preview (in-memory only): policy changes are disabled here and nothing was persisted"
+                    .into();
+            return false;
+        }
+        if self.state_blocked {
+            self.status =
+                "Store state file is malformed; refusing to change update policy until it is fixed"
+                    .into();
+            return false;
+        }
+        true
+    }
+
+    /// Pin the selected app at its installed version: offers
+    /// beyond the pin are held by policy evaluation.
+    fn pin_selected(&mut self) {
+        if !self.policy_guard() {
+            return;
+        }
+        let id = self.selected.clone();
+        let Some(installed) = self
+            .store
+            .state(&id)
+            .installed_version()
+            .cloned()
+            .or_else(|| self.state.installed.get(&id).cloned())
+        else {
+            self.status = format!("Pin refused: {id} is not installed, nothing to pin at");
+            return;
+        };
+        if self.state.pinned.get(&id) == Some(&installed) {
+            self.state.clear_pin(&id);
+            self.policy_changed(format!("Pin removed for {id}; updates offered normally"));
+        } else {
+            self.state.set_pin(&id, installed.clone());
+            self.policy_changed(format!(
+                "Pinned {id} at v{installed}; offers beyond the pin will be held"
+            ));
+        }
+    }
+
+    /// Skip exactly the update version currently offered for the
+    /// selected app; a later version is offered normally.
+    fn skip_selected_offer(&mut self) {
+        if !self.policy_guard() {
+            return;
+        }
+        let id = self.selected.clone();
+        let available = match self.store.state(&id) {
+            InstallState::UpdateAvailable { available, .. } => Some(available.clone()),
+            _ => self
+                .remote_manifest
+                .as_ref()
+                .and_then(|m| m.entry(&id))
+                .filter(|e| {
+                    self.state
+                        .installed
+                        .get(&id)
+                        .is_some_and(|installed| e.version > *installed)
+                })
+                .map(|e| e.version.clone()),
+        };
+        let Some(available) = available else {
+            self.status = format!("Skip refused: no update is offered for {id} right now");
+            return;
+        };
+        if self.state.skipped.get(&id) == Some(&available) {
+            self.state.clear_skip(&id);
+            self.policy_changed(format!("Skip removed for {id} v{available}"));
+        } else {
+            self.state.skip_version(&id, available.clone());
+            self.policy_changed(format!(
+                "Skipped {id} v{available}; a later version will be offered normally"
+            ));
+        }
+    }
+
+    /// Toggle the global 7-day update hold.
+    fn toggle_hold(&mut self) {
+        if !self.policy_guard() {
+            return;
+        }
+        let now = now_unix();
+        if self.state.hold_active(now) {
+            self.state.clear_hold();
+            self.policy_changed("Update hold cleared; offers evaluated normally".into());
+        } else {
+            self.state.hold_updates(now, 7);
+            self.policy_changed(
+                "Updates held for 7 days; verified offers will be shown as held, not installed"
+                    .into(),
+            );
+        }
+    }
+
+    fn clear_policy(&mut self) {
+        if !self.policy_guard() {
+            return;
+        }
+        let n = self.state.clear_update_policy();
+        if n == 0 {
+            self.status = "No pin, skip, or hold to clear".into();
+        } else {
+            self.policy_changed(format!(
+                "Cleared update policy ({n} pin/skip/hold entr{} removed)",
+                if n == 1 { "y" } else { "ies" }
+            ));
+        }
+    }
+
+    /// Split verified offers into (offered, held-by-policy)
+    /// under the persisted pin/skip/hold policy at `now`.
+    fn policy_filtered_offers(
+        &self,
+        manifest: &Manifest,
+        offers: &[UpdateOffer],
+        now: i64,
+    ) -> (Vec<UpdateOffer>, Vec<(UpdateOffer, OfferDecision)>) {
+        let mut policy = self.state.update_policy();
+        policy.channel = self.channel.clone();
+        let evaluated = evaluate_offers(offers, &Channel::parse(&manifest.channel), &policy, now);
+        let mut offered = Vec::new();
+        let mut held = Vec::new();
+        for (offer, decision) in evaluated {
+            if decision.is_offer() {
+                offered.push(offer);
+            } else {
+                held.push((offer, decision));
+            }
+        }
+        (offered, held)
     }
 
     fn visible(&self) -> Vec<&AppEntry> {
@@ -954,6 +1116,61 @@ impl App {
                 .into();
     }
 
+    /// Explicit demo fixture (`--view policy`, for screenshot
+    /// QA): in-memory pin + skip + hold policy and a test-signed,
+    /// verified manifest offering newer versions, so the channel
+    /// dialog shows each held-offer decision. `policy_demo`
+    /// makes the policy buttons refuse; nothing persists.
+    fn seed_policy_demo(&mut self) {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        state.record_install("com.crabbyfiles.task-manager", v("0.1.2"), 100);
+        state.set_pin("com.crabbyfiles.files", v("0.1.3"));
+        state.skip_version("com.crabbyfiles.task-manager", v("0.1.3"));
+        state.hold_updates(now_unix(), 7);
+        self.state = state;
+        self.persisted = false;
+        self.state_blocked = false;
+        self.policy_demo = true;
+        self.store
+            .set_installed("com.crabbyfiles.files", v("0.1.3"));
+        self.store
+            .set_installed("com.crabbyfiles.task-manager", v("0.1.2"));
+        let entry = |app_id: &str, version: &str| {
+            let artifact = format!("{app_id}-{version}-demo-artifact");
+            ManifestEntry {
+                app_id: app_id.into(),
+                version: v(version),
+                size_bytes: artifact.len() as u64,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(artifact.as_bytes())),
+                url: format!("https://example.invalid/{app_id}-{version}-demo.zip"),
+                release_notes: "Demo entry from the test manifest".into(),
+                deltas: Vec::new(),
+            }
+        };
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            entries: vec![
+                entry("com.crabbyfiles.files", "0.1.4"),
+                entry("com.crabbyfiles.task-manager", "0.1.3"),
+            ],
+        };
+        let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        signed
+            .verify(&pubkey)
+            .expect("demo manifest verifies against the test key");
+        self.remote_manifest = Some(signed.manifest);
+        self.selected = "com.crabbyfiles.files".to_string();
+        self.view = View::Updates;
+        self.channel_dialog = true;
+        self.status =
+            "Demo update-policy preview (test-signed manifest, in-memory only): policy changes are disabled in preview and persist nothing"
+                .into();
+    }
+
     /// Re-hash every installed/staged artifact and classify it
     /// against the persisted state (and the verified remote
     /// manifest, when one has been fetched). Read-only.
@@ -1189,6 +1406,36 @@ impl App {
                 "Assessed against {id} v{version} (first installed)."
             ));
         }
+        // Persisted pin/skip/hold policy, shown whether or not a
+        // manifest has been fetched yet.
+        let now = now_unix();
+        if self.state.pinned.is_empty()
+            && self.state.skipped.is_empty()
+            && !self.state.hold_active(now)
+        {
+            lines.push("Update policy: no pin, skip, or hold set.".into());
+        }
+        for (id, pin) in &self.state.pinned {
+            lines.push(format!(
+                "Policy: {id} pinned at v{pin} (later offers held)."
+            ));
+        }
+        for (id, skipped) in &self.state.skipped {
+            lines.push(format!("Policy: {id} v{skipped} skipped."));
+        }
+        if self.state.hold_active(now) {
+            let until = self.state.hold_until_unix.unwrap_or(now);
+            let days = ((until - now) + 86_399) / 86_400;
+            lines.push(format!(
+                "Policy: all updates held ({days} day{} remaining).",
+                if days == 1 { "" } else { "s" }
+            ));
+        }
+        if self.policy_demo {
+            lines.push(
+                "Preview/demo: policy changes are disabled here; nothing will be persisted.".into(),
+            );
+        }
         match &self.remote_manifest {
             Some(manifest) => {
                 let installed_vec: Vec<(String, Version)> = installed
@@ -1196,12 +1443,10 @@ impl App {
                     .map(|(id, v)| ((*id).clone(), (*v).clone()))
                     .collect();
                 let offers = check_updates(&installed_vec, manifest);
-                let policy = UpdatePolicy {
-                    channel: self.channel.clone(),
-                    ..Default::default()
-                };
+                let mut policy = self.state.update_policy();
+                policy.channel = self.channel.clone();
                 let evaluated =
-                    evaluate_offers(&offers, &Channel::parse(&manifest.channel), &policy, 0);
+                    evaluate_offers(&offers, &Channel::parse(&manifest.channel), &policy, now);
                 if evaluated.is_empty() {
                     lines.push("Policy: no offers in the verified manifest.".into());
                 }
@@ -1248,7 +1493,7 @@ impl App {
                 "Rollback: no known-good earlier version recorded in real install history.".into(),
             ),
         }
-        lines.push("Click channel buttons below to switch policy channel.".into());
+        lines.push("Pin/Skip act on the selected app; Hold pauses all offers for 7 days.".into());
         lines
     }
 
@@ -1308,6 +1553,12 @@ impl App {
             match msg {
                 RemoteMsg::Checked(Ok((manifest, offers, freshness))) => {
                     self.checking = false;
+                    // Pin/skip/hold policy gates which verified
+                    // offers become installable UpdateAvailable
+                    // states; held offers stay visible in the
+                    // channel dialog with their decision label.
+                    let (offers, held) =
+                        self.policy_filtered_offers(&manifest, &offers, now_unix());
                     let known: Vec<String> =
                         self.catalog.apps.iter().map(|a| a.id.clone()).collect();
                     apply_update_offers(&mut self.store, &offers, &known);
@@ -1320,15 +1571,22 @@ impl App {
                         self.state.note_accepted_manifest(epoch);
                         self.persist();
                     }
-                    self.status = if offers.is_empty() {
+                    self.status = if offers.is_empty() && held.is_empty() {
                         format!(
                             "Up to date (manifest signature verified, {})",
                             freshness.label()
                         )
-                    } else {
+                    } else if held.is_empty() {
                         format!(
                             "{} update(s) available (manifest signature verified, {})",
                             offers.len(),
+                            freshness.label()
+                        )
+                    } else {
+                        format!(
+                            "{} update(s) available, {} held by update policy (manifest signature verified, {})",
+                            offers.len(),
+                            held.len(),
                             freshness.label()
                         )
                     };
@@ -1873,7 +2131,8 @@ fn channel_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     } else {
         0.0
     };
-    let dh = (138.0 + lines.len() as f32 * 25.0 + rollback_extra).min(h - 60.0);
+    // +52 for the pin/skip/hold/clear policy button row.
+    let dh = (190.0 + lines.len() as f32 * 25.0 + rollback_extra).min(h - 60.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -1896,6 +2155,51 @@ fn channel_buttons(app: &App, w: f32, h: f32) -> Vec<(Channel, Rect)> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PolicyAction {
+    Pin,
+    Skip,
+    Hold,
+    Clear,
+}
+
+fn policy_buttons(app: &App, w: f32, h: f32) -> Vec<(PolicyAction, String, bool, Rect)> {
+    let d = channel_dialog_rect(app, w, h);
+    let bw = (d.width() - 48.0 - 24.0) / 4.0;
+    let hold_active = app.state.hold_active(now_unix());
+    let pinned = app.state.pinned.contains_key(&app.selected);
+    [
+        (PolicyAction::Pin, "Pin selected".to_string(), pinned),
+        (PolicyAction::Skip, "Skip offer".to_string(), false),
+        (
+            PolicyAction::Hold,
+            if hold_active {
+                "Clear hold".to_string()
+            } else {
+                "Hold 7 days".to_string()
+            },
+            hold_active,
+        ),
+        (PolicyAction::Clear, "Clear policy".to_string(), false),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (action, label, active))| {
+        (
+            action,
+            label,
+            active,
+            Rect::new(
+                d.x() + 24.0 + i as f32 * (bw + 8.0),
+                d.bottom() - 108.0,
+                bw,
+                36.0,
+            ),
+        )
+    })
+    .collect()
+}
+
 /// (confirm row, data-risk row, execute button) when a rollback
 /// is offered; `None` means no rollback controls are shown.
 fn rollback_controls(app: &App, w: f32, h: f32) -> Option<(Rect, Rect, Rect)> {
@@ -1905,9 +2209,9 @@ fn rollback_controls(app: &App, w: f32, h: f32) -> Option<(Rect, Rect, Rect)> {
     let d = channel_dialog_rect(app, w, h);
     let row_w = d.width() - 48.0;
     Some((
-        Rect::new(d.x() + 24.0, d.bottom() - 172.0, row_w, 28.0),
-        Rect::new(d.x() + 24.0, d.bottom() - 140.0, row_w, 28.0),
-        Rect::new(d.right() - 214.0, d.bottom() - 104.0, 190.0, 36.0),
+        Rect::new(d.x() + 24.0, d.bottom() - 224.0, row_w, 28.0),
+        Rect::new(d.x() + 24.0, d.bottom() - 192.0, row_w, 28.0),
+        Rect::new(d.right() - 214.0, d.bottom() - 156.0, 190.0, 36.0),
     ))
 }
 
@@ -1986,9 +2290,9 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     );
     let controls = rollback_controls(app, w, h);
     let lines_bottom = if controls.is_some() {
-        d.bottom() - 190.0
+        d.bottom() - 242.0
     } else {
-        d.bottom() - 76.0
+        d.bottom() - 128.0
     };
     let mut ly = d.y() + 78.0;
     for line in app.channel_lines() {
@@ -2044,6 +2348,9 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             confirmed && data_ack,
             app.hover,
         );
+    }
+    for (_, label, active, r) in policy_buttons(app, w, h) {
+        draw_button(p, text, theme, r, &label, active, app.hover);
     }
     for (ch, r) in channel_buttons(app, w, h) {
         draw_button(p, text, theme, r, ch.name(), ch == app.channel, app.hover);
@@ -2608,6 +2915,17 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
+        for (action, _, _, r) in policy_buttons(app, w, h) {
+            if r.contains(pt) {
+                match action {
+                    PolicyAction::Pin => app.pin_selected(),
+                    PolicyAction::Skip => app.skip_selected_offer(),
+                    PolicyAction::Hold => app.toggle_hold(),
+                    PolicyAction::Clear => app.clear_policy(),
+                }
+                return;
+            }
+        }
         for (ch, r) in channel_buttons(app, w, h) {
             if r.contains(pt) {
                 app.set_channel(ch);
@@ -2696,7 +3014,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --audit-library [--home <dir>] [--reclaim]
@@ -3347,6 +3665,7 @@ fn main() {
                     Some("rollback") => View::Updates,
                     Some("plan") => View::Detail,
                     Some("audit") => View::Library,
+                    Some("policy") => View::Updates,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -3452,6 +3771,11 @@ fn main() {
         // Labeled demo fixture only; reclaim refuses and
         // nothing deletes (see `seed_audit_demo`).
         app.seed_audit_demo();
+    }
+    if args.iter().any(|a| a == "policy") {
+        // Labeled demo fixture only; policy buttons refuse and
+        // nothing persists (see `seed_policy_demo`).
+        app.seed_policy_demo();
     }
     if args.iter().any(|a| a == "rollback") {
         // Labeled demo fixture only; execution refuses and
@@ -3594,6 +3918,116 @@ mod gui_wiring_tests {
         // Uninstall removes the persisted record.
         app.uninstall("com.crabbyfiles.files");
         assert!(load_state(&dir).unwrap().unwrap().installed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_policy_actions_persist_and_gate_offers() {
+        let dir = std::env::temp_dir().join(format!("crabby-store-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = |s: &str| Version::parse(s).unwrap();
+        // Preview: policy mutates in memory, creates no state file.
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.selected = "com.crabbyfiles.files".into();
+        app.pin_selected();
+        assert_eq!(app.state.pinned["com.crabbyfiles.files"], v("0.1.3"));
+        assert!(
+            !state_path(&dir).exists(),
+            "preview policy must not persist"
+        );
+        assert!(app.status.contains("preview only"), "{}", app.status);
+
+        // Persisted: pin/skip/hold round-trip through the file and
+        // gate verified offers with honest decision labels.
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        state.record_install("com.crabbyfiles.task-manager", v("0.1.2"), 100);
+        save_state(&dir, &state).unwrap();
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.selected = "com.crabbyfiles.files".into();
+        app.pin_selected();
+        app.selected = "com.crabbyfiles.task-manager".into();
+        let _ = app.store.apply(
+            "com.crabbyfiles.task-manager",
+            StoreEvent::UpdateFound {
+                available: v("0.1.3"),
+            },
+        );
+        app.skip_selected_offer();
+        let loaded = load_state(&dir).unwrap().unwrap();
+        assert_eq!(loaded.pinned["com.crabbyfiles.files"], v("0.1.3"));
+        assert_eq!(loaded.skipped["com.crabbyfiles.task-manager"], v("0.1.3"));
+
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            entries: Vec::new(),
+        };
+        let offer = |id: &str, from: &str, to: &str| UpdateOffer {
+            app_id: id.into(),
+            installed: v(from),
+            available: v(to),
+            size_bytes: 1,
+            release_notes: String::new(),
+            delta_size_bytes: None,
+        };
+        let offers = vec![
+            offer("com.crabbyfiles.files", "0.1.3", "0.1.4"),
+            offer("com.crabbyfiles.task-manager", "0.1.2", "0.1.3"),
+            offer("com.crabbyfiles.task-manager", "0.1.2", "0.1.4"),
+        ];
+        let (offered, held) = app.policy_filtered_offers(&manifest, &offers, 1_000);
+        assert_eq!(offered.len(), 1, "later version past the skip is offered");
+        assert_eq!(offered[0].available, v("0.1.4"));
+        assert_eq!(held.len(), 2);
+        assert!(held[0].1.label().contains("Pinned at v0.1.3"));
+        assert!(held[1].1.label().contains("skipped"));
+
+        // Hold gates everything, then clears; both persist.
+        app.toggle_hold();
+        assert!(load_state(&dir).unwrap().unwrap().hold_active(now_unix()));
+        let (offered, held) = app.policy_filtered_offers(&manifest, &offers, now_unix());
+        assert!(offered.is_empty() && held.len() == 3);
+        let lines = app.channel_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("pinned at v0.1.3")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("all updates held")),
+            "{lines:?}"
+        );
+        app.clear_policy();
+        let loaded = load_state(&dir).unwrap().unwrap();
+        assert!(loaded.pinned.is_empty() && loaded.skipped.is_empty());
+        assert_eq!(loaded.hold_until_unix, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_demo_refuses_changes_and_shows_held_decisions() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-policy-demo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.seed_policy_demo();
+        let lines = app.channel_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Pinned at v0.1.3")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("all updates held")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Preview/demo: policy")),
+            "{lines:?}"
+        );
+        app.clear_policy();
+        assert!(!app.state.pinned.is_empty(), "demo clear must refuse");
+        assert!(app.status.contains("disabled"), "{}", app.status);
+        assert!(!state_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
