@@ -52,7 +52,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::state::StoreState;
-use crate::{format_bytes, hex_encode, Manifest, Version};
+use crate::{format_bytes, hex_encode, Manifest, Version, MAX_ARTIFACT_BYTES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactLocation {
@@ -279,6 +279,9 @@ fn sorted_entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut out = Vec::new();
     let read = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in read {
+        if out.len() >= 4096 {
+            return Err(format!("{}: too many entries to audit", dir.display()));
+        }
         let entry = entry.map_err(|e| e.to_string())?;
         out.push((
             entry.file_name().to_string_lossy().into_owned(),
@@ -429,8 +432,15 @@ fn audit_version_dir(
         Integrity::MissingMarker
     } else {
         let marker_path = marker.unwrap();
-        let parsed = fs::read_to_string(&marker_path)
+        let parsed = fs::symlink_metadata(&marker_path)
             .map_err(|e| e.to_string())
+            .and_then(|m| {
+                if m.len() > 64 * 1024 {
+                    Err("marker too large".to_string())
+                } else {
+                    fs::read_to_string(&marker_path).map_err(|e| e.to_string())
+                }
+            })
             .and_then(|text| parse_marker(&text, location.marker_header()));
         match parsed {
             Err(why) => Integrity::BadMarker(why),
@@ -438,6 +448,11 @@ fn audit_version_dir(
                 if m_app != app_id || m_version != *version {
                     Integrity::BadMarker(format!(
                         "marker is for {m_app} v{m_version}, directory is {app_id} v{version}"
+                    ))
+                } else if size_bytes > MAX_ARTIFACT_BYTES {
+                    Integrity::Corrupt(format!(
+                        "artifact is {} over the size cap; not hashed",
+                        format_bytes(size_bytes)
                     ))
                 } else {
                     match hash_file(artifact.as_ref().unwrap()) {
@@ -654,12 +669,13 @@ pub fn audit_library(home: &Path, state: &StoreState, manifest: Option<&Manifest
             &b.entry_name,
         ))
     });
-    let total_bytes = findings.iter().map(|f| f.size_bytes).sum();
+    let total_bytes = findings
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes));
     let reclaimable_bytes = findings
         .iter()
         .filter(|f| f.reclaimable)
-        .map(|f| f.size_bytes)
-        .sum();
+        .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes));
     LibraryAudit {
         findings,
         total_bytes,
@@ -754,7 +770,7 @@ pub fn reclaim_library(
         }
         if !failed {
             report.removed.push(label);
-            report.reclaimed_bytes += removed_bytes;
+            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(removed_bytes);
             // Only succeeds when empty; unknown files keep it.
             let _ = fs::remove_dir(&finding.path);
             if let Some(app_dir) = finding.path.parent() {

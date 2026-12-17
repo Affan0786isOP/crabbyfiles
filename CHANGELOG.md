@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Store whole-app run (chief, 2026-12-17)
+- **Store**: local catalog completed to all 19 core suite apps
+  plus Shell/Widgets (no stale Planned labels), scrolling
+  Home/Updates/Library with category filter and multi-token
+  search; strict semver/manifest-envelope parsing (duplicate
+  fields, content after signature, non-canonical spellings,
+  exact-loopback artifact URLs, real calendar dates, empty
+  manifests refused); queued-cancel restores the installed
+  offer and failure-retry cannot downgrade; bounded state/
+  history/library-audit inputs; plans block downgrades,
+  mismatched entries and busy apps; downloads capped at the
+  signed size with streaming re-hash, strict markers, symlink
+  component refusal, and expired/tampered cache recovery;
+  agent preview permission gating, GUI channel acceptance,
+  catalog merge on load, install-time expiry re-check, and
+  `store.revoked_installed` on the bus (320 actions); GUI
+  single-operation gate with truthful cancel; CLI expiry/
+  channel gates and bounded release tooling. No production
+  signing key/server exists yet; nothing here invents one.
 ### Backup whole-app run (chief, 2026-12-17)
 - **Crabby Backup**: in-window job editor (create/edit/
   enable-disable, two-step delete removing config only,
