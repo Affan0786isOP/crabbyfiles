@@ -143,6 +143,9 @@ app, the testing still owed before the app can be called done.
       prediction, inverse transform, motion compensation, loop
       filter) against FFmpeg-decoded frames — currently
       indexed-only, no picture reconstructed
+- [ ] H.264 playback + interop (#213): reconstructed frames
+      through the player pipeline (seek/pause/A-V sync) and
+      interop against FFmpeg/real-camera H.264 streams
 - [ ] AAC multichannel/Main/SSR/LTP and MP4/M4A AAC playback
 - [ ] WASAPI (Windows) and CoreAudio (macOS) output backends on
       real hardware; A/V sync on real files
@@ -159,6 +162,10 @@ app, the testing still owed before the app can be called done.
       third-party readers (poppler, Ghostscript, LibreOffice,
       Acrobat when available)
 - [ ] Signature verification against externally signed PDFs
+- [ ] Workspace + fmt gate (#222): full workspace
+      check/test and `cargo fmt --check` once at integration
+      (PDF whole-app landed without the workspace gate; the
+      bus registry test caught the missing adapter verbs)
 
 ### Archive (Tejaswi)
 
@@ -201,6 +208,9 @@ app, the testing still owed before the app can be called done.
 - [ ] Standard end gate for the completed app
 - [ ] Sync/persistence across restart and crash; wiki-link
       rewrite on rename/restore with a large vault
+- [ ] Sync transport + i18n (#214): real sync transport
+      round-trip/conflict handling between two stores, and
+      localized Notes chrome verified in each shipped locale
 - [ ] Search (phrase/exclusion) correctness on a large corpus
 - [ ] Accessibility pass with a real screen reader (Orca/UIA/
       VoiceOver as available)
@@ -253,7 +263,7 @@ app, the testing still owed before the app can be called done.
       snippet re-indent, indent detection, agent verbs,
       highlight/match caching — 185 lib + 11 bin tests,
       Light/Dark/Glass wrap/palette/regex trios visually
-      verified, gallery 1675 exact
+      verified, gallery 1684 exact
 - [ ] Standard end gate for the completed app
 - [ ] LSP against real language servers (rust-analyzer et al.):
       incremental sync, rename F2, find references, diagnostics
