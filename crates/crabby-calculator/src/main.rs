@@ -50,7 +50,7 @@ use crabby_calculator::graph::{
     GraphFunction, GraphState, Intersection, MAX_GRAPH_FUNCTIONS,
 };
 use crabby_calculator::persist::{load_with_graph_into, save_with_graph};
-use crabby_calculator::{encode_png_argb, Calculator, Key};
+use crabby_calculator::{encode_png_argb, Calculator, Key, Lang};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -164,6 +164,7 @@ fn validate_stats_text(text: &str) -> Result<String, String> {
 
 struct App {
     kind: ThemeKind,
+    lang: Lang,
     calc: Calculator,
     tab: usize,
     hover: Point,
@@ -215,8 +216,18 @@ impl App {
     }
 
     fn with_store(kind: ThemeKind, demo: bool, store_path: Option<PathBuf>) -> Self {
+        Self::with_store_lang(kind, demo, store_path, Lang::En)
+    }
+
+    fn with_store_lang(
+        kind: ThemeKind,
+        demo: bool,
+        store_path: Option<PathBuf>,
+        lang: Lang,
+    ) -> Self {
         let mut app = Self {
             kind,
+            lang,
             calc: if demo {
                 Calculator::demo()
             } else {
@@ -229,9 +240,9 @@ impl App {
             a11y_shared: ui::A11yShared::new(),
             kb_focus: false,
             status: if demo {
-                "Demo data: seeded history and memory. Type or click to calculate.".into()
+                lang.tr("status.demo").into()
             } else {
-                "Type an expression or use the keypad. Enter evaluates.".into()
+                lang.tr("status.ready").into()
             },
             demo,
             pending_copy: None,
@@ -283,9 +294,7 @@ impl App {
                             );
                             app.store_path = None;
                         } else {
-                            app.status =
-                                "Type an expression or use the keypad. History will be saved."
-                                    .into();
+                            app.status = lang.tr("status.ready_saved").into();
                         }
                     }
                 }
@@ -1199,7 +1208,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         w,
         "Crabby Calculator",
-        "Standard, scientific, units, programmer, graphing and more",
+        app.lang.tr("app.subtitle"),
         app.kind,
         &pal,
         &mut app.hits,
@@ -1209,19 +1218,27 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let main_x = 16.0;
     let main_w = w - hist_w - if hist_w > 0.0 { 44.0 } else { 32.0 };
     let tabs_y = chrome::title_h() + 12.0;
+    let tabs: [&str; 6] = [
+        app.lang.tr("tab.standard"),
+        app.lang.tr("tab.scientific"),
+        app.lang.tr("tab.units"),
+        app.lang.tr("tab.programmer"),
+        app.lang.tr("tab.graphing"),
+        app.lang.tr("tab.date_stats"),
+    ];
     chrome::tab_strip(
         text,
         &mut p,
         main_x,
         tabs_y,
-        &TABS,
+        &tabs,
         app.tab,
         &pal,
         app.hover,
         &mut app.hits,
     );
     if app.demo {
-        let label = "DEMO DATA";
+        let label = app.lang.tr("demo.label");
         let cw = text.width(label, 11.0) + 18.0;
         let r = Rect::new(main_x + main_w - cw, tabs_y + 6.0, cw, 22.0);
         p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
@@ -1274,11 +1291,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
 
     let right = match app.tab {
-        2 => "No currency conversion (needs live rates)",
-        3 => "Click bits to toggle them",
-        4 => "Graphing: 4 functions, radians, intersections marked",
-        5 => "Gregorian calendar dates",
-        _ => "Ctrl+C copy result  ·  Ctrl+V paste expression",
+        2 => app.lang.tr("hint.no_currency"),
+        3 => app.lang.tr("hint.bits"),
+        4 => app.lang.tr("hint.graph"),
+        5 => app.lang.tr("hint.dates"),
+        _ => app.lang.tr("hint.copy_paste"),
     };
     chrome::draw_statusbar(
         text,
@@ -1298,7 +1315,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             chrome::status_h(),
         ),
         "status",
-        HitMeta::button(format!("Status: {}", app.status))
+        HitMeta::button(format!("{}: {}", app.lang.tr("status.prefix"), app.status))
             .role(ui::Role::StatusBar)
             .disabled(true),
     );
@@ -1320,38 +1337,38 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 /// Spoken name for a keypad key id: symbols and abbreviations
 /// are announced as words ("Divide", "Memory recall"), never
 /// as raw ids.
-fn key_label(id: &str, angle_label: &str) -> String {
+fn key_label(id: &str, angle_label: &str, lang: Lang) -> String {
     match id {
         "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => id.to_string(),
-        "dot" => "Decimal point".into(),
-        "add" => "Add".into(),
-        "sub" => "Subtract".into(),
-        "mul" => "Multiply".into(),
-        "div" => "Divide".into(),
+        "dot" => lang.tr("key.decimal").into(),
+        "add" => lang.tr("key.add").into(),
+        "sub" => lang.tr("key.subtract").into(),
+        "mul" => lang.tr("key.multiply").into(),
+        "div" => lang.tr("key.divide").into(),
         "mod" => "Modulo".into(),
         "pow" => "Power".into(),
-        "lp" => "Open parenthesis".into(),
-        "rp" => "Close parenthesis".into(),
-        "pct" => "Percent".into(),
-        "fact" => "Factorial".into(),
-        "neg" => "Negate".into(),
-        "recip" => "Reciprocal".into(),
-        "sq" => "Square".into(),
-        "eq" => "Equals".into(),
-        "clear" => "Clear".into(),
-        "ce" => "Clear entry".into(),
-        "back" => "Delete last token".into(),
-        "mc" => "Memory clear".into(),
-        "mr" => "Memory recall".into(),
-        "madd" => "Memory add".into(),
-        "msub" => "Memory subtract".into(),
-        "ms" => "Memory store".into(),
+        "lp" => lang.tr("key.open_paren").into(),
+        "rp" => lang.tr("key.close_paren").into(),
+        "pct" => lang.tr("key.percent").into(),
+        "fact" => lang.tr("key.factorial").into(),
+        "neg" => lang.tr("key.negate").into(),
+        "recip" => lang.tr("key.reciprocal").into(),
+        "sq" => lang.tr("key.square").into(),
+        "eq" => lang.tr("key.equals").into(),
+        "clear" => lang.tr("key.clear").into(),
+        "ce" => lang.tr("key.clear_entry").into(),
+        "back" => lang.tr("key.backspace").into(),
+        "mc" => lang.tr("key.memory_clear").into(),
+        "mr" => lang.tr("key.memory_recall").into(),
+        "madd" => lang.tr("key.memory_add").into(),
+        "msub" => lang.tr("key.memory_subtract").into(),
+        "ms" => lang.tr("key.memory_store").into(),
         "angle" => format!(
             "Angle mode {}",
             if angle_label == "RAD" {
-                "radians"
+                lang.tr("angle.radians")
             } else {
-                "degrees"
+                lang.tr("angle.degrees")
             }
         ),
         "pi" => "Pi".into(),
@@ -1611,7 +1628,7 @@ fn draw_keypad_tab(
         app.hits.push_semantic(
             r,
             format!("key:{id}"),
-            HitMeta::button(key_label(id, app.calc.angle.label()))
+            HitMeta::button(key_label(id, app.calc.angle.label(), app.lang))
                 .group("Memory")
                 .disabled(disabled),
         );
@@ -1644,7 +1661,7 @@ fn draw_keypad_tab(
             app.hits.push_semantic(
                 r,
                 format!("key:{id}"),
-                HitMeta::button(key_label(id, app.calc.angle.label()))
+                HitMeta::button(key_label(id, app.calc.angle.label(), app.lang))
                     .group("Multi-argument functions")
                     .disabled(disabled),
             );
@@ -1686,7 +1703,7 @@ fn draw_keypad_tab(
                 r.contains(app.hover),
                 if digit { 20.0 } else { 15.0 },
             );
-            let mut meta = HitMeta::button(key_label(id, app.calc.angle.label())).group("Keypad");
+            let mut meta = HitMeta::button(key_label(id, app.calc.angle.label(), app.lang)).group("Keypad");
             if id == "angle" {
                 meta = meta
                     .role(ui::Role::ToggleButton)
@@ -3155,25 +3172,25 @@ fn draw_history(
 ) {
     let r = Rect::new(x, y, w, h);
     chrome::card(p, r, pal, glass);
-    chrome::heading(text, p, "History", x + 16.0, y + 28.0, pal);
+    chrome::heading(text, p, app.lang.tr("history.title"), x + 16.0, y + 28.0, pal);
     if !app.calc.history.is_empty() {
         let clear_r = Rect::new(x + w - 82.0, y + 12.0, 66.0, 26.0);
         chrome::button(
             text,
             p,
             clear_r,
-            "Clear",
+            app.lang.tr("key.clear"),
             Btn::Ghost,
             pal,
             clear_r.contains(app.hover),
             12.5,
         );
         app.hits
-            .push_semantic(clear_r, "hist-clear", HitMeta::button("Clear history"));
+            .push_semantic(clear_r, "hist-clear", HitMeta::button(app.lang.tr("history.clear")));
     }
     if app.calc.history.is_empty() {
         let lines = text.wrap(
-            "No calculations yet. Results you evaluate will appear here; click one to reuse it.",
+            app.lang.tr("history.empty"),
             13.0,
             w - 32.0,
             4,
@@ -3226,6 +3243,7 @@ struct Args {
     help: bool,
     tab: Option<usize>,
     store: Option<PathBuf>,
+    lang: Option<Lang>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -3240,6 +3258,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
         help: false,
         tab: None,
         store: None,
+        lang: None,
     };
     let mut it = args;
     while let Some(arg) = it.next() {
@@ -3272,6 +3291,10 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            "--lang" => {
+                let v = value(&mut it, "--lang")?;
+                a.lang = Some(Lang::from_tag(&v));
+            }
             "--tab" => {
                 let v = value(&mut it, "--tab")?;
                 a.tab = Some(match v.to_ascii_lowercase().as_str() {
@@ -3304,6 +3327,9 @@ Usage: crabby-calculator [--theme light|dark|glass] [--demo]
                    (env CRABBY_CALCULATOR_STORE too; demo and
                    render modes never write the store)
   --tab <name>     Start on standard|scientific|units|programmer|graphing|date
+  --lang <tag>     UI language en|es|fr|de (region tags ok;
+                   env CRABBY_CALCULATOR_LANG / CRABBY_LANG /
+                   LC_ALL / LANG; other languages use English)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_CALCULATOR_RENDER too)
   --help           This text
@@ -3401,6 +3427,22 @@ fn apply_render_state(app: &mut App, state: &str) -> bool {
             app.status =
                 "Statistics: percentiles, trimmed mean, MAD, standard error, Spearman.".into();
         }
+        "i18n-es" => {
+            app.lang = Lang::Es;
+            app.tab = 2;
+            app.status = Lang::Es.tr("status.ready").into();
+        }
+        "error" => {
+            app.tab = 1;
+            app.calc.set_expression("sqrt(-1)");
+            app.evaluate();
+        }
+        "empty-history" => {
+            app.tab = 0;
+            app.calc.history.clear();
+            app.calc.memory = None;
+            app.status = app.lang.tr("status.ready").into();
+        }
         _ => return false,
     }
     true
@@ -3443,7 +3485,10 @@ fn main() {
                 .map(PathBuf::from)
         })
     };
-    let mut app = App::with_store(kind, demo, store);
+    let lang = args
+        .lang
+        .unwrap_or_else(|| Lang::from_env(|name| std::env::var(name).ok()));
+    let mut app = App::with_store_lang(kind, demo, store, lang);
     if let Some(tab) = args.tab {
         app.tab = tab;
     }
