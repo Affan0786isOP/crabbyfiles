@@ -42,12 +42,7 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
     };
     let row: &[&str; 4] = match key {
         "open" => &["Open", "Ouvrir", "Öffnen", "Abrir"],
-        "fit_page" => &[
-            "Fit page",
-            "Page",
-            "Seite",
-            "Página",
-        ],
+        "fit_page" => &["Fit page", "Page", "Seite", "Página"],
         "fit_width" => &["Fit width", "Largeur", "Breite", "Ancho"],
         "search" => &["Search", "Chercher", "Suchen", "Buscar"],
         "highlight" => &["Highlight", "Marquer", "Mark.", "Resaltar"],
