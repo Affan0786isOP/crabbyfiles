@@ -1753,6 +1753,39 @@ impl Sheet {
                 };
                 return Ok(self.eval_cell(CellAddr::new(col, r0 + row_idx as u32 - 1), visiting));
             }
+            "XMATCH" => {
+                // XMATCH(lookup, lookup_array[, match_mode[,
+                // search_mode]]): 1-based relative position, the
+                // MATCH successor pairing with INDEX. Same
+                // match/search modes as XLOOKUP (0 exact
+                // default, -1 next smaller, 1 next larger, 2
+                // wildcard; search 1/-1/2/-2), same
+                // same-category and tie rules via lookup_find.
+                // No candidate is #N/A; invalid modes #VALUE!.
+                if args.len() < 2 || args.len() > 4 {
+                    return Err("#VALUE!".into());
+                }
+                let lookup = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &lookup {
+                    return Err(e.clone());
+                }
+                let keys = self.lookup_array(&args[1], visiting)?;
+                let mut mode = |idx: usize, default: i64| -> Result<i64, String> {
+                    match args.get(idx) {
+                        Some(e) => Ok(self.eval(e, visiting)?.as_number()? as i64),
+                        None => Ok(default),
+                    }
+                };
+                let match_mode = mode(2, 0)?;
+                let search_mode = mode(3, 1)?;
+                if !matches!(match_mode, -1..=2) || !matches!(search_mode, -2..=-1 | 1..=2) {
+                    return Err("#VALUE!".into());
+                }
+                return match lookup_find(&lookup, &keys, match_mode, search_mode) {
+                    Some(i) => Ok(CellValue::Number(i as f64 + 1.0)),
+                    None => Err("#N/A".into()),
+                };
+            }
             "XLOOKUP" => {
                 // XLOOKUP(lookup, lookup_array, return_array
                 //   [, if_not_found [, match_mode [, search_mode]]])
@@ -1789,68 +1822,7 @@ impl Sheet {
                 if !matches!(match_mode, -1..=2) || !matches!(search_mode, -2..=-1 | 1..=2) {
                     return Err("#VALUE!".into());
                 }
-                let order: Vec<usize> = if search_mode < 0 {
-                    (0..keys.len()).rev().collect()
-                } else {
-                    (0..keys.len()).collect()
-                };
-                let mut found: Option<usize> = None;
-                match match_mode {
-                    0 | 2 => {
-                        for i in order {
-                            let hit = if match_mode == 2 {
-                                match (&lookup, &keys[i]) {
-                                    (CellValue::Text(pat), CellValue::Text(text)) => {
-                                        wildcard_match(pat, text)
-                                    }
-                                    _ => lookup_eq(&keys[i], &lookup),
-                                }
-                            } else {
-                                lookup_eq(&keys[i], &lookup)
-                            };
-                            if hit {
-                                found = Some(i);
-                                break;
-                            }
-                        }
-                    }
-                    _ => {
-                        // Next smaller (-1) / next larger (1): keep
-                        // the closest key on the requested side.
-                        // Only same-category keys compare (numbers
-                        // with numbers, text with text, booleans
-                        // with booleans); ties keep the first key
-                        // met in search order.
-                        for i in order {
-                            let Some(ord) = lookup_cmp(&keys[i], &lookup) else {
-                                continue;
-                            };
-                            let eligible = if match_mode < 0 {
-                                ord != std::cmp::Ordering::Greater
-                            } else {
-                                ord != std::cmp::Ordering::Less
-                            };
-                            if !eligible {
-                                continue;
-                            }
-                            let better = match found {
-                                None => true,
-                                Some(prev) => {
-                                    let ord_prev = lookup_cmp(&keys[i], &keys[prev])
-                                        .unwrap_or(std::cmp::Ordering::Equal);
-                                    if match_mode < 0 {
-                                        ord_prev == std::cmp::Ordering::Greater
-                                    } else {
-                                        ord_prev == std::cmp::Ordering::Less
-                                    }
-                                }
-                            };
-                            if better {
-                                found = Some(i);
-                            }
-                        }
-                    }
-                }
+                let found = lookup_find(&lookup, &keys, match_mode, search_mode);
                 return match found {
                     Some(i) => Ok(returns[i].clone()),
                     None => match args.get(3) {
@@ -2434,6 +2406,78 @@ fn lookup_cmp(key: &CellValue, lookup: &CellValue) -> Option<std::cmp::Ordering>
         (CellValue::Bool(a), CellValue::Bool(b)) => Some(a.cmp(b)),
         _ => None,
     }
+}
+
+/// Shared XLOOKUP/XMATCH search: index of the winning key, or
+/// `None`. match_mode: 0 exact, -1 exact or next smaller, 1
+/// exact or next larger, 2 wildcard (text only). search_mode:
+/// 1 first-to-last, -1 last-to-first, 2 / -2 binary
+/// ascending/descending — evaluated with the same result on
+/// sorted data, since the scan is linear. Ties keep the first
+/// key met in search order. Only same-category keys compare.
+fn lookup_find(
+    lookup: &CellValue,
+    keys: &[CellValue],
+    match_mode: i64,
+    search_mode: i64,
+) -> Option<usize> {
+    let order: Vec<usize> = if search_mode < 0 {
+        (0..keys.len()).rev().collect()
+    } else {
+        (0..keys.len()).collect()
+    };
+    let mut found: Option<usize> = None;
+    match match_mode {
+        0 | 2 => {
+            for i in order {
+                let hit = if match_mode == 2 {
+                    match (lookup, &keys[i]) {
+                        (CellValue::Text(pat), CellValue::Text(text)) => wildcard_match(pat, text),
+                        _ => lookup_eq(&keys[i], lookup),
+                    }
+                } else {
+                    lookup_eq(&keys[i], lookup)
+                };
+                if hit {
+                    found = Some(i);
+                    break;
+                }
+            }
+        }
+        _ => {
+            // Next smaller (-1) / next larger (1): keep the
+            // closest key on the requested side.
+            for i in order {
+                let Some(ord) = lookup_cmp(&keys[i], lookup) else {
+                    continue;
+                };
+                let eligible = if match_mode < 0 {
+                    ord != std::cmp::Ordering::Greater
+                } else {
+                    ord != std::cmp::Ordering::Less
+                };
+                if !eligible {
+                    continue;
+                }
+                let better = match found {
+                    None => true,
+                    Some(prev) => {
+                        let ord_prev =
+                            lookup_cmp(&keys[i], &keys[prev]).unwrap_or(std::cmp::Ordering::Equal);
+                        if match_mode < 0 {
+                            ord_prev == std::cmp::Ordering::Greater
+                        } else {
+                            ord_prev == std::cmp::Ordering::Less
+                        }
+                    }
+                };
+                if better {
+                    found = Some(i);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Excel wildcard match for XLOOKUP match_mode 2: `*` any run,
@@ -3452,6 +3496,71 @@ mod tests {
         }
         set(&mut s, "K14", "=INDEX(A2:C5,2,2,1)");
         assert_eq!(num(&s, "K14"), 4.0);
+    }
+
+    #[test]
+    fn xmatch_function() {
+        // G: 0,10,10,20 ascending with a duplicate; A: text.
+        let mut s = Sheet::from_csv(
+            "t",
+            "item,,,,,,lo\napple,,,,,,0\npear,,,,,,10\napple,,,,,,10\nplum,,,,,,20\n",
+        );
+        let set = |s: &mut Sheet, a: &str, f: &str| {
+            s.set(CellAddr::parse(a).unwrap(), f);
+        };
+        // Exact (default): first hit; search -1: last hit;
+        // case-insensitive text; INDEX/XMATCH pair.
+        set(&mut s, "E2", "=XMATCH(\"APPLE\",A2:A5)");
+        set(&mut s, "E3", "=XMATCH(\"apple\",A2:A5,0,-1)");
+        set(&mut s, "E4", "=XMATCH(10,G2:G5)");
+        set(&mut s, "E5", "=XMATCH(10,G2:G5,0,-1)");
+        set(&mut s, "E6", "=INDEX(A2:A5,XMATCH(\"plum\",A2:A5))");
+        assert_eq!(num(&s, "E2"), 1.0);
+        assert_eq!(num(&s, "E3"), 3.0);
+        assert_eq!(num(&s, "E4"), 2.0);
+        assert_eq!(num(&s, "E5"), 3.0);
+        assert_eq!(val(&s, "E6"), CellValue::Text("plum".into()));
+        // Next smaller / next larger, incl. exact value under
+        // both and the ends falling off to #N/A.
+        set(&mut s, "E7", "=XMATCH(15,G2:G5,-1)");
+        set(&mut s, "E8", "=XMATCH(15,G2:G5,1)");
+        set(&mut s, "E9", "=XMATCH(10,G2:G5,-1)");
+        set(&mut s, "E10", "=XMATCH(10,G2:G5,1)");
+        set(&mut s, "E11", "=XMATCH(-1,G2:G5,-1)");
+        set(&mut s, "E12", "=XMATCH(99,G2:G5,1)");
+        assert_eq!(num(&s, "E7"), 2.0); // first of the two 10s in search order
+        assert_eq!(num(&s, "E8"), 4.0);
+        assert_eq!(num(&s, "E9"), 2.0);
+        assert_eq!(num(&s, "E10"), 2.0);
+        assert_eq!(val(&s, "E11"), CellValue::Error("#N/A".into()));
+        assert_eq!(val(&s, "E12"), CellValue::Error("#N/A".into()));
+        // Wildcard mode, horizontal array, binary search modes
+        // (same result as linear on sorted data).
+        set(&mut s, "E13", "=XMATCH(\"p*r\",A2:A5,2)");
+        set(&mut s, "E14", "=XMATCH(\"lo\",A1:G1)");
+        set(&mut s, "E15", "=XMATCH(20,G2:G5,0,2)");
+        set(&mut s, "E16", "=XMATCH(0,G2:G5,0,-2)");
+        assert_eq!(num(&s, "E13"), 2.0);
+        assert_eq!(num(&s, "E14"), 7.0);
+        assert_eq!(num(&s, "E15"), 4.0);
+        assert_eq!(num(&s, "E16"), 1.0);
+        // Honest errors: bad modes/arity/2-D array #VALUE!,
+        // missing exact #N/A, lookup error propagates, number
+        // never matches text.
+        for (addr, formula, err) in [
+            ("K2", "=XMATCH(10,G2:G5,3)", "#VALUE!"),
+            ("K3", "=XMATCH(10,G2:G5,0,0)", "#VALUE!"),
+            ("K4", "=XMATCH(10,G2:G5,0,3)", "#VALUE!"),
+            ("K5", "=XMATCH(10)", "#VALUE!"),
+            ("K6", "=XMATCH(10,G2:G5,0,1,1)", "#VALUE!"),
+            ("K7", "=XMATCH(10,A2:G5)", "#VALUE!"),
+            ("K8", "=XMATCH(\"fig\",A2:A5)", "#N/A"),
+            ("K9", "=XMATCH(1/0,G2:G5)", "#DIV/0!"),
+            ("K10", "=XMATCH(10,A2:A5)", "#N/A"),
+        ] {
+            set(&mut s, addr, formula);
+            assert_eq!(val(&s, addr), CellValue::Error(err.into()), "{formula}");
+        }
     }
 
     #[test]

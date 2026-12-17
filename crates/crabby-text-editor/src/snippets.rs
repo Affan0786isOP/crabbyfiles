@@ -3,9 +3,12 @@
 //!
 //! Supported body syntax (the subset VS Code documents):
 //! - `$1`, `${1}` tabstops; `$0` is the final stop (visited last)
-//! - `${1:placeholder}` defaults; the same index repeated mirrors
+//! - `${1:placeholder}` defaults, including nested placeholders
+//!   (`${1:${2:inner}}` visits both stops); a bare repeat of an
+//!   index mirrors the placeholder's initial value
 //! - `${1|one,two|}` choices (first choice is inserted; the view
-//!   may offer the list — the model records all options)
+//!   may offer the list — the model records all options;
+//!   `\,`, `\|` and `\\` escape inside a choice)
 //! - `$VAR`, `${VAR}`, `${VAR:default}` variables from a context
 //!   (TM_FILENAME, TM_SELECTED_TEXT, CURRENT_YEAR, …)
 //! - transforms `${VAR/regex/format/flags}` and
@@ -21,14 +24,17 @@
 //!   honest limits (no lookahead/backreferences, size/step caps).
 //! - `\$`, `\\`, `\}` escapes
 //!
-//! Honest scope: expansion is one-shot, so a tabstop transform is
-//! evaluated once against the placeholder's initial value; it is
-//! not re-evaluated live as the user types over the placeholder
-//! (the tabstop session has no live mirroring either — a repeated
-//! `$1` mirror inserts empty). A malformed or unsupported
+//! Honest scope: expansion is one-shot, so a tabstop transform
+//! and a mirror are evaluated once against the placeholder's
+//! initial value; neither is re-evaluated live as the user types
+//! over the placeholder. A malformed or unsupported
 //! construct — including a transform whose regex/format/flags do
 //! not parse — is inserted literally rather than silently
-//! mangled, and [`expand`] reports it in `warnings`.
+//! mangled, and [`expand`] reports it in `warnings`. Body size,
+//! expanded size, tabstop count, tabstop index and warning
+//! count are capped (see the `MAX_*` constants) so a hostile
+//! snippet pack cannot hang or flood the editor; hitting a cap
+//! truncates with a warning instead of failing.
 
 use crate::snippet_regex::apply_transform;
 use crate::{Document, Language};
@@ -37,6 +43,55 @@ use crate::{Document, Language};
 /// defaults …). Past it the construct is kept literal with a
 /// warning instead of recursing without bound on a hostile body.
 const MAX_EXPAND_DEPTH: usize = 32;
+/// Cap on snippet body size; past it only the prefix expands.
+pub const MAX_BODY_BYTES: usize = 262_144;
+/// Cap on expanded text size (a variable or mirror repeated
+/// thousands of times truncates here, with a warning).
+pub const MAX_EXPANDED_BYTES: usize = 1_048_576;
+/// Cap on recorded tabstop occurrences.
+pub const MAX_TABSTOPS: usize = 4096;
+/// Largest accepted tabstop index; larger (including digit
+/// strings that would overflow `usize`) is kept literal.
+pub const MAX_TABSTOP_INDEX: usize = 10_000;
+/// Cap on recorded warnings; further ones are suppressed.
+pub const MAX_WARNINGS: usize = 32;
+
+/// Record a warning, bounded in count and length so a body full
+/// of malformed constructs cannot amplify into megabytes of
+/// warning text quoting the constructs back.
+fn push_warning(warnings: &mut Vec<String>, message: String) {
+    if warnings.len() + 1 >= MAX_WARNINGS {
+        if warnings.len() + 1 == MAX_WARNINGS {
+            warnings.push("further snippet warnings suppressed".to_string());
+        }
+        return;
+    }
+    let message = if message.chars().count() > 240 {
+        let head: String = message.chars().take(237).collect();
+        format!("{head}...")
+    } else {
+        message
+    };
+    warnings.push(message);
+}
+
+fn extend_warnings(warnings: &mut Vec<String>, more: Vec<String>) {
+    for warning in more {
+        push_warning(warnings, warning);
+    }
+}
+
+/// Truncate `text` to at most `max` bytes on a char boundary.
+fn truncate_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snippet {
@@ -87,30 +142,57 @@ impl SnippetContext {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Context derived from a document: file name/base, selected
-    /// text, line number. Date variables are the caller's to set
-    /// (the library stays clock-free and deterministic in tests).
+    /// Context derived from a document: file name/base/path,
+    /// selected text, current line/word, line index/number, and
+    /// the language's comment tokens. Date, random, clipboard
+    /// and workspace variables are the caller's to set (the
+    /// library stays clock-free and deterministic in tests, and
+    /// has no workspace or clipboard to read).
     pub fn for_doc(doc: &Document) -> SnippetContext {
         let mut ctx = SnippetContext::new();
         let title = doc.title();
         ctx.set("TM_FILENAME", title.clone());
-        let base = title.rsplit_once('.').map(|(b, _)| b).unwrap_or(&title);
+        // A leading dot is part of the name, not an extension:
+        // ".gitignore" has base ".gitignore", not "".
+        let base = match title.rsplit_once('.') {
+            Some((b, _)) if !b.is_empty() => b,
+            _ => &title,
+        };
         ctx.set("TM_FILENAME_BASE", base.to_string());
         if let Some(path) = &doc.path {
             ctx.set("TM_FILEPATH", path.to_string_lossy().into_owned());
-            if let Some(dir) = path.parent() {
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                 ctx.set("TM_DIRECTORY", dir.to_string_lossy().into_owned());
             }
         }
         ctx.set("TM_SELECTED_TEXT", doc.selected_text().to_string());
-        ctx.set(
-            "TM_LINE_NUMBER",
-            (doc.line_col(doc.cursor).0 + 1).to_string(),
-        );
-        ctx.set("TM_CURRENT_LINE", {
-            let (line, _) = doc.line_col(doc.cursor);
-            doc.line_text(line).to_string()
-        });
+        let (line, _) = doc.line_col(doc.cursor);
+        ctx.set("TM_LINE_INDEX", line.to_string());
+        ctx.set("TM_LINE_NUMBER", (line + 1).to_string());
+        ctx.set("TM_CURRENT_LINE", doc.line_text(line).to_string());
+        ctx.set("TM_CURRENT_WORD", current_word(doc));
+        // Single-caret expansion: VS Code's multi-cursor indices.
+        ctx.set("CURSOR_INDEX", "0");
+        ctx.set("CURSOR_NUMBER", "1");
+        let lang = doc.language();
+        if let Some(comment) = lang.line_comment() {
+            ctx.set("LINE_COMMENT", comment);
+        }
+        let block = match lang {
+            Language::Rust
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::C
+            | Language::Cpp
+            | Language::Go
+            | Language::Css => Some(("/*", "*/")),
+            Language::Html | Language::Markdown => Some(("<!--", "-->")),
+            _ => None,
+        };
+        if let Some((start, end)) = block {
+            ctx.set("BLOCK_COMMENT_START", start);
+            ctx.set("BLOCK_COMMENT_END", end);
+        }
         ctx
     }
 }
@@ -121,16 +203,54 @@ impl Default for SnippetContext {
     }
 }
 
+/// Word at the caret for `TM_CURRENT_WORD`: the alphanumeric/`_`
+/// run touching the cursor on either side (empty between
+/// punctuation/whitespace).
+fn current_word(doc: &Document) -> String {
+    let mut cursor = doc.cursor.min(doc.text.len());
+    while !doc.text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let start = doc.text[..cursor]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_word(*c))
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(cursor);
+    let end = doc.text[cursor..]
+        .char_indices()
+        .take_while(|(_, c)| is_word(*c))
+        .last()
+        .map(|(i, c)| cursor + i + c.len_utf8())
+        .unwrap_or(cursor);
+    doc.text[start..end].to_string()
+}
+
 /// Expand a snippet body. Never fails; malformed constructs are
 /// kept literal and noted in `warnings`.
 pub fn expand(body: &str, ctx: &SnippetContext) -> Expanded {
-    // A tabstop transform may precede the placeholder that gives
-    // it a value (`set${1/(.*)/${1:/capitalize}/}` before
-    // `${1:count}`), so initial placeholder values are collected
-    // from the whole body first.
+    let mut warnings = Vec::new();
+    let body = if body.len() > MAX_BODY_BYTES {
+        push_warning(
+            &mut warnings,
+            format!("snippet body over {MAX_BODY_BYTES} bytes; truncated"),
+        );
+        truncate_bytes(body, MAX_BODY_BYTES)
+    } else {
+        body
+    };
+    // A tabstop transform or mirror may precede the placeholder
+    // that gives it a value (`set${1/(.*)/${1:/capitalize}/}`
+    // before `${1:count}`), so initial placeholder values are
+    // collected from the whole body first.
     let mut values: Vec<(usize, String)> = Vec::new();
     collect_placeholder_values(body, ctx, &mut values, 0);
-    expand_inner(body, ctx, &values, 0)
+    let mut expanded = expand_inner(body, ctx, &values, 0);
+    extend_warnings(&mut warnings, expanded.warnings);
+    expanded.warnings = warnings;
+    expanded
 }
 
 fn expand_inner(
@@ -144,34 +264,71 @@ fn expand_inner(
     let mut warnings = Vec::new();
     let chars: Vec<char> = body.chars().collect();
     let mut i = 0;
+    let mut warned_tabstop_cap = false;
+    // Append one piece, enforcing the expanded-size and tabstop
+    // caps. Returns false when the size cap truncated the piece
+    // and expansion should stop.
+    macro_rules! append {
+        ($insert:expr, $piece_stops:expr) => {{
+            let insert: &str = $insert;
+            let room = MAX_EXPANDED_BYTES.saturating_sub(text.len());
+            let kept = truncate_bytes(insert, room);
+            let piece_stops: Vec<TabStop> = $piece_stops;
+            for mut stop in piece_stops {
+                if stops.len() >= MAX_TABSTOPS {
+                    if !warned_tabstop_cap {
+                        warned_tabstop_cap = true;
+                        push_warning(
+                            &mut warnings,
+                            format!("snippet has over {MAX_TABSTOPS} tabstops; extras dropped"),
+                        );
+                    }
+                    break;
+                }
+                if stop.start > kept.len() {
+                    continue;
+                }
+                stop.start += text.len();
+                stop.end = text.len() + stop.end.min(kept.len());
+                stops.push(stop);
+            }
+            text.push_str(kept);
+            if kept.len() < insert.len() {
+                push_warning(
+                    &mut warnings,
+                    format!("expanded snippet over {MAX_EXPANDED_BYTES} bytes; truncated"),
+                );
+                false
+            } else {
+                true
+            }
+        }};
+    }
     while i < chars.len() {
-        match chars[i] {
+        let keep_going = match chars[i] {
             '\\' if matches!(chars.get(i + 1), Some('$' | '\\' | '}')) => {
-                text.push(chars[i + 1]);
+                let piece = chars[i + 1].to_string();
                 i += 2;
+                append!(&piece, Vec::new())
             }
             '$' => match parse_dollar(&chars, i, ctx, values, depth, &mut warnings) {
-                Some((insert, stop, next)) => {
-                    if let Some((index, choices)) = stop {
-                        stops.push(TabStop {
-                            index,
-                            start: text.len(),
-                            end: text.len() + insert.len(),
-                            choices,
-                        });
-                    }
-                    text.push_str(&insert);
+                Some((insert, piece_stops, next)) => {
                     i = next;
+                    append!(&insert, piece_stops)
                 }
                 None => {
-                    text.push('$');
                     i += 1;
+                    append!("$", Vec::new())
                 }
             },
             c => {
-                text.push(c);
+                let piece = c.to_string();
                 i += 1;
+                append!(&piece, Vec::new())
             }
+        };
+        if !keep_going {
+            break;
         }
     }
     // Visit order: ascending index, 0 last; stable within an index
@@ -184,9 +341,55 @@ fn expand_inner(
     }
 }
 
-/// Parse a `$…` construct at `chars[i] == '$'`.
-/// Returns (inserted text, Option<(tabstop index, choices)>, next i).
-#[allow(clippy::type_complexity)]
+/// One stop covering a whole inserted piece.
+fn whole_stop(index: usize, insert: &str, choices: Vec<String>) -> Vec<TabStop> {
+    vec![TabStop {
+        index,
+        start: 0,
+        end: insert.len(),
+        choices,
+    }]
+}
+
+/// Initial value recorded for `index`, if any (mirror/transform
+/// source), truncated to the expansion cap before cloning so a
+/// huge placeholder value is never copied whole per mirror.
+fn initial_value(values: &[(usize, String)], index: usize) -> String {
+    values
+        .iter()
+        .find(|(n, _)| *n == index)
+        .map(|(_, v)| truncate_bytes(v, MAX_EXPANDED_BYTES).to_string())
+        .unwrap_or_default()
+}
+
+/// Parse a choice list body (between the `|`s): commas separate
+/// choices unless escaped; `\,`, `\|`, `\\`, `\$` and `\}` are
+/// the literal character, any other backslash stays literal.
+fn parse_choices(body: &str) -> Vec<String> {
+    let mut choices = Vec::new();
+    let mut current = String::new();
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ',' => choices.push(std::mem::take(&mut current)),
+            '\\' => match chars.next() {
+                Some(e @ (',' | '|' | '\\' | '$' | '}')) => current.push(e),
+                Some(other) => {
+                    current.push('\\');
+                    current.push(other);
+                }
+                None => current.push('\\'),
+            },
+            _ => current.push(c),
+        }
+    }
+    choices.push(current);
+    choices
+}
+
+/// Parse a `$…` construct at `chars[i] == '$'`. Returns
+/// (inserted text, tabstops relative to the inserted text,
+/// next i); `None` means a literal `$`.
 fn parse_dollar(
     chars: &[char],
     i: usize,
@@ -194,16 +397,29 @@ fn parse_dollar(
     values: &[(usize, String)],
     depth: usize,
     warnings: &mut Vec<String>,
-) -> Option<(String, Option<(usize, Vec<String>)>, usize)> {
+) -> Option<(String, Vec<TabStop>, usize)> {
     let next = *chars.get(i + 1)?;
     if next.is_ascii_digit() {
         let mut j = i + 1;
         let mut n = 0usize;
         while let Some(c) = chars.get(j).filter(|c| c.is_ascii_digit()) {
-            n = n * 10 + (*c as usize - '0' as usize);
+            n = n
+                .saturating_mul(10)
+                .saturating_add(*c as usize - '0' as usize);
             j += 1;
         }
-        return Some((String::new(), Some((n, Vec::new())), j));
+        if n > MAX_TABSTOP_INDEX {
+            let literal: String = chars[i..j].iter().collect();
+            push_warning(
+                warnings,
+                format!("tabstop index over {MAX_TABSTOP_INDEX} kept literal: {literal}"),
+            );
+            return Some((literal, Vec::new(), j));
+        }
+        // A bare repeat mirrors the placeholder's initial value.
+        let insert = initial_value(values, n);
+        let stops = whole_stop(n, &insert, Vec::new());
+        return Some((insert, stops, j));
     }
     if next.is_ascii_alphabetic() || next == '_' {
         let mut j = i + 1;
@@ -214,38 +430,61 @@ fn parse_dollar(
             j += 1;
         }
         let name: String = chars[i + 1..j].iter().collect();
-        return Some((ctx.get(&name).unwrap_or("").to_string(), None, j));
+        let value = ctx.get(&name).unwrap_or("");
+        return Some((
+            truncate_bytes(value, MAX_EXPANDED_BYTES).to_string(),
+            Vec::new(),
+            j,
+        ));
     }
     if next != '{' {
         return None;
     }
     // ${…}: find the matching close, honouring nested ${} in
-    // defaults/transform formats and \} escapes.
+    // defaults/transform formats and \} escapes. An unclosed
+    // construct keeps the whole remainder literal in one step
+    // (rescanning for a close at every `$` would be quadratic
+    // on a body full of `${`).
     let Some(j) = find_construct_end(chars, i) else {
-        warnings.push("unclosed ${ in snippet body".to_string());
-        return None;
+        push_warning(warnings, "unclosed ${ in snippet body".to_string());
+        let literal: String = chars[i..].iter().collect();
+        return Some((literal, Vec::new(), chars.len()));
     };
     let inner: String = chars[i + 2..j].iter().collect();
     let after = j + 1;
-    // ${1}, ${1:default}, ${1|a,b|}
+    let literal = |warnings: &mut Vec<String>, why: &str| {
+        push_warning(warnings, format!("{why} ${{{inner}}}"));
+        (format!("${{{inner}}}"), Vec::new(), after)
+    };
+    // ${1}, ${1:default}, ${1|a,b|}, ${1/regex/format/flags}
     let digit_len = inner.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digit_len > 0 {
-        let index: usize = inner[..digit_len].parse().ok()?;
+        let mut index = 0usize;
+        for b in inner[..digit_len].bytes() {
+            index = index.saturating_mul(10).saturating_add((b - b'0') as usize);
+        }
+        if index > MAX_TABSTOP_INDEX {
+            return Some(literal(warnings, "tabstop index too large in"));
+        }
         let rest = &inner[digit_len..];
         if rest.is_empty() {
-            return Some((String::new(), Some((index, Vec::new())), after));
+            let insert = initial_value(values, index);
+            let stops = whole_stop(index, &insert, Vec::new());
+            return Some((insert, stops, after));
         }
         if let Some(default) = rest.strip_prefix(':') {
             // Defaults may themselves contain tabstops/variables;
-            // expand recursively — the outer stop covers the whole
-            // default (inner stops are not separately visited).
+            // expand recursively and keep the inner stops (the
+            // outer stop covers the whole default and is visited
+            // in index order alongside them).
             if depth >= MAX_EXPAND_DEPTH {
-                warnings.push(format!("snippet construct ${{{inner}}} nested too deeply"));
-                return Some((format!("${{{inner}}}"), None, after));
+                return Some(literal(warnings, "snippet construct nested too deeply"));
             }
             let sub = expand_inner(default, ctx, values, depth + 1);
-            warnings.extend(sub.warnings);
-            return Some((sub.text, Some((index, Vec::new())), after));
+            extend_warnings(warnings, sub.warnings);
+            let mut stops = whole_stop(index, &sub.text, Vec::new());
+            stops.extend(sub.tabstops);
+            return Some((sub.text, stops, after));
         }
         if rest.starts_with('/') {
             // ${1/regex/format/flags}: transform of the tabstop's
@@ -258,51 +497,60 @@ fn parse_dollar(
             return Some(transform_result(&inner, rest, source, after, warnings));
         }
         if rest.starts_with('|') && rest.ends_with('|') && rest.len() >= 2 {
-            let choices: Vec<String> = rest[1..rest.len() - 1]
-                .split(',')
-                .map(|s| s.replace("\\,", ",").replace("\\|", "|"))
-                .collect();
+            let choices = parse_choices(&rest[1..rest.len() - 1]);
             let first = choices.first().cloned().unwrap_or_default();
-            return Some((first, Some((index, choices)), after));
+            let stops = whole_stop(index, &first, choices);
+            return Some((first, stops, after));
         }
-        warnings.push(format!("unsupported snippet construct ${{{inner}}}"));
-        return Some((format!("${{{inner}}}"), None, after));
+        return Some(literal(warnings, "unsupported snippet construct"));
     }
-    // ${VAR}, ${VAR:default}
+    // ${VAR}, ${VAR:default}, ${VAR/regex/format/flags}
     let name_len = inner
         .bytes()
         .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
         .count();
-    if name_len > 0 {
+    if name_len > 0 && !inner[..name_len].starts_with(|c: char| c.is_ascii_digit()) {
         let name = &inner[..name_len];
         let rest = &inner[name_len..];
         if rest.is_empty() {
-            return Some((ctx.get(name).unwrap_or("").to_string(), None, after));
+            let value = ctx.get(name).unwrap_or("");
+            return Some((
+                truncate_bytes(value, MAX_EXPANDED_BYTES).to_string(),
+                Vec::new(),
+                after,
+            ));
         }
         if let Some(default) = rest.strip_prefix(':') {
-            let value = ctx.get(name).map(|v| v.to_string()).unwrap_or_else(|| {
-                if depth >= MAX_EXPAND_DEPTH {
-                    warnings.push(format!("snippet construct ${{{inner}}} nested too deeply"));
-                    return format!("${{{inner}}}");
+            // An unset *or empty* variable takes the default, so
+            // ${TM_SELECTED_TEXT:fallback} works with no
+            // selection (the context sets it to "").
+            match ctx.get(name) {
+                Some(value) if !value.is_empty() => {
+                    return Some((
+                        truncate_bytes(value, MAX_EXPANDED_BYTES).to_string(),
+                        Vec::new(),
+                        after,
+                    ));
                 }
-                let sub = expand_inner(default, ctx, values, depth + 1);
-                warnings.extend(sub.warnings);
-                sub.text
-            });
-            return Some((value, None, after));
+                _ => {
+                    if depth >= MAX_EXPAND_DEPTH {
+                        return Some(literal(warnings, "snippet construct nested too deeply"));
+                    }
+                    let sub = expand_inner(default, ctx, values, depth + 1);
+                    extend_warnings(warnings, sub.warnings);
+                    return Some((sub.text, sub.tabstops, after));
+                }
+            }
         }
         if rest.starts_with('/') {
-            // ${VAR/regex/format/flags}: transform of the
-            // variable's value (empty for an unknown variable,
-            // matching plain ${VAR} expansion).
+            // Transform of the variable's value (empty for an
+            // unknown variable, matching plain ${VAR}).
             let source = ctx.get(name).unwrap_or("");
             return Some(transform_result(&inner, rest, source, after, warnings));
         }
-        warnings.push(format!("unsupported snippet construct ${{{inner}}}"));
-        return Some((format!("${{{inner}}}"), None, after));
+        return Some(literal(warnings, "unsupported snippet construct"));
     }
-    warnings.push(format!("unsupported snippet construct ${{{inner}}}"));
-    Some((format!("${{{inner}}}"), None, after))
+    Some(literal(warnings, "unsupported snippet construct"))
 }
 
 /// Index of the `}` closing the `${` at `chars[i]`, honouring
@@ -336,8 +584,9 @@ fn find_construct_end(chars: &[char], i: usize) -> Option<usize> {
 /// defaults. Transform formats are not scanned: their `${1…}`
 /// are capture references, not placeholders. Placeholders inside
 /// a variable default are not collected (whether that default is
-/// used depends on the variable), so a transform of such a
-/// tabstop sees an empty initial value.
+/// used depends on the variable), so a transform or mirror of
+/// such a tabstop sees an empty initial value. The collected
+/// values are themselves capped in count and total bytes.
 fn collect_placeholder_values(
     body: &str,
     ctx: &SnippetContext,
@@ -359,26 +608,35 @@ fn collect_placeholder_values(
                 let inner: String = chars[i + 2..end].iter().collect();
                 let digit_len = inner.bytes().take_while(|b| b.is_ascii_digit()).count();
                 if digit_len > 0 {
-                    let index: usize = inner[..digit_len].parse().unwrap_or(0);
+                    let mut index = 0usize;
+                    for b in inner[..digit_len].bytes() {
+                        index = index.saturating_mul(10).saturating_add((b - b'0') as usize);
+                    }
                     let rest = &inner[digit_len..];
-                    if let Some(default) = rest.strip_prefix(':') {
-                        collect_placeholder_values(default, ctx, values, depth + 1);
-                        if !values.iter().any(|(n, _)| *n == index) {
-                            let value = expand_inner(default, ctx, values, depth + 1).text;
-                            values.push((index, value));
+                    // Bounded collection: many placeholders each
+                    // expanding a huge variable must not retain
+                    // gigabytes of initial values.
+                    let room = values.len() < MAX_TABSTOPS
+                        && values.iter().map(|(_, v)| v.len()).sum::<usize>() < MAX_EXPANDED_BYTES;
+                    if index <= MAX_TABSTOP_INDEX {
+                        if let Some(default) = rest.strip_prefix(':') {
+                            collect_placeholder_values(default, ctx, values, depth + 1);
+                            if room && !values.iter().any(|(n, _)| *n == index) {
+                                let value = expand_inner(default, ctx, values, depth + 1).text;
+                                values.push((index, value));
+                            }
+                        } else if rest.starts_with('|')
+                            && rest.ends_with('|')
+                            && rest.len() >= 2
+                            && room
+                            && !values.iter().any(|(n, _)| *n == index)
+                        {
+                            let first = parse_choices(&rest[1..rest.len() - 1])
+                                .into_iter()
+                                .next()
+                                .unwrap_or_default();
+                            values.push((index, first));
                         }
-                    } else if rest.starts_with('|')
-                        && rest.ends_with('|')
-                        && rest.len() >= 2
-                        && !values.iter().any(|(n, _)| *n == index)
-                    {
-                        let first = rest[1..rest.len() - 1]
-                            .split(',')
-                            .next()
-                            .unwrap_or("")
-                            .replace("\\,", ",")
-                            .replace("\\|", "|");
-                        values.push((index, first));
                     }
                 }
                 i = end + 1;
@@ -392,19 +650,21 @@ fn collect_placeholder_values(
 /// against `source`. On any error the whole construct is kept
 /// literal and a warning names the problem — never a mangled
 /// half-transform.
-#[allow(clippy::type_complexity)]
 fn transform_result(
     inner: &str,
     rest: &str,
     source: &str,
     after: usize,
     warnings: &mut Vec<String>,
-) -> (String, Option<(usize, Vec<String>)>, usize) {
+) -> (String, Vec<TabStop>, usize) {
     match eval_transform(rest, source) {
-        Ok(text) => (text, None, after),
+        Ok(text) => (text, Vec::new(), after),
         Err(e) => {
-            warnings.push(format!("snippet transform ${{{inner}}} not applied: {e}"));
-            (format!("${{{inner}}}"), None, after)
+            push_warning(
+                warnings,
+                format!("snippet transform ${{{inner}}} not applied: {e}"),
+            );
+            (format!("${{{inner}}}"), Vec::new(), after)
         }
     }
 }
@@ -472,10 +732,12 @@ fn eval_transform(rest: &str, source: &str) -> Result<String, String> {
 }
 
 /// A live tabstop session after expansion into a document: Tab
-/// walks the stops, selecting each. Ranges are as-inserted; if the
-/// user types over a stop the later ranges can drift — the session
-/// clamps to the document and `finish` is always safe (documented
-/// limitation, same class as fold line keys).
+/// walks the stops, selecting each. Mirrored occurrences of one
+/// index are a single stop (the first occurrence is selected),
+/// as in VS Code. Ranges are as-inserted; if the user types
+/// over a stop the later ranges can drift — selection clamps to
+/// the document and to char boundaries, so it is always safe
+/// (documented limitation, same class as fold line keys).
 #[derive(Clone, Debug)]
 pub struct TabStopSession {
     stops: Vec<TabStop>,
@@ -484,16 +746,18 @@ pub struct TabStopSession {
 
 impl TabStopSession {
     pub fn new(expanded: &Expanded, insert_offset: usize) -> TabStopSession {
-        let stops = expanded
-            .tabstops
-            .iter()
-            .map(|s| TabStop {
+        let mut stops: Vec<TabStop> = Vec::new();
+        for s in &expanded.tabstops {
+            if stops.iter().any(|kept| kept.index == s.index) {
+                continue; // mirror occurrence: same stop
+            }
+            stops.push(TabStop {
                 index: s.index,
-                start: s.start + insert_offset,
-                end: s.end + insert_offset,
+                start: s.start.saturating_add(insert_offset),
+                end: s.end.saturating_add(insert_offset),
                 choices: s.choices.clone(),
-            })
-            .collect();
+            });
+        }
         TabStopSession { stops, current: 0 }
     }
 
@@ -506,11 +770,20 @@ impl TabStopSession {
     }
 
     /// Select the current stop in the doc; returns its index.
+    /// Offsets clamp into the document and down to char
+    /// boundaries, so a drifted range after edits can never
+    /// leave the caret mid-character.
     pub fn select_current(&self, doc: &mut Document) -> Option<usize> {
         let stop = self.stops.get(self.current)?;
-        let len = doc.text.len();
-        doc.anchor = stop.start.min(len);
-        doc.cursor = stop.end.min(len);
+        let floor_boundary = |offset: usize| {
+            let mut offset = offset.min(doc.text.len());
+            while !doc.text.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            offset
+        };
+        doc.anchor = floor_boundary(stop.start);
+        doc.cursor = floor_boundary(stop.end).max(doc.anchor);
         Some(stop.index)
     }
 
@@ -799,7 +1072,7 @@ mod tests {
             "struct ${1:Name}; impl $1 {} // $TM_FILENAME_BASE \\$1",
             &ctx,
         );
-        assert_eq!(e.text, "struct Name; impl  {} // editor $1");
+        assert_eq!(e.text, "struct Name; impl Name {} // editor $1");
         assert_eq!(e.tabstops.len(), 2);
         assert!(e.tabstops.iter().all(|s| s.index == 1));
 
@@ -941,6 +1214,136 @@ mod tests {
         // One undo removes the whole expansion.
         assert!(d.undo());
         assert_eq!(d.text, "fn main() {\n    \n}\n");
+    }
+
+    #[test]
+    fn nested_placeholders_and_mirrors() {
+        // Inner stops are kept and visited in index order; the
+        // outer stop covers the whole default.
+        let e = expand("${1:${2:inner}} $2 $1", &SnippetContext::new());
+        assert_eq!(e.text, "inner inner inner");
+        let idx: Vec<usize> = e.tabstops.iter().map(|s| s.index).collect();
+        assert_eq!(idx, vec![1, 1, 2, 2]);
+        assert_eq!(&e.text[e.tabstops[0].start..e.tabstops[0].end], "inner");
+        // Mirror before its placeholder definition, and a choice
+        // mirror, both pre-fill with the initial value.
+        let e = expand("$1 ${1:foo} ${2|red,green|} $2", &SnippetContext::new());
+        assert_eq!(e.text, "foo foo red red");
+        // Tabstops inside a used variable default are kept; an
+        // empty variable also takes its default.
+        let mut ctx = SnippetContext::new();
+        ctx.set("TM_SELECTED_TEXT", "");
+        let e = expand("${TM_SELECTED_TEXT:${1:fallback}}", &ctx);
+        assert_eq!(e.text, "fallback");
+        assert_eq!(e.tabstops.len(), 1);
+        ctx.set("TM_SELECTED_TEXT", "chosen");
+        let e = expand("${TM_SELECTED_TEXT:${1:fallback}}", &ctx);
+        assert_eq!(e.text, "chosen");
+        assert!(e.tabstops.is_empty());
+    }
+
+    #[test]
+    fn choice_escapes() {
+        let e = expand(r"${1|a\,b,c\|d,e\\f,g\$h|}", &SnippetContext::new());
+        assert_eq!(e.text, "a,b");
+        assert_eq!(e.tabstops[0].choices, vec!["a,b", "c|d", "e\\f", "g$h"]);
+        // First choice feeds mirrors/transforms unescaped.
+        let e = expand(r"${1|x\,y,z|} $1", &SnippetContext::new());
+        assert_eq!(e.text, "x,y x,y");
+    }
+
+    #[test]
+    fn hostile_bodies_are_capped_not_fatal() {
+        // Tabstop index overflow: literal + warning, no panic.
+        let e = expand(
+            "$99999999999999999999999 ${99999999999999999999:x}",
+            &SnippetContext::new(),
+        );
+        assert!(e.text.contains("$99999999999999999999999"));
+        assert_eq!(e.warnings.len(), 2);
+        assert!(e.tabstops.is_empty());
+        // A body full of unclosed constructs: one warning, the
+        // remainder literal, linear time.
+        let body = "${".repeat(50_000);
+        let e = expand(&body, &SnippetContext::new());
+        assert_eq!(e.text, body);
+        assert_eq!(e.warnings.len(), 1);
+        // Warning count is capped.
+        let body = "${1!}".repeat(500);
+        let e = expand(&body, &SnippetContext::new());
+        assert!(e.warnings.len() <= MAX_WARNINGS, "{}", e.warnings.len());
+        // Expanded size is capped even when a huge variable is
+        // repeated.
+        let mut ctx = SnippetContext::new();
+        ctx.set("BIG", "x".repeat(100_000));
+        let e = expand(&"$BIG".repeat(100), &ctx);
+        assert_eq!(e.text.len(), MAX_EXPANDED_BYTES);
+        assert!(!e.warnings.is_empty());
+        // Tabstop count is capped.
+        let e = expand(&"$1 ".repeat(MAX_TABSTOPS + 100), &SnippetContext::new());
+        assert_eq!(e.tabstops.len(), MAX_TABSTOPS);
+        assert!(!e.warnings.is_empty());
+        // Body size is capped.
+        let e = expand(&"a".repeat(MAX_BODY_BYTES + 10), &SnippetContext::new());
+        assert_eq!(e.text.len(), MAX_BODY_BYTES);
+        assert!(!e.warnings.is_empty());
+    }
+
+    #[test]
+    fn doc_context_variables() {
+        let mut d = Document::from_path(
+            PathBuf::from("src/.gitignore"),
+            "hello world\nsecond line\n".into(),
+        );
+        d.move_to(8, false); // inside "world"
+        let ctx = SnippetContext::for_doc(&d);
+        assert_eq!(ctx.get("TM_FILENAME"), Some(".gitignore"));
+        assert_eq!(ctx.get("TM_FILENAME_BASE"), Some(".gitignore"));
+        assert_eq!(ctx.get("TM_DIRECTORY"), Some("src"));
+        assert_eq!(ctx.get("TM_CURRENT_WORD"), Some("world"));
+        assert_eq!(ctx.get("TM_LINE_INDEX"), Some("0"));
+        assert_eq!(ctx.get("TM_LINE_NUMBER"), Some("1"));
+        assert_eq!(ctx.get("CURSOR_NUMBER"), Some("1"));
+
+        let mut d = Document::from_path(PathBuf::from("main.rs"), "fn main() {}\n".into());
+        d.move_to(4, false);
+        let ctx = SnippetContext::for_doc(&d);
+        assert_eq!(ctx.get("TM_FILENAME_BASE"), Some("main"));
+        assert_eq!(ctx.get("TM_CURRENT_WORD"), Some("main"));
+        assert_eq!(ctx.get("LINE_COMMENT"), Some("//"));
+        assert_eq!(ctx.get("BLOCK_COMMENT_START"), Some("/*"));
+        assert_eq!(ctx.get("BLOCK_COMMENT_END"), Some("*/"));
+        // No directory component: unset, so a default applies.
+        assert_eq!(ctx.get("TM_DIRECTORY"), None);
+        let e = expand("${TM_DIRECTORY:.}", &ctx);
+        assert_eq!(e.text, ".");
+    }
+
+    #[test]
+    fn session_visits_mirrors_once_and_clamps() {
+        let mut d = Document::untitled(1);
+        let snip = Snippet {
+            name: "t",
+            prefix: "t",
+            body: "struct ${1:Name}; impl $1 { $0 }",
+            description: "",
+        };
+        let mut session = d.expand_snippet(&snip);
+        assert_eq!(d.text, "struct Name; impl Name {  }");
+        assert_eq!(d.selected_text(), "Name");
+        // Next Tab is $0, not the mirror occurrence.
+        assert!(session.advance(&mut d));
+        assert_eq!(d.selected_text(), "");
+        assert!(!session.advance(&mut d));
+        // Drifted ranges clamp to char boundaries: replace the
+        // document with multibyte text under the session.
+        let e = expand("${1:ab}", &SnippetContext::new());
+        let session = TabStopSession::new(&e, 1);
+        let mut d = Document::from_path(PathBuf::from("x.txt"), "\u{e9}\u{e9}".into());
+        assert_eq!(session.select_current(&mut d), Some(1));
+        assert!(d.text.is_char_boundary(d.anchor));
+        assert!(d.text.is_char_boundary(d.cursor));
+        assert!(d.anchor <= d.cursor);
     }
 
     #[test]

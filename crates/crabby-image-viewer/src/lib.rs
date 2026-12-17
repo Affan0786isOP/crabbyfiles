@@ -36,6 +36,7 @@ pub mod filters;
 pub mod gallery;
 pub mod jpeg_encode;
 pub mod library;
+pub mod slideshow;
 pub mod tiff;
 pub mod view;
 
