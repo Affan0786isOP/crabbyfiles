@@ -910,7 +910,13 @@ nothing here claims real-Windows/Mac proof.
    index, config parsing, dequantizer, IMDCT/filterbank and
    Huffman spectral/scalefactor decoding landed rounds 4-5;
    still indexed-only until those tools are applied),
-   video frame decoding, WASAPI/CoreAudio output backends.
+   video frame decoding (H.264 stage-1 structure parsing
+   landed: Annex B/AVCC NAL splitting, avcC, SPS/PPS and
+   slice headers verified against libx264 High/Baseline
+   fixtures; macroblock layer — CAVLC/CABAC residual,
+   prediction, motion compensation, loop filter — still
+   missing, H.264 stays indexed-only), WASAPI/CoreAudio
+   output backends.
    Largest honest-stub surface in the suite. (CEA-708
    decoding and ALAC synthesis landed; see Closed.)
 2. Archive: RAR4 compressed, solid-archive and encrypted
