@@ -15,10 +15,12 @@
 //! Layers tab (Tab cycles sidebar tabs; in Layers, Up/Down
 //! move between layer toggles in the selected
 //! configuration's /Order display-tree order -- headings
-//! shown indented, unlisted layers appended -- Space/Enter
-//! flips the focused layer for this session only, and
-//! Left/Right switch between the default configuration and
-//! any alternate /Configs configurations). The sidebar
+//! shown indented and collapse/expand with Space/Enter or
+//! Left/Right when focused, unlisted layers appended --
+//! Space/Enter flips the focused layer for this session
+//! only, and Left/Right on a layer switch between the
+//! default configuration and any alternate /Configs
+//! configurations). The sidebar
 //! Document tools card wires Forms (fill + XFDF export), text
 //! and notes export, rotate and undo/redo.
 //! Keyboard / assistive tech (issue #9): Tab and Shift+Tab move
@@ -298,6 +300,12 @@ struct App {
     sidebar_scroll: f32,
     /// Focused row in the Layers tab (keyboard toggle target).
     layer_focus: usize,
+    /// Focused /Order heading (collapse target), when the
+    /// keyboard focus is on a heading rather than a layer.
+    layer_heading_focus: Option<String>,
+    /// Collapsed /Order headings by heading key (session
+    /// only; cleared on open/configuration switch/reset).
+    collapsed_layer_headings: std::collections::HashSet<String>,
     drag_start: Option<Point>,
     drag_now: Option<Point>,
     page_cache: Option<(usize, i32, u16, Image)>,
@@ -364,6 +372,8 @@ impl App {
             prompt: None,
             sidebar_scroll: 0.0,
             layer_focus,
+            layer_heading_focus: None,
+            collapsed_layer_headings: std::collections::HashSet::new(),
             drag_start: None,
             drag_now: None,
             page_cache: None,
@@ -408,6 +418,8 @@ impl App {
         self.history = EditHistory::new();
         self.form_selected = 0;
         self.sidebar_scroll = 0.0;
+        self.layer_heading_focus = None;
+        self.collapsed_layer_headings.clear();
         self.layer_focus = self
             .doc
             .optional_content()
@@ -764,6 +776,7 @@ impl App {
             return;
         };
         self.layer_focus = index;
+        self.layer_heading_focus = None;
         let name = layer_display_name(&group);
         if group.locked {
             self.status =
@@ -791,7 +804,23 @@ impl App {
         }
     }
 
+    /// Collapse/expand one /Order heading (session only):
+    /// its descendant rows leave the panel until expanded;
+    /// layer visibility itself is untouched.
+    fn toggle_layer_heading(&mut self, key: &str, label: &str) {
+        self.layer_heading_focus = Some(key.to_string());
+        if self.collapsed_layer_headings.remove(key) {
+            self.status = format!("Layer group '{label}' expanded.");
+        } else {
+            self.collapsed_layer_headings.insert(key.to_string());
+            self.status =
+                format!("Layer group '{label}' collapsed (layers unchanged; expand to show them).");
+        }
+    }
+
     fn reset_layers(&mut self) {
+        self.collapsed_layer_headings.clear();
+        self.layer_heading_focus = None;
         if self.doc.reset_layers() {
             self.page_cache = None;
             self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
@@ -816,6 +845,8 @@ impl App {
             return;
         };
         if self.doc.select_layer_configuration(index) {
+            self.collapsed_layer_headings.clear();
+            self.layer_heading_focus = None;
             self.page_cache = None;
             self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
             if self.search_open {
@@ -835,7 +866,7 @@ impl App {
             }
             self.status = format!(
                 "Layer configuration '{}'{} applied (this session only; Reset restores the document default)",
-                config.name,
+                config.display_name,
                 if config.is_default { " (default)" } else { "" }
             );
         }
@@ -1020,6 +1051,12 @@ struct LayerRow {
     /// first, for accessible names.
     path: Vec<String>,
     visible: bool,
+    /// Heading identity for collapse state; `None` on
+    /// toggle rows.
+    heading_key: Option<String>,
+    collapsed: bool,
+    /// Descendant group count under a heading.
+    child_count: usize,
     toggleable: bool,
     locked: bool,
     intents: Vec<String>,
@@ -1046,7 +1083,7 @@ fn layer_config_rows(app: &App) -> Vec<(Rect, usize, String, bool, bool)> {
         rows.push((
             Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
             index,
-            config.name,
+            config.display_name,
             config.is_default,
             index == oc.selected_configuration(),
         ));
@@ -1066,6 +1103,12 @@ fn layer_config_block_h(app: &App) -> f32 {
     }
 }
 
+/// Stable identity of an /Order heading within one
+/// configuration's display tree.
+fn layer_heading_key(depth: usize, path: &[String], label: &str) -> String {
+    format!("{depth}|{}|{label}", path.join(" > "))
+}
+
 /// Layers-tab row geometry + state, shared by drawing,
 /// pointer clicks, keyboard focus and the semantic registry
 /// so all four see the same controls. Rows follow the
@@ -1078,10 +1121,27 @@ fn layer_rows(app: &App) -> Vec<LayerRow> {
     let top = toolbar_h() + 50.0;
     let mut y = top + 30.0 + layer_config_block_h(app) - app.sidebar_scroll;
     let mut rows = Vec::new();
-    for row in oc.display_rows() {
+    let display = oc.display_rows();
+    // Depth of a collapsed heading whose descendants are
+    // being skipped, until a row at or above it appears.
+    let mut skip_below: Option<usize> = None;
+    for (position, row) in display.iter().enumerate() {
+        if let Some(depth) = skip_below {
+            if row.depth() > depth {
+                continue;
+            }
+            skip_below = None;
+        }
         let indent = row.depth().min(6) as f32 * 14.0;
         match row {
             crabby_pdf::LayerDisplayRow::Heading { label, depth, path } => {
+                let key = layer_heading_key(*depth, path, label);
+                let collapsed = app.collapsed_layer_headings.contains(&key);
+                let child_count = display[position + 1..]
+                    .iter()
+                    .take_while(|next| next.depth() > *depth)
+                    .filter(|next| next.group_index().is_some())
+                    .count();
                 rows.push(LayerRow {
                     rect: Rect::new(8.0 + indent, y, SIDEBAR_W - 16.0 - indent, 24.0),
                     index: None,
@@ -1089,12 +1149,18 @@ fn layer_rows(app: &App) -> Vec<LayerRow> {
                     depth: *depth,
                     path: path.clone(),
                     visible: false,
+                    heading_key: Some(key),
+                    collapsed,
+                    child_count,
                     toggleable: false,
                     locked: false,
                     intents: Vec::new(),
                     modified: false,
                 });
                 y += 28.0;
+                if collapsed {
+                    skip_below = Some(*depth);
+                }
             }
             crabby_pdf::LayerDisplayRow::Group { index, depth, path } => {
                 let group = &oc.groups()[*index];
@@ -1105,6 +1171,9 @@ fn layer_rows(app: &App) -> Vec<LayerRow> {
                     depth: *depth,
                     path: path.clone(),
                     visible: oc.effective_visible(group),
+                    heading_key: None,
+                    collapsed: false,
+                    child_count: 0,
                     toggleable: oc.is_toggleable(group),
                     locked: group.locked,
                     intents: group.intents.clone(),
@@ -1166,12 +1235,28 @@ fn layer_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
             .enumerate()
             .map(|(position, row)| match row.index {
                 None => {
-                    let label = if row.path.is_empty() {
-                        format!("Layer group {}", row.name)
+                    let state = if row.collapsed {
+                        "collapsed"
                     } else {
-                        format!("Layer group {}, in {}", row.name, row.path.join(" > "))
+                        "expanded"
                     };
-                    let meta = suite::HitMeta::button(label).role(Role::Group);
+                    let label = if row.path.is_empty() {
+                        format!(
+                            "Layer group {}, {state}, {} layers",
+                            row.name, row.child_count
+                        )
+                    } else {
+                        format!(
+                            "Layer group {}, in {}, {state}, {} layers",
+                            row.name,
+                            row.path.join(" > "),
+                            row.child_count
+                        )
+                    };
+                    let meta = suite::HitMeta::button(label)
+                        .role(Role::ToggleButton)
+                        .checked(!row.collapsed)
+                        .group("Layers");
                     (row.rect, format!("layer-heading-{position}"), meta)
                 }
                 Some(index) => {
@@ -2804,20 +2889,36 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         );
                     }
                     if row.index.is_none() {
-                        // /Order heading: a small-caps label
-                        // with a rule, indented by depth. Not
-                        // a control -- no checkbox, no focus.
-                        let label =
-                            text.fit(&row.name.to_uppercase(), 11.0, row.rect.width() - 24.0);
+                        // /Order heading: collapse triangle +
+                        // small-caps label with a rule,
+                        // indented by depth; collapsed shows
+                        // the hidden layer count.
+                        if app.layer_heading_focus.as_deref() == row.heading_key.as_deref() {
+                            p.border(row.rect, 6.0, 2.0, CRAB);
+                        }
                         text.draw(
                             p,
-                            &label,
-                            row.rect.x() + 12.0,
+                            if row.collapsed { ">" } else { "v" },
+                            row.rect.x() + 2.0,
                             row.rect.y() + 16.0,
                             11.0,
                             t.text_muted,
                         );
-                        let rule_x = row.rect.x() + 20.0 + text.width(&label, 11.0);
+                        let heading = if row.collapsed {
+                            format!("{} ({})", row.name.to_uppercase(), row.child_count)
+                        } else {
+                            row.name.to_uppercase()
+                        };
+                        let label = text.fit(&heading, 11.0, row.rect.width() - 36.0);
+                        text.draw(
+                            p,
+                            &label,
+                            row.rect.x() + 16.0,
+                            row.rect.y() + 16.0,
+                            11.0,
+                            t.text_muted,
+                        );
+                        let rule_x = row.rect.x() + 24.0 + text.width(&label, 11.0);
                         if rule_x < row.rect.right() - 8.0 {
                             p.line(
                                 Point::new(rule_x, row.rect.y() + 12.0),
@@ -3323,7 +3424,15 @@ fn draw_print_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     y += 52.0;
     let summary = app.print.summary(app.doc.page_count());
     text.draw(p, &summary, x, y, 13.0, t.text);
-    let note = "P1 prepares print setup; OS spooler output lands in a later platform slice.";
+    let note = if app
+        .doc
+        .optional_content()
+        .event_changes_states(crabby_pdf::LayerEvent::Print)
+    {
+        "Layers: Print /AS states apply when printing (screen toggles do not carry over). OS spooler output lands in a later platform slice."
+    } else {
+        "P1 prepares print setup; OS spooler output lands in a later platform slice."
+    };
     wrap_text(
         text,
         p,
@@ -3992,6 +4101,16 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
                 if rect.contains(pt) {
                     if id == "layer-reset" {
                         app.reset_layers();
+                    } else if let Some(position) = id
+                        .strip_prefix("layer-heading-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        if let Some(row) = layer_rows(app).get(position) {
+                            if let Some(key) = row.heading_key.clone() {
+                                let label = row.name.clone();
+                                app.toggle_layer_heading(&key, &label);
+                            }
+                        }
                     } else if let Some(index) = id
                         .strip_prefix("layer-config-")
                         .and_then(|n| n.parse::<usize>().ok())
@@ -4332,12 +4451,33 @@ fn main() {
             .ok()
             .filter(|i| *i < configs.len())
             .or_else(|| {
-                configs
-                    .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(want.trim()))
+                configs.iter().position(|c| {
+                    c.display_name.eq_ignore_ascii_case(want.trim())
+                        || c.name.eq_ignore_ascii_case(want.trim())
+                })
             });
         if let Some(index) = index {
             app.select_layer_configuration(index);
+        }
+    }
+    if let Ok(want) = std::env::var("CRABBY_PDF_LAYERS_COLLAPSE") {
+        // Screenshot QA: collapse an /Order heading by label
+        // through the real toggle path.
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "layers-sample.pdf".into(),
+                crabby_pdf::sample::layered_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        if let Some(row) = layer_rows(&app)
+            .into_iter()
+            .find(|r| r.heading_key.is_some() && r.name.eq_ignore_ascii_case(want.trim()))
+        {
+            if let Some(key) = row.heading_key.clone() {
+                let label = row.name.clone();
+                app.toggle_layer_heading(&key, &label);
+            }
         }
     }
     if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
@@ -4899,40 +5039,76 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
     }
 
     if app.tab == SidebarTab::Layers && !app.search_open {
-        // Traversal follows the /Order display tree
-        // (headings skipped), not registration order.
-        let order = app.doc.optional_content().display_group_order();
-        let position = order.iter().position(|index| *index == app.layer_focus);
-        match key {
-            Key::Down if !order.is_empty() => {
-                let next = position.map_or(0, |pos| (pos + 1).min(order.len() - 1));
-                app.layer_focus = order[next];
-                return;
+        // Traversal follows the visible /Order rows
+        // (headings included, collapsed descendants hidden).
+        let rows = layer_rows(app);
+        if !rows.is_empty() {
+            let position = rows.iter().position(|row| match &row.heading_key {
+                Some(key) => app.layer_heading_focus.as_deref() == Some(key.as_str()),
+                None => app.layer_heading_focus.is_none() && row.index == Some(app.layer_focus),
+            });
+            let focus_row = |app: &mut App, row: &LayerRow| match (&row.heading_key, row.index) {
+                (Some(key), _) => app.layer_heading_focus = Some(key.clone()),
+                (None, Some(index)) => {
+                    app.layer_heading_focus = None;
+                    app.layer_focus = index;
+                }
+                _ => {}
+            };
+            match key {
+                Key::Down => {
+                    let next = position.map_or(0, |pos| (pos + 1).min(rows.len() - 1));
+                    focus_row(app, &rows[next]);
+                    return;
+                }
+                Key::Up => {
+                    let prev = position.map_or(0, |pos| pos.saturating_sub(1));
+                    focus_row(app, &rows[prev]);
+                    return;
+                }
+                Key::Space | Key::Enter => {
+                    if let Some(row) = position.map(|pos| &rows[pos]) {
+                        match (&row.heading_key, row.index) {
+                            (Some(key), _) => {
+                                let (key, label) = (key.clone(), row.name.clone());
+                                app.toggle_layer_heading(&key, &label);
+                            }
+                            (None, Some(index)) => app.toggle_layer(index),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                Key::Left | Key::Right => {
+                    // On a heading: Left collapses, Right
+                    // expands. On a layer: cycle
+                    // configurations (wrapping); without
+                    // alternates Left/Right keep paging.
+                    if let Some(row) = position.map(|pos| &rows[pos]) {
+                        if let Some(hkey) = &row.heading_key {
+                            let collapsed = app.collapsed_layer_headings.contains(hkey);
+                            if (key == Key::Left && !collapsed) || (key == Key::Right && collapsed)
+                            {
+                                let (hkey, label) = (hkey.clone(), row.name.clone());
+                                app.toggle_layer_heading(&hkey, &label);
+                            }
+                            return;
+                        }
+                    }
+                    if app.doc.optional_content().configurations().len() > 1 {
+                        let count = app.doc.optional_content().configurations().len();
+                        let selected = app.doc.optional_content().selected_configuration();
+                        let next = if key == Key::Right {
+                            (selected + 1) % count
+                        } else {
+                            (selected + count - 1) % count
+                        };
+                        app.select_layer_configuration(next);
+                        return;
+                    }
+                }
+                _ => {}
             }
-            Key::Up if !order.is_empty() => {
-                let prev = position.map_or(0, |pos| pos.saturating_sub(1));
-                app.layer_focus = order[prev];
-                return;
-            }
-            Key::Space | Key::Enter if !order.is_empty() => {
-                let index = position.map_or(order[0], |pos| order[pos]);
-                app.toggle_layer(index);
-                return;
-            }
-            Key::Left | Key::Right if app.doc.optional_content().configurations().len() > 1 => {
-                // Cycle configurations (wrapping); without
-                // alternates Left/Right keep paging.
-                let count = app.doc.optional_content().configurations().len();
-                let selected = app.doc.optional_content().selected_configuration();
-                let next = if key == Key::Right {
-                    (selected + 1) % count
-                } else {
-                    (selected + count - 1) % count
-                };
-                app.select_layer_configuration(next);
-                return;
-            }
-            _ => {}
         }
     }
 
@@ -5276,8 +5452,8 @@ mod gui_wiring_tests {
         let sem = layer_semantics(&app);
         assert_eq!(
             sem.len(),
-            10,
-            "3 configuration radios + 5 toggles + 2 headings, no reset yet"
+            11,
+            "4 configuration radios + 5 toggles + 2 headings, no reset yet"
         );
         let config = sem
             .iter()
@@ -5291,8 +5467,9 @@ mod gui_wiring_tests {
             .iter()
             .find(|(_, id, _)| id.starts_with("layer-heading-"))
             .unwrap();
-        assert_eq!(heading.2.role, Role::Group);
-        assert_eq!(heading.2.label, "Layer group Artwork");
+        assert_eq!(heading.2.role, Role::ToggleButton);
+        assert!(heading.2.checked, "expanded");
+        assert_eq!(heading.2.label, "Layer group Artwork, expanded, 3 layers");
         let draft = sem.iter().find(|(_, id, _)| id == "layer-2").unwrap();
         assert_eq!(draft.2.role, Role::CheckBox);
         assert!(!draft.2.checked && !draft.2.disabled);
@@ -5306,7 +5483,8 @@ mod gui_wiring_tests {
         let marks = sem.iter().find(|(_, id, _)| id == "layer-4").unwrap();
         assert!(marks.2.checked && marks.2.disabled, "intent-exempt");
 
-        // Clicking a heading toggles nothing.
+        // Clicking a heading collapses it: descendants
+        // leave the panel, visibility is untouched.
         let rows = layer_rows(&app);
         click(
             &mut app,
@@ -5316,6 +5494,23 @@ mod gui_wiring_tests {
             800.0,
         );
         assert!(!app.doc.optional_content().has_overrides());
+        let rows = layer_rows(&app);
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["Artwork", "Locked frame", "Print marks"],
+            "collapsed Artwork hides Base/Review/Annotations/Draft"
+        );
+        assert!(rows[0].collapsed && rows[0].child_count == 3);
+        assert!(app.status.contains("collapsed"), "{}", app.status);
+        // Click again expands back to the full tree.
+        click(
+            &mut app,
+            rows[0].rect.center().x,
+            rows[0].rect.center().y,
+            1280.0,
+            800.0,
+        );
+        assert_eq!(layer_rows(&app).len(), 7);
 
         // Click the draft row: layer shows, text follows,
         // reset entry appears in the registry.
@@ -5348,8 +5543,8 @@ mod gui_wiring_tests {
         assert!(app.status.contains("locked"), "{}", app.status);
         assert!(app.doc.page_text(0).contains("Locked frame"));
 
-        // Keyboard: Up to Annotations, Space hides it; Down
-        // back to Draft, Enter hides the draft again.
+        // Keyboard: Up to Draft, Up to Annotations, Space
+        // hides it; Down back to Draft, Enter hides it.
         handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
         assert_eq!(app.layer_focus, 2, "focus was on locked row 3");
         handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
@@ -5369,6 +5564,22 @@ mod gui_wiring_tests {
         assert_eq!(app.doc.optional_content().selected_configuration(), 0);
         assert!(layer_reset_rect(&app).is_none());
 
+        // Keyboard heading collapse: Up from Base reaches
+        // the Artwork heading; Left collapses, Right
+        // expands, Space toggles.
+        app.layer_focus = 0;
+        app.layer_heading_focus = None;
+        handle_key(&mut app, Key::Up, false, false, false, 1280.0, 800.0);
+        assert!(app.layer_heading_focus.is_some(), "heading focused");
+        handle_key(&mut app, Key::Left, false, false, false, 1280.0, 800.0);
+        assert_eq!(layer_rows(&app).len(), 3, "collapsed via Left");
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
+        assert_eq!(layer_rows(&app).len(), 7, "expanded via Right");
+        handle_key(&mut app, Key::Space, false, false, false, 1280.0, 800.0);
+        assert_eq!(layer_rows(&app).len(), 3, "collapsed via Space");
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert_eq!(layer_rows(&app).len(), 7, "expanded via Enter");
+
         // Ctrl+L lands on Layers. (Tab is a11y traversal on
         // current main, not tab cycling.)
         app.tab = SidebarTab::Outline;
@@ -5382,11 +5593,11 @@ mod gui_wiring_tests {
         let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
         app.tab = SidebarTab::Layers;
         let config_rows = layer_config_rows(&app);
-        assert_eq!(config_rows.len(), 3);
+        assert_eq!(config_rows.len(), 4);
         assert!(config_rows[0].4 && !config_rows[1].4, "default selected");
         // Selector sits above the layer rows without overlap.
         let rows = layer_rows(&app);
-        assert!(config_rows[2].0.bottom() <= rows[0].rect.y());
+        assert!(config_rows[3].0.bottom() <= rows[0].rect.y());
 
         // Click "Print proof": annotations hide, status and
         // semantics follow, reset is offered.
@@ -5402,7 +5613,10 @@ mod gui_wiring_tests {
             .unwrap();
         assert_eq!(proof.2.role, Role::RadioButton);
         assert!(proof.2.checked);
-        assert_eq!(proof.2.label, "Layer configuration Print proof");
+        assert_eq!(
+            proof.2.label,
+            "Layer configuration Print proof \u{2014} Crabby suite"
+        );
         // /Order follows the configuration: Proof heading,
         // Print marks first.
         let rows = layer_rows(&app);
@@ -5414,16 +5628,20 @@ mod gui_wiring_tests {
         );
 
         // Right cycles to Review only (draft shows), Right
-        // wraps to the default, Left wraps back.
+        // to the duplicate Print proof, Right wraps to the
+        // default, Left wraps back to the duplicate.
         handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
         assert_eq!(app.doc.optional_content().selected_configuration(), 2);
         assert!(app.doc.page_text(0).contains("Draft layer secret"));
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 3);
+        assert!(app.status.contains("Acme CAD"), "{}", app.status);
         handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
         assert_eq!(app.doc.optional_content().selected_configuration(), 0);
         assert!(app.doc.page_text(0).contains("Annotation layer"));
         assert_eq!(app.view.page, 0, "Left/Right switch configs, never page");
         handle_key(&mut app, Key::Left, false, false, false, 1280.0, 800.0);
-        assert_eq!(app.doc.optional_content().selected_configuration(), 2);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 3);
 
         // Reset button returns to the default configuration.
         let rect = layer_reset_rect(&app).expect("reset offered");
