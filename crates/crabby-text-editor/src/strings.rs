@@ -85,12 +85,14 @@ pub fn resolve_language(
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
     if let Some(tag) = cli_locale {
-        return parse_supported_locale(tag).map(str::to_string).ok_or_else(|| {
-            format!(
-                "unsupported --locale {tag:?} (supported: en, es, fr, de; \
+        return parse_supported_locale(tag)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                format!(
+                    "unsupported --locale {tag:?} (supported: en, es, fr, de; \
                  regional tags like fr_FR.UTF-8 are accepted)"
-            )
-        });
+                )
+            });
     }
     for var in LOCALE_ENV_VARS {
         if let Some(value) = env(var) {
@@ -698,13 +700,11 @@ mod tests {
     #[test]
     fn locale_precedence() {
         let env = |vars: &[(&str, &str)]| {
-            let vars: Vec<(String, String)> =
-                vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-            move |name: &str| {
-                vars.iter()
-                    .find(|(k, _)| k == name)
-                    .map(|(_, v)| v.clone())
-            }
+            let vars: Vec<(String, String)> = vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |name: &str| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
         };
         // CLI wins over everything.
         assert_eq!(
@@ -759,7 +759,10 @@ mod tests {
         assert_eq!(
             resolve_language(
                 None,
-                env(&[("CRABBY_EDIT_LOCALE", "ja_JP.UTF-8"), ("LANG", "fr_FR.UTF-8")])
+                env(&[
+                    ("CRABBY_EDIT_LOCALE", "ja_JP.UTF-8"),
+                    ("LANG", "fr_FR.UTF-8")
+                ])
             )
             .unwrap(),
             "fr"

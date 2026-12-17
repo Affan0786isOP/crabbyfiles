@@ -212,45 +212,21 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::SaveAll, "cmd_save_all", "Ctrl+Alt+S"),
     (Command::ToggleWrap, "cmd_toggle_wrap", "Alt+Z"),
     (Command::ToggleRegex, "cmd_toggle_regex", "find bar .*"),
-    (
-        Command::SortAsc,
-        "cmd_sort_asc",
-        "@selection_or_document",
-    ),
-    (
-        Command::SortDesc,
-        "cmd_sort_desc",
-        "@selection_or_document",
-    ),
+    (Command::SortAsc, "cmd_sort_asc", "@selection_or_document"),
+    (Command::SortDesc, "cmd_sort_desc", "@selection_or_document"),
     (Command::JoinLines, "cmd_join_lines", ""),
     (Command::MoveLinesUp, "cmd_move_up", "Ctrl+Shift+Up"),
     (Command::MoveLinesDown, "cmd_move_down", "Ctrl+Shift+Down"),
-    (
-        Command::UpperCase,
-        "cmd_uppercase",
-        "@selection_or_word",
-    ),
-    (
-        Command::LowerCase,
-        "cmd_lowercase",
-        "@selection_or_word",
-    ),
-    (
-        Command::TitleCase,
-        "cmd_titlecase",
-        "@selection_or_word",
-    ),
+    (Command::UpperCase, "cmd_uppercase", "@selection_or_word"),
+    (Command::LowerCase, "cmd_lowercase", "@selection_or_word"),
+    (Command::TitleCase, "cmd_titlecase", "@selection_or_word"),
     (
         Command::TrimTrailing,
         "cmd_trim_trailing",
         "@selection_or_document",
     ),
     (Command::FinalNewline, "cmd_final_newline", ""),
-    (
-        Command::BracketMatch,
-        "cmd_bracket",
-        "Ctrl+Shift+\\",
-    ),
+    (Command::BracketMatch, "cmd_bracket", "Ctrl+Shift+\\"),
     (Command::IndentInfo, "cmd_indent_info", ""),
     (Command::FoldAll, "cmd_fold_all", "Ctrl+Alt+["),
     (Command::UnfoldAll, "cmd_unfold_all", "Ctrl+Alt+]"),
@@ -2980,8 +2956,20 @@ fn find_layout(w: f32, lang: &str) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'st
         btn(bx + 84.0, card.y() + 10.0, 38.0, Action::ToggleCase, "Aa"),
         btn(bx + 126.0, card.y() + 10.0, 38.0, Action::ToggleWord, "W"),
         btn(bx + 168.0, card.y() + 10.0, 38.0, Action::ToggleRegex, ".*"),
-        btn(bx, card.y() + 50.0, 80.0, Action::ReplaceOne, strings::tr(lang, "replace_one")),
-        btn(bx + 84.0, card.y() + 50.0, 80.0, Action::ReplaceAll, strings::tr(lang, "replace_all")),
+        btn(
+            bx,
+            card.y() + 50.0,
+            80.0,
+            Action::ReplaceOne,
+            strings::tr(lang, "replace_one"),
+        ),
+        btn(
+            bx + 84.0,
+            card.y() + 50.0,
+            80.0,
+            Action::ReplaceAll,
+            strings::tr(lang, "replace_all"),
+        ),
     ];
     (card, find_f, repl_f, buttons)
 }
@@ -3082,13 +3070,20 @@ fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
         ),
         Action::Save => (
             "act:save",
-            HitMeta::button(strings::tr(lang, "save")).shortcut("Ctrl+S").access_key('s'),
+            HitMeta::button(strings::tr(lang, "save"))
+                .shortcut("Ctrl+S")
+                .access_key('s'),
         ),
         Action::Find => (
             "act:find",
-            HitMeta::button(strings::tr(lang, "find")).shortcut("Ctrl+F").access_key('f'),
+            HitMeta::button(strings::tr(lang, "find"))
+                .shortcut("Ctrl+F")
+                .access_key('f'),
         ),
-        Action::Replace => ("act:replace", HitMeta::button(strings::tr(lang, "replace")).shortcut("Ctrl+H")),
+        Action::Replace => (
+            "act:replace",
+            HitMeta::button(strings::tr(lang, "replace")).shortcut("Ctrl+H"),
+        ),
         Action::Comment => (
             "act:comment",
             HitMeta::button(strings::tr(lang, "cmd_toggle_comment")).shortcut("Ctrl+/"),
@@ -3097,7 +3092,10 @@ fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
             "act:duplicate",
             HitMeta::button(strings::tr(lang, "duplicate_line")).shortcut("Ctrl+D"),
         ),
-        Action::Goto => ("act:goto", HitMeta::button(strings::tr(lang, "goto_line")).shortcut("Ctrl+G")),
+        Action::Goto => (
+            "act:goto",
+            HitMeta::button(strings::tr(lang, "goto_line")).shortcut("Ctrl+G"),
+        ),
         Action::Outline => (
             "act:outline",
             HitMeta::button(strings::tr(lang, "outline"))
@@ -3120,7 +3118,10 @@ fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
             "act:font-up",
             HitMeta::button(strings::tr(lang, "increase_font")).shortcut("Ctrl+="),
         ),
-        Action::Theme => ("act:theme", HitMeta::button(strings::tr(lang, "cmd_cycle_theme"))),
+        Action::Theme => (
+            "act:theme",
+            HitMeta::button(strings::tr(lang, "cmd_cycle_theme")),
+        ),
         Action::FindPrev => (
             "act:find-prev",
             HitMeta::button(strings::tr(lang, "previous_match")).shortcut("Shift+F3"),
@@ -3129,8 +3130,14 @@ fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
             "act:find-next",
             HitMeta::button(strings::tr(lang, "next_match")).shortcut("F3"),
         ),
-        Action::ReplaceOne => ("act:replace-one", HitMeta::button(strings::tr(lang, "replace"))),
-        Action::ReplaceAll => ("act:replace-all", HitMeta::button(strings::tr(lang, "replace_all_full"))),
+        Action::ReplaceOne => (
+            "act:replace-one",
+            HitMeta::button(strings::tr(lang, "replace")),
+        ),
+        Action::ReplaceAll => (
+            "act:replace-all",
+            HitMeta::button(strings::tr(lang, "replace_all_full")),
+        ),
         Action::ToggleCase => (
             "act:toggle-case",
             HitMeta::button(strings::tr(lang, "match_case"))
@@ -3206,7 +3213,11 @@ fn draw(
                 HitMeta::button(format!(
                     "{}{}",
                     doc.title(),
-                    if doc.dirty { app.s("unsaved_changes_suffix") } else { "" }
+                    if doc.dirty {
+                        app.s("unsaved_changes_suffix")
+                    } else {
+                        ""
+                    }
                 ))
                 .role(ui::Role::Tab)
                 .selected(active)
@@ -3216,7 +3227,12 @@ fn draw(
                 app.hits.push_semantic(
                     Rect::new(rect.right() - 30.0, rect.y(), 30.0, rect.height()),
                     format!("close:{i}"),
-                    HitMeta::button(strings::tr(&app.lang, "close_tab_named").replacen("{}", &doc.title(), 1)).shortcut("Ctrl+W"),
+                    HitMeta::button(strings::tr(&app.lang, "close_tab_named").replacen(
+                        "{}",
+                        &doc.title(),
+                        1,
+                    ))
+                    .shortcut("Ctrl+W"),
                 );
             }
         }
@@ -3306,7 +3322,8 @@ fn draw(
     for (rect, action, label) in toolbar_buttons(w, &app.lang) {
         if !modal {
             let (id, meta) = action_meta(action, app);
-            app.hits.push_semantic(rect, id, meta.group(app.s("toolbar")));
+            app.hits
+                .push_semantic(rect, id, meta.group(app.s("toolbar")));
         }
         let hovered = rect.contains(app.hover);
         let toggled =
@@ -3769,7 +3786,12 @@ fn draw(
         p.rounded_rect(card, 10.0, t.surface);
         p.border(card, 10.0, 1.0, t.border);
         for (field, value, placeholder, focused) in [
-            (find_f, &app.find_query, app.s("find"), app.focus == Focus::Find),
+            (
+                find_f,
+                &app.find_query,
+                app.s("find"),
+                app.focus == Focus::Find,
+            ),
             (
                 repl_f,
                 &app.replace_text,
@@ -3964,7 +3986,8 @@ fn draw(
         p.border(card, 10.0, 1.0, t.border);
         ui_text.draw(
             &mut p,
-            &app.s("goto_card").replacen("{}", &doc.line_count().to_string(), 1),
+            &app.s("goto_card")
+                .replacen("{}", &doc.line_count().to_string(), 1),
             card.x() + 14.0,
             card.y() + 22.0,
             12.5,
@@ -4138,7 +4161,8 @@ fn draw(
         app.hits.push_semantic(
             field,
             "rename-field",
-            HitMeta::button(app.s("new_name_for").replacen("{}", &prompt.old, 1)).role(ui::Role::TextField),
+            HitMeta::button(app.s("new_name_for").replacen("{}", &prompt.old, 1))
+                .role(ui::Role::TextField),
         );
         p.rounded_rect(field, 6.0, t.content);
         p.border(field, 6.0, 2.0, t.accent);
@@ -4184,7 +4208,9 @@ fn draw(
             t.text_muted,
         );
         let items = doc.outline();
-        let count = app.s("symbols_count").replacen("{}", &items.len().to_string(), 1);
+        let count = app
+            .s("symbols_count")
+            .replacen("{}", &items.len().to_string(), 1);
         let cw = ui_text.width(&count, 11.5);
         ui_text.draw(
             &mut p,
@@ -4481,7 +4507,9 @@ fn draw(
             );
         }
         if app.lsp_diags.len() > 4 {
-            let more = app.s("more_count").replacen("{}", &(app.lsp_diags.len() - 4).to_string(), 1);
+            let more =
+                app.s("more_count")
+                    .replacen("{}", &(app.lsp_diags.len() - 4).to_string(), 1);
             let mw = ui_text.width(&more, 11.5);
             ui_text.draw(
                 &mut p,
@@ -4746,7 +4774,8 @@ fn draw(
             .replacen("{}", &(cur_line + 1).to_string(), 1)
             .replacen("{}", &(cur_col + 1).to_string(), 1),
         if sel_chars > 0 {
-            app.s("selected_count").replacen("{}", &sel_chars.to_string(), 1)
+            app.s("selected_count")
+                .replacen("{}", &sel_chars.to_string(), 1)
         } else {
             String::new()
         },
@@ -4801,7 +4830,11 @@ fn draw(
         } else {
             ""
         },
-        if doc.dirty { app.s("unsaved") } else { app.s("saved") }
+        if doc.dirty {
+            app.s("unsaved")
+        } else {
+            app.s("saved")
+        }
     );
     let rw = ui_text.width(&right, 12.0);
     ui_text.draw(
@@ -5931,7 +5964,8 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
         }
     }
     if app.find_open {
-        let (card, find_f, repl_f, buttons) = find_layout(editor_rect(app, w, h).right(), &app.lang);
+        let (card, find_f, repl_f, buttons) =
+            find_layout(editor_rect(app, w, h).right(), &app.lang);
         if find_f.contains(pt) {
             app.focus = Focus::Find;
             return;

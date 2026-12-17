@@ -1212,7 +1212,10 @@ fn text_editor_health_readonly_counts_without_paths() {
         )
         .unwrap();
     assert_eq!(out.get("tabs_total").and_then(Json::as_u64), Some(1));
-    assert_eq!(out.get("can_read_body").and_then(Json::as_bool), Some(false));
+    assert_eq!(
+        out.get("can_read_body").and_then(Json::as_bool),
+        Some(false)
+    );
     assert_eq!(out.get("write_roots").and_then(Json::as_u64), Some(1));
     let rendered = format!("{out:?}");
     assert!(

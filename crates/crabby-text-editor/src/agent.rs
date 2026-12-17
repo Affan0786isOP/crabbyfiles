@@ -2285,9 +2285,6 @@ mod tests {
             .replace_all_regex(0, "(?<secretname>[a-z]+", "x", true, true, now)
             .unwrap_err();
         assert_eq!(err, "invalid regex pattern");
-        assert!(api
-            .audit()
-            .iter()
-            .all(|e| !e.detail.contains("secretname")));
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretname")));
     }
 }
