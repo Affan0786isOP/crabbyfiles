@@ -17,9 +17,12 @@ use crate::time::days_from_civil;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SunTimes {
-    /// Minutes after local midnight (may fall outside
-    /// 0..1440 for extreme longitude/offset pairings; the
-    /// caller formats modulo a day).
+    /// Minutes after local midnight, always wrapped into
+    /// 0..1440 (extreme longitude/offset pairings such as
+    /// Kiritimati UTC+14 at longitude -157 would otherwise
+    /// report a sunrise near minute 1829 and read as night
+    /// all day). Sunset may be less than sunrise when the
+    /// daylight interval crosses local midnight.
     RiseSet { sunrise_min: f64, sunset_min: f64 },
     /// Sun stays above the horizon all day.
     PolarDay,
@@ -33,7 +36,11 @@ impl SunTimes {
             SunTimes::RiseSet {
                 sunrise_min,
                 sunset_min,
-            } => Some(sunset_min - sunrise_min),
+            } => Some(if sunset_min >= sunrise_min {
+                sunset_min - sunrise_min
+            } else {
+                sunset_min - sunrise_min + 1440.0
+            }),
             SunTimes::PolarDay => Some(1440.0),
             SunTimes::PolarNight => Some(0.0),
         }
@@ -46,7 +53,15 @@ impl SunTimes {
             SunTimes::RiseSet {
                 sunrise_min,
                 sunset_min,
-            } => minute_of_day >= sunrise_min && minute_of_day < sunset_min,
+            } => {
+                let m = minute_of_day.rem_euclid(1440.0);
+                if sunset_min >= sunrise_min {
+                    m >= sunrise_min && m < sunset_min
+                } else {
+                    // Daylight interval crosses local midnight.
+                    m >= sunrise_min || m < sunset_min
+                }
+            }
             SunTimes::PolarDay => true,
             SunTimes::PolarNight => false,
         }
@@ -99,8 +114,8 @@ pub fn sun_times_at(
     // east positive, offset east positive.
     let noon_min = 720.0 - 4.0 * lon_deg - eqtime + offset_min as f64;
     SunTimes::RiseSet {
-        sunrise_min: noon_min - ha_deg * 4.0,
-        sunset_min: noon_min + ha_deg * 4.0,
+        sunrise_min: (noon_min - ha_deg * 4.0).rem_euclid(1440.0),
+        sunset_min: (noon_min + ha_deg * 4.0).rem_euclid(1440.0),
     }
 }
 
@@ -198,5 +213,49 @@ mod tests {
         assert!(!t.is_daylight(300.0));
         assert_eq!(format_sun_minute(1500.0), "01:00");
         assert_eq!(format_sun_minute(-30.0), "23:30");
+    }
+
+    #[test]
+    fn extreme_longitude_offset_wraps_into_day() {
+        // Kiritimati (UTC+14, lon -157.4) and Apia (UTC+13,
+        // lon -171.75) sit across the dateline: unwrapped
+        // solar noon lands near minute 2190, so sunrise used
+        // to report ~1829 and is_daylight was false all day.
+        for (name, offset) in [("Kiritimati", 840), ("Apia", 780)] {
+            let t = sun_times(city(name), 2026, 12, 21, offset);
+            match t {
+                SunTimes::RiseSet {
+                    sunrise_min,
+                    sunset_min,
+                } => {
+                    assert!(
+                        (0.0..1440.0).contains(&sunrise_min),
+                        "{name} sunrise {sunrise_min}"
+                    );
+                    assert!(
+                        (0.0..1440.0).contains(&sunset_min),
+                        "{name} sunset {sunset_min}"
+                    );
+                    // Equatorial: roughly 06:xx rise, 18:xx set.
+                    close(sunrise_min, 6.5 * 60.0, 60.0, "dateline sunrise");
+                    close(sunset_min, 18.5 * 60.0, 60.0, "dateline sunset");
+                }
+                other => panic!("{name}: expected RiseSet, got {other:?}"),
+            }
+            assert!(t.is_daylight(12.0 * 60.0), "{name} noon is daylight");
+            assert!(!t.is_daylight(0.0), "{name} midnight is night");
+            let len = t.day_length_min().unwrap();
+            assert!((11.0 * 60.0..13.0 * 60.0).contains(&len), "{name} day {len}");
+        }
+        // Daylight crossing local midnight (sunset wraps
+        // below sunrise) still reads correctly.
+        let t = SunTimes::RiseSet {
+            sunrise_min: 1400.0,
+            sunset_min: 260.0,
+        };
+        assert!(t.is_daylight(1430.0));
+        assert!(t.is_daylight(100.0));
+        assert!(!t.is_daylight(720.0));
+        assert_eq!(t.day_length_min(), Some(300.0));
     }
 }
