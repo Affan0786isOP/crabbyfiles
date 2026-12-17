@@ -532,10 +532,7 @@ impl Position {
         fn field(value: &Json, key: &str) -> Option<u32> {
             match value.get(key)? {
                 Json::Num(n)
-                    if n.is_finite()
-                        && n.fract() == 0.0
-                        && *n >= 0.0
-                        && *n <= u32::MAX as f64 =>
+                    if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64 =>
                 {
                     Some(*n as u32)
                 }
@@ -2402,7 +2399,13 @@ mod tests {
             );
         }
         let ok = Position::from_json(&Json::parse(r#"{"line":3,"character":7}"#).unwrap());
-        assert_eq!(ok, Some(Position { line: 3, character: 7 }));
+        assert_eq!(
+            ok,
+            Some(Position {
+                line: 3,
+                character: 7
+            })
+        );
     }
 
     #[test]

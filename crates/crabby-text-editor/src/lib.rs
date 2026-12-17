@@ -78,8 +78,8 @@ pub fn read_file_capped(path: &Path) -> Result<Vec<u8>, String> {
 /// unbounded allocation.
 pub fn read_file_capped_to(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!(
             "{} is not a regular file; not opened",
