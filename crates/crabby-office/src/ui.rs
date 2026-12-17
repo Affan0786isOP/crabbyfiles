@@ -255,7 +255,7 @@ impl OfficeApp {
             }
             Err(e) => {
                 self.open_prompt = None;
-                self.status = self.locale.tf("open.failed", &[name]);
+                self.status = self.locale.tf("open.failed", &[&name]);
                 self.open_error = Some(format!("{name}: {e}"));
                 false
             }
@@ -265,7 +265,7 @@ impl OfficeApp {
     fn open_text_format(&mut self, path: &std::path::Path, name: &str, ext: &str) -> bool {
         let fail = |app: &mut Self, e: String| {
             app.open_prompt = None;
-            app.status = app.locale.tf("open.failed", &[name]);
+            app.status = app.locale.tf("open.failed", &[&name]);
             app.open_error = Some(format!("{name}: {e}"));
             false
         };
