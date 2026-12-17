@@ -32,6 +32,14 @@
 //!       file, =off disables it (layout + cwd + font, not
 //!       processes/scrollback).
 //!       Shift+PageUp/Down scrollback · wheel scrolls pane under cursor.
+//!       F6 moves keyboard focus into the chrome (tabs, split and
+//!       profile buttons, panes, find card): Tab/Shift+Tab and
+//!       arrows move, Enter/Space activates, Esc/F6 returns focus
+//!       to the terminal, so plain Tab still reaches the shell.
+//!       Controls register accessible names/roles/states via
+//!       `push_semantic`; the semantics tree is published to the
+//!       AT-SPI bridge on Unix (issue #9). Not yet verified with
+//!       a real screen reader (no Orca proof on this VM).
 //! QA hooks: CRABBY_TERMINAL_RENDER=/path/out.ppm renders headless;
 //! CRABBY_TERMINAL_THEME=light|dark|glass picks the chrome theme
 //! and exits; CRABBY_TERMINAL_DEMO=1 first opens bash + PowerShell
@@ -43,7 +51,8 @@
 //! font with a status notice (screenshot QA);
 //! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
 //! through the real DCS path (screenshot QA);
-//! CRABBY_TERMINAL_KITTY=1 seeds a kitty-graphics pattern
+//! CRABBY_TERMINAL_RENDER_STATE=a11y-focus seeds chrome focus
+//! (screenshot QA); CRABBY_TERMINAL_KITTY=1 seeds a kitty-graphics pattern
 //! (chunked RGBA + a=p re-placement) through the APC path.
 
 use std::cell::RefCell;
@@ -51,7 +60,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::chrome::{self as suite, HitMeta, Hits};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
 use crabby_terminal::links::{find_links, link_at, LinkKind};
 use crabby_terminal::panes::{PaneFocus, SplitLayout, SplitOrientation};
 use crabby_terminal::persistence::{
@@ -67,7 +77,7 @@ use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::{Theme, ThemeKind};
+use ui::{Role, Theme, ThemeKind};
 
 // ---------- text (same pattern as crabby-shell / the explorer) ----------
 struct Text {
@@ -205,16 +215,26 @@ struct App {
     /// loop (which owns the window).
     pending_copy: Option<String>,
     last_click: Option<(Instant, PaneId, CellPos)>,
+    /// Shared hit registry: pointer, keyboard and AT source.
+    hits: Hits,
+    a11y: SuiteA11y,
+    a11y_shared: ui::A11yShared,
+    /// F6 chrome-focus mode: keys navigate controls instead of
+    /// reaching the shell (plain Tab stays terminal input).
+    chrome_focus: bool,
+    quit: bool,
 }
 
 impl App {
     fn new(cwd: PathBuf, initial: ProfileKind) -> Self {
+        let a11y = SuiteA11y::load();
+        let kind = match std::env::var("CRABBY_TERMINAL_THEME").as_deref() {
+            Ok("light") => ThemeKind::Light,
+            Ok("glass") => ThemeKind::Glass,
+            _ => ThemeKind::Dark,
+        };
         let mut app = Self {
-            theme: suite::theme_for(match std::env::var("CRABBY_TERMINAL_THEME").as_deref() {
-                Ok("light") => ThemeKind::Light,
-                Ok("glass") => ThemeKind::Glass,
-                _ => ThemeKind::Dark,
-            }),
+            theme: a11y.theme(kind),
             tabs: TabSet::new(),
             split: None,
             dragging_divider: false,
@@ -232,6 +252,11 @@ impl App {
             notice: None,
             pending_copy: None,
             last_click: None,
+            hits: Hits::default(),
+            a11y,
+            a11y_shared: ui::A11yShared::new(),
+            chrome_focus: false,
+            quit: false,
         };
         app.open_tab(initial, 100, 30);
         app
@@ -289,11 +314,204 @@ impl App {
         }
     }
     fn cycle_theme(&mut self) {
-        self.theme = match self.theme.kind {
-            ThemeKind::Dark => Theme::glass(),
-            ThemeKind::Glass => Theme::light(),
-            ThemeKind::Light => Theme::dark(),
+        let kind = match self.theme.kind {
+            ThemeKind::Dark => ThemeKind::Glass,
+            ThemeKind::Glass => ThemeKind::Light,
+            ThemeKind::Light => ThemeKind::Dark,
         };
+        self.theme = self.a11y.theme(kind);
+    }
+
+    /// Activate a registered control id (keyboard, AT or the
+    /// geometry click paths all funnel here where practical).
+    fn activate(&mut self, id: &str, cols: usize, rows: usize) {
+        if let Some(n) = id.strip_prefix("tab-close:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if !self.close_tab(i) {
+                    self.quit = true;
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("tab:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.tabs.activate(i);
+                self.selection = None;
+                if let Some((layout, _)) = &mut self.split {
+                    layout.focus = PaneFocus::Primary;
+                }
+            }
+            return;
+        }
+        match id {
+            "new-tab" => self.open_tab(ProfileKind::default_for(Os::current()), cols, rows),
+            "split-right" => self.toggle_split(SplitOrientation::SideBySide, cols, rows),
+            "split-down" => self.toggle_split(SplitOrientation::Stacked, cols, rows),
+            "profile:powershell" => self.open_tab(ProfileKind::PowerShell, cols, rows),
+            "profile:bash" => self.open_tab(ProfileKind::Bash, cols, rows),
+            "pane:primary" => {
+                if let Some((layout, _)) = &mut self.split {
+                    layout.focus = PaneFocus::Primary;
+                }
+            }
+            "pane:secondary" => {
+                if let Some((layout, _)) = &mut self.split {
+                    layout.focus = PaneFocus::Secondary;
+                }
+            }
+            "pane-close" => {
+                self.close_split();
+                self.selection = None;
+            }
+            "find-prev" => self.step_find(false),
+            "find-next" => self.step_find(true),
+            "find-close" => self.find_open = false,
+            "find-query" => {
+                self.find_open = true;
+                self.refresh_find(true);
+            }
+            _ => {}
+        }
+    }
+
+    /// F6 chrome-focus keyboard routing. Returns true when the
+    /// key was consumed; unconsumed keys keep their terminal /
+    /// shortcut meaning. Plain Tab reaches the shell unless
+    /// chrome focus is on.
+    fn handle_a11y_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        cols: usize,
+        rows: usize,
+    ) -> bool {
+        if key == Key::F(6) {
+            self.chrome_focus = !self.chrome_focus;
+            if self.chrome_focus {
+                let _ = self.a11y.handle_key(if modifiers.shift {
+                    A11yKey::ShiftTab
+                } else {
+                    A11yKey::Tab
+                });
+                self.notice =
+                    Some("Chrome focus: Tab/arrows move, Enter activates, Esc returns".into());
+            } else {
+                self.notice = Some("Terminal focus".into());
+            }
+            return true;
+        }
+        if !self.chrome_focus {
+            return false;
+        }
+        if key == Key::Escape {
+            self.chrome_focus = false;
+            self.notice = Some("Terminal focus".into());
+            return true;
+        }
+        let nav = match key {
+            Key::Tab if modifiers.shift => Some(A11yKey::ShiftTab),
+            Key::Tab => Some(A11yKey::Tab),
+            Key::Left => Some(A11yKey::Left),
+            Key::Right => Some(A11yKey::Right),
+            Key::Up => Some(A11yKey::Up),
+            Key::Down => Some(A11yKey::Down),
+            Key::Home => Some(A11yKey::Home),
+            Key::End => Some(A11yKey::End),
+            Key::PageUp => Some(A11yKey::PageUp),
+            Key::PageDown => Some(A11yKey::PageDown),
+            Key::Char(c) if modifiers.alt => Some(A11yKey::AccessKey(c)),
+            _ => None,
+        };
+        if let Some(nav) = nav {
+            if let A11yKeyOutcome::Focused(id) = self.a11y.handle_key(nav) {
+                // Arrowing onto a tab selects it (tab pattern);
+                // Tabbing onto it does not.
+                if id.starts_with("tab:") && !matches!(nav, A11yKey::Tab | A11yKey::ShiftTab) {
+                    self.activate(&id, cols, rows);
+                }
+            }
+            return true;
+        }
+        if matches!(key, Key::Enter | Key::Space) {
+            // In the find field Enter steps matches, as before.
+            if self.find_open && self.a11y.focused_id() == Some("find-query") {
+                if key == Key::Enter {
+                    self.step_find(!modifiers.shift);
+                    return true;
+                }
+                return false; // space types into the query
+            }
+            let outcome = self.a11y.handle_key(if key == Key::Enter {
+                A11yKey::Enter
+            } else {
+                A11yKey::Space
+            });
+            if let A11yKeyOutcome::Activate(id) = outcome {
+                self.activate(&id, cols, rows);
+                // Landing in a tab/pane/profile returns typing
+                // focus to the terminal; find stepping stays.
+                if !id.starts_with("find-") && !id.starts_with("tab-close:") {
+                    self.chrome_focus = false;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Drain AT-SPI commands through the same activation path
+    /// as keyboard/pointer. Range/caret/multi-selection have no
+    /// Terminal controls and stay honestly unhandled.
+    fn poll_a11y_commands(&mut self, cols: usize, rows: usize) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    self.a11y.pointer_focus(&action_id);
+                    self.activate(&action_id, cols, rows);
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y.focus(&action_id) && action_id.starts_with("tab:") {
+                        self.activate(&action_id, cols, rows);
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } => {
+                    if action_id == "find-query" {
+                        self.find_open = true;
+                        self.find_query = text.chars().take(128).collect();
+                        self.refresh_find(true);
+                    }
+                }
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Terminal", Rect::new(0.0, 0.0, 1280.0, 800.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        self.a11y.pointer_focus(&id);
+                        self.activate(&id, cols, rows);
+                    }
+                }
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
     }
     /// Open (or re-orient) the split pane. The new pane runs the
     /// same profile as the active tab, in the same directory, and
@@ -508,7 +726,8 @@ fn pane_close_rect(rect: Rect) -> Rect {
     Rect::new(rect.right() - 34.0, rect.y() + 4.0, 26.0, 20.0)
 }
 
-fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    app.hits.clear();
     let t = &app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -579,7 +798,26 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 Color::rgb(0xc9, 0xd6, 0xe6)
             },
         );
+        app.hits.push_semantic(
+            r,
+            format!("tab:{i}"),
+            HitMeta::button(format!(
+                "{} tab: {}{}",
+                tab.kind.label(),
+                tab.title(),
+                if tab.exited { " (exited)" } else { "" }
+            ))
+            .role(Role::Tab)
+            .group("Terminal tabs")
+            .selected(active)
+            .shortcut(format!("Alt+{}", i + 1)),
+        );
         let cr = tab_close_rect(i, w, count);
+        app.hits.push_semantic(
+            cr,
+            format!("tab-close:{i}"),
+            HitMeta::button(format!("Close tab: {}", tab.title())),
+        );
         if cr.contains(app.hover) {
             p.rounded_rect(cr, 5.0, t.surface_hover);
         }
@@ -595,6 +833,13 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     // New-tab (+ = default profile) and profile launchers.
     let nr = new_tab_rect(w, count);
     if nr.right() < w - 482.0 {
+        app.hits.push_semantic(
+            nr,
+            "new-tab",
+            HitMeta::button("New tab")
+                .access_key('n')
+                .shortcut("Ctrl+Shift+T"),
+        );
         suite::button_surface(
             &mut p,
             nr,
@@ -635,6 +880,24 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 ..Default::default()
             },
         );
+        app.hits.push_semantic(
+            r,
+            match orientation {
+                SplitOrientation::SideBySide => "split-right",
+                SplitOrientation::Stacked => "split-down",
+            },
+            HitMeta::button(format!("Split {}", orientation.label().to_lowercase()))
+                .role(Role::ToggleButton)
+                .checked(active_split)
+                .access_key(match orientation {
+                    SplitOrientation::SideBySide => 'r',
+                    SplitOrientation::Stacked => 'd',
+                })
+                .shortcut(match orientation {
+                    SplitOrientation::SideBySide => "Alt+Shift+=",
+                    SplitOrientation::Stacked => "Alt+Shift+-",
+                }),
+        );
         let label = orientation.label();
         text.draw(
             &mut p,
@@ -664,6 +927,22 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             },
         );
         p.border(r, 8.0, 1.0, t.border);
+        app.hits.push_semantic(
+            r,
+            match kind {
+                ProfileKind::PowerShell => "profile:powershell",
+                ProfileKind::Bash => "profile:bash",
+            },
+            HitMeta::button(if installed {
+                format!("New {} tab", kind.label())
+            } else {
+                format!("New {} tab (not installed)", kind.label())
+            })
+            .access_key(match kind {
+                ProfileKind::PowerShell => 'p',
+                ProfileKind::Bash => 'b',
+            }),
+        );
         let label = format!("+ {}", kind.label());
         let color = if installed {
             t.text
@@ -685,6 +964,43 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         match &app.split {
             Some((layout, secondary)) => {
                 let (primary_rect, secondary_rect, divider) = layout.rects(area);
+                app.hits.push_semantic(
+                    primary_rect,
+                    "pane:primary",
+                    HitMeta::button(format!(
+                        "Pane 1 terminal: {} \u{2014} {}{}",
+                        tab.kind.label(),
+                        tab.title(),
+                        if layout.focus == PaneFocus::Primary {
+                            " (focused)"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .role(Role::Group)
+                    .selected(layout.focus == PaneFocus::Primary),
+                );
+                app.hits.push_semantic(
+                    secondary_rect,
+                    "pane:secondary",
+                    HitMeta::button(format!(
+                        "Pane 2 terminal: {} \u{2014} {}{}",
+                        secondary.kind.label(),
+                        secondary.title(),
+                        if layout.focus == PaneFocus::Secondary {
+                            " (focused)"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .role(Role::Group)
+                    .selected(layout.focus == PaneFocus::Secondary),
+                );
+                app.hits.push_semantic(
+                    pane_close_rect(secondary_rect),
+                    "pane-close",
+                    HitMeta::button("Close pane 2").shortcut("Ctrl+Shift+X"),
+                );
                 draw_pane(
                     &mut p,
                     app,
@@ -729,19 +1045,32 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                     p.circle(pt, 2.0, Color::rgb(0xc9, 0xd6, 0xe6));
                 }
             }
-            None => draw_pane(
-                &mut p,
-                app,
-                text,
-                tab,
-                area,
-                true,
-                false,
-                "",
-                false,
-                true,
-                PaneId::Primary,
-            ),
+            None => {
+                app.hits.push_semantic(
+                    area,
+                    "pane:primary",
+                    HitMeta::button(format!(
+                        "Terminal: {} \u{2014} {}",
+                        tab.kind.label(),
+                        tab.title()
+                    ))
+                    .role(Role::Group)
+                    .selected(true),
+                );
+                draw_pane(
+                    &mut p,
+                    app,
+                    text,
+                    tab,
+                    area,
+                    true,
+                    false,
+                    "",
+                    false,
+                    true,
+                    PaneId::Primary,
+                )
+            }
         }
         // Find card (Windows Terminal style, top-right).
         if app.find_open {
@@ -809,6 +1138,25 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 12.0,
                 t.text_muted,
             );
+            app.hits.push_semantic(
+                field,
+                "find-query",
+                HitMeta::button(if app.find_query.is_empty() {
+                    "Find in scrollback".to_string()
+                } else {
+                    format!("Find in scrollback: {}", app.find_query)
+                })
+                .role(Role::TextField)
+                .access_key('f')
+                .shortcut("Ctrl+Shift+F"),
+            );
+            for (r, id, name) in [
+                (prev, "find-prev", "Previous match"),
+                (next, "find-next", "Next match"),
+                (close, "find-close", "Close find"),
+            ] {
+                app.hits.push_semantic(r, id, HitMeta::button(name));
+            }
             for (r, label) in [(prev, "\u{2039}"), (next, "\u{203a}"), (close, "\u{d7}")] {
                 if r.contains(app.hover) {
                     p.rounded_rect(r, 6.0, t.surface_hover);
@@ -905,6 +1253,20 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             12.0,
             Color::rgb(0x9d, 0xb0, 0xc6),
         );
+        app.hits.push_semantic(
+            Rect::new(0.0, h - status_h(), w, status_h()),
+            "status",
+            HitMeta::button(status).role(Role::StatusBar).disabled(true),
+        );
+    }
+    app.a11y.sync_hits(&app.hits);
+    let pal = app.a11y.palette(app.theme.kind);
+    app.a11y.draw_focus_ring(&mut p, &pal);
+    if let (Some(node), _issues) = app
+        .a11y
+        .publish("Crabby Terminal", Rect::new(0.0, 0.0, w, h))
+    {
+        app.a11y_shared.set(node);
     }
 }
 
@@ -1354,27 +1716,33 @@ fn click(
     if app.find_open {
         let (card, prev, next, close) = find_layout(w);
         if prev.contains(pt) {
+            app.a11y.pointer_focus("find-prev");
             app.step_find(false);
             return true;
         }
         if next.contains(pt) {
+            app.a11y.pointer_focus("find-next");
             app.step_find(true);
             return true;
         }
         if close.contains(pt) {
+            app.a11y.pointer_focus("find-close");
             app.find_open = false;
             return true;
         }
         if card.contains(pt) {
+            app.a11y.pointer_focus("find-query");
             return true;
         }
     }
     let count = app.tabs.len();
     for i in 0..count {
         if tab_close_rect(i, w, count).contains(pt) {
+            app.a11y.pointer_focus(&format!("tab-close:{i}"));
             return app.close_tab(i);
         }
         if tab_rect(i, w, count).contains(pt) {
+            app.a11y.pointer_focus(&format!("tab:{i}"));
             app.tabs.activate(i);
             app.selection = None;
             if let Some((layout, _)) = &mut app.split {
@@ -1384,6 +1752,7 @@ fn click(
         }
     }
     if new_tab_rect(w, count).contains(pt) && new_tab_rect(w, count).right() < w - 482.0 {
+        app.a11y.pointer_focus("new-tab");
         app.open_tab(ProfileKind::default_for(Os::current()), cols, rows);
         return true;
     }
@@ -1392,12 +1761,20 @@ fn click(
         .enumerate()
     {
         if split_rect(i, w).contains(pt) {
+            app.a11y.pointer_focus(match orientation {
+                SplitOrientation::SideBySide => "split-right",
+                SplitOrientation::Stacked => "split-down",
+            });
             app.toggle_split(*orientation, cols, rows);
             return true;
         }
     }
     for (i, kind) in ProfileKind::all().iter().enumerate() {
         if profile_rect(i, w).contains(pt) {
+            app.a11y.pointer_focus(match kind {
+                ProfileKind::PowerShell => "profile:powershell",
+                ProfileKind::Bash => "profile:bash",
+            });
             app.open_tab(*kind, cols, rows);
             return true;
         }
@@ -1408,6 +1785,7 @@ fn click(
     if let Some((layout, _)) = &app.split {
         let (_, secondary_rect, _) = layout.rects(area);
         if pane_close_rect(secondary_rect).contains(pt) {
+            app.a11y.pointer_focus("pane-close");
             app.close_split();
             app.selection = None;
             return true;
@@ -1425,6 +1803,10 @@ fn click(
         Some(r) if r.contains(pt) => (PaneId::Secondary, r, true),
         _ => (PaneId::Primary, primary_rect, app.split.is_some()),
     };
+    app.a11y.pointer_focus(match pane_id {
+        PaneId::Primary => "pane:primary",
+        PaneId::Secondary => "pane:secondary",
+    });
     if let Some((layout, _)) = &mut app.split {
         layout.focus = match pane_id {
             PaneId::Primary => PaneFocus::Primary,
@@ -1976,7 +2358,21 @@ fn main() {
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
         app.poll_all(primary, secondary);
         let mut fb = Framebuffer::new(w, h);
-        draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
+        if std::env::var("CRABBY_TERMINAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+            // Warm draw registers controls; F6 into chrome focus
+            // and Tab to the split-right toggle so the ring shows.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            app.handle_a11y_key(Key::F(6), Modifiers::NONE, primary.0, primary.1);
+            for _ in 0..24 {
+                if app.a11y.focused_id() == Some("split-right") {
+                    break;
+                }
+                app.handle_a11y_key(Key::Tab, Modifiers::NONE, primary.0, primary.1);
+            }
+            app.notice =
+                Some("Chrome focus (F6): Tab/arrows move, Enter activates, Esc returns".into());
+        }
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
@@ -2003,10 +2399,26 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Terminal"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     loop {
         let (cols, rows) = grid_size(&text, w as f32, h as f32, app.font_size);
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
         let mut dirty = app.poll_all(primary, secondary);
+        if app.poll_a11y_commands(cols, rows) {
+            dirty = true;
+        }
+        if app.quit {
+            save_session(&app, &session_path);
+            break;
+        }
         if let Some(text) = app.pending_copy.take() {
             window.set_clipboard_text(text);
         }
@@ -2116,7 +2528,10 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                if app.find_open {
+                if app.chrome_focus && app.a11y.focused_id() != Some("find-query") {
+                    // Chrome-focus mode: typing does not reach
+                    // the shell (Esc/F6 returns).
+                } else if app.find_open {
                     let clean: String = s.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
                     if !clean.is_empty() {
                         app.find_query.push_str(&clean);
@@ -2137,7 +2552,11 @@ fn main() {
                 modifiers,
             }) => {
                 let shortcut = modifiers.ctrl && modifiers.shift;
-                let mut handled = false;
+                let mut handled = app.handle_a11y_key(key, modifiers, cols, rows);
+                if app.quit {
+                    save_session(&app, &session_path);
+                    break;
+                }
                 if app.find_open && !shortcut {
                     match key {
                         Key::Backspace => {
@@ -2269,8 +2688,130 @@ fn main() {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod a11y_wiring_tests {
+    use super::*;
+
+    fn test_app() -> (App, Text, Framebuffer) {
+        let mut app = App::new(std::env::temp_dir(), ProfileKind::Bash);
+        app.open_tab(ProfileKind::Bash, 100, 30);
+        app.tabs.activate(0);
+        app.find_open = true;
+        app.find_query = "error".into();
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 800);
+        draw(&mut app, &text, &mut fb, 1280.0, 800.0, 1.0);
+        (app, text, fb)
+    }
+
+    #[test]
+    fn every_control_named_unique_and_audited() {
+        let (app, _text, _fb) = test_app();
+        let mut ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "duplicate control ids");
+        for (_, id, meta) in app.hits.entries() {
+            assert!(!meta.label.trim().is_empty(), "{id} unnamed");
+            assert_ne!(meta.label, id, "{id} left as plain push");
+        }
+        for want in [
+            "tab:0",
+            "tab-close:0",
+            "new-tab",
+            "split-right",
+            "split-down",
+            "profile:powershell",
+            "profile:bash",
+            "pane:primary",
+            "find-query",
+            "find-prev",
+            "find-next",
+            "find-close",
+            "status",
+        ] {
+            assert!(ids.contains(&want), "missing {want}: {ids:?}");
+        }
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Terminal", Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "{issues:?}"
+        );
+        let node = node.unwrap();
+        let tab = node.find_by_action_id("tab:0").unwrap();
+        assert_eq!(tab.role, Role::Tab);
+        assert!(tab.state.selected);
+        assert_eq!(
+            node.find_by_action_id("find-query").unwrap().role,
+            Role::TextField
+        );
+        assert_eq!(
+            node.find_by_action_id("split-right").unwrap().role,
+            Role::ToggleButton
+        );
+    }
+
+    #[test]
+    fn f6_chrome_focus_traversal_and_activation() {
+        let (mut app, text, mut fb) = test_app();
+        // Plain Tab is not consumed outside chrome focus.
+        assert!(!app.handle_a11y_key(Key::Tab, Modifiers::NONE, 100, 30));
+        assert!(app.handle_a11y_key(Key::F(6), Modifiers::NONE, 100, 30));
+        assert!(app.chrome_focus);
+        let first = app.a11y.focused_id().unwrap().to_string();
+        assert!(app.handle_a11y_key(Key::Tab, Modifiers::NONE, 100, 30));
+        assert_ne!(app.a11y.focused_id(), Some(first.as_str()));
+        // Tab to split-right, Enter toggles the split and
+        // returns typing focus to the terminal.
+        for _ in 0..24 {
+            if app.a11y.focused_id() == Some("split-right") {
+                break;
+            }
+            app.handle_a11y_key(Key::Tab, Modifiers::NONE, 100, 30);
+            draw(&mut app, &text, &mut fb, 1280.0, 800.0, 1.0);
+        }
+        assert_eq!(app.a11y.focused_id(), Some("split-right"));
+        assert!(app.handle_a11y_key(Key::Enter, Modifiers::NONE, 100, 30));
+        assert!(app.split.is_some(), "split opened via keyboard");
+        assert!(!app.chrome_focus);
+        // Esc exits chrome focus without touching the shell.
+        app.handle_a11y_key(Key::F(6), Modifiers::NONE, 100, 30);
+        assert!(app.handle_a11y_key(Key::Escape, Modifiers::NONE, 100, 30));
+        assert!(!app.chrome_focus);
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        let (mut app, _text, _fb) = test_app();
+        let tabs = app.tabs.len();
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "new-tab".into(),
+        });
+        assert!(app.poll_a11y_commands(100, 30));
+        assert_eq!(app.tabs.len(), tabs + 1);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "find-query".into(),
+            text: "panic".into(),
+        });
+        assert!(app.poll_a11y_commands(100, 30));
+        assert_eq!(app.find_query, "panic");
+        assert!(app.find_open);
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Terminal tabs".into(),
+            index: 0,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands(100, 30));
+        assert_eq!(app.tabs.active_index(), 0);
+        assert!(!app.poll_a11y_commands(100, 30), "queue drained");
     }
 }
