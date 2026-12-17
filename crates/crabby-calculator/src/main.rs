@@ -3546,9 +3546,11 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
-            "--lang" => {
-                let v = value(&mut it, "--lang")?;
-                a.lang = Some(Lang::from_tag(&v));
+            "--lang" | "--locale" => {
+                let v = value(&mut it, "--locale")?;
+                a.lang = Some(Lang::try_from_tag(&v).ok_or_else(|| {
+                    format!("unsupported locale {v:?} (en|es|fr|de; region tags ok)")
+                })?);
             }
             "--tab" => {
                 let v = value(&mut it, "--tab")?;
@@ -3583,9 +3585,10 @@ Usage: crabby-calculator [--theme light|dark|glass] [--demo]
                    env CRABBY_CALCULATOR_STORE relocates,
                    =off disables; demo/render never write)
   --tab <name>     Start on standard|scientific|units|programmer|graphing|date
-  --lang <tag>     UI language en|es|fr|de (region tags ok;
-                   env CRABBY_CALCULATOR_LANG / CRABBY_LANG /
-                   LC_ALL / LANG; other languages use English)
+  --locale <tag>   UI language en|es|fr|de (region tags ok;
+                   --lang is an alias; unsupported tags are an
+                   error. Env CRABBY_CALCULATOR_LANG /
+                   CRABBY_LOCALE / LC_ALL / LANG stay lenient)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_CALCULATOR_RENDER too)
   --help           This text
@@ -3683,6 +3686,11 @@ fn apply_render_state(app: &mut App, state: &str) -> bool {
             app.status =
                 "Statistics: percentiles, trimmed mean, MAD, standard error, Spearman.".into();
         }
+        "i18n-fr" => {
+            app.lang = Lang::Fr;
+            app.tab = 0;
+            app.status = Lang::Fr.tr("status.ready").into();
+        }
         "i18n-es" => {
             app.lang = Lang::Es;
             app.tab = 2;
@@ -3747,7 +3755,9 @@ fn main() {
     let lang_explicit = args.lang.is_some()
         || [
             "CRABBY_CALCULATOR_LANG",
+            "CRABBY_CALCULATOR_LOCALE",
             "CRABBY_LANG",
+            "CRABBY_LOCALE",
             "LC_ALL",
             "LC_MESSAGES",
             "LANG",
@@ -4573,6 +4583,12 @@ mod hardening_tests {
         assert!(parse(vec!["--demo=false"]).is_err());
         assert!(parse(vec!["--render="]).is_err());
         assert!(parse(vec!["--theme"]).is_err());
+        // Explicit locale: supported tags resolve, unsupported
+        // tags are an error (exit 2 in main), never silent English.
+        assert_eq!(parse(vec!["--locale", "fr_FR.UTF-8"]).unwrap().lang, Some(Lang::Fr));
+        assert_eq!(parse(vec!["--lang=de"]).unwrap().lang, Some(Lang::De));
+        assert!(parse(vec!["--locale", "ja"]).is_err());
+        assert!(parse(vec!["--locale"]).is_err());
         let ok = parse(vec!["--store=/tmp/x.store", "--tab", "units"]).unwrap();
         assert_eq!(ok.tab, Some(2));
         assert_eq!(
