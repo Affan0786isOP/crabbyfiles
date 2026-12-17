@@ -51,10 +51,23 @@ entries and retention with a prune-now action.
   Watch polls only while the window is open, so copies made
   while the app is closed are not recorded.
 - The agent API is a library facade with permissions
-  (including a separate sensitive-read permission),
-  confirmation for destructive actions, and audit; it is
-  not a network endpoint until a suite agent bus with caller
-  authentication exists.
+  (including a separate sensitive-read permission, which
+  only widens an existing read grant), confirmation for
+  destructive actions, and audit; it is not a network
+  endpoint until a suite agent bus with caller
+  authentication exists. List/search always mask sensitive
+  entries, sensitivity is re-detected from the text rather
+  than trusted from the stored flag, search cannot probe
+  secret contents, and agents cannot add sensitive-looking
+  text at all (so `add` cannot plant a secret or confirm
+  one is already present via dedupe). The only reveal is
+  an audited `get` with the sensitive permission. Masked
+  views still expose metadata: kind, pinned state,
+  creation time, and character count. Audit details never
+  contain entry text; the in-memory trail is bounded
+  (1,024 entries, oldest dropped with a dropped count a
+  host can check), so a host that needs a complete trail
+  must export it before it wraps.
 
 ## Core (`src/lib.rs`)
 
@@ -75,9 +88,11 @@ entries and retention with a prune-now action.
   neither file can be read is the store left untouched
   with saving disabled for the session rather than
   overwritten.
-- `agent` — semantic facade: masked list/search, audited
-  sensitive reads, add/delete/clear behind permissions +
-  confirmation.
+- `agent` — semantic facade: masked list/search with
+  re-detected sensitivity, audited sensitive reads,
+  sensitive-add refusal, add/delete/clear behind
+  permissions + confirmation, bounded audit with
+  dedupe/eviction/sensitive-delete notes.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

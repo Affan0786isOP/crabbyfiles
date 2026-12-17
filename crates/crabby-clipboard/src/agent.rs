@@ -9,10 +9,26 @@
 //! the only reveal path is `get`, which requires that separate
 //! permission and is always audited. (Previously `list`
 //! unmasked for sensitive-permitted callers with no audit
-//! entry, bypassing that guarantee.) Library facade only,
-//! not a network service.
+//! entry, bypassing that guarantee.) Sensitivity is
+//! re-detected from the text, never trusted from the stored
+//! flag alone, so a hand-built or hand-edited history cannot
+//! smuggle a secret in unmasked or make it searchable.
+//! Agents also may not `add` sensitive-looking text: that
+//! keeps the facade from planting secrets in history and
+//! closes the dedupe oracle (a guessed secret returning the
+//! pre-existing entry's id would confirm it was present).
+//! Audit details never contain entry text. Library facade
+//! only, not a network service.
 
-use crate::model::{masked_preview, AddOutcome, Entry, History, Source};
+use crate::model::{looks_sensitive, masked_preview, AddOutcome, Entry, History, Source};
+
+/// In-memory audit bound. Repeated refused calls must not
+/// grow memory without limit; when the bound is hit the
+/// oldest entries are dropped and counted in
+/// `audit_dropped`, so a host that exports the audit can
+/// tell it is incomplete instead of silently losing the
+/// head of the trail.
+pub const MAX_AUDIT_ENTRIES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -71,6 +87,7 @@ pub struct AgentApi {
     pub history: History,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 impl AgentApi {
@@ -79,10 +96,16 @@ impl AgentApi {
             history,
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            let excess = self.audit.len() + 1 - MAX_AUDIT_ENTRIES;
+            self.audit.drain(..excess);
+            self.audit_dropped += excess;
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -92,10 +115,20 @@ impl AgentApi {
         });
     }
 
+    /// Effective sensitivity: the stored flag OR re-detection
+    /// from the text. The flag alone is never trusted (see
+    /// module docs).
+    fn effective_sensitive(entry: &Entry) -> bool {
+        entry.sensitive || looks_sensitive(&entry.text)
+    }
+
     /// List/search view: sensitive entries are masked
-    /// unconditionally; see module docs.
+    /// unconditionally; see module docs. Metadata (kind,
+    /// pinned, creation time, and the masked preview's
+    /// character count) stays visible; content does not.
     fn view(&self, entry: &Entry) -> EntryView {
-        let text = if entry.sensitive {
+        let sensitive = Self::effective_sensitive(entry);
+        let text = if sensitive {
             masked_preview(&entry.text)
         } else {
             entry.text.clone()
@@ -104,20 +137,46 @@ impl AgentApi {
             id: entry.id,
             kind: entry.kind.label().to_string(),
             pinned: entry.pinned,
-            sensitive: entry.sensitive,
+            sensitive,
             created_unix: entry.created_unix,
             text,
         }
+    }
+
+    /// Same term semantics as `History::search` (AND terms,
+    /// `#pin`/`pinned`, `kind:<label>`), but matching uses
+    /// effective sensitivity: a secret whose flag was cleared
+    /// still cannot be probed by content terms, only by its
+    /// kind label or pin state.
+    fn matches_query(entry: &Entry, terms: &[String]) -> bool {
+        terms.iter().all(|term| {
+            if term == "#pin" || term == "pinned" {
+                return entry.pinned;
+            }
+            if let Some(kind) = term.strip_prefix("kind:") {
+                return entry.kind.label().eq_ignore_ascii_case(kind);
+            }
+            if Self::effective_sensitive(entry) {
+                return entry.kind.label().to_ascii_lowercase().contains(term);
+            }
+            entry.text.to_ascii_lowercase().contains(term)
+                || entry.kind.label().to_ascii_lowercase().contains(term)
+        })
     }
 
     pub fn list(&self, query: &str) -> Result<Vec<EntryView>, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read clipboard history".into());
         }
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
         Ok(self
             .history
-            .search(query)
+            .entries
             .iter()
+            .filter(|e| Self::matches_query(e, &terms))
             .map(|e| self.view(e))
             .collect())
     }
@@ -145,7 +204,8 @@ impl AgentApi {
             );
             return Err(format!("no entry with id {id}"));
         };
-        if entry.sensitive {
+        let sensitive = Self::effective_sensitive(&entry);
+        if sensitive {
             if !self.permissions.can_read_sensitive {
                 self.log(
                     now,
@@ -165,7 +225,7 @@ impl AgentApi {
             );
         }
         let mut view = self.view(&entry);
-        if entry.sensitive {
+        if sensitive {
             // Permitted + audited above; this is the sole reveal.
             view.text = entry.text.clone();
         }
@@ -198,7 +258,11 @@ impl AgentApi {
                 description: "Read one entry; sensitive needs extra permission",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
-                reason: if self.permissions.can_read_sensitive {
+                reason: if !self.permissions.can_read {
+                    // can_read_sensitive alone grants nothing:
+                    // it only widens an existing read grant.
+                    "permission denied: agent may not read".into()
+                } else if self.permissions.can_read_sensitive {
                     "allowed, sensitive reads via get only and audited".into()
                 } else {
                     "allowed for non-sensitive; sensitive refused".into()
@@ -206,11 +270,11 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "add",
-                description: "Add an entry to history",
+                description: "Add an entry to history (sensitive-looking text refused)",
                 allowed: self.permissions.can_control,
                 requires_confirmation: false,
                 reason: if self.permissions.can_control {
-                    "allowed".into()
+                    "allowed; sensitive-looking text is refused".into()
                 } else {
                     "permission denied: agent has read-only access".into()
                 },
@@ -257,8 +321,13 @@ impl AgentApi {
     }
 
     /// Add an entry. Control permission required; no
-    /// confirmation (non-destructive), but always audited.
-    /// The audit detail never contains the entry text.
+    /// confirmation, but always audited. Sensitive-looking
+    /// text is refused outright (see module docs), whether
+    /// or not it is already in history, so the refusal
+    /// reveals nothing about existing entries. The audit
+    /// detail never contains the entry text; a dedupe and
+    /// any cap eviction the add caused are noted, since
+    /// both mutate pre-existing entries.
     pub fn add(&mut self, text: &str, now: i64) -> Result<u64, String> {
         if !self.permissions.can_control {
             self.log(
@@ -270,8 +339,45 @@ impl AgentApi {
             );
             return Err("permission denied: agent has read-only access".into());
         }
+        if looks_sensitive(text) {
+            self.log(
+                now,
+                "add",
+                "refused: sensitive-looking text is not accepted from agents".into(),
+                false,
+                "no state changed",
+            );
+            return Err("refused: sensitive-looking text is not accepted from agents".into());
+        }
+        let before = self.history.entries.len();
         match self.history.add(text, Source::Agent, now) {
-            AddOutcome::Added(id) | AddOutcome::Deduped(id) => {
+            AddOutcome::Added(id) => {
+                let kind = self
+                    .history
+                    .get(id)
+                    .map(|e| e.kind.label())
+                    .unwrap_or("Text");
+                // Cap enforcement may have evicted the oldest
+                // unpinned entries to make room.
+                let evicted = (before + 1).saturating_sub(self.history.entries.len());
+                let eviction = if evicted > 0 {
+                    format!("; evicted {evicted} oldest unpinned")
+                } else {
+                    String::new()
+                };
+                self.log(
+                    now,
+                    "add",
+                    format!(
+                        "entry {id} ({kind}, {} chars){eviction}",
+                        text.chars().count()
+                    ),
+                    true,
+                    &format!("delete entry {id} to undo"),
+                );
+                Ok(id)
+            }
+            AddOutcome::Deduped(id) => {
                 let kind = self
                     .history
                     .get(id)
@@ -280,9 +386,12 @@ impl AgentApi {
                 self.log(
                     now,
                     "add",
-                    format!("entry {id} ({kind}, {} chars)", text.chars().count()),
+                    format!(
+                        "entry {id} ({kind}, {} chars) already present; moved to front",
+                        text.chars().count()
+                    ),
                     true,
-                    &format!("delete entry {id} to undo"),
+                    "pre-existing entry was only reordered; deleting it would remove the original",
                 );
                 Ok(id)
             }
@@ -295,11 +404,16 @@ impl AgentApi {
 
     pub fn delete(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("delete", confirmed, now)?;
+        let sensitive = self.history.get(id).is_some_and(Self::effective_sensitive);
         if self.history.delete(id) {
             self.log(
                 now,
                 "delete",
-                format!("deleted entry {id}"),
+                if sensitive {
+                    format!("deleted entry {id} (sensitive; content not retained)")
+                } else {
+                    format!("deleted entry {id}")
+                },
                 true,
                 "entry cannot be restored",
             );
@@ -318,11 +432,19 @@ impl AgentApi {
 
     pub fn clear_unpinned(&mut self, confirmed: bool, now: i64) -> Result<usize, String> {
         self.gate("clear_unpinned", confirmed, now)?;
+        let sensitive_removed = self
+            .history
+            .entries
+            .iter()
+            .filter(|e| !e.pinned && Self::effective_sensitive(e))
+            .count();
         let removed = self.history.clear_unpinned();
         self.log(
             now,
             "clear_unpinned",
-            format!("removed {removed} entries"),
+            format!(
+                "removed {removed} entries ({sensitive_removed} sensitive; content not retained)"
+            ),
             true,
             "entries cannot be restored",
         );
@@ -331,6 +453,13 @@ impl AgentApi {
 
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
+    }
+
+    /// How many oldest audit entries were dropped to keep
+    /// the trail within `MAX_AUDIT_ENTRIES`. Non-zero means
+    /// the exported trail is incomplete at its head.
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
     }
 }
 
@@ -401,5 +530,201 @@ mod tests {
         let removed = api.clear_unpinned(true, 204).unwrap();
         assert_eq!(removed, 7);
         assert_eq!(api.history.entries.len(), 2); // pinned remain
+    }
+    fn perms(
+        can_read: bool,
+        can_read_sensitive: bool,
+        can_control: bool,
+        require_confirmation: bool,
+    ) -> AgentPermissions {
+        AgentPermissions {
+            can_read,
+            can_read_sensitive,
+            can_control,
+            require_confirmation,
+        }
+    }
+
+    #[test]
+    fn unflagged_secret_is_masked_unsearchable_and_gated() {
+        // A hand-built history whose secret has its flag
+        // cleared must not leak through list, search, or get:
+        // sensitivity is re-detected from the text.
+        let secret = ["ghp", "_1234567890abcdef"].concat();
+        let mut history = History::new(50);
+        history.add("ordinary note", Source::Manual, 10);
+        let id = match history.add(&secret, Source::Captured, 20) {
+            AddOutcome::Added(id) => id,
+            other => panic!("unexpected {other:?}"),
+        };
+        history.entries.iter_mut().for_each(|e| e.sensitive = false);
+
+        let mut api = AgentApi::new(history.clone(), AgentPermissions::default());
+        let list = api.list("").unwrap();
+        let view = list.iter().find(|e| e.id == id).unwrap();
+        assert!(view.sensitive, "view must report effective sensitivity");
+        assert!(view.text.contains("hidden"));
+        assert!(!view.text.contains("ghp_"));
+        // Content terms cannot probe it; kind terms still can.
+        assert!(api.list("ghp_1234").unwrap().is_empty());
+        assert!(api.list("1234567890abcdef").unwrap().is_empty());
+        assert_eq!(api.list("kind:text").unwrap().len(), 2);
+        // get is gated and audited exactly like a flagged secret.
+        assert!(api.get(id, 100).is_err());
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
+
+        let mut api = AgentApi::new(history, perms(true, true, false, true));
+        assert!(api.get(id, 200).unwrap().text.contains("ghp_"));
+        assert!(api.audit().last().unwrap().detail.contains("revealed"));
+    }
+
+    #[test]
+    fn add_refuses_sensitive_whether_present_or_not() {
+        let secret = ["ghp", "_1234567890abcdef"].concat();
+        // Absent from history.
+        let mut api = AgentApi::new(History::new(50), perms(true, false, true, true));
+        let absent_err = api.add(&secret, 100).unwrap_err();
+        assert!(api.history.entries.is_empty());
+        // Present in history: the identical refusal, so add
+        // cannot be used as a dedupe oracle for guessed secrets.
+        let mut history = History::new(50);
+        history.add(&secret, Source::Captured, 10);
+        let mut api = AgentApi::new(history, perms(true, false, true, true));
+        let present_err = api.add(&secret, 101).unwrap_err();
+        assert_eq!(absent_err, present_err);
+        assert_eq!(api.history.entries.len(), 1);
+        // Audit and error never carry the secret itself.
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("ghp_"), "{}", entry.detail);
+            assert!(!entry.undo_note.contains("ghp_"));
+        }
+        assert!(!present_err.contains("ghp_"));
+        // Ordinary adds still work.
+        assert!(api.add("agent note", 102).is_ok());
+    }
+
+    #[test]
+    fn sensitive_permission_without_read_grants_nothing() {
+        let mut api = AgentApi::new(demo_history(1_797_372_330), perms(false, true, false, true));
+        assert!(api.list("").is_err());
+        let sensitive_id = api.history.entries.iter().find(|e| e.sensitive).unwrap().id;
+        // Existing and missing ids are indistinguishable.
+        let existing = api.get(sensitive_id, 100).unwrap_err();
+        let missing = api.get(999_999, 101).unwrap_err();
+        assert_eq!(existing, missing);
+        assert_eq!(api.audit().len(), 2);
+        let get_action = api.actions().into_iter().find(|a| a.name == "get").unwrap();
+        assert!(!get_action.allowed);
+        assert!(
+            get_action.reason.contains("may not read"),
+            "{}",
+            get_action.reason
+        );
+    }
+
+    #[test]
+    fn actions_reflect_the_permission_matrix() {
+        let find = |api: &AgentApi, name: &str| {
+            api.actions().into_iter().find(|a| a.name == name).unwrap()
+        };
+        // Default: read-only, sensitive refused.
+        let api = AgentApi::new(History::new(10), AgentPermissions::default());
+        assert!(find(&api, "list").allowed);
+        assert!(find(&api, "get").reason.contains("sensitive refused"));
+        assert!(!find(&api, "add").allowed);
+        assert!(!find(&api, "delete").allowed);
+        assert!(find(&api, "delete").requires_confirmation);
+        // Full control without confirmation.
+        let api = AgentApi::new(History::new(10), perms(true, true, true, false));
+        assert!(find(&api, "get").reason.contains("audited"));
+        assert!(find(&api, "add").allowed);
+        assert!(find(&api, "add").reason.contains("sensitive-looking"));
+        assert!(!find(&api, "add").requires_confirmation);
+        assert!(find(&api, "clear_unpinned").allowed);
+        assert!(!find(&api, "clear_unpinned").requires_confirmation);
+        assert_eq!(find(&api, "clear_unpinned").reason, "allowed");
+        // Control with confirmation.
+        let api = AgentApi::new(History::new(10), perms(true, false, true, true));
+        assert!(find(&api, "delete").requires_confirmation);
+        assert!(find(&api, "delete").reason.contains("confirmation"));
+    }
+
+    #[test]
+    fn audit_records_dedupe_eviction_and_never_entry_text() {
+        // Cap 2: the third distinct add evicts the oldest.
+        let mut api = AgentApi::new(History::new(2), perms(true, false, true, false));
+        let first = api.add("first private note", 100).unwrap();
+        api.add("second note", 101).unwrap();
+        // Dedupe: same id, audit says pre-existing/reordered,
+        // and the undo note must not claim deleting it is an undo.
+        assert_eq!(api.add("second note", 102).unwrap(), first + 1);
+        let dedupe = api.audit().last().unwrap();
+        assert!(
+            dedupe.detail.contains("already present"),
+            "{}",
+            dedupe.detail
+        );
+        assert!(
+            dedupe.undo_note.contains("pre-existing"),
+            "{}",
+            dedupe.undo_note
+        );
+        api.add("third note", 103).unwrap();
+        let evicting = api.audit().last().unwrap();
+        assert!(evicting.detail.contains("evicted 1"), "{}", evicting.detail);
+        assert_eq!(api.history.entries.len(), 2);
+        assert!(api.history.get(first).is_none());
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("private note"), "{}", entry.detail);
+            assert!(!entry.detail.contains("second note"), "{}", entry.detail);
+        }
+    }
+
+    #[test]
+    fn delete_and_clear_audit_note_sensitive_without_text() {
+        let secret = ["sk", "-1234567890abcdef"].concat();
+        let mut history = History::new(50);
+        history.add("keep pinned", Source::Manual, 10);
+        let pinned_id = history.entries[0].id;
+        history.set_pin(pinned_id, true);
+        let secret_id = match history.add(&secret, Source::Captured, 20) {
+            AddOutcome::Added(id) => id,
+            other => panic!("unexpected {other:?}"),
+        };
+        history.add("ordinary", Source::Manual, 30);
+        // Unflag the secret: audit must still call it sensitive.
+        history.entries.iter_mut().for_each(|e| e.sensitive = false);
+        let mut api = AgentApi::new(history, perms(true, false, true, true));
+        api.delete(secret_id, true, 100).unwrap();
+        assert!(
+            api.audit().last().unwrap().detail.contains("sensitive"),
+            "{}",
+            api.audit().last().unwrap().detail
+        );
+        assert_eq!(api.clear_unpinned(true, 101).unwrap(), 1);
+        let clear = api.audit().last().unwrap();
+        assert!(clear.detail.contains("0 sensitive"), "{}", clear.detail);
+        assert_eq!(api.history.entries.len(), 1); // pinned remains
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("1234567890"), "{}", entry.detail);
+        }
+    }
+
+    #[test]
+    fn audit_is_bounded_with_a_dropped_count() {
+        let mut api = AgentApi::new(History::new(10), AgentPermissions::default());
+        for i in 0..(MAX_AUDIT_ENTRIES + 6) {
+            // Each refused get (missing id) is audited.
+            assert!(api.get(999_999, i as i64).is_err());
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), 6);
+        // The retained trail is the newest end, in order.
+        assert_eq!(api.audit().first().unwrap().at_unix, 6);
+        assert_eq!(
+            api.audit().last().unwrap().at_unix,
+            (MAX_AUDIT_ENTRIES + 5) as i64
+        );
     }
 }
