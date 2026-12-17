@@ -521,7 +521,7 @@ pub fn chroma_qp(qp_y: i32, offset: i32) -> i32 {
         25, 26, 27, 28, 29, 29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38,
         39, 39, 39, 39,
     ];
-    TABLE[(qp_y + offset).clamp(0, 51) as usize]
+    TABLE[qp_y.saturating_add(offset).clamp(0, 51) as usize]
 }
 
 /// Zigzag scan positions (raster index per scan index)
@@ -562,7 +562,7 @@ fn unscan_4x4(scan: &[i32]) -> [i32; 16] {
 }
 
 /// One-dimensional 4-point inverse transform (§8.5.12.2).
-fn idct4(v: [i32; 4]) -> [i32; 4] {
+fn idct4(v: [i64; 4]) -> [i64; 4] {
     let e0 = v[0] + v[2];
     let e1 = v[0] - v[2];
     let e2 = (v[1] >> 1) - v[3];
@@ -577,21 +577,25 @@ fn idct4(v: [i32; 4]) -> [i32; 4] {
 /// already scaled by the DC process (§8.5.10/§8.5.11) and
 /// passes through scaling unchanged (Eq. 8-335).
 pub fn residual_4x4(coeffs: [i32; 16], qp: i32, dc_prescaled: bool) -> [i32; 16] {
-    let mut d = [0i32; 16];
+    // i64 throughout: hostile CABAC levels (up to 2^20)
+    // at high QP overflow i32 scaling shifts.
+    let qp = qp.clamp(0, 51);
+    let mut d = [0i64; 16];
     for i in 0..4 {
         for j in 0..4 {
-            let c = coeffs[i * 4 + j];
+            let c = coeffs[i * 4 + j] as i64;
+            let ls = level_scale_4x4((qp % 6) as usize, i, j) as i64;
             d[i * 4 + j] = if dc_prescaled && i == 0 && j == 0 {
                 c
             } else if qp >= 24 {
-                (c * level_scale_4x4((qp % 6) as usize, i, j)) << (qp / 6 - 4)
+                (c * ls) << (qp / 6 - 4)
             } else {
-                (c * level_scale_4x4((qp % 6) as usize, i, j) + (1 << (3 - qp / 6))) >> (4 - qp / 6)
+                (c * ls + (1 << (3 - qp / 6))) >> (4 - qp / 6)
             };
         }
     }
     // Horizontal rows, then vertical columns.
-    let mut f = [0i32; 16];
+    let mut f = [0i64; 16];
     for i in 0..4 {
         let row = idct4([d[i * 4], d[i * 4 + 1], d[i * 4 + 2], d[i * 4 + 3]]);
         f[i * 4..i * 4 + 4].copy_from_slice(&row);
@@ -600,14 +604,14 @@ pub fn residual_4x4(coeffs: [i32; 16], qp: i32, dc_prescaled: bool) -> [i32; 16]
     for j in 0..4 {
         let col = idct4([f[j], f[4 + j], f[8 + j], f[12 + j]]);
         for i in 0..4 {
-            r[i * 4 + j] = (col[i] + 32) >> 6;
+            r[i * 4 + j] = ((col[i] + 32) >> 6).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         }
     }
     r
 }
 
 /// One-dimensional 8-point inverse transform (§8.5.13.2).
-fn idct8(v: [i32; 8]) -> [i32; 8] {
+fn idct8(v: [i64; 8]) -> [i64; 8] {
     let e = [
         v[0] + v[4],
         -v[3] + v[5] - v[7] - (v[7] >> 1),
@@ -643,32 +647,34 @@ fn idct8(v: [i32; 8]) -> [i32; 8] {
 /// Residual samples for one 8x8 block (§8.5.13), raster
 /// order in and out.
 pub fn residual_8x8(coeffs: [i32; 64], qp: i32) -> [i32; 64] {
-    let mut d = [0i32; 64];
+    let qp = qp.clamp(0, 51);
+    let mut d = [0i64; 64];
     for i in 0..8 {
         for j in 0..8 {
-            let c = coeffs[i * 8 + j];
+            let c = coeffs[i * 8 + j] as i64;
+            let ls = level_scale_8x8((qp % 6) as usize, i, j) as i64;
             d[i * 8 + j] = if qp >= 36 {
-                (c * level_scale_8x8((qp % 6) as usize, i, j)) << (qp / 6 - 6)
+                (c * ls) << (qp / 6 - 6)
             } else {
-                (c * level_scale_8x8((qp % 6) as usize, i, j) + (1 << (5 - qp / 6))) >> (6 - qp / 6)
+                (c * ls + (1 << (5 - qp / 6))) >> (6 - qp / 6)
             };
         }
     }
-    let mut g = [0i32; 64];
+    let mut g = [0i64; 64];
     for i in 0..8 {
-        let mut row = [0i32; 8];
+        let mut row = [0i64; 8];
         row.copy_from_slice(&d[i * 8..i * 8 + 8]);
         g[i * 8..i * 8 + 8].copy_from_slice(&idct8(row));
     }
     let mut r = [0i32; 64];
     for j in 0..8 {
-        let mut col = [0i32; 8];
+        let mut col = [0i64; 8];
         for i in 0..8 {
             col[i] = g[i * 8 + j];
         }
         let col = idct8(col);
         for i in 0..8 {
-            r[i * 8 + j] = (col[i] + 32) >> 6;
+            r[i * 8 + j] = ((col[i] + 32) >> 6).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         }
     }
     r
@@ -678,18 +684,18 @@ pub fn residual_8x8(coeffs: [i32; 64], qp: i32) -> [i32; 64] {
 /// of the 4x4 DC levels (raster order) then scaling.
 /// Output `dc[i * 4 + j]` is the scaled DC for the 4x4
 /// block at block column j, block row i.
-fn intra16_dc(dc_scan: &[i32]) -> [i32; 16] {
+fn intra16_dc(dc_scan: &[i32]) -> [i64; 16] {
     let c = unscan_4x4(dc_scan);
     // f = H c H with H rows [1 1 1 1; 1 1 -1 -1;
     // 1 -1 -1 1; 1 -1 1 -1].
     const H: [[i32; 4]; 4] = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]];
-    let mut f = [0i32; 16];
+    let mut f = [0i64; 16];
     for i in 0..4 {
         for j in 0..4 {
-            let mut acc = 0;
+            let mut acc = 0i64;
             for k in 0..4 {
                 for l in 0..4 {
-                    acc += H[i][k] * c[k * 4 + l] * H[l][j];
+                    acc += H[i][k] as i64 * c[k * 4 + l] as i64 * H[l][j] as i64;
                 }
             }
             f[i * 4 + j] = acc;
@@ -698,15 +704,17 @@ fn intra16_dc(dc_scan: &[i32]) -> [i32; 16] {
     f
 }
 
-fn scale_intra16_dc(f: [i32; 16], qp: i32) -> [i32; 16] {
-    let ls = level_scale_4x4((qp % 6) as usize, 0, 0);
+fn scale_intra16_dc(f: [i64; 16], qp: i32) -> [i32; 16] {
+    let qp = qp.clamp(0, 51);
+    let ls = level_scale_4x4((qp % 6) as usize, 0, 0) as i64;
     let mut out = [0i32; 16];
     for (o, &v) in out.iter_mut().zip(f.iter()) {
-        *o = if qp >= 36 {
+        let scaled = if qp >= 36 {
             (v * ls) << (qp / 6 - 6)
         } else {
             (v * ls + (1 << (5 - qp / 6))) >> (6 - qp / 6)
         };
+        *o = scaled.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     }
     out
 }
@@ -716,11 +724,12 @@ fn scale_intra16_dc(f: [i32; 16], qp: i32) -> [i32; 16] {
 /// (raster for 2x2); output `dc[i * 2 + j]` is the
 /// scaled DC for chroma4x4BlkIdx i * 2 + j.
 fn chroma_dc(dc_scan: &[i32], qp_c: i32) -> [i32; 4] {
+    let qp_c = qp_c.clamp(0, 51);
     let c = [
-        dc_scan.first().copied().unwrap_or(0),
-        dc_scan.get(1).copied().unwrap_or(0),
-        dc_scan.get(2).copied().unwrap_or(0),
-        dc_scan.get(3).copied().unwrap_or(0),
+        dc_scan.first().copied().unwrap_or(0) as i64,
+        dc_scan.get(1).copied().unwrap_or(0) as i64,
+        dc_scan.get(2).copied().unwrap_or(0) as i64,
+        dc_scan.get(3).copied().unwrap_or(0) as i64,
     ];
     let f = [
         c[0] + c[1] + c[2] + c[3],
@@ -728,10 +737,10 @@ fn chroma_dc(dc_scan: &[i32], qp_c: i32) -> [i32; 4] {
         c[0] + c[1] - c[2] - c[3],
         c[0] - c[1] - c[2] + c[3],
     ];
-    let ls = level_scale_4x4((qp_c % 6) as usize, 0, 0);
+    let ls = level_scale_4x4((qp_c % 6) as usize, 0, 0) as i64;
     let mut out = [0i32; 4];
     for (o, &v) in out.iter_mut().zip(f.iter()) {
-        *o = (v * ls << (qp_c / 6)) >> 5;
+        *o = ((v * ls << (qp_c / 6)) >> 5).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     }
     out
 }
@@ -1035,6 +1044,19 @@ impl ReconFrame {
     /// Calling this twice would filter twice; it is not
     /// idempotent.
     pub fn deblock(&mut self) {
+        // Public fields: refuse to index inconsistent
+        // geometry rather than panic.
+        if self.width > 16384
+            || self.height > 16384
+            || self.width % 16 != 0
+            || self.height % 16 != 0
+            || self.luma.len() < self.width * self.height
+            || self.cb.len() < self.width * self.height / 4
+            || self.cr.len() < self.width * self.height / 4
+            || self.macroblocks.len() < (self.width / 16) * (self.height / 16)
+        {
+            return;
+        }
         let mb_w = self.width / 16;
         let mb_h = self.height / 16;
         let mbs = self.macroblocks.clone();
@@ -1555,7 +1577,13 @@ impl Builder {
     ) -> DecodeResult<()> {
         let mode = mb.intra_chroma_pred_mode.ok_or_else(|| {
             DecodeError::Invalid("intra macroblock missing chroma prediction mode".into())
-        })? as u8;
+        })?;
+        if mode > 3 {
+            return Err(DecodeError::Invalid(format!(
+                "intra chroma prediction mode {mode} out of range"
+            )));
+        }
+        let mode = mode as u8;
         let cw = self.width / 2;
         for comp in 0..2 {
             let offset = if comp == 0 {
@@ -1645,6 +1673,15 @@ fn check_picture(sps: &Sps, pps: &Pps) -> DecodeResult<(usize, usize)> {
     if pps.num_slice_groups > 1 {
         return Err(DecodeError::Unsupported(
             "H.264 flexible macroblock ordering (slice groups)".into(),
+        ));
+    }
+    if sps.width_mbs == 0
+        || sps.height_map_units == 0
+        || sps.width_mbs > 1024
+        || sps.height_map_units > 1024
+    {
+        return Err(DecodeError::Invalid(
+            "picture size in macroblocks implausible".into(),
         ));
     }
     Ok((sps.width_mbs as usize, sps.height_map_units as usize))
@@ -2306,5 +2343,29 @@ mod tests {
             seen[p] = true;
         }
         assert_eq!(&zigzag_8x8()[..6], &[0, 1, 8, 16, 9, 2]);
+    }
+
+    #[test]
+    fn hostile_levels_and_qp_do_not_panic() {
+        // CABAC levels reach 2^20; at QP 51 the i32
+        // scaling shifts overflowed. Extreme public-API
+        // inputs must clamp, not panic.
+        let big = [1 << 20; 16];
+        let _ = residual_4x4(big, 51, false);
+        let _ = residual_4x4([i32::MAX; 16], i32::MAX, false);
+        let _ = residual_4x4([i32::MIN; 16], i32::MIN, true);
+        let _ = residual_8x8([1 << 20; 64], 51);
+        let _ = residual_8x8([i32::MAX; 64], 51);
+        let _ = scale_intra16_dc(intra16_dc(&[1 << 20; 16]), 51);
+        let _ = chroma_dc(&[1 << 20; 4], 51);
+        assert_eq!(chroma_qp(i32::MAX, i32::MAX), 39);
+        assert_eq!(chroma_qp(i32::MIN, i32::MIN), 0);
+        // Dimension cap mirrors the SPS parser bound.
+        let (avcc, _nals) = fixture_nals(RECON_BASE_MP4);
+        let (mut sps, pps) = fixture_sps_pps(&avcc);
+        sps.width_mbs = 2000;
+        assert!(check_picture(&sps, &pps).is_err());
+        sps.width_mbs = 0;
+        assert!(check_picture(&sps, &pps).is_err());
     }
 }
