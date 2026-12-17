@@ -74,8 +74,14 @@ cargo run -p crabby-text-editor -- [FILE...]
   named on the command line; settings/recent always restore.
   `CRABBY_EDIT_SESSION=<path>` relocates the file,
   `CRABBY_EDIT_SESSION=off` disables persistence. Collapsed folds
-  restore per tab and per file path; undo history and find state
-  are not restored.
+  restore per tab and per file path. The global find-bar state
+  (open, query, replacement, case/whole-word options, and the
+  current match when its offset is still a match in the restored
+  tab) also restores — note that puts the search query and
+  replacement text on disk in the per-user session file, where
+  they can outlive the tab they were searched in (the same file
+  already holds unsaved buffer text; `CRABBY_EDIT_SESSION=off`
+  disables all persistence). Undo history is not restored.
 - **External changes**: files changed on disk by another program
   are detected (mtime+size, checked every 2s); clean tabs reload
   in place keeping caret/scroll, dirty tabs warn once per change
