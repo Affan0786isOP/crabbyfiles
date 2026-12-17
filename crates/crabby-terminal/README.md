@@ -39,7 +39,12 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   dark terminal surface in every theme, like Windows Terminal)
 - **Selection + clipboard** (`src/selection.rs`): drag to select
   (stream selection over scrollback + live screen, highlight in
-  the pane), double-click selects a word/path/flag, Ctrl+Shift+C
+  the pane), **Alt+drag selects a rectangular block** — the same
+  column span on every line, for lifting one column out of
+  tabular output; short lines extract as empty rows so the
+  rectangle's line count and alignment survive, and the status
+  bar reports the block's lines × columns on release and on
+  copy. Double-click selects a word/path/flag, Ctrl+Shift+C
   copies to the OS clipboard, Ctrl+Shift+V pastes.
   **Bracketed paste** (DECSET/DECRST 2004, tracked per pane by
   the VT grid): when the foreground program enabled it, the
@@ -181,8 +186,9 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   a real Mac; PowerShell tab verified only in its not-installed
   state on this Linux VM (no `pwsh` here).
 - Not yet: settings UI (font zoom is keyboard-only, though
-  now persisted), block/rectangular selection,
-  packaging/installer entry. Selection uses absolute line
+  now persisted), packaging/installer entry. Block selection
+  is standalone-terminal only; the embedded CrabbyFiles pane
+  still selects linearly. Selection uses absolute line
   coordinates: if scrollback trims at its cap while a selection
   is held, the highlight can shift — typing or switching tabs
   clears it.

@@ -17,8 +17,10 @@
 //!       Ctrl+Up/Down jump between shell-integration prompts ·
 //!       URLs/paths in output are underlined; Ctrl+click opens
 //!       them (http/https/mailto via the OS handler, file paths
-//!       with the default app). Drag to select text, double-click
-//!       selects a word, Ctrl+Shift+C copies, Ctrl+Shift+V pastes
+//!       with the default app). Drag to select text, Alt+drag
+//!       selects a rectangular block (same column span on every
+//!       line), double-click selects a word, Ctrl+Shift+C copies,
+//!       Ctrl+Shift+V pastes
 //!       (bracketed ESC[200~..ESC[201~ when the program enabled
 //!       DECSET 2004, so multi-line pastes insert without running;
 //!       otherwise control characters are stripped and multi-line
@@ -52,7 +54,7 @@
 //! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
 //! through the real DCS path (screenshot QA);
 //! CRABBY_TERMINAL_RENDER_STATE=a11y-focus|find-no-matches|
-//! shell-exited|truecolor seeds chrome focus / those
+//! shell-exited|truecolor|block-selection seeds chrome focus / those
 //! screenshot-QA states (issue #11);
 
 //! CRABBY_TERMINAL_KITTY=1 seeds a kitty-graphics pattern
@@ -79,7 +81,9 @@ use crabby_terminal::persistence::{
 };
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
 use crabby_terminal::search::{find_matches, first_at_or_after, step, SearchMatch};
-use crabby_terminal::selection::{paste_submits, word_range, CellPos, PaneId, Selection};
+use crabby_terminal::selection::{
+    paste_submits, word_range, CellPos, PaneId, Selection, SelectionMode,
+};
 use crabby_terminal::session::TabSession;
 use crabby_terminal::tabs::TabSet;
 use crabby_terminal::{CELL_H, FONT_SIZE};
@@ -381,6 +385,28 @@ impl App {
                 }
                 self.notice = Some(
                     "24-bit truecolor \u{b7} 256-colour palette \u{b7} bold/dim/reverse via SGR"
+                        .into(),
+                );
+                self.blink_on = true;
+                true
+            }
+            "block-selection" => {
+                // Tabular output with one column block-selected
+                // through the real Alt+drag model (start_block),
+                // so the highlight is the rectangle the GUI draws.
+                if let Some(tab) = self.tabs.active_mut() {
+                    tab.feed_output(
+                        b"\x1b[2J\x1b[H$ ls -l screenshots/apps/terminal\r\nname                      size  mode\r\nterminal-light.png        4096  0644\r\nterminal-dark.png          512  0644\r\nterminal-glass.png       65536  0600\r\nterminal-sixel.png        8192  0644\r\n$ ",
+                    );
+                    let top = tab.top_line();
+                    let mut sel =
+                        Selection::start_block(PaneId::Primary, CellPos::new(top + 2, 25));
+                    sel.extend_to(CellPos::new(top + 5, 29));
+                    sel.finish();
+                    self.selection = Some(sel);
+                }
+                self.notice = Some(
+                    "Block selected 4 lines \u{d7} 5 columns \u{b7} Ctrl+Shift+C copies the column \u{b7} Alt+drag selects a block"
                         .into(),
                 );
                 self.blink_on = true;
@@ -1770,10 +1796,17 @@ fn copy_selection(app: &mut App) -> bool {
     }
     let chars = text.chars().count();
     app.pending_copy = Some(text);
-    app.notice = Some(format!(
-        "Copied {chars} character{} \u{b7} Ctrl+Shift+V pastes",
-        if chars == 1 { "" } else { "s" }
-    ));
+    app.notice = Some(if sel.is_block() {
+        let (lines, cols) = sel.dimensions();
+        format!(
+            "Copied block {lines} lines \u{d7} {cols} columns ({chars} characters) \u{b7} Ctrl+Shift+V pastes"
+        )
+    } else {
+        format!(
+            "Copied {chars} character{} \u{b7} Ctrl+Shift+V pastes",
+            if chars == 1 { "" } else { "s" }
+        )
+    });
     true
 }
 
@@ -1912,6 +1945,15 @@ fn click(
             return true;
         }
         app.notice = Some("No link under the cursor \u{b7} Ctrl+click a URL or path".into());
+        return true;
+    }
+    // Alt+drag starts a block (rectangular) selection, like
+    // Windows Terminal; plain drag stays linear. Ctrl+click
+    // above keeps link opening, so Alt is free for this.
+    if modifiers.alt {
+        app.last_click = Some((Instant::now(), pane_id, pos));
+        app.selection = Some(Selection::start_mode(pane_id, pos, SelectionMode::Block));
+        app.notice = None;
         return true;
     }
     // Double-click selects the word/path under the cursor.
@@ -2719,6 +2761,11 @@ fn main() {
                         if sel.is_empty() {
                             // A plain click: focus only, no selection.
                             app.selection = None;
+                        } else if sel.is_block() {
+                            let (lines, cols) = sel.dimensions();
+                            app.notice = Some(format!(
+                                "Block selected {lines} lines \u{d7} {cols} columns \u{b7} Ctrl+Shift+C copies the column"
+                            ));
                         } else {
                             app.notice = Some("Text selected \u{b7} Ctrl+Shift+C copies".into());
                         }
@@ -3131,6 +3178,26 @@ mod tests {
         let lines = app.tabs.active().unwrap().search_lines().join("\n");
         assert!(lines.contains("Truecolor:"), "{lines}");
         assert!(lines.contains("box-drawing"), "{lines}");
+    }
+
+    #[test]
+    fn block_selection_render_state_selects_a_column() {
+        let mut app = test_app();
+        assert!(app.apply_render_state("block-selection"));
+        let sel = app.selection.expect("block selection seeded");
+        assert!(sel.is_block());
+        assert!(!sel.dragging);
+        assert_eq!(sel.dimensions(), (4, 5));
+        let lines = app.tabs.active().unwrap().search_lines();
+        assert_eq!(sel.extract(&lines), " 4096\n  512\n65536\n 8192");
+        assert!(app.notice.as_deref().unwrap().contains("Block selected"));
+        // Copy goes through the same extract path and says so.
+        assert!(copy_selection(&mut app));
+        assert_eq!(
+            app.pending_copy.as_deref(),
+            Some(" 4096\n  512\n65536\n 8192")
+        );
+        assert!(app.notice.as_deref().unwrap().contains("Copied block"));
     }
 
     #[test]
