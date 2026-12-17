@@ -255,7 +255,7 @@ impl OfficeApp {
             }
             Err(e) => {
                 self.open_prompt = None;
-                self.status = format!("Could not open {name}. Current document unchanged.");
+                self.status = self.locale.tf("open.failed", &[&name]);
                 self.open_error = Some(format!("{name}: {e}"));
                 false
             }
@@ -265,7 +265,7 @@ impl OfficeApp {
     fn open_text_format(&mut self, path: &std::path::Path, name: &str, ext: &str) -> bool {
         let fail = |app: &mut Self, e: String| {
             app.open_prompt = None;
-            app.status = format!("Could not open {name}. Current document unchanged.");
+            app.status = app.locale.tf("open.failed", &[&name]);
             app.open_error = Some(format!("{name}: {e}"));
             false
         };
@@ -339,7 +339,7 @@ impl OfficeApp {
         self.open_error = None;
         self.open_prompt = None;
         self.sheet_edit = None;
-        self.status = format!("Opened {name} into {}.", self.mode.name());
+        self.status = self.locale.tf("open.done", &[name, self.mode.name()]);
         true
     }
 
@@ -504,7 +504,7 @@ impl OfficeApp {
     pub fn begin_open(&mut self) {
         self.open_error = None;
         self.open_prompt = Some(String::new());
-        self.status = "Type a path (.docx/.xlsx/.pptx/.odt/.ods/.odp import, or .crabdoc/.crabsheet/.crabworkbook/.crabdeck/.md/.txt/.csv), Enter to open, Esc to cancel.".into();
+        self.status = self.locale.t("open.prompt").into();
     }
 
     /// Confirm the Open prompt (Enter while it is up).
@@ -514,7 +514,7 @@ impl OfficeApp {
         };
         let path = raw.trim().trim_matches('"');
         if path.is_empty() {
-            self.status = "Open cancelled: no path typed.".into();
+            self.status = self.locale.t("open.empty").into();
             return;
         }
         self.open_path(std::path::Path::new(path));
@@ -523,34 +523,34 @@ impl OfficeApp {
     /// Esc: cancel the Open prompt or dismiss the error state.
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
-            self.status = "Cancelled. Your edits are untouched.".into();
+            self.status = self.locale.t("cancelled.edits").into();
         } else if self.presenting {
             self.presenting = false;
-            self.status = "Presenter view closed.".into();
+            self.status = self.locale.t("presenter.closed").into();
         } else if self.replace_prompt.take().is_some() {
-            self.status = "Replace closed. Nothing changed.".into();
+            self.status = self.locale.t("replace.closed").into();
         } else if self.find_prompt.take().is_some() {
-            self.status = "Find closed.".into();
+            self.status = self.locale.t("find.closed").into();
         } else if self.notes_focus {
             self.notes_focus = false;
-            self.status = "Speaker notes saved to the slide.".into();
+            self.status = self.locale.t("notes.saved").into();
         } else if self.open_prompt.take().is_some() {
-            self.status = "Open cancelled.".into();
+            self.status = self.locale.t("open.cancelled").into();
         } else if self.open_error.take().is_some() {
-            self.status = "Dismissed. Current document unchanged.".into();
+            self.status = self.locale.t("dismissed").into();
         }
     }
 
     /// Ctrl+F / Find button: in-window Find prompt (Writer).
     pub fn begin_find(&mut self) {
         if self.mode != AppMode::Writer {
-            self.status = "Find works in Writer; switch apps with the top-left tabs.".into();
+            self.status = self.locale.t("find.writer.only").into();
             return;
         }
         self.open_error = None;
         self.find_prompt = Some(String::new());
         self.find_cursor = 0;
-        self.status = "Find: type text, Enter jumps to the next match, Esc closes.".into();
+        self.status = self.locale.t("find.prompt").into();
     }
 
     /// Enter in the Find prompt: jump to the next match, cycling.
@@ -559,21 +559,20 @@ impl OfficeApp {
             return;
         };
         if needle.trim().is_empty() {
-            self.status = "Find: type something first.".into();
+            self.status = self.locale.t("find.empty").into();
             return;
         }
         let hits = self.doc.find(&needle);
         if hits.is_empty() {
-            self.status = format!("Find: no matches for \"{needle}\".");
+            self.status = self.locale.tf("find.nomatch", &[&needle]);
             return;
         }
         let idx = self.find_cursor % hits.len();
         self.writer_block = hits[idx].0;
         self.find_cursor = idx + 1;
-        self.status = format!(
-            "Match {} of {} for \"{needle}\" (Enter for next, Esc to close).",
-            idx + 1,
-            hits.len()
+        self.status = self.locale.tf(
+            "find.match",
+            &[&(idx + 1).to_string(), &hits.len().to_string(), &needle],
         );
     }
 
@@ -582,13 +581,13 @@ impl OfficeApp {
     /// this wires it with an honest count in the status line.
     pub fn begin_replace(&mut self) {
         if self.mode != AppMode::Writer {
-            self.status = "Replace works in Writer; switch apps with the top-left tabs.".into();
+            self.status = self.locale.t("replace.writer.only").into();
             return;
         }
         self.open_error = None;
         self.find_prompt = None;
         self.replace_prompt = Some((String::new(), String::new(), false));
-        self.status = "Replace: type the text to find, Enter, type the replacement, Enter replaces all. Esc cancels.".into();
+        self.status = self.locale.t("replace.prompt").into();
     }
 
     /// Enter in the Replace prompt: advance to the replacement
@@ -599,14 +598,14 @@ impl OfficeApp {
         };
         if !editing_replacement {
             if needle.is_empty() {
-                self.status = "Replace: type the text to find first.".into();
+                self.status = self.locale.t("replace.empty").into();
                 return;
             }
             let hits = self.doc.find(&needle).len();
             self.replace_prompt = Some((needle.clone(), replacement, true));
-            self.status = format!(
-                "Replace \"{needle}\" ({hits} match(es)): type the replacement, Enter replaces all, Esc cancels."
-            );
+            self.status = self
+                .locale
+                .tf("replace.count", &[&needle, &hits.to_string()]);
             return;
         }
         self.replace_prompt = None;
@@ -614,7 +613,7 @@ impl OfficeApp {
         if n > 0 {
             self.dirty = true;
         }
-        self.status = format!("Replaced {n} occurrence(s) of \"{needle}\". Ctrl+Z undoes.");
+        self.status = self.locale.tf("replace.done", &[&n.to_string(), &needle]);
     }
 
     /// Presenter view on/off (Slides). Entering keeps the
@@ -626,7 +625,7 @@ impl OfficeApp {
             if !on {
                 self.presenting = false;
             }
-            self.status = "Presenter view works in Slides.".into();
+            self.status = self.locale.t("presenter.slides.only").into();
             return;
         }
         if from_start {
@@ -666,7 +665,7 @@ impl OfficeApp {
         if forward {
             if self.deck.current + 1 >= self.deck.slides.len() {
                 self.presenting = false;
-                self.status = "End of deck. Presenter view closed.".into();
+                self.status = self.locale.t("presenter.end").into();
                 return true;
             }
             self.deck.current += 1;
@@ -690,7 +689,7 @@ impl OfficeApp {
     fn guarded(&mut self, what: &'static str) -> bool {
         if self.dirty {
             self.pending_confirm = Some(what);
-            self.status = "Unsaved changes. Save first, discard them, or cancel.".into();
+            self.status = self.locale.t("unsaved.prompt").into();
             true
         } else {
             false
@@ -717,7 +716,7 @@ impl OfficeApp {
         self.dirty = false;
         self.notes_focus = false;
         self.source_name = None;
-        self.status = format!("New blank {} document.", self.mode.name());
+        self.status = self.locale.tf("new.blank", &[self.mode.name()]);
     }
 
     pub fn title(&self) -> String {
@@ -2686,6 +2685,7 @@ fn draw_ribbon(
     let tabs = ribbon_tabs(app.mode);
     let mut tx = x + 18.0;
     for (i, label) in tabs.iter().enumerate() {
+        let label = app.locale.chrome(label);
         let bw = text.width(label, 13.0) + 26.0;
         let r = Rect::new(tx, tab_y + 2.0, bw, 28.0);
         if i == app.ribbon_tab {
@@ -2723,9 +2723,9 @@ fn draw_ribbon(
     }
 
     let badge = if app.demo {
-        Some("DEMO DATA")
+        Some(app.locale.chrome("DEMO DATA"))
     } else if app.source_name.is_some() {
-        Some("READ-ONLY IMPORT")
+        Some(app.locale.chrome("READ-ONLY IMPORT"))
     } else {
         None
     };
@@ -2765,7 +2765,7 @@ fn draw_ribbon(
                 p.border(r, 9.0, 1.0, pal.border);
             }
             glyph(p, text, btn.glyph, r.center().x, r.y() + 17.0, pal.ink);
-            let label = text.fit(btn.label, 10.5, 56.0);
+            let label = text.fit(app.locale.chrome(btn.label), 10.5, 56.0);
             text.draw_center(
                 p,
                 &label,
@@ -2778,13 +2778,17 @@ fn draw_ribbon(
             app.hits.push_semantic(
                 r,
                 btn.id,
-                HitMeta::button(format!("{}: {}", group.label, btn.label))
-                    .group(group.label.to_string()),
+                HitMeta::button(format!(
+                    "{}: {}",
+                    app.locale.chrome(group.label),
+                    app.locale.chrome(btn.label)
+                ))
+                .group(app.locale.chrome(group.label).to_string()),
             );
         }
         text.draw_center(
             p,
-            group.label,
+            app.locale.chrome(group.label),
             gx + group_w / 2.0 - 2.0,
             panel.bottom() - 7.0,
             10.0,
@@ -5435,6 +5439,28 @@ mod gui_wiring_tests {
         app.activate("act:new");
         assert!(app.pending_confirm.is_none());
         assert_eq!(app.doc.word_count(), 0, "blank document");
+    }
+
+    #[test]
+    fn french_locale_wires_chrome_and_prompts() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.locale = Locale::Fr;
+        // Ribbon chrome labels translate; unknown labels pass through.
+        assert_eq!(app.locale.chrome("File"), "Fichier");
+        assert_eq!(app.locale.chrome("Replace"), "Remplacer");
+        assert_eq!(app.locale.chrome("Writer"), "Writer");
+        app.begin_open();
+        assert!(app.status.contains("Saisissez un chemin"), "{}", app.status);
+        app.escape();
+        assert_eq!(app.status, "Ouverture annulée.");
+        app.begin_find();
+        assert!(app.status.contains("Rechercher"), "{}", app.status);
+        app.escape();
+        assert_eq!(app.status, "Recherche fermée.");
+        // English default stays byte-identical for existing QA.
+        app.locale = Locale::En;
+        app.begin_open();
+        assert!(app.status.starts_with("Type a path"), "{}", app.status);
     }
 
     #[test]

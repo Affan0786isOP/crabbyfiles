@@ -57,6 +57,7 @@ struct Args {
     find_prompt: Option<String>,
     render: Option<String>,
     help: bool,
+    version: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -74,6 +75,7 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         find_prompt: None,
         render: None,
         help: false,
+        version: false,
     };
     let mut it = argv.into_iter().peekable();
     while let Some(arg) = it.next() {
@@ -91,6 +93,7 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         };
         match flag.as_str() {
             "--help" | "-h" => a.help = true,
+            "--version" | "-V" => a.version = true,
             "--demo" => a.demo = true,
             "--app" => {
                 let v = value("--app", inline, &mut it)?;
@@ -150,6 +153,7 @@ Usage: crabby-office [--app writer|sheets|slides]
   --render <path> Render one frame headlessly to a PNG and exit
                   (demo state; env CRABBY_OFFICE_RENDER too)
   --help          This text
+  --version       Print version and exit
 
 Keyboard: typing edits, Enter commits, arrows move selection,
 Ctrl+O open, Ctrl+N new (unsaved edits ask first), Ctrl+F find, Ctrl+H replace-all (Writer), F5 presenter view (Slides, Esc exits), Ctrl+B/I/U formatting, Ctrl+Z/Y undo/redo, Ctrl+S
@@ -173,6 +177,10 @@ fn main() {
     };
     if args.help {
         print!("{HELP}");
+        return;
+    }
+    if args.version {
+        println!("crabby-office {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     let mode = args
@@ -536,5 +544,12 @@ mod tests {
         assert_eq!(a.theme, Some(ThemeKind::Dark));
         assert!(parse_argv(argv(&["--bogus"])).is_err());
         assert!(parse_argv(argv(&["--open"])).is_err());
+    }
+
+    #[test]
+    fn version_flag() {
+        assert!(parse_argv(argv(&["--version"])).unwrap().version);
+        assert!(parse_argv(argv(&["-V"])).unwrap().version);
+        assert!(!parse_argv(argv(&[])).unwrap().version);
     }
 }

@@ -184,6 +184,15 @@ app, the testing still owed before the app can be called done.
 
 ### Office (chief)
 
+- [ ] Leap-1 finalization (2026-12-17): office.* bus verbs run
+      over in-process demo models in register_suite; live
+      host-state wiring (running window's documents) and
+      capability-grant UX owed; manifest generated JSON drift
+      is checked by app_manifest.py check (CI wiring owed if
+      absent); accent color + file-association defaults await
+      owner confirmation; long description owner-fill-in;
+      native-speaker review of es/de/fr chrome strings and
+      real screen-reader pass over localized a11y labels owed
 - [ ] Standard end gate for the completed app
 - [ ] Whole-app run (2026-12-17) owed: real screen-reader pass
       over the new SuiteA11y semantics/focus/AT commands;
@@ -223,10 +232,15 @@ app, the testing still owed before the app can be called done.
 - [ ] Real screen reader pass (Orca/UIA/VoiceOver) over the
       scrolling catalog, category filter, channel dialog and
       rollback consent; AT-SPI tree is model-tested only
-- [ ] Suite-app i18n: Store strings are English-only like the
-      other suite apps (no suite i18n framework exists yet;
-      Explorer catalogs do not cover suite apps). Needs the
-      framework plus a native-speaker pass per language
+- [x] Suite-app i18n (Leap-1): Store chrome depth sections
+      (nav/categories, catalog, detail/install-plan,
+      updates/library, channel/policy) localized en/es/fr/de
+      and wired painted + semantic; locale-fr trio rendered
+- [ ] Store i18n remainder: catalog app content, release
+      notes, manifest/plan step detail, chip labels and
+      engine status/error text stay English; native-speaker
+      pass owed per language; ar/ru/ja + partial languages
+      not started for Store
 - [ ] Large-artifact behavior: 512 MiB download/stage/install,
       delta creation index memory on real-size binaries, and
       library audit over many large artifacts (UI-thread audit
@@ -269,11 +283,13 @@ app, the testing still owed before the app can be called done.
 - [ ] WASAPI (Windows) and CoreAudio (macOS) output backends on
       real hardware; A/V sync on real files
 - [ ] AAC coupling channel elements (dependent/independent)
-      against a real encoder fixture; PCE-defined layout
-      (channel_configuration 0) wired into ADTS/MP4 format
-      reporting (PCE syntax itself now parses)
-- [ ] Media i18n (no suite string system yet; UI English-only)
-      and screen-reader semantics proof
+      against a real encoder fixture
+- [x] PCE-defined layout (channel_configuration 0) wired into
+      ADTS/MP4 format reporting + mono/stereo synthesis
+      (Leap-1 bundle; synthetic PCE fixture, real-encoder
+      PCE file still owed)
+- [ ] Media i18n beyond chrome (status/probe prose English,
+      native-speaker review) and screen-reader proof
 
 ### PDF (Tejaswi)
 
@@ -338,9 +354,13 @@ app, the testing still owed before the app can be called done.
 - [ ] Standard end gate for the completed app
 - [ ] Sync/persistence across restart and crash; wiki-link
       rewrite on rename/restore with a large vault
-- [ ] Sync transport + i18n (#214): real sync transport
-      round-trip/conflict handling between two stores, and
-      localized Notes chrome verified in each shipped locale
+- [x] Sync transport + i18n (#214): folder transport
+      two-store pull/conflict/delete round-trip + tampered-blob
+      refusal unit-tested; En/Fr/De/Es chrome catalog
+      completeness-tested, locale-fr screenshot trio
+      (Leap-1 finalization 2026-12-17). Still owed: real
+      screen-reader check of localized chrome, WebDAV/S3
+      transport, folder encryption
 - [ ] Search (phrase/exclusion) correctness on a large corpus
 - [ ] Accessibility pass with a real screen reader (Orca/UIA/
       VoiceOver as available)
@@ -508,12 +528,23 @@ app, the testing still owed before the app can be called done.
 
 ### Clipboard (Remy)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (whole-app run:
+      fmt clean, 65 lib + 14 bin tests, insights Light/Dark/
+      Glass recaptured and visually verified, gallery exact
+      1702 after merging main; affected crabby-search 28 +
+      crabby-agent 68 tests)
 - [ ] Real OS clipboard interop (Windows/macOS/Linux formats,
       images, files) copy in Crabby, paste in other apps and
       vice versa
 - [ ] Sensitive-entry handling: never bulk-revealed, excluded
       from Search provider; backup-store recovery after corruption
+- [x] Whole-app run owed tests: sensitivity false negatives
+      (DB_PASSWORD / oauth_client_secret / X-Api-Key / long
+      pure-alpha bearer) with false-positive guards; hostile
+      transform corpus (no panic, output caps enforced during
+      generation); agent pin/clear-sensitive/stats + search
+      grammar parity; persist byte-budget save refusal;
+      GUI cap-drop status, reveal auto-hide, clear-all confirm
 
 ## Firewall bundle (2026-12-17)
 

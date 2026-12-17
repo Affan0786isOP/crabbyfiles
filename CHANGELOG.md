@@ -7,6 +7,55 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Office Leap-1 finalization (chief, 2026-12-17)
+- Manifest MIME associations completed (docx/xlsx/pptx/odt/ods/
+  odp/csv) and `apps/office/generated/` listing/website JSON
+  generated (manifest check 19/0). Office agent facade wired
+  into the crabby-agent bus: 11 `office.*` verbs over in-process
+  models, writes confirmation-gated, no file/network/shell
+  action (catalog 381 to 392 after merging main). `crabby-office --version` added;
+  crate README added. i18n depth: 69 ribbon chrome labels
+  (tabs/groups/buttons/badges, incl. a11y labels) plus
+  Open/Find/Replace/unsaved prompt statuses in en/es/de/fr;
+  long action-result statuses remain English (honest limit).
+  French locale Light/Dark/Glass screenshot trio added.
+
+### Store Leap-1 finalization (chief, 2026-12-17)
+- **Store**: manifest completed (hand-written long description
+  — first in the suite, validator-enforced — honest no-claim
+  associations, expanded limits/owner todos), generated
+  listing/website JSON committed, `apps/store/README.md`.
+  Chrome i18n depth sections (nav/categories, catalog,
+  detail/install-plan, updates/library, channel/policy) in
+  en/es/fr/de wired through painted + semantic labels
+  (`--locale`/`CRABBY_LOCALE`); catalog content and engine
+  status text stay English. Agent `store.catalog` +
+  `store.install_plan` (plan-only, blockers mirror install
+  refusals; catalog 379 to 381); install stays
+  confirmation-gated and refuses without a host-pinned key —
+  no production key or remote catalog exists yet.
+
+### Notes Leap-1 finalization (2026-12-17)
+- **Notes**: folder sync transport wired (manifest +
+  hash-verified content-addressed blobs, three-way merge,
+  conflict copies, tombstone deletes, sync-state sidecar;
+  GUI Library panel + `--sync-folder`), import picker
+  (any folder path in Library panel, `--import-dir`;
+  empty keeps `crabby-notes-import/` default), En/Fr/De/Es
+  chrome i18n (`--locale`), `apps/notes/app.toml` finalized
+  (long description, keywords, honest limits), new
+  sync/locale-fr screenshot trios, stale exact-duplicate
+  depth/overnight4 trios removed, import/library/scale
+  trios recaptured. Limits: no network sync protocol, sync
+  folder not encrypted by the app, screen-reader proof owed.
+### Media Leap-1 finalization (2026-12-17)
+- **Media**: PCE channel_configuration 0 wired into ADTS +
+  MP4/M4A format reporting and mono/stereo synthesis
+  (`scan_program_config`, layout label); En/Fr/De/Es chrome
+  i18n (`--locale`) + locale-fr trio; manifest codec list /
+  long description / honest limits finalized; README truth
+  for AAC/H.264. CCE and SILK remain named gaps.
+
 ### Archive Leap 1 bundle (2026-12-17)
 - **Archive**: En/Fr/De/Es chrome i18n (`--locale` /
   `CRABBY_ARCHIVE_LOCALE` / `LANG`; entry names and model

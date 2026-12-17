@@ -4604,7 +4604,9 @@ impl SemanticApp for StoreApp {
             "store",
             self.catalog(),
             &[
+                verb("catalog", false, &[]),
                 verb("search", false, &[("query", "string", false)]),
+                verb("install_plan", false, &[("app_id", "string", true)]),
                 verb("installed", false, &[]),
                 verb("update_offers", false, &[]),
                 verb("revoked_installed", false, &[]),
@@ -4688,12 +4690,114 @@ impl SemanticApp for StoreApp {
                                 "version",
                                 a.version.as_ref().map(Json::s).unwrap_or(Json::Null),
                             ),
+                            ("tagline", Json::s(&a.tagline)),
+                            ("category", Json::s(&a.category)),
+                            ("availability", Json::s(&a.availability)),
                             ("installable", Json::Bool(a.installable)),
                             ("state", Json::s(&a.state)),
                         ])
                     })
                     .collect();
                 ok_read(Json::obj(vec![("apps", Json::Arr(items))]))
+            }
+            "catalog" => {
+                let (source, apps) = self.api.catalog().map_err(classify)?;
+                let items: Vec<Json> = apps
+                    .iter()
+                    .map(|a| {
+                        Json::obj(vec![
+                            ("id", Json::s(&a.id)),
+                            ("name", Json::s(&a.name)),
+                            ("tagline", Json::s(&a.tagline)),
+                            ("category", Json::s(&a.category)),
+                            ("availability", Json::s(&a.availability)),
+                            (
+                                "version",
+                                a.version.as_ref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                            ("installable", Json::Bool(a.installable)),
+                            ("state", Json::s(&a.state)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("source", Json::s(source)),
+                    ("apps", Json::Arr(items)),
+                ]))
+            }
+            "install_plan" => {
+                // Plan-only: never mutates, never confirms; the
+                // blockers mirror install's refusals (no pinned
+                // production key / verified manifest on a
+                // shipped host), and an actual install stays
+                // confirmation-gated.
+                let plan = self
+                    .api
+                    .install_plan(arg_str(args, "app_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&plan.app_id)),
+                    ("headline", Json::s(&plan.headline)),
+                    ("can_proceed_real", Json::Bool(plan.can_proceed_real)),
+                    ("simulated_only", Json::Bool(plan.simulated_only)),
+                    (
+                        "download_bytes",
+                        plan.download_bytes
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "target_version",
+                        plan.target_version
+                            .as_ref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "installed_version",
+                        plan.installed_version
+                            .as_ref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "manifest",
+                        plan.manifest
+                            .as_ref()
+                            .map(|m| {
+                                Json::obj(vec![
+                                    ("channel", Json::s(&m.channel)),
+                                    ("generated_at", Json::s(&m.generated_at)),
+                                    ("entries", Json::Num(m.entries as f64)),
+                                    ("sha256", Json::s(&m.digest_hex)),
+                                ])
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "steps",
+                        Json::Arr(
+                            plan.steps
+                                .iter()
+                                .map(|(title, detail, status)| {
+                                    Json::obj(vec![
+                                        ("title", Json::s(title)),
+                                        ("detail", Json::s(detail)),
+                                        ("status", Json::s(status)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "blockers",
+                        Json::Arr(plan.blockers.iter().map(Json::s).collect()),
+                    ),
+                    (
+                        "requires_confirmation",
+                        Json::Bool(plan.requires_confirmation),
+                    ),
+                ]))
             }
             "installed" => {
                 let items: Vec<Json> = self
