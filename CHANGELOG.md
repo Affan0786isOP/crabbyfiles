@@ -7,6 +7,15 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Search clipboard store wiring, issue #13)
+- **Search**: Clipboard provider wired to the real Crabby
+  Clipboard store via `--clipboard-store PATH` (path
+  dependency on `crabby-clipboard`, no new external deps):
+  load-once read-only, sensitive entries excluded entirely,
+  body-text matching, counts-only provider note. No default
+  store path exists yet, so without the flag clipboard stays
+  honestly not wired.
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries
