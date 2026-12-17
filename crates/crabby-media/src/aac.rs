@@ -25,17 +25,20 @@
 //! Matroska `CodecPrivate`, and LATM, so this is the shared
 //! configuration layer for a future synthesis stage.
 //!
-//! What is not: PCM synthesis from a bitstream. The IMDCT +
+//! What is not: PCM playback from a bitstream. The IMDCT +
 //! window/overlap-add filterbank and inverse quantization
-//! now exist in [`crate::aac_synth`] (known-vector and
-//! perfect-reconstruction tested), but Huffman spectral/
-//! scalefactor decoding and the TNS/PNS/MS/intensity tools
-//! that would feed it a spectrum are not implemented, and
-//! nothing here pretends otherwise — [`AacDecoder`] is
+//! exist in [`crate::aac_synth`], and Huffman spectral/
+//! scalefactor decoding, section/grouping data, element
+//! parsing, pulse data and mid/side stereo now exist in
+//! [`crate::aac_spectral`] (ffmpeg AAC-LC fixtures decode
+//! through both stages to reference-matching PCM). What
+//! remains before playback is honest: TNS filtering, PNS
+//! noise generation and intensity-stereo reconstruction are
+//! parsed and flagged but not applied, and the decoder is
+//! not yet wired to synthesize — so [`AacDecoder`] stays
 //! indexed-only (`decodable()` is false, `read_frames`
 //! returns an honest `Unsupported` naming the missing
-//! stage), exactly like Ogg Opus. ALAC synthesis is likewise still absent; its
-//! magic cookie and MP4 frame index live in [`crate::alac`]. ADTS CRC-16 values are
+//! stage), exactly like Ogg Opus. ADTS CRC-16 values are
 //! located (header length accounts for them) but not verified,
 //! and LATM/LOAS framing is not parsed.
 
@@ -744,10 +747,10 @@ impl AacDecoder {
     }
     fn synthesis_gap(&self) -> String {
         format!(
-            "{} PCM synthesis is not implemented yet (ADTS frames are indexed \
-             for duration/seek; Huffman spectral/scalefactor decode and the \
-             TNS/PNS/MS tools feeding the IMDCT filterbank are the missing \
-             stage)",
+            "{} playback is not implemented yet (ADTS frames are indexed \
+             for duration/seek; Huffman spectral/scalefactor decoding and \
+             the IMDCT filterbank exist, but TNS/PNS/intensity tools are \
+             parsed-not-applied and synthesis is not wired to playback)",
             self.index.first_header().profile.label()
         )
     }
@@ -1151,7 +1154,7 @@ mod tests {
         assert!(!dec.decodable());
         let reason = dec.unsupported_reason().unwrap();
         assert!(reason.contains("AAC LC"), "{reason}");
-        assert!(reason.contains("IMDCT"), "{reason}");
+        assert!(reason.contains("TNS/PNS/intensity"), "{reason}");
         let mut out = Vec::new();
         match dec.read_frames(&mut out, 1024) {
             Err(DecodeError::Unsupported(m)) => assert!(m.contains("not implemented"), "{m}"),

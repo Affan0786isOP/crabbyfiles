@@ -18,12 +18,14 @@
 //! this filterbank) across long/short transitions with shape
 //! changes.
 //!
-//! What is not: everything upstream of the spectrum. Huffman
+//! What is not: playback wiring and three tools. Huffman
 //! spectral/scalefactor decoding, section/grouping data,
-//! pulse/TNS/PNS/MS/intensity tools and element parsing are
-//! still missing, so [`crate::aac::AacDecoder`] remains
-//! indexed-only (`decodable()` false) and no AAC stream plays
-//! yet. The 960/120-sample AAC-LD frame length is also not
+//! element parsing, pulse data and mid/side stereo now feed
+//! this filterbank from [`crate::aac_spectral`], but TNS
+//! filtering, PNS noise generation and intensity-stereo
+//! reconstruction are parsed-not-applied there, so
+//! [`crate::aac::AacDecoder`] remains indexed-only
+//! (`decodable()` false) and no AAC stream plays yet. The 960/120-sample AAC-LD frame length is also not
 //! supported here (1024/128 only). The IMDCT is a direct
 //! O(n^2) kernel over a cached cosine table (like the Vorbis
 //! IMDCT in [`crate::vorbis`]): correct, not fast; an
@@ -201,9 +203,12 @@ fn imdct_kernel(coeffs: usize) -> Option<&'static [f32]> {
 /// samples, `out[i] = (1/coeffs) * sum_k X[k] *
 /// cos((pi/coeffs)(i + (coeffs+1)/2)(k + 1/2))` — the
 /// spec's `2/N` factor with `N = 2 * coeffs` the window
-/// length. This pairs with [`aac_inverse_quantize`]'s
-/// scalefactor offset to give PCM near +/-1.0; the window
-/// and overlap-add are [`AacFilterbank`]'s job, not this
+/// length. Note the spec's spectrum is in 16-bit PCM units,
+/// so a spectrum straight from [`aac_inverse_quantize`]
+/// synthesizes PCM peaking near +/-32768; callers normalize
+/// by 1/32768 for the +/-1.0 float domain (as
+/// [`crate::aac_spectral`] does). The window and
+/// overlap-add are [`AacFilterbank`]'s job, not this
 /// function's. Returns `false` (writing nothing) unless the
 /// lengths are exactly a supported pair. Non-finite spectral
 /// values are treated as zero so corrupt input cannot
