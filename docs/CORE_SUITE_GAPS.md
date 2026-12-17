@@ -229,6 +229,32 @@ nothing here claims real-Windows/Mac proof.
   library/track/video probing; AAC/ALAC/video decoding stays
   an honest named stub, MP4 subtitle cues not extracted.
   Cross-checked against ffmpeg/ffprobe files on the VM.
+- Browser: zlib preset dictionaries (RFC 1950 FDICT) in the
+  browser's own inflate (`crates/crabby-browser/src/gzip.rs`).
+  The FDICT flag and 4-byte DICTID are parsed
+  (`zlib_preset_dictionary_id` lets a caller look a dictionary
+  up by ID), `unzlib_with_dictionary` verifies the supplied
+  dictionary's Adler-32 against the DICTID before decoding and
+  seeds the sliding window with its last 32 KiB (history, not
+  output: it does not count against the output cap), and
+  `inflate_with_dictionary` does the same for raw DEFLATE.
+  Absent or mismatched dictionaries are honest errors naming
+  the required DICTID, and the `deflate` content-encoding path
+  (`decode_content_encoding_with_dictionary`) reports them
+  as-is instead of masking them behind the raw-DEFLATE
+  fallback. CINFO over 7 is now refused; a smaller declared
+  window does not shrink the history. Fixtures are Python
+  zlib `zdict` streams (back-references into the dictionary,
+  stored-block FDICT, small-window CINFO=1, a 48 KiB dictionary
+  whose DICTID covers the whole dictionary while only its
+  tail seeds the window, raw DEFLATE with dictionary) plus a
+  spec-built empty-dictionary FDICT stream. Limits: the HTTP
+  fetch path has no dictionary source — nothing negotiates a
+  shared dictionary, so an FDICT response body still fails
+  there, now naming the DICTID it needs; the render crate's
+  PNG/PDF inflate still refuses preset dictionaries (those
+  formats carry no dictionary to supply). No UI surface
+  changed, so no new screenshots.
 
 ## Remaining, ranked
 
@@ -247,19 +273,18 @@ nothing here claims real-Windows/Mac proof.
    producer-generated compressed/encrypted/linearized files
    and third-party-reader checks of Crabby-written updates
    are still owed).
-4. Browser: zlib preset dictionaries.
-5. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
+4. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
    editing.
-6. Task Manager: Windows suspend/resume and set-priority
+5. Task Manager: Windows suspend/resume and set-priority
    machinery, network/disk I/O counters on unsupported
    platforms.
-7. Paint: IME composition.
-8. Screenshot thin spots (2026-12-16 counts): Notes 12,
+6. Paint: IME composition.
+7. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
    coverage as those apps deepen. (Archive 25, Paint 18,
    Explorer properties 10 after this round; gallery 961 PNGs,
    index recounted.)
-9. Real-hardware verification debt across all apps: Windows
+8. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
     a third-party 7z reader opening Crabby-written archives.
     CI (Linux/Windows/macOS/Nix) is the current ceiling.

@@ -6,13 +6,34 @@
 //! Honest limits: single-member gzip only (multi-member streams
 //! are refused, not silently truncated), output is capped by the
 //! caller (zip-bomb guard), and there is no compressor here --
-//! the browser only ever inflates response bodies.
+//! the browser only ever inflates response bodies. zlib preset
+//! dictionaries (RFC 1950 FDICT) decode when the caller supplies
+//! the dictionary the stream's DICTID names; the HTTP layer has
+//! no dictionary source (no shared-dictionary negotiation), so
+//! an FDICT response body still fails there, with an error that
+//! names the required DICTID instead of a generic refusal.
 
 /// Inflate a raw DEFLATE stream. `max_output` is a hard cap:
 /// exceeding it is an error, never a silent truncation.
 pub fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+    inflate_with_dictionary(data, max_output, &[])
+}
+
+/// Inflate a raw DEFLATE stream whose back-references may reach
+/// into `dictionary`, the preset dictionary the stream was
+/// compressed against. Only the dictionary's last 32 KiB can be
+/// addressed by DEFLATE distances, so only that tail seeds the
+/// sliding window; it is history, not output, and does not
+/// count against `max_output`.
+pub fn inflate_with_dictionary(
+    data: &[u8],
+    max_output: usize,
+    dictionary: &[u8],
+) -> Result<Vec<u8>, String> {
+    let history = &dictionary[dictionary.len().saturating_sub(32 * 1024)..];
     let mut reader = BitReader::new(data);
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = history.to_vec();
+    let base_len = out.len();
     loop {
         let final_block = reader.bits(1)?;
         let block_type = reader.bits(2)?;
@@ -26,16 +47,16 @@ pub fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
                 }
                 for _ in 0..len {
                     out.push(reader.byte()?);
-                    check_cap(&out, max_output)?;
+                    check_cap(out.len() - base_len, max_output)?;
                 }
             }
             1 => {
                 let (lit, dist) = fixed_tables();
-                inflate_block(&mut reader, &lit, &dist, &mut out, max_output)?;
+                inflate_block(&mut reader, &lit, &dist, &mut out, base_len, max_output)?;
             }
             2 => {
                 let (lit, dist) = dynamic_tables(&mut reader)?;
-                inflate_block(&mut reader, &lit, &dist, &mut out, max_output)?;
+                inflate_block(&mut reader, &lit, &dist, &mut out, base_len, max_output)?;
             }
             _ => return Err("reserved DEFLATE block type".into()),
         }
@@ -43,7 +64,8 @@ pub fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
             break;
         }
     }
-    Ok(out)
+    // The seeded dictionary is history, not output.
+    Ok(out.split_off(base_len))
 }
 
 /// Decode a gzip member: header (with optional FEXTRA/FNAME/
@@ -100,12 +122,17 @@ pub fn gunzip(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Decode a zlib stream (2-byte header, DEFLATE body, Adler-32
-/// trailer verified). This is what HTTP `Content-Encoding:
-/// deflate` means in practice, though some servers send raw
-/// DEFLATE instead -- the caller falls back to [`inflate`].
-pub fn unzlib(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
-    if data.len() < 6 {
+/// Parsed zlib header (RFC 1950): where the DEFLATE body starts,
+/// and the preset dictionary the stream names, if any.
+struct ZlibHeader {
+    body_start: usize,
+    /// DICTID: the Adler-32 of the required preset dictionary,
+    /// present only when the FDICT flag is set.
+    dictionary_id: Option<u32>,
+}
+
+fn parse_zlib_header(data: &[u8]) -> Result<ZlibHeader, String> {
+    if data.len() < 2 {
         return Err("truncated zlib stream".into());
     }
     let cmf = data[0];
@@ -113,13 +140,97 @@ pub fn unzlib(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
     if cmf & 0x0f != 8 {
         return Err("zlib compression method is not DEFLATE".into());
     }
+    if cmf >> 4 > 7 {
+        // CINFO above 7 (a window over 32 KiB) is not allowed
+        // by RFC 1950. A smaller declared window is not used to
+        // shrink the history: DEFLATE distances are already
+        // bounded at 32 KiB, and real-world encoders do not
+        // always declare the window they used.
+        return Err("zlib window size (CINFO over 7) is not allowed".into());
+    }
     if (cmf as u16 * 256 + flg as u16) % 31 != 0 {
         return Err("zlib header check failed".into());
     }
     if flg & 0x20 != 0 {
-        return Err("zlib preset dictionary is not supported".into());
+        // FDICT: a 4-byte big-endian DICTID follows the header.
+        if data.len() < 6 {
+            return Err("truncated zlib preset dictionary ID".into());
+        }
+        let dictionary_id = u32::from_be_bytes([data[2], data[3], data[4], data[5]]);
+        Ok(ZlibHeader {
+            body_start: 6,
+            dictionary_id: Some(dictionary_id),
+        })
+    } else {
+        Ok(ZlibHeader {
+            body_start: 2,
+            dictionary_id: None,
+        })
     }
-    let out = inflate(&data[2..data.len() - 4], max_output)?;
+}
+
+/// The preset dictionary a zlib stream requires, as its DICTID
+/// (the dictionary's Adler-32), or `None` when the stream needs
+/// no dictionary. Lets a caller look the dictionary up by ID
+/// before decoding with [`unzlib_with_dictionary`].
+pub fn zlib_preset_dictionary_id(data: &[u8]) -> Result<Option<u32>, String> {
+    Ok(parse_zlib_header(data)?.dictionary_id)
+}
+
+/// Decode a zlib stream (2-byte header, DEFLATE body, Adler-32
+/// trailer verified). This is what HTTP `Content-Encoding:
+/// deflate` means in practice, though some servers send raw
+/// DEFLATE instead -- the caller falls back to [`inflate`].
+/// A stream compressed against a preset dictionary (FDICT)
+/// fails here naming the required DICTID; supply the dictionary
+/// through [`unzlib_with_dictionary`].
+pub fn unzlib(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+    unzlib_with_dictionary(data, max_output, None)
+}
+
+/// [`unzlib`] with a caller-supplied preset dictionary. When the
+/// stream sets FDICT, `dictionary` must be present and its
+/// Adler-32 (over the whole dictionary, however long) must
+/// equal the stream's DICTID, or decoding is refused before any
+/// output is produced. When the stream sets no FDICT the
+/// dictionary is unused and ignored.
+pub fn unzlib_with_dictionary(
+    data: &[u8],
+    max_output: usize,
+    dictionary: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    if data.len() < 6 {
+        return Err("truncated zlib stream".into());
+    }
+    let header = parse_zlib_header(data)?;
+    if header.body_start + 4 > data.len() {
+        return Err("truncated zlib stream".into());
+    }
+    let history: &[u8] = match header.dictionary_id {
+        Some(dictionary_id) => {
+            let dictionary = dictionary.ok_or_else(|| {
+                format!(
+                    "zlib stream requires a preset dictionary \
+                     (DICTID {dictionary_id:#010x}) but none was supplied"
+                )
+            })?;
+            let supplied_id = adler32(dictionary);
+            if supplied_id != dictionary_id {
+                return Err(format!(
+                    "zlib preset dictionary mismatch: stream DICTID \
+                     {dictionary_id:#010x}, supplied dictionary \
+                     Adler-32 {supplied_id:#010x}"
+                ));
+            }
+            dictionary
+        }
+        None => &[],
+    };
+    let out = inflate_with_dictionary(
+        &data[header.body_start..data.len() - 4],
+        max_output,
+        history,
+    )?;
     let trailer = &data[data.len() - 4..];
     let expected = u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
     if adler32(&out) != expected {
@@ -135,19 +246,45 @@ pub fn decode_content_encoding(
     body: &[u8],
     max_output: usize,
 ) -> Result<Vec<u8>, String> {
+    decode_content_encoding_with_dictionary(encoding, body, max_output, None)
+}
+
+/// [`decode_content_encoding`] with a caller-supplied preset
+/// dictionary for `deflate` bodies: it seeds a zlib FDICT
+/// stream (after DICTID verification) or a raw DEFLATE stream.
+/// gzip and identity have no preset-dictionary mechanism, so
+/// the dictionary is ignored for them. The engine's HTTP fetch
+/// path supplies no dictionary (nothing negotiates one), so an
+/// FDICT response surfaces the missing-dictionary error naming
+/// the DICTID rather than being masked by the raw-DEFLATE
+/// fallback some servers require.
+pub fn decode_content_encoding_with_dictionary(
+    encoding: &str,
+    body: &[u8],
+    max_output: usize,
+    dictionary: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     match encoding.trim().to_ascii_lowercase().as_str() {
         "" | "identity" => Ok(body.to_vec()),
         "gzip" | "x-gzip" => gunzip(body, max_output),
         // RFC 9110 says deflate = zlib; some servers send raw.
-        "deflate" => unzlib(body, max_output).or_else(|_| inflate(body, max_output)),
+        // A stream that names a preset dictionary is unambiguously
+        // zlib, so its missing/mismatched-dictionary error is
+        // reported as-is instead of falling back to raw inflate
+        // over the wrapper bytes.
+        "deflate" => match unzlib_with_dictionary(body, max_output, dictionary) {
+            Ok(out) => Ok(out),
+            Err(err) if matches!(zlib_preset_dictionary_id(body), Ok(Some(_))) => Err(err),
+            Err(_) => inflate_with_dictionary(body, max_output, dictionary.unwrap_or(&[])),
+        },
         other => Err(format!(
             "server sent Content-Encoding: {other}; only gzip/deflate decoding is in the engine"
         )),
     }
 }
 
-fn check_cap(out: &[u8], max_output: usize) -> Result<(), String> {
-    if out.len() > max_output {
+fn check_cap(produced: usize, max_output: usize) -> Result<(), String> {
+    if produced > max_output {
         Err(format!(
             "decompressed body exceeds the {max_output}-byte engine cap"
         ))
@@ -383,11 +520,16 @@ const DIST_EXTRA: [u32; 30] = [
     13,
 ];
 
+/// `out` may start with `base_len` bytes of preset-dictionary
+/// history: back-references may reach into it (including copies
+/// that overlap from the dictionary tail into fresh output),
+/// but it is not produced output and never counts to the cap.
 fn inflate_block(
     reader: &mut BitReader,
     lit: &Huffman,
     dist: &Huffman,
     out: &mut Vec<u8>,
+    base_len: usize,
     max_output: usize,
 ) -> Result<(), String> {
     loop {
@@ -395,7 +537,7 @@ fn inflate_block(
         match symbol {
             0..=255 => {
                 out.push(symbol as u8);
-                check_cap(out, max_output)?;
+                check_cap(out.len() - base_len, max_output)?;
             }
             256 => return Ok(()),
             257..=285 => {
@@ -415,7 +557,7 @@ fn inflate_block(
                     let byte = out[start + i];
                     out.push(byte);
                 }
-                check_cap(out, max_output)?;
+                check_cap(out.len() - base_len, max_output)?;
             }
             _ => return Err("invalid DEFLATE literal/length code".into()),
         }
@@ -494,5 +636,161 @@ mod tests {
         assert!(gunzip(&gz, 1 << 20).is_err(), "CRC check");
         assert!(gunzip(b"not gzip at all......", 1024).is_err());
         assert!(inflate(&[0xff, 0xff, 0xff], 1024).is_err());
+    }
+
+    // Preset-dictionary fixtures produced by Python zlib
+    // (compressobj(level=9, zdict=...)); the plaintext below is
+    // mostly back-references into the dictionary, so it cannot
+    // decode without it. Dictionary Adler-32 = 0x54461f73.
+    const DICT: &[u8] =
+        b"The quick brown crab jumps over the lazy tide pool. Crabby Browser preset dictionary: ";
+    const DICT_PLAIN: &[u8] = b"The quick brown crab jumps over the lazy tide pool. \
+        Crabby Browser preset dictionary: the quick brown crab jumps over the lazy \
+        tide pool again and again.";
+    const DICT_ZLIB: &str = "78f954461f730ba189a925249baa90989e9899a79098970261e90100d6f237be";
+
+    #[test]
+    fn zlib_preset_dictionary_round_trip() {
+        let zl = unhex(DICT_ZLIB);
+        assert_eq!(adler32(DICT), 0x5446_1f73);
+        assert_eq!(zlib_preset_dictionary_id(&zl).unwrap(), Some(0x5446_1f73));
+        assert_eq!(
+            unzlib_with_dictionary(&zl, 1 << 20, Some(DICT)).unwrap(),
+            DICT_PLAIN
+        );
+        // The dictionary is history, not output: a cap of exactly
+        // the plaintext length passes, one byte less refuses.
+        assert_eq!(
+            unzlib_with_dictionary(&zl, DICT_PLAIN.len(), Some(DICT)).unwrap(),
+            DICT_PLAIN
+        );
+        assert!(unzlib_with_dictionary(&zl, DICT_PLAIN.len() - 1, Some(DICT)).is_err());
+        // Content-Encoding wiring, with and without a dictionary.
+        assert_eq!(
+            decode_content_encoding_with_dictionary("deflate", &zl, 1 << 20, Some(DICT)).unwrap(),
+            DICT_PLAIN
+        );
+        let err = decode_content_encoding("deflate", &zl, 1 << 20).unwrap_err();
+        assert!(
+            err.contains("preset dictionary") && err.contains("0x54461f73"),
+            "missing dictionary must be named, not masked by the raw fallback: {err}"
+        );
+    }
+
+    #[test]
+    fn zlib_preset_dictionary_absent_or_mismatched_is_refused() {
+        let zl = unhex(DICT_ZLIB);
+        let err = unzlib(&zl, 1 << 20).unwrap_err();
+        assert!(err.contains("none was supplied"), "{err}");
+        let err = unzlib_with_dictionary(&zl, 1 << 20, Some(b"wrong dictionary")).unwrap_err();
+        assert!(
+            err.contains("mismatch") && err.contains("0x54461f73"),
+            "{err}"
+        );
+        let err = decode_content_encoding_with_dictionary(
+            "deflate",
+            &zl,
+            1 << 20,
+            Some(b"wrong dictionary"),
+        )
+        .unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+        // A dictionary supplied for a stream that needs none is
+        // ignored, and such a stream reports no DICTID.
+        let plain_zl = unhex("7801011200edff68656c6c6f2073746f72656420776f726c6442da070e");
+        assert_eq!(zlib_preset_dictionary_id(&plain_zl).unwrap(), None);
+        assert_eq!(
+            unzlib_with_dictionary(&plain_zl, 1024, Some(DICT)).unwrap(),
+            b"hello stored world"
+        );
+    }
+
+    #[test]
+    fn zlib_preset_dictionary_variants() {
+        // Stored-block body under FDICT (Python level=0, zdict=DICT):
+        // no back-reference into the dictionary, but the flag and
+        // DICTID still gate decoding.
+        let stored = unhex(
+            "783f54461f73012200ddff73746f726564206279746573206e6f7420696e2064696374696f6e6172792078797ae45e0d22",
+        );
+        assert_eq!(
+            unzlib_with_dictionary(&stored, 1024, Some(DICT)).unwrap(),
+            b"stored bytes not in dictionary xyz"
+        );
+        assert!(unzlib(&stored, 1024).is_err());
+
+        // Small declared window (CINFO=1, 512 bytes; Python
+        // wbits=9, zdict below): header 18 f2, DICTID e8e93531.
+        let small_dict = b"abcdefghijklmnopqrstuvwxyz0123456789 ".repeat(4);
+        let small = unhex("18f2e8e93531a39a220001af1a79");
+        assert_eq!(
+            unzlib_with_dictionary(&small, 1024, Some(&small_dict)).unwrap(),
+            b"abcdefghijklmnopqrstuvwxyz0123456789 abcdefghijklmnopqrstuvwxyz0123456789"
+        );
+
+        // Dictionary longer than the 32 KiB window (48,048 bytes;
+        // Python zdict): DICTID covers the whole dictionary while
+        // only its tail can seed the window, and the plaintext
+        // back-references that tail.
+        let mut long_dict = b"0123456789abcdef".repeat(3000);
+        long_dict.extend_from_slice(b"TAILMARKER-abcdefghijklmnopqrstuvwxyz-0123456789");
+        let long = unhex("78f9021b6fe02355bd02c91a52f35200ee70225c");
+        assert_eq!(zlib_preset_dictionary_id(&long).unwrap(), Some(0x021b_6fe0));
+        assert_eq!(
+            unzlib_with_dictionary(&long, 1024, Some(&long_dict)).unwrap(),
+            b"TAILMARKER-abcdefghijklmnopqrstuvwxyz-0123456789 \
+              TAILMARKER-abcdefghijklmnopqrstuvwxyz-0123456789 end"
+        );
+
+        // Spec-built FDICT stream naming the empty dictionary
+        // (DICTID = Adler-32 of "" = 1, stored body): Python
+        // never emits FDICT for an empty zdict, but the format
+        // allows it and a supplied empty dictionary must match.
+        let empty =
+            unhex("78bb00000001011700e8ff656d7074792064696374696f6e6172792073747265616d6e2f0932");
+        assert_eq!(zlib_preset_dictionary_id(&empty).unwrap(), Some(1));
+        assert_eq!(
+            unzlib_with_dictionary(&empty, 1024, Some(b"")).unwrap(),
+            b"empty dictionary stream"
+        );
+        assert!(unzlib(&empty, 1024).is_err());
+    }
+
+    #[test]
+    fn raw_deflate_with_dictionary() {
+        // The DICT_ZLIB body without its wrapper (Python
+        // wbits=-15, zdict=DICT): raw DEFLATE carries no DICTID,
+        // so the caller-supplied dictionary is trusted as-is.
+        let raw = unhex("0ba189a925249baa90989e9899a79098970261e90100");
+        assert_eq!(
+            inflate_with_dictionary(&raw, 1 << 20, DICT).unwrap(),
+            DICT_PLAIN
+        );
+        assert!(inflate(&raw, 1 << 20).is_err(), "no history to reach into");
+        assert_eq!(
+            decode_content_encoding_with_dictionary("deflate", &raw, 1 << 20, Some(DICT)).unwrap(),
+            DICT_PLAIN,
+            "raw body plus supplied dictionary via Content-Encoding"
+        );
+    }
+
+    #[test]
+    fn zlib_preset_dictionary_malformed_headers() {
+        let zl = unhex(DICT_ZLIB);
+        // DICTID cut short, and header + DICTID with no body/trailer.
+        assert!(zlib_preset_dictionary_id(&zl[..4]).is_err());
+        assert!(unzlib_with_dictionary(&zl[..8], 1024, Some(DICT)).is_err());
+        // CINFO over 7 is refused even with a valid header check
+        // (0x88 0x3b: CM=8, CINFO=8, FDICT set, FCHECK valid).
+        let mut bad_window = zl.clone();
+        bad_window[0] = 0x88;
+        bad_window[1] = 0x3b;
+        let err = unzlib_with_dictionary(&bad_window, 1024, Some(DICT)).unwrap_err();
+        assert!(err.contains("CINFO"), "{err}");
+        // Corrupt Adler-32 trailer still refuses with a dictionary.
+        let mut bad_trailer = zl;
+        let last = bad_trailer.len() - 1;
+        bad_trailer[last] ^= 0xff;
+        assert!(unzlib_with_dictionary(&bad_trailer, 1 << 20, Some(DICT)).is_err());
     }
 }
