@@ -1004,6 +1004,18 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.kind,
         &pal,
     );
+    app.hits.push_semantic(
+        Rect::new(
+            16.0,
+            h - chrome::status_h(),
+            (w - 32.0).max(80.0),
+            chrome::status_h(),
+        ),
+        "status",
+        HitMeta::button(format!("Status: {}", app.status))
+            .role(ui::Role::StatusBar)
+            .disabled(true),
+    );
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, then paint the focus ring on top.
     app.a11y.sync_hits(&app.hits);
@@ -1140,15 +1152,19 @@ fn draw_display(
     let _ = cx;
     // The display itself is the expression text field for AT
     // (registered before Copy so Copy stays topmost).
+    let mut expression_name = format!(
+        "Expression {}, result {}, angle mode {}",
+        app.calc.pretty_expression(),
+        app.calc.display(),
+        app.calc.angle.label()
+    );
+    if let Some(m) = app.calc.memory() {
+        expression_name.push_str(&format!(", memory {}", format_number(m)));
+    }
     app.hits.push_semantic(
         r,
         "expression",
-        HitMeta::button(format!(
-            "Expression {}, result {}",
-            app.calc.pretty_expression(),
-            app.calc.display()
-        ))
-        .role(ui::Role::TextField),
+        HitMeta::button(expression_name).role(ui::Role::TextField),
     );
     let copy_r = Rect::new(x + 14.0, y + 72.0, 76.0, 26.0);
     chrome::button(
@@ -1391,7 +1407,7 @@ fn draw_keypad_tab(
                     .checked(app.calc.angle.label() == "RAD");
             }
             if id == "eq" {
-                meta = meta.shortcut("Enter");
+                meta = meta.access_key('e').shortcut("Enter");
             }
             app.hits.push_semantic(r, format!("key:{id}"), meta);
         }
@@ -3625,5 +3641,31 @@ mod gui_wiring_tests {
         app.calc.set_expression("5");
         app.activate("key:mr");
         assert_eq!(app.calc.expression(), "5");
+    }
+
+    #[test]
+    fn alt_e_status_bar_and_expression_facts_registered() {
+        // Branch-unique wins kept when merging onto main's
+        // Calculator a11y: Alt+E evaluates, the status bar is
+        // a labelled node, and the expression field name
+        // carries angle mode (and memory when set).
+        let app = drawn_app(0);
+        let entries: Vec<_> = app.hits.entries().collect();
+        let eq = entries
+            .iter()
+            .find(|(_, id, _)| *id == "key:eq")
+            .expect("equals key registered");
+        assert_eq!(eq.2.access_key, Some('e'));
+        assert!(
+            entries
+                .iter()
+                .any(|(_, id, meta)| *id == "status" && meta.label.starts_with("Status: ")),
+            "status bar labelled"
+        );
+        let expr = entries
+            .iter()
+            .find(|(_, id, _)| *id == "expression")
+            .expect("expression field registered");
+        assert!(expr.2.label.contains("angle mode"), "{}", expr.2.label);
     }
 }
