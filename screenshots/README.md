@@ -865,6 +865,15 @@ Crabby Clipboard history. Suite polish round 2: `clipboard-light/dark/glass.png`
 ### clipboard-a11y-focus-light.png
 <img src="apps/clipboard/clipboard-a11y-focus-light.png" width="720" alt="clipboard-a11y-focus-light.png">
 
+### clipboard-color-detail-dark.png
+<img src="apps/clipboard/clipboard-color-detail-dark.png" width="720" alt="clipboard-color-detail-dark.png">
+
+### clipboard-color-detail-glass.png
+<img src="apps/clipboard/clipboard-color-detail-glass.png" width="720" alt="clipboard-color-detail-glass.png">
+
+### clipboard-color-detail-light.png
+<img src="apps/clipboard/clipboard-color-detail-light.png" width="720" alt="clipboard-color-detail-light.png">
+
 ### clipboard-dark.png
 <img src="apps/clipboard/clipboard-dark.png" width="720" alt="clipboard-dark.png">
 
@@ -900,6 +909,23 @@ Crabby Clipboard history. Suite polish round 2: `clipboard-light/dark/glass.png`
 
 ### clipboard-revealed-light.png
 <img src="apps/clipboard/clipboard-revealed-light.png" width="720" alt="clipboard-revealed-light.png">
+### clipboard-manual-entry-dark.png
+<img src="apps/clipboard/clipboard-manual-entry-dark.png" width="720" alt="clipboard-manual-entry-dark.png">
+
+### clipboard-manual-entry-glass.png
+<img src="apps/clipboard/clipboard-manual-entry-glass.png" width="720" alt="clipboard-manual-entry-glass.png">
+
+### clipboard-manual-entry-light.png
+<img src="apps/clipboard/clipboard-manual-entry-light.png" width="720" alt="clipboard-manual-entry-light.png">
+
+### clipboard-no-matches-dark.png
+<img src="apps/clipboard/clipboard-no-matches-dark.png" width="720" alt="clipboard-no-matches-dark.png">
+
+### clipboard-no-matches-glass.png
+<img src="apps/clipboard/clipboard-no-matches-glass.png" width="720" alt="clipboard-no-matches-glass.png">
+
+### clipboard-no-matches-light.png
+<img src="apps/clipboard/clipboard-no-matches-light.png" width="720" alt="clipboard-no-matches-light.png">
 
 ### clipboard-search-dark.png
 <img src="apps/clipboard/clipboard-search-dark.png" width="720" alt="clipboard-search-dark.png">

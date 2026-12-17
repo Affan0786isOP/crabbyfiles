@@ -620,6 +620,17 @@ version (currently 0.2.0, pre-release; packaging prep on
   (Archive 28 to 37, gallery 1090 to 1099), visually
   inspected. No new dependencies.
 
+### Added (Clipboard screenshot states, issue #11)
+- **Clipboard**: `clipboard-{no-matches,manual-entry,
+  color-detail}-{light,dark,glass}.png` (honest empty search,
+  typed manual entry ready to add, colour swatch + RGB detail),
+  deliberately distinct from the pinned/watch/revealed set.
+  Render-state selection refactored into tested
+  `apply_render_state`; the empty list now says "No entries
+  match the current search or filter" instead of the
+  empty-history copy when a search/filter is active.
+  Clipboard 24 to 33 shots, gallery 1090 to 1099.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired

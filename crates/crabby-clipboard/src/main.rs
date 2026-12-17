@@ -1311,12 +1311,14 @@ fn draw_list(
     if visible.is_empty() {
         let panel = Rect::new(x, y, w, h);
         chrome::card(p, panel, pal, glass);
-        let lines = text.wrap(
-            "Nothing here yet. Copy something, then Capture now — or turn on Watch and copy while this window is open.",
-            14.0,
-            w - 40.0,
-            5,
-        );
+        // An empty result from a search/filter is not an
+        // empty history; say which one it is.
+        let message = if !app.query.trim().is_empty() || app.filter != Filter::All {
+            "No entries match the current search or filter. Clear the search or choose All to see the full history."
+        } else {
+            "Nothing here yet. Copy something, then Capture now \u{2014} or turn on Watch and copy while this window is open."
+        };
+        let lines = text.wrap(message, 14.0, w - 40.0, 5);
         for (i, line) in lines.iter().enumerate() {
             text.draw(
                 p,
@@ -2149,7 +2151,78 @@ most-copied entries and retention. Env
 CRABBY_CLIPBOARD_RENDER_STATE=insights|transform-preview|
 search|sensitive|pinned|watch|revealed|a11y-focus renders
 those states.
+made while the app is closed are not recorded. Ctrl+F
+search, Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
+The detail pane previews the selected transform before
+Apply; Insights shows kind breakdown, most-copied entries
+and retention. Env CRABBY_CLIPBOARD_RENDER_STATE=insights|
+transform-preview|search|sensitive|no-matches|
+manual-entry|color-detail renders those states.
 ";
+
+/// Headless screenshot states (issue #11). Each drives the
+/// same fields the window controls set; unknown/absent names
+/// leave the demo state untouched.
+fn apply_render_state(app: &mut App, state: Option<&str>) {
+    match state {
+        Some("insights") => {
+            app.insights = true;
+            app.status = "History insights: kinds, most copied and retention.".into();
+        }
+        Some("transform-preview") => {
+            // Meeting note + slugify shows a real preview.
+            if let Some(e) = app
+                .history
+                .entries
+                .iter()
+                .find(|e| e.text.starts_with("Meeting"))
+            {
+                app.selected = Some(e.id);
+            }
+            app.transform_index = Transform::ALL
+                .iter()
+                .position(|t| *t == Transform::Slugify)
+                .unwrap_or(0);
+            app.status = "Transform preview: Apply adds a new entry, original kept.".into();
+        }
+        Some("search") => {
+            app.query = "kind:url #pin".into();
+            app.focus = Focus::Search;
+            app.selected = app.visible().first().map(|e| e.id);
+            app.status = "Ranked search: kind:, #pin, \"phrase\" and -exclude terms.".into();
+        }
+        Some("sensitive") => {
+            if let Some(e) = app.history.entries.iter().find(|e| e.sensitive) {
+                app.selected = Some(e.id);
+            }
+            app.revealed = None;
+            app.status = "Sensitive entry masked, never stored, transform refused.".into();
+        }
+        Some("no-matches") => {
+            app.query = "atlantis".into();
+            app.focus = Focus::Search;
+            app.selected = None;
+            app.status = "No entries match that search.".into();
+        }
+        Some("manual-entry") => {
+            app.manual_text = "Release checklist v2".into();
+            app.focus = Focus::Manual;
+            app.status = "Manual entry ready: Add to history stores it as a Manual entry.".into();
+        }
+        Some("color-detail") => {
+            if let Some(e) = app
+                .history
+                .entries
+                .iter()
+                .find(|e| e.kind == EntryKind::Color)
+            {
+                app.selected = Some(e.id);
+            }
+            app.status = "Colour entry detail: swatch and RGB facts.".into();
+        }
+        _ => {}
+    }
+}
 
 fn main() {
     platform::enable_dpi_awareness();
@@ -2244,6 +2317,12 @@ fn main() {
             }
             _ => {}
         }
+        apply_render_state(
+            &mut app,
+            std::env::var("CRABBY_CLIPBOARD_RENDER_STATE")
+                .ok()
+                .as_deref(),
+        );
     }
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
@@ -2718,5 +2797,39 @@ mod gui_wiring_tests {
                 "insights={insights}: {issues:?}"
             );
         }
+    #[test]
+    fn render_states_drive_real_fields_and_unknown_is_inert() {
+        let mut app = App::new(ThemeKind::Light, true, None);
+        apply_render_state(&mut app, Some("no-matches"));
+        assert_eq!(app.query, "atlantis");
+        assert!(app.focus == Focus::Search);
+        assert!(app.visible().is_empty());
+        assert_eq!(app.selected, None);
+
+        let mut app = App::new(ThemeKind::Light, true, None);
+        apply_render_state(&mut app, Some("manual-entry"));
+        assert_eq!(app.manual_text, "Release checklist v2");
+        assert!(app.focus == Focus::Manual);
+        // The typed text really adds through the window path.
+        let before = app.history.entries.len();
+        app.activate("manual-add");
+        assert_eq!(app.history.entries.len(), before + 1);
+        assert!(app.manual_text.is_empty());
+
+        let mut app = App::new(ThemeKind::Light, true, None);
+        apply_render_state(&mut app, Some("color-detail"));
+        let selected = app
+            .selected
+            .and_then(|id| app.history.get(id))
+            .expect("colour entry selected");
+        assert_eq!(selected.kind, EntryKind::Color);
+        assert!(selected.detail_facts().iter().any(|(k, _)| *k == "RGB"));
+
+        let mut app = App::new(ThemeKind::Light, true, None);
+        let status = app.status.clone();
+        apply_render_state(&mut app, Some("bogus"));
+        apply_render_state(&mut app, None);
+        assert_eq!(app.status, status);
+        assert!(app.query.is_empty());
     }
 }
