@@ -9,7 +9,9 @@
 //!
 //! //! - [`edit`]: non-destructive edit stack (crop/rotate/straighten/
 //!   adjustments/vignette) with labeled undo/redo, histogram,
-//!   auto-enhance, text sidecar, PNG/PPM/BMP export.
+//!   auto-enhance, text sidecar, PNG/JPEG/PPM/BMP export.
+//! - [`jpeg_encode`]: own baseline JPEG encoder (ITU T.81/JFIF,
+//!   4:2:0 or 4:4:4, quality 1..=100, alpha flattened on white).
 //! - [`filters`]: convolution filters (blur/sharpen/edge/median/
 //!   pixelate/posterize), resampling (nearest/bilinear/bicubic/area),
 //!   and the composed edit->filter->resize->encode export pipeline.
@@ -25,6 +27,7 @@ pub mod edit;
 pub mod exif;
 pub mod filters;
 pub mod gallery;
+pub mod jpeg_encode;
 pub mod library;
 pub mod view;
 
@@ -41,9 +44,13 @@ pub use exif::{
     parse_orientation,
 };
 pub use filters::{
-    apply_filter, convolve3, fit_dims, gaussian_blur, render_export, resize_image, Filter, Resample,
+    apply_filter, convolve3, fit_dims, gaussian_blur, render_export, render_export_with_quality,
+    resize_image, Filter, Resample,
 };
 pub use gallery::{is_image_path, scan_gallery, Gallery};
+pub use jpeg_encode::{
+    encode_jpeg, encode_jpeg_with_options, JpegOptions, JpegSubsampling, DEFAULT_JPEG_QUALITY,
+};
 pub use library::{Album, AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
 

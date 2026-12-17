@@ -30,8 +30,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crabby_image_viewer::edit::{
     auto_enhance, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat, Histogram,
 };
-use crabby_image_viewer::filters::{apply_filter, render_export, Filter, Resample};
+use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Filter, Resample};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
+use crabby_image_viewer::DEFAULT_JPEG_QUALITY;
 use crabby_image_viewer::{
     apply_orientation, blit_fit, blit_transformed, fit_scale, format_name, human_bytes,
     parse_exif_fields, parse_orientation, scan_gallery, synthetic_photo, Rotation, ViewTransform,
@@ -185,6 +186,8 @@ struct App {
     /// export share it via `filters::render_export`).
     filter: Filter,
     export_format: ExportFormat,
+    /// JPEG export quality 1..=100 (used when format is JPG).
+    export_jpeg_quality: u8,
     /// Long-edge cap for export; 0 = full size.
     export_max_dim: u32,
     resample: Resample,
@@ -248,6 +251,7 @@ impl App {
             history: EditHistory::default(),
             filter: Filter::None,
             export_format: ExportFormat::Png,
+            export_jpeg_quality: DEFAULT_JPEG_QUALITY,
             export_max_dim: 0,
             resample: Resample::Bicubic,
             edit_focus: 0,
@@ -921,21 +925,23 @@ impl App {
     /// Export through the real pipeline (edit stack -> filter ->
     /// resize-to-fit -> encode) next to the original (demo:
     /// current directory) and persist the sidecar. Formats are
-    /// PNG (shared suite-ui encoder) / PPM / BMP; there is no
-    /// JPEG encoder and the panel says so instead of faking one.
+    /// PNG (shared suite-ui encoder) / JPEG (own baseline
+    /// encoder at `export_jpeg_quality`, alpha flattened onto
+    /// white) / PPM / BMP.
     fn export_edited(&mut self) {
         let Some(src) = self.image.clone() else {
             self.status = "Nothing to export".into();
             return;
         };
         let stack = self.history.current();
-        let (bytes, out_w, out_h) = render_export(
+        let (bytes, out_w, out_h) = render_export_with_quality(
             &stack,
             &src,
             self.filter,
             self.export_max_dim,
             self.resample,
             self.export_format,
+            self.export_jpeg_quality,
         );
         let item = self.current().cloned();
         let out_path = match item.as_ref().and_then(|i| i.path.clone()) {
@@ -957,8 +963,13 @@ impl App {
                     let sidecar = format!("{}.crabbyedit", path.display());
                     let _ = std::fs::write(&sidecar, stack.to_sidecar());
                 }
+                let quality_note = if self.export_format == ExportFormat::Jpeg {
+                    format!(" q{}", self.export_jpeg_quality)
+                } else {
+                    String::new()
+                };
                 self.status = format!(
-                    "Exported {out_w}x{out_h} {} (filter: {}) to {}",
+                    "Exported {out_w}x{out_h} {}{quality_note} (filter: {}) to {}",
                     self.export_format.extension().to_uppercase(),
                     self.filter.label(),
                     out_path.display()
@@ -1976,6 +1987,7 @@ enum EditBtn {
     Aspect(usize),
     Filter(usize),
     Format,
+    JpegQuality,
     MaxDim,
     ResampleKind,
 }
@@ -2047,26 +2059,36 @@ fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> 
             label.to_string(),
         ));
     }
-    // Export options: format / size cap / resampler (cycle).
+    // Export options: format / JPEG quality / size cap /
+    // resampler (all cycle on click). Short labels so four chips
+    // fit the panel width without truncation.
     let size_label = if app.export_max_dim == 0 {
-        "Full size".to_string()
+        "Full".to_string()
     } else {
-        format!("Max {}px", app.export_max_dim)
+        format!("{}px", app.export_max_dim)
+    };
+    let resample_label = match app.resample {
+        Resample::AreaAverage => "Area",
+        other => other.label(),
     };
     let options = [
         (
             EditBtn::Format,
             app.export_format.extension().to_uppercase(),
         ),
+        (
+            EditBtn::JpegQuality,
+            format!("Q{}", app.export_jpeg_quality),
+        ),
         (EditBtn::MaxDim, size_label),
-        (EditBtn::ResampleKind, app.resample.label().to_string()),
+        (EditBtn::ResampleKind, resample_label.to_string()),
     ];
     for (i, (btn, label)) in options.into_iter().enumerate() {
         out.push((
             Rect::new(
-                x + i as f32 * (inner / 3.0),
+                x + i as f32 * (inner / 4.0),
                 y + 228.0,
-                inner / 3.0 - 6.0,
+                inner / 4.0 - 6.0,
                 30.0,
             ),
             btn,
@@ -2076,10 +2098,14 @@ fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> 
     out.push((
         Rect::new(x, y + 264.0, inner, 36.0),
         EditBtn::Export,
-        format!(
-            "Export edited copy ({})",
-            app.export_format.extension().to_uppercase()
-        ),
+        if app.export_format == ExportFormat::Jpeg {
+            format!("Export edited copy (JPG Q{})", app.export_jpeg_quality)
+        } else {
+            format!(
+                "Export edited copy ({})",
+                app.export_format.extension().to_uppercase()
+            )
+        },
     ));
     out
 }
@@ -2883,9 +2909,30 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             }
             EditBtn::Format => {
                 app.export_format = app.export_format.next();
+                app.status = if app.export_format == ExportFormat::Jpeg {
+                    format!(
+                        "Export format JPG quality {} (PNG/JPG/PPM/BMP; alpha flattened on white)",
+                        app.export_jpeg_quality
+                    )
+                } else {
+                    format!(
+                        "Export format {} (PNG/JPG/PPM/BMP)",
+                        app.export_format.extension().to_uppercase()
+                    )
+                };
+            }
+            EditBtn::JpegQuality => {
+                app.export_jpeg_quality = match app.export_jpeg_quality {
+                    60 => 75,
+                    75 => 85,
+                    85 => 90,
+                    90 => 95,
+                    95 => 100,
+                    _ => 60,
+                };
                 app.status = format!(
-                    "Export format {} (PNG/PPM/BMP; no JPEG encoder)",
-                    app.export_format.extension().to_uppercase()
+                    "JPEG quality {} (applies when export format is JPG)",
+                    app.export_jpeg_quality
                 );
             }
             EditBtn::MaxDim => {
@@ -3204,9 +3251,12 @@ fn main() {
                 amount: 1.2,
                 sigma: 1.0,
             };
-            app.export_format = ExportFormat::Png;
+            app.export_format = ExportFormat::Jpeg;
+            app.export_jpeg_quality = DEFAULT_JPEG_QUALITY;
             app.export_max_dim = 2048;
-            app.status = "Non-destructive edit + Sharpen filter · original untouched".into();
+            app.status =
+                "Non-destructive edit + Sharpen filter · export JPG Q90 · original untouched"
+                    .into();
         }
         "exif" | "info" => app.info = true,
         "zoom" => {
@@ -3504,8 +3554,13 @@ mod gui_wiring_tests {
         edit_panel_click(&mut app, rect.center(), 1280.0, 800.0);
         assert_eq!(app.filter, Filter::Invert);
         assert!(app.edited_preview().is_some());
-        // Format / size / resample cycle honestly.
-        for btn in [EditBtn::Format, EditBtn::MaxDim, EditBtn::ResampleKind] {
+        // Format / JPEG quality / size / resample cycle honestly.
+        for btn in [
+            EditBtn::Format,
+            EditBtn::JpegQuality,
+            EditBtn::MaxDim,
+            EditBtn::ResampleKind,
+        ] {
             let layout = edit_layout(1280.0, 800.0);
             let (rect, _, _) = edit_buttons(&app, &layout)
                 .into_iter()
@@ -3513,7 +3568,8 @@ mod gui_wiring_tests {
                 .unwrap();
             edit_panel_click(&mut app, rect.center(), 1280.0, 800.0);
         }
-        assert_eq!(app.export_format, ExportFormat::Ppm);
+        assert_eq!(app.export_format, ExportFormat::Jpeg);
+        assert_eq!(app.export_jpeg_quality, 95); // 90 -> 95
         assert_eq!(app.export_max_dim, 2048);
         // Keyboard: Tab focus + arrow nudge changes a slider.
         let before = app.history.current().adj.exposure_ev;

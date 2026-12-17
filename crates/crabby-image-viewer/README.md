@@ -19,10 +19,17 @@ applied to the displayed image and thumbnails — portrait phone
 photos show upright; the file itself is never rewritten. Edits
 persist in a `<photo>.crabbyedit` text sidecar and export writes
 a new copy — PNG by default (shared crabby-suite-ui encoder),
-PPM or BMP selectable, with filter/resize options — the original
-is never modified (JPEG encode is not claimed). The library
-half is window-free and unit-tested (`gallery`, `view`, `exif`,
-`edit`, `filters`, `library` modules).
+JPEG, PPM or BMP selectable, with filter/resize options — the
+original is never modified. JPEG export is an own baseline
+encoder (`src/jpeg_encode.rs`, ITU T.81/JFIF, pure Rust, no new
+deps): standard Annex K quant/Huffman tables, quality 1–100
+(90 default; the Edit panel's Q chip cycles 60/75/85/90/95/100),
+4:2:0 chroma subsampling by default (4:4:4 and restart markers
+available in the library API), alpha flattened onto white since
+JPEG has no alpha channel. Progressive/arithmetic/CMYK JPEG
+encode is not claimed. The library half is window-free and
+unit-tested (`gallery`, `view`, `exif`, `edit`, `filters`,
+`library`, `jpeg_encode` modules).
 
 ```sh
 cargo run -p crabby-image-viewer -- [photo-or-folder ...]
