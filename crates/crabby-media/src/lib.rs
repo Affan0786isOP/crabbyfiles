@@ -119,6 +119,7 @@ pub mod decoder;
 pub mod demo;
 pub mod flac;
 pub mod h264;
+pub mod h264_recon;
 pub mod library;
 pub mod matroska;
 pub mod mp3;
@@ -192,6 +193,11 @@ pub use h264::{
     AvccConfig, CabacMacroblockInfo, CabacSlice, CavlcBlock, CavlcISlice, CavlcSlice, InterMbKind,
     IntraMbKind, MacroblockInfo, MacroblockKind, MbPartition, NalHeader, NalType, Pps, SliceHeader,
     SliceType, Sps, VuiParams,
+};
+pub use h264_recon::{
+    chroma_qp, predict_intra_16x16, predict_intra_4x4, predict_intra_8x8, predict_intra_chroma,
+    reconstruct_cabac_i_picture, reconstruct_cavlc_i_picture, residual_4x4, residual_8x8,
+    IntraNeighbours, ReconFrame, ReconMb,
 };
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use matroska::{
