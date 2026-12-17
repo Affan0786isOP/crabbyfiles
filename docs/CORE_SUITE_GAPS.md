@@ -1549,10 +1549,27 @@ nothing here claims real-Windows/Mac proof.
    mb_type/QP cross-checks; CAVLC VLC tables are the
    normative H.264 Tables 9-4/9-5/9-7..9-10 transcribed
    from the specification, same provenance question as AAC
-   Huffman/SILK tables. Still missing: CABAC and
-   P/B/SP/SI macroblock layers, prediction, inverse
-   transform/quantisation, motion compensation, loop
-   filter — no picture is reconstructed, H.264 stays
+   Huffman/SILK tables. Stage 3 (worker branch
+   agent/h264-p-slice-cavlc): the CAVLC macroblock layer
+   for P slices — mb_skip_run, P_L0_16x16/16x8/8x16,
+   P_8x8/P_8x8ref0 with sub_mb_type, ref_idx_l0 te(v),
+   mvd_l0 per partition/sub-partition, intra-in-P
+   macroblocks, inter CBP mapping, QP tracking with
+   skipped macroblocks carrying the previous QP, residual
+   levels via the I-slice machinery, exact RBSP
+   consumption — verified on the Baseline fixture's three
+   P slices (QP/mb_type grids cross-checked against
+   FFmpeg -debug qp / -debug mb_type separately and
+   trace_headers ref counts) and a pinned Main-profile
+   CAVLC fixture (libx264 -coder 0, partitions=all,
+   ref=3; 1/3/4/4 active references, all sub_mb_types,
+   P_8x8 and P_8x8ref0, intra-in-P). Still missing: CABAC
+   and B/SP/SI macroblock layers, 8x8-transform CAVLC
+   streams (PPS transform_8x8_mode_flag = 1 refuses by
+   name), prediction, inverse transform/quantisation,
+   motion compensation (mvd_l0 is reported as signalled,
+   not resolved against predictors), loop filter — no
+   picture is reconstructed, H.264 stays
    indexed-only), WASAPI/CoreAudio output backends.
    (AAC-LC mono/stereo ADTS playback landed round 6 —
    TNS/PNS/intensity applied and wired, on the ADTS index,
