@@ -175,10 +175,16 @@ cargo run -p crabby-text-editor -- [FILE...]
   written atomically, dangling symlinks and read-only files
   refused) so a crash or write failure leaves the
   previous file intact. Save-as onto an existing file that is
-  not the tab's own path needs a second Enter to confirm the
-  overwrite (dangling symlinks count as existing). Save-all
-  saves every dirty pathed tab and names failures and untitled
-  tabs instead of inventing filenames.
+  not the tab's own path — or onto a file open in another tab —
+  needs a second Enter to confirm the overwrite (dangling
+  symlinks count as existing); the confirmation is bound to
+  the tab and normalized target and is cleared by Esc, path
+  edits, tab switches and reopening the card, so a stale
+  arming cannot confirm a later save-as. Save-all saves every
+  dirty pathed tab and names failures and untitled tabs
+  instead of inventing filenames; two dirty buffers on one
+  path are refused as a set (left dirty, conflict named)
+  rather than last-writer-wins clobbering each other.
 
 - **External changes**: files changed on disk by another program
   are detected (mtime+size, checked every 2s); clean tabs reload

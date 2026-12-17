@@ -57,7 +57,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
@@ -442,9 +442,13 @@ struct App {
     status: String,
     font_size: f32,
     pending_close: Option<usize>,
-    /// Save-as target that already exists: first Enter arms
-    /// this, second Enter on the same path overwrites.
-    pending_overwrite: Option<PathBuf>,
+    /// Save-as overwrite confirmation: first Enter arms
+    /// `(tab, normalized target)`, second Enter overwrites
+    /// only if tab and target still match exactly. Cleared on
+    /// Esc, on entering a path card, on editing the path text
+    /// and on tab switches, so a stale arming can never
+    /// confirm a later, unrelated save-as.
+    pending_overwrite: Option<(usize, PathBuf)>,
     pending_quit: bool,
     dragging: bool,
     outline_open: bool,
@@ -1075,6 +1079,7 @@ impl App {
                 }
             }
             None => {
+                self.pending_overwrite = None;
                 self.path_mode = Some(PathMode::SaveAs);
                 self.path_text = String::new();
                 self.focus = Focus::Path;
@@ -1090,6 +1095,34 @@ impl App {
         let mut saved = 0usize;
         let mut untitled = 0usize;
         let mut failed: Vec<String> = Vec::new();
+        // Two dirty buffers on one path (reachable via save-as
+        // onto another tab's file or session restore) must not
+        // last-writer-wins clobber each other while both report
+        // clean: refuse the whole conflicting set, leave them
+        // dirty, and name the conflict.
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut conflicts: Vec<PathBuf> = Vec::new();
+        for tab in &self.editor.tabs {
+            if !tab.dirty {
+                continue;
+            }
+            if let Some(path) = &tab.path {
+                let norm = normalize_path(path);
+                if seen.contains(&norm) {
+                    if !conflicts.contains(&norm) {
+                        conflicts.push(norm);
+                    }
+                } else {
+                    seen.push(norm);
+                }
+            }
+        }
+        for norm in &conflicts {
+            failed.push(format!(
+                "{} is open in multiple dirty tabs; not saved",
+                norm.display()
+            ));
+        }
         for idx in 0..self.editor.tabs.len() {
             if !self.editor.tabs[idx].dirty {
                 continue;
@@ -1098,6 +1131,9 @@ impl App {
                 untitled += 1;
                 continue;
             };
+            if conflicts.contains(&normalize_path(&path)) {
+                continue;
+            }
             let (bytes, _lossy) = self.editor.tabs[idx].to_bytes();
             match crabby_text_editor::save::write_atomic(&path, &bytes) {
                 Ok(()) => {
@@ -1129,11 +1165,14 @@ impl App {
         let mode = self.path_mode.take();
         self.focus = Focus::Editor;
         if raw.is_empty() {
+            self.pending_overwrite = None;
             return;
         }
         let path = expand_home(&raw);
         match mode {
-            Some(PathMode::Open) => match self.editor.open_path(path.clone()) {
+            Some(PathMode::Open) => {
+                self.pending_overwrite = None;
+                match self.editor.open_path(path.clone()) {
                 Ok(_) => {
                     self.stamp_file(&path);
                     self.note_recent(path);
@@ -1149,26 +1188,49 @@ impl App {
                     };
                     self.apply_remembered_folds();
                 }
-                Err(e) => self.status = e,
-            },
+                    Err(e) => self.status = e,
+                }
+            }
             Some(PathMode::SaveAs) => {
                 // Never silently clobber an existing file that
                 // is not this tab's own path (dangling symlinks
-                // count as existing): first Enter arms the
-                // confirmation and keeps the card open, second
-                // Enter on the same path overwrites atomically.
-                let own = self.editor.doc().path.as_deref() == Some(path.as_path());
-                if !own
-                    && std::fs::symlink_metadata(&path).is_ok()
-                    && self.pending_overwrite.as_deref() != Some(path.as_path())
-                {
-                    self.pending_overwrite = Some(path.clone());
+                // count as existing), nor a file open in another
+                // tab (that would strand two buffers on one
+                // path): first Enter arms the confirmation for
+                // this tab + normalized target and keeps the
+                // card open; second Enter overwrites atomically
+                // only if both still match.
+                let norm = normalize_path(&path);
+                let own = self
+                    .editor
+                    .doc()
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| normalize_path(p) == norm);
+                let other_open = self.editor.tabs.iter().enumerate().any(|(i, t)| {
+                    i != self.editor.active
+                        && t.path
+                            .as_ref()
+                            .is_some_and(|p| normalize_path(p) == norm)
+                });
+                let exists = std::fs::symlink_metadata(&path).is_ok();
+                let armed = self.pending_overwrite.as_ref()
+                    == Some(&(self.editor.active, norm.clone()));
+                if (other_open || (exists && !own)) && !armed {
+                    self.pending_overwrite = Some((self.editor.active, norm));
                     self.path_mode = Some(PathMode::SaveAs);
                     self.focus = Focus::Path;
-                    self.status = format!(
-                        "{} already exists \u{2014} Enter again to overwrite, Esc to cancel",
-                        path.display()
-                    );
+                    self.status = if other_open {
+                        format!(
+                            "{} is open in another tab \u{2014} Enter again to overwrite it, Esc to cancel",
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "{} already exists \u{2014} Enter again to overwrite, Esc to cancel",
+                            path.display()
+                        )
+                    };
                     return;
                 }
                 self.pending_overwrite = None;
@@ -1246,6 +1308,7 @@ impl App {
                     self.editor.active = i;
                     self.focus = Focus::Editor;
                     self.pending_close = None;
+                    self.pending_overwrite = None;
                 }
             }
             return;
@@ -1436,6 +1499,7 @@ impl App {
                     }
                     "path-field" => {
                         self.path_text = text;
+                        self.pending_overwrite = None;
                         self.focus = Focus::Path;
                     }
                     "goto-field" => {
@@ -1605,6 +1669,7 @@ impl App {
                 self.status = "New tab".into();
             }
             Action::Open => {
+                self.pending_overwrite = None;
                 self.path_mode = Some(PathMode::Open);
                 self.path_text = String::new();
                 self.focus = Focus::Path;
@@ -2682,6 +2747,36 @@ fn expand_home(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(raw)
+}
+
+/// Identity of a path for overwrite/save-all comparisons:
+/// canonical when it exists, else lexical absolutization
+/// (`.`/`..` resolved without touching the filesystem, so a
+/// dangling symlink still gets a stable identity). Raw
+/// `PathBuf` equality let `./x` vs `x` bypass or re-arm the
+/// overwrite confirmation inconsistently.
+fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- layout
@@ -4834,7 +4929,7 @@ fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<u
 
 fn demo_app(kind: ThemeKind) -> App {
     let mut app = App::new(kind);
-    let rust = "// Crabby Text Editor — own engine, no webview.\nuse std::path::PathBuf;\n\n/// A tabbed editor with syntax highlighting\n/// and find/replace, in pure Rust.\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n\npub enum Mode {\n    Edit,\n    Preview,\n}\n\nconst MAX_TABS: usize = 24;\n\nfn main() {\n    let mut editor = CrabbyEditor::new();\n    editor.open(\"notes.md\".into()).expect(\"open\");\n    assert_eq!(editor.find(\"crabby\"), 3);\n}\n";
+    let rust = "// Crabby Text Editor — own engine, no webview.\nuse std::path::{Path, PathBuf};\n\n/// A tabbed editor with syntax highlighting\n/// and find/replace, in pure Rust.\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n\npub enum Mode {\n    Edit,\n    Preview,\n}\n\nconst MAX_TABS: usize = 24;\n\nfn main() {\n    let mut editor = CrabbyEditor::new();\n    editor.open(\"notes.md\".into()).expect(\"open\");\n    assert_eq!(editor.find(\"crabby\"), 3);\n}\n";
     app.editor.tabs[0] =
         crabby_text_editor::Document::from_path(PathBuf::from("crabby_editor.rs"), rust.into());
     app.editor.tabs.push(crabby_text_editor::Document::from_path(
@@ -4992,7 +5087,7 @@ Outline + minimap: click to jump/scroll."
         // nested brace folds collapsed, one block left open.
         app.find_open = false;
         app.focus = Focus::Editor;
-        let sample = "// Crabby Text Editor \u{2014} folding depth\nuse std::path::PathBuf;\n\n// region setup\nconst MAX_TABS: usize = 24;\nconst THEMES: [&str; 3] = [\n    \"light\",\n    \"dark\",\n    \"glass\",\n];\n// endregion\n\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n\nfn main() {\n    let mut editor = CrabbyEditor::new();\n    editor.open(\"notes.md\".into()).expect(\"open\");\n}\n";
+        let sample = "// Crabby Text Editor \u{2014} folding depth\nuse std::path::{Path, PathBuf};\n\n// region setup\nconst MAX_TABS: usize = 24;\nconst THEMES: [&str; 3] = [\n    \"light\",\n    \"dark\",\n    \"glass\",\n];\n// endregion\n\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n\nfn main() {\n    let mut editor = CrabbyEditor::new();\n    editor.open(\"notes.md\".into()).expect(\"open\");\n}\n";
         app.editor.tabs[0] = crabby_text_editor::Document::from_path(
             PathBuf::from("crabby_editor.rs"),
             sample.into(),
@@ -5157,7 +5252,7 @@ Outline + minimap: click to jump/scroll."
         // (sample result, no server), caret kept in place.
         app.find_open = false;
         app.focus = Focus::Editor;
-        let sample = "// Crabby Text Editor \u{2014} LSP formatting\nuse std::path::PathBuf;\n\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n";
+        let sample = "// Crabby Text Editor \u{2014} LSP formatting\nuse std::path::{Path, PathBuf};\n\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n";
         app.editor.tabs[0] = crabby_text_editor::Document::from_path(
             PathBuf::from("crabby_editor.rs"),
             sample.into(),
@@ -5473,7 +5568,10 @@ Outline + minimap: click to jump/scroll."
                         }
                         Focus::Find => app.find_query.push_str(s.trim()),
                         Focus::Replace => app.replace_text.push_str(s.trim()),
-                        Focus::Path => app.path_text.push_str(s.trim()),
+                        Focus::Path => {
+                            app.path_text.push_str(s.trim());
+                            app.pending_overwrite = None;
+                        }
                         Focus::Goto => app.goto_text.push_str(s.trim()),
                         Focus::Rename => app.rename_text.push_str(s.trim()),
                         Focus::Palette => {
@@ -5517,7 +5615,10 @@ Outline + minimap: click to jump/scroll."
                             app.do_find(true);
                         }
                         Focus::Replace => app.replace_text.push_str(&clean),
-                        Focus::Path => app.path_text.push_str(&clean),
+                        Focus::Path => {
+                            app.path_text.push_str(&clean);
+                            app.pending_overwrite = None;
+                        }
                         Focus::Goto => app.goto_text.push_str(&clean),
                         Focus::Rename => app.rename_text.push_str(&clean),
                         Focus::Palette => {
@@ -5606,6 +5707,7 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
                 app.editor.active = i;
                 app.focus = Focus::Editor;
                 app.pending_close = None;
+                app.pending_overwrite = None;
             }
             return;
         }
@@ -6036,6 +6138,9 @@ fn handle_key(
         match key {
             Key::Backspace => {
                 field.pop();
+                if app.focus == Focus::Path {
+                    app.pending_overwrite = None;
+                }
                 if app.focus == Focus::Find {
                     app.do_find(true);
                 }
@@ -6059,6 +6164,7 @@ fn handle_key(
             Key::Escape => {
                 if app.focus == Focus::Path {
                     app.path_mode = None;
+                    app.pending_overwrite = None;
                 } else if app.focus == Focus::Goto {
                     app.goto_open = false;
                 } else if app.focus == Focus::Rename {
@@ -6090,6 +6196,7 @@ fn handle_key(
             Key::Char('o') if m.shift => app.run_action(Action::Outline),
             Key::Char('o') => app.run_action(Action::Open),
             Key::Char('s') if m.shift => {
+                app.pending_overwrite = None;
                 app.path_mode = Some(PathMode::SaveAs);
                 app.path_text = app
                     .editor
@@ -6767,5 +6874,116 @@ mod render_state_tests {
         assert!(err.contains("rename limit"), "{err}");
         assert_eq!(app.editor.tabs.len(), tabs_before);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("crabby-editor-gui-save-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn tab(path: Option<PathBuf>, text: &str) -> crabby_text_editor::Document {
+        let mut doc = match path {
+            Some(p) => crabby_text_editor::Document::from_path(p, text.into()),
+            None => {
+                let mut d = crabby_text_editor::Document::untitled(1);
+                d.text = text.into();
+                d
+            }
+        };
+        doc.dirty = true;
+        doc
+    }
+
+    fn save_as(app: &mut App, path: &Path) {
+        app.path_mode = Some(PathMode::SaveAs);
+        app.path_text = path.to_string_lossy().into_owned();
+        app.focus = Focus::Path;
+        app.submit_path();
+    }
+
+    #[test]
+    fn overwrite_arming_is_bound_to_tab_and_target() {
+        let d = dir("arming");
+        let target = d.join("exists.txt");
+        std::fs::write(&target, "old").unwrap();
+        let mut app = App::new(ThemeKind::Dark);
+        app.editor.tabs = vec![tab(None, "new\n"), tab(None, "other\n")];
+        app.editor.active = 0;
+        // First Enter arms, does not overwrite.
+        save_as(&mut app, &target);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert!(app.pending_overwrite.is_some());
+        assert!(matches!(app.path_mode, Some(PathMode::SaveAs)));
+        // Stale arming from another tab must not confirm:
+        // switching tabs (even bypassing the clear-on-switch)
+        // re-arms instead of overwriting.
+        app.editor.active = 1;
+        save_as(&mut app, &target);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert!(app.pending_overwrite.is_some());
+        // Second Enter from the armed tab overwrites, even
+        // spelled with a ./ component (same normalized target).
+        let dotted = d.join(".").join("exists.txt");
+        save_as(&mut app, &dotted);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "other\n");
+        assert!(app.pending_overwrite.is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_as_onto_other_tabs_path_needs_confirmation() {
+        let d = dir("other-tab");
+        let target = d.join("open.txt");
+        std::fs::write(&target, "old").unwrap();
+        let mut app = App::new(ThemeKind::Dark);
+        app.editor.tabs = vec![
+            tab(Some(target.clone()), "old"),
+            tab(None, "clobber\n"),
+        ];
+        app.editor.tabs[0].dirty = false;
+        app.editor.active = 1;
+        save_as(&mut app, &target);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert!(app.status.contains("another tab"), "{}", app.status);
+        save_as(&mut app, &target);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "clobber\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_all_refuses_duplicate_dirty_paths() {
+        let d = dir("save-all");
+        let shared = d.join("shared.txt");
+        let solo = d.join("solo.txt");
+        std::fs::write(&shared, "old").unwrap();
+        std::fs::write(&solo, "old").unwrap();
+        let mut app = App::new(ThemeKind::Dark);
+        app.editor.tabs = vec![
+            tab(Some(shared.clone()), "first\n"),
+            // Same file via a ./ spelling: still a conflict.
+            tab(Some(d.join(".").join("shared.txt")), "second\n"),
+            tab(Some(solo.clone()), "solo new\n"),
+        ];
+        app.editor.active = 0;
+        app.save_all();
+        // Conflicting set untouched and still dirty; solo saved.
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "old");
+        assert!(app.editor.tabs[0].dirty);
+        assert!(app.editor.tabs[1].dirty);
+        assert_eq!(std::fs::read_to_string(&solo).unwrap(), "solo new\n");
+        assert!(!app.editor.tabs[2].dirty);
+        assert!(
+            app.status.contains("multiple dirty tabs"),
+            "{}",
+            app.status
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
