@@ -14,7 +14,11 @@
 //! select it, drag to move, double-click to re-edit, Delete
 //! removes it; Enter is a new line, Esc cancels) with a
 //! font picker over the system family catalog (search, live
-//! preview in the chosen face, synthetic bold),
+//! preview in the chosen face, synthetic bold) and IME
+//! composition (platform preedit shown underlined at the
+//! entry caret with the converting clause highlighted, a
+//! candidate popup where the backend supplies one, commit
+//! inserts and cancel discards only the preedit),
 //! rectangular selection with copy/cut/paste/crop, spray,
 //! linear/radial gradient and shape tools. The Brush panel
 //! (toolbar / D) wires paint_ops brush dynamics (opacity,
@@ -23,7 +27,10 @@
 //! Save Project writes a layered `.crabbypaint` file that
 //! reopens with layers/masks/blend and editable text intact.
 //! Honest limits, labelled in the window: text bold is
-//! synthetic, there is no IME composition, colour-bitmap
+//! synthetic, IME composition sits at the entry caret in
+//! the single chosen face (no mid-text caret, no per-glyph
+//! fallback; the path/hex/font-search fields take committed
+//! text only), colour-bitmap
 //! fonts are omitted from the picker because they rasterize
 //! empty, brush/eraser paint beneath text objects and
 //! adjustments do not affect them (merge-down bakes text
@@ -48,12 +55,14 @@ use crabby_paint::paint_ops::{
 use crabby_paint::png::encode_png_rgba;
 use crabby_paint::project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
 use crabby_paint::text_tool::{
-    clamp_text_size, entry_from_object, make_text_object, make_text_object_ui_font, TextEntry,
-    TEXT_SIZE_MAX, TEXT_SIZE_MIN,
+    clamp_text_size, entry_from_object, make_text_object, make_text_object_ui_font, CandidateList,
+    CompositionState, TextEntry, TEXT_MAX_CHARS, TEXT_SIZE_MAX, TEXT_SIZE_MIN,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use platform::{
+    create_window, Candidates, Composition, Event, Key as PKey, MouseButton, WindowConfig,
+};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
@@ -250,6 +259,11 @@ struct App {
     text_bold: bool,
     text_entry: Option<TextEntry>,
     text_slider_rect: Option<Rect>,
+    /// Entry-box rect from the last frame, reported to the
+    /// platform as the IME text-input rect (candidate-window
+    /// placement; enables text-input-v3 / XIM focus while a
+    /// text entry is open). `None` outside an entry.
+    ime_anchor: Option<Rect>,
     /// Font picker: chosen family (`None` = suite UI font,
     /// the pre-picker default) and its loaded face, cached so
     /// preview/commit rasterize with exactly that face. The
@@ -338,6 +352,7 @@ impl App {
             text_bold: false,
             text_entry: None,
             text_slider_rect: None,
+            ime_anchor: None,
             text_family: None,
             text_font: None,
             font_catalog: None,
@@ -658,6 +673,10 @@ impl App {
         let Some(mut entry) = self.text_entry.clone() else {
             return false;
         };
+        // Clicking away / Ctrl+Enter mid-composition commits
+        // the committed text only; the unconverted preedit is
+        // discarded, never baked into the object.
+        let discarded_preedit = entry.cancel_composition();
         let editing = self.editing_text;
         if entry.is_blank() {
             self.text_entry = None;
@@ -737,6 +756,10 @@ impl App {
                 ),
             }
         };
+        if discarded_preedit {
+            self.status
+                .push_str(" Uncommitted IME preedit was discarded.");
+        }
         true
     }
 
@@ -755,6 +778,92 @@ impl App {
         } else {
             false
         }
+    }
+
+    /// Platform IME preedit event. Only the canvas text
+    /// entry composes; with no entry open (or the font
+    /// picker up) the composition is dropped, so a stale
+    /// preedit can never appear in a later entry. The
+    /// commit itself arrives separately as text input.
+    fn handle_preedit(&mut self, composition: Option<Composition>) {
+        if self.font_picker_open {
+            return;
+        }
+        let Some(entry) = &mut self.text_entry else {
+            return;
+        };
+        let was_composing = entry.is_composing();
+        let next = composition
+            .map(|c| CompositionState::new(&c.text, c.cursor, c.selection, TEXT_MAX_CHARS));
+        entry.set_composition(next);
+        if entry.is_composing() && !was_composing {
+            self.status =
+                "IME composing: preedit is underlined; commit inserts it, Esc cancels the composition only."
+                    .into();
+        }
+    }
+
+    /// Platform IME candidate list (Windows IMM supplies
+    /// one; other IMEs draw their own candidate window and
+    /// never send this). Rendered as a popup under the
+    /// entry box; selection is the IME's, not clickable.
+    fn handle_candidates(&mut self, candidates: Option<Candidates>) {
+        if self.font_picker_open {
+            return;
+        }
+        let Some(entry) = &mut self.text_entry else {
+            return;
+        };
+        entry.set_candidates(
+            candidates.map(|c| CandidateList::new(c.items, c.selected, c.page_start, c.page_size)),
+        );
+    }
+
+    /// Wayland `delete_surrounding_text` from the IME.
+    fn handle_delete_surrounding(&mut self, before: u32, after: u32) {
+        if let Some(entry) = &mut self.text_entry {
+            entry.delete_surrounding(before, after);
+        }
+    }
+
+    /// Committed text input (keyboard or IME commit),
+    /// routed to whichever field owns typing. An IME commit
+    /// into the text entry clears the preedit in the same
+    /// step, whatever order the backend sends the clear in.
+    fn handle_text_input(&mut self, s: &str) {
+        if self.font_picker_open {
+            // Typed text searches the family list.
+            let mut query = self.font_picker.query.clone();
+            for c in s.chars() {
+                if !c.is_control() && query.chars().count() < 48 {
+                    query.push(c);
+                }
+            }
+            if let Some(catalog) = &self.font_catalog {
+                let families = catalog.families().to_vec();
+                self.font_picker.set_query(&families, query);
+            }
+        } else if let Some(entry) = &mut self.text_entry {
+            entry.commit_text(s);
+        } else if self.focus_path {
+            for c in s.chars() {
+                if !c.is_control() && self.path.len() < 240 {
+                    self.path.push(c);
+                }
+            }
+        } else if self.focus_hex {
+            for c in s.chars() {
+                if (c.is_ascii_hexdigit() || c == '#') && self.hex_text.len() < 7 {
+                    self.hex_text.push(c);
+                }
+            }
+        }
+    }
+
+    /// True while the text entry has an IME composition in
+    /// progress (the IME owns Enter/Backspace then).
+    fn is_composing(&self) -> bool {
+        self.text_entry.as_ref().is_some_and(|e| e.is_composing())
     }
 
     /// Delete the selected text object (Delete key / panel
@@ -2398,12 +2507,26 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
         // In-progress text entry: dashed box, live preview in
         // the foreground colour, caret after the last line.
-        // Preview size tracks canvas zoom; commit rasterizes at
-        // exact canvas pixels.
+        // An IME composition rides at the end of the last
+        // line: preedit underlined, the converting clause
+        // highlighted with a thicker underline, caret at the
+        // composition cursor, and the candidate list (when
+        // the backend supplies one) as a popup under the box.
+        // Preview size tracks canvas zoom; commit rasterizes
+        // at exact canvas pixels, committed text only.
+        app.ime_anchor = None;
         if let Some(entry) = &app.text_entry {
             let cs = app.canvas_scale;
             let disp_size = (app.text_size * cs).max(6.0);
-            let lines: Vec<&str> = entry.text.split('\n').collect();
+            // Clone the small display model so the painter can
+            // borrow the glyph cache / chosen face freely.
+            let display = entry.display_text();
+            let committed_last = entry.text.rsplit('\n').next().unwrap_or("").to_string();
+            let composition = entry.composition.clone().filter(|c| !c.is_empty());
+            let candidates = entry.candidates.clone().filter(|c| !c.is_empty());
+            let entry_blank = entry.is_blank() && composition.is_none();
+            let (entry_x, entry_y) = (entry.x, entry.y);
+            let lines: Vec<&str> = display.split('\n').collect();
             // Live preview measures/draws in the chosen face
             // when one is picked — the same glyphs commit
             // will rasterize, not a UI-font stand-in.
@@ -2415,9 +2538,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             let line_h = app.text_size * 1.25 * cs;
             let box_w = (text_w + 16.0).max(150.0 * cs).max(90.0);
             let box_h = line_h * lines.len() as f32 + 12.0;
-            let bx = app.canvas_dest.x() + entry.x * cs - 8.0;
-            let by = app.canvas_dest.y() + entry.y * cs - 6.0;
+            let bx = app.canvas_dest.x() + entry_x * cs - 8.0;
+            let by = app.canvas_dest.y() + entry_y * cs - 6.0;
             let r = Rect::new(bx, by, box_w, box_h);
+            app.ime_anchor = Some(r);
             p.fill_rect(r, Color::WHITE.with_alpha(52));
             // Dashed CRAB border (same language as selection).
             let dash_edge = |p: &mut Painter, a: Point, b: Point| {
@@ -2442,6 +2566,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             dash_edge(&mut p, Point::new(x1, y1), Point::new(x0, y1));
             dash_edge(&mut p, Point::new(x0, y1), Point::new(x0, y0));
             let ink = Color::from_argb_u32(app.color);
+            let last_baseline = by + 6.0 + disp_size * 0.92 + (lines.len() - 1) as f32 * line_h;
+            // Converting-clause highlight behind the glyphs.
+            if let Some(comp) = &composition {
+                if let Some((sel_start, sel_end)) = comp.selection {
+                    let prefix_w = measure(&committed_last) + measure(&comp.text[..sel_start]);
+                    let sel_w = measure(&comp.text[sel_start..sel_end]);
+                    let top = by + 6.0 + (lines.len() - 1) as f32 * line_h;
+                    p.fill_rect(
+                        Rect::new(bx + 8.0 + prefix_w, top + 2.0, sel_w, line_h - 4.0),
+                        CRAB.with_alpha(64),
+                    );
+                }
+            }
             for (i, line) in lines.iter().enumerate() {
                 let baseline = by + 6.0 + disp_size * 0.92 + i as f32 * line_h;
                 match &app.text_font {
@@ -2469,9 +2606,42 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     None => text.draw(&mut p, line, bx + 8.0, baseline, disp_size, ink),
                 }
             }
-            // Caret at the end of the last line.
-            let last_w = measure(lines.last().copied().unwrap_or(""));
-            let caret_x = bx + 8.0 + last_w + 2.0;
+            // Composition underline under the preedit span,
+            // thicker under the converting clause.
+            if let Some(comp) = &composition {
+                let start_x = bx + 8.0 + measure(&committed_last);
+                let underline_y = last_baseline + (disp_size * 0.12).max(3.0);
+                p.fill_rect(
+                    Rect::new(
+                        start_x,
+                        underline_y,
+                        measure(&comp.text),
+                        (disp_size * 0.045).max(1.6),
+                    ),
+                    CRAB,
+                );
+                if let Some((sel_start, sel_end)) = comp.selection {
+                    p.fill_rect(
+                        Rect::new(
+                            start_x + measure(&comp.text[..sel_start]),
+                            underline_y,
+                            measure(&comp.text[sel_start..sel_end]),
+                            (disp_size * 0.09).max(3.0),
+                        ),
+                        CRAB,
+                    );
+                }
+            }
+            // Caret: at the composition cursor while composing,
+            // else at the end of the last line.
+            let caret_w = match &composition {
+                Some(comp) => {
+                    measure(&committed_last)
+                        + measure(&comp.text[..comp.cursor.min(comp.text.len())])
+                }
+                None => measure(lines.last().copied().unwrap_or("")),
+            };
+            let caret_x = bx + 8.0 + caret_w + 2.0;
             let caret_top = by + 6.0 + (lines.len() - 1) as f32 * line_h;
             p.line(
                 Point::new(caret_x, caret_top + 2.0),
@@ -2479,7 +2649,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 2.0,
                 CRAB,
             );
-            if entry.is_blank() {
+            if entry_blank {
                 text.draw(
                     &mut p,
                     "Type here",
@@ -2488,6 +2658,88 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     disp_size.min(16.0),
                     pal.muted,
                 );
+            }
+            // Candidate popup under the entry box (flipped
+            // above it when it would leave the window). Rows
+            // are numbered like IME candidate windows; the
+            // highlight is the IME's selection. Candidate
+            // glyphs use the chosen face when one is picked,
+            // so a CJK family shows real candidates.
+            if let Some(candidates) = &candidates {
+                let page = candidates.page();
+                if !page.is_empty() {
+                    let row_h = 30.0;
+                    let cand_size = 17.0;
+                    let measure_cand = |l: &str| match &app.text_font {
+                        Some(font) => font.measure(l, cand_size),
+                        None => text.width(l, cand_size),
+                    };
+                    let content_w = page
+                        .iter()
+                        .map(|(_, item, _)| measure_cand(item))
+                        .fold(0.0f32, f32::max);
+                    let popup_w = (content_w + 56.0).clamp(170.0, 420.0);
+                    let popup_h = page.len() as f32 * row_h + 10.0;
+                    let px = bx.min((w - popup_w - 8.0).max(8.0));
+                    let mut py = by + box_h + 6.0;
+                    if py + popup_h > h - chrome::status_h() - 8.0 {
+                        py = (by - popup_h - 6.0).max(8.0);
+                    }
+                    let popup = Rect::new(px, py, popup_w, popup_h);
+                    p.shadow(
+                        popup,
+                        8.0,
+                        Point::new(0.0, 4.0),
+                        16.0,
+                        Color::rgba(0, 0, 0, 90),
+                    );
+                    p.rounded_rect(popup, 8.0, pal.card);
+                    p.border(popup, 8.0, 1.0, pal.border_strong);
+                    for (row, (_index, item, selected)) in page.into_iter().enumerate() {
+                        let ry = py + 5.0 + row as f32 * row_h;
+                        if selected {
+                            p.rounded_rect(
+                                Rect::new(px + 5.0, ry, popup_w - 10.0, row_h),
+                                6.0,
+                                CRAB.with_alpha(52),
+                            );
+                        }
+                        text.draw(
+                            &mut p,
+                            &(row + 1).to_string(),
+                            px + 14.0,
+                            ry + row_h / 2.0 + 5.0,
+                            12.0,
+                            pal.muted,
+                        );
+                        match &app.text_font {
+                            Some(font) => {
+                                let (cache, font) = (&mut app.glyph_cache, font);
+                                draw_face_text(
+                                    &mut p,
+                                    cache,
+                                    usize::MAX,
+                                    font,
+                                    item,
+                                    px + 38.0,
+                                    ry + row_h / 2.0 + 6.0,
+                                    cand_size,
+                                    pal.ink,
+                                    false,
+                                    popup_w - 48.0,
+                                );
+                            }
+                            None => text.draw(
+                                &mut p,
+                                item,
+                                px + 38.0,
+                                ry + row_h / 2.0 + 6.0,
+                                cand_size,
+                                pal.ink,
+                            ),
+                        }
+                    }
+                }
             }
         }
         // Zoom controls under the canvas.
@@ -3068,7 +3320,13 @@ fn draw_text_controls(
         }
         cy += 38.0;
     }
-    let hints: [&str; 3] = if app.text_entry.is_some() {
+    let hints: [&str; 3] = if app.is_composing() {
+        [
+            "IME composing:",
+            "preedit underlined,",
+            "Esc cancels composition.",
+        ]
+    } else if app.text_entry.is_some() {
         ["Ctrl+Enter commits", "editable text,", "Esc cancels."]
     } else if app.selected_text.is_some() {
         [
@@ -3937,7 +4195,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|font]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -3956,15 +4214,22 @@ commits a retained editable text object on the active
 layer, Esc cancels; click text to select it, drag to move,
 double-click or Enter to re-edit, Delete removes it; font
 picker, size 12-96 px and synthetic bold in the tools
-panel, primary colour).
+panel, primary colour). IME composition: preedit shows
+underlined at the entry caret (converting clause
+highlighted, candidate popup where the platform supplies
+one); the IME commit inserts, Esc cancels the composition
+only, and preedit is never saved into the text object.
 Layers with opacity/blend/merge and paintable masks (M cycles
 paint-hide/reveal/off); selection copy/cut/paste/crop.
 Brush panel (D): dynamics presets/sliders, fill tolerance,
 gradient angle. Save Project writes layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush/text size.
-Honest limits: text bold is synthetic, no IME
-composition, colour-bitmap fonts omitted from the picker,
+Honest limits: text bold is synthetic, IME composition
+sits at the entry caret in the chosen face only (no
+mid-text caret or per-glyph fallback; path/hex/font-search
+fields take committed text only), colour-bitmap fonts
+omitted from the picker,
 brush/eraser paint beneath text objects and adjustments
 do not affect them (merge-down bakes text into pixels),
 adjustments are destructive (undoable),
@@ -4096,6 +4361,47 @@ fn main() {
             "Text selected on Highlights. Drag to move, double-click to re-edit, Delete removes."
                 .into();
     }
+    if args.view == "text-ime" {
+        // IME composition in progress over the grass: a
+        // committed prefix, underlined preedit with the
+        // converting clause highlighted, and the candidate
+        // popup (the Windows-IMM shape; other IMEs draw
+        // their own). A CJK family is resolved when installed
+        // so the preedit/candidates show real glyphs in the
+        // chosen face, exactly as a user composing Japanese
+        // would pick it in the font picker.
+        app.tool = Tool::Text;
+        app.text_size = 44.0;
+        app.color = 0xfff7_c948;
+        for family in [
+            "Noto Sans CJK JP",
+            "Noto Serif CJK JP",
+            "Noto Sans CJK SC",
+            "Hiragino Sans",
+            "Yu Gothic",
+            "Microsoft YaHei",
+        ] {
+            if app.resolve_text_family(family) == Some(false) {
+                break;
+            }
+        }
+        app.start_text_entry(560.0, 500.0);
+        app.handle_text_input("fresh ");
+        app.handle_preedit(Some(Composition {
+            text: "にほんご".into(),
+            cursor: 12,
+            selection: Some((0, 6)),
+        }));
+        app.handle_candidates(Some(Candidates {
+            items: vec!["日本語".into(), "にほんご".into(), "日本".into()],
+            selected: 0,
+            page_start: 0,
+            page_size: 0,
+        }));
+        app.status =
+            "IME composing: preedit underlined, clause highlighted, candidates below; commit inserts, Esc cancels composition."
+                .into();
+    }
     if let Some(open) = &args.open {
         app.path = open.clone();
         app.open_path();
@@ -4160,32 +4466,27 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                if app.font_picker_open {
-                    // Typed text searches the family list.
-                    let mut query = app.font_picker.query.clone();
-                    for c in s.chars() {
-                        if !c.is_control() && query.chars().count() < 48 {
-                            query.push(c);
-                        }
-                    }
-                    if let Some(catalog) = &app.font_catalog {
-                        let families = catalog.families().to_vec();
-                        app.font_picker.set_query(&families, query);
-                    }
-                } else if let Some(entry) = &mut app.text_entry {
-                    entry.insert(&s);
-                } else if app.focus_path {
-                    for c in s.chars() {
-                        if !c.is_control() && app.path.len() < 240 {
-                            app.path.push(c);
-                        }
-                    }
-                } else if app.focus_hex {
-                    for c in s.chars() {
-                        if (c.is_ascii_hexdigit() || c == '#') && app.hex_text.len() < 7 {
-                            app.hex_text.push(c);
-                        }
-                    }
+                app.handle_text_input(&s);
+                dirty = true;
+            }
+            Some(Event::Preedit(composition)) => {
+                app.handle_preedit(composition);
+                dirty = true;
+            }
+            Some(Event::Candidates(candidates)) => {
+                app.handle_candidates(candidates);
+                dirty = true;
+            }
+            Some(Event::DeleteSurrounding { before, after }) => {
+                app.handle_delete_surrounding(before, after);
+                dirty = true;
+            }
+            Some(Event::Focus(false)) => {
+                // Focus loss ends any composition locally;
+                // backends also send a preedit-clear, and
+                // either order leaves committed text intact.
+                if let Some(entry) = &mut app.text_entry {
+                    entry.cancel_composition();
                 }
                 dirty = true;
             }
@@ -4257,15 +4558,22 @@ fn main() {
                                 app.start_edit_text(layer, id);
                             }
                         }
-                        PKey::Backspace if app.text_entry.is_some() => {
+                        // While composing, the IME owns
+                        // Backspace/Enter (they edit/convert
+                        // the preedit); if a backend still
+                        // delivers them, they must not edit
+                        // the committed text underneath.
+                        PKey::Backspace if app.text_entry.is_some() && !app.is_composing() => {
                             if let Some(entry) = &mut app.text_entry {
                                 entry.backspace();
                             }
                         }
-                        PKey::Enter if app.text_entry.is_some() && primary => {
+                        PKey::Enter
+                            if app.text_entry.is_some() && primary && !app.is_composing() =>
+                        {
                             app.commit_text_entry();
                         }
-                        PKey::Enter if app.text_entry.is_some() => {
+                        PKey::Enter if app.text_entry.is_some() && !app.is_composing() => {
                             if let Some(entry) = &mut app.text_entry {
                                 entry.newline();
                             }
@@ -4285,7 +4593,16 @@ fn main() {
                             app.open_path();
                         }
                         PKey::Escape => {
-                            if !app.cancel_text_entry() {
+                            // Esc while composing cancels the
+                            // composition only; a second Esc
+                            // cancels the entry.
+                            let cancelled_composition = app
+                                .text_entry
+                                .as_mut()
+                                .is_some_and(|entry| entry.cancel_composition());
+                            if cancelled_composition {
+                                app.status = "IME composition cancelled; typed text kept.".into();
+                            } else if !app.cancel_text_entry() {
                                 app.focus_path = false;
                                 app.focus_hex = false;
                             }
@@ -4360,6 +4677,14 @@ fn main() {
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            // Tell the IME where the text entry is (enables
+            // text-input-v3 / XIM focus and places the
+            // candidate window); `None` outside an entry so
+            // tool shortcuts are not intercepted.
+            window.set_text_input_rect(
+                app.ime_anchor
+                    .map(|r| (r.x(), r.y(), r.width(), r.height())),
+            );
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
@@ -4706,5 +5031,100 @@ mod gui_wiring_tests {
         assert!(app.commit_text_entry());
         assert_eq!(app.doc.text_object_count(), 0);
         assert!(app.status.contains("deleted"), "{}", app.status);
+    }
+    #[test]
+    fn ime_composition_commit_cancel_candidates_and_reedit() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.tool = Tool::Text;
+        // Preedit with no entry open is dropped, not queued
+        // into the next entry.
+        app.handle_preedit(Some(Composition {
+            text: "にほ".into(),
+            cursor: 6,
+            selection: None,
+        }));
+        assert!(app.start_text_entry(80.0, 80.0));
+        assert!(!app.is_composing());
+        app.handle_text_input("fresh ");
+        app.handle_preedit(Some(Composition {
+            text: "にほんご".into(),
+            cursor: 12,
+            selection: Some((0, 6)),
+        }));
+        assert!(app.is_composing());
+        assert!(app.status.contains("IME composing"), "{}", app.status);
+        app.handle_candidates(Some(Candidates {
+            items: vec!["日本語".into(), "にほんご".into()],
+            selected: 0,
+            page_start: 0,
+            page_size: 0,
+        }));
+        let entry = app.text_entry.as_ref().unwrap();
+        assert_eq!(entry.text, "fresh ", "preedit is not committed text");
+        assert_eq!(entry.display_text(), "fresh にほんご");
+        assert_eq!(entry.candidates.as_ref().unwrap().items.len(), 2);
+        // IME commit inserts and clears preedit + candidates.
+        app.handle_text_input("日本語");
+        assert!(!app.is_composing());
+        assert_eq!(app.text_entry.as_ref().unwrap().text, "fresh 日本語");
+        assert!(app.text_entry.as_ref().unwrap().candidates.is_none());
+        // Backend preedit-clear after the commit is a no-op.
+        app.handle_preedit(None);
+        assert_eq!(app.text_entry.as_ref().unwrap().text, "fresh 日本語");
+        // Cancel path: composition goes, entry + text stay.
+        app.handle_preedit(Some(Composition {
+            text: "かんじ".into(),
+            cursor: 9,
+            selection: None,
+        }));
+        assert!(app.is_composing());
+        assert!(app.text_entry.as_mut().unwrap().cancel_composition());
+        assert_eq!(app.text_entry.as_ref().unwrap().text, "fresh 日本語");
+        // Delete-surrounding bites committed text before the
+        // caret only.
+        app.handle_delete_surrounding(3, 50);
+        assert_eq!(app.text_entry.as_ref().unwrap().text, "fresh 日本");
+        // Committing the entry mid-composition stores the
+        // committed text only and says the preedit went away.
+        app.handle_preedit(Some(Composition {
+            text: "ご".into(),
+            cursor: 3,
+            selection: None,
+        }));
+        assert!(app.commit_text_entry());
+        assert!(
+            app.status.contains("preedit was discarded"),
+            "{}",
+            app.status
+        );
+        let (layer, id) = app.selected_text.expect("committed object selected");
+        assert_eq!(app.doc.text_object(layer, id).unwrap().text, "fresh 日本");
+        // Re-editing the object composes the same way, and
+        // cancelling the composition keeps the edit open.
+        assert!(app.start_edit_text(layer, id));
+        app.handle_preedit(Some(Composition {
+            text: "ご".into(),
+            cursor: 3,
+            selection: None,
+        }));
+        assert!(app.is_composing());
+        assert_eq!(
+            app.text_entry.as_ref().unwrap().display_text(),
+            "fresh 日本ご"
+        );
+        app.handle_text_input("語");
+        assert_eq!(app.text_entry.as_ref().unwrap().text, "fresh 日本語");
+        assert!(app.commit_text_entry());
+        assert_eq!(app.doc.text_object(layer, id).unwrap().text, "fresh 日本語");
+        // Font picker open: preedit does not leak into the
+        // entry behind the dialog.
+        assert!(app.start_text_entry(80.0, 200.0));
+        app.font_picker_open = true;
+        app.handle_preedit(Some(Composition {
+            text: "にほ".into(),
+            cursor: 6,
+            selection: None,
+        }));
+        assert!(!app.is_composing());
     }
 }

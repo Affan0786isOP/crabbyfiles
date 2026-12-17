@@ -18,11 +18,22 @@
 //! The family comes from the font picker (`font_picker`):
 //! any installed family the text engine can rasterize, with
 //! the UI font as the default and the embedded face as the
-//! floor. Honest limits: no IME/composition handling beyond
-//! the platform's committed text events, no kerning/shaping
+//! floor. IME composition is modelled here too: the platform
+//! layer's preedit/candidate events (XIM, Wayland
+//! text-input-v3, Windows IMM, macOS marked text) land in
+//! [`TextEntry::composition`] / [`TextEntry::candidates`],
+//! render underlined after the committed text in the entry
+//! preview, and only become committed text when the IME
+//! commits them as ordinary text input; cancelling a
+//! composition never touches committed text, and preedit is
+//! never rasterized into a text object or the project file.
+//! Honest limits: composition lives at the end of the entry
+//! (the entry has no mid-text caret), no kerning/shaping
 //! beyond per-glyph advances (matching chrome text), bold is
-//! synthetic (no bold-face lookup), and committed text cannot
-//! be re-edited as text.
+//! synthetic (no bold-face lookup), and glyphs come from the
+//! single chosen face (no per-glyph fallback, so composing a
+//! script the face lacks shows its missing-glyph boxes until
+//! a covering family is picked).
 
 use crabby_text::Font;
 
@@ -44,6 +55,128 @@ pub fn clamp_text_size(size: f32) -> f32 {
     }
 }
 
+/// Snap a byte offset down to a char boundary of `s`.
+fn snap_boundary(s: &str, pos: usize) -> usize {
+    let mut pos = pos.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+/// Drop control characters (including line breaks: a
+/// composition is one inline run at the entry caret) from
+/// IME-supplied text. Backends should not send them, but a
+/// stray control must not corrupt the entry or the project.
+fn sanitize_ime_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+/// One in-progress IME composition (preedit / marked text):
+/// shown underlined after the committed text, not yet part
+/// of it. `cursor` and `selection` are byte offsets into
+/// `text`, always on char boundaries; `selection` is the
+/// clause being converted (drawn highlighted with a thicker
+/// underline, e.g. the current Japanese bunsetsu).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompositionState {
+    pub text: String,
+    pub cursor: usize,
+    pub selection: Option<(usize, usize)>,
+}
+
+impl CompositionState {
+    /// Sanitizing constructor: control characters dropped,
+    /// text capped at `max_chars`, cursor/selection clamped
+    /// onto char boundaries (a reversed or empty selection
+    /// becomes `None`).
+    pub fn new(
+        raw: &str,
+        cursor: usize,
+        selection: Option<(usize, usize)>,
+        max_chars: usize,
+    ) -> Self {
+        let text = sanitize_ime_text(raw, max_chars);
+        let cursor = snap_boundary(&text, cursor);
+        let selection = selection.and_then(|(a, b)| {
+            let (a, b) = (snap_boundary(&text, a), snap_boundary(&text, b));
+            (b > a).then_some((a, b))
+        });
+        Self {
+            text,
+            cursor,
+            selection,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+}
+
+/// IME candidate list for the current composition
+/// (conversion choices). Only backends whose IME does not
+/// draw its own candidate window supply one (Windows IMM);
+/// elsewhere this stays `None` and the IME's own popup is
+/// the UI. The GUI draws it as a popup under the entry box.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CandidateList {
+    pub items: Vec<String>,
+    /// Index into `items` of the highlighted candidate.
+    pub selected: usize,
+    /// Index of the first item of the current page.
+    pub page_start: usize,
+    /// Items per page (0 = all on one page).
+    pub page_size: usize,
+}
+
+/// Caps so a misbehaving IME cannot grow the popup (or the
+/// entry) without bound.
+pub const CANDIDATE_MAX_ITEMS: usize = 64;
+pub const CANDIDATE_MAX_CHARS: usize = 64;
+
+impl CandidateList {
+    /// Sanitizing constructor: control characters dropped,
+    /// empty/overlong items trimmed to the caps, indices
+    /// clamped into range.
+    pub fn new(items: Vec<String>, selected: usize, page_start: usize, page_size: usize) -> Self {
+        let items: Vec<String> = items
+            .iter()
+            .map(|item| sanitize_ime_text(item, CANDIDATE_MAX_CHARS))
+            .filter(|item| !item.is_empty())
+            .take(CANDIDATE_MAX_ITEMS)
+            .collect();
+        let selected = selected.min(items.len().saturating_sub(1));
+        let page_start = page_start.min(items.len().saturating_sub(1));
+        Self {
+            items,
+            selected,
+            page_start,
+            page_size,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// The visible page as `(index, text, is_selected)` rows.
+    pub fn page(&self) -> Vec<(usize, &str, bool)> {
+        let start = self.page_start.min(self.items.len());
+        let size = if self.page_size == 0 {
+            self.items.len() - start
+        } else {
+            self.page_size.min(self.items.len() - start)
+        };
+        (start..start + size)
+            .map(|i| (i, self.items[i].as_str(), i == self.selected))
+            .collect()
+    }
+}
+
 /// One in-progress text entry. `(x, y)` is the top-left of the
 /// text box in canvas coordinates; lines flow downward.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +195,14 @@ pub struct TextEntry {
     /// at commit time. Empty means the suite UI font — the
     /// pre-picker behaviour, kept as the default.
     pub family: String,
+    /// In-progress IME composition at the end of `text`
+    /// (the entry caret). Display-only: never rasterized,
+    /// persisted, or counted as committed content.
+    pub composition: Option<CompositionState>,
+    /// Candidate list for `composition`, when the backend
+    /// supplies one (Windows IMM). Display-only, like the
+    /// composition itself.
+    pub candidates: Option<CandidateList>,
 }
 
 impl TextEntry {
@@ -74,6 +215,8 @@ impl TextEntry {
             bold,
             color,
             family: String::new(),
+            composition: None,
+            candidates: None,
         }
     }
 
@@ -106,8 +249,110 @@ impl TextEntry {
     }
 
     /// Delete the last character (a line break counts as one).
+    /// A no-op while composing: the IME owns Backspace then
+    /// (it edits the preedit), and deleting committed text
+    /// under it would desync the composition.
     pub fn backspace(&mut self) -> bool {
+        if self.is_composing() {
+            return false;
+        }
         self.text.pop().is_some()
+    }
+
+    /// True while an IME composition is in progress.
+    pub fn is_composing(&self) -> bool {
+        self.composition.as_ref().is_some_and(|c| !c.is_empty())
+    }
+
+    /// Replace the composition from a platform preedit
+    /// event. `None` (or an empty composition) clears the
+    /// preedit and its candidates: that is both the IME
+    /// commit-clear and the IME cancel signal — committed
+    /// text is untouched either way, and a commit's text
+    /// arrives separately via [`TextEntry::commit_text`].
+    /// The preedit is capped so committed + preedit never
+    /// exceeds [`TEXT_MAX_CHARS`]. Returns true when the
+    /// visible composition changed.
+    pub fn set_composition(&mut self, composition: Option<CompositionState>) -> bool {
+        let next = composition.and_then(|c| {
+            let room = TEXT_MAX_CHARS.saturating_sub(self.text.chars().count());
+            let c = CompositionState::new(&c.text, c.cursor, c.selection, room);
+            (!c.is_empty()).then_some(c)
+        });
+        if next.is_none() {
+            self.candidates = None;
+        }
+        let changed = self.composition != next;
+        self.composition = next;
+        changed
+    }
+
+    /// Replace the candidate list from a platform event.
+    /// Ignored (cleared) when no composition is active, so a
+    /// stale list cannot outlive its preedit.
+    pub fn set_candidates(&mut self, candidates: Option<CandidateList>) -> bool {
+        let next = if self.is_composing() {
+            candidates.filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        let changed = self.candidates != next;
+        self.candidates = next;
+        changed
+    }
+
+    /// Cancel the composition locally (Esc while composing,
+    /// focus loss): preedit and candidates go away, the
+    /// committed text and the entry itself stay. Returns
+    /// true when there was a composition to cancel.
+    pub fn cancel_composition(&mut self) -> bool {
+        let had = self.is_composing() || self.candidates.is_some();
+        self.composition = None;
+        self.candidates = None;
+        had
+    }
+
+    /// Insert text the IME (or keyboard) committed: clears
+    /// any composition first, so a commit that arrives
+    /// before the backend's preedit-clear cannot leave the
+    /// preedit displayed twice. Returns characters inserted.
+    pub fn commit_text(&mut self, s: &str) -> usize {
+        self.cancel_composition();
+        self.insert(s)
+    }
+
+    /// Wayland `delete_surrounding_text`: the IME asks to
+    /// delete `before` bytes before the caret and `after`
+    /// bytes after it. The entry caret is at the end of the
+    /// committed text, so only `before` can bite (snapped to
+    /// a char boundary, never into the preedit); `after` is
+    /// honestly a no-op. Returns characters deleted.
+    pub fn delete_surrounding(&mut self, before: u32, _after: u32) -> usize {
+        if before == 0 || self.text.is_empty() {
+            return 0;
+        }
+        let keep = snap_boundary(&self.text, self.text.len().saturating_sub(before as usize));
+        let deleted = self.text[keep..].chars().count();
+        self.text.truncate(keep);
+        deleted
+    }
+
+    /// What the entry preview shows: committed text with the
+    /// preedit appended at the caret (end of the last line).
+    pub fn display_text(&self) -> String {
+        match &self.composition {
+            Some(c) if !c.is_empty() => format!("{}{}", self.text, c.text),
+            _ => self.text.clone(),
+        }
+    }
+
+    /// Byte range of the preedit inside [`Self::display_text`],
+    /// for the composition underline. `None` when not composing.
+    pub fn composition_range(&self) -> Option<(usize, usize)> {
+        self.composition
+            .as_ref()
+            .filter(|c| !c.is_empty())
+            .map(|c| (self.text.len(), self.text.len() + c.text.len()))
     }
 
     /// Nothing worth committing: empty, or whitespace/line
@@ -237,6 +482,11 @@ pub fn make_text_object(
     // so a hand-built entry cannot create an object its own
     // project file would refuse to load back.
     let mut owned = entry.clone();
+    // Preedit is display-only: it must never reach the
+    // retained object, even if the entry is committed
+    // (click-away) mid-composition.
+    owned.composition = None;
+    owned.candidates = None;
     owned.size = clamp_text_size(owned.size);
     if owned.text.chars().count() > TEXT_MAX_CHARS {
         owned.text = owned.text.chars().take(TEXT_MAX_CHARS).collect();
@@ -308,6 +558,8 @@ pub fn entry_from_object(obj: &TextObject) -> TextEntry {
         bold: obj.bold,
         color: obj.color,
         family: obj.family.clone(),
+        composition: None,
+        candidates: None,
     }
 }
 
@@ -731,5 +983,150 @@ mod tests {
         assert!(doc.apply_active_mask());
         assert_eq!(doc.text_object_count(), 0);
         assert!(doc.flatten().pixels.iter().all(|px| *px == WHITE));
+    }
+    #[test]
+    fn composition_lifecycle_commit_cancel_and_display() {
+        let mut e = entry("fresh ", 40.0, INK);
+        assert!(!e.is_composing());
+        // Preedit arrives (Japanese conversion in progress):
+        // display shows it after the committed text, the
+        // committed text itself is untouched.
+        let comp = CompositionState::new("にほんご", 12, Some((0, 6)), TEXT_MAX_CHARS);
+        assert!(e.set_composition(Some(comp)));
+        assert!(e.is_composing());
+        assert_eq!(e.text, "fresh ");
+        assert_eq!(e.display_text(), "fresh にほんご");
+        assert_eq!(e.composition_range(), Some((6, 18)));
+        // Same preedit again: no visible change.
+        let comp = CompositionState::new("にほんご", 12, Some((0, 6)), TEXT_MAX_CHARS);
+        assert!(!e.set_composition(Some(comp)));
+        // Candidates ride along only while composing.
+        let cands = CandidateList::new(
+            vec!["日本語".into(), "にほんご".into(), "日本".into()],
+            0,
+            0,
+            0,
+        );
+        assert!(e.set_candidates(Some(cands)));
+        assert_eq!(e.candidates.as_ref().unwrap().page().len(), 3);
+        assert!(e.candidates.as_ref().unwrap().page()[0].2);
+        // Backspace is the IME's while composing.
+        assert!(!e.backspace());
+        assert_eq!(e.text, "fresh ");
+        // Commit: the converted text lands, preedit and
+        // candidates clear in the same step (commit-before-
+        // clear ordering cannot double-display).
+        assert_eq!(e.commit_text("日本語"), 3);
+        assert_eq!(e.text, "fresh 日本語");
+        assert!(!e.is_composing());
+        assert!(e.candidates.is_none());
+        assert_eq!(e.display_text(), "fresh 日本語");
+        // Cancel: preedit goes, committed text and entry stay.
+        e.set_composition(Some(CompositionState::new(
+            "かんじ",
+            9,
+            None,
+            TEXT_MAX_CHARS,
+        )));
+        assert!(e.cancel_composition());
+        assert_eq!(e.text, "fresh 日本語");
+        assert!(!e.cancel_composition(), "nothing left to cancel");
+        // Preedit-clear event (IME cancel / commit-clear):
+        // same, and candidates cannot outlive it.
+        e.set_composition(Some(CompositionState::new("かん", 6, None, TEXT_MAX_CHARS)));
+        e.set_candidates(Some(CandidateList::new(vec!["漢".into()], 0, 0, 0)));
+        assert!(e.set_composition(None));
+        assert!(e.candidates.is_none());
+        assert_eq!(e.text, "fresh 日本語");
+        // Candidates with no composition are dropped.
+        assert!(!e.set_candidates(Some(CandidateList::new(vec!["漢".into()], 0, 0, 0,))));
+        assert!(e.candidates.is_none());
+    }
+
+    #[test]
+    fn composition_sanitizes_clamps_and_never_bakes() {
+        let f = font();
+        // Controls/newlines dropped, cursor and selection
+        // snapped onto char boundaries, reversed selection
+        // discarded, cap honoured.
+        let c = CompositionState::new("に\nほ\u{7}ん", 4, Some((9, 3)), 2);
+        assert_eq!(c.text, "にほ");
+        assert_eq!(c.cursor, 3, "cursor snapped to boundary");
+        assert_eq!(c.selection, None);
+        // Committed + preedit share the entry cap.
+        let mut e = TextEntry::new(20.0, 20.0, 40.0, false, INK);
+        e.insert(&"x".repeat(TEXT_MAX_CHARS - 2));
+        e.set_composition(Some(CompositionState::new(
+            "にほんご",
+            12,
+            Some((0, 12)),
+            TEXT_MAX_CHARS,
+        )));
+        assert_eq!(
+            e.composition.as_ref().unwrap().text.chars().count(),
+            2,
+            "preedit truncated to the remaining room"
+        );
+        // Preedit never reaches a retained object or raster:
+        // committing mid-composition stores committed text only.
+        let mut e = entry("Crabby", 48.0, INK);
+        e.set_composition(Some(CompositionState::new(
+            "にほん",
+            9,
+            None,
+            TEXT_MAX_CHARS,
+        )));
+        let obj = make_text_object(&e, &f, 480, 240).expect("object renders");
+        assert_eq!(obj.text, "Crabby", "preedit not persisted");
+        let plain = make_text_object(&entry("Crabby", 48.0, INK), &f, 480, 240).unwrap();
+        assert_eq!(obj.raster.pixels, plain.raster.pixels);
+        assert_eq!((obj.width, obj.height), (plain.width, plain.height));
+        // A preedit-only entry is still blank: click-away
+        // commits nothing and creates no undo-worthy object.
+        let mut e = TextEntry::new(20.0, 20.0, 40.0, false, INK);
+        e.set_composition(Some(CompositionState::new(
+            "にほん",
+            9,
+            None,
+            TEXT_MAX_CHARS,
+        )));
+        assert!(e.is_blank());
+        assert!(make_text_object(&e, &f, 480, 240).is_none());
+        // Candidate sanitizing: empties/controls dropped,
+        // indices clamped, page window honoured.
+        let cands = CandidateList::new(
+            vec![
+                "".into(),
+                "日\u{1}本".into(),
+                "二本".into(),
+                "日本語".into(),
+            ],
+            99,
+            1,
+            2,
+        );
+        assert_eq!(cands.items, vec!["日本", "二本", "日本語"]);
+        assert_eq!(cands.selected, 2);
+        let page = cands.page();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0], (1, "二本", false));
+        assert_eq!(page[1], (2, "日本語", true));
+    }
+
+    #[test]
+    fn delete_surrounding_only_bites_before_the_caret() {
+        let mut e = entry("fresh 日本語", 40.0, INK);
+        // Delete 3 bytes before the caret = the last char.
+        assert_eq!(e.delete_surrounding(3, 0), 1);
+        assert_eq!(e.text, "fresh 日本");
+        // Mid-character byte counts snap down, never split.
+        assert_eq!(e.delete_surrounding(4, 0), 2);
+        assert_eq!(e.text, "fresh ");
+        // Nothing after the caret: `after` is a no-op, and
+        // over-deleting stops at the start.
+        assert_eq!(e.delete_surrounding(0, 100), 0);
+        assert_eq!(e.delete_surrounding(10_000, 0), 6);
+        assert_eq!(e.text, "");
+        assert_eq!(e.delete_surrounding(5, 0), 0);
     }
 }
