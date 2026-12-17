@@ -13,7 +13,7 @@
 //! The sidebar Sync card configures live CalDAV sync (password
 //! session-only); due reminders surface in an in-app banner.
 //!
-//!   crabby-calendar [--theme light|dark|glass] [--view month|week|day|agenda]
+//!   crabby-calendar [--theme light|dark|glass] [--view month|week|day|agenda|year]
 //!                   [--date YYYY-MM-DD] [--ics file.ics] [--store store.crabby]
 //!   crabby-calendar --render out.png    (headless screenshot)
 //!   crabby-calendar --once              (agenda text, then exit)
@@ -43,7 +43,7 @@ use std::time::Duration;
 
 use crabby_calendar::datetime::{now_utc, today_utc};
 use crabby_calendar::demo::{demo_store, DEMO_BADGE};
-use crabby_calendar::views::{agenda_view, day_view, month_view, week_view, DayColumn};
+use crabby_calendar::views::{agenda_view, day_view, month_view, week_view, year_view, DayColumn};
 use crabby_calendar::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -169,8 +169,34 @@ impl ThemeChoice {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RecurrenceChoice {
+    /// Imported complex rule (BYxxx parts the form does not
+    /// edit): preserved exactly unless the user cycles away.
+    Custom,
+    None,
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
 struct NewEventForm {
     title: String,
+    location: String,
+    description: String,
+    /// Comma-separated attendee addresses/names as typed.
+    attendees: String,
+    all_day: bool,
+    recurrence_choice: RecurrenceChoice,
+    recurrence_interval: u32,
+    recurrence_count: Option<u32>,
+    /// Original complex rule when choice is Custom.
+    custom_recurrence: Option<RecurrenceRule>,
+    status: EventStatus,
+    busy: bool,
+    /// 0 = Event page, 1 = Reminders page.
+    page: usize,
     date: Date,
     start_hour: u32,
     start_minute: u32,
@@ -216,7 +242,8 @@ struct NewEventForm {
     convert_note: String,
     /// Keyboard focus: 0 = title, 1 = repeat count,
     /// 2 = repeat interval amount, 3 = absolute instant,
-    /// 4 = absolute repeat count, 5 = absolute interval amount.
+    /// 4 = absolute repeat count, 5 = absolute interval amount,
+    /// 6 = location, 7 = notes, 8 = attendees.
     /// Click a row (or Tab) to move.
     field: usize,
     /// `Some(id)` when editing an existing series/event.
@@ -628,6 +655,84 @@ fn repeat_hint(form: &NewEventForm) -> (String, bool) {
     }
 }
 
+/// Classify an event's rule for the form: plain freq/interval/
+/// count rules are form-editable; anything with BYxxx parts or
+/// UNTIL is Custom and preserved exactly unless cycled away.
+fn recurrence_choice_of(event: &Event) -> RecurrenceChoice {
+    let Some(rule) = &event.recurrence else {
+        return RecurrenceChoice::None;
+    };
+    let simple = rule.until.is_none()
+        && rule.by_weekday.is_empty()
+        && rule.by_month_day.is_empty()
+        && rule.by_month.is_empty()
+        && rule.by_year_day.is_empty()
+        && rule.by_week_no.is_empty()
+        && rule.by_set_pos.is_empty()
+        && rule.by_hour.is_empty()
+        && rule.by_minute.is_empty()
+        && rule.by_second.is_empty();
+    if !simple {
+        return RecurrenceChoice::Custom;
+    }
+    match rule.freq {
+        Frequency::Daily => RecurrenceChoice::Daily,
+        Frequency::Weekly => RecurrenceChoice::Weekly,
+        Frequency::Monthly => RecurrenceChoice::Monthly,
+        Frequency::Yearly => RecurrenceChoice::Yearly,
+    }
+}
+
+fn form_recurrence(form: &NewEventForm) -> Option<RecurrenceRule> {
+    let freq = match form.recurrence_choice {
+        RecurrenceChoice::Custom => return form.custom_recurrence.clone(),
+        RecurrenceChoice::None => return None,
+        RecurrenceChoice::Daily => Frequency::Daily,
+        RecurrenceChoice::Weekly => Frequency::Weekly,
+        RecurrenceChoice::Monthly => Frequency::Monthly,
+        RecurrenceChoice::Yearly => Frequency::Yearly,
+    };
+    let mut rule = RecurrenceRule::every(freq, form.recurrence_interval.max(1));
+    rule.count = form.recurrence_count;
+    Some(rule)
+}
+
+fn recurrence_choice_label(form: &NewEventForm) -> String {
+    match form.recurrence_choice {
+        RecurrenceChoice::Custom => form
+            .custom_recurrence
+            .as_ref()
+            .map(|r| r.describe())
+            .unwrap_or_else(|| "Custom rule".into()),
+        RecurrenceChoice::None => "Does not repeat".into(),
+        RecurrenceChoice::Daily => "Daily".into(),
+        RecurrenceChoice::Weekly => "Weekly".into(),
+        RecurrenceChoice::Monthly => "Monthly".into(),
+        RecurrenceChoice::Yearly => "Yearly".into(),
+    }
+}
+
+/// Zones the Timezone row cycles through: the current zone first
+/// (so an imported custom/fixed zone is never silently lost),
+/// then floating, UTC and every embedded-rule named zone.
+fn timezone_cycle(current: &TimeZone) -> Vec<TimeZone> {
+    let mut zones = vec![current.clone(), TimeZone::floating(), TimeZone::utc()];
+    for id in known_zone_ids() {
+        zones.push(TimeZone::named(id));
+    }
+    let mut seen: Vec<(String, TzKind)> = Vec::new();
+    zones.retain(|z| {
+        let key = (z.id.clone(), z.kind);
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+    zones
+}
+
 struct CalDavForm {
     server_url: String,
     username: String,
@@ -637,8 +742,22 @@ struct CalDavForm {
     local_calendar_idx: usize,
 }
 
+const CALENDAR_COLORS: [&str; 8] = [
+    "#F06423", "#2563EB", "#1E9E6A", "#9333EA", "#E11D48", "#0E7490", "#B45309", "#334155",
+];
+
+struct CalendarForm {
+    name: String,
+    color_hex: String,
+    default_reminder_minutes: Option<i64>,
+    visible: bool,
+    editing_idx: Option<usize>,
+    confirm_delete: bool,
+}
+
 enum Dialog {
     New(Box<NewEventForm>),
+    Calendar(Box<CalendarForm>),
     Detail {
         event_id: String,
         occurrence_start: DateTime,
@@ -694,19 +813,25 @@ struct App {
     pending_focus: Option<String>,
     win_w: f32,
     win_h: f32,
+    locale: LocaleNames,
 }
 
 impl App {
     fn period_title(&self) -> String {
         match self.view {
-            ViewKind::Month => format!("{} {}", self.focus.month_name(), self.focus.year),
+            ViewKind::Month => format!(
+                "{} {}",
+                self.locale.month_name(self.focus.month),
+                self.focus.year
+            ),
+            ViewKind::Year => format!("{}", self.focus.year),
             ViewKind::Week => {
                 week_view(&self.store, self.focus, self.meta.week_start, self.today).title()
             }
             ViewKind::Day => format!(
                 "{}, {} {} {}",
-                self.focus.weekday().long(),
-                self.focus.month_name(),
+                self.locale.weekday_long(self.focus.weekday()),
+                self.locale.month_name(self.focus.month),
                 self.focus.day,
                 self.focus.year
             ),
@@ -717,6 +842,7 @@ impl App {
     fn step_period(&mut self, dir: i64) {
         self.focus = match self.view {
             ViewKind::Month => self.focus.add_months_clamped(dir),
+            ViewKind::Year => self.focus.add_months_clamped(dir * 12),
             ViewKind::Week | ViewKind::Agenda => self.focus.add_days(dir * 7),
             ViewKind::Day => self.focus.add_days(dir),
         };
@@ -795,26 +921,43 @@ impl App {
     fn open_new_event(&mut self) {
         self.dialog = Some(Dialog::New(Box::new(NewEventForm {
             title: String::new(),
+            location: String::new(),
+            description: String::new(),
+            attendees: String::new(),
+            all_day: false,
+            recurrence_choice: RecurrenceChoice::None,
+            recurrence_interval: 1,
+            recurrence_count: None,
+            custom_recurrence: None,
+            status: EventStatus::Confirmed,
+            busy: true,
+            page: 0,
             date: self.focus,
             start_hour: 9,
             start_minute: 0,
             duration_minutes: 60,
             calendar_idx: 0,
-            reminder_minutes: Some(15),
+            reminder_minutes: self
+                .store
+                .calendars
+                .first()
+                .and_then(|c| c.default_reminder_minutes)
+                .or(Some(15)),
             repeat_count: String::new(),
             repeat_interval_amount: "5".into(),
             repeat_interval_unit: RepeatUnit::Minutes,
             abs_at: String::new(),
-            // New events are created in this fixed zone (see
-            // save_new_event); an absolute reminder typed here
-            // names its instant in the same zone.
-            abs_timezone: TimeZone::fixed(-300),
+            // New events start floating (local wall time); the
+            // Timezone row can pin a named zone. An absolute
+            // reminder typed here names its instant in the
+            // same zone.
+            abs_timezone: TimeZone::floating(),
             rel_action: ReminderAction::Display,
             abs_action: ReminderAction::Display,
             abs_repeat_count: String::new(),
             abs_repeat_interval_amount: "5".into(),
             abs_repeat_interval_unit: RepeatUnit::Minutes,
-            event_timezone: TimeZone::fixed(-300),
+            event_timezone: TimeZone::floating(),
             convert_note: String::new(),
             field: 0,
             editing_id: None,
@@ -855,6 +998,20 @@ impl App {
             repeat_form_fields(absolute.and_then(|r| r.repeat));
         self.dialog = Some(Dialog::New(Box::new(NewEventForm {
             title: event.title.clone(),
+            location: event.location.clone(),
+            description: event.description.clone(),
+            attendees: event.attendees.join(", "),
+            all_day: event.all_day,
+            recurrence_choice: recurrence_choice_of(&event),
+            recurrence_interval: event.recurrence.as_ref().map(|r| r.interval).unwrap_or(1),
+            recurrence_count: event.recurrence.as_ref().and_then(|r| r.count),
+            custom_recurrence: match recurrence_choice_of(&event) {
+                RecurrenceChoice::Custom => event.recurrence.clone(),
+                _ => None,
+            },
+            status: event.status,
+            busy: event.busy,
+            page: 0,
             date: event.start.date,
             start_hour: event.start.time.hour,
             start_minute: event.start.time.minute,
@@ -878,6 +1035,114 @@ impl App {
             field: 0,
             editing_id: Some(event.id.clone()),
         })));
+    }
+
+    fn open_new_calendar(&mut self) {
+        let color = CALENDAR_COLORS[self.store.calendars.len() % CALENDAR_COLORS.len()];
+        self.dialog = Some(Dialog::Calendar(Box::new(CalendarForm {
+            name: String::new(),
+            color_hex: color.into(),
+            default_reminder_minutes: Some(15),
+            visible: true,
+            editing_idx: None,
+            confirm_delete: false,
+        })));
+    }
+
+    fn open_edit_calendar(&mut self, idx: usize) {
+        let Some(cal) = self.store.calendars.get(idx).cloned() else {
+            return;
+        };
+        self.dialog = Some(Dialog::Calendar(Box::new(CalendarForm {
+            name: cal.name,
+            color_hex: cal.color_hex,
+            default_reminder_minutes: cal.default_reminder_minutes,
+            visible: cal.visible,
+            editing_idx: Some(idx),
+            confirm_delete: false,
+        })));
+    }
+
+    fn save_calendar_form(&mut self) {
+        let Some(Dialog::Calendar(form)) = &self.dialog else {
+            return;
+        };
+        let name = form.name.trim().to_string();
+        if name.is_empty() {
+            self.status = "Calendar needs a name".into();
+            return;
+        }
+        let (color, reminder, visible, editing) = (
+            form.color_hex.clone(),
+            form.default_reminder_minutes,
+            form.visible,
+            form.editing_idx,
+        );
+        match editing {
+            Some(idx) => {
+                if let Some(cal) = self.store.calendars.get_mut(idx) {
+                    cal.name = name.clone();
+                    cal.color_hex = color;
+                    cal.default_reminder_minutes = reminder;
+                    cal.visible = visible;
+                }
+                self.status = format!("Saved calendar \"{name}\"");
+            }
+            None => {
+                let base: String = name
+                    .to_lowercase()
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                    .collect();
+                let base = base.trim_matches('-');
+                let base = if base.is_empty() { "calendar" } else { base };
+                let mut id = base.to_string();
+                let mut n = 2;
+                while self.store.calendar(&id).is_some() {
+                    id = format!("{base}-{n}");
+                    n += 1;
+                }
+                let mut cal = Calendar::new(id, name.clone(), color);
+                cal.default_reminder_minutes = reminder;
+                cal.visible = visible;
+                self.store.add_calendar(cal);
+                self.status = format!("Added calendar \"{name}\"");
+            }
+        }
+        self.dialog = None;
+        self.persist();
+    }
+
+    fn delete_calendar_form(&mut self) {
+        let Some(Dialog::Calendar(form)) = &mut self.dialog else {
+            return;
+        };
+        let Some(idx) = form.editing_idx else {
+            return;
+        };
+        if self.store.calendars.len() <= 1 {
+            self.status = "Keep at least one calendar".into();
+            return;
+        }
+        if !form.confirm_delete {
+            form.confirm_delete = true;
+            return;
+        }
+        let cal = self.store.calendars.remove(idx);
+        let before = self.store.events.len();
+        self.store.events.retain(|e| e.calendar_id != cal.id);
+        let removed = before - self.store.events.len();
+        if let Some(c) = &mut self.meta.caldav {
+            if c.local_calendar_id == cal.id {
+                c.local_calendar_id = self.store.calendars[0].id.clone();
+            }
+        }
+        self.status = format!(
+            "Deleted calendar \"{}\" and its {removed} event(s)",
+            cal.name
+        );
+        self.dialog = None;
+        self.persist();
     }
 
     fn open_caldav(&mut self) {
@@ -1050,6 +1315,8 @@ impl App {
             if let Some(event) = self.store.event(&uid).cloned() {
                 let mut copy = event;
                 copy.id = new_uid.clone();
+                copy.uid = new_uid.clone();
+                copy.recurrence_id = None;
                 copy.title = format!("{} (local copy)", copy.title);
                 self.store.add_event(copy);
             }
@@ -1176,7 +1443,11 @@ impl App {
         } else {
             form.title.trim().to_string()
         };
-        let start = DateTime::at(form.date, form.start_hour, form.start_minute);
+        let start = if form.all_day {
+            DateTime::midnight(form.date)
+        } else {
+            DateTime::at(form.date, form.start_hour, form.start_minute)
+        };
         let date = form.date;
         let editing_id = form.editing_id.clone();
         // Validate the repeat schedule before touching the
@@ -1213,8 +1484,25 @@ impl App {
                 return;
             }
         };
-        let duration = form.duration_minutes;
+        let duration = if form.all_day {
+            (form.duration_minutes / 1440).max(1) * 1440
+        } else {
+            form.duration_minutes
+        };
         let calendar_id = cal.id.clone();
+        let location = form.location.trim().to_string();
+        let description = form.description.trim().to_string();
+        let attendees: Vec<String> = form
+            .attendees
+            .split(',')
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        let recurrence = form_recurrence(form);
+        let form_status = form.status;
+        let form_busy = form.busy;
+        let form_all_day = form.all_day;
+        let form_timezone = form.event_timezone.clone();
 
         let problems = if let Some(id) = &editing_id {
             let Some(mut event) = self.store.event(id).cloned() else {
@@ -1234,7 +1522,19 @@ impl App {
                 }
             }
             event.title = title.clone();
-            event.calendar_id = calendar_id;
+            event.location = location;
+            event.description = description;
+            event.attendees = attendees;
+            event.all_day = form_all_day;
+            event.timezone = form_timezone;
+            // An override component never gains its own RRULE.
+            if !event.is_override() {
+                event.recurrence = recurrence;
+            }
+            event.status = form_status;
+            event.busy = form_busy;
+            event.sequence = event.sequence.saturating_add(1);
+            event.calendar_id = calendar_id.clone();
             event.start = start;
             event.end = start.add_minutes(duration);
             // Replace the first relative and first absolute
@@ -1245,7 +1545,29 @@ impl App {
             // the event start moves. Further reminders of
             // either kind are preserved untouched.
             event.reminders = merge_form_reminders(&event.reminders, reminder, absolute_reminder);
-            self.store.add_event(event)
+            let series_uid = event.uid().to_string();
+            let is_master = !event.is_override();
+            let problems = self.store.add_event(event);
+            if is_master {
+                // Keep overrides linked to the edited series:
+                // their RECURRENCE-ID shifts with the series
+                // start (matching the shifted EXDATE, so restore
+                // still finds them) and they move calendars with
+                // the master instead of being left behind. The
+                // override's own start/end are its edited times
+                // and stay put.
+                for other in self.store.events.iter_mut() {
+                    if other.is_override() && other.uid() == series_uid {
+                        if delta != 0 {
+                            if let Some(rid) = other.recurrence_id {
+                                other.recurrence_id = Some(rid.add_seconds(delta));
+                            }
+                        }
+                        other.calendar_id = calendar_id.clone();
+                    }
+                }
+            }
+            problems
         } else {
             self.next_id += 1;
             let mut event = Event::new(
@@ -1255,7 +1577,14 @@ impl App {
                 start,
                 start.add_minutes(duration),
             );
-            event.timezone = TimeZone::fixed(-300);
+            event.location = location;
+            event.description = description;
+            event.attendees = attendees;
+            event.all_day = form_all_day;
+            event.timezone = form_timezone;
+            event.recurrence = recurrence;
+            event.status = form_status;
+            event.busy = form_busy;
             event.reminders = merge_form_reminders(&[], reminder, absolute_reminder);
             self.store.add_event(event)
         };
@@ -1342,6 +1671,7 @@ impl App {
                 format!("timeline-day:{}", self.focus.iso())
             }
             ViewKind::Agenda => "view:agenda".into(),
+            ViewKind::Year => format!("year-day:{}", self.focus.iso()),
         }
     }
 
@@ -1360,6 +1690,7 @@ impl App {
             "form:repeat-count" => {
                 if let Some(Dialog::New(form)) = &mut self.dialog {
                     form.field = 1;
+                    form.page = 1;
                 }
                 true
             }
@@ -1387,6 +1718,18 @@ impl App {
                 }
                 true
             }
+            "form:location" | "form:description" | "form:attendees" => {
+                if let Some(Dialog::New(form)) = &mut self.dialog {
+                    form.field = match id {
+                        "form:location" => 6,
+                        "form:description" => 7,
+                        _ => 8,
+                    };
+                    form.page = 0;
+                }
+                true
+            }
+            "calform:name" => matches!(self.dialog, Some(Dialog::Calendar(_))),
             "caldav:server" => {
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
                     form.field = 0;
@@ -1429,6 +1772,7 @@ impl App {
                 || id.starts_with("view:")
                 || id.starts_with("mini-day:")
                 || id.starts_with("month-day:")
+                || id.starts_with("year-day:")
                 || id.starts_with("timeline-day:")
             {
                 self.activate(&id);
@@ -1492,6 +1836,7 @@ impl App {
                     .map(|id| {
                         id.starts_with("mini-day:")
                             || id.starts_with("month-day:")
+                            || id.starts_with("year-day:")
                             || id.starts_with("timeline-day:")
                     })
                     .unwrap_or(false) =>
@@ -1575,6 +1920,7 @@ impl App {
                             || action_id.starts_with("view:")
                             || action_id.starts_with("mini-day:")
                             || action_id.starts_with("month-day:")
+                            || action_id.starts_with("year-day:")
                             || action_id.starts_with("timeline-day:"))
                     {
                         self.activate(&action_id);
@@ -1685,6 +2031,33 @@ impl App {
                     self.editing = true;
                 }
             }
+            "form:location" | "form:description" | "form:attendees" => {
+                if let Some(Dialog::New(form)) = &mut self.dialog {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    match action_id {
+                        "form:location" => {
+                            form.location = clean;
+                            form.field = 6;
+                        }
+                        "form:description" => {
+                            form.description = clean;
+                            form.field = 7;
+                        }
+                        _ => {
+                            form.attendees = clean;
+                            form.field = 8;
+                        }
+                    }
+                    form.page = 0;
+                    self.editing = true;
+                }
+            }
+            "calform:name" => {
+                if let Some(Dialog::Calendar(form)) = &mut self.dialog {
+                    form.name = text.chars().filter(|c| !c.is_control()).collect();
+                    self.editing = true;
+                }
+            }
             "caldav:server" => {
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
                     form.server_url = text.chars().filter(|c| !c.is_control()).collect();
@@ -1743,12 +2116,13 @@ impl App {
                     "week" => ViewKind::Week,
                     "day" => ViewKind::Day,
                     "agenda" => ViewKind::Agenda,
+                    "year" => ViewKind::Year,
                     _ => return,
                 };
             }
             return;
         }
-        for prefix in ["mini-day:", "month-day:", "timeline-day:"] {
+        for prefix in ["mini-day:", "month-day:", "timeline-day:", "year-day:"] {
             if let Some(iso) = id.strip_prefix(prefix) {
                 if self.dialog.is_none() {
                     if let Some(date) = parse_date(iso) {
@@ -1757,6 +2131,16 @@ impl App {
                 }
                 return;
             }
+        }
+        if let Some(n) = id.strip_prefix("calendar-edit:") {
+            if self.dialog.is_none() {
+                if let Ok(i) = n.parse::<usize>() {
+                    self.open_edit_calendar(i);
+                    self.editing = true;
+                    self.pending_focus = Some("calform:name".into());
+                }
+            }
+            return;
         }
         if let Some(n) = id.strip_prefix("calendar:") {
             if self.dialog.is_none() {
@@ -1843,6 +2227,9 @@ impl App {
             "dialog:bg" => self.close_dialog(),
             // ---- event form ----
             "form:title"
+            | "form:location"
+            | "form:description"
+            | "form:attendees"
             | "form:repeat-count"
             | "form:repeat-interval"
             | "form:absolute"
@@ -1867,12 +2254,116 @@ impl App {
             }
             "form:duration" => {
                 if let Some(Dialog::New(form)) = &mut self.dialog {
-                    form.duration_minutes = match form.duration_minutes {
-                        30 => 60,
-                        60 => 120,
-                        _ => 30,
+                    form.duration_minutes = if form.all_day {
+                        match form.duration_minutes {
+                            1440 => 2880,
+                            2880 => 4320,
+                            4320 => 10080,
+                            _ => 1440,
+                        }
+                    } else {
+                        match form.duration_minutes {
+                            30 => 60,
+                            60 => 120,
+                            120 => 240,
+                            _ => 30,
+                        }
                     };
                 }
+            }
+            "form:page-event" => {
+                if let Some(Dialog::New(form)) = &mut self.dialog {
+                    form.page = 0;
+                }
+                self.editing = false;
+            }
+            "form:page-reminders" => {
+                if let Some(Dialog::New(form)) = &mut self.dialog {
+                    form.page = 1;
+                }
+                self.editing = false;
+            }
+            "form:all-day" => {
+                if let Some(Dialog::New(form)) = &mut self.dialog {
+                    form.all_day = !form.all_day;
+                    if form.all_day && form.duration_minutes < 1440 {
+                        form.duration_minutes = 1440;
+                    }
+                    if !form.all_day && form.duration_minutes >= 1440 {
+                        form.duration_minutes = 60;
+                    }
+                }
+                self.editing = false;
+            }
+            "form:timezone" => {
+                if let Some(Dialog::New(form)) = &mut self.dialog {
+                    let zones = timezone_cycle(&form.event_timezone);
+                    let idx = zones
+                        .iter()
+                        .position(|z| {
+                            z.id == form.event_timezone.id && z.kind == form.event_timezone.kind
+                        })
+                        .unwrap_or(0);
+                    form.event_timezone = zones[(idx + 1) % zones.len()].clone();
+                }
+                self.editing = false;
+            }
+            "form:recurrence" => {
+                if let Some(Dialog::New(form)) = &mut self.dialog {
+                    form.recurrence_choice = match form.recurrence_choice {
+                        RecurrenceChoice::Custom => RecurrenceChoice::None,
+                        RecurrenceChoice::None => RecurrenceChoice::Daily,
+                        RecurrenceChoice::Daily => RecurrenceChoice::Weekly,
+                        RecurrenceChoice::Weekly => RecurrenceChoice::Monthly,
+                        RecurrenceChoice::Monthly => RecurrenceChoice::Yearly,
+                        RecurrenceChoice::Yearly => {
+                            if form.custom_recurrence.is_some() {
+                                RecurrenceChoice::Custom
+                            } else {
+                                RecurrenceChoice::None
+                            }
+                        }
+                    };
+                }
+                self.editing = false;
+            }
+            "form:recurrence-interval" => {
+                if let Some(Dialog::New(form)) = &mut self.dialog {
+                    form.recurrence_interval = form.recurrence_interval % 12 + 1;
+                }
+                self.editing = false;
+            }
+            "form:recurrence-end" => {
+                if let Some(Dialog::New(form)) = &mut self.dialog {
+                    form.recurrence_count = match form.recurrence_count {
+                        None => Some(5),
+                        Some(5) => Some(10),
+                        Some(10) => Some(20),
+                        Some(20) => Some(52),
+                        _ => None,
+                    };
+                }
+                self.editing = false;
+            }
+            "form:status" => {
+                if let Some(Dialog::New(form)) = &mut self.dialog {
+                    match (form.status, form.busy) {
+                        (EventStatus::Confirmed, true) => form.status = EventStatus::Tentative,
+                        (EventStatus::Tentative, _) => {
+                            form.status = EventStatus::Confirmed;
+                            form.busy = false;
+                        }
+                        (EventStatus::Confirmed, false) => {
+                            form.status = EventStatus::Cancelled;
+                            form.busy = true;
+                        }
+                        _ => {
+                            form.status = EventStatus::Confirmed;
+                            form.busy = true;
+                        }
+                    }
+                }
+                self.editing = false;
             }
             "form:calendar" => {
                 let n = self.store.calendars.len().max(1);
@@ -1983,7 +2474,13 @@ impl App {
             "detail:delete" => {
                 if let Some(Dialog::Detail { event_id, .. }) = &self.dialog {
                     let event_id = event_id.clone();
-                    if self.store.remove_event(&event_id) {
+                    let removed = match self.store.event(&event_id).cloned() {
+                        Some(event) if !event.is_override() => {
+                            self.store.remove_series(event.uid())
+                        }
+                        _ => usize::from(self.store.remove_event(&event_id)),
+                    };
+                    if removed > 0 {
                         self.reminder_engine.dismiss_event(&event_id);
                         self.status = "Event series deleted".into();
                         self.persist();
@@ -2023,6 +2520,64 @@ impl App {
                 if let Some(Dialog::Detail { event_id, .. }) = &self.dialog {
                     let event_id = event_id.clone();
                     self.restore_excluded_action(&event_id);
+                    if self.dialog.is_none() {
+                        self.editing = true;
+                        self.pending_focus = Some(self.day_focus_id());
+                    }
+                }
+            }
+            // ---- calendar management ----
+            "calendar-new" if self.dialog.is_none() => {
+                self.open_new_calendar();
+                self.editing = true;
+                self.pending_focus = Some("calform:name".into());
+            }
+            "calform:name" => self.sync_edit_focus(id),
+            "calform:color" => {
+                if let Some(Dialog::Calendar(form)) = &mut self.dialog {
+                    let idx = CALENDAR_COLORS
+                        .iter()
+                        .position(|c| *c == form.color_hex)
+                        .unwrap_or(0);
+                    form.color_hex = CALENDAR_COLORS[(idx + 1) % CALENDAR_COLORS.len()].to_string();
+                }
+                self.editing = false;
+            }
+            "calform:reminder" => {
+                if let Some(Dialog::Calendar(form)) = &mut self.dialog {
+                    form.default_reminder_minutes = match form.default_reminder_minutes {
+                        None => Some(5),
+                        Some(5) => Some(10),
+                        Some(10) => Some(15),
+                        Some(15) => Some(30),
+                        Some(30) => Some(60),
+                        Some(60) => Some(1440),
+                        _ => None,
+                    };
+                }
+                self.editing = false;
+            }
+            "calform:visible" => {
+                if let Some(Dialog::Calendar(form)) = &mut self.dialog {
+                    form.visible = !form.visible;
+                }
+                self.editing = false;
+            }
+            "calform:delete" => {
+                self.delete_calendar_form();
+                if self.dialog.is_none() {
+                    self.editing = true;
+                    self.pending_focus = Some(self.day_focus_id());
+                }
+            }
+            "calform:cancel" => {
+                if matches!(self.dialog, Some(Dialog::Calendar(_))) {
+                    self.close_dialog();
+                }
+            }
+            "calform:save" => {
+                if matches!(self.dialog, Some(Dialog::Calendar(_))) {
+                    self.save_calendar_form();
                     if self.dialog.is_none() {
                         self.editing = true;
                         self.pending_focus = Some(self.day_focus_id());
@@ -2075,7 +2630,7 @@ struct Layout {
     today_btn: Rect,
     prev_btn: Rect,
     next_btn: Rect,
-    view_btns: [Rect; 4],
+    view_btns: [Rect; 5],
     new_btn: Rect,
     sidebar: Rect,
     main: Rect,
@@ -2096,13 +2651,14 @@ fn layout(w: f32, h: f32) -> Layout {
     let prev_btn = Rect::new(pad + 84.0, bar_y, 36.0, 36.0);
     let next_btn = Rect::new(pad + 124.0, bar_y, 36.0, 36.0);
     let new_btn = Rect::new(w - pad - 132.0, bar_y, 132.0, 36.0);
-    let view_w = 76.0 * 4.0;
+    let view_w = 68.0 * 5.0;
     let vx = new_btn.x() - 12.0 - view_w;
     let view_btns = [
-        Rect::new(vx, bar_y, 76.0, 36.0),
-        Rect::new(vx + 76.0, bar_y, 76.0, 36.0),
-        Rect::new(vx + 152.0, bar_y, 76.0, 36.0),
-        Rect::new(vx + 228.0, bar_y, 76.0, 36.0),
+        Rect::new(vx, bar_y, 68.0, 36.0),
+        Rect::new(vx + 68.0, bar_y, 68.0, 36.0),
+        Rect::new(vx + 136.0, bar_y, 68.0, 36.0),
+        Rect::new(vx + 204.0, bar_y, 68.0, 36.0),
+        Rect::new(vx + 272.0, bar_y, 68.0, 36.0),
     ];
     let body_y = bar_y + 48.0;
     let sidebar = Rect::new(pad, body_y, 248.0, h - body_y - pad);
@@ -2180,9 +2736,10 @@ fn search_results_rect(l: &Layout, count: usize) -> Rect {
 
 fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
     let (dw, dh) = match app.dialog {
-        Some(Dialog::New(_)) => (520.0, 696.0),
+        Some(Dialog::New(_)) => (560.0, 740.0),
         Some(Dialog::CalDav(_)) => (560.0, 540.0),
-        _ => (500.0, 440.0),
+        Some(Dialog::Calendar(_)) => (480.0, 440.0),
+        _ => (520.0, 500.0),
     };
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
@@ -2216,7 +2773,11 @@ fn detail_button_rects(
         (
             Rect::new(r.x() + 24.0, y, 116.0, 38.0),
             "delete",
-            "Delete series".to_string(),
+            if recurring || has_excluded {
+                "Delete series".to_string()
+            } else {
+                "Delete event".to_string()
+            },
         ),
         (
             Rect::new(r.right() - 24.0 - 116.0 - 10.0 - 104.0, y, 104.0, 38.0),
@@ -2594,7 +3155,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.query.is_empty() {
         text.draw(
             &mut p,
-            "Search events…",
+            &format!("{}…", app.locale.search),
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
@@ -2612,7 +3173,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
 
     // Toolbar: Today / prev / next / period / views / New event.
-    button(app, text, &mut p, l.today_btn, "Today", false);
+    button(app, text, &mut p, l.today_btn, app.locale.today, false);
     for (btn, dir) in [(l.prev_btn, -1.0), (l.next_btn, 1.0)] {
         p.rounded_rect(
             btn,
@@ -2645,7 +3206,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         text,
         &mut p,
         &l.view_btns,
-        &["Month", "Week", "Day", "Agenda"],
+        &[
+            app.locale.view_label(ViewKind::Month),
+            app.locale.view_label(ViewKind::Week),
+            app.locale.view_label(ViewKind::Day),
+            app.locale.view_label(ViewKind::Agenda),
+            app.locale.view_label(ViewKind::Year),
+        ],
         view_idx,
     );
     // New event (brand) with a drawn plus.
@@ -2673,7 +3240,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     text.draw(
         &mut p,
-        "New event",
+        app.locale.new_event,
         nb.x() + 38.0,
         nb.center().y + 5.0,
         13.5,
@@ -2686,6 +3253,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             ViewKind::Week => "week",
             ViewKind::Day => "day",
             ViewKind::Agenda => "week",
+            ViewKind::Year => "year",
         };
         app.hits.push_semantic(
             l.today_btn,
@@ -2714,6 +3282,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             ("view:week", "Week view", 'w'),
             ("view:day", "Day view", 'd'),
             ("view:agenda", "Agenda view", 'a'),
+            ("view:year", "Year view", 'y'),
         ]
         .iter()
         .enumerate()
@@ -2747,6 +3316,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         ViewKind::Week => draw_week(app, text, &mut p, &l),
         ViewKind::Day => draw_day(app, text, &mut p, &l),
         ViewKind::Agenda => draw_agenda(app, text, &mut p, &l),
+        ViewKind::Year => draw_year(app, text, &mut p, &l),
     }
 
     // Search results: opaque card over everything below the search box.
@@ -2887,7 +3457,11 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     let blocked = app.is_syncing();
 
     // Mini month.
-    let mini_title = format!("{} {}", app.focus.month_name(), app.focus.year);
+    let mini_title = format!(
+        "{} {}",
+        app.locale.month_name(app.focus.month),
+        app.focus.year
+    );
     text.draw(p, &mini_title, sb.x() + 16.0, geom.mini_title_y, 15.0, fg);
     let cell_w = geom.mini_grid.width() / 7.0;
     let cell_h = geom.mini_grid.height() / 6.0;
@@ -2895,7 +3469,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         let wd = Weekday::from_index(app.week_start().index() + i);
         text.draw_center(
             p,
-            &wd.short()[..1],
+            &app.locale.weekday_short(wd)[..1],
             geom.mini_grid.x() + cell_w * (i as f32 + 0.5),
             geom.mini_grid.y() - 6.0,
             11.0,
@@ -2957,12 +3531,37 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     // Calendars with visibility toggles.
     text.draw(
         p,
-        "MY CALENDARS",
+        &app.locale.calendars.to_uppercase(),
         sb.x() + 16.0,
         geom.calendars_y - 12.0,
         11.5,
         faint,
     );
+    // Add-calendar button at the heading's right edge.
+    {
+        let add_r = Rect::new(sb.right() - 40.0, geom.calendars_y - 28.0, 24.0, 24.0);
+        p.rounded_rect(add_r, 7.0, Color::WHITE.with_alpha(20));
+        p.border(add_r, 7.0, 1.0, Color::WHITE.with_alpha(36));
+        p.line(
+            Point::new(add_r.center().x, add_r.center().y - 5.0),
+            Point::new(add_r.center().x, add_r.center().y + 5.0),
+            2.0,
+            fg,
+        );
+        p.line(
+            Point::new(add_r.center().x - 5.0, add_r.center().y),
+            Point::new(add_r.center().x + 5.0, add_r.center().y),
+            2.0,
+            fg,
+        );
+        if !modal {
+            app.hits.push_semantic(
+                add_r,
+                "calendar-new",
+                HitMeta::button("Add calendar").disabled(blocked),
+            );
+        }
+    }
     for (i, cal) in app.store.calendars.iter().enumerate() {
         let r = cal_row_rect(sb, &geom, i);
         if r.contains(app.hover) {
@@ -3005,11 +3604,19 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw_right(
             p,
             &count.to_string(),
-            r.right() - 8.0,
+            r.right() - 36.0,
             r.center().y + 5.0,
             12.0,
             faint,
         );
+        // Edit affordance: three dots at the row's right edge.
+        for d in 0..3 {
+            p.circle(
+                Point::new(r.right() - 16.0, r.center().y - 6.0 + d as f32 * 6.0),
+                1.8,
+                faint,
+            );
+        }
         if !modal {
             app.hits.push_semantic(
                 r,
@@ -3024,6 +3631,13 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                 .group("Calendars")
                 .checked(cal.visible)
                 .disabled(blocked),
+            );
+            app.hits.push_semantic(
+                Rect::new(r.right() - 28.0, r.y(), 28.0, r.height()),
+                format!("calendar-edit:{i}"),
+                HitMeta::button(format!("Edit {} calendar", cal.name))
+                    .group("Calendar edit")
+                    .disabled(blocked),
             );
         }
     }
@@ -3302,7 +3916,7 @@ fn draw_month(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         let wd = Weekday::from_index(app.week_start().index() + i);
         text.draw(
             p,
-            wd.short(),
+            app.locale.weekday_short(wd),
             grid.x() + cell_w * i as f32 + 8.0,
             main.y() + 28.0,
             12.5,
@@ -3451,6 +4065,99 @@ fn draw_month(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                             .disabled(true),
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Year view: 12 mini months (4x3), day density dots, click a
+/// day to select it (double-click path: Enter opens Day via the
+/// view switch; selection follows focus like other day grids).
+fn draw_year(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = app.theme;
+    let modal = app.dialog.is_some();
+    let blocked = app.is_syncing();
+    let main = l.main;
+    let view = year_view(
+        &app.store,
+        app.focus.year,
+        app.week_start(),
+        app.today,
+        app.focus,
+    );
+    let cols = 4.0;
+    let rows = 3.0;
+    let pad = 14.0;
+    let cell_w = (main.width() - pad * (cols + 1.0)) / cols;
+    let cell_h = (main.height() - pad * (rows + 1.0)) / rows;
+    for (i, month) in view.months.iter().enumerate() {
+        let mx = main.x() + pad + (i % 4) as f32 * (cell_w + pad);
+        let my = main.y() + pad + (i / 4) as f32 * (cell_h + pad);
+        let mr = Rect::new(mx, my, cell_w, cell_h);
+        p.rounded_rect(mr, 10.0, t.dialog_card());
+        p.border(mr, 10.0, 1.0, t.border);
+        text.draw(
+            p,
+            app.locale.month_name(month.month),
+            mx + 10.0,
+            my + 20.0,
+            13.5,
+            if month.month == app.focus.month {
+                BRAND
+            } else {
+                t.text
+            },
+        );
+        let grid = Rect::new(mx + 6.0, my + 28.0, cell_w - 12.0, cell_h - 36.0);
+        let dw = grid.width() / 7.0;
+        let dh = grid.height() / 6.0;
+        for (j, cell) in month.cells.iter().enumerate() {
+            let cx = grid.x() + dw * ((j % 7) as f32 + 0.5);
+            let cy = grid.y() + dh * ((j / 7) as f32 + 0.5);
+            if cell.is_today {
+                p.circle(Point::new(cx, cy), 9.0, BRAND);
+            } else if cell.is_selected {
+                p.circle_border(Point::new(cx, cy), 9.0, 1.6, BRAND);
+            }
+            let col = if cell.is_today {
+                Color::WHITE
+            } else if cell.in_month {
+                t.text
+            } else {
+                t.text_faint
+            };
+            text.draw_center(p, &cell.date.day.to_string(), cx, cy + 3.5, 10.5, col);
+            if cell.event_count > 0 && !cell.is_today {
+                // Density: 1 dot, 2 dots, 3 dots for 3+.
+                let dots = cell.event_count.min(3);
+                for d in 0..dots {
+                    p.circle(
+                        Point::new(cx + (d as f32 - (dots - 1) as f32 / 2.0) * 5.0, cy + 8.0),
+                        1.6,
+                        BRAND,
+                    );
+                }
+            }
+            if !modal && cell.in_month {
+                app.hits.push_semantic(
+                    Rect::new(
+                        grid.x() + dw * (j % 7) as f32,
+                        grid.y() + dh * (j / 7) as f32,
+                        dw,
+                        dh,
+                    ),
+                    format!("year-day:{}", cell.date.iso()),
+                    HitMeta::button(date_label(
+                        cell.date,
+                        app.today,
+                        cell.is_selected,
+                        cell.event_count,
+                    ))
+                    .role(ui::Role::ListItem)
+                    .group("Year days")
+                    .selected(cell.is_selected)
+                    .disabled(blocked),
+                );
             }
         }
     }
@@ -4014,16 +4721,17 @@ fn draw_search_results(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) 
 
 // ---------- dialogs (opaque overlays, including in Glass) ----------
 fn dialog_field_rects(r: Rect) -> Vec<Rect> {
-    // Title input + 11 option rows (relative reminder + its
-    // repeat pair, absolute reminder + its repeat pair, and
-    // the convert row).
-    (0..12)
+    // 14 rows on the Event page (Reminders uses the first 7),
+    // pitch fitted between the subtitle and the hint line.
+    let top = r.y() + 78.0;
+    let pitch = ((r.bottom() - 92.0) - top) / 14.0;
+    (0..14)
         .map(|i| {
             Rect::new(
                 r.x() + 24.0,
-                r.y() + 78.0 + i as f32 * 44.0,
+                top + i as f32 * pitch,
                 r.width() - 48.0,
-                36.0,
+                pitch - 6.0,
             )
         })
         .collect()
@@ -4064,6 +4772,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             Some(Dialog::New(_)) => "New event dialog",
             Some(Dialog::Detail { .. }) => "Event details dialog",
             Some(Dialog::CalDav(_)) => "CalDAV sync dialog",
+            Some(Dialog::Calendar(_)) => "Calendar dialog",
             None => "Dialog",
         })
         .role(ui::Role::Dialog)
@@ -4084,12 +4793,51 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 20.0,
                 t.text,
             );
+            // Page tabs: Event | Reminders.
+            let tab_y = r.y() + 18.0;
+            for (i, (id, label)) in [
+                ("form:page-event", "Event"),
+                ("form:page-reminders", "Reminders"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let tr = Rect::new(
+                    r.right() - 24.0 - 208.0 + i as f32 * 104.0,
+                    tab_y,
+                    100.0,
+                    32.0,
+                );
+                let selected = form.page == i;
+                p.rounded_rect(tr, 8.0, if selected { BRAND } else { t.dialog_card() });
+                p.border(tr, 8.0, 1.0, if selected { BRAND } else { t.border });
+                text.draw_center(
+                    p,
+                    label,
+                    tr.center().x,
+                    tr.center().y + 5.0,
+                    13.0,
+                    if selected { Color::WHITE } else { t.text_muted },
+                );
+                app.hits.push_semantic(
+                    tr,
+                    *id,
+                    HitMeta::button(format!("{label} page"))
+                        .role(ui::Role::RadioButton)
+                        .group("Event dialog pages")
+                        .checked(selected)
+                        .selected(selected)
+                        .disabled(blocked),
+                );
+            }
             text.draw(
                 p,
-                if form.editing_id.is_some() {
-                    "Editing the series; recurrence and attendees are kept."
+                if form.page == 1 {
+                    "Reminders for this event. Relative fires each occurrence; absolute fires once."
+                } else if form.editing_id.is_some() {
+                    "Editing the series. A custom recurrence rule is kept unless you change Repeats."
                 } else {
-                    "Click a row to change it. Type title, repeats, or absolute time."
+                    "Click a row to change it. Type in title, location, notes or attendees."
                 },
                 r.x() + 24.0,
                 r.y() + 62.0,
@@ -4103,114 +4851,263 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .get(form.calendar_idx % app.store.calendars.len().max(1))
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| "(none)".into());
-            let rows: Vec<(String, String)> = vec![
-                (
-                    "Title".into(),
-                    if form.title.is_empty() {
-                        "Untitled event".into()
-                    } else {
-                        form.title.clone()
-                    },
-                ),
-                ("Date".into(), form.date.pretty()),
-                (
-                    "Starts".into(),
-                    TimeOfDay::hm(form.start_hour, form.start_minute).pretty12(),
-                ),
-                (
-                    "Duration".into(),
-                    match form.duration_minutes {
-                        30 => "30 minutes".into(),
-                        60 => "1 hour".into(),
-                        120 => "2 hours".into(),
-                        m => format!("{m} minutes"),
-                    },
-                ),
-                ("Calendar".into(), cal_name),
-                (
-                    "Reminder".into(),
-                    form.reminder_minutes
-                        .map(|m| Reminder::display(m).label())
-                        .unwrap_or_else(|| "None".into()),
-                ),
-                (
-                    "Repeat".into(),
-                    if form.repeat_count.trim().is_empty() {
-                        "Off".into()
-                    } else {
-                        match form.repeat_count.trim().parse::<u32>() {
-                            Ok(1) => "1 more time".into(),
-                            Ok(n) => format!("{n} more times"),
-                            Err(_) => form.repeat_count.clone(),
-                        }
-                    },
-                ),
-                ("Repeat every".into(), {
-                    let amount = form.repeat_interval_amount.trim();
-                    if amount.is_empty() {
-                        format!("— {}", form.repeat_interval_unit.label(2))
-                    } else {
-                        let n: i64 = amount.parse().unwrap_or(2);
-                        format!("{amount} {}", form.repeat_interval_unit.label(n))
-                    }
-                }),
-                (
-                    "At (absolute)".into(),
-                    if form.abs_at.trim().is_empty() {
-                        "None - type YYYY-MM-DD HH:MM".into()
-                    } else {
-                        format!(
-                            "{} {}",
-                            form.abs_at.trim(),
-                            absolute_zone_suffix(&form.abs_timezone)
-                        )
-                    },
-                ),
-                (
-                    "At repeat".into(),
-                    if form.abs_repeat_count.trim().is_empty() {
-                        "Off".into()
-                    } else {
-                        match form.abs_repeat_count.trim().parse::<u32>() {
-                            Ok(1) => "1 more time".into(),
-                            Ok(n) => format!("{n} more times"),
-                            Err(_) => form.abs_repeat_count.clone(),
-                        }
-                    },
-                ),
-                ("At repeat every".into(), {
-                    let amount = form.abs_repeat_interval_amount.trim();
-                    if amount.is_empty() {
-                        format!("— {}", form.abs_repeat_interval_unit.label(2))
-                    } else {
-                        let n: i64 = amount.parse().unwrap_or(2);
-                        format!("{amount} {}", form.abs_repeat_interval_unit.label(n))
-                    }
-                }),
-                (
-                    "Convert".into(),
-                    match (
-                        form.reminder_minutes.is_some(),
-                        !form.abs_at.trim().is_empty(),
-                    ) {
-                        (true, true) => "Clear one reminder first".into(),
-                        (true, false) => "Relative -> Absolute (fires once)".into(),
-                        (false, true) => "Absolute -> Relative (each occurrence)".into(),
-                        (false, false) => "Set a reminder first".into(),
-                    },
-                ),
-            ];
-            // Keyboard focus: title 0, repeat count 6, repeat
-            // interval 7, absolute instant 8, absolute repeat
-            // count 9, absolute interval 10.
-            let focused_row = [0usize, 6, 7, 8, 9, 10][form.field.min(5)];
-            for (i, ((label, value), fr)) in rows.iter().zip(&fields).enumerate() {
-                p.rounded_rect(*fr, 9.0, t.dialog_card());
+            // (label, value, hit id, is_text)
+            let rows: Vec<(String, String, &'static str, bool)> = if form.page == 0 {
+                vec![
+                    (
+                        "Title".into(),
+                        if form.title.is_empty() {
+                            "Untitled event".into()
+                        } else {
+                            form.title.clone()
+                        },
+                        "form:title",
+                        true,
+                    ),
+                    (
+                        "Location".into(),
+                        if form.location.is_empty() {
+                            "Add location".into()
+                        } else {
+                            form.location.clone()
+                        },
+                        "form:location",
+                        true,
+                    ),
+                    (
+                        "Notes".into(),
+                        if form.description.is_empty() {
+                            "Add notes".into()
+                        } else {
+                            form.description.clone()
+                        },
+                        "form:description",
+                        true,
+                    ),
+                    (
+                        "Attendees".into(),
+                        if form.attendees.is_empty() {
+                            "Add emails, comma separated".into()
+                        } else {
+                            form.attendees.clone()
+                        },
+                        "form:attendees",
+                        true,
+                    ),
+                    ("Date".into(), form.date.pretty(), "form:date-next", false),
+                    (
+                        "Starts".into(),
+                        if form.all_day {
+                            "All day".into()
+                        } else {
+                            TimeOfDay::hm(form.start_hour, form.start_minute).pretty12()
+                        },
+                        "form:start",
+                        false,
+                    ),
+                    (
+                        "Duration".into(),
+                        if form.all_day {
+                            let days = (form.duration_minutes / 1440).max(1);
+                            if days == 1 {
+                                "1 day".into()
+                            } else {
+                                format!("{days} days")
+                            }
+                        } else {
+                            match form.duration_minutes {
+                                30 => "30 minutes".into(),
+                                60 => "1 hour".into(),
+                                120 => "2 hours".into(),
+                                240 => "4 hours".into(),
+                                m => format!("{m} minutes"),
+                            }
+                        },
+                        "form:duration",
+                        false,
+                    ),
+                    (
+                        "All day".into(),
+                        if form.all_day {
+                            "On".into()
+                        } else {
+                            "Off".into()
+                        },
+                        "form:all-day",
+                        false,
+                    ),
+                    ("Calendar".into(), cal_name, "form:calendar", false),
+                    (
+                        "Timezone".into(),
+                        form.event_timezone.label(),
+                        "form:timezone",
+                        false,
+                    ),
+                    (
+                        "Repeats".into(),
+                        recurrence_choice_label(form),
+                        "form:recurrence",
+                        false,
+                    ),
+                    (
+                        "Every".into(),
+                        match form.recurrence_choice {
+                            RecurrenceChoice::None | RecurrenceChoice::Custom => "—".into(),
+                            _ => format!(
+                                "{} {}",
+                                form.recurrence_interval,
+                                match form.recurrence_choice {
+                                    RecurrenceChoice::Daily => "day(s)",
+                                    RecurrenceChoice::Weekly => "week(s)",
+                                    RecurrenceChoice::Monthly => "month(s)",
+                                    _ => "year(s)",
+                                }
+                            ),
+                        },
+                        "form:recurrence-interval",
+                        false,
+                    ),
+                    (
+                        "Ends".into(),
+                        match form.recurrence_choice {
+                            RecurrenceChoice::None | RecurrenceChoice::Custom => "—".into(),
+                            _ => match form.recurrence_count {
+                                None => "Never".into(),
+                                Some(n) => format!("After {n} times"),
+                            },
+                        },
+                        "form:recurrence-end",
+                        false,
+                    ),
+                    (
+                        "Status".into(),
+                        match (form.status, form.busy) {
+                            (EventStatus::Tentative, _) => "Tentative".into(),
+                            (EventStatus::Cancelled, _) => "Cancelled".into(),
+                            (_, false) => "Free".into(),
+                            _ => "Busy".into(),
+                        },
+                        "form:status",
+                        false,
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "Reminder".into(),
+                        form.reminder_minutes
+                            .map(|m| Reminder::display(m).label())
+                            .unwrap_or_else(|| "None".into()),
+                        "form:reminder",
+                        false,
+                    ),
+                    (
+                        "Repeat".into(),
+                        if form.repeat_count.trim().is_empty() {
+                            "Off".into()
+                        } else {
+                            match form.repeat_count.trim().parse::<u32>() {
+                                Ok(1) => "1 more time".into(),
+                                Ok(n) => format!("{n} more times"),
+                                Err(_) => form.repeat_count.clone(),
+                            }
+                        },
+                        "form:repeat-count",
+                        true,
+                    ),
+                    (
+                        "Repeat every".into(),
+                        {
+                            let amount = form.repeat_interval_amount.trim();
+                            if amount.is_empty() {
+                                format!("— {}", form.repeat_interval_unit.label(2))
+                            } else {
+                                let n: i64 = amount.parse().unwrap_or(2);
+                                format!("{amount} {}", form.repeat_interval_unit.label(n))
+                            }
+                        },
+                        "form:repeat-interval",
+                        true,
+                    ),
+                    (
+                        "At (absolute)".into(),
+                        if form.abs_at.trim().is_empty() {
+                            "None - type YYYY-MM-DD HH:MM".into()
+                        } else {
+                            format!(
+                                "{} {}",
+                                form.abs_at.trim(),
+                                absolute_zone_suffix(&form.abs_timezone)
+                            )
+                        },
+                        "form:absolute",
+                        true,
+                    ),
+                    (
+                        "At repeat".into(),
+                        if form.abs_repeat_count.trim().is_empty() {
+                            "Off".into()
+                        } else {
+                            match form.abs_repeat_count.trim().parse::<u32>() {
+                                Ok(1) => "1 more time".into(),
+                                Ok(n) => format!("{n} more times"),
+                                Err(_) => form.abs_repeat_count.clone(),
+                            }
+                        },
+                        "form:abs-repeat-count",
+                        true,
+                    ),
+                    (
+                        "At repeat every".into(),
+                        {
+                            let amount = form.abs_repeat_interval_amount.trim();
+                            if amount.is_empty() {
+                                format!("— {}", form.abs_repeat_interval_unit.label(2))
+                            } else {
+                                let n: i64 = amount.parse().unwrap_or(2);
+                                format!("{amount} {}", form.abs_repeat_interval_unit.label(n))
+                            }
+                        },
+                        "form:abs-repeat-interval",
+                        true,
+                    ),
+                    (
+                        "Convert".into(),
+                        match (
+                            form.reminder_minutes.is_some(),
+                            !form.abs_at.trim().is_empty(),
+                        ) {
+                            (true, true) => "Clear one reminder first".into(),
+                            (true, false) => "Relative -> Absolute (fires once)".into(),
+                            (false, true) => "Absolute -> Relative (each occurrence)".into(),
+                            (false, false) => "Set a reminder first".into(),
+                        },
+                        "form:convert",
+                        false,
+                    ),
+                ]
+            };
+            // Focused text row on the visible page.
+            let focused_id = match form.field {
+                0 => "form:title",
+                1 => "form:repeat-count",
+                2 => "form:repeat-interval",
+                3 => "form:absolute",
+                4 => "form:abs-repeat-count",
+                5 => "form:abs-repeat-interval",
+                6 => "form:location",
+                7 => "form:description",
+                _ => "form:attendees",
+            };
+            for (i, (label, value, id, is_text)) in rows.iter().enumerate() {
+                let fr = fields[i];
+                let focused = *id == focused_id;
+                p.rounded_rect(fr, 9.0, t.dialog_card());
                 p.border(
-                    *fr,
+                    fr,
                     9.0,
-                    if i == focused_row { 1.6 } else { 1.0 },
-                    if i == focused_row { BRAND } else { t.border },
+                    if focused { 1.6 } else { 1.0 },
+                    if focused { BRAND } else { t.border },
                 );
                 text.draw(
                     p,
@@ -4221,170 +5118,135 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     t.text_muted,
                 );
                 let vx = fr.x() + 118.0;
-                // Repeat rows dim when they cannot take effect
-                // (no reminder, or repeat off for the interval);
-                // they stay editable and the hint line explains.
-                let dimmed = (i == 6 && form.reminder_minutes.is_none())
-                    || (i == 7
-                        && (form.reminder_minutes.is_none()
-                            || form.repeat_count.trim().is_empty()))
-                    || (i == 9 && form.abs_at.trim().is_empty())
-                    || (i == 10
-                        && (form.abs_at.trim().is_empty()
-                            || form.abs_repeat_count.trim().is_empty()))
-                    || (i == 11
-                        && form.reminder_minutes.is_some() == !form.abs_at.trim().is_empty());
-                let vcol = if (i == 0 && form.title.is_empty())
-                    || (i == 6 && form.repeat_count.trim().is_empty())
-                    || (i == 8 && form.abs_at.trim().is_empty())
-                    || (i == 9 && form.abs_repeat_count.trim().is_empty())
-                    || dimmed
-                {
-                    t.text_faint
-                } else {
-                    t.text
-                };
+                let placeholder = (form.page == 0
+                    && ((i == 0 && form.title.is_empty())
+                        || (i == 1 && form.location.is_empty())
+                        || (i == 2 && form.description.is_empty())
+                        || (i == 3 && form.attendees.is_empty())))
+                    || (form.page == 1
+                        && ((i == 1 && form.repeat_count.trim().is_empty())
+                            || (i == 3 && form.abs_at.trim().is_empty())
+                            || (i == 4 && form.abs_repeat_count.trim().is_empty())));
                 text.draw(
                     p,
                     &text.fit(value, 14.0, fr.right() - vx - 34.0),
                     vx,
                     fr.center().y + 5.0,
                     14.0,
-                    vcol,
+                    if placeholder { t.text_faint } else { t.text },
                 );
-                if i == 1 || i == 6 || i == 9 {
-                    // Date / repeat counts: step down / up.
-                    chevron(p, fr.right() - 42.0, fr.center().y, -1.0, t.text_faint);
-                    chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
-                } else if i > 0 && i != 8 {
-                    // Others cycle; on Repeat every the chevron
-                    // cycles the unit (minutes/hours/days/...).
-                    // Row 8 is typed text, no chevron.
+                if !is_text {
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
                 }
-            }
-            {
-                let row_label = |i: usize| format!("{}: {}", rows[i].0, rows[i].1);
-                let text_meta = |i: usize| {
-                    HitMeta::button(row_label(i))
+                let row_label = format!("{label}: {value}");
+                let meta = if *is_text {
+                    HitMeta::button(row_label)
                         .role(ui::Role::TextField)
                         .group("Event fields")
                         .disabled(blocked)
-                };
-                let cycle_meta = |i: usize| {
-                    HitMeta::button(format!("{}. Activate to change", row_label(i)))
+                } else {
+                    HitMeta::button(format!("{row_label}. Activate to change"))
                         .group("Event fields")
                         .disabled(blocked)
                 };
-                app.hits
-                    .push_semantic(fields[0], "form:title", text_meta(0));
-                app.hits
-                    .push_semantic(fields[1], "form:date-next", cycle_meta(1));
-                app.hits.push_semantic(
-                    Rect::new(fields[1].right() - 54.0, fields[1].y(), 24.0, 36.0),
-                    "form:date-prev",
-                    HitMeta::button(format!("Previous day. {}", row_label(1)))
-                        .group("Event fields")
-                        .disabled(blocked),
-                );
-                app.hits
-                    .push_semantic(fields[2], "form:start", cycle_meta(2));
-                app.hits
-                    .push_semantic(fields[3], "form:duration", cycle_meta(3));
-                app.hits
-                    .push_semantic(fields[4], "form:calendar", cycle_meta(4));
-                app.hits
-                    .push_semantic(fields[5], "form:reminder", cycle_meta(5));
-                for (row, count_id, dec_id, inc_id) in [
-                    (
-                        6usize,
-                        "form:repeat-count",
-                        "form:repeat-dec",
-                        "form:repeat-inc",
-                    ),
-                    (
-                        9usize,
-                        "form:abs-repeat-count",
-                        "form:abs-repeat-dec",
-                        "form:abs-repeat-inc",
-                    ),
-                ] {
-                    let fr = fields[row];
-                    app.hits.push_semantic(
-                        Rect::new(fr.x(), fr.y(), fr.width() - 54.0, fr.height()),
-                        count_id,
-                        text_meta(row),
-                    );
+                app.hits.push_semantic(fr, *id, meta);
+                // Stepper sub-hits: date prev, repeat count -/+,
+                // repeat interval unit.
+                if *id == "form:date-next" {
                     app.hits.push_semantic(
                         Rect::new(fr.right() - 54.0, fr.y(), 24.0, fr.height()),
-                        dec_id,
-                        HitMeta::button(format!("Decrease. {}", row_label(row)))
-                            .group("Event fields")
-                            .disabled(blocked),
-                    );
-                    app.hits.push_semantic(
-                        Rect::new(fr.right() - 30.0, fr.y(), 30.0, fr.height()),
-                        inc_id,
-                        HitMeta::button(format!("Increase. {}", row_label(row)))
+                        "form:date-prev",
+                        HitMeta::button(format!("Previous day. {label}: {value}"))
                             .group("Event fields")
                             .disabled(blocked),
                     );
                 }
-                for (row, amount_id, unit_id) in [
-                    (7usize, "form:repeat-interval", "form:repeat-unit"),
-                    (10usize, "form:abs-repeat-interval", "form:abs-repeat-unit"),
-                ] {
-                    let fr = fields[row];
-                    app.hits.push_semantic(
-                        Rect::new(fr.x(), fr.y(), fr.width() - 30.0, fr.height()),
-                        amount_id,
-                        text_meta(row),
-                    );
-                    app.hits.push_semantic(
-                        Rect::new(fr.right() - 30.0, fr.y(), 30.0, fr.height()),
-                        unit_id,
-                        HitMeta::button(format!("Change unit. {}", row_label(row)))
-                            .group("Event fields")
-                            .disabled(blocked),
-                    );
-                }
-                app.hits
-                    .push_semantic(fields[8], "form:absolute", text_meta(8));
-                app.hits.push_semantic(
-                    fields[11],
-                    "form:convert",
-                    HitMeta::button(row_label(11))
-                        .group("Event fields")
-                        .disabled(blocked),
-                );
-                app.hits.push_semantic(
-                    cancel,
-                    "form:cancel",
-                    HitMeta::button("Cancel")
-                        .group("Event actions")
-                        .access_key('c')
-                        .disabled(blocked),
-                );
-                app.hits.push_semantic(
-                    primary,
-                    "form:save",
-                    HitMeta::button(if form.editing_id.is_some() {
-                        "Save changes"
+                if *id == "form:repeat-count" || *id == "form:abs-repeat-count" {
+                    let (dec, inc) = if *id == "form:repeat-count" {
+                        ("form:repeat-dec", "form:repeat-inc")
                     } else {
-                        "Save event"
-                    })
-                    .group("Event actions")
-                    .access_key('s')
-                    .shortcut("Enter")
-                    .disabled(blocked),
-                );
+                        ("form:abs-repeat-dec", "form:abs-repeat-inc")
+                    };
+                    app.hits.push_semantic(
+                        Rect::new(fr.right() - 54.0, fr.y(), 24.0, fr.height()),
+                        dec,
+                        HitMeta::button(format!("Decrease. {label}: {value}"))
+                            .group("Event fields")
+                            .disabled(blocked),
+                    );
+                    app.hits.push_semantic(
+                        Rect::new(fr.right() - 30.0, fr.y(), 30.0, fr.height()),
+                        inc,
+                        HitMeta::button(format!("Increase. {label}: {value}"))
+                            .group("Event fields")
+                            .disabled(blocked),
+                    );
+                    chevron(p, fr.right() - 42.0, fr.center().y, -1.0, t.text_faint);
+                    chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
+                }
+                if *id == "form:repeat-interval" || *id == "form:abs-repeat-interval" {
+                    let unit = if *id == "form:repeat-interval" {
+                        "form:repeat-unit"
+                    } else {
+                        "form:abs-repeat-unit"
+                    };
+                    app.hits.push_semantic(
+                        Rect::new(fr.right() - 30.0, fr.y(), 30.0, fr.height()),
+                        unit,
+                        HitMeta::button(format!("Change unit. {label}: {value}"))
+                            .group("Event fields")
+                            .disabled(blocked),
+                    );
+                    chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
+                }
             }
-            let (hint, hint_is_error) = repeat_hint(form);
+            app.hits.push_semantic(
+                cancel,
+                "form:cancel",
+                HitMeta::button("Cancel")
+                    .group("Event actions")
+                    .access_key('c')
+                    .disabled(blocked),
+            );
+            app.hits.push_semantic(
+                primary,
+                "form:save",
+                HitMeta::button(if form.editing_id.is_some() {
+                    "Save changes"
+                } else {
+                    "Save event"
+                })
+                .group("Event actions")
+                .access_key('s')
+                .shortcut("Enter")
+                .disabled(blocked),
+            );
+            let (hint, hint_is_error) = if form.page == 1 {
+                repeat_hint(form)
+            } else {
+                (
+                    match form.recurrence_choice {
+                        RecurrenceChoice::Custom => {
+                            "Custom recurrence preserved. Cycle Repeats to replace it.".into()
+                        }
+                        RecurrenceChoice::None => {
+                            "One-time event. Reminders are on the Reminders page.".into()
+                        }
+                        _ => format!(
+                            "Repeats: {}. Reminders are on the Reminders page.",
+                            form_recurrence(form)
+                                .map(|r| r.describe())
+                                .unwrap_or_default()
+                        ),
+                    },
+                    false,
+                )
+            };
             text.draw(
                 p,
                 &text.fit(&hint, 12.5, r.width() - 48.0),
                 r.x() + 24.0,
-                r.y() + 616.0,
+                r.bottom() - 76.0,
                 12.5,
                 if hint_is_error {
                     t.danger
@@ -4481,6 +5343,30 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if !event.attendees.is_empty() {
                 rows.push(("Attendees".into(), event.attendees.join(", ")));
             }
+            if !event.organizer.is_empty() {
+                rows.push(("Organizer".into(), event.organizer.clone()));
+            }
+            if !event.categories.is_empty() {
+                rows.push(("Categories".into(), event.categories.join(", ")));
+            }
+            if !event.url.is_empty() {
+                rows.push(("URL".into(), event.url.clone()));
+            }
+            rows.push((
+                "Status".into(),
+                match (event.status, event.busy) {
+                    (EventStatus::Tentative, _) => "Tentative".into(),
+                    (EventStatus::Cancelled, _) => "Cancelled".into(),
+                    (_, false) => "Free".into(),
+                    _ => "Busy".into(),
+                },
+            ));
+            if let Some(rid) = event.recurrence_id {
+                rows.push((
+                    "Override of".into(),
+                    format!("{} occurrence", rid.date.pretty()),
+                ));
+            }
             if !event.description.is_empty() {
                 rows.push(("Notes".into(), event.description.clone()));
             }
@@ -4537,6 +5423,168 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     action == "close" || action == "edit",
                 );
             }
+        }
+        Some(Dialog::Calendar(form)) => {
+            text.draw(
+                p,
+                if form.editing_idx.is_some() {
+                    "Edit calendar"
+                } else {
+                    "New calendar"
+                },
+                r.x() + 24.0,
+                r.y() + 40.0,
+                20.0,
+                t.text,
+            );
+            text.draw(
+                p,
+                "Name, colour and the reminder new events start with.",
+                r.x() + 24.0,
+                r.y() + 62.0,
+                12.5,
+                t.text_muted,
+            );
+            let rows: Vec<(String, String, &'static str, bool)> = vec![
+                (
+                    "Name".into(),
+                    if form.name.is_empty() {
+                        "Calendar name".into()
+                    } else {
+                        form.name.clone()
+                    },
+                    "calform:name",
+                    true,
+                ),
+                (
+                    "Colour".into(),
+                    form.color_hex.clone(),
+                    "calform:color",
+                    false,
+                ),
+                (
+                    "Default reminder".into(),
+                    form.default_reminder_minutes
+                        .map(|m| Reminder::display(m).label())
+                        .unwrap_or_else(|| "None".into()),
+                    "calform:reminder",
+                    false,
+                ),
+                (
+                    "Shown".into(),
+                    if form.visible {
+                        "Yes".into()
+                    } else {
+                        "No".into()
+                    },
+                    "calform:visible",
+                    false,
+                ),
+            ];
+            for (i, (label, value, id, is_text)) in rows.iter().enumerate() {
+                let fr = Rect::new(
+                    r.x() + 24.0,
+                    r.y() + 84.0 + i as f32 * 52.0,
+                    r.width() - 48.0,
+                    42.0,
+                );
+                p.rounded_rect(fr, 9.0, t.dialog_card());
+                p.border(fr, 9.0, 1.0, t.border);
+                text.draw(
+                    p,
+                    label,
+                    fr.x() + 14.0,
+                    fr.center().y + 5.0,
+                    12.5,
+                    t.text_muted,
+                );
+                let vx = fr.x() + 150.0;
+                if *id == "calform:color" {
+                    if let Some(color) = Color::from_hex(&form.color_hex) {
+                        p.rounded_rect(Rect::new(vx, fr.center().y - 9.0, 36.0, 18.0), 5.0, color);
+                    }
+                }
+                text.draw(
+                    p,
+                    &text.fit(
+                        value,
+                        14.0,
+                        fr.right() - vx - if *id == "calform:color" { 80.0 } else { 34.0 },
+                    ),
+                    vx + if *id == "calform:color" { 46.0 } else { 0.0 },
+                    fr.center().y + 5.0,
+                    14.0,
+                    if *id == "calform:name" && form.name.is_empty() {
+                        t.text_faint
+                    } else {
+                        t.text
+                    },
+                );
+                if !is_text {
+                    chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
+                }
+                let row_label = format!("{label}: {value}");
+                let meta = if *is_text {
+                    HitMeta::button(row_label)
+                        .role(ui::Role::TextField)
+                        .group("Calendar fields")
+                        .disabled(blocked)
+                } else {
+                    HitMeta::button(format!("{row_label}. Activate to change"))
+                        .group("Calendar fields")
+                        .disabled(blocked)
+                };
+                app.hits.push_semantic(fr, *id, meta);
+            }
+            if form.editing_idx.is_some() {
+                let delete_r = Rect::new(r.x() + 24.0, r.bottom() - 58.0, 150.0, 38.0);
+                let label = if form.confirm_delete {
+                    "Delete calendar?"
+                } else {
+                    "Delete calendar"
+                };
+                app.hits.push_semantic(
+                    delete_r,
+                    "calform:delete",
+                    HitMeta::button(if form.confirm_delete {
+                        "Confirm delete calendar and its events"
+                    } else {
+                        "Delete calendar"
+                    })
+                    .group("Calendar actions")
+                    .disabled(blocked || app.store.calendars.len() <= 1),
+                );
+                button(app, text, p, delete_r, label, false);
+                if form.confirm_delete {
+                    text.draw(
+                        p,
+                        "This deletes the calendar and all its events. Activate again to confirm.",
+                        r.x() + 24.0,
+                        r.bottom() - 76.0,
+                        12.0,
+                        t.danger,
+                    );
+                }
+            }
+            app.hits.push_semantic(
+                cancel,
+                "calform:cancel",
+                HitMeta::button("Cancel")
+                    .group("Calendar actions")
+                    .access_key('c')
+                    .disabled(blocked),
+            );
+            app.hits.push_semantic(
+                primary,
+                "calform:save",
+                HitMeta::button("Save calendar")
+                    .group("Calendar actions")
+                    .access_key('s')
+                    .shortcut("Enter")
+                    .disabled(blocked),
+            );
+            button(app, text, p, cancel, "Cancel", false);
+            button(app, text, p, primary, "Save", true);
         }
         Some(Dialog::CalDav(form)) => {
             text.draw(p, "CalDAV sync", r.x() + 28.0, r.y() + 44.0, 20.0, t.text);
@@ -4794,10 +5842,10 @@ fn click(app: &mut App, x: f32, y: f32, _w: f32, _h: f32) {
 
 // ---------- CLI ----------
 const HELP: &str = "\
-Crabby Calendar — month/week/day/agenda calendar on the Crabby UI engine
+Crabby Calendar — month/week/day/agenda/year calendar on the Crabby UI engine
 
 USAGE:
-  crabby-calendar [--theme light|dark|glass] [--view month|week|day|agenda]
+  crabby-calendar [--theme light|dark|glass] [--view month|week|day|agenda|year]
                   [--date YYYY-MM-DD] [--ics file.ics] [--store store.crabby]
                   [--demo] [--week-start mon|sun]
   crabby-calendar --render out.png     headless screenshot, then exit
@@ -4823,7 +5871,7 @@ Keys: Tab/Shift+Tab move focus through every control,
 arrows move within roving groups (theme/view, day grids,
 calendars, events, dialog fields) and otherwise move the
 selected day, Enter/Space activates the focused control,
-Alt+S/T/M/W/D/A/N jump to search/today/views/New event,
+Alt+S/T/M/W/D/A/Y/N jump to search/today/views/New event,
 PgUp/PgDn change period, Home = today, type to search,
 Ctrl+N = new event, Esc closes.
 ";
@@ -4858,6 +5906,7 @@ fn parse_view(s: &str) -> Option<ViewKind> {
         "week" => Some(ViewKind::Week),
         "day" => Some(ViewKind::Day),
         "agenda" => Some(ViewKind::Agenda),
+        "year" => Some(ViewKind::Year),
         _ => None,
     }
 }
@@ -5105,12 +6154,14 @@ fn build_app(args: &Args) -> Result<App, String> {
         pending_focus: None,
         win_w: 1280.0,
         win_h: 800.0,
+        locale: LocaleNames::from_env(),
     };
     if let Some(q) = &args.search {
         app.query = q.clone();
     }
     match args.dialog.as_deref() {
         Some("new") => app.open_new_event(),
+        Some("calendar") => app.open_edit_calendar(0),
         Some("caldav") => app.open_caldav(),
         Some("reminder") => {
             // Screenshot QA: surface the next upcoming reminder.
@@ -5144,6 +6195,7 @@ fn build_app(args: &Args) -> Result<App, String> {
                         form.repeat_interval_unit = RepeatUnit::Minutes;
                     }
                     form.field = 1;
+                    form.page = 1;
                 }
             }
         }
@@ -5172,6 +6224,7 @@ fn build_app(args: &Args) -> Result<App, String> {
                 app.open_edit_event(&occ.event_id);
                 if let Some(Dialog::New(form)) = &mut app.dialog {
                     form.field = 3;
+                    form.page = 1;
                 }
             }
         }
@@ -5261,7 +6314,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         }
         Some(other) => {
             return Err(format!(
-                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|weekno|byhour|caldav|reminder)"
+                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|weekno|byhour|caldav|reminder|calendar)"
             ))
         }
         None => {}
@@ -5499,9 +6552,16 @@ fn main() {
                             }
                         }
                     }
+                    6 => form.location.push_str(&s),
+                    7 => form.description.push_str(&s),
+                    8 => form.attendees.push_str(&s),
                     _ => form.title.push_str(&s),
                 },
                 Some(Dialog::Detail { .. }) => {}
+                Some(Dialog::Calendar(form)) => {
+                    form.name
+                        .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
+                }
                 Some(Dialog::CalDav(form)) => {
                     let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
                     match form.field {
@@ -5551,11 +6611,23 @@ fn main() {
                         5 => {
                             form.abs_repeat_interval_amount.pop();
                         }
+                        6 => {
+                            form.location.pop();
+                        }
+                        7 => {
+                            form.description.pop();
+                        }
+                        8 => {
+                            form.attendees.pop();
+                        }
                         _ => {
                             form.title.pop();
                         }
                     },
                     Some(Dialog::Detail { .. }) => {}
+                    Some(Dialog::Calendar(form)) => {
+                        form.name.pop();
+                    }
                     Some(Dialog::CalDav(form)) => match form.field {
                         0 => {
                             form.server_url.pop();
@@ -5573,7 +6645,7 @@ fn main() {
                 },
                 Key::Tab => match &mut app.dialog {
                     Some(Dialog::New(form)) => {
-                        form.field = (form.field + 1) % 6;
+                        form.field = (form.field + 1) % 9;
                     }
                     Some(Dialog::CalDav(form)) => {
                         form.field = (form.field + 1) % 3;
@@ -5583,6 +6655,12 @@ fn main() {
                 Key::Enter => {
                     if matches!(app.dialog, Some(Dialog::New(_))) {
                         app.save_new_event();
+                        if app.dialog.is_none() {
+                            app.editing = true;
+                            app.pending_focus = Some(app.day_focus_id());
+                        }
+                    } else if matches!(app.dialog, Some(Dialog::Calendar(_))) {
+                        app.save_calendar_form();
                         if app.dialog.is_none() {
                             app.editing = true;
                             app.pending_focus = Some(app.day_focus_id());
@@ -5770,6 +6848,17 @@ mod repeat_form_tests {
     fn test_form() -> NewEventForm {
         NewEventForm {
             title: "Design review".into(),
+            location: String::new(),
+            description: String::new(),
+            attendees: String::new(),
+            all_day: false,
+            recurrence_choice: RecurrenceChoice::None,
+            recurrence_interval: 1,
+            recurrence_count: None,
+            custom_recurrence: None,
+            status: EventStatus::Confirmed,
+            busy: true,
+            page: 0,
             date: Date::new(2026, 12, 16).unwrap(),
             start_hour: 10,
             start_minute: 0,
@@ -6451,5 +7540,87 @@ mod a11y_tests {
         assert!(app.poll_a11y_commands());
         assert_eq!(app.theme.kind, ThemeKind::Dark);
         assert!(!app.poll_a11y_commands(), "queue drained");
+    }
+    #[test]
+    fn editor_creates_recurring_all_day_event_with_details() {
+        let mut app = drawn_app(ViewKind::Month);
+        app.activate("new-event");
+        redraw(&mut app);
+        app.set_text_field("form:title", "Retreat".into());
+        app.set_text_field("form:location", "Cabin".into());
+        app.set_text_field("form:description", "Bring boots".into());
+        app.set_text_field("form:attendees", "sam@example.com, lee@example.com".into());
+        app.activate("form:all-day");
+        // None -> Daily -> Weekly, every 2, ends after 5.
+        app.activate("form:recurrence");
+        app.activate("form:recurrence");
+        app.activate("form:recurrence-interval");
+        app.activate("form:recurrence-end");
+        app.activate("form:status");
+        app.activate("form:status"); // Tentative -> Free
+        redraw(&mut app);
+        assert_clean_named(&app, "event editor");
+        app.activate("form:save");
+        assert!(app.dialog.is_none(), "{}", app.status);
+        let e = app
+            .store
+            .events
+            .iter()
+            .find(|e| e.title == "Retreat")
+            .unwrap();
+        assert!(e.all_day);
+        assert_eq!(e.location, "Cabin");
+        assert_eq!(e.description, "Bring boots");
+        assert_eq!(e.attendees.len(), 2);
+        assert!(!e.busy);
+        let rule = e.recurrence.as_ref().unwrap();
+        assert_eq!(rule.freq, Frequency::Weekly);
+        assert_eq!(rule.interval, 2);
+        assert_eq!(rule.count, Some(5));
+    }
+
+    #[test]
+    fn calendar_management_add_edit_delete() {
+        let mut app = drawn_app(ViewKind::Month);
+        let before = app.store.calendars.len();
+        app.activate("calendar-new");
+        redraw(&mut app);
+        assert_clean_named(&app, "new calendar dialog");
+        app.set_text_field("calform:name", "Side Projects".into());
+        app.activate("calform:color");
+        app.activate("calform:save");
+        assert_eq!(app.store.calendars.len(), before + 1);
+        let idx = app
+            .store
+            .calendars
+            .iter()
+            .position(|c| c.name == "Side Projects")
+            .unwrap();
+        app.activate(&format!("calendar-edit:{idx}"));
+        redraw(&mut app);
+        app.set_text_field("calform:name", "Projects".into());
+        app.activate("calform:save");
+        assert!(app.store.calendars.iter().any(|c| c.name == "Projects"));
+        let idx = app
+            .store
+            .calendars
+            .iter()
+            .position(|c| c.name == "Projects")
+            .unwrap();
+        app.activate(&format!("calendar-edit:{idx}"));
+        app.activate("calform:delete"); // arm confirm
+        assert!(matches!(app.dialog, Some(Dialog::Calendar(_))));
+        app.activate("calform:delete"); // confirm
+        assert_eq!(app.store.calendars.len(), before);
+    }
+
+    #[test]
+    fn year_view_publishes_named_days() {
+        let app = drawn_app(ViewKind::Year);
+        assert_clean_named(&app, "year view");
+        assert!(app
+            .hits
+            .entries()
+            .any(|(_, id, _)| id == "year-day:2026-12-17"));
     }
 }

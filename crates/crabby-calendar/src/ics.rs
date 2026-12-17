@@ -1,7 +1,12 @@
 //! ICS (RFC 5545 iCalendar) import/export basics.
 //!
 //! Supported on import: `VCALENDAR` with `X-WR-CALNAME`, `VEVENT`
-//! with UID / SUMMARY / DESCRIPTION / LOCATION / STATUS / ATTENDEE,
+//! with UID / SUMMARY / DESCRIPTION / LOCATION / STATUS / ATTENDEE /
+//! ORGANIZER / CATEGORIES / URL / TRANSP / SEQUENCE, RECURRENCE-ID
+//! override components (linked to their series: the overridden
+//! occurrence is EXDATE-excluded on the master so it never shows
+//! twice, and the override keeps the shared UID with a distinct
+//! internal id),
 //! DTSTART / DTEND / DURATION (date, floating, UTC `Z`, and
 //! `TZID=` forms), RRULE (FREQ/INTERVAL/COUNT/UNTIL/WKST/BYDAY/
 //! BYMONTHDAY/BYMONTH/BYYEARDAY/BYWEEKNO/BYHOUR/BYMINUTE/
@@ -183,6 +188,27 @@ pub fn unescape_text(s: &str) -> String {
         }
     }
     out
+}
+
+/// Split a comma list honouring `\,` escapes (CATEGORIES).
+fn split_unescaped_commas(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b',' => {
+                parts.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&value[start..]);
+    parts
 }
 
 /// RFC 5545 text escaping.
@@ -713,7 +739,7 @@ fn build_observance(
     }
     for (name, target) in [("RDATE", 0), ("EXDATE", 1)] {
         for p in props.iter().filter(|p| p.name == name) {
-            for item in p.value.split(',') {
+            for item in split_unescaped_commas(&p.value) {
                 let item = item.trim();
                 if item.is_empty() {
                     continue;
@@ -952,6 +978,82 @@ pub fn parse_ics(
     if !saw_calendar {
         return Err(err(0, "no BEGIN:VCALENDAR found; not an ICS document"));
     }
+    // Duplicate override components for one occurrence (same
+    // UID + RECURRENCE-ID, hence same internal id) would collide
+    // in the store and double-show before it: keep the highest
+    // SEQUENCE revision and say so.
+    {
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut keep = vec![true; events.len()];
+        for (idx, event) in events.iter().enumerate() {
+            if !event.is_override() {
+                continue;
+            }
+            match seen.get(&event.id) {
+                Some(&prev) => {
+                    let (drop, kept) = if event.sequence >= events[prev].sequence {
+                        (prev, idx)
+                    } else {
+                        (idx, prev)
+                    };
+                    keep[drop] = false;
+                    seen.insert(event.id.clone(), kept);
+                    warnings.push(format!(
+                        "duplicate override {:?} for one occurrence; kept the highest SEQUENCE revision",
+                        event.title
+                    ));
+                }
+                None => {
+                    seen.insert(event.id.clone(), idx);
+                }
+            }
+        }
+        let mut i = 0;
+        events.retain(|_| {
+            let k = keep[i];
+            i += 1;
+            k
+        });
+    }
+    // Link RECURRENCE-ID overrides to their master: exclude the
+    // overridden occurrence on the series so it is not shown
+    // both as the series occurrence and as the override.
+    let overrides: Vec<(String, DateTime, TimeZone, String)> = events
+        .iter()
+        .filter_map(|e| {
+            e.recurrence_id.map(|rid| {
+                (
+                    e.uid().to_string(),
+                    rid,
+                    e.recurrence_id_timezone.clone(),
+                    e.title.clone(),
+                )
+            })
+        })
+        .collect();
+    for (uid, rid, rid_zone, title) in overrides {
+        match events
+            .iter_mut()
+            .find(|e| e.uid() == uid && e.recurrence_id.is_none())
+        {
+            Some(master) => {
+                match absolute_trigger_wall(rid, &rid_zone, &master.timezone) {
+                    Some(wall) => {
+                        if !master.exdates.contains(&wall) {
+                            master.exdates.push(wall);
+                            master.exdates.sort();
+                        }
+                    }
+                    None => warnings.push(format!(
+                        "override {title:?}: RECURRENCE-ID zone cannot be related to the series zone; occurrence may show twice"
+                    )),
+                }
+            }
+            None => warnings.push(format!(
+                "override {title:?} has no master series in this document; imported standalone"
+            )),
+        }
+    }
     Ok(IcsImport {
         calendar,
         events,
@@ -998,6 +1100,59 @@ fn build_event(
     );
     event.all_day = start.date_only;
     event.timezone = start.zone;
+    event.uid = event.id.clone();
+    if let Some(p) = get("RECURRENCE-ID") {
+        if let Some(range) = p.param("RANGE") {
+            if !range.eq_ignore_ascii_case("THISANDPRIOR") {
+                warnings.push(format!(
+                    "line {}: RECURRENCE-ID;RANGE={range} is not supported; imported as a single-occurrence override, later occurrences keep the series fields",
+                    p.line
+                ));
+            }
+        }
+        let decoded = decode_time_prop(p, definitions, warnings)?;
+        event.recurrence_id = Some(decoded.wall);
+        event.recurrence_id_timezone = decoded.zone;
+        // Distinct internal id; uid stays the shared series UID.
+        event.id = format!("{}#{}", event.uid, decoded.wall.epoch_seconds_as_utc());
+    }
+    if let Some(p) = get("ORGANIZER") {
+        let value = p
+            .value
+            .trim()
+            .trim_start_matches("mailto:")
+            .trim_start_matches("MAILTO:");
+        event.organizer = if value.contains('@') {
+            value.to_string()
+        } else {
+            p.param("CN")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| value.to_string())
+        };
+    }
+    for p in props.iter().filter(|p| p.name == "CATEGORIES") {
+        for item in split_unescaped_commas(&p.value) {
+            let item = unescape_text(item.trim());
+            if !item.is_empty() && !event.categories.contains(&item) {
+                event.categories.push(item);
+            }
+        }
+    }
+    if let Some(p) = get("URL") {
+        event.url = p.value.trim().to_string();
+    }
+    if let Some(p) = get("TRANSP") {
+        event.busy = !p.value.trim().eq_ignore_ascii_case("TRANSPARENT");
+    }
+    if let Some(p) = get("SEQUENCE") {
+        match p.value.trim().parse::<u32>() {
+            Ok(n) => event.sequence = n,
+            Err(_) => warnings.push(format!(
+                "line {}: bad SEQUENCE {:?}; treated as 0",
+                p.line, p.value
+            )),
+        }
+    }
     if let Some(p) = get("DESCRIPTION") {
         event.description = unescape_text(&p.value);
     }
@@ -1012,10 +1167,19 @@ fn build_event(
         };
     }
     for p in props.iter().filter(|p| p.name == "ATTENDEE") {
-        let who = p
-            .param("CN")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| p.value.trim().trim_start_matches("mailto:").to_string());
+        let addr = p
+            .value
+            .trim()
+            .trim_start_matches("mailto:")
+            .trim_start_matches("MAILTO:")
+            .to_string();
+        // Keep the address when there is one (it is what an
+        // invitation needs); fall back to the display name.
+        let who = if addr.contains('@') {
+            addr
+        } else {
+            p.param("CN").map(|s| s.to_string()).unwrap_or(addr)
+        };
         if !who.is_empty() {
             event.attendees.push(who);
         }
@@ -1504,6 +1668,17 @@ pub fn merge_import(store: &mut CalendarStore, import: IcsImport) -> MergeReport
     };
     report.calendar_id = target_id.clone();
     for mut event in import.events {
+        if store
+            .events
+            .iter()
+            .any(|e| e.uid() == event.uid() && e.calendar_id != target_id)
+        {
+            report.warnings.push(format!(
+                "skipped {:?}: UID already exists in another calendar",
+                event.title
+            ));
+            continue;
+        }
         if let Some(existing) = store.event(&event.id) {
             if existing.calendar_id != target_id {
                 report.warnings.push(format!(
@@ -1583,11 +1758,17 @@ fn write_ics_method(
     }
     for event in events.iter().filter(|e| e.calendar_id == calendar.id) {
         push_prop(&mut out, "BEGIN:VEVENT".into());
-        push_prop(&mut out, format!("UID:{}", escape_text(&event.id)));
+        push_prop(&mut out, format!("UID:{}", escape_text(event.uid())));
         push_prop(
             &mut out,
             format!("DTSTAMP:{}", format_ics_datetime(dtstamp_utc, true)),
         );
+        if let Some(rid) = event.recurrence_id {
+            // RECURRENCE-ID in its own preserved zone form.
+            let mut probe = event.clone();
+            probe.timezone = event.recurrence_id_timezone.clone();
+            push_prop(&mut out, time_prop("RECURRENCE-ID", rid, &probe));
+        }
         push_prop(&mut out, time_prop("DTSTART", event.start, event));
         push_prop(&mut out, time_prop("DTEND", event.end, event));
         push_prop(&mut out, format!("SUMMARY:{}", escape_text(&event.title)));
@@ -1608,11 +1789,45 @@ fn write_ics_method(
             EventStatus::Cancelled => push_prop(&mut out, "STATUS:CANCELLED".into()),
             EventStatus::Confirmed => {}
         }
+        if !event.organizer.is_empty() {
+            if event.organizer.contains('@') {
+                push_prop(&mut out, format!("ORGANIZER:mailto:{}", event.organizer));
+            } else {
+                push_prop(
+                    &mut out,
+                    format!("ORGANIZER;CN={}:", escape_text(&event.organizer)),
+                );
+            }
+        }
         for attendee in &event.attendees {
+            if attendee.contains('@') {
+                push_prop(&mut out, format!("ATTENDEE:mailto:{attendee}"));
+            } else {
+                push_prop(&mut out, format!("ATTENDEE;CN={}:", escape_text(attendee)));
+            }
+        }
+        if !event.categories.is_empty() {
             push_prop(
                 &mut out,
-                format!("ATTENDEE;CN={}:mailto:{}", escape_text(attendee), attendee),
+                format!(
+                    "CATEGORIES:{}",
+                    event
+                        .categories
+                        .iter()
+                        .map(|c| escape_text(c))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
             );
+        }
+        if !event.url.is_empty() {
+            push_prop(&mut out, format!("URL:{}", event.url));
+        }
+        if !event.busy {
+            push_prop(&mut out, "TRANSP:TRANSPARENT".into());
+        }
+        if event.sequence > 0 {
+            push_prop(&mut out, format!("SEQUENCE:{}", event.sequence));
         }
         if let Some(rule) = &event.recurrence {
             push_prop(&mut out, format!("RRULE:{}", format_rrule(rule)));
@@ -2976,6 +3191,120 @@ END:VCALENDAR\n";
                 .unwrap()
                 .iso(),
             "2026-07-15 12:00"
+        );
+    }
+    #[test]
+    fn recurrence_id_override_links_and_round_trips() {
+        let doc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+BEGIN:VEVENT\r\nUID:series-1\r\nDTSTART:20261214T093000Z\r\nDTEND:20261214T100000Z\r\n\
+SUMMARY:Standup\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nORGANIZER:mailto:boss@example.com\r\n\
+CATEGORIES:Work,Team\r\nURL:https://example.com/standup\r\nSEQUENCE:3\r\n\
+ATTENDEE;CN=Sam:mailto:sam@example.com\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:series-1\r\nRECURRENCE-ID:20261221T093000Z\r\n\
+DTSTART:20261221T110000Z\r\nDTEND:20261221T113000Z\r\nSUMMARY:Standup (moved)\r\n\
+TRANSP:TRANSPARENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "work", "Work", "#1E3A5F").unwrap();
+        assert_eq!(
+            imp.events.len(),
+            2,
+            "series + override, neither replaces the other"
+        );
+        let master = imp.events.iter().find(|e| !e.is_override()).unwrap();
+        let over = imp.events.iter().find(|e| e.is_override()).unwrap();
+        assert_eq!(master.uid(), "series-1");
+        assert_eq!(over.uid(), "series-1");
+        assert_ne!(master.id, over.id);
+        assert_eq!(master.organizer, "boss@example.com");
+        assert_eq!(
+            master.categories,
+            vec!["Work".to_string(), "Team".to_string()]
+        );
+        assert_eq!(master.url, "https://example.com/standup");
+        assert_eq!(master.sequence, 3);
+        assert_eq!(master.attendees, vec!["sam@example.com".to_string()]);
+        assert!(!over.busy);
+        // Overridden occurrence excluded on master: no double show.
+        assert_eq!(master.exdates.len(), 1);
+        let mut store = CalendarStore::new();
+        store.add_calendar(imp.calendar.clone());
+        for e in &imp.events {
+            store.add_event(e.clone());
+        }
+        let occs = store.occurrences_between(
+            DateTime::at(d(2026, 12, 1), 0, 0),
+            DateTime::at(d(2027, 2, 1), 0, 0),
+        );
+        let titles: Vec<String> = occs
+            .iter()
+            .map(|o| format!("{} {}", o.title, o.start.iso()))
+            .collect();
+        assert_eq!(titles.len(), 4, "{titles:?}");
+        assert!(
+            titles
+                .iter()
+                .any(|t| t.contains("moved") && t.contains("11:00")),
+            "{titles:?}"
+        );
+        assert!(
+            !titles.iter().any(|t| t == "Standup 2026-12-21 09:30"),
+            "{titles:?}"
+        );
+        // Free/busy excludes the TRANSPARENT override.
+        let busy = store.free_busy(
+            DateTime::at(d(2026, 12, 21), 0, 0),
+            DateTime::at(d(2026, 12, 22), 0, 0),
+        );
+        assert!(busy.is_empty(), "{busy:?}");
+        // Export round-trips UID + RECURRENCE-ID + fields.
+        let out = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 1), 0, 0),
+        );
+        assert!(out.contains("RECURRENCE-ID:20261221T093000Z"), "{out}");
+        assert_eq!(out.matches("UID:series-1").count(), 2, "{out}");
+        assert!(out.contains("ORGANIZER:mailto:boss@example.com"), "{out}");
+        assert!(out.contains("CATEGORIES:Work,Team"), "{out}");
+        assert!(out.contains("TRANSP:TRANSPARENT"), "{out}");
+        assert!(out.contains("SEQUENCE:3"), "{out}");
+        let re = parse_ics(&out, "work", "Work", "#1E3A5F").unwrap();
+        assert_eq!(re.events.len(), 2);
+        assert_eq!(re.events.iter().filter(|e| e.is_override()).count(), 1);
+    }
+
+    #[test]
+    fn duplicate_override_keeps_highest_sequence_and_range_warns() {
+        let doc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nDTSTART:20261214T093000Z\r\nDTEND:20261214T100000Z\r\n\
+SUMMARY:Standup\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nCATEGORIES:Work\\, Ops,Team\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261221T093000Z\r\n\
+DTSTART:20261221T110000Z\r\nDTEND:20261221T113000Z\r\nSUMMARY:Old revision\r\nSEQUENCE:1\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID:20261221T093000Z\r\n\
+DTSTART:20261221T120000Z\r\nDTEND:20261221T123000Z\r\nSUMMARY:New revision\r\nSEQUENCE:2\r\nEND:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "work", "Work", "#1E3A5F").unwrap();
+        assert_eq!(imp.events.len(), 2, "one master + one override");
+        let over = imp.events.iter().find(|e| e.is_override()).unwrap();
+        assert_eq!(over.title, "New revision");
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("RANGE=THISANDFUTURE")),
+            "{:?}",
+            imp.warnings
+        );
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("duplicate override")),
+            "{:?}",
+            imp.warnings
+        );
+        let master = imp.events.iter().find(|e| !e.is_override()).unwrap();
+        assert_eq!(
+            master.categories,
+            vec!["Work, Ops".to_string(), "Team".to_string()],
+            "escaped comma stays inside one category"
         );
     }
 }

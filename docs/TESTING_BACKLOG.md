@@ -108,13 +108,21 @@ app, the testing still owed before the app can be called done.
 
 ### Calendar (chief)
 
-- [ ] Standard end gate for the completed app
+- [ ] Standard end gate for the completed app (whole-app run
+      2026-12-17: gate evidence in its PR; this box checks
+      only when CI + cross-review land)
 - [ ] Real CalDAV server interop (sync-collection incremental
-      sync, reminders VALARM REPEAT/DURATION/RELATED)
+      sync, reminders VALARM REPEAT/DURATION/RELATED,
+      series+override single-resource upload/download)
 - [ ] ICS import/export round-trip against Google/Apple/Outlook
-      produced files; RRULE edge cases (BYWEEKNO, BYYEARDAY,
-      WKST) cross-checked
+      produced files incl. RECURRENCE-ID overrides; RRULE edge
+      cases (BYWEEKNO, BYYEARDAY, WKST) cross-checked
 - [ ] Timezone/DST transitions on real system tz data
+- [ ] Real Windows/Mac run: editor pages, year view, calendar
+      dialog, high-DPI, IME text entry, screen reader
+      (AT-SPI tree is VM-verified only)
+- [ ] Locale rendering with real es/fr/de system locale and
+      font coverage for accented month/weekday names
 
 ### Backup (chief)
 

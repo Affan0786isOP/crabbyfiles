@@ -25,6 +25,7 @@ pub mod caldav_sync;
 pub mod datetime;
 pub mod demo;
 pub mod exceptions;
+pub mod i18n;
 pub mod ics;
 pub mod model;
 pub mod persist;
@@ -46,8 +47,8 @@ pub use caldav::{
     ServerUrl, SyncAction,
 };
 pub use caldav_sync::{
-    event_content_hash, parse_http_response, sync_once as caldav_sync_once, CalDavResponse,
-    CalDavTransport, HttpsTransport, SyncReport as CalDavSyncReport,
+    event_content_hash, events_content_hash, parse_http_response, sync_once as caldav_sync_once,
+    CalDavResponse, CalDavTransport, HttpsTransport, SyncReport as CalDavSyncReport,
 };
 pub use datetime::{
     Date, DateTime, GapPolicy, OverlapPolicy, TimeOfDay, TimeZone, TzKind, Weekday,
@@ -56,6 +57,7 @@ pub use exceptions::{
     cancel_occurrence, detach_occurrence, excluded_occurrences, recurrence_summary,
     restore_occurrence, DetachedOccurrence, ExceptionError, OccurrenceEdit, RecurrenceSummary,
 };
+pub use i18n::LocaleNames;
 pub use ics::{
     merge_import, parse_ics, parse_vtimezone, write_ics, write_invitation_ics, write_vtimezone,
     IcsError, IcsImport, MergeReport,
@@ -74,7 +76,7 @@ pub use png::encode_png_argb;
 pub use reminders::{ReminderEngine, ReminderKey, ReminderState, SnoozePreset};
 pub use sync_session::{ConflictChoice, SyncOutcome, SyncSession};
 pub use tz::{known_zone_ids, WallResolution, ZoneOffset};
-pub use views::{agenda_view, day_view, month_view, week_view, ViewKind};
+pub use views::{agenda_view, day_view, month_view, week_view, year_view, ViewKind, YearView};
 pub use vtimezone::{
     format_utc_offset, parse_utc_offset, Observance, ObservanceKind, VTimeZone, VtzOffset,
     VtzTransition, VtzWallResolution,
