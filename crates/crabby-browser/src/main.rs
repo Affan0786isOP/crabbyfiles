@@ -5530,7 +5530,14 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             "clear" => icon_shield(p, c, 8.0, t.text_muted),
             _ => icon_globe(p, c, 8.0, t.text_muted),
         }
-        text.draw(p, &app.tr(label), row.x() + 40.0, row.center().y + 4.5, 13.5, t.text);
+        text.draw(
+            p,
+            &app.tr(label),
+            row.x() + 40.0,
+            row.center().y + 4.5,
+            13.5,
+            t.text,
+        );
         if !shortcut.is_empty() {
             text.draw_right(
                 p,
@@ -5735,7 +5742,15 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         t.text_muted,
     );
     let done = Rect::new(rect.right() - 140.0, rect.bottom() - 56.0, 112.0, 38.0);
-    button(app, text, p, done, &app.tr("done"), true, Action::AutofillClose);
+    button(
+        app,
+        text,
+        p,
+        done,
+        &app.tr("done"),
+        true,
+        Action::AutofillClose,
+    );
 }
 
 // ---------- form-control pickers (select / color / file) ----------
@@ -6207,7 +6222,15 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
             if multiple {
                 let done = Rect::new(rect.right() - 132.0, rect.bottom() - 52.0, 112.0, 38.0);
-                button(app, text, p, done, &app.tr("done"), true, Action::PickerCancel);
+                button(
+                    app,
+                    text,
+                    p,
+                    done,
+                    &app.tr("done"),
+                    true,
+                    Action::PickerCancel,
+                );
             }
         }
         Some(Picker::Color { current, hex, .. }) => {

@@ -168,19 +168,43 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ),
     (
         "reader_view",
-        ["Reader view", "Vista de lectura", "Vue lecture", "Leseansicht", "عرض القراءة"],
+        [
+            "Reader view",
+            "Vista de lectura",
+            "Vue lecture",
+            "Leseansicht",
+            "عرض القراءة",
+        ],
     ),
     (
         "reader_mode",
-        ["Reader mode", "Modo de lectura", "Mode lecture", "Lesemodus", "وضع القراءة"],
+        [
+            "Reader mode",
+            "Modo de lectura",
+            "Mode lecture",
+            "Lesemodus",
+            "وضع القراءة",
+        ],
     ),
     (
         "close_reader",
-        ["Close reader", "Cerrar lector", "Fermer le lecteur", "Leser schließen", "إغلاق القارئ"],
+        [
+            "Close reader",
+            "Cerrar lector",
+            "Fermer le lecteur",
+            "Leser schließen",
+            "إغلاق القارئ",
+        ],
     ),
     (
         "autofill_profile",
-        ["Autofill profile", "Perfil de autocompletado", "Profil de remplissage auto", "Autofill-Profil", "ملف الملء التلقائي"],
+        [
+            "Autofill profile",
+            "Perfil de autocompletado",
+            "Profil de remplissage auto",
+            "Autofill-Profil",
+            "ملف الملء التلقائي",
+        ],
     ),
     (
         "print",
@@ -188,71 +212,164 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ),
     (
         "print_pdf",
-        ["Print / Save as PDF", "Imprimir / Guardar como PDF", "Imprimer / Enregistrer en PDF", "Drucken / Als PDF speichern", "طباعة / حفظ كـ PDF"],
+        [
+            "Print / Save as PDF",
+            "Imprimir / Guardar como PDF",
+            "Imprimer / Enregistrer en PDF",
+            "Drucken / Als PDF speichern",
+            "طباعة / حفظ كـ PDF",
+        ],
     ),
     (
         "save_pdf",
-        ["Save as PDF", "Guardar como PDF", "Enregistrer en PDF", "Als PDF speichern", "حفظ كـ PDF"],
+        [
+            "Save as PDF",
+            "Guardar como PDF",
+            "Enregistrer en PDF",
+            "Als PDF speichern",
+            "حفظ كـ PDF",
+        ],
     ),
     (
         "restore_tab",
-        ["Restore closed tab", "Restaurar pestaña cerrada", "Restaurer l'onglet fermé", "Geschlossenen Tab wiederherstellen", "استعادة علامة التبويب المغلقة"],
+        [
+            "Restore closed tab",
+            "Restaurar pestaña cerrada",
+            "Restaurer l'onglet fermé",
+            "Geschlossenen Tab wiederherstellen",
+            "استعادة علامة التبويب المغلقة",
+        ],
     ),
     (
         "close_others",
-        ["Close other tabs", "Cerrar otras pestañas", "Fermer les autres onglets", "Andere Tabs schließen", "إغلاق علامات التبويب الأخرى"],
+        [
+            "Close other tabs",
+            "Cerrar otras pestañas",
+            "Fermer les autres onglets",
+            "Andere Tabs schließen",
+            "إغلاق علامات التبويب الأخرى",
+        ],
     ),
     (
         "close_tab",
-        ["Close tab", "Cerrar pestaña", "Fermer l'onglet", "Tab schließen", "إغلاق علامة التبويب"],
+        [
+            "Close tab",
+            "Cerrar pestaña",
+            "Fermer l'onglet",
+            "Tab schließen",
+            "إغلاق علامة التبويب",
+        ],
     ),
     (
         "bookmark_this",
-        ["Bookmark this page", "Marcar esta página", "Marquer cette page", "Diese Seite als Lesezeichen speichern", "إضافة هذه الصفحة إلى الإشارات"],
+        [
+            "Bookmark this page",
+            "Marcar esta página",
+            "Marquer cette page",
+            "Diese Seite als Lesezeichen speichern",
+            "إضافة هذه الصفحة إلى الإشارات",
+        ],
     ),
-    (
-        "zoom",
-        ["Zoom", "Zoom", "Zoom", "Zoom", "التكبير"],
-    ),
+    ("zoom", ["Zoom", "Zoom", "Zoom", "Zoom", "التكبير"]),
     (
         "find_placeholder",
-        ["Find in page", "Buscar en la página", "Rechercher dans la page", "Auf der Seite suchen", "بحث في الصفحة"],
+        [
+            "Find in page",
+            "Buscar en la página",
+            "Rechercher dans la page",
+            "Auf der Seite suchen",
+            "بحث في الصفحة",
+        ],
     ),
     (
         "no_results",
-        ["No results", "Sin resultados", "Aucun résultat", "Keine Ergebnisse", "لا توجد نتائج"],
+        [
+            "No results",
+            "Sin resultados",
+            "Aucun résultat",
+            "Keine Ergebnisse",
+            "لا توجد نتائج",
+        ],
     ),
     (
         "no_matches",
-        ["No matches", "Sin coincidencias", "Aucune correspondance", "Keine Treffer", "لا توجد مطابقات"],
+        [
+            "No matches",
+            "Sin coincidencias",
+            "Aucune correspondance",
+            "Keine Treffer",
+            "لا توجد مطابقات",
+        ],
     ),
     (
         "next_match",
-        ["Next match", "Coincidencia siguiente", "Correspondance suivante", "Nächster Treffer", "المطابقة التالية"],
+        [
+            "Next match",
+            "Coincidencia siguiente",
+            "Correspondance suivante",
+            "Nächster Treffer",
+            "المطابقة التالية",
+        ],
     ),
     (
         "prev_match",
-        ["Previous match", "Coincidencia anterior", "Correspondance précédente", "Vorheriger Treffer", "المطابقة السابقة"],
+        [
+            "Previous match",
+            "Coincidencia anterior",
+            "Correspondance précédente",
+            "Vorheriger Treffer",
+            "المطابقة السابقة",
+        ],
     ),
     (
         "close_find",
-        ["Close find", "Cerrar búsqueda", "Fermer la recherche", "Suche schließen", "إغلاق البحث"],
+        [
+            "Close find",
+            "Cerrar búsqueda",
+            "Fermer la recherche",
+            "Suche schließen",
+            "إغلاق البحث",
+        ],
     ),
     (
         "match_case",
-        ["Match case", "Distinguir mayúsculas", "Respecter la casse", "Groß-/Kleinschreibung beachten", "مطابقة حالة الأحرف"],
+        [
+            "Match case",
+            "Distinguir mayúsculas",
+            "Respecter la casse",
+            "Groß-/Kleinschreibung beachten",
+            "مطابقة حالة الأحرف",
+        ],
     ),
     (
         "whole_word",
-        ["Whole word", "Palabra completa", "Mot entier", "Ganzes Wort", "كلمة كاملة"],
+        [
+            "Whole word",
+            "Palabra completa",
+            "Mot entier",
+            "Ganzes Wort",
+            "كلمة كاملة",
+        ],
     ),
     (
         "clear_finished",
-        ["Clear finished", "Borrar finalizadas", "Effacer les terminés", "Fertige löschen", "مسح المكتملة"],
+        [
+            "Clear finished",
+            "Borrar finalizadas",
+            "Effacer les terminés",
+            "Fertige löschen",
+            "مسح المكتملة",
+        ],
     ),
     (
         "clear_finished_downloads",
-        ["Clear finished downloads", "Borrar descargas finalizadas", "Effacer les téléchargements terminés", "Fertige Downloads löschen", "مسح التنزيلات المكتملة"],
+        [
+            "Clear finished downloads",
+            "Borrar descargas finalizadas",
+            "Effacer les téléchargements terminés",
+            "Fertige Downloads löschen",
+            "مسح التنزيلات المكتملة",
+        ],
     ),
     (
         "search",
@@ -260,72 +377,132 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ),
     (
         "tracking_protection",
-        ["Tracking protection", "Protección contra rastreo", "Protection contre le pistage", "Schutz vor Tracking", "الحماية من التتبع"],
+        [
+            "Tracking protection",
+            "Protección contra rastreo",
+            "Protection contre le pistage",
+            "Schutz vor Tracking",
+            "الحماية من التتبع",
+        ],
     ),
     (
         "https_only",
-        ["HTTPS-only mode", "Modo solo HTTPS", "Mode HTTPS uniquement", "Nur-HTTPS-Modus", "وضع HTTPS فقط"],
+        [
+            "HTTPS-only mode",
+            "Modo solo HTTPS",
+            "Mode HTTPS uniquement",
+            "Nur-HTTPS-Modus",
+            "وضع HTTPS فقط",
+        ],
     ),
     (
         "clear_on_exit",
-        ["Clear data on exit", "Borrar datos al salir", "Effacer les données à la sortie", "Daten beim Beenden löschen", "مسح البيانات عند الخروج"],
+        [
+            "Clear data on exit",
+            "Borrar datos al salir",
+            "Effacer les données à la sortie",
+            "Daten beim Beenden löschen",
+            "مسح البيانات عند الخروج",
+        ],
     ),
     (
         "search_engine",
-        ["Search engine", "Motor de búsqueda", "Moteur de recherche", "Suchmaschine", "محرك البحث"],
+        [
+            "Search engine",
+            "Motor de búsqueda",
+            "Moteur de recherche",
+            "Suchmaschine",
+            "محرك البحث",
+        ],
     ),
     (
         "block_cookies",
-        ["Block third-party cookies", "Bloquear cookies de terceros", "Bloquer les cookies tiers", "Cookies von Drittanbietern blockieren", "حظر ملفات تعريف ارتباط الطرف الثالث"],
+        [
+            "Block third-party cookies",
+            "Bloquear cookies de terceros",
+            "Bloquer les cookies tiers",
+            "Cookies von Drittanbietern blockieren",
+            "حظر ملفات تعريف ارتباط الطرف الثالث",
+        ],
     ),
     (
         "do_not_track",
-        ["Send Do Not Track", "Enviar «No rastrear»", "Envoyer « Ne pas me pister »", "Do Not Track senden", "إرسال عدم التتبع"],
+        [
+            "Send Do Not Track",
+            "Enviar «No rastrear»",
+            "Envoyer « Ne pas me pister »",
+            "Do Not Track senden",
+            "إرسال عدم التتبع",
+        ],
     ),
     (
         "remove_history",
-        ["Remove from history", "Quitar del historial", "Retirer de l'historique", "Aus dem Verlauf entfernen", "إزالة من السجل"],
+        [
+            "Remove from history",
+            "Quitar del historial",
+            "Retirer de l'historique",
+            "Aus dem Verlauf entfernen",
+            "إزالة من السجل",
+        ],
     ),
     (
         "remove_bookmark",
-        ["Remove bookmark", "Quitar marcador", "Retirer le signet", "Lesezeichen entfernen", "إزالة الإشارة المرجعية"],
+        [
+            "Remove bookmark",
+            "Quitar marcador",
+            "Retirer le signet",
+            "Lesezeichen entfernen",
+            "إزالة الإشارة المرجعية",
+        ],
     ),
     (
         "pause_resume_download",
-        ["Pause or resume download", "Pausar o reanudar descarga", "Mettre en pause ou reprendre le téléchargement", "Download pausieren oder fortsetzen", "إيقاف التنزيل مؤقتًا أو استئنافه"],
+        [
+            "Pause or resume download",
+            "Pausar o reanudar descarga",
+            "Mettre en pause ou reprendre le téléchargement",
+            "Download pausieren oder fortsetzen",
+            "إيقاف التنزيل مؤقتًا أو استئنافه",
+        ],
     ),
     (
         "cancel_download",
-        ["Cancel download", "Cancelar descarga", "Annuler le téléchargement", "Download abbrechen", "إلغاء التنزيل"],
+        [
+            "Cancel download",
+            "Cancelar descarga",
+            "Annuler le téléchargement",
+            "Download abbrechen",
+            "إلغاء التنزيل",
+        ],
     ),
     (
         "restored_tab",
-        ["Restored closed tab", "Pestaña cerrada restaurada", "Onglet fermé restauré", "Geschlossener Tab wiederhergestellt", "تمت استعادة علامة التبويب المغلقة"],
+        [
+            "Restored closed tab",
+            "Pestaña cerrada restaurada",
+            "Onglet fermé restauré",
+            "Geschlossener Tab wiederhergestellt",
+            "تمت استعادة علامة التبويب المغلقة",
+        ],
     ),
     (
         "no_closed_tabs",
-        ["No closed tabs to restore", "No hay pestañas cerradas para restaurar", "Aucun onglet fermé à restaurer", "Keine geschlossenen Tabs zum Wiederherstellen", "لا توجد علامات تبويب مغلقة لاستعادتها"],
+        [
+            "No closed tabs to restore",
+            "No hay pestañas cerradas para restaurar",
+            "Aucun onglet fermé à restaurer",
+            "Keine geschlossenen Tabs zum Wiederherstellen",
+            "لا توجد علامات تبويب مغلقة لاستعادتها",
+        ],
     ),
-    (
-        "theme",
-        ["Theme", "Tema", "Thème", "Design", "المظهر"],
-    ),
-    (
-        "theme_light",
-        ["Light", "Claro", "Clair", "Hell", "فاتح"],
-    ),
-    (
-        "theme_dark",
-        ["Dark", "Oscuro", "Sombre", "Dunkel", "داكن"],
-    ),
+    ("theme", ["Theme", "Tema", "Thème", "Design", "المظهر"]),
+    ("theme_light", ["Light", "Claro", "Clair", "Hell", "فاتح"]),
+    ("theme_dark", ["Dark", "Oscuro", "Sombre", "Dunkel", "داكن"]),
     (
         "theme_glass",
         ["Glass", "Cristal", "Verre", "Glas", "زجاجي"],
     ),
-    (
-        "done",
-        ["Done", "Listo", "Terminé", "Fertig", "تم"],
-    ),
+    ("done", ["Done", "Listo", "Terminé", "Fertig", "تم"]),
     (
         "about_version",
         ["Version", "Versión", "Version", "Version", "الإصدار"],
@@ -445,7 +622,10 @@ mod tests {
             tr(&Locale::parse("de"), "print_pdf"),
             "Drucken / Als PDF speichern"
         );
-        assert_eq!(tr(&Locale::parse("fr"), "clear_finished"), "Effacer les terminés");
+        assert_eq!(
+            tr(&Locale::parse("fr"), "clear_finished"),
+            "Effacer les terminés"
+        );
         assert_eq!(
             tr(&Locale::parse("de"), "tracking_protection"),
             "Schutz vor Tracking"
@@ -457,7 +637,10 @@ mod tests {
         assert_eq!(tr(&Locale::english(), "zoom"), "Zoom");
         assert_eq!(tr(&Locale::english(), "find_placeholder"), "Find in page");
         // Unsupported locale falls back to English for new keys.
-        assert_eq!(tr(&Locale::parse("pt"), "restore_tab"), "Restore closed tab");
+        assert_eq!(
+            tr(&Locale::parse("pt"), "restore_tab"),
+            "Restore closed tab"
+        );
         assert_eq!(tr(&Locale::parse("pt"), "no_results"), "No results");
     }
 
