@@ -14,6 +14,13 @@ version (currently 0.2.0, pre-release; packaging prep on
   `apps/viewer/app.toml` finalized (associations, honest
   limits, hand-written long description in crate README).
 
+### Disk Management bundle (2026-12-17)
+- Read-only GPT/MBR/hybrid partition-table parser with CRC32
+  verification (`--table`), `/etc/fstab` model (`--fstab`),
+  persisted theme/locale/selected-disk prefs, En/Fr/De/Es label
+  model (GUI chrome wiring owed), agent `diskmgr.health`/
+  `diskmgr.fstab` read-only verbs (catalog 362 to 364).
+  Destructive actions remain disabled and never execute.
 ### Notifications bundle (2026-12-17)
 - **Notifications**: posting API for suite apps (`Poster`,
   `post_to_store`, CLI `--post` with 60s coalescing), GUI /

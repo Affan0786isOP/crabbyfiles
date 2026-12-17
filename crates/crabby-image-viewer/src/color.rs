@@ -328,6 +328,17 @@ fn parse_lut(t: &[u8], pcs_lab: bool) -> Option<Lut> {
     if in_entries < 2 || in_entries > 4096 || out_entries < 2 || out_entries > 4096 {
         return None;
     }
+    // Verify the full declared payload is present before
+    // allocating tables/CLUT for a hostile header.
+    let nodes = grid.checked_pow(3)?;
+    let values = in_entries
+        .checked_mul(3)?
+        .checked_add(nodes.checked_mul(3)?)?
+        .checked_add(out_entries.checked_mul(3)?)?;
+    let need = pos.checked_add(values.checked_mul(if sixteen { 2 } else { 1 })?)?;
+    if t.len() < need {
+        return None;
+    }
     let read = |t: &[u8], pos: &mut usize, n: usize| -> Option<Vec<f64>> {
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -348,7 +359,6 @@ fn parse_lut(t: &[u8], pcs_lab: bool) -> Option<Lut> {
         read(t, &mut pos, in_entries)?,
         read(t, &mut pos, in_entries)?,
     ];
-    let nodes = grid.checked_pow(3)?;
     let flat = read(t, &mut pos, nodes.checked_mul(3)?)?;
     let clut: Vec<[f64; 3]> = flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
     let output = [
@@ -481,8 +491,14 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         },
         _ => None,
     };
-    let pcs_lab = &p[20..24] == b"Lab ";
-    let lut = tag(b"A2B0").and_then(|t| parse_lut(t, pcs_lab));
+    // PCS must be XYZ or Lab; anything else is not a PCS we can
+    // decode, so the LUT is refused rather than misrendered.
+    let pcs_lab = match &p[20..24] {
+        b"Lab " => Some(true),
+        b"XYZ " => Some(false),
+        _ => None,
+    };
+    let lut = pcs_lab.and_then(|lab| tag(b"A2B0").and_then(|t| parse_lut(t, lab)));
     Some(Profile {
         name,
         space,
@@ -688,9 +704,14 @@ fn xyz50_to_pixel(xyz50: [f64; 3]) -> u32 {
 fn convert_lut(img: &mut Image, lut: &Lut) {
     // Cache per distinct colour: photos repeat colours, CLUT
     // trilinear per pixel is the expensive path.
+    // Bounded cache: a many-megapixel photo of all-distinct
+    // colours must not grow this without limit.
     let mut cache = std::collections::HashMap::new();
     for p in &mut img.pixels {
         let rgb = *p & 0x00FF_FFFF;
+        if cache.len() >= 1 << 20 && !cache.contains_key(&rgb) {
+            cache.clear();
+        }
         let out = *cache.entry(rgb).or_insert_with(|| {
             let v = lut.eval([
                 ((rgb >> 16) & 0xFF) as f64 / 255.0,

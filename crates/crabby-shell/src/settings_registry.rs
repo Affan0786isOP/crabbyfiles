@@ -208,20 +208,43 @@ fn apply_override(cfg: &Config, r: &mut Row) {
     let Some(v) = cfg.get_string(&override_key(&r.id)) else {
         return;
     };
-    match &mut r.kind {
-        RowKind::Toggle { on, .. } => *on = v == "on",
-        RowKind::Choice { options, selected } => {
-            if let Some(i) = options.iter().position(|o| o == v) {
+    // Strict: a hand-edited/corrupt override that does not match
+    // the row kind is ignored (model default shows), never
+    // coerced — "yes"/"1"/"150%" must not silently flip a toggle
+    // or peg a stepper.
+    let applied = match &mut r.kind {
+        RowKind::Toggle { on, .. } => match v {
+            "on" => {
+                *on = true;
+                true
+            }
+            "off" => {
+                *on = false;
+                true
+            }
+            _ => false,
+        },
+        RowKind::Choice { options, selected } => match options.iter().position(|o| o == v) {
+            Some(i) => {
                 *selected = i;
+                true
             }
-        }
+            None => false,
+        },
         RowKind::Stepper { label, frac } => {
-            *label = v.to_string();
-            if let Ok(n) = v.trim_end_matches('%').parse::<f32>() {
-                *frac = (n / 100.0).clamp(0.0, 1.0);
+            match v.strip_suffix('%').and_then(|n| n.parse::<i64>().ok()) {
+                Some(n) if (0..=100).contains(&n) => {
+                    *label = format!("{n}%");
+                    *frac = n as f32 / 100.0;
+                    true
+                }
+                _ => false,
             }
         }
-        _ => {}
+        _ => false,
+    };
+    if !applied {
+        return;
     }
     if !r.desc.contains("stored override") {
         r.desc = format!("{} (stored override)", r.desc);
@@ -562,12 +585,29 @@ fn native_rows(module: &str) -> Vec<Row> {
         "control_applets" => settings_control_applets::icon_view()
             .into_iter()
             .map(|a| {
+                // Mapped applets are activatable (deep-link or
+                // sibling launch via settings_bundle); unmapped
+                // ones stay honest Info rows with the reason.
+                let kind = match a.status {
+                    settings_control_applets::Status::NotImplemented => {
+                        RowKind::Info(a.status.label().to_string())
+                    }
+                    _ => RowKind::Button {
+                        label: "Open".into(),
+                        danger: false,
+                    },
+                };
                 row(
                     module,
                     a.id,
                     a.name.to_string(),
-                    format!("{} ({})", a.description, a.windows_ref),
-                    RowKind::Info(format!("{:?}", a.status)),
+                    format!(
+                        "{} ({}) - {}",
+                        a.description,
+                        a.windows_ref,
+                        a.status.label()
+                    ),
+                    kind,
                 )
             })
             .collect(),
@@ -748,34 +788,66 @@ pub struct SearchHit {
     pub score: u32,
 }
 
-/// Ranked search over `(category, row)` pairs from every page:
-/// label prefix > label substring > description/id substring.
-/// Header rows are excluded.
+/// Ranked search over `(category, row)` pairs from every page.
+/// Multi-token AND matching with accent/case folding, page
+/// keywords/synonyms, and translated category labels, so
+/// "energia bateria", "wifi dns" and "pantalla" all land.
+/// Per token: label prefix > label substring > keyword/desc/id >
+/// category. Header rows are excluded.
 pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
+    use crate::settings_bundle::{category_label, fold, Lang};
+    // Bounded: an agent-supplied query must not turn into an
+    // unbounded per-row token loop.
+    let tokens: Vec<String> = fold(&query.chars().take(512).collect::<String>())
+        .split_whitespace()
+        .take(16)
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() {
         return Vec::new();
     }
     let mut hits: Vec<SearchHit> = all
         .iter()
         .filter(|(_, r)| !r.id.ends_with(".__header"))
         .filter_map(|(cat, r)| {
-            let label = r.label.to_ascii_lowercase();
-            let score = if label.starts_with(&q) {
-                100
-            } else if label.contains(&q) {
-                60
-            } else if r.desc.to_ascii_lowercase().contains(&q) || r.id.contains(&q) {
-                30
-            } else if cat.label().to_ascii_lowercase().contains(&q) {
-                10
-            } else {
-                return None;
-            };
+            let label = fold(&r.label);
+            let desc = fold(&r.desc);
+            let id = fold(&r.id);
+            let keywords =
+                r.id.strip_prefix("ext.")
+                    .and_then(|rest| rest.split('.').next())
+                    .and_then(page_for_module)
+                    .map(|p| fold(p.keywords))
+                    .unwrap_or_default();
+            let cat_labels = Lang::ALL
+                .iter()
+                .map(|l| fold(category_label(*cat, *l)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut total = 0u32;
+            for tok in &tokens {
+                let score = if label.starts_with(tok.as_str()) {
+                    100
+                } else if label.contains(tok.as_str()) {
+                    60
+                } else if keywords
+                    .split_whitespace()
+                    .any(|k| k.starts_with(tok.as_str()))
+                {
+                    45
+                } else if desc.contains(tok.as_str()) || id.contains(tok.as_str()) {
+                    30
+                } else if cat_labels.contains(tok.as_str()) {
+                    10
+                } else {
+                    return None;
+                };
+                total += score;
+            }
             Some(SearchHit {
                 category: *cat,
                 row: r.clone(),
-                score,
+                score: total,
             })
         })
         .collect();
@@ -870,13 +942,28 @@ pub fn apply_write(
                 "on".into()
             }
         }
-        (RowKind::Choice { options, .. }, Action::Choice(j)) => options
-            .get(j)
-            .cloned()
-            .or_else(|| choice_value.map(str::to_string))
-            .ok_or_else(|| "invalid choice".to_string())?,
+        (RowKind::Choice { options, .. }, Action::Choice(j)) => {
+            // A caller-supplied value must be one of the row's own
+            // options; arbitrary strings never persist.
+            if let Some(v) = choice_value {
+                if !options.iter().any(|o| o == v) {
+                    return Err(format!("invalid choice {v:?} for {}", row.label));
+                }
+                v.to_string()
+            } else {
+                options
+                    .get(j)
+                    .cloned()
+                    .ok_or_else(|| "invalid choice".to_string())?
+            }
+        }
         (RowKind::Stepper { label, .. }, Action::Step(d)) => {
-            let n: i64 = label.trim_end_matches('%').trim().parse().unwrap_or(50);
+            // Non-percent steppers refuse instead of silently
+            // resetting to 50% (the old unwrap_or(50) data loss).
+            let n: i64 = label
+                .strip_suffix('%')
+                .and_then(|v| v.trim().parse().ok())
+                .ok_or_else(|| format!("{} is not a percent stepper", row.label))?;
             format!("{}%", (n + d as i64 * 5).clamp(0, 100))
         }
         (RowKind::Button { .. }, Action::Press) => "requested".into(),
@@ -885,10 +972,26 @@ pub fn apply_write(
     let mut owned = Config::new();
     owned.set(&override_key(&row.id), ConfigValue::String(value.clone()));
     settings::write_config_merged(&owned).map_err(|e| e.to_string())?;
+    let _ = crate::settings_bundle::record_history(&row.id, &value);
     Ok(format!(
         "{} stored as {value} (no backend applies it yet)",
         row.label
     ))
+}
+
+/// Clear one extension override, returning the row to its model
+/// default. False when no override existed.
+pub fn clear_override(row_id: &str) -> Result<bool, String> {
+    if !is_ext_id(row_id) {
+        return Err(format!("{row_id} is not an extension row"));
+    }
+    let mut cfg = settings::load_config_file_checked()?;
+    if !cfg.remove(&override_key(row_id)) {
+        return Ok(false);
+    }
+    settings::write_config_document(&cfg).map_err(|e| e.to_string())?;
+    let _ = crate::settings_bundle::record_history(row_id, "<reset to default>");
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -978,5 +1081,66 @@ mod tests {
         assert!(matches!(rows[0].kind, RowKind::Info(_)));
         assert!(matches!(rows[1].kind, RowKind::Toggle { on: true, .. }));
         assert_eq!(rows[0].id, "ext.input.pointer.speed");
+    }
+    #[test]
+    fn search_multi_token_keywords_and_accents() {
+        let all: Vec<(Category, Row)> = Category::ALL
+            .iter()
+            .flat_map(|cat| category_rows(*cat).into_iter().map(move |r| (*cat, r)))
+            .collect();
+        // Keyword synonym from the page registry ("hotspot" is a
+        // network keyword, not necessarily a row label).
+        assert!(!search("hotspot", &all).is_empty());
+        // Multi-token AND: both tokens must match the same row.
+        assert!(search("magnifier zzz-nope", &all).is_empty());
+        // Accent-folded translated category label.
+        assert!(!search("energia", &all).is_empty());
+        assert!(!search("PANTALLA", &all).is_empty());
+    }
+
+    #[test]
+    fn invalid_overrides_are_ignored_not_coerced() {
+        let page = page_for_module("gaming").unwrap();
+        let rows = module_rows_with(page, &Config::new());
+        let toggle = rows
+            .iter()
+            .find(|r| matches!(r.kind, RowKind::Toggle { on: false, .. }))
+            .unwrap()
+            .clone();
+        for bad in ["yes", "1", "TRUE", ""] {
+            let mut cfg = Config::new();
+            cfg.set(&override_key(&toggle.id), ConfigValue::String(bad.into()));
+            let rows = module_rows_with(page, &cfg);
+            let after = rows.iter().find(|r| r.id == toggle.id).unwrap();
+            assert!(
+                matches!(after.kind, RowKind::Toggle { on: false, .. }),
+                "override {bad:?} must not flip the toggle"
+            );
+            assert!(!after.desc.contains("stored override"));
+        }
+    }
+
+    #[test]
+    fn apply_write_rejects_arbitrary_choice_values() {
+        let row = Row {
+            id: "ext.gaming.mode".into(),
+            label: "Mode".into(),
+            desc: String::new(),
+            kind: RowKind::Choice {
+                options: vec!["On".into(), "Off".into()],
+                selected: 0,
+            },
+        };
+        assert!(apply_write(&row, Action::Choice(0), Some("evil")).is_err());
+        let stepper = Row {
+            id: "ext.gaming.level".into(),
+            label: "Level".into(),
+            desc: String::new(),
+            kind: RowKind::Stepper {
+                label: "High".into(),
+                frac: 0.8,
+            },
+        };
+        assert!(apply_write(&stepper, Action::Step(1), None).is_err());
     }
 }
