@@ -2,8 +2,8 @@
 //! of shapes (z-order = list order) on a 1280x720 logical
 //! canvas, with layouts, speaker notes, bar-chart shapes,
 //! outline export and own-format (`CRABDECK 1`) IO.
-//! Read-only .pptx/.odp import lives in `crate::import`
-//! (no .pptx writing; see crate `GAPS.md`).
+//! Read-only .pptx/.odp import lives in `crate::import`;
+//! `.pptx` writing lives in `crate::export` (see `GAPS.md`).
 
 use crate::{esc, split_fields};
 
@@ -843,7 +843,7 @@ impl Deck {
         s3.notes = "Numbers mirror the Sheets demo total.".into();
         deck.slides.push(s3);
 
-        let mut s4 = deck.make_slide(Layout::TwoColumn, "Honest limits", "Office files (.docx/.xlsx/.pptx,\n.odt/.ods/.odp) import read-only.\n\nExport writes .docx / .xlsx;\nSlides exports an outline.");
+        let mut s4 = deck.make_slide(Layout::TwoColumn, "Honest limits", "Office files (.docx/.xlsx/.pptx,\n.odt/.ods/.odp) import read-only.\n\nExport writes .docx / .xlsx / .pptx\n(plus .ods and a Slides outline).");
         if let Some(second) = s4.shapes.get_mut(3) {
             second.text = "Next: richer editing,\nmore functions,\nprint layout.".into();
         }

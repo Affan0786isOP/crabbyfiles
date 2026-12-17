@@ -73,9 +73,10 @@ external dependencies, no telemetry):
   imports into the matching surface. Package caps (parts,
   part/total expanded size, XML depth/nodes, blocks/cells/
   slides/shapes) refuse hostile files with honest errors.
-- **OOXML/ODF writing (.docx / .xlsx / .ods)**: Export (File
-  ribbon / Ctrl+E) writes a real OPC package from the Writer /
-  Sheets models via `src/export.rs` and `crabby-core`'s
+- **OOXML/ODF writing (.docx / .xlsx / .ods / .pptx)**: Export
+  (File ribbon / Ctrl+E) writes a real OPC package from the
+  Writer / Sheets / Slides models via `src/export.rs` and
+  `crabby-core`'s
   `ZipWriter`:
   content types, relationships, core properties (title),
   `word/document.xml` + `styles.xml` + `numbering.xml`
@@ -100,18 +101,45 @@ external dependencies, no telemetry):
   spans back as merges, column widths, right alignment and
   error cells. Exported files round-trip through the importer
   above in unit tests, and the `.ods` package is also checked
-  by hand-rolled zip/XML validation in the tests.
+  by hand-rolled zip/XML validation in the tests. Slides
+  Export writes `.pptx` (and the outline text next to it):
+  content types, relationships, core properties (title),
+  `ppt/presentation.xml` (16:9 slide size, slide order), one
+  slide master with the five Crabby layouts (Title /
+  Title+Content / Two Column / Section / Blank) and a minimal
+  theme, one slide part per slide linked to its layout, and a
+  notes master + notes slide per slide with speaker notes.
+  Shapes are written in z-order with explicit geometry, fill,
+  stroke and text (size/bold/alignment/ink); the title and
+  body/subtitle text boxes also carry placeholder types for
+  the slide's layout. Bar charts are expanded into labelled
+  shapes (background, gridlines, bars, category and value
+  labels as text; an empty chart is a labelled fallback), not
+  an editable chart part. Slide backgrounds are written. The
+  `.pptx` package round-trips through the importer in unit
+  tests (all shape kinds, z-order, backgrounds, notes, chart
+  labels/values), every part passes zip/XML validation in the
+  tests, and LibreOffice headless conversion to PDF and
+  re-save as `.pptx` was checked 2026-12-16 (5 demo slides
+  rendered with chart bars/labels and speaker notes intact);
+  it has not been opened in real PowerPoint.
 
 What does **not** exist — no compatibility is claimed:
 
-- **No `.pptx` or `.odt`/`.odp` writing, and no fidelity
-  claim**: import stays read-only (the imported file is never
-  overwritten); `.pptx` / `.odt` / `.odp` cannot be written,
-  and Slides Export is still an outline text file.
-  `.docx` / `.xlsx` / `.ods` export writes only what the
-  Crabby models hold — no images, headers/footers, footnotes,
-  comments, hyperlinks, charts, conditional formatting,
-  defined names or themes; merged cells are written to
+- **No `.odt`/`.odp` writing, and no fidelity claim**: import
+  stays read-only (the imported file is never overwritten);
+  `.odt` / `.odp` cannot be written. `.docx` / `.xlsx` /
+  `.ods` / `.pptx` export writes only what the Crabby models
+  hold — no images, headers/footers, footnotes, comments,
+  hyperlinks, editable chart parts, conditional formatting or
+  defined names; the `.pptx` master/layouts/theme are
+  minimal-but-valid (one master, five layouts, Calibri theme
+  fonts), with no transitions/animations (the model has
+  none), no rotation and no grouped shapes — chart shapes
+  come back from the importer as ordinary shapes with their
+  labels as text, and the Crabby layout name itself is not
+  recovered on import (the importer infers a layout). Merged
+  cells are written to
   `.ods` only — and XLSX formula text is written as typed, so
   Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
   (ODS formulas are converted to OpenFormula instead); cells
@@ -119,7 +147,7 @@ What does **not** exist — no compatibility is claimed:
   stripped. The OOXML packages open and recalculate in
   LibreOffice (headless conversion checked 2026-12-16) and
   round-trip through the Crabby importer in unit tests, but
-  have not been opened in real Word/Excel. `.ods` writing is
+  have not been opened in real Word/Excel/PowerPoint. `.ods` writing is
   verified by importer round-trip, independent zip/XML checks
   in unit tests, and LibreOffice headless conversion
   (2026-12-16: demo workbook recalculated correctly, merged
