@@ -138,9 +138,12 @@ nothing here claims real-Windows/Mac proof.
   Light/Dark/Glass shots in `screenshots/apps/pdf/pdf-objstm-*`
   (gallery 937 PNGs).
 - Archive: 7z writing end to end. Core `SevenZipWriter` emits
-  one solid folder (Copy, or Deflate when that shrinks it —
-  there is no LZMA encoder in the tree, so output is never
-  claimed to be LZMA), plain header, pack/folder/substream
+  one solid folder (Copy, Deflate, or LZMA1 via core's own
+  greedy encoder — literal/new-match only, no rep matches or
+  optimal parsing, so ratios trail 7-Zip/liblzma; Archive-app
+  and Explorer creation use the LZMA coder with Copy fallback
+  when it would not shrink the folder), plain header,
+  pack/folder/substream
   CRC-32s, UTF-16LE names, empty-stream/empty-file bits for
   empty files and directories, Windows attributes with the Unix
   mode in the high bits (libarchive layout). Wired into the
@@ -150,10 +153,12 @@ nothing here claims real-Windows/Mac proof.
   Round-trip tested through the app model and Explorer extract;
   header structure cross-checked against the libarchive
   fixtures and an independent Python parse (signature/start/
-  header CRCs, raw-deflate payload). No external 7z/libarchive
-  binary exists on the build VM, so third-party-reader interop
-  is not yet proven. (Timestamps landed in the create-model
-  round below.)
+  header CRCs, raw-deflate payload). The LZMA encoder's output
+  (`.lzma`, raw known-size, and the packed stream of a written
+  7z) was decoded by Python's liblzma on the build VM; no
+  external 7z/libarchive binary exists there, so a third-party
+  7z reader opening the whole archive is not yet proven.
+  (Timestamps landed in the create-model round below.)
 - Explorer: Unix permissions editing completed end to end. The
   Properties rwx/setuid/setgid/sticky checkboxes already existed;
   they now sit on a core permissions API (validated 0000-7777,
@@ -318,8 +323,7 @@ nothing here claims real-Windows/Mac proof.
    plus fragmented-MP4 subtitle samples and CEA-608/708
    (`clcp`) caption decoding. Largest honest-stub surface
    in the suite.
-2. Archive: compressed RAR extraction, an LZMA encoder
-   so 7z output can use the format's native coder, third-party
+2. Archive: compressed RAR extraction, third-party
    7z interop verification (including a real 7-Zip/py7zr-written
    AES-encrypted archive and header-encrypted archive, and a
    third-party reader opening Crabby-written 7z). RAR writing

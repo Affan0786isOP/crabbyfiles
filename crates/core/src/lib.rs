@@ -19,11 +19,11 @@
 //! - [`archive`]: ZIP read/write, own CRC-32 + inflate/deflate, zip-slip safe
 //!   extract, plus magic-based dispatch across ZIP/TAR/gzip/xz/bzip2/zstd/7z
 //! - [`tar`]: TAR (ustar/pax/GNU, sparse) read/write + gzip
-//! - [`lzma`]: LZMA1/LZMA2 decoder (range coder, rep matches, resets)
+//! - [`lzma`]: LZMA1 decoder + encoder, LZMA2 decoder (range coder, rep matches, resets)
 //! - [`xz`]: xz container reader (blocks, index, CRC32/64/SHA-256 checks)
 //! - [`bzip2`]: bzip2 decoder (Huffman, inverse BWT, RLE stages, CRC)
 //! - [`zstd`]: zstd decoder (frames, Huffman literals, FSE sequences)
-//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate)
+//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate/LZMA)
 //! - [`rar`]: RAR5 reader (stored entries; compressed entries list
 //!   only, RAR4/encrypted/split are honest `Unsupported`)
 //! - [`nearby`]: nearby sharing (identity, mDNS, SPAKE2-style PAKE
@@ -107,7 +107,8 @@ pub use index::{
 };
 pub use loader::{spawn_loader, LoadEvent, LoadRequest, LoadResult, Loader, LOAD_BATCH_SIZE};
 pub use lzma::{
-    decode_lzma, decode_lzma2, decode_lzma_alone, decode_lzma_consumed, lzma2_dict_size, LzmaProps,
+    decode_lzma, decode_lzma2, decode_lzma_alone, decode_lzma_consumed, encode_lzma,
+    encode_lzma_alone, lzma2_dict_size, LzmaProps,
 };
 pub use nearby::{
     decode_header, decode_packet, derive_pin, encode_announcement, encode_discovery_query,
@@ -145,7 +146,8 @@ pub use search::{
 };
 pub use sevenzip::{
     extract_7z, extract_7z_with_password, is_7z, list_7z, list_7z_with_password, read_7z_entry,
-    read_7z_entry_index_with_password, read_7z_entry_with_password, SevenZipEntry, SevenZipWriter,
+    read_7z_entry_index_with_password, read_7z_entry_with_password, SevenZipCoder, SevenZipEntry,
+    SevenZipWriter,
 };
 pub use sha256::{sha256_hex, Sha256};
 pub use speedtest::{

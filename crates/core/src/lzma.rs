@@ -1,4 +1,4 @@
-//! LZMA1 + LZMA2 decoder, std only. No encoder.
+//! LZMA1 decoder + encoder and LZMA2 decoder, std only.
 //!
 //! Implemented from the LZMA specification (range coder, probability
 //! model with literal/match/rep states, length and distance slot
@@ -13,6 +13,13 @@
 //!   dictionary. A state reset resets the probability model, state
 //!   machine and rep distances but keeps the dictionary (verified
 //!   against liblzma with crafted chunks).
+//! - [`encode_lzma`]: raw LZMA1 stream (greedy hash-chain match
+//!   finder, literal and new-match symbols only — no rep matches,
+//!   no optimal parsing, so ratios trail a full LZMA encoder such
+//!   as 7-Zip's or liblzma's; it is a correct, spec-shaped stream,
+//!   not a ratio claim). With an end marker it is self-terminating;
+//!   without one the decoder must know the unpacked size, which is
+//!   how the 7z writer uses it. There is no LZMA2 encoder.
 //!
 //! Corrupt input (bad properties, truncated stream, distance beyond
 //! the dictionary history, end marker before the expected size) is
@@ -69,6 +76,49 @@ impl LzmaProps {
         }
         let dict_size = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
         Self::from_byte(bytes[0], dict_size)
+    }
+
+    /// The usual default properties (lc=3, lp=0, pb=2) with an
+    /// 8 MiB dictionary, matching the common preset-6 shape.
+    pub fn default_props() -> Self {
+        Self {
+            lc: 3,
+            lp: 0,
+            pb: 2,
+            dict_size: 1 << 23,
+        }
+    }
+
+    /// Packed lc/lp/pb byte, inverse of [`Self::from_byte`].
+    /// Callers must keep `lc <= 4`, `lp <= 4`, `lc + lp <= 4` and
+    /// `pb <= 4`; [`encode_lzma`] validates this and errors instead
+    /// of emitting a stream no decoder would accept.
+    pub fn byte(&self) -> u8 {
+        (self.pb * 5 + self.lp) * 9 + self.lc
+    }
+
+    /// The 5-byte property block used by 7z and `.lzma`.
+    pub fn to_bytes(&self) -> [u8; 5] {
+        let mut out = [0u8; 5];
+        out[0] = self.byte();
+        out[1..].copy_from_slice(&self.dict_size.to_le_bytes());
+        out
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.lc > 4 || self.lp > 4 || self.lc + self.lp > 4 || self.pb > 4 {
+            return Err(ArchiveError::Invalid("lzma properties out of range"));
+        }
+        Ok(())
+    }
+
+    /// Dictionary size as the decoder applies it (0 means 4 KiB).
+    fn effective_dict(&self) -> usize {
+        if self.dict_size == 0 {
+            4096
+        } else {
+            self.dict_size as usize
+        }
     }
 }
 
@@ -479,6 +529,355 @@ impl Core {
     }
 }
 
+// ---------- range encoder ----------
+
+struct RangeEncoder {
+    out: Vec<u8>,
+    low: u64,
+    range: u32,
+    cache: u8,
+    cache_size: u64,
+}
+
+impl RangeEncoder {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            low: 0,
+            range: u32::MAX,
+            cache: 0,
+            cache_size: 1,
+        }
+    }
+
+    fn shift_low(&mut self) {
+        if self.low < 0xFF00_0000 || (self.low >> 32) != 0 {
+            let mut temp = self.cache;
+            loop {
+                self.out.push(temp.wrapping_add((self.low >> 32) as u8));
+                temp = 0xFF;
+                self.cache_size -= 1;
+                if self.cache_size == 0 {
+                    break;
+                }
+            }
+            self.cache = (self.low >> 24) as u8;
+        }
+        self.cache_size += 1;
+        self.low = (self.low & 0x00FF_FFFF) << 8;
+    }
+
+    fn normalize(&mut self) {
+        if self.range < (1 << 24) {
+            self.range <<= 8;
+            self.shift_low();
+        }
+    }
+
+    fn bit(&mut self, prob: &mut u16, bit: u32) {
+        let bound = (self.range >> PROB_TOTAL_BITS) * *prob as u32;
+        if bit == 0 {
+            self.range = bound;
+            *prob += ((1 << PROB_TOTAL_BITS) - *prob) >> PROB_MOVE_BITS;
+        } else {
+            self.low += bound as u64;
+            self.range -= bound;
+            *prob -= *prob >> PROB_MOVE_BITS;
+        }
+        self.normalize();
+    }
+
+    /// Binary-tree encode of `bits` bits (MSB first); `probs` is
+    /// indexed from 1, mirroring [`RangeDecoder::bittree`].
+    fn bittree(&mut self, probs: &mut [u16], bits: u32, value: u32) {
+        let mut m = 1usize;
+        for i in (0..bits).rev() {
+            let bit = (value >> i) & 1;
+            self.bit(&mut probs[m], bit);
+            m = (m << 1) | bit as usize;
+        }
+    }
+
+    /// Reverse (LSB-first) binary-tree encode starting at `offset`.
+    fn rev_bittree(&mut self, probs: &mut [u16], offset: usize, bits: u32, value: u32) {
+        let mut m = 1usize;
+        for i in 0..bits {
+            let bit = (value >> i) & 1;
+            self.bit(&mut probs[offset + m], bit);
+            m = (m << 1) | bit as usize;
+        }
+    }
+
+    fn direct_bits(&mut self, bits: u32, value: u32) {
+        for i in (0..bits).rev() {
+            self.range >>= 1;
+            if (value >> i) & 1 == 1 {
+                self.low += self.range as u64;
+            }
+            self.normalize();
+        }
+    }
+
+    fn flush(mut self) -> Vec<u8> {
+        for _ in 0..5 {
+            self.shift_low();
+        }
+        self.out
+    }
+}
+
+fn encode_len(rc: &mut RangeEncoder, probs: &mut LenProbs, pos_state: usize, value: u32) {
+    // `value` is len - 2, in 0..=271 (match lengths 2..=273).
+    if value < 8 {
+        rc.bit(&mut probs.choice, 0);
+        rc.bittree(&mut probs.low[pos_state], 3, value);
+    } else if value < 16 {
+        rc.bit(&mut probs.choice, 1);
+        rc.bit(&mut probs.choice2, 0);
+        rc.bittree(&mut probs.mid[pos_state], 3, value - 8);
+    } else {
+        rc.bit(&mut probs.choice, 1);
+        rc.bit(&mut probs.choice2, 1);
+        rc.bittree(&mut probs.high, 8, value - 16);
+    }
+}
+
+/// Distance slot for a `rep` value (distance - 1), and the base
+/// `rep` of that slot. Slot 63 covers the end marker (`u32::MAX`).
+fn distance_slot(rep: u32) -> (u32, u32) {
+    if rep < 4 {
+        return (rep, rep);
+    }
+    for slot in 4..=63u32 {
+        let num_direct = (slot >> 1) - 1;
+        let base = ((2 + (slot & 1)) as u64) << num_direct;
+        if (rep as u64) < base + (1u64 << num_direct) {
+            return (slot, base as u32);
+        }
+    }
+    unreachable!("slot 63 covers every u32 rep")
+}
+
+// ---------- encoder core ----------
+
+struct Encoder {
+    props: LzmaProps,
+    probs: Probs,
+    rc: RangeEncoder,
+    state: u32,
+    reps: [u32; 4],
+}
+
+impl Encoder {
+    fn new(props: LzmaProps) -> Self {
+        Self {
+            probs: Probs::new(props.lc, props.lp),
+            props,
+            rc: RangeEncoder::new(),
+            state: 0,
+            reps: [0; 4],
+        }
+    }
+
+    fn pos_state(&self, pos: usize) -> usize {
+        let dict_pos = pos % self.props.effective_dict();
+        dict_pos & ((1usize << self.props.pb) - 1)
+    }
+
+    fn literal(&mut self, data: &[u8], pos: usize) {
+        let pos_state = self.pos_state(pos);
+        let state = self.state as usize;
+        self.rc
+            .bit(&mut self.probs.is_match[(state << 4) + pos_state], 0);
+        let lc = self.props.lc as u32;
+        let lp_mask = (1usize << self.props.lp) - 1;
+        let dict_pos = pos % self.props.effective_dict();
+        let prev = if pos > 0 { data[pos - 1] } else { 0 };
+        let lit_state = ((dict_pos & lp_mask) << lc) + (prev as usize >> (8 - lc));
+        let base = 0x300 * lit_state;
+        let byte = data[pos];
+        let mut symbol = 1usize;
+        let mut shift = 7u32; // next bit of `byte` to code, MSB first
+        if self.state >= 7 {
+            // Matched literal, mirroring the decoder: bits are coded
+            // against the byte at the current rep distance until
+            // they diverge.
+            let mut match_byte = data[pos - self.reps[0] as usize - 1];
+            loop {
+                let match_bit = (match_byte >> 7) as u32;
+                match_byte <<= 1;
+                let bit = ((byte >> shift) & 1) as u32;
+                shift = shift.wrapping_sub(1);
+                self.rc.bit(
+                    &mut self.probs.literal[base + 0x100 + ((match_bit as usize) << 8) + symbol],
+                    bit,
+                );
+                symbol = (symbol << 1) | bit as usize;
+                if match_bit != bit || symbol >= 0x100 {
+                    break;
+                }
+            }
+        }
+        while symbol < 0x100 {
+            let bit = ((byte >> shift) & 1) as u32;
+            shift = shift.wrapping_sub(1);
+            self.rc.bit(&mut self.probs.literal[base + symbol], bit);
+            symbol = (symbol << 1) | bit as usize;
+        }
+        self.state = match self.state {
+            0..=3 => 0,
+            4..=9 => self.state - 3,
+            _ => self.state - 6,
+        };
+    }
+
+    /// New match (never a rep match) of `len` bytes at distance
+    /// `dist`, or the end marker when `rep` is `u32::MAX`.
+    fn match_symbol(&mut self, pos: usize, len: usize, rep: u32) {
+        let pos_state = self.pos_state(pos);
+        let state = self.state as usize;
+        self.rc
+            .bit(&mut self.probs.is_match[(state << 4) + pos_state], 1);
+        self.rc.bit(&mut self.probs.is_rep[state], 0);
+        encode_len(&mut self.rc, &mut self.probs.len, pos_state, len as u32 - 2);
+        let len_slot = (len - 2).min(NUM_LEN_TO_POS_STATES - 1);
+        let (slot, base) = distance_slot(rep);
+        self.rc.bittree(&mut self.probs.pos_slot[len_slot], 6, slot);
+        if slot >= 4 {
+            let num_direct = (slot >> 1) - 1;
+            let value = rep - base;
+            if slot >= END_POS_MODEL_INDEX {
+                self.rc.direct_bits(num_direct - 4, value >> 4);
+                self.rc
+                    .rev_bittree(&mut self.probs.align, 0, 4, value & 0xF);
+            } else {
+                self.rc.rev_bittree(
+                    &mut self.probs.spec_pos,
+                    (base - slot) as usize,
+                    num_direct,
+                    value,
+                );
+            }
+        }
+        self.reps[3] = self.reps[2];
+        self.reps[2] = self.reps[1];
+        self.reps[1] = self.reps[0];
+        self.reps[0] = rep;
+        self.state = if self.state < 7 { 7 } else { 10 };
+    }
+}
+
+/// Encode `data` as a raw LZMA1 stream for `props` (the properties
+/// themselves are not written; containers carry them separately —
+/// see [`LzmaProps::to_bytes`]).
+///
+/// With `end_marker`, the stream is self-terminating and decodes
+/// without a known size ([`decode_lzma`] with `None`). Without it,
+/// the decoder must be told the unpacked size, as in a 7z folder;
+/// the stream is then a few bytes shorter. Either form also
+/// decodes when the size is known.
+///
+/// Greedy hash-chain parsing with literal/new-match symbols only:
+/// correct and reasonably compact on repetitive data, but no rep
+/// matches and no optimal parsing, so expect larger output than a
+/// full LZMA encoder on general data. Incompressible data grows
+/// slightly (range-coded literals plus flush bytes); callers that
+/// must not grow data compare lengths and store instead, as the 7z
+/// writer does.
+pub fn encode_lzma(data: &[u8], props: &LzmaProps, end_marker: bool) -> Result<Vec<u8>> {
+    props.validate()?;
+    if data.len() > u32::MAX as usize {
+        return Err(ArchiveError::Unsupported("lzma input too large"));
+    }
+    let dict_limit = props.effective_dict();
+    let mut enc = Encoder::new(*props);
+
+    // Hash chains over 3-byte sequences: `head` is the newest
+    // position with a given hash, `prev` links to the previous one.
+    const HASH_BITS: u32 = 16;
+    fn hash3(data: &[u8], pos: usize) -> usize {
+        let v = (data[pos] as u32) << 16 | (data[pos + 1] as u32) << 8 | data[pos + 2] as u32;
+        (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+    }
+    let mut head = vec![u32::MAX; 1 << HASH_BITS];
+    let mut prev = vec![u32::MAX; data.len()];
+    let insert = |head: &mut [u32], prev: &mut [u32], pos: usize| {
+        if pos + 3 <= data.len() {
+            let h = hash3(data, pos);
+            prev[pos] = head[h];
+            head[h] = pos as u32;
+        }
+    };
+
+    const MAX_MATCH: usize = 273;
+    const MAX_CHAIN: usize = 128;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        // Longest match at `pos` within the dictionary window.
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if pos + 3 <= data.len() {
+            let max_len = MAX_MATCH.min(data.len() - pos);
+            let mut cand = head[hash3(data, pos)];
+            let mut attempts = 0usize;
+            while cand != u32::MAX && attempts < MAX_CHAIN {
+                let c = cand as usize;
+                let dist = pos - c;
+                if dist > dict_limit {
+                    break; // chain is newest-first: older only farther
+                }
+                attempts += 1;
+                // Only a candidate matching past `best_len` can win.
+                if best_len < max_len
+                    && (best_len < 3 || data[c + best_len] == data[pos + best_len])
+                {
+                    let mut len = 0usize;
+                    while len < max_len && data[c + len] == data[pos + len] {
+                        len += 1;
+                    }
+                    if len > best_len {
+                        best_len = len;
+                        best_dist = dist;
+                        if len >= max_len {
+                            break;
+                        }
+                    }
+                }
+                cand = prev[c];
+            }
+        }
+        // A 3-byte match at a large distance costs more range-coded
+        // bits than three literals; longer matches always pay.
+        if best_len >= 4 || (best_len == 3 && best_dist <= 4096) {
+            enc.match_symbol(pos, best_len, best_dist as u32 - 1);
+            for p in pos..pos + best_len {
+                insert(&mut head, &mut prev, p);
+            }
+            pos += best_len;
+        } else {
+            enc.literal(data, pos);
+            insert(&mut head, &mut prev, pos);
+            pos += 1;
+        }
+    }
+    if end_marker {
+        // End marker: a match whose distance is u32::MAX.
+        enc.match_symbol(pos, 2, u32::MAX);
+    }
+    Ok(enc.rc.flush())
+}
+
+/// Encode `data` as a legacy `.lzma` file: 5-byte properties,
+/// 8-byte unknown size, then an end-marker-terminated stream.
+/// Inverse of [`decode_lzma_alone`].
+pub fn encode_lzma_alone(data: &[u8], props: &LzmaProps) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() / 2 + 18);
+    out.extend_from_slice(&props.to_bytes());
+    out.extend_from_slice(&u64::MAX.to_le_bytes());
+    out.extend_from_slice(&encode_lzma(data, props, true)?);
+    Ok(out)
+}
+
 // ---------- public entry points ----------
 
 /// Decode a raw LZMA1 stream. With `expected_size`, decoding stops
@@ -801,6 +1200,138 @@ mod tests {
             decode_lzma2(&[0x01, 0, 2, b'a', b'b', b'c', 0x00], None, None).unwrap();
         assert_eq!(out, b"abc");
         assert_eq!(consumed, 7);
+    }
+
+    #[test]
+    fn encode_roundtrip_empty_small_repetitive() {
+        let props = LzmaProps::default_props();
+        assert_eq!(props.byte(), 0x5D);
+        assert_eq!(LzmaProps::parse(&props.to_bytes()).unwrap(), props);
+        let noise: Vec<u8> = {
+            let mut state = 0x1234_5678u32;
+            (0..4096)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 24) as u8
+                })
+                .collect()
+        };
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"a".to_vec(),
+            b"ab".to_vec(),
+            b"abc".to_vec(),
+            b"aaaa".to_vec(),
+            b"hello hello hello".to_vec(),
+            text(),
+            bin_data(),
+            vec![0u8; 10_000],
+            b"abc".repeat(5000),
+            // Match crossing the 273-byte length cap repeatedly, and
+            // a literal right after a match (matched-literal path).
+            b"pattern!".repeat(2000),
+            {
+                let mut v = b"0123456789".repeat(100);
+                v.extend_from_slice(b"X0123456789Y");
+                v.extend_from_slice(&b"0123456789".repeat(100));
+                v
+            },
+            noise,
+            (0..=255u8).collect::<Vec<_>>().repeat(40),
+        ];
+        for data in &cases {
+            for end_marker in [true, false] {
+                let encoded = encode_lzma(data, &props, end_marker).unwrap();
+                assert_eq!(encoded[0], 0, "first range-coder byte is zero");
+                // Known size decodes either form.
+                assert_eq!(
+                    decode_lzma(&props, &encoded, Some(data.len() as u64)).unwrap(),
+                    *data,
+                    "len {} end_marker={end_marker}",
+                    data.len()
+                );
+                if end_marker {
+                    assert_eq!(
+                        decode_lzma(&props, &encoded, None).unwrap(),
+                        *data,
+                        "len {} unknown size",
+                        data.len()
+                    );
+                }
+            }
+            assert_eq!(
+                decode_lzma_alone(&encode_lzma_alone(data, &props).unwrap()).unwrap(),
+                *data
+            );
+        }
+        // Repetitive data must actually shrink, substantially.
+        let encoded = encode_lzma(&text(), &props, true).unwrap();
+        assert!(
+            encoded.len() < text().len() / 10,
+            "text {} -> {}",
+            text().len(),
+            encoded.len()
+        );
+        let encoded = encode_lzma(&vec![0u8; 10_000], &props, false).unwrap();
+        assert!(encoded.len() < 100, "zeros -> {}", encoded.len());
+    }
+
+    #[test]
+    fn encode_custom_props_and_small_dictionary() {
+        // Non-default lc/lp/pb and a 4 KiB dictionary: matches must
+        // stay inside the window even when a longer match exists
+        // farther back (decoder would reject the distance).
+        let props = LzmaProps {
+            lc: 0,
+            lp: 2,
+            pb: 0,
+            dict_size: 4096,
+        };
+        let mut data = b"far away pattern ".repeat(10);
+        data.extend_from_slice(&bin_data());
+        data.extend_from_slice(&b"far away pattern ".repeat(10));
+        for end_marker in [true, false] {
+            let encoded = encode_lzma(&data, &props, end_marker).unwrap();
+            assert_eq!(
+                decode_lzma(&props, &encoded, Some(data.len() as u64)).unwrap(),
+                data
+            );
+            if end_marker {
+                assert_eq!(decode_lzma(&props, &encoded, None).unwrap(), data);
+            }
+        }
+        // Every valid lc/lp/pb combination round-trips a small input.
+        for lc in 0..=4u8 {
+            for lp in 0..=(4 - lc) {
+                for pb in [0u8, 2, 4] {
+                    let p = LzmaProps {
+                        lc,
+                        lp,
+                        pb,
+                        dict_size: 1 << 16,
+                    };
+                    let encoded = encode_lzma(&text(), &p, true).unwrap();
+                    assert_eq!(decode_lzma(&p, &encoded, None).unwrap(), text());
+                }
+            }
+        }
+        // Invalid properties are refused, not encoded.
+        for p in [
+            LzmaProps {
+                lc: 4,
+                lp: 1,
+                pb: 2,
+                dict_size: 4096,
+            },
+            LzmaProps {
+                lc: 3,
+                lp: 0,
+                pb: 5,
+                dict_size: 4096,
+            },
+        ] {
+            assert!(encode_lzma(b"data", &p, true).is_err());
+        }
     }
 
     #[test]
