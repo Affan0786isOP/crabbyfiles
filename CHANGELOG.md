@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (HE-AAC SBR stage-1 parsing, 2026-12-17)
+- **Media**: SBR extension payloads in AAC fill elements
+  are now stage-1 parsed (`aac_sbr`): CRC form located
+  (not verified), header fields with extra-group spec
+  defaults, single/channel-pair coupling, the full
+  time/frequency grid for all four frame classes and
+  envelope/noise delta-coding flags, attached to the
+  decoded raw data block and flagged as unapplied.
+  Synthetic spec-syntax tests only — no HE-AAC encoder is
+  available on the VM (ffmpeg's native AAC encoder is
+  LC-only), so an encoder-produced fixture is still owed.
+  Envelope/noise Huffman decoding, master band tables,
+  QMF high-band reconstruction and Parametric Stereo are
+  not implemented; no HE-AAC PCM is claimed and AAC stays
+  indexed-only. No UI change, no new dependencies.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
