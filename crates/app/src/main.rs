@@ -2939,7 +2939,7 @@ impl App {
                 item("batch-rename", i18n::t("menu.batch_rename"), ""),
                 item("tags", i18n::t("menu.tags"), ""),
                 item("pin", i18n::t("main.menu_pin_sidebar"), ""),
-                item("add-shelf", i18n::t("menu.add_shelf"), "Ctrl+Shift+D"),
+                item("add-shelf", i18n::t("menu.add_shelf"), ""),
                 header(i18n::t("main.menu_share_tools")),
                 item("nearby", i18n::t("menu.nearby"), ""),
                 item("compare", i18n::t("main.menu_compare"), ""),

@@ -102,7 +102,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("quick-look", "cmd.quick_look", "Space"),
     ("toggle-preview", "cmd.toggle_preview", "Ctrl+Shift+V"),
     ("toggle-theme", "cmd.toggle_theme", ""),
-    ("toggle-dual", "cmd.toggle_dual", "F6"),
+    ("toggle-dual", "cmd.toggle_dual", ""),
     ("switch-pane", "cmd.switch_pane", "F6"),
     ("batch-rename", "cmd.batch_rename", ""),
     ("duplicates", "cmd.duplicates", ""),
@@ -118,7 +118,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("view-columns", "cmd.view_columns", "Ctrl+3"),
     ("view-gallery", "cmd.view_gallery", "Ctrl+4"),
     ("toggle-terminal", "cmd.toggle_terminal", "Ctrl+`"),
-    ("properties", "cmd.properties", ""),
+    ("properties", "cmd.properties", "Alt+Enter"),
     ("copy-path", "cmd.copy_path", "Ctrl+Shift+C"),
     ("trash", "cmd.trash", "Del"),
     ("go-home", "cmd.go_home", ""),
@@ -4243,5 +4243,94 @@ impl App {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod shortcut_docs_tests {
+    use super::COMMANDS;
+    use std::collections::HashMap;
+
+    /// The keyboard-shortcuts section of the user guide (issue #6).
+    /// Every shortcut hint the command palette shows must be
+    /// documented there, so the table cannot silently drift from
+    /// the registry again.
+    fn guide_shortcuts_section() -> &'static str {
+        let guide = include_str!("../../../docs/USER_GUIDE.md");
+        let start = guide
+            .find("## Keyboard shortcuts")
+            .expect("USER_GUIDE has a keyboard shortcuts section");
+        let rest = &guide[start..];
+        let end = rest.find("\n## ").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn palette_shortcut_hints_are_documented() {
+        let section = guide_shortcuts_section();
+        for (id, _label, shortcut) in COMMANDS {
+            if shortcut.is_empty() {
+                continue;
+            }
+            // The guide spells the Delete key out; palette hints
+            // abbreviate it as "Del".
+            let documented = if *shortcut == "Del" {
+                section.contains("Delete")
+            } else {
+                section.contains(shortcut)
+            };
+            assert!(
+                documented,
+                "command {id} advertises shortcut {shortcut:?} in the \
+                 palette but docs/USER_GUIDE.md does not document it"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_shortcuts_are_not_double_assigned() {
+        // Esc is intentionally contextual: it disconnects a
+        // network session or closes an archive, whichever surface
+        // is open. Any other duplicate hint means one of the two
+        // commands is advertising a key that runs the other.
+        let mut seen: HashMap<&str, &str> = HashMap::new();
+        for (id, _label, shortcut) in COMMANDS {
+            if shortcut.is_empty() || *shortcut == "Esc" {
+                continue;
+            }
+            if let Some(other) = seen.insert(shortcut, id) {
+                panic!(
+                    "shortcut {shortcut:?} is advertised by both \
+                     {other} and {id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn implemented_shortcuts_outside_palette_are_documented() {
+        // Bindings handled directly in `on_key`/`overlay_key`
+        // rather than through the palette registry. If one of
+        // these is removed from the guide, this fails; the
+        // mapping itself is covered by the tab_shortcut tests.
+        let section = guide_shortcuts_section();
+        for shortcut in [
+            "Ctrl+Shift+T",
+            "Ctrl+Shift+Z",
+            "Ctrl+Tab",
+            "Alt+Enter",
+            "Alt+←",
+            "PageUp",
+            "Home / End",
+            "Tab / Shift+Tab",
+            "Ctrl+E",
+            "Ctrl+Shift+E",
+        ] {
+            assert!(
+                section.contains(shortcut),
+                "implemented shortcut {shortcut:?} is not documented \
+                 in docs/USER_GUIDE.md"
+            );
+        }
     }
 }
