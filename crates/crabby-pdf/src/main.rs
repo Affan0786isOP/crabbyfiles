@@ -13,10 +13,12 @@
 //! the PDF (<name>.annotated.pdf, original untouched),
 //! Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate, Ctrl+L
 //! Layers tab (Tab cycles sidebar tabs; in Layers, Up/Down
-//! move between layer toggles in the document's /Order
-//! display-tree order -- headings shown indented, unlisted
-//! layers appended -- and Space/Enter flips the focused
-//! layer for this session only). The sidebar
+//! move between layer toggles in the selected
+//! configuration's /Order display-tree order -- headings
+//! shown indented, unlisted layers appended -- Space/Enter
+//! flips the focused layer for this session only, and
+//! Left/Right switch between the default configuration and
+//! any alternate /Configs configurations). The sidebar
 //! Document tools card wires Forms (fill + XFDF export), text
 //! and notes export, rotate and undo/redo.
 //! Password-protected PDFs (non-empty user password) raise a
@@ -42,7 +44,9 @@
 //! CRABBY_PDF_TAB=outline|pages|notes|layers picks the
 //! sidebar tab; CRABBY_PDF_LAYERS_DEMO=1 opens the layered
 //! sample with the Layers tab up and the draft layer toggled
-//! on through the real toggle path, for screenshot QA.
+//! on through the real toggle path, for screenshot QA;
+//! CRABBY_PDF_LAYERS_CONFIG=<index|name> selects that layer
+//! configuration through the real selector path.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -751,6 +755,45 @@ impl App {
         }
     }
 
+    /// Switch the layer configuration (default or an
+    /// alternate `/Configs` entry) through the document
+    /// model and refresh everything derived from visibility.
+    fn select_layer_configuration(&mut self, index: usize) {
+        let Some(config) = self
+            .doc
+            .optional_content()
+            .configurations()
+            .get(index)
+            .cloned()
+        else {
+            return;
+        };
+        if self.doc.select_layer_configuration(index) {
+            self.page_cache = None;
+            self.thumbs = (0..self.doc.page_count()).map(|_| None).collect();
+            if self.search_open {
+                self.run_search();
+            }
+            // Keep focus on a group the new /Order lists
+            // (every registered group is listed exactly
+            // once, so the focused index stays valid).
+            if self.layer_focus >= self.doc.optional_content().groups().len() {
+                self.layer_focus = self
+                    .doc
+                    .optional_content()
+                    .display_group_order()
+                    .first()
+                    .copied()
+                    .unwrap_or(0);
+            }
+            self.status = format!(
+                "Layer configuration '{}'{} applied (this session only; Reset restores the document default)",
+                config.name,
+                if config.is_default { " (default)" } else { "" }
+            );
+        }
+    }
+
     fn seed_demo(&mut self) {
         // Screenshot QA: a real highlight + note through the
         // same model the tools use, search open on "crabby".
@@ -932,16 +975,57 @@ struct LayerRow {
     modified: bool,
 }
 
+/// Configuration selector rows at the top of the Layers
+/// tab, present only when the document carries alternate
+/// `/Configs` configurations: one radio row per
+/// configuration (default first), shared by drawing,
+/// pointer clicks and the semantic registry. Returns
+/// (rect, configuration index, name, is_default, selected).
+fn layer_config_rows(app: &App) -> Vec<(Rect, usize, String, bool, bool)> {
+    let oc = app.doc.optional_content();
+    let configs = oc.configurations();
+    if configs.len() < 2 {
+        return Vec::new();
+    }
+    let top = toolbar_h() + 50.0;
+    // Below the "CONFIGURATION" label.
+    let mut y = top + 48.0 - app.sidebar_scroll;
+    let mut rows = Vec::new();
+    for (index, config) in configs.into_iter().enumerate() {
+        rows.push((
+            Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
+            index,
+            config.name,
+            config.is_default,
+            index == oc.selected_configuration(),
+        ));
+        y += 32.0;
+    }
+    rows
+}
+
+/// Vertical space the configuration selector occupies above
+/// the layer rows (label + radio rows), 0 without alternates.
+fn layer_config_block_h(app: &App) -> f32 {
+    let rows = layer_config_rows(app).len();
+    if rows == 0 {
+        0.0
+    } else {
+        18.0 + rows as f32 * 32.0 + 6.0
+    }
+}
+
 /// Layers-tab row geometry + state, shared by drawing,
 /// pointer clicks, keyboard focus and the semantic registry
 /// so all four see the same controls. Rows follow the
-/// `/Order` display tree: headings are short label rows,
-/// groups are toggle rows indented by nesting depth, and
-/// groups `/Order` omitted trail in registration order.
+/// selected configuration's `/Order` display tree: headings
+/// are short label rows, groups are toggle rows indented by
+/// nesting depth, and groups `/Order` omitted trail in
+/// registration order.
 fn layer_rows(app: &App) -> Vec<LayerRow> {
     let oc = app.doc.optional_content();
     let top = toolbar_h() + 50.0;
-    let mut y = top + 30.0 - app.sidebar_scroll;
+    let mut y = top + 30.0 + layer_config_block_h(app) - app.sidebar_scroll;
     let mut rows = Vec::new();
     for row in oc.display_rows() {
         let indent = row.depth().min(6) as f32 * 14.0;
@@ -983,9 +1067,11 @@ fn layer_rows(app: &App) -> Vec<LayerRow> {
 }
 
 /// "Reset to document defaults" button under the layer rows,
-/// present only while a session toggle is in effect.
+/// present while a session toggle or an alternate
+/// configuration is in effect.
 fn layer_reset_rect(app: &App) -> Option<Rect> {
-    if !app.doc.optional_content().has_overrides() {
+    let oc = app.doc.optional_content();
+    if !oc.has_overrides() && oc.selected_configuration() == 0 {
         return None;
     }
     let rows = layer_rows(app);
@@ -996,7 +1082,9 @@ fn layer_reset_rect(app: &App) -> Option<Rect> {
     Some(Rect::new(8.0, bottom + 8.0, SIDEBAR_W - 16.0, 32.0))
 }
 
-/// Semantic registry entries for the Layers tab: each toggle
+/// Semantic registry entries for the Layers tab: each
+/// configuration is a RadioButton (checked = in effect) in
+/// one "Layer configurations" group, and each toggle
 /// is a CheckBox (checked = visible, disabled = locked or
 /// intent-exempt) in one roving "Layers" group, so keyboard
 /// and assistive technology see the same controls the
@@ -1006,43 +1094,59 @@ fn layer_reset_rect(app: &App) -> Option<Rect> {
 /// (App-wide AT-SPI publishing is a separate slice; these
 /// entries are registry-ready.)
 fn layer_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
-    let mut out: Vec<(Rect, String, suite::HitMeta)> = layer_rows(app)
+    let mut out: Vec<(Rect, String, suite::HitMeta)> = layer_config_rows(app)
         .into_iter()
-        .enumerate()
-        .map(|(position, row)| match row.index {
-            None => {
-                let label = if row.path.is_empty() {
-                    format!("Layer group {}", row.name)
-                } else {
-                    format!("Layer group {}, in {}", row.name, row.path.join(" > "))
-                };
-                let meta = suite::HitMeta::button(label).role(Role::Group);
-                (row.rect, format!("layer-heading-{position}"), meta)
-            }
-            Some(index) => {
-                let state = if row.locked {
-                    "locked by the document"
-                } else if !row.toggleable {
-                    "always visible in the viewing context"
-                } else if row.visible {
-                    "visible"
-                } else {
-                    "hidden"
-                };
-                let label = if row.path.is_empty() {
-                    format!("Layer {}, {state}", row.name)
-                } else {
-                    format!("Layer {}, in {}, {state}", row.name, row.path.join(" > "))
-                };
-                let meta = suite::HitMeta::button(label)
-                    .role(Role::CheckBox)
-                    .checked(row.visible)
-                    .disabled(!row.toggleable)
-                    .group("Layers");
-                (row.rect, format!("layer-{index}"), meta)
-            }
+        .map(|(rect, index, name, is_default, selected)| {
+            let label = if is_default {
+                format!("Layer configuration {name} (default)")
+            } else {
+                format!("Layer configuration {name}")
+            };
+            let meta = suite::HitMeta::button(label)
+                .role(Role::RadioButton)
+                .checked(selected)
+                .group("Layer configurations");
+            (rect, format!("layer-config-{index}"), meta)
         })
         .collect();
+    out.extend(
+        layer_rows(app)
+            .into_iter()
+            .enumerate()
+            .map(|(position, row)| match row.index {
+                None => {
+                    let label = if row.path.is_empty() {
+                        format!("Layer group {}", row.name)
+                    } else {
+                        format!("Layer group {}, in {}", row.name, row.path.join(" > "))
+                    };
+                    let meta = suite::HitMeta::button(label).role(Role::Group);
+                    (row.rect, format!("layer-heading-{position}"), meta)
+                }
+                Some(index) => {
+                    let state = if row.locked {
+                        "locked by the document"
+                    } else if !row.toggleable {
+                        "always visible in the viewing context"
+                    } else if row.visible {
+                        "visible"
+                    } else {
+                        "hidden"
+                    };
+                    let label = if row.path.is_empty() {
+                        format!("Layer {}, {state}", row.name)
+                    } else {
+                        format!("Layer {}, in {}, {state}", row.name, row.path.join(" > "))
+                    };
+                    let meta = suite::HitMeta::button(label)
+                        .role(Role::CheckBox)
+                        .checked(row.visible)
+                        .disabled(!row.toggleable)
+                        .group("Layers");
+                    (row.rect, format!("layer-{index}"), meta)
+                }
+            }),
+    );
     if let Some(rect) = layer_reset_rect(app) {
         out.push((
             rect,
@@ -1787,6 +1891,54 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     12.5,
                     t.text_muted,
                 );
+                let config_rows = layer_config_rows(app);
+                if !config_rows.is_empty() {
+                    text.draw(
+                        p,
+                        "CONFIGURATION",
+                        16.0,
+                        top + 44.0 - app.sidebar_scroll,
+                        11.0,
+                        t.text_muted,
+                    );
+                    for (rect, _index, name, is_default, selected) in &config_rows {
+                        let rect = *rect;
+                        suite::list_row(
+                            p,
+                            rect,
+                            &suite::palette(t.kind),
+                            rect.contains(app.hover),
+                            *selected,
+                        );
+                        // Radio: ring, filled centre when in
+                        // effect.
+                        let centre = Point::new(rect.x() + 21.0, rect.center().y);
+                        p.circle(centre, 9.0, t.control);
+                        p.border(
+                            Rect::new(centre.x - 9.0, centre.y - 9.0, 18.0, 18.0),
+                            9.0,
+                            1.5,
+                            if *selected { CRAB } else { t.text_faint },
+                        );
+                        if *selected {
+                            p.circle(centre, 5.0, CRAB);
+                        }
+                        let label = if *is_default {
+                            format!("{name} (default)")
+                        } else {
+                            name.clone()
+                        };
+                        let label = text.fit(&label, 13.0, rect.width() - 52.0);
+                        text.draw(
+                            p,
+                            &label,
+                            rect.x() + 40.0,
+                            rect.y() + 19.0,
+                            13.0,
+                            if *selected { t.text } else { t.text_muted },
+                        );
+                    }
+                }
                 for row in layer_rows(app) {
                     if row.depth > 0 {
                         // Faint tree guide at the parent
@@ -2962,6 +3114,11 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
                     if id == "layer-reset" {
                         app.reset_layers();
                     } else if let Some(index) = id
+                        .strip_prefix("layer-config-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        app.select_layer_configuration(index);
+                    } else if let Some(index) = id
                         .strip_prefix("layer-")
                         .and_then(|n| n.parse::<usize>().ok())
                     {
@@ -3216,6 +3373,30 @@ fn main() {
             .position(|g| g.name == "Draft watermark")
         {
             app.toggle_layer(index);
+        }
+    }
+    if let Ok(want) = std::env::var("CRABBY_PDF_LAYERS_CONFIG") {
+        // Screenshot QA: select a layer configuration by
+        // index or name through the real selector path.
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "layers-sample.pdf".into(),
+                crabby_pdf::sample::layered_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        let configs = app.doc.optional_content().configurations();
+        let index = want
+            .parse::<usize>()
+            .ok()
+            .filter(|i| *i < configs.len())
+            .or_else(|| {
+                configs
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(want.trim()))
+            });
+        if let Some(index) = index {
+            app.select_layer_configuration(index);
         }
     }
     if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
@@ -3570,6 +3751,19 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
                 app.toggle_layer(index);
                 return;
             }
+            Key::Left | Key::Right if app.doc.optional_content().configurations().len() > 1 => {
+                // Cycle configurations (wrapping); without
+                // alternates Left/Right keep paging.
+                let count = app.doc.optional_content().configurations().len();
+                let selected = app.doc.optional_content().selected_configuration();
+                let next = if key == Key::Right {
+                    (selected + 1) % count
+                } else {
+                    (selected + count - 1) % count
+                };
+                app.select_layer_configuration(next);
+                return;
+            }
             _ => {}
         }
     }
@@ -3848,7 +4042,19 @@ mod gui_wiring_tests {
 
         // Semantics: CheckBox role, checked/disabled honest.
         let sem = layer_semantics(&app);
-        assert_eq!(sem.len(), 7, "5 toggles + 2 headings, no reset yet");
+        assert_eq!(
+            sem.len(),
+            10,
+            "3 configuration radios + 5 toggles + 2 headings, no reset yet"
+        );
+        let config = sem
+            .iter()
+            .find(|(_, id, _)| id == "layer-config-0")
+            .unwrap();
+        assert_eq!(config.2.role, Role::RadioButton);
+        assert!(config.2.checked);
+        assert_eq!(config.2.group.as_deref(), Some("Layer configurations"));
+        assert_eq!(config.2.label, "Layer configuration Working view (default)");
         let heading = sem
             .iter()
             .find(|(_, id, _)| id.starts_with("layer-heading-"))
@@ -3928,6 +4134,7 @@ mod gui_wiring_tests {
         click(&mut app, rect.center().x, rect.center().y, 1280.0, 800.0);
         assert!(app.doc.page_text(0).contains("Annotation layer"));
         assert!(!app.doc.optional_content().has_overrides());
+        assert_eq!(app.doc.optional_content().selected_configuration(), 0);
         assert!(layer_reset_rect(&app).is_none());
 
         // Ctrl+L lands on Layers; Tab cycles tabs.
@@ -3938,6 +4145,62 @@ mod gui_wiring_tests {
         assert!(app.tab == SidebarTab::Outline);
         handle_key(&mut app, Key::Tab, false, true, 1280.0, 800.0);
         assert!(app.tab == SidebarTab::Layers);
+    }
+
+    #[test]
+    fn layers_tab_configuration_selector_click_keyboard_and_semantics() {
+        let doc = Document::open_bytes(&crabby_pdf::sample::layered_sample_pdf()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
+        app.tab = SidebarTab::Layers;
+        let config_rows = layer_config_rows(&app);
+        assert_eq!(config_rows.len(), 3);
+        assert!(config_rows[0].4 && !config_rows[1].4, "default selected");
+        // Selector sits above the layer rows without overlap.
+        let rows = layer_rows(&app);
+        assert!(config_rows[2].0.bottom() <= rows[0].rect.y());
+
+        // Click "Print proof": annotations hide, status and
+        // semantics follow, reset is offered.
+        let rect = config_rows[1].0;
+        click(&mut app, rect.center().x, rect.center().y, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 1);
+        assert!(!app.doc.page_text(0).contains("Annotation layer"));
+        assert!(app.status.contains("Print proof"), "{}", app.status);
+        let sem = layer_semantics(&app);
+        let proof = sem
+            .iter()
+            .find(|(_, id, _)| id == "layer-config-1")
+            .unwrap();
+        assert_eq!(proof.2.role, Role::RadioButton);
+        assert!(proof.2.checked);
+        assert_eq!(proof.2.label, "Layer configuration Print proof");
+        // /Order follows the configuration: Proof heading,
+        // Print marks first.
+        let rows = layer_rows(&app);
+        assert_eq!(rows[0].name, "Proof");
+        assert_eq!(rows[1].name, "Print marks");
+        assert!(
+            layer_reset_rect(&app).is_some(),
+            "reset offered under alternate"
+        );
+
+        // Right cycles to Review only (draft shows), Right
+        // wraps to the default, Left wraps back.
+        handle_key(&mut app, Key::Right, false, false, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 2);
+        assert!(app.doc.page_text(0).contains("Draft layer secret"));
+        handle_key(&mut app, Key::Right, false, false, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 0);
+        assert!(app.doc.page_text(0).contains("Annotation layer"));
+        assert_eq!(app.view.page, 0, "Left/Right switch configs, never page");
+        handle_key(&mut app, Key::Left, false, false, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 2);
+
+        // Reset button returns to the default configuration.
+        let rect = layer_reset_rect(&app).expect("reset offered");
+        click(&mut app, rect.center().x, rect.center().y, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 0);
+        assert!(layer_reset_rect(&app).is_none());
     }
 
     #[test]

@@ -286,9 +286,12 @@ impl Document {
     }
 
     /// Optional-content (layer) model: registered groups
-    /// with default-configuration visibility. Hidden layer
-    /// content is already excluded from page text, layout
-    /// runs and rendering. See [`crate::optional_content`].
+    /// with visibility under the configuration in effect
+    /// (the default on open; see
+    /// [`Document::select_layer_configuration`]). Hidden
+    /// layer content is already excluded from page text,
+    /// layout runs and rendering. See
+    /// [`crate::optional_content`].
     pub fn optional_content(&self) -> &crate::optional_content::OptionalContent {
         &self.scan.optional_content
     }
@@ -310,45 +313,72 @@ impl Document {
         {
             return false;
         }
-        self.apply_layer_overrides();
+        self.apply_layer_state();
         true
     }
 
-    /// Drop every layer toggle, back to the document's
-    /// default configuration. Returns true when any toggle
-    /// was in effect.
-    pub fn reset_layers(&mut self) -> bool {
-        if !self.scan.optional_content.clear_overrides() {
+    /// Apply an alternate layer configuration (`/Configs`
+    /// entry; index 0 is the default `/D`) for this
+    /// session: group states, `/Locked`, intent and
+    /// `/Order` display rows all follow the selected
+    /// configuration, session toggles from the previous
+    /// configuration are dropped, and extraction, search,
+    /// export, thumbnails and rendering re-derive from the
+    /// new visibility. The file is never modified. Returns
+    /// false -- changing nothing -- for an out-of-range
+    /// index or the configuration already in effect.
+    pub fn select_layer_configuration(&mut self, index: usize) -> bool {
+        if !self.scan.optional_content.select_configuration(index) {
             return false;
         }
-        self.apply_layer_overrides();
+        self.apply_layer_state();
         true
     }
 
-    /// Re-extract text under the current overrides and sync
-    /// them into the render engine. A full re-scan per toggle
-    /// keeps one extraction code path (no incremental layer
-    /// bookkeeping to drift); outline/metadata/form state is
-    /// untouched because only texts, runs and the
+    /// Drop every layer toggle and return to the document's
+    /// default configuration. Returns true when anything
+    /// was reset.
+    pub fn reset_layers(&mut self) -> bool {
+        if !self.scan.optional_content.reset_to_default() {
+            return false;
+        }
+        self.apply_layer_state();
+        true
+    }
+
+    /// Re-extract text under the current configuration +
+    /// toggles and sync both into the render engine. A full
+    /// re-scan per change keeps one extraction code path
+    /// (no incremental layer bookkeeping to drift); the
+    /// live model is carried into the re-scan so
+    /// `/BaseState /Unchanged` configurations keep the
+    /// states they were applied over. Outline/metadata/form
+    /// state is untouched because only texts, runs and the
     /// optional-content model are adopted from the re-scan.
-    fn apply_layer_overrides(&mut self) {
-        let overrides: Vec<(u32, bool)> = self
-            .scan
-            .optional_content
+    fn apply_layer_state(&mut self) {
+        let model = self.scan.optional_content.clone();
+        let overrides: Vec<(u32, bool)> = model
             .groups()
             .iter()
-            .filter_map(|g| {
-                self.scan
-                    .optional_content
-                    .override_for(g.object)
-                    .map(|on| (g.object, on))
-            })
+            .filter_map(|g| model.override_for(g.object).map(|on| (g.object, on)))
             .collect();
         if let Some(bytes) = &self.layer_bytes {
-            let rescan = scan::scan_with_overrides(bytes, &overrides);
+            let rescan = scan::scan_with_model(bytes, model.clone());
             self.scan.page_texts = rescan.page_texts;
             self.scan.page_runs = rescan.page_runs;
             self.scan.optional_content = rescan.optional_content;
+        }
+        // The render engine parses the default configuration
+        // itself; an alternate selection is pushed as a
+        // session configuration (raw states + intents), then
+        // session toggles ride on top as overrides.
+        if model.selected_configuration() == 0 {
+            self.inner.set_optional_content_session_config(None, &[]);
+        } else {
+            self.inner.set_optional_content_session_config(
+                Some(&model.configuration_states()),
+                model.configuration_intents(),
+            );
         }
         self.inner.clear_optional_content_overrides();
         for (object, on) in &overrides {
@@ -1024,6 +1054,69 @@ mod tests {
         assert!(!doc.page_text(0).contains("Draft layer secret"));
         let reset = doc.render_page(0, 1.0).unwrap();
         assert_eq!(before.pixels, reset.pixels, "render back to default");
+    }
+
+    #[test]
+    fn layered_sample_alternate_configs_drive_extraction_and_rendering() {
+        let mut doc = Document::open_bytes(&crate::sample::layered_sample_pdf()).unwrap();
+        let configs = doc.optional_content().configurations();
+        assert_eq!(
+            configs
+                .iter()
+                .map(|c| (c.name.as_str(), c.is_default))
+                .collect::<Vec<_>>(),
+            [
+                ("Working view", true),
+                ("Print proof", false),
+                ("Review only", false)
+            ]
+        );
+        let default_render = doc.render_page(0, 1.0).unwrap();
+        assert!(!doc.select_layer_configuration(0), "already in effect");
+        assert!(!doc.select_layer_configuration(99), "out of range");
+
+        // Print proof: annotations and draft hidden, print
+        // marks shown and (Design intent in scope) toggleable.
+        assert!(doc.select_layer_configuration(1));
+        let text = doc.page_text(0).to_string();
+        assert!(text.contains("Base layer"), "{text:?}");
+        assert!(!text.contains("Annotation layer"), "{text:?}");
+        assert!(!text.contains("Draft layer secret"), "{text:?}");
+        assert!(text.contains("Print marks"), "{text:?}");
+        assert!(!doc.export_text().contains("Annotation layer"));
+        let proof_render = doc.render_page(0, 1.0).unwrap();
+        assert_ne!(default_render.pixels, proof_render.pixels);
+        let marks = doc
+            .optional_content()
+            .groups()
+            .iter()
+            .find(|g| g.name == "Print marks")
+            .unwrap()
+            .object;
+        assert!(doc.set_layer_visible(marks, false));
+        assert!(!doc.page_text(0).contains("Print marks"));
+
+        // Review only, chained from Print proof: /Unchanged
+        // keeps annotations hidden, draft shows, base is
+        // turned off by the View /AS application, and the
+        // print-marks toggle does not carry across.
+        assert!(doc.select_layer_configuration(2));
+        let text = doc.page_text(0).to_string();
+        assert!(!text.contains("Base layer"), "{text:?}");
+        assert!(!text.contains("Annotation layer"), "{text:?}");
+        assert!(text.contains("Draft layer secret"), "{text:?}");
+        assert!(text.contains("Print marks"), "{text:?}");
+        assert!(!doc.optional_content().has_overrides());
+
+        // Reset returns to the default configuration exactly,
+        // pixels included.
+        assert!(doc.reset_layers());
+        assert_eq!(doc.optional_content().selected_configuration(), 0);
+        assert!(doc.page_text(0).contains("Annotation layer"));
+        assert!(!doc.page_text(0).contains("Draft layer secret"));
+        let reset_render = doc.render_page(0, 1.0).unwrap();
+        assert_eq!(default_render.pixels, reset_render.pixels);
+        assert!(!doc.reset_layers(), "nothing left to reset");
     }
 
     #[test]
