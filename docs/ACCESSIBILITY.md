@@ -535,6 +535,45 @@ NSAccessibility wiring in suite apps yet), and the remaining
 suite apps still need per-app `push_semantic` + key-routing
 adoption.
 
+## Update 2026-12-17 (Text Editor adoption, issue #9)
+
+- **Crabby Text Editor** adopts `SuiteA11y`: tabs (page-tab
+  role, selected, unsaved state in the name), close-tab,
+  toolbar (roving group, Outline toggle checked state),
+  find/replace fields and buttons (match-case/whole-word
+  toggles), path/go-to fields (modal: only the field
+  registers while the card is open), outline symbols
+  (list items, current selected), minimap and status bar
+  all register name/role/state via `push_semantic`.
+- **F6 chrome-focus mode**: plain Tab still indents and
+  expands snippets in the document; F6 moves keyboard
+  focus to the chrome, where Tab/Shift+Tab and arrows
+  traverse with a visible ring, arrowing onto a tab or
+  outline symbol selects/jumps, Alt+letter access keys
+  reach New/Open/Save/Find, Enter/Space activates through
+  the same path as pointer/AT, and Esc/F6 returns to the
+  editor. Typing is suppressed while traversing (except
+  into a focused text field).
+- **AT-SPI bridge**: audited tree published per redraw,
+  Unix server spawned (`CRABBY_A11Y_DISABLE=1` opts out);
+  Action, Focus, EditableText set-text (find/replace/
+  path/go-to) and Selection select-child (Editor tabs,
+  Toolbar, Find and replace, Outline symbols) route
+  through activation. Range/caret/multi-selection
+  commands are honestly unhandled.
+- **Evidence**: unit tests cover F6 traversal with redraws,
+  tab/outline focus-follow, activation parity, Alt access
+  key, published-tree AT-SPI role names with a clean audit
+  and unique ids, AT command routing, and modal
+  containment. Screenshots:
+  `screenshots/apps/text-editor/editor-a11y-focus-{light,dark,glass}.png`
+  (focus ring on Save).
+- **Honest limits**: no real Orca/AT-SPI desktop
+  verification on this VM; Narrator/VoiceOver unverified;
+  AT-SPI only. The document text/caret/selection are not
+  yet exposed as a screen-reader text object — the editor
+  surface is named with file and caret position only.
+
 ## Update 2026-12-17 (Paint adoption, issue #9)
 
 - **Crabby Paint** adopted `SuiteA11y` following the
