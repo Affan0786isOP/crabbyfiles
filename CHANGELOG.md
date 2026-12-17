@@ -69,6 +69,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   chief-side), index recounted refs == disk. No new
   dependencies, no telemetry, no real-Windows/Mac/
   screen-reader claim.
+### Fixed (PDF hybrid corrupt-pointer honesty, worker)
+- **PDF**: corrupt hybrid `/XRefStm` pointers (negative,
+  non-integer, name, indirect reference, fractional,
+  self-pointer/cycle, pointer at a classic table or plain
+  object, past EOF, corrupt companion stream) are now
+  reported by name in the scan/decrypt xref parsers and
+  ignored safely in render, instead of being silently
+  treated as absent or merged with stream-wins precedence
+  over the current revision. Render open also recovers a
+  partial xref that cannot reach the catalog (corrupt
+  hybrid companion) via plain-object scan + object-stream
+  expansion filling only unclaimed numbers, matching the
+  scan layer; the document opens recovered-but-defective
+  with the scan error naming `/XRefStm`. Synthetic-fixture
+  tested (`hybrid_corrupt_*`); an Acrobat-produced corpus
+  and a true hybrid producer file remain owed (no such
+  producer on the VM, provenance not faked). No UI change.
 
 ### Integrated (chief round 10 + worker PR #63, 2026-12-17)
 - **Chief integration**: ten round-10 depth branches plus

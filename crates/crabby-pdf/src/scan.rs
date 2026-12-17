@@ -701,6 +701,18 @@ fn startxref_candidates(data: &[u8]) -> Vec<usize> {
 /// its own `/Prev`, when present, names an older revision and
 /// must not shadow this revision's table, so it is followed
 /// after the merge, alongside this section's `/Prev`.
+///
+/// Corrupt hybrid pointers are reported, never silently
+/// ignored: a `/XRefStm` that is not a non-negative integer
+/// byte offset, points back at its own section (or cycles),
+/// points at a classic table instead of a stream (merging it
+/// would let stale table entries beat this revision's), or
+/// points at anything unreadable yields an error naming
+/// `/XRefStm`, while the table entries already read still
+/// merge so the plain-scan/object-stream fallback can recover
+/// what it can. A companion already read from a newer
+/// revision is the one silent case: its entries are merged
+/// already, so re-reading it would change nothing.
 fn read_xref_chain(
     data: &[u8],
     offset: usize,
@@ -713,23 +725,66 @@ fn read_xref_chain(
     }
     let mut local: BTreeMap<u32, XrefEntry> = BTreeMap::new();
     let trailer = read_xref_section(data, offset, &mut local)?;
-    let mut xref_stm = dict_number(&trailer, "XRefStm");
-    let prev = dict_number(&trailer, "Prev");
+    let mut first_error: Option<String> = None;
+    let mut xref_stm = match trailer_offset(&trailer, "XRefStm") {
+        Ok(v) => v,
+        Err(e) => {
+            first_error.get_or_insert(e);
+            None
+        }
+    };
+    let prev = match trailer_offset(&trailer, "Prev") {
+        Ok(v) => v,
+        Err(e) => {
+            first_error.get_or_insert(e);
+            None
+        }
+    };
     trailers.push(trailer);
-    let mut first_error = None;
     let mut companion_prev = None;
+    // Offsets this section's companion chain has named,
+    // starting with the section itself: a `/XRefStm` naming
+    // one of them again is a self-pointer/cycle, not the
+    // legitimate already-merged-from-a-newer-revision case.
+    let mut companion_seen: HashSet<usize> = HashSet::from([offset]);
     while let Some(at) = xref_stm.take() {
-        if !visited.insert(at) || visited.len() > 64 {
+        if companion_seen.contains(&at) {
+            first_error.get_or_insert(format!(
+                "hybrid /XRefStm at byte {at} points back at a section \
+                 already in this revision (self-pointer or cycle)"
+            ));
+            break;
+        }
+        if visited.contains(&at) || visited.len() > 64 {
+            break;
+        }
+        companion_seen.insert(at);
+        visited.insert(at);
+        if points_at_xref_table(data, at) {
+            first_error.get_or_insert(format!(
+                "hybrid /XRefStm at byte {at} points at a classic \
+                 cross-reference table, not a cross-reference stream"
+            ));
             break;
         }
         match read_xref_section(data, at, entries) {
             Ok(companion) => {
-                xref_stm = dict_number(&companion, "XRefStm");
-                companion_prev = companion_prev.or_else(|| dict_number(&companion, "Prev"));
+                match trailer_offset(&companion, "XRefStm") {
+                    Ok(v) => xref_stm = v,
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
+                match trailer_offset(&companion, "Prev") {
+                    Ok(v) => companion_prev = companion_prev.or(v),
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
                 trailers.push(companion);
             }
             Err(e) => {
-                first_error.get_or_insert(e);
+                first_error.get_or_insert(format!("hybrid /XRefStm at byte {at}: {e}"));
                 break;
             }
         }
@@ -1311,6 +1366,51 @@ fn dict_number(dict: &str, key: &str) -> Option<usize> {
     let rest = dict[pos + key.len() + 1..].trim_start();
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
+}
+
+/// Trailer byte-offset value (`/Prev`, `/XRefStm`): `Ok(None)`
+/// when the key is absent, an error when it is present but is
+/// not a plain non-negative integer — negative, fractional, a
+/// name/string, or an indirect reference (`12 0 R`) are all
+/// corrupt here, and silently treating them as absent would
+/// drop a revision (or the whole hybrid companion) without
+/// saying so.
+fn trailer_offset(dict: &str, key: &str) -> Result<Option<usize>, String> {
+    let Some(pos) = find_key(dict, &format!("/{key}")) else {
+        return Ok(None);
+    };
+    let rest = dict[pos + key.len() + 1..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let after = rest[digits.len()..].trim_start();
+    // `12 0 R` is a reference, not the offset 12; `12.5` is not
+    // the offset 12 either.
+    let reference = {
+        let mut parts = after.split_whitespace();
+        matches!(
+            (parts.next(), parts.next()),
+            (Some(gen), Some("R")) if gen.chars().all(|c| c.is_ascii_digit())
+        )
+    };
+    if digits.is_empty() || after.starts_with('.') || reference {
+        return Err(format!(
+            "trailer /{key} is not a non-negative integer byte offset"
+        ));
+    }
+    digits
+        .parse()
+        .map(Some)
+        .map_err(|_| format!("trailer /{key} byte offset is out of range"))
+}
+
+/// True when `offset` lands on a classic `xref` table keyword
+/// (after whitespace). A hybrid `/XRefStm` must name a stream;
+/// see [`read_xref_chain`].
+fn points_at_xref_table(data: &[u8], offset: usize) -> bool {
+    let mut pos = offset;
+    while pos < data.len() && data[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    data[pos.min(data.len())..].starts_with(b"xref")
 }
 
 /// String value for `/Key (literal)` or `/Key <hex>`.
@@ -2427,6 +2527,126 @@ mod tests {
         assert!(s.complete, "{s:?}");
         assert_eq!(s.title.as_deref(), Some("Updated hybrid title"));
         assert_eq!(s.page_objects, vec![3, 4]);
+    }
+
+    /// Hybrid sample with the trailer `/XRefStm` value replaced.
+    /// The trailer sits after every object and the table, so
+    /// changing its length moves nothing the offsets name.
+    fn hybrid_with_xref_stm(value: &str) -> Vec<u8> {
+        let pdf = crate::sample::hybrid_sample_pdf();
+        let at = pdf
+            .windows(9)
+            .position(|w| w == b"/XRefStm ")
+            .expect("hybrid trailer has /XRefStm")
+            + 9;
+        let digits = pdf[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let mut out = pdf[..at].to_vec();
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(&pdf[at + digits..]);
+        out
+    }
+
+    #[test]
+    fn hybrid_corrupt_xref_stm_pointers_report_honestly() {
+        // Every corrupt companion pointer must surface in
+        // `error` (scan incomplete), never be silently ignored
+        // as if the file were a plain table-only document —
+        // while the table half plus the plain-scan/object-
+        // stream fallback still recovers the document, so the
+        // reader is told "recovered, but defective", not handed
+        // a fake-empty or fake-complete result.
+        let pdf = crate::sample::hybrid_sample_pdf();
+        let table_at = {
+            let text = latin1(&pdf);
+            text.rfind("startxref")
+                .and_then(|at| {
+                    text[at + 9..]
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                })
+                .unwrap()
+        };
+        let plain_obj_at = pdf.windows(7).position(|w| w == b"5 0 obj").unwrap();
+        let objstm_at = pdf.windows(8).position(|w| w == b"11 0 obj").unwrap();
+        let mid_object_at = pdf.windows(12).position(|w| w == b"(Hybrid PDF)").unwrap();
+        // A stale classic table appended after %%EOF: pointing
+        // /XRefStm at it must not merge it with companion
+        // (stream-wins) precedence over this revision's table.
+        let mut stale_table = pdf.clone();
+        let stale_at = stale_table.len();
+        stale_table.extend_from_slice(
+            b"xref\n10 1\n0000000000 65535 f \n\
+              trailer\n<< /Size 13 /Root 1 0 R /Info 10 0 R >>\n",
+        );
+        let stale_table = {
+            let at = stale_table
+                .windows(9)
+                .position(|w| w == b"/XRefStm ")
+                .unwrap()
+                + 9;
+            let digits = stale_table[at..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let mut out = stale_table[..at].to_vec();
+            out.extend_from_slice(stale_at.to_string().as_bytes());
+            out.extend_from_slice(&stale_table[at + digits..]);
+            out
+        };
+        // Companion stream present but its /W is corrupt.
+        let mut bad_w = pdf.clone();
+        let w_at = bad_w.windows(9).position(|w| w == b"/W [1 4 2").unwrap();
+        bad_w[w_at + 8] = b'9';
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("past end of file", hybrid_with_xref_stm("999999")),
+            (
+                "plain content object",
+                hybrid_with_xref_stm(&plain_obj_at.to_string()),
+            ),
+            (
+                "object stream, not xref stream",
+                hybrid_with_xref_stm(&objstm_at.to_string()),
+            ),
+            (
+                "middle of an object",
+                hybrid_with_xref_stm(&mid_object_at.to_string()),
+            ),
+            ("negative offset", hybrid_with_xref_stm("-5")),
+            ("name value", hybrid_with_xref_stm("/Nowhere")),
+            ("indirect reference", hybrid_with_xref_stm("12 0 R")),
+            ("fractional offset", hybrid_with_xref_stm("12.5")),
+            (
+                "self-pointer at own table",
+                hybrid_with_xref_stm(&table_at.to_string()),
+            ),
+            ("classic table, not stream", stale_table),
+            ("corrupt companion /W", bad_w),
+        ];
+        for (name, bytes) in cases {
+            let s = scan(&bytes);
+            let error = s
+                .error
+                .as_deref()
+                .unwrap_or_else(|| panic!("{name}: corrupt /XRefStm must be reported"));
+            assert!(
+                error.contains("XRefStm"),
+                "{name}: error must name /XRefStm, got {error:?}"
+            );
+            assert!(!s.complete, "{name}: scan must not claim complete");
+            assert_eq!(
+                s.title.as_deref(),
+                Some("Hybrid Crabby PDF"),
+                "{name}: table half + fallback still recovers Info"
+            );
+            assert_eq!(s.page_objects, vec![3, 4], "{name}: pages recover");
+            assert!(
+                s.page_texts[0].contains("quokka"),
+                "{name}: page text recovers: {:?}",
+                s.page_texts
+            );
+        }
     }
 
     #[test]
