@@ -708,6 +708,23 @@ Crabby Calendar. Suite polish round 2: `calendar-light/dark/glass.png` regenerat
 
 ### calendar-a11y-focus-light.png
 <img src="apps/calendar/calendar-a11y-focus-light.png" width="720" alt="calendar-a11y-focus-light.png">
+### calendar-agenda-dark.png
+<img src="apps/calendar/calendar-agenda-dark.png" width="720" alt="calendar-agenda-dark.png">
+
+### calendar-agenda-glass.png
+<img src="apps/calendar/calendar-agenda-glass.png" width="720" alt="calendar-agenda-glass.png">
+
+### calendar-agenda-light.png
+<img src="apps/calendar/calendar-agenda-light.png" width="720" alt="calendar-agenda-light.png">
+
+### calendar-day-dark.png
+<img src="apps/calendar/calendar-day-dark.png" width="720" alt="calendar-day-dark.png">
+
+### calendar-day-glass.png
+<img src="apps/calendar/calendar-day-glass.png" width="720" alt="calendar-day-glass.png">
+
+### calendar-day-light.png
+<img src="apps/calendar/calendar-day-light.png" width="720" alt="calendar-day-light.png">
 
 ### calendar-dark.png
 <img src="apps/calendar/calendar-dark.png" width="720" alt="calendar-dark.png">
@@ -717,6 +734,15 @@ Crabby Calendar. Suite polish round 2: `calendar-light/dark/glass.png` regenerat
 
 ### calendar-light.png
 <img src="apps/calendar/calendar-light.png" width="720" alt="calendar-light.png">
+
+### calendar-search-dark.png
+<img src="apps/calendar/calendar-search-dark.png" width="720" alt="calendar-search-dark.png">
+
+### calendar-search-glass.png
+<img src="apps/calendar/calendar-search-glass.png" width="720" alt="calendar-search-glass.png">
+
+### calendar-search-light.png
+<img src="apps/calendar/calendar-search-light.png" width="720" alt="calendar-search-light.png">
 
 ### calendar-valarm-repeat-dark.png
 <img src="apps/calendar/calendar-valarm-repeat-dark.png" width="720" alt="calendar-valarm-repeat-dark.png">
