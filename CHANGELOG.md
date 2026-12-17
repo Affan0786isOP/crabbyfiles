@@ -7,6 +7,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (parser truncation/mutation tests, 2026-12-16)
+- **Archive/Calendar**: truncation/mutation no-panic tests
+  (issue #10). Every truncation prefix and systematic
+  single-byte mutations of valid 7z (Copy/Deflate/LZMA2/AES
+  header-encrypted), RAR5 stored, TAR, TAR.GZ, and
+  xz/bzip2/zstd-wrapped tar seeds now run through the
+  format-neutral `list_archive`/`read_archive_entry` dispatch,
+  and every truncation prefix plus systematic single-character
+  mutations of a VTIMEZONE/RRULE/VALARM document run through
+  the ICS parser. Fixed a panic the sweep found: `list_tar`
+  sliced past the end of input when the final entry's data
+  padding was truncated away. No UI change, no screenshots,
+  no new dependencies.
+
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
   grid (standalone Crabby Terminal and the embedded
