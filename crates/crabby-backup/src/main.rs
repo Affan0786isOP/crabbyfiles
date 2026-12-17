@@ -15,7 +15,8 @@
 //!     CRABBY_BACKUP_RENDER_JOB=<index> selects that job first,
 //!     for paging screenshot QA;
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
-//!     restore-empty|verified picks the rendered state,
+//!     restore-empty|verified|restored|restore-conflict|
+//!     jobs-error picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -2095,6 +2096,9 @@ enum RenderState {
     RestorePlan,
     RestoreEmpty,
     Verified,
+    Restored,
+    RestoreConflict,
+    JobsError,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -2103,6 +2107,9 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "restore-plan" => Some(RenderState::RestorePlan),
         "restore-empty" => Some(RenderState::RestoreEmpty),
         "verified" => Some(RenderState::Verified),
+        "restored" => Some(RenderState::Restored),
+        "restore-conflict" => Some(RenderState::RestoreConflict),
+        "jobs-error" => Some(RenderState::JobsError),
         _ => None,
     }
 }
@@ -2146,6 +2153,61 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 app.run_demo_backup();
             }
             app.verify_action();
+        }
+        RenderState::Restored => {
+            // Execute a real restore (temp folder in demo mode)
+            // so the status line carries the copied/renamed/
+            // skipped counts. Real mode never writes a restore
+            // just for a screenshot: it shows the plan dialog.
+            if app.real {
+                app.dialog = true;
+            } else {
+                app.run_demo_backup();
+                app.execute_restore_action();
+            }
+        }
+        RenderState::RestoreConflict => {
+            // Restore plan against a target file whose bytes
+            // differ from the snapshot, with Fail-on-conflict
+            // selected: the summary reports the conflict count
+            // instead of a clean copy plan. Demo mode plants
+            // the conflicting file in the temp restore folder;
+            // real mode only opens the dialog with that policy
+            // (nothing is written for a screenshot).
+            app.policy = ConflictPolicy::FailOnConflict;
+            if !app.real {
+                app.run_demo_backup();
+                let conflict = app.restore_target().join("0-documents").join("notes.txt");
+                if let Some(parent) = conflict.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(
+                    &conflict,
+                    "locally edited notes that differ from the snapshot\n",
+                );
+            }
+            app.dialog = true;
+        }
+        RenderState::JobsError => {
+            // Fail-closed jobs-file surface: a malformed jobs
+            // file is reported in the status line and demo jobs
+            // are shown, exactly as App::with_jobs_path does at
+            // startup. The malformed file is a temp-folder demo
+            // artifact and the error text comes from the real
+            // loader. Real mode is left untouched.
+            if !app.real {
+                let root = App::demo_root();
+                let _ = std::fs::create_dir_all(&root);
+                let path = root.join("broken-jobs.txt");
+                let _ = std::fs::write(&path, "job broken\nfrobnicate yes\n");
+                if let Err(e) = load_jobs_file(&path) {
+                    app.status = format!(
+                        "Jobs file {} could not be loaded ({e}); demo jobs shown, nothing real will run.",
+                        path.display()
+                    );
+                    app.jobs_path = Some(path);
+                }
+            }
         }
     }
 }
@@ -2610,6 +2672,15 @@ mod gui_wiring_tests {
             Some(RenderState::RestoreEmpty)
         );
         assert_eq!(parse_render_state("verified"), Some(RenderState::Verified));
+        assert_eq!(parse_render_state("restored"), Some(RenderState::Restored));
+        assert_eq!(
+            parse_render_state("restore-conflict"),
+            Some(RenderState::RestoreConflict)
+        );
+        assert_eq!(
+            parse_render_state("jobs-error"),
+            Some(RenderState::JobsError)
+        );
         assert_eq!(parse_render_state("bogus"), None);
         assert_eq!(parse_render_state(""), None);
     }
@@ -2625,6 +2696,39 @@ mod gui_wiring_tests {
             app.restore_plan_summary().contains("No demo snapshot yet"),
             "{}",
             app.restore_plan_summary()
+        );
+    }
+
+    #[test]
+    fn new_render_states_drive_restored_conflict_and_jobs_error() {
+        // Restored: a real demo restore executes and reports
+        // its counts in the status line, dialog closed.
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        apply_render_state(&mut app, RenderState::Restored);
+        assert!(!app.dialog && !app.health_dialog);
+        assert!(app.status.starts_with("Restored to "), "{}", app.status);
+
+        // Restore-conflict: Fail-on-conflict selected and the
+        // plan summary reports at least the planted conflict.
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        apply_render_state(&mut app, RenderState::RestoreConflict);
+        assert!(app.dialog);
+        assert_eq!(app.policy, ConflictPolicy::FailOnConflict);
+        let summary = app.restore_plan_summary();
+        assert!(
+            summary.contains("conflicts") && !summary.contains(", 0 conflicts"),
+            "{summary}"
+        );
+
+        // Jobs-error: fail-closed status from the real loader,
+        // demo jobs still shown, nothing real runs.
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        apply_render_state(&mut app, RenderState::JobsError);
+        assert!(!app.real && !app.dialog && !app.health_dialog);
+        assert!(
+            app.status.contains("could not be loaded") && app.status.contains("demo jobs shown"),
+            "{}",
+            app.status
         );
     }
 
