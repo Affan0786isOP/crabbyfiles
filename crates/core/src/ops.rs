@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// What to do when the destination already exists.
@@ -132,6 +132,89 @@ fn resolve_conflict(dest: &Path, policy: ConflictPolicy) -> OpResult<Option<Path
     }
 }
 
+/// Lexically normalized absolute form of `path`, resolving the
+/// longest existing prefix through the filesystem (so symlinked
+/// parents compare equal) and `.`/`..` in the not-yet-existing
+/// tail lexically. Used only for safety comparisons, never as a
+/// destination to write to.
+fn normalized_absolute(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    // Canonicalize the longest existing ancestor, keep the tail.
+    let mut ancestor = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let base = loop {
+        if let Ok(canon) = fs::canonicalize(ancestor) {
+            break canon;
+        }
+        match ancestor.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                match ancestor.parent() {
+                    Some(parent) => ancestor = parent,
+                    None => break PathBuf::from(std::path::MAIN_SEPARATOR.to_string()),
+                }
+            }
+            None => break ancestor.to_path_buf(),
+        }
+    };
+    let mut out = base;
+    for part in tail.iter().rev() {
+        if part == ".." {
+            out.pop();
+        } else if part != "." {
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// Refuse copy/move of an item onto itself or into its own
+/// subtree. Without this, copy recurses into the folder it is
+/// creating until the path is too long, and the move fallback
+/// (copy + delete) can then delete the source. Comparison uses
+/// normalized absolute paths so `a/../a`, symlinked parents, and
+/// relative spellings cannot slip past.
+fn guard_not_self_or_descendant(src: &Path, dest: &Path, verb: &str) -> OpResult<()> {
+    let src_norm = normalized_absolute(src);
+    let dest_norm = normalized_absolute(dest);
+    if dest_norm == src_norm {
+        return Err(OpError::InvalidInput(format!(
+            "cannot {verb} {} onto itself",
+            src.display()
+        )));
+    }
+    if dest_norm.starts_with(&src_norm) {
+        return Err(OpError::InvalidInput(format!(
+            "cannot {verb} {} into its own subfolder {}",
+            src.display(),
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Sibling temp path for an in-progress file copy. The partial
+/// file never carries the destination name, so a cancelled or
+/// failed copy cannot be mistaken for a complete one, and an
+/// overwrite keeps the old destination until the new bytes are
+/// fully written.
+fn partial_path(dest: &Path) -> PathBuf {
+    let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".crabby-partial-{}-{seq}", std::process::id());
+    match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
 struct Totals {
     files: u64,
     bytes: u64,
@@ -189,27 +272,54 @@ impl ProgressState<'_> {
 
 fn copy_file(src: &Path, dest: &Path, overwrite: bool, state: &mut ProgressState) -> OpResult<()> {
     check_cancel(state.cancel)?;
-    if overwrite && dest.exists() {
-        remove_any(dest)?;
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            return Err(OpError::InvalidInput(format!(
+                "destination is a folder: {}",
+                dest.display()
+            )));
+        }
+        if !overwrite {
+            return Err(OpError::Conflict(dest.to_path_buf()));
+        }
     }
     let mut input = fs::File::open(src)?;
-    let mut output = fs::File::create(dest)?;
-    let mut buf = [0u8; 128 * 1024];
-    loop {
-        check_cancel(state.cancel)?;
-        let n = input.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let src_meta = fs::metadata(src).ok();
+    let partial = partial_path(dest);
+    let result = (|| -> OpResult<()> {
+        let mut output = fs::File::create(&partial)?;
+        let mut buf = [0u8; 128 * 1024];
+        loop {
+            check_cancel(state.cancel)?;
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            output.write_all(&buf[..n])?;
+            state.bytes_done = state.bytes_done.saturating_add(n as u64);
+            state.report(src);
         }
-        output.write_all(&buf[..n])?;
-        state.bytes_done = state.bytes_done.saturating_add(n as u64);
-        state.report(src);
+        output.flush()?;
+        // Preserve permissions and modification time best-effort
+        // (a filesystem that cannot store them still gets the
+        // bytes; the copy is not failed for metadata alone).
+        if let Some(meta) = &src_meta {
+            let _ = output.set_permissions(meta.permissions());
+            if let Ok(modified) = meta.modified() {
+                let _ = output.set_modified(modified);
+            }
+        }
+        drop(output);
+        // Replace only now that the new file is complete. Rename
+        // over a symlink replaces the link itself, never writes
+        // through it to a target outside the destination folder.
+        fs::rename(&partial, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
     }
-    output.flush()?;
-    // Preserve permissions best-effort.
-    if let Ok(meta) = fs::metadata(src) {
-        let _ = fs::set_permissions(dest, meta.permissions());
-    }
+    result?;
     state.files_done += 1;
     state.report(src);
     Ok(())
@@ -220,20 +330,29 @@ fn copy_recursive(
     dest: &Path,
     policy: ConflictPolicy,
     state: &mut ProgressState,
+    ancestors: &mut Vec<PathBuf>,
 ) -> OpResult<()> {
     check_cancel(state.cancel)?;
+    if ancestors.len() > 256 {
+        return Err(OpError::InvalidInput(format!(
+            "folder nesting too deep to copy safely: {}",
+            src.display()
+        )));
+    }
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
-        // Copy the link target's contents for files; recreate dir links as
-        // real copies is surprising, so follow the target metadata.
+        // Copy the link target's contents for files; a directory
+        // link is copied as a real tree, but a link back to an
+        // ancestor folder would recurse forever, so the canonical
+        // ancestor chain is checked in copy_dir.
         let target_meta = fs::metadata(src)?;
         if target_meta.is_dir() {
-            return copy_dir(src, dest, policy, state);
+            return copy_dir(src, dest, policy, state, ancestors);
         }
         return copy_file(src, dest, policy == ConflictPolicy::Overwrite, state);
     }
     if meta.is_dir() {
-        copy_dir(src, dest, policy, state)
+        copy_dir(src, dest, policy, state, ancestors)
     } else {
         copy_file(src, dest, policy == ConflictPolicy::Overwrite, state)
     }
@@ -244,20 +363,57 @@ fn copy_dir(
     dest: &Path,
     policy: ConflictPolicy,
     state: &mut ProgressState,
+    ancestors: &mut Vec<PathBuf>,
 ) -> OpResult<()> {
+    let canon = fs::canonicalize(src).unwrap_or_else(|_| normalized_absolute(src));
+    if ancestors.contains(&canon) {
+        return Err(OpError::InvalidInput(format!(
+            "cannot copy {}: it links back to an ancestor folder",
+            src.display()
+        )));
+    }
     fs::create_dir_all(dest)?;
-    for item in fs::read_dir(src)? {
-        check_cancel(state.cancel)?;
-        let item = item?;
-        let child_dest = dest.join(item.file_name());
-        // Per-child conflicts follow the same policy.
-        match resolve_conflict(&child_dest, policy)? {
-            Some(resolved) => copy_recursive(&item.path(), &resolved, policy, state)?,
-            None => {
-                let skipped = measure(&item.path());
-                state.files_done += skipped.files;
-                state.bytes_done = state.bytes_done.saturating_add(skipped.bytes);
-                state.report(&item.path());
+    ancestors.push(canon);
+    let mut result = Ok(());
+    match fs::read_dir(src) {
+        Ok(read) => {
+            for item in read {
+                let step = (|| -> OpResult<()> {
+                    check_cancel(state.cancel)?;
+                    let item = item?;
+                    let child_dest = dest.join(item.file_name());
+                    // Per-child conflicts follow the same policy.
+                    match resolve_conflict(&child_dest, policy)? {
+                        Some(resolved) => {
+                            copy_recursive(&item.path(), &resolved, policy, state, ancestors)
+                        }
+                        None => {
+                            let skipped = measure(&item.path());
+                            state.files_done += skipped.files;
+                            state.bytes_done =
+                                state.bytes_done.saturating_add(skipped.bytes);
+                            state.report(&item.path());
+                            Ok(())
+                        }
+                    }
+                })();
+                if let Err(e) = step {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        Err(e) => result = Err(e.into()),
+    }
+    ancestors.pop();
+    result?;
+    // Folder mtime/permissions after children (writing children
+    // bumps the folder time, so stamp last), best-effort.
+    if let Ok(meta) = fs::metadata(src) {
+        let _ = fs::set_permissions(dest, meta.permissions());
+        if let Ok(modified) = meta.modified() {
+            if let Ok(dir) = fs::File::open(dest) {
+                let _ = dir.set_modified(modified);
             }
         }
     }
@@ -294,7 +450,8 @@ pub fn copy_path(
         cancel,
     };
     state.report(src);
-    copy_recursive(src, &resolved, policy, &mut state)?;
+    guard_not_self_or_descendant(src, &resolved, "copy")?;
+    copy_recursive(src, &resolved, policy, &mut state, &mut Vec::new())?;
     Ok(Some(resolved))
 }
 
@@ -312,10 +469,18 @@ pub fn move_path(
         return Err(OpError::NotFound(src.to_path_buf()));
     }
     check_cancel(cancel)?;
+    // Moving onto itself is a no-op success (Explorer keeps the
+    // item); into its own subtree is refused before rename can
+    // fail and the copy+delete fallback can do damage.
+    if normalized_absolute(src) == normalized_absolute(dest) {
+        return Ok(Some(dest.to_path_buf()));
+    }
+    guard_not_self_or_descendant(src, dest, "move")?;
     let resolved = match resolve_conflict(dest, policy)? {
         Some(p) => p,
         None => return Ok(None),
     };
+    guard_not_self_or_descendant(src, &resolved, "move")?;
     if policy == ConflictPolicy::Overwrite && resolved.exists() && resolved != src {
         remove_any(&resolved)?;
     }
@@ -368,14 +533,12 @@ fn remove_any(path: &Path) -> OpResult<()> {
 
 /// Rename in place (same directory). Returns the new path.
 pub fn rename_path(path: &Path, new_name: &str) -> OpResult<PathBuf> {
-    if new_name.is_empty()
-        || new_name.contains('/')
-        || new_name.contains('\\')
-        || new_name == "."
-        || new_name == ".."
-    {
-        return Err(OpError::InvalidInput(format!("bad name: {new_name:?}")));
-    }
+    // Same union of POSIX + Windows/Explorer name rules as batch
+    // rename, so a name accepted here is legal on every platform
+    // (reserved device names, trailing dot/space, forbidden
+    // characters, 255-byte cap included).
+    crate::rename::validate_new_name(new_name)
+        .map_err(|why| OpError::InvalidInput(format!("bad name {new_name:?}: {why}")))?;
     if fs::symlink_metadata(path).is_err() {
         return Err(OpError::NotFound(path.to_path_buf()));
     }
@@ -383,7 +546,18 @@ pub fn rename_path(path: &Path, new_name: &str) -> OpResult<PathBuf> {
         .parent()
         .map(|p| p.join(new_name))
         .unwrap_or_else(|| PathBuf::from(new_name));
-    if dest.exists() {
+    if dest == path {
+        return Ok(dest);
+    }
+    // symlink_metadata, not exists(): a broken symlink at the
+    // destination is occupied. A case-only rename (a.txt -> A.txt)
+    // is allowed even where the filesystem folds case: the only
+    // occupant is the item itself.
+    let case_only = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase() == new_name.to_lowercase())
+        .unwrap_or(false);
+    if !case_only && fs::symlink_metadata(&dest).is_ok() {
         return Err(OpError::Conflict(dest));
     }
     fs::rename(path, &dest)?;
@@ -945,5 +1119,115 @@ mod tests {
         assert!(stack.can_undo(), "record kept for retry");
         assert!(!stack.can_redo());
         set_unix_mode(&a, 0o644).unwrap();
+    }
+
+    #[test]
+    fn copy_move_into_own_subtree_refused() {
+        let dir = TempDir::new("selfcopy");
+        dir.write("src/one.txt", b"1");
+        let src = dir.path().join("src");
+        for dest in [src.clone(), src.join("nested"), src.join("a/../nested")] {
+            assert!(
+                matches!(
+                    copy_path(&src, &dest, ConflictPolicy::Overwrite, &no_cancel(), &mut |_| {}),
+                    Err(OpError::InvalidInput(_))
+                ),
+                "copy to {dest:?}"
+            );
+            assert!(
+                matches!(
+                    move_path(&src, &dest, ConflictPolicy::Overwrite, &no_cancel(), &mut |_| {}),
+                    Err(OpError::InvalidInput(_)) | Ok(Some(_))
+                ),
+                "move to {dest:?}"
+            );
+        }
+        // Source intact, no nested copy created.
+        assert_eq!(fs::read(src.join("one.txt")).unwrap(), b"1");
+        assert!(!src.join("nested").exists());
+        // File onto itself with Overwrite must not delete it.
+        let file = dir.write("f.txt", b"keep");
+        assert!(copy_path(&file, &file, ConflictPolicy::Overwrite, &no_cancel(), &mut |_| {}).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+        // Move onto itself is a no-op success.
+        assert_eq!(
+            move_path(&file, &file, ConflictPolicy::Fail, &no_cancel(), &mut |_| {}).unwrap(),
+            Some(file.clone())
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn cancelled_overwrite_keeps_old_destination_and_no_partial() {
+        let dir = TempDir::new("canceloverwrite");
+        let src = dir.write("a.bin", &[7u8; 300_000]);
+        let dest = dir.write("b.bin", b"old");
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            copy_path(&src, &dest, ConflictPolicy::Overwrite, &cancel, &mut |_| {}),
+            Err(OpError::Cancelled)
+        ));
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("crabby-partial"))
+            .collect();
+        assert!(leftovers.is_empty(), "partial temp left behind");
+    }
+
+    #[test]
+    fn copy_preserves_mtime() {
+        let dir = TempDir::new("copymtime");
+        let src = dir.write("a.txt", b"x");
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567_890);
+        fs::File::open(&src).unwrap().set_modified(when).unwrap();
+        let dest = dir.path().join("b.txt");
+        copy_path(&src, &dest, ConflictPolicy::Fail, &no_cancel(), &mut |_| {}).unwrap();
+        let got = fs::metadata(&dest).unwrap().modified().unwrap();
+        assert_eq!(
+            got.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            1_234_567_890
+        );
+    }
+
+    #[test]
+    fn rename_rejects_windows_names_and_broken_symlink_dest() {
+        let dir = TempDir::new("renamewin");
+        let src = dir.write("a.txt", b"x");
+        for bad in ["CON.txt", "nul", "name.", "name ", "a:b", "a?b"] {
+            assert!(rename_path(&src, bad).is_err(), "{bad:?}");
+        }
+        assert!(src.exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("link.txt"))
+                .unwrap();
+            assert!(matches!(
+                rename_path(&src, "link.txt"),
+                Err(OpError::Conflict(_))
+            ));
+        }
+        // Case-only rename succeeds.
+        let dest = rename_path(&src, "A.txt").unwrap();
+        assert!(dest.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_symlink_cycle_refused() {
+        let dir = TempDir::new("copycycle");
+        dir.write("src/one.txt", b"1");
+        std::os::unix::fs::symlink(dir.path().join("src"), dir.path().join("src/loop")).unwrap();
+        let dest = dir.path().join("dst");
+        let err = copy_path(
+            &dir.path().join("src"),
+            &dest,
+            ConflictPolicy::Fail,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("ancestor"), "{err}");
     }
 }
