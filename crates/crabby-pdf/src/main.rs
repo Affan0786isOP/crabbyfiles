@@ -6110,9 +6110,9 @@ mod gui_wiring_tests {
         sidebar_click(&mut app, lang_rect.center(), 800.0);
         assert!(layer_context_rows(&app)[1].editing);
         assert_eq!(layer_context_rows(&app)[1].value, "|");
-        handle_key(&mut app, Key::Tab, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Tab, false, false, false, 1280.0, 800.0);
         assert_eq!(layer_context_rows(&app)[1].value, "fr|");
-        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert_eq!(
             app.doc
                 .optional_content()
@@ -6129,7 +6129,7 @@ mod gui_wiring_tests {
         assert_eq!(layer_context_rows(&app)[1].value, "fr|");
         app.layer_context_edit.as_mut().unwrap().draft.clear();
         app.push_layer_context_text("fr_ca");
-        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert_eq!(
             app.doc
                 .optional_content()
@@ -6141,13 +6141,13 @@ mod gui_wiring_tests {
         assert!(app.doc.page_text(0).contains("French layer"));
         sidebar_click(&mut app, lang_rect.center(), 800.0);
         app.layer_context_edit.as_mut().unwrap().draft = "de".into();
-        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert!(!app.doc.page_text(0).contains("French layer"));
         // An invalid tag stays in the editor, context
         // untouched; Esc cancels back to the live value.
         sidebar_click(&mut app, lang_rect.center(), 800.0);
         app.layer_context_edit.as_mut().unwrap().draft = "not a locale".into();
-        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert!(app.layer_context_edit.is_some(), "invalid draft stays open");
         assert!(app.status.contains("not applied"), "{}", app.status);
         assert_eq!(
@@ -6158,13 +6158,13 @@ mod gui_wiring_tests {
                 .as_deref(),
             Some("de")
         );
-        handle_key(&mut app, Key::Escape, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Escape, false, false, false, 1280.0, 800.0);
         assert!(app.layer_context_edit.is_none());
         assert_eq!(layer_context_rows(&app)[1].value, "de");
         // Empty draft clears to the document default.
         sidebar_click(&mut app, lang_rect.center(), 800.0);
         app.layer_context_edit.as_mut().unwrap().draft.clear();
-        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert_eq!(app.doc.optional_content().usage_context().language, None);
 
         // User row: Tab suggestions are the named identities;
@@ -6172,9 +6172,9 @@ mod gui_wiring_tests {
         // nothing) or the same name under the wrong /Type.
         let user_rect = layer_context_rows(&app)[2].rect;
         sidebar_click(&mut app, user_rect.center(), 800.0);
-        handle_key(&mut app, Key::Tab, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Tab, false, false, false, 1280.0, 800.0);
         assert_eq!(layer_context_rows(&app)[2].value, "Ind:Ada Lovelace|");
-        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert!(app.doc.page_text(0).contains("Reviewer layer"));
         assert_eq!(
             app.doc
@@ -6186,7 +6186,7 @@ mod gui_wiring_tests {
         );
         sidebar_click(&mut app, user_rect.center(), 800.0);
         app.layer_context_edit.as_mut().unwrap().draft = "Title:Grace Hopper".into();
-        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert!(
             !app.doc.page_text(0).contains("Reviewer layer"),
             "right name, wrong type hides"
@@ -6199,10 +6199,10 @@ mod gui_wiring_tests {
         assert!(app.doc.page_text(0).contains("Reviewer layer"));
         sidebar_click(&mut app, user_rect.center(), 800.0);
         app.layer_context_edit.as_mut().unwrap().draft = "Robot:R2".into();
-        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert!(app.layer_context_edit.is_some());
         assert!(app.status.contains("Ind, Title or Org"), "{}", app.status);
-        handle_key(&mut app, Key::Escape, false, false, 1280.0, 800.0);
+        handle_key(&mut app, Key::Escape, false, false, false, 1280.0, 800.0);
         assert!(app.doc.page_text(0).contains("Reviewer layer"));
     }
 
