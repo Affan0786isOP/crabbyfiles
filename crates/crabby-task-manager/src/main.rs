@@ -2697,10 +2697,10 @@ mod a11y_tests {
 
     fn app() -> (App, Text, Framebuffer) {
         let mut app = App::new(theme_from(ThemeChoice::Light), TabChoice::Processes);
-        // macOS has no process sampler yet (Unsupported, empty
-        // rows), so End task would stay disabled and unreachable
-        // by Tab there; seed one synthetic row so traversal
-        // parity is tested the same on every platform.
+        // On a platform whose sampler returns no rows (unsupported
+        // platform, sampler failure), End task would stay disabled
+        // and unreachable by Tab; seed one synthetic row so
+        // traversal parity is tested the same on every platform.
         if app.rows.is_empty() {
             app.rows.push(ProcRow {
                 proc: ProcInfo {
