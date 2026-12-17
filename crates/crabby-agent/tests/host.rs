@@ -379,7 +379,7 @@ fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
             }
         }
     }
-    assert_eq!(descriptors.len(), 347);
+    assert_eq!(descriptors.len(), 349);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -773,7 +773,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
         Some(120)
     );
     let counts = view.get("counts").unwrap();
-    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(347));
+    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(349));
     assert_eq!(
         counts.get("allowed_mutating").and_then(Json::as_u64),
         Some(0)
@@ -828,7 +828,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
             .unwrap()
             .get("total")
             .and_then(Json::as_u64),
-        Some(347)
+        Some(349)
     );
 
     // Pending counts are per-session and carry no token.
