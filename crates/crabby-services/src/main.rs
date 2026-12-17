@@ -169,24 +169,29 @@ struct App {
     status: String,
     gate: ConfirmationGate,
     demo: bool,
+    locale: Locale,
+    focus_action: Option<usize>,
 }
 
 impl App {
     fn new(theme: Theme, demo: bool) -> Self {
+        let prefs = if demo { Prefs::default() } else { load_prefs() };
         let mut app = Self {
             theme,
             services: Vec::new(),
             backend: Backend::native(),
             source_note: String::new(),
-            query: String::new(),
-            filter: StateFilter::All,
-            selected: None,
+            query: prefs.query.clone(),
+            filter: prefs.filter,
+            selected: prefs.selected.clone(),
             detail: None,
             scroll: 0,
             hover: Point::new(-100.0, -100.0),
             status: String::new(),
             gate: ConfirmationGate::new(),
             demo,
+            locale: prefs.locale,
+            focus_action: None,
         };
         app.refresh();
         if app.selected.is_none() {
@@ -225,6 +230,18 @@ impl App {
         }
     }
 
+    fn persist(&self) {
+        if self.demo {
+            return;
+        }
+        let _ = save_prefs(&Prefs {
+            theme: None,
+            filter: self.filter,
+            query: self.query.clone(),
+            selected: self.selected.clone(),
+            locale: self.locale,
+        });
+    }
     fn visible(&self) -> Vec<&Service> {
         filter_services(&self.services, &self.query, self.filter)
     }
@@ -240,7 +257,16 @@ impl App {
         }
         self.selected = Some(id.to_string());
         self.detail = if self.demo {
-            None
+            Some(ServiceDetail {
+                id: id.to_string(),
+                requires: vec!["demo-network".into()],
+                wants: vec!["demo-logging".into()],
+                after: vec!["demo-network".into(), "demo-filesystem".into()],
+                conflicts: vec!["demo-shutdown".into()],
+                exec_start: "/usr/lib/demo/service --foreground".into(),
+                fragment_path: format!("/usr/lib/systemd/system/{id}.service (demo)"),
+                ..Default::default()
+            })
         } else {
             service_detail(self.backend, id).ok()
         };
@@ -551,7 +577,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.query.is_empty() {
         text.draw(
             &mut p,
-            "Search name or description…",
+            labels(app.locale).search,
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
@@ -632,19 +658,19 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
     let t = &app.theme;
     let cards = [
         (
-            "RUNNING",
+            labels(app.locale).running,
             c.running,
             GREEN,
             format!("of {} services", c.total),
         ),
         (
-            "STOPPED",
+            labels(app.locale).stopped,
             c.stopped,
             t.text_faint,
             "inactive or exited".to_string(),
         ),
         (
-            "FAILED",
+            labels(app.locale).failed,
             c.failed,
             t.danger,
             if c.failed == 0 {
@@ -654,7 +680,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
             },
         ),
         (
-            "ENABLED AT BOOT",
+            labels(app.locale).enabled_boot,
             c.enabled,
             BLUE,
             "start automatically".to_string(),
@@ -695,8 +721,22 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
     let name_w = pill_x - name_x - 16.0;
 
     let hy = l.table.y() + header_h() / 2.0 + 5.0;
-    text.draw(p, "Service", name_x, hy, 13.0, t.text_muted);
-    text.draw(p, "Status", pill_x + 4.0, hy, 13.0, t.text_muted);
+    text.draw(
+        p,
+        labels(app.locale).service,
+        name_x,
+        hy,
+        13.0,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        labels(app.locale).status,
+        pill_x + 4.0,
+        hy,
+        13.0,
+        t.text_muted,
+    );
     text.draw_right(p, "Startup", startup_r, hy, 13.0, t.text_muted);
     p.line(
         Point::new(l.table.x() + 12.0, l.table.y() + header_h()),
@@ -836,7 +876,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let Some(svc) = app.selected_service() else {
         text.draw(
             p,
-            "No service selected",
+            labels(app.locale).no_selection,
             x,
             l.detail.y() + 36.0,
             16.0,
@@ -940,6 +980,25 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         if !d.fragment_path.is_empty() {
             fields.push(("Unit file", d.fragment_path.clone()));
         }
+        let dep = |v: &[String]| {
+            if v.is_empty() {
+                "—".to_string()
+            } else {
+                v.join(", ")
+            }
+        };
+        let mut at = 4.min(fields.len());
+        for (label, v) in [
+            ("Requires", &d.requires),
+            ("Wants", &d.wants),
+            ("After", &d.after),
+            ("Conflicts", &d.conflicts),
+        ] {
+            if !v.is_empty() {
+                fields.insert(at, (label, dep(v)));
+                at += 1;
+            }
+        }
     }
     let btn_top = l.action_btns[0].y();
     for (label, value) in &fields {
@@ -949,7 +1008,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(p, label, x, y, 13.0, t.text_muted);
         let value = text.fit(value, 13.0, inner_w - 108.0);
         text.draw_right(p, &value, l.detail.right() - 16.0, y, 13.0, t.text);
-        y += 21.0;
+        y += 18.0;
     }
 
     // Guidance fills the detail column and sets expectations:
@@ -992,6 +1051,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.control
         };
         p.rounded_rect(r, 10.0, fill);
+        if app.focus_action == Some(i) {
+            p.border(r, 10.0, 2.5, BRAND);
+        }
         if !(destructive && available) {
             p.border(
                 r,
@@ -1193,6 +1255,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         if l.chips[i].contains(pt) {
             app.filter = *filter;
             app.scroll = 0;
+            app.persist();
             return;
         }
     }
@@ -1289,6 +1352,32 @@ fn main() {
         print_once(false);
         return;
     }
+    if args.export_csv {
+        print!("{}", export_csv(&discover().services));
+        return;
+    }
+    if let Some(id) = &args.detail {
+        let d = discover();
+        match service_detail(d.backend, id) {
+            Ok(det) => {
+                println!("{} — {}", det.id, det.description);
+                println!(
+                    "state {}/{} startup {} exec {}",
+                    det.active_state, det.sub_state, det.unit_file_state, det.exec_start
+                );
+                println!("requires: {}", det.requires.join(", "));
+                println!("wants: {}", det.wants.join(", "));
+                println!("after: {}", det.after.join(", "));
+                println!("before: {}", det.before.join(", "));
+                println!("conflicts: {}", det.conflicts.join(", "));
+            }
+            Err(e) => {
+                eprintln!("crabby-services: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let choice = args
         .theme
         .or_else(|| {
@@ -1298,6 +1387,42 @@ fn main() {
         })
         .unwrap_or(ThemeChoice::Glass);
     let mut app = App::new(theme_from(choice), args.demo);
+    if let Some(loc) = args.locale.or_else(|| {
+        std::env::var("CRABBY_SERVICES_LOCALE")
+            .ok()
+            .and_then(|v| parse_locale(&v))
+    }) {
+        app.locale = loc;
+    }
+    match args.state.as_deref() {
+        Some("no-matches") => {
+            app.query = "zzz-no-such-service".into();
+        }
+        Some("failed") => {
+            app.filter = StateFilter::Failed;
+        }
+        Some("dependencies") => {
+            app.focus_action = Some(0);
+            if let Some(svc) = app.services.iter().find(|s| s.state.is_running()).cloned() {
+                app.select(&svc.id);
+            }
+        }
+        Some("offline") => {
+            for svc in app.services.iter_mut() {
+                svc.state = ServiceState::Unknown;
+                svc.load_state = "unit-file".into();
+                svc.active_state = "unknown".into();
+                svc.sub_state = "offline".into();
+                svc.main_pid = None;
+            }
+            app.source_note = "demo offline unit-file listing (state unknown)".into();
+        }
+        Some(other) => {
+            eprintln!("crabby-services: unknown --state {other:?}");
+            std::process::exit(2);
+        }
+        None => {}
+    }
     let text = Text::load();
 
     if let Some(path) = args
@@ -1382,6 +1507,21 @@ fn main() {
                         Key::Up => app.move_selection(-1, page),
                         Key::PageDown => app.move_selection(page as i32, page),
                         Key::PageUp => app.move_selection(-(page as i32), page),
+                        Key::Tab => {
+                            let n = Action::ALL.len();
+                            app.focus_action = Some(match app.focus_action {
+                                None => 0,
+                                Some(i) => (i + 1) % n,
+                            });
+                            if let Some(i) = app.focus_action {
+                                app.status = format!("Focused action: {} (Enter to request, confirmation still required)", Action::ALL[i].label());
+                            }
+                        }
+                        Key::Enter | Key::Space => {
+                            if let Some(i) = app.focus_action {
+                                app.request(Action::ALL[i]);
+                            }
+                        }
                         Key::F(5) => app.refresh(),
                         Key::Char('r') if modifiers.primary() => app.refresh(),
                         _ => dirty = false,
