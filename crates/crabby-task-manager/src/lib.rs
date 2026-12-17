@@ -68,8 +68,10 @@ pub use agent::{
 };
 
 pub use startup::{
-    autostart_dirs_from_env, filter_startup, parse_desktop_entry, scan_startup, scan_startup_in,
-    set_desktop_key, set_startup_enabled, ParsedDesktop, StartupEntry, StartupScan, StartupSource,
+    autostart_dirs_from_env, filter_startup, launch_agent_dirs_from_env, parse_desktop_entry,
+    parse_launch_agent, parse_plist_dict, plist_get, scan_launch_agents_in, scan_startup,
+    scan_startup_in, set_desktop_key, set_plist_disabled, set_startup_enabled, ParsedDesktop,
+    ParsedLaunchAgent, PlistValue, StartupEntry, StartupKind, StartupScan, StartupSource,
     StartupStatus,
 };
 

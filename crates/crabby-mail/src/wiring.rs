@@ -1277,6 +1277,7 @@ pub fn attempt_pending_appends<T: Transport>(
                         delimiter: None,
                         attributes: Vec::new(),
                         kind: FolderKind::Sent,
+                        status: None,
                     };
                     let label = crate::imap_label(&remote, result.uid_validity, uid);
                     if let Some(sent_local) = store
