@@ -11,6 +11,7 @@ pub enum ViewKind {
     Week,
     Day,
     Agenda,
+    Year,
 }
 
 impl ViewKind {
@@ -20,13 +21,15 @@ impl ViewKind {
             ViewKind::Week => "Week",
             ViewKind::Day => "Day",
             ViewKind::Agenda => "Agenda",
+            ViewKind::Year => "Year",
         }
     }
-    pub const ALL: [ViewKind; 4] = [
+    pub const ALL: [ViewKind; 5] = [
         ViewKind::Month,
         ViewKind::Week,
         ViewKind::Day,
         ViewKind::Agenda,
+        ViewKind::Year,
     ];
 }
 
@@ -300,6 +303,68 @@ pub fn agenda_view(store: &CalendarStore, from: Date, days: i64, today: Date) ->
         .collect()
 }
 
+/// One month inside the year view: a 6x7 day grid with per-day
+/// occurrence counts (the year view shows density, not chips).
+#[derive(Clone, Debug, PartialEq)]
+pub struct YearMonth {
+    pub month: u32,
+    /// 42 cells, week_start-aligned, like the month grid.
+    pub cells: Vec<YearDay>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct YearDay {
+    pub date: Date,
+    pub in_month: bool,
+    pub is_today: bool,
+    pub is_selected: bool,
+    pub event_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct YearView {
+    pub year: i32,
+    pub months: Vec<YearMonth>, // 12
+}
+
+pub fn year_view(
+    store: &CalendarStore,
+    year: i32,
+    week_start: Weekday,
+    today: Date,
+    selected: Date,
+) -> YearView {
+    // One expansion for the whole year (plus grid spill), then
+    // count per day. Recurrence expansion is window-bounded, so
+    // this stays proportional to occurrences in the year.
+    let jan1 = Date::new(year, 1, 1).expect("valid year");
+    let start = jan1.start_of_week(week_start).add_days(-7);
+    let occs = store.occurrences_between(
+        DateTime::midnight(start),
+        DateTime::midnight(Date::new(year + 1, 1, 15).expect("valid year")),
+    );
+    let months = (1..=12u32)
+        .map(|month| {
+            let first = Date::new(year, month, 1).expect("valid month");
+            let grid_start = first.start_of_week(week_start);
+            let cells = (0..42)
+                .map(|i| {
+                    let date = grid_start.add_days(i);
+                    YearDay {
+                        date,
+                        in_month: date.month == month && date.year == year,
+                        is_today: date == today,
+                        is_selected: date == selected,
+                        event_count: occurrences_on_day(&occs, date).len(),
+                    }
+                })
+                .collect();
+            YearMonth { month, cells }
+        })
+        .collect();
+    YearView { year, months }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +533,18 @@ mod tests {
         assert_eq!(more, 3);
         let (shown, more) = cell.visible_chips(5);
         assert_eq!((shown.len(), more), (5, 0));
+    }
+    #[test]
+    fn year_view_counts_events_per_day() {
+        let store = demo_store();
+        let view = year_view(&store, 2026, Weekday::Mon, d(2026, 12, 16), d(2026, 12, 16));
+        assert_eq!(view.months.len(), 12);
+        assert!(view.months.iter().all(|m| m.cells.len() == 42));
+        let dec = &view.months[11];
+        let cell = dec.cells.iter().find(|c| c.date == d(2026, 12, 14)).unwrap();
+        assert!(cell.in_month);
+        assert!(cell.event_count >= 1, "standup day counted");
+        let today = dec.cells.iter().find(|c| c.date == d(2026, 12, 16)).unwrap();
+        assert!(today.is_today && today.is_selected);
     }
 }

@@ -25,6 +25,7 @@ pub mod caldav_sync;
 pub mod datetime;
 pub mod demo;
 pub mod exceptions;
+pub mod i18n;
 pub mod ics;
 pub mod model;
 pub mod persist;
@@ -74,7 +75,8 @@ pub use png::encode_png_argb;
 pub use reminders::{ReminderEngine, ReminderKey, ReminderState, SnoozePreset};
 pub use sync_session::{ConflictChoice, SyncOutcome, SyncSession};
 pub use tz::{known_zone_ids, WallResolution, ZoneOffset};
-pub use views::{agenda_view, day_view, month_view, week_view, ViewKind};
+pub use i18n::LocaleNames;
+pub use views::{agenda_view, day_view, month_view, week_view, year_view, ViewKind, YearView};
 pub use vtimezone::{
     format_utc_offset, parse_utc_offset, Observance, ObservanceKind, VTimeZone, VtzOffset,
     VtzTransition, VtzWallResolution,
