@@ -1,0 +1,222 @@
+//! Posting API suite apps use to deliver notifications into the
+//! shared center. Two routes, same model rules (per-app prefs,
+//! DND/focus, history):
+//! - in-process: [`Poster`] wraps a borrowed [`Center`];
+//! - cross-process: [`post_to_store`] load-post-save against the
+//!   shared store file the GUI and `--serve-dbus` also use, so an
+//!   app never needs the GUI running to post. The CLI `--post`
+//!   flag is a thin wrapper for scripts/other lanes.
+//!
+//! Coalescing: a repost with the same app + group key + title
+//! within [`COALESCE_WINDOW_SECS`] replaces the live item in
+//! place instead of stacking duplicates (progress updates).
+//! Honest limit: the store file is last-writer-wins; concurrent
+//! posters can lose each other's post (no lock file yet).
+
+use std::path::{Path, PathBuf};
+
+use crate::model::{Center, NewNotification, PostOutcome};
+use crate::persist;
+
+pub const COALESCE_WINDOW_SECS: i64 = 60;
+pub const STORE_ENV: &str = "CRABBY_NOTIFICATIONS_STORE";
+
+/// Default shared store: `$CRABBY_NOTIFICATIONS_STORE`, else
+/// `$XDG_DATA_HOME/crabby/notifications.crabby`, else
+/// `~/.local/share/crabby/notifications.crabby`.
+pub fn default_store_path() -> PathBuf {
+    if let Ok(p) = std::env::var(STORE_ENV) {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(x) = std::env::var("XDG_DATA_HOME") {
+        if !x.trim().is_empty() {
+            return PathBuf::from(x).join("crabby/notifications.crabby");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/share/crabby/notifications.crabby")
+}
+
+/// Apply coalescing, then post. Shared by both routes.
+pub fn post_coalescing(
+    center: &mut Center,
+    mut new: NewNotification,
+    now_unix: i64,
+) -> Result<PostOutcome, String> {
+    if new.replaces_id.is_none() {
+        if let Some(group) = &new.group_key {
+            let hit = center.items().iter().find(|n| {
+                n.app_id == new.app_id.trim()
+                    && n.group_key.as_deref() == Some(group.as_str())
+                    && n.title == new.title.trim()
+                    && now_unix - n.created_unix <= COALESCE_WINDOW_SECS
+                    && now_unix >= n.created_unix
+            });
+            if let Some(existing) = hit {
+                new.replaces_id = Some(existing.id);
+            }
+        }
+    }
+    center.post(new, now_unix)
+}
+
+/// In-process poster for an app that already holds the center.
+pub struct Poster<'a> {
+    center: &'a mut Center,
+    app_id: String,
+    app_name: String,
+}
+
+impl<'a> Poster<'a> {
+    pub fn new(center: &'a mut Center, app_id: &str, app_name: &str) -> Self {
+        Self {
+            center,
+            app_id: app_id.into(),
+            app_name: app_name.into(),
+        }
+    }
+    pub fn post(&mut self, title: &str, body: &str, now_unix: i64) -> Result<PostOutcome, String> {
+        let new = NewNotification::new(&self.app_id, &self.app_name, title, body);
+        post_coalescing(self.center, new, now_unix)
+    }
+    pub fn post_full(
+        &mut self,
+        mut new: NewNotification,
+        now_unix: i64,
+    ) -> Result<PostOutcome, String> {
+        new.app_id = self.app_id.clone();
+        new.app_name = self.app_name.clone();
+        post_coalescing(self.center, new, now_unix)
+    }
+}
+
+/// Cross-process post into the shared store (created if absent,
+/// parent directories created). Returns the delivery outcome so
+/// callers can tell banner/silent/suppressed apart.
+pub fn post_to_store(
+    store: &Path,
+    new: NewNotification,
+    now_unix: i64,
+) -> Result<PostOutcome, String> {
+    let mut center = if store.exists() {
+        persist::load(store)?
+    } else {
+        Center::default()
+    };
+    center.set_clock_from_unix(now_unix, 0);
+    let outcome = post_coalescing(&mut center, new, now_unix)?;
+    if let Some(parent) = store.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+    }
+    persist::save(&center, store)?;
+    Ok(outcome)
+}
+
+/// One-line machine-readable summary of a store, for `--summary`
+/// and other lanes' health checks. Counts only, no bodies.
+pub fn store_summary_line(store: &Path, now_unix: i64) -> Result<String, String> {
+    let center = if store.exists() {
+        persist::load(store)?
+    } else {
+        Center::default()
+    };
+    Ok(format!(
+        "live={} unread={} snoozed={} critical={} history={} focus={}",
+        center.items().len(),
+        center.unread(now_unix),
+        center.snoozed_count(now_unix),
+        center.critical_count(),
+        center.history().len(),
+        center.effective_focus().tag()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{FocusMode, Urgency};
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn poster_posts_and_coalesces_progress_updates() {
+        let mut center = Center::default();
+        let mut poster = Poster::new(&mut center, "crabby-backup", "Crabby Backup");
+        let first = poster
+            .post_full(
+                NewNotification::new("x", "y", "Backing up", "10%").group("job-1"),
+                NOW,
+            )
+            .unwrap();
+        let second = poster
+            .post_full(
+                NewNotification::new("x", "y", "Backing up", "90%").group("job-1"),
+                NOW + 30,
+            )
+            .unwrap();
+        assert_eq!(first.id, second.id);
+        assert!(second.replaced);
+        assert_eq!(poster.center.items().len(), 1);
+        assert_eq!(poster.center.items()[0].body, "90%");
+        // Outside the window it stacks again.
+        let third = poster
+            .post_full(
+                NewNotification::new("x", "y", "Backing up", "done").group("job-1"),
+                NOW + COALESCE_WINDOW_SECS + 120,
+            )
+            .unwrap();
+        assert_ne!(third.id, first.id);
+    }
+
+    #[test]
+    fn post_to_store_round_trips_and_respects_dnd() {
+        let dir = std::env::temp_dir().join(format!("crabby-notify-post-{}", std::process::id()));
+        let store = dir.join("nested/notifications.crabby");
+        let out = post_to_store(
+            &store,
+            NewNotification::new("crabby-mail", "Crabby Mail", "New message", "hi"),
+            NOW,
+        )
+        .unwrap();
+        assert!(out.delivery.is_banner());
+        // Turn DND on in the store; next normal post is silent,
+        // critical still banners.
+        let mut center = persist::load(&store).unwrap();
+        center.focus = FocusMode::DoNotDisturb;
+        persist::save(&center, &store).unwrap();
+        let silent = post_to_store(
+            &store,
+            NewNotification::new("crabby-mail", "Crabby Mail", "Another", "hi"),
+            NOW + 10,
+        )
+        .unwrap();
+        assert!(!silent.delivery.is_banner());
+        let crit = post_to_store(
+            &store,
+            NewNotification::new("crabby-store", "Crabby Store", "Security", "act")
+                .urgency(Urgency::Critical),
+            NOW + 20,
+        )
+        .unwrap();
+        assert!(crit.delivery.is_banner());
+        let line = store_summary_line(&store, NOW + 20).unwrap();
+        assert!(line.contains("live=3"), "{line}");
+        assert!(line.contains("focus=dnd"), "{line}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn default_store_path_honours_env() {
+        std::env::set_var(STORE_ENV, "/tmp/crabby-notify-env.crabby");
+        assert_eq!(
+            default_store_path(),
+            PathBuf::from("/tmp/crabby-notify-env.crabby")
+        );
+        std::env::remove_var(STORE_ENV);
+    }
+}
