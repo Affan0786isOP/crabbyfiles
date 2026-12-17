@@ -139,6 +139,24 @@ pub struct TabSummary {
     pub cwd: String,
 }
 
+/// Counts-only health summary for `terminal.health`: no
+/// titles, paths, program names or output text, so a
+/// read-only caller learns posture, not content.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthInfo {
+    pub tabs: usize,
+    pub active_tab: Option<usize>,
+    pub exited_tabs: usize,
+    pub scrollback_lines: usize,
+    pub tab_cap: usize,
+    pub profiles_installed: usize,
+    pub can_read_output: bool,
+    pub can_control: bool,
+    pub can_execute: bool,
+    pub audit_entries: usize,
+    pub audit_dropped: usize,
+}
+
 pub struct AgentApi {
     pub tabs: TabSet<TabSession>,
     pub permissions: AgentPermissions,
@@ -232,6 +250,31 @@ impl AgentApi {
         } else {
             Err("permission denied: agent may not read terminal state".into())
         }
+    }
+
+    /// Read-gated health summary (counts/posture only).
+    pub fn health(&self) -> Result<HealthInfo, String> {
+        self.read_gate()?;
+        Ok(HealthInfo {
+            tabs: self.tabs.len(),
+            active_tab: if self.tabs.is_empty() {
+                None
+            } else {
+                Some(self.tabs.active_index())
+            },
+            exited_tabs: self.tabs.iter().filter(|t| t.exited).count(),
+            scrollback_lines: self.tabs.iter().map(|t| t.scrollback_len()).sum(),
+            tab_cap: MAX_TABS,
+            profiles_installed: ProfileKind::all()
+                .into_iter()
+                .filter(|k| resolve_current(*k).is_some())
+                .count(),
+            can_read_output: self.permissions.can_read_output,
+            can_control: self.permissions.can_control,
+            can_execute: self.permissions.can_execute,
+            audit_entries: self.audit.len(),
+            audit_dropped: self.audit_dropped,
+        })
     }
 
     pub fn list_profiles(&self) -> Result<Vec<ProfileInfo>, String> {
@@ -438,6 +481,7 @@ impl AgentApi {
             reason,
         };
         vec![
+            info("health", "Counts-only health summary (no titles, paths or output)", p.can_read, false, read_reason.clone()),
             info("list_profiles", "List shell profiles and install state", p.can_read, false, read_reason.clone()),
             info("list_tabs", "List tab metadata (titles/cwd need output grant)", p.can_read, false, read_reason),
             info("read_output", "Read visible screen text of a tab (audited)", output_allowed, false, output_reason.clone()),
@@ -801,7 +845,23 @@ fn program_basename(program: &str) -> String {
 /// returns that a shell or program could have influenced:
 /// titles, cwd, profile paths and screen/scrollback text.
 fn sanitize_text(text: &str, max_chars: usize) -> String {
+    // Shell output is untrusted: controls become spaces and
+    // bidi/zero-width format characters are dropped, so a
+    // title or screen line cannot spoof the host's rendering
+    // or logs (same set as tabs::sanitize_tab_title).
     text.chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{061c}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+        })
         .take(max_chars)
         .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
         .collect()
@@ -1320,5 +1380,36 @@ mod tests {
         assert!(resolve_program("/no/such/dir/program").is_none());
         // A directory is not a program.
         assert!(resolve_program(".").is_none() || cfg!(not(unix)));
+    }
+
+    #[test]
+    fn health_is_counts_only_and_read_gated() {
+        let api = AgentApi::empty(AgentPermissions::default());
+        let h = api.health().unwrap();
+        assert_eq!(h.tabs, 0);
+        assert_eq!(h.active_tab, None);
+        assert_eq!(h.tab_cap, MAX_TABS);
+        assert!(!h.can_read_output && !h.can_control && !h.can_execute);
+        assert!(api.actions().iter().any(|a| a.name == "health" && a.allowed));
+        let denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.health().is_err());
+        assert!(denied
+            .actions()
+            .iter()
+            .any(|a| a.name == "health" && !a.allowed));
+    }
+
+    #[test]
+    fn sanitize_text_drops_bidi_and_zero_width() {
+        // Hostile OSC title / screen line: bidi override and
+        // zero-width characters must not reach the host.
+        let hostile = "safe\u{202e}evil\u{200b}text\u{2066}x\u{feff}\u{1b}[31m";
+        let clean = sanitize_text(hostile, 256);
+        assert_eq!(clean, "safeeviltextx [31m");
+        assert_eq!(sanitize_text("a\tb", 256), "a\tb");
+        assert_eq!(sanitize_text("abcdef", 3), "abc");
     }
 }

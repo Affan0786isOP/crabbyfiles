@@ -1,0 +1,46 @@
+{
+  "generated_from": "apps/terminal/app.toml",
+  "name": "Crabby Terminal",
+  "package_id": "crabby-terminal",
+  "crate_name": "crabby-terminal",
+  "version": "0.2.0",
+  "tag_prefix": "terminal-v",
+  "update_channel": "terminal-stable",
+  "short_description": "A tabbed terminal for PowerShell and bash on Crabby's own UI engine \u2014 small, fast, no webview.",
+  "long_description_status": "hand-written",
+  "keywords": [
+    "terminal",
+    "powershell",
+    "console"
+  ],
+  "category": "terminal",
+  "license": "MIT",
+  "homepage": "https://crabbyfiles.com",
+  "page_url": "https://crabbyfiles.com/apps/terminal",
+  "support_url": "https://github.com/crabbyfiles/crabbyfiles/issues",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "file_associations": {
+    "status": "proposed-owner-confirm",
+    "extensions": [],
+    "mime_types": [],
+    "default_for": []
+  },
+  "icon_master": "assets/icons/suite/crabby-terminal.svg",
+  "honest_limits": [
+    "Real-Windows ConPTY + PowerShell (pwsh, powershell, cmd preference) verification still owed; macOS PTY/resize/signal proof also owed.",
+    "Not yet released as a standalone download; no signing or store submission claimed.",
+    "Chrome is localized en/fr/de/es; shell output, profile names and engine diagnostics stay as written, pending native-speaker review.",
+    "No file associations are claimed; scripts are never executed by double-click through Crabby Terminal.",
+    "Agent execution is confirmation-gated argv only; shell-string execution and keystroke injection are never offered to agents.",
+    "Screen-reader proof with a real AT (Orca/Narrator/VoiceOver) still owed."
+  ],
+  "owner_todo": [
+    "Confirm accent color (proposal).",
+    "Approve long listing copy and standalone release/signing route."
+  ],
+  "long_description": "Crabby Terminal is a tabbed terminal for PowerShell and bash on Crabby's own UI engine: pure Rust, no webview, no frameworks, no telemetry. Every tab is a real PTY session (forkpty on Linux/macOS, ConPTY on Windows) with a full VT grid: truecolor, scrollback with find, split panes, drag and block selection, bracketed paste, sixel/kitty/iTerm2 inline images, shell-integration prompt marks and clickable links. A profile that is not installed opens an explanatory tab instead of silently substituting another shell, and profiles can be imported (report-only) from Windows Terminal, alacritty or kitty configs. Session layout, font size and theme restore on start from an owner-only session file. Agents get semantic verbs with strict gates: tab metadata and output reads are grant-gated and audited, running a program needs explicit confirmation of the exact argv, and shell-string execution and keystroke injection are never offered. Honest limits: real-Windows ConPTY/PowerShell and macOS PTY proof is still owed, chrome is localized en/fr/de/es while shell output and diagnostics stay as written, and it is not yet released as a standalone download."
+}

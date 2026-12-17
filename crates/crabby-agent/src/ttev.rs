@@ -297,7 +297,7 @@ impl SemanticApp for TerminalApp {
             .map(|a| (a.name, a.description, a.requires_confirmation))
             .collect();
         descriptors("terminal", actions, &|name| match name {
-            "list_profiles" | "list_tabs" => Some(read(schema(&[]))),
+            "health" | "list_profiles" | "list_tabs" => Some(read(schema(&[]))),
             "read_output" => Some(sensitive_read(schema(&[
                 ("index", "integer", true),
                 ("max_lines", "integer", false),
@@ -357,6 +357,25 @@ impl SemanticApp for TerminalApp {
         now: i64,
     ) -> Result<CallOutcome, BusError> {
         match action {
+            "health" => {
+                let h = self.api.health().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("tabs", Json::Num(h.tabs as f64)),
+                    (
+                        "active_tab",
+                        h.active_tab.map(|i| Json::Num(i as f64)).unwrap_or(Json::Null),
+                    ),
+                    ("exited_tabs", Json::Num(h.exited_tabs as f64)),
+                    ("scrollback_lines", Json::Num(h.scrollback_lines as f64)),
+                    ("tab_cap", Json::Num(h.tab_cap as f64)),
+                    ("profiles_installed", Json::Num(h.profiles_installed as f64)),
+                    ("can_read_output", Json::Bool(h.can_read_output)),
+                    ("can_control", Json::Bool(h.can_control)),
+                    ("can_execute", Json::Bool(h.can_execute)),
+                    ("audit_entries", Json::Num(h.audit_entries as f64)),
+                    ("audit_dropped", Json::Num(h.audit_dropped as f64)),
+                ])))
+            }
             "list_profiles" => {
                 let profiles: Vec<Json> = self
                     .api
