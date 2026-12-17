@@ -33,8 +33,9 @@
 //! - [`forms`] — AcroForm field parsing, validated filling,
 //!   XFDF/FDF export and XFDF import
 //! - [`optional_content`] — layer visibility evaluation
-//!   (catalog `/OCProperties`, default configuration,
-//!   OCMD policies and `/VE` expressions) shared by flat
+//!   (catalog `/OCProperties`, default and alternate
+//!   `/Configs` configurations, OCMD policies and `/VE`
+//!   expressions) shared by flat
 //!   and layout extraction; rendering applies the same
 //!   rules in the render crate
 //! - [`extract`] — layout-aware text extraction: positioned
@@ -97,7 +98,9 @@ pub use linearized::{
     validate_linearized, HintTables, Linearization, PageHint, PageOffsetHintTable, SharedGroupHint,
     SharedObjectHintTable, SharedReference,
 };
-pub use optional_content::{LayerDisplayRow, OptionalContent, OptionalContentGroup};
+pub use optional_content::{
+    LayerConfiguration, LayerDisplayRow, OptionalContent, OptionalContentGroup,
+};
 pub use outline_nav::{
     active_row, breadcrumb, group_hits_by_page, highlight_segments, next_section_page,
     outline_rows, prev_section_page, search_outline, section_progress, visible_rows, HitGroup,

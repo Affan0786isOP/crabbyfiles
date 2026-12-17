@@ -47,10 +47,19 @@
 //! for null/deleted OCMD entries; `/AS` categories other
 //! than View (Zoom/Language/User/…) and Print/Export events
 //! are not applied to on-screen extraction/rendering and are
-//! warned about; alternate `/Configs` configurations are
-//! parsed for presence only — the default `/D` is what a
-//! reader applies on open, and selecting another
-//! configuration is not supported yet.
+//! warned about. Alternate `/Configs` configurations are
+//! parsed in full (name, `/BaseState`, `/ON`/`/OFF`, `/AS`,
+//! `/Locked`, `/RBGroups`, `/Intent`, `/Order`); the default
+//! `/D` governs on open, and the Layers panel can select an
+//! alternate for the session
+//! ([`OptionalContent::select_configuration`]). Applying a
+//! configuration whose `/BaseState` is `/Unchanged` keeps
+//! the current ON/OFF states for groups its `/ON`/`/OFF`
+//! lists and `/AS` applications do not name, as the
+//! specification requires; re-selecting the default always
+//! recomputes from scratch, so Reset is exact. Selecting a
+//! configuration drops session toggles made under the
+//! previous one.
 //!
 //! The Layers panel toggles groups through session-only
 //! overrides ([`OptionalContent::set_override`]): an override
@@ -87,6 +96,11 @@ const MAX_EXPRESSION_DEPTH: usize = 50;
 /// Cap on distinct warnings retained (a hostile file must not
 /// grow the list without bound; warnings are deduplicated).
 const MAX_WARNINGS: usize = 64;
+/// Cap on alternate `/Configs` configurations retained (a
+/// hostile file must not make the panel build an unbounded
+/// selector; entries past the cap are ignored with a
+/// warning).
+const MAX_CONFIGS: usize = 64;
 /// Cap on `/Order` tree nodes walked (a hostile file must not
 /// make the panel build an unbounded row list; entries past
 /// the cap are skipped with a warning and their groups are
@@ -168,6 +182,44 @@ impl LayerDisplayRow {
     }
 }
 
+/// One selectable optional-content configuration: the
+/// default (`/D`, always first) or an alternate from
+/// `/Configs`. `name` is the configuration's `/Name`, or a
+/// generated label when the file omits it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerConfiguration {
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// `/BaseState` of a configuration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BaseState {
+    On,
+    Off,
+    /// Keep the states in effect when the configuration is
+    /// applied (for the default on open, that is all-ON).
+    Unchanged,
+}
+
+/// A parsed configuration, ready to apply: everything that
+/// differs between configurations, precomputed at parse
+/// time so switching needs no object resolver. `exceptions`
+/// is the merged `/ON` + `/OFF` + View-`/AS` result;
+/// `/RBGroups` exclusivity is applied over the merged
+/// states at selection time (it depends on `/BaseState`).
+#[derive(Clone, Debug)]
+struct ConfigState {
+    name: String,
+    is_default: bool,
+    intents: Vec<String>,
+    base: BaseState,
+    exceptions: HashMap<u32, bool>,
+    locked: HashSet<u32>,
+    rb_groups: Vec<Vec<u32>>,
+    display_rows: Vec<LayerDisplayRow>,
+}
+
 /// The document's optional-content model: registered groups
 /// with their default-configuration states, plus warnings
 /// accumulated while parsing and evaluating. Evaluation takes
@@ -181,7 +233,14 @@ pub struct OptionalContent {
     /// Effective visibility by group object number.
     states: HashMap<u32, bool>,
     config_intents: Vec<String>,
-    alternate_configs: usize,
+    /// Parsed configurations, default first; empty when the
+    /// catalog carries no `/OCProperties`.
+    configs: Vec<ConfigState>,
+    /// Index into `configs` of the configuration in effect.
+    selected_config: usize,
+    /// Warning prefix while parsing an alternate
+    /// configuration, so its warnings name it.
+    warn_prefix: String,
     /// Session-only user toggles by group object number,
     /// replacing the default-configuration state.
     overrides: HashMap<u32, bool>,
@@ -388,6 +447,17 @@ impl Parser<'_> {
 /// Resolves an indirect object number to its dictionary text.
 pub(crate) type ObjectResolver<'a> = dyn Fn(u32) -> Option<String> + 'a;
 
+/// A configuration's `/Name`, when present and non-empty.
+fn config_name(config: &[(String, Value)]) -> Option<String> {
+    match dict_get(config, "Name") {
+        Some(Value::Str(bytes)) => {
+            let name = decode_pdf_string(bytes).trim().to_string();
+            (!name.is_empty()).then_some(name)
+        }
+        _ => None,
+    }
+}
+
 impl OptionalContent {
     /// True when the catalog carries `/OCProperties`.
     pub fn is_present(&self) -> bool {
@@ -417,10 +487,78 @@ impl OptionalContent {
             .collect()
     }
 
-    /// Number of alternate `/Configs` configurations (not
-    /// applied; the default `/D` governs on open).
+    /// Number of alternate `/Configs` configurations.
     pub fn alternate_configs(&self) -> usize {
-        self.alternate_configs
+        self.configs.len().saturating_sub(1)
+    }
+
+    /// Selectable configurations, default first. Empty when
+    /// the document has no optional content; a single entry
+    /// means only the default configuration exists.
+    pub fn configurations(&self) -> Vec<LayerConfiguration> {
+        self.configs
+            .iter()
+            .map(|c| LayerConfiguration {
+                name: c.name.clone(),
+                is_default: c.is_default,
+            })
+            .collect()
+    }
+
+    /// Index into [`Self::configurations`] of the
+    /// configuration currently in effect (0 = default).
+    pub fn selected_configuration(&self) -> usize {
+        self.selected_config
+    }
+
+    /// Apply configuration `index` for this session:
+    /// recomputes group ON/OFF states (`/BaseState`, then
+    /// `/ON`/`/OFF`/`/AS` exceptions, then `/RBGroups`
+    /// exclusivity), `/Locked`, configuration `/Intent` and
+    /// the `/Order` display rows. Session toggles made under
+    /// the previous configuration are dropped. Returns
+    /// false -- changing nothing -- for an out-of-range
+    /// index or the configuration already in effect. The
+    /// file is never modified.
+    pub fn select_configuration(&mut self, index: usize) -> bool {
+        if index >= self.configs.len() || index == self.selected_config {
+            return false;
+        }
+        // `/BaseState /Unchanged` keeps the states in effect
+        // now; re-selecting the default recomputes from
+        // all-ON so Reset restores the document exactly.
+        let current: HashMap<u32, bool> = if index == 0 {
+            HashMap::new()
+        } else {
+            self.groups.iter().map(|g| (g.object, g.on)).collect()
+        };
+        self.overrides.clear();
+        self.apply_configuration(index, &current);
+        true
+    }
+
+    /// Back to the default configuration with no session
+    /// toggles. Returns true when anything was reset.
+    pub fn reset_to_default(&mut self) -> bool {
+        let had_overrides = self.has_overrides();
+        if self.selected_config != 0 {
+            self.select_configuration(0);
+            true
+        } else {
+            self.clear_overrides() || had_overrides
+        }
+    }
+
+    /// Raw ON/OFF state of every registered group under the
+    /// selected configuration (before session toggles), for
+    /// syncing the render engine.
+    pub fn configuration_states(&self) -> Vec<(u32, bool)> {
+        self.groups.iter().map(|g| (g.object, g.on)).collect()
+    }
+
+    /// `/Intent` names of the selected configuration.
+    pub fn configuration_intents(&self) -> &[String] {
+        &self.config_intents
     }
 
     /// Deduplicated warnings from parsing/evaluation.
@@ -508,6 +646,11 @@ impl OptionalContent {
     }
 
     pub(crate) fn warn(&self, message: String) {
+        let message = if self.warn_prefix.is_empty() {
+            message
+        } else {
+            format!("{}{message}", self.warn_prefix)
+        };
         let mut warnings = self.warnings.borrow_mut();
         if warnings.len() < MAX_WARNINGS && !warnings.contains(&message) {
             warnings.push(message);
@@ -572,124 +715,8 @@ impl OptionalContent {
             None => oc.warn("/OCProperties has no /OCGs array; no groups registered".into()),
         }
 
-        if let Some(Value::Array(configs)) = dict_get(&props, "Configs") {
-            oc.alternate_configs = configs.len();
-        }
-
-        // Default configuration.
-        let config = match dict_get(&props, "D") {
-            Some(value) => match oc.resolve_dict(value, resolve) {
-                Some(dict) => dict,
-                None => {
-                    oc.warn(
-                        "/OCProperties /D is not a readable dictionary; \
-                         all groups start ON"
-                            .into(),
-                    );
-                    Vec::new()
-                }
-            },
-            None => {
-                oc.warn(
-                    "/OCProperties has no default configuration /D; all groups start ON".into(),
-                );
-                Vec::new()
-            }
-        };
-
-        if let Some(intent) = dict_get(&config, "Intent") {
-            match name_list(intent, resolve) {
-                Some(names) if !names.is_empty() => oc.config_intents = names,
-                Some(_) => {
-                    oc.config_intents = Vec::new();
-                    oc.warn(
-                        "default configuration /Intent is empty; optional content has no effect"
-                            .into(),
-                    );
-                }
-                None => {
-                    oc.warn("default configuration /Intent is malformed; assuming /View".into())
-                }
-            }
-        }
-
-        let base_on = match dict_get(&config, "BaseState").and_then(Value::as_name) {
-            None | Some("ON") | Some("Unchanged") => true,
-            Some("OFF") => false,
-            Some(other) => {
-                oc.warn(format!(
-                    "default configuration /BaseState /{other} is not ON/OFF/Unchanged; assuming ON"
-                ));
-                true
-            }
-        };
-        let mut on_state: HashMap<u32, bool> =
-            group_dicts.iter().map(|(num, _)| (*num, base_on)).collect();
-        let on_list = oc.ref_list(&config, "ON", resolve);
-        let off_list = oc.ref_list(&config, "OFF", resolve);
-        for num in &on_list {
-            match on_state.get_mut(num) {
-                Some(state) => *state = true,
-                None => oc.warn(format!(
-                    "default configuration /ON lists unregistered group {num} 0 R"
-                )),
-            }
-        }
-        for num in &off_list {
-            if on_list.contains(num) {
-                oc.warn(format!("group {num} 0 R is in both /ON and /OFF; OFF wins"));
-            }
-            match on_state.get_mut(num) {
-                Some(state) => *state = false,
-                None => oc.warn(format!(
-                    "default configuration /OFF lists unregistered group {num} 0 R"
-                )),
-            }
-        }
-
-        // /AS usage applications (View event, View category).
-        if let Some(Value::Array(apps)) = dict_get(&config, "AS") {
-            for app in apps {
-                oc.apply_usage_application(app, &group_dicts, &mut on_state, resolve);
-            }
-        }
-
-        // /Locked groups refuse user toggles in the panel.
-        let locked: HashSet<u32> = oc
-            .ref_list(&config, "Locked", resolve)
-            .into_iter()
-            .collect();
-
-        // /RBGroups radio-button exclusivity.
-        if let Some(Value::Array(rb_groups)) = dict_get(&config, "RBGroups") {
-            for rb in rb_groups {
-                let members = match rb {
-                    Value::Array(items) => items
-                        .iter()
-                        .filter_map(|item| match item {
-                            Value::Ref(num) => Some(*num),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>(),
-                    _ => continue,
-                };
-                oc.rb_groups.push(members.clone());
-                let mut kept_on = false;
-                for num in members {
-                    if on_state.get(&num) == Some(&true) {
-                        if kept_on {
-                            on_state.insert(num, false);
-                            oc.warn(format!(
-                                "radio-button group has several ON members; {num} 0 R turned OFF"
-                            ));
-                        } else {
-                            kept_on = true;
-                        }
-                    }
-                }
-            }
-        }
-
+        // Group metadata first: configuration parsing needs
+        // names for /Order rows and dictionaries for /AS.
         for (num, dict) in &group_dicts {
             if dict_get(dict, "Type").and_then(Value::as_name) != Some("OCG") {
                 oc.warn(format!(
@@ -709,24 +736,249 @@ impl OptionalContent {
                 }),
                 None => vec!["View".to_string()],
             };
-            let on = on_state.get(num).copied().unwrap_or(true);
-            let visible = !oc.intent_matches(&intents) || on;
-            oc.states.insert(*num, visible);
             oc.groups.push(OptionalContentGroup {
                 object: *num,
                 name,
-                on,
-                visible,
+                on: true,
+                visible: true,
                 intents,
-                locked: locked.contains(num),
+                locked: false,
             });
         }
-        oc.display_rows = oc.build_display_rows(&config, resolve);
+
+        // Configurations: the default /D first, then every
+        // alternate in /Configs, each parsed in full so the
+        // panel can switch without a resolver.
+        let mut config_dicts: Vec<(String, bool, Vec<(String, Value)>)> = Vec::new();
+        let default_config = match dict_get(&props, "D") {
+            Some(value) => match oc.resolve_dict(value, resolve) {
+                Some(dict) => dict,
+                None => {
+                    oc.warn(
+                        "/OCProperties /D is not a readable dictionary; \
+                         all groups start ON"
+                            .into(),
+                    );
+                    Vec::new()
+                }
+            },
+            None => {
+                oc.warn(
+                    "/OCProperties has no default configuration /D; all groups start ON".into(),
+                );
+                Vec::new()
+            }
+        };
+        let default_name = config_name(&default_config).unwrap_or_else(|| "Default".into());
+        config_dicts.push((default_name, true, default_config));
+        if let Some(configs_value) = dict_get(&props, "Configs") {
+            match oc.resolve_value(configs_value, resolve) {
+                Value::Array(items) => {
+                    for item in &items {
+                        if config_dicts.len() > MAX_CONFIGS {
+                            oc.warn(format!(
+                                "/Configs lists more than {MAX_CONFIGS} configurations; \
+                                 the rest are ignored"
+                            ));
+                            break;
+                        }
+                        match oc.resolve_dict(item, resolve) {
+                            Some(dict) => {
+                                let fallback = format!("Configuration {}", config_dicts.len());
+                                let name = config_name(&dict).unwrap_or(fallback);
+                                config_dicts.push((name, false, dict));
+                            }
+                            None => oc.warn(
+                                "/Configs entry is not a readable dictionary; ignored".into(),
+                            ),
+                        }
+                    }
+                }
+                Value::Null => {}
+                _ => oc.warn("/OCProperties /Configs is not an array; ignored".into()),
+            }
+        }
+        for (name, is_default, dict) in &config_dicts {
+            oc.warn_prefix = if *is_default {
+                String::new()
+            } else {
+                format!("configuration '{name}': ")
+            };
+            let state = oc.parse_configuration(name, *is_default, dict, &group_dicts, resolve);
+            oc.configs.push(state);
+        }
+        oc.warn_prefix.clear();
+        oc.apply_configuration(0, &HashMap::new());
         oc
     }
 
-    /// Build the Layers panel rows from the default
-    /// configuration's `/Order` array (see module docs).
+    /// Parse one configuration dictionary into its
+    /// precomputed state (see [`ConfigState`]). Warnings go
+    /// through `warn_prefix`, set by the caller.
+    fn parse_configuration(
+        &self,
+        name: &str,
+        is_default: bool,
+        config: &[(String, Value)],
+        group_dicts: &[(u32, Vec<(String, Value)>)],
+        resolve: &ObjectResolver<'_>,
+    ) -> ConfigState {
+        let intents = match dict_get(config, "Intent") {
+            Some(intent) => match name_list(intent, resolve) {
+                Some(names) if !names.is_empty() => names,
+                Some(_) => {
+                    self.warn(
+                        "configuration /Intent is empty; optional content has no effect".into(),
+                    );
+                    Vec::new()
+                }
+                None => {
+                    self.warn("configuration /Intent is malformed; assuming /View".into());
+                    vec!["View".to_string()]
+                }
+            },
+            None => vec!["View".to_string()],
+        };
+        let base = match dict_get(config, "BaseState").and_then(Value::as_name) {
+            None | Some("ON") => BaseState::On,
+            Some("OFF") => BaseState::Off,
+            Some("Unchanged") => BaseState::Unchanged,
+            Some(other) => {
+                self.warn(format!(
+                    "configuration /BaseState /{other} is not ON/OFF/Unchanged; assuming ON"
+                ));
+                BaseState::On
+            }
+        };
+        let registered: HashSet<u32> = group_dicts.iter().map(|(num, _)| *num).collect();
+        let mut exceptions: HashMap<u32, bool> = HashMap::new();
+        let on_list = self.ref_list(config, "ON", resolve);
+        let off_list = self.ref_list(config, "OFF", resolve);
+        for num in &on_list {
+            if registered.contains(num) {
+                exceptions.insert(*num, true);
+            } else {
+                self.warn(format!(
+                    "configuration /ON lists unregistered group {num} 0 R"
+                ));
+            }
+        }
+        for num in &off_list {
+            if on_list.contains(num) {
+                self.warn(format!("group {num} 0 R is in both /ON and /OFF; OFF wins"));
+            }
+            if registered.contains(num) {
+                exceptions.insert(*num, false);
+            } else {
+                self.warn(format!(
+                    "configuration /OFF lists unregistered group {num} 0 R"
+                ));
+            }
+        }
+        // /AS usage applications (View event, View category)
+        // merge over the /ON//OFF exceptions.
+        if let Some(Value::Array(apps)) = dict_get(config, "AS") {
+            for app in apps {
+                self.apply_usage_application(app, group_dicts, &mut exceptions, resolve);
+            }
+        }
+        let locked: HashSet<u32> = self
+            .ref_list(config, "Locked", resolve)
+            .into_iter()
+            .collect();
+        let mut rb_groups = Vec::new();
+        if let Some(Value::Array(groups)) = dict_get(config, "RBGroups") {
+            for rb in groups {
+                if let Value::Array(items) = rb {
+                    rb_groups.push(
+                        items
+                            .iter()
+                            .filter_map(|item| match item {
+                                Value::Ref(num) => Some(*num),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+        let display_rows = self.build_display_rows(config, resolve);
+        ConfigState {
+            name: name.to_string(),
+            is_default,
+            intents,
+            base,
+            exceptions,
+            locked,
+            rb_groups,
+            display_rows,
+        }
+    }
+
+    /// Make configuration `index` the one in effect,
+    /// recomputing group states over `current` ON/OFF states
+    /// (only consulted for `/BaseState /Unchanged`).
+    fn apply_configuration(&mut self, index: usize, current: &HashMap<u32, bool>) {
+        let Some(config) = self.configs.get(index).cloned() else {
+            return;
+        };
+        self.selected_config = index;
+        self.config_intents = config.intents.clone();
+        self.rb_groups = config.rb_groups.clone();
+        self.display_rows = config.display_rows.clone();
+        let mut on_state: HashMap<u32, bool> = self
+            .groups
+            .iter()
+            .map(|g| {
+                let base = match config.base {
+                    BaseState::On => true,
+                    BaseState::Off => false,
+                    BaseState::Unchanged => current.get(&g.object).copied().unwrap_or(true),
+                };
+                (
+                    g.object,
+                    config.exceptions.get(&g.object).copied().unwrap_or(base),
+                )
+            })
+            .collect();
+        // /RBGroups radio-button exclusivity: first ON
+        // member wins.
+        for members in &config.rb_groups {
+            let mut kept_on = false;
+            for num in members {
+                if on_state.get(num) == Some(&true) {
+                    if kept_on {
+                        on_state.insert(*num, false);
+                        let prefix = if config.is_default {
+                            String::new()
+                        } else {
+                            format!("configuration '{}': ", config.name)
+                        };
+                        self.warn(format!(
+                            "{prefix}radio-button group has several ON members; \
+                             {num} 0 R turned OFF"
+                        ));
+                    } else {
+                        kept_on = true;
+                    }
+                }
+            }
+        }
+        let intent_matches: Vec<bool> = self
+            .groups
+            .iter()
+            .map(|g| self.intent_matches(&g.intents))
+            .collect();
+        for (group, matches) in self.groups.iter_mut().zip(intent_matches) {
+            group.on = on_state.get(&group.object).copied().unwrap_or(true);
+            group.locked = config.locked.contains(&group.object);
+            group.visible = !matches || group.on;
+            self.states.insert(group.object, group.visible);
+        }
+    }
+
+    /// Build the Layers panel rows from a configuration's
+    /// `/Order` array (see module docs).
     /// Groups are already registered when this runs, so
     /// entries resolve against `self.groups`.
     fn build_display_rows(
@@ -744,7 +996,7 @@ impl OptionalContent {
                 }
                 Value::Null => {}
                 _ => self.warn(
-                    "default configuration /Order is not an array; \
+                    "configuration /Order is not an array; \
                      layers listed in registration order"
                         .into(),
                 ),
@@ -794,7 +1046,7 @@ impl OptionalContent {
         for item in items {
             if *budget == 0 {
                 self.warn(
-                    "default configuration /Order is very large; \
+                    "configuration /Order is very large; \
                      remaining entries ignored"
                         .into(),
                 );
@@ -1666,5 +1918,109 @@ mod tests {
             "{:?}",
             oc.warnings()
         );
+    }
+    #[test]
+    fn alternate_configs_apply_switch_and_reset() {
+        let objects = [
+            (
+                6,
+                "<< /Type /OCG /Name (Base) /Usage << /View << /ViewState /OFF >> >> >>",
+            ),
+            (7, "<< /Type /OCG /Name (Notes) >>"),
+            (8, "<< /Type /OCG /Name (Draft) >>"),
+            (9, "<< /Type /OCG /Name (Frame) >>"),
+            (10, "<< /Type /OCG /Name (Marks) /Intent /Design >>"),
+        ];
+        let catalog = "<< /OCProperties << /OCGs [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R] \
+                       /D << /Name (Working view) /BaseState /ON /OFF [8 0 R 10 0 R] \
+                             /Locked [9 0 R] \
+                             /Order [[(Artwork) 6 0 R [(Review) 7 0 R 8 0 R]] 9 0 R] >> \
+                       /Configs [<< /Name (Print proof) /BaseState /OFF \
+                                    /ON [6 0 R 9 0 R 10 0 R] /Locked [9 0 R] \
+                                    /Intent [/View /Design] \
+                                    /Order [[(Proof) 10 0 R 6 0 R] 9 0 R 7 0 R 8 0 R] >> \
+                                 << /Name (Review only) /BaseState /Unchanged \
+                                    /ON [6 0 R 8 0 R] \
+                                    /AS [<< /Event /View /Category [/View] \
+                                            /OCGs [6 0 R] >>] \
+                                    /Order [7 0 R 8 0 R 6 0 R 9 0 R] >> \
+                                 42 \
+                                 << /BaseState /OFF >>] >> >>";
+        let eff = |oc: &OptionalContent| -> Vec<bool> {
+            oc.groups()
+                .iter()
+                .map(|g| oc.effective_visible(g))
+                .collect()
+        };
+        let mut oc = model(&objects, catalog);
+        let configs = oc.configurations();
+        assert_eq!(
+            configs
+                .iter()
+                .map(|c| (c.name.as_str(), c.is_default))
+                .collect::<Vec<_>>(),
+            [
+                ("Working view", true),
+                ("Print proof", false),
+                ("Review only", false),
+                ("Configuration 3", false),
+            ],
+            "malformed /Configs entry skipped, unnamed gets a label"
+        );
+        assert_eq!(oc.alternate_configs(), 3);
+        assert_eq!(oc.selected_configuration(), 0);
+        assert_eq!(eff(&oc), [true, true, false, true, true]);
+        assert!(
+            oc.warnings()
+                .iter()
+                .any(|w| w.contains("/Configs entry is not a readable dictionary")),
+            "{:?}",
+            oc.warnings()
+        );
+
+        // Same / out-of-range selection changes nothing.
+        assert!(!oc.select_configuration(0));
+        assert!(!oc.select_configuration(99));
+
+        // Print proof: BaseState OFF + ON list; Design intent
+        // now matches, so Marks is toggleable; Frame locked;
+        // /Order follows the configuration.
+        assert!(oc.select_configuration(1));
+        assert_eq!(eff(&oc), [true, false, false, true, true]);
+        assert!(oc.groups()[3].locked);
+        assert!(oc.is_toggleable(&oc.groups()[4]), "Design intent in scope");
+        assert_eq!(oc.display_group_order(), [4, 0, 3, 1, 2]);
+        assert!(oc.set_override(10, Some(false)));
+        assert_eq!(eff(&oc), [true, false, false, true, false]);
+
+        // Review only, chained from Print proof: /Unchanged
+        // keeps Notes OFF, Draft turns ON, the View /AS
+        // application turns Base OFF despite /ON, Frame is
+        // no longer locked, Marks is intent-exempt again,
+        // and the toggle from Print proof is dropped.
+        assert!(oc.select_configuration(2));
+        assert!(!oc.has_overrides(), "toggles do not carry across configs");
+        assert_eq!(eff(&oc), [false, false, true, true, true]);
+        assert!(!oc.groups()[3].locked);
+        assert!(!oc.is_toggleable(&oc.groups()[4]));
+        assert_eq!(oc.display_group_order(), [1, 2, 0, 3, 4]);
+
+        // Unnamed all-OFF configuration: only the
+        // intent-exempt Marks group still shows.
+        assert!(oc.select_configuration(3));
+        assert_eq!(eff(&oc), [false, false, false, false, true]);
+
+        // Reset recomputes the default exactly.
+        assert!(oc.reset_to_default());
+        assert_eq!(oc.selected_configuration(), 0);
+        assert_eq!(eff(&oc), [true, true, false, true, true]);
+        assert_eq!(oc.display_group_order(), [0, 1, 2, 3, 4]);
+        assert!(!oc.reset_to_default(), "nothing left to reset");
+
+        // /Unchanged applied straight from the default keeps
+        // Notes ON instead.
+        let mut oc = model(&objects, catalog);
+        assert!(oc.select_configuration(2));
+        assert_eq!(eff(&oc), [false, true, true, true, true]);
     }
 }
