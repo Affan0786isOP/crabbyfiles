@@ -240,6 +240,7 @@ struct App {
     hover: Point,
     status: String,
     dialog: Option<Dialog>,
+    locale: bundle::Locale,
 }
 
 impl App {
@@ -255,6 +256,7 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             status: String::new(),
             dialog: None,
+            locale: bundle::Locale::En,
         };
         app.refresh();
         app
@@ -305,6 +307,22 @@ impl App {
         } else if next >= self.scroll + page {
             self.scroll = next + 1 - page;
         }
+    }
+    fn save_prefs(&self) {
+        if self.demo {
+            return;
+        }
+        let theme = match self.theme.kind {
+            ThemeKind::Light => "light",
+            ThemeKind::Dark => "dark",
+            ThemeKind::Glass => "glass",
+        };
+        let _ = bundle::Prefs {
+            theme: theme.into(),
+            profile: self.profile_filter,
+            locale: self.locale,
+        }
+        .save();
     }
     fn request_delete(&mut self) {
         let Some(rule) = self.selected_rule().cloned() else {
@@ -592,7 +610,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         )
     };
     let sub = if app.demo {
-        format!("Demo data — not this machine{issue_note}")
+        format!(
+            "{} — {}{issue_note}",
+            bundle::t(app.locale, "demo"),
+            bundle::announcement(&app.snap, app.locale)
+        )
     } else {
         format!(
             "{} · {}{}",
@@ -747,9 +769,9 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.rounded_rect(seg, 9.0, t.control);
     p.border(seg, 9.0, 1.0, t.border);
     for (i, (label, prof)) in [
-        ("All", Profile::All),
-        ("Home", Profile::Home),
-        ("Public", Profile::Public),
+        (bundle::t(app.locale, "all"), Profile::All),
+        (bundle::t(app.locale, "home"), Profile::Home),
+        (bundle::t(app.locale, "public"), Profile::Public),
     ]
     .iter()
     .enumerate()
@@ -1127,13 +1149,20 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text
         },
     );
-    button(app, text, p, l.new_btn, "+  New rule", 1);
+    button(
+        app,
+        text,
+        p,
+        l.new_btn,
+        &format!("+  {}", bundle::t(app.locale, "new_rule")),
+        1,
+    );
     button(
         app,
         text,
         p,
         l.delete_btn,
-        "Delete rule",
+        bundle::t(app.locale, "delete_rule"),
         if app.selected.is_some() { 2 } else { 3 },
     );
 }
@@ -1540,6 +1569,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
                 ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
+            app.save_prefs();
             return;
         }
     }
@@ -1555,6 +1585,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         if l.profile_btns[i].contains(pt) {
             app.profile_filter = *prof;
             app.scroll = 0;
+            app.save_prefs();
             return;
         }
     }
@@ -1651,8 +1682,40 @@ fn main() {
             detect_snapshot()
         };
         print_once(&snap, args.json);
+        if let Some(path) = &args.log {
+            match bundle::read_text_bounded(std::path::Path::new(path), 16 * 1024 * 1024) {
+                Ok(text) => {
+                    let ev = bundle::parse_log(&text);
+                    println!("log {}: {}", path, bundle::log_summary(&ev));
+                    for e in ev.iter().take(20) {
+                        println!(
+                            "  {} {} {} -> {} dpt={:?}",
+                            e.action,
+                            e.direction,
+                            e.src.as_deref().unwrap_or("?"),
+                            e.dst.as_deref().unwrap_or("?"),
+                            e.dpt
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-firewall: cannot read log {path}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         return;
     }
+    if args.log.is_some() {
+        eprintln!("crabby-firewall: --log only works with --once");
+        std::process::exit(2);
+    }
+    // Demo/render runs are hermetic: real prefs never leak into them.
+    let prefs = if demo {
+        bundle::Prefs::default()
+    } else {
+        bundle::Prefs::load()
+    };
     let choice = args
         .theme
         .or_else(|| {
@@ -1660,8 +1723,35 @@ fn main() {
                 .ok()
                 .and_then(|v| parse_theme(&v))
         })
+        .or_else(|| {
+            if demo {
+                None
+            } else {
+                parse_theme(&prefs.theme)
+            }
+        })
         .unwrap_or(ThemeChoice::Glass);
     let mut app = App::new(theme_from(choice), demo);
+    app.locale = args.locale.unwrap_or_else(|| {
+        if std::env::var("CRABBY_FW_LOCALE").is_ok() {
+            bundle::Locale::from_env()
+        } else if demo {
+            bundle::Locale::En
+        } else {
+            prefs.locale
+        }
+    });
+    if !demo {
+        app.profile_filter = prefs.profile;
+    }
+    if std::env::var("CRABBY_FW_STATE").as_deref() == Ok("unavailable") {
+        app.snap = Snapshot::default();
+        app.snap.status.detail =
+            "No firewall backend could be read on this machine (demo of the unavailable state)."
+                .into();
+        app.snap.warnings = vec![app.snap.status.detail.clone()];
+        app.selected = None;
+    }
     // Optional dialog preview for screenshots: CRABBY_FW_DIALOG=new|delete
     match std::env::var("CRABBY_FW_DIALOG").as_deref() {
         Ok("new") => {

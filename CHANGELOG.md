@@ -109,6 +109,17 @@ version (currently 0.2.0, pre-release; packaging prep on
   not edited), real CalDAV/Google/Apple/Outlook interop and
   real Windows/Mac proof still owed (see
   docs/TESTING_BACKLOG.md).
+### Firewall whole-vertical bundle (2026-12-17)
+- **Firewall**: partial en/fr/de/es chrome i18n (`--locale`), theme/profile/
+  locale prefs persistence, audit-log text persistence, SHA-256
+  confirmation token bound to exact argv, honest per-backend rule
+  enable/disable plans (Defender/macOS app rules; Linux refuses),
+  read-only ufw/kernel log parser (`--once --log`), a11y semantic
+  tree/announcements, agent `health`/`analyze`/`export_rules`/
+  `set_rule_enabled` verbs, unavailable/new-rule/delete/locale
+  screenshot states. No fake enforcement: mutations remain sealed,
+  confirmation-gated plans; real Windows/Mac proof still owed.
+
 ### Device Manager whole vertical bundle (2026-12-17)
 - Bluetooth adapter enumeration and driver module-version
   properties; problems-only filter (Ctrl+P, `--problems`);

@@ -100,7 +100,10 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
         ("devmgr", "perform")
             | ("diskmgr", "execute")
             | ("services", "request_action")
-            | ("firewall", "create_rule" | "delete_rule" | "set_enabled")
+            | (
+                "firewall",
+                "create_rule" | "delete_rule" | "set_enabled" | "set_rule_enabled"
+            )
             | ("shell", "launch_app")
             | ("launcher", "launch")
             | ("wm", "close")
@@ -3570,6 +3573,11 @@ impl SemanticApp for FirewallApp {
                     ),
                     "delete_rule" => (true, schema(&[("id", "string", true)])),
                     "set_enabled" => (true, schema(&[("enabled", "boolean", true)])),
+                    "health" | "analyze" | "export_rules" => (false, schema(&[])),
+                    "set_rule_enabled" => (
+                        true,
+                        schema(&[("id", "string", true), ("enabled", "boolean", true)]),
+                    ),
                     _ => (true, schema(&[])),
                 };
                 let description = if mutates {
@@ -3694,6 +3702,33 @@ impl SemanticApp for FirewallApp {
                     .session
                     .request_set_enabled(
                         &self.snapshot,
+                        opt_bool(args, "enabled", false),
+                        confirmed,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    planned_json(&plan),
+                    "plan only; nothing executed, nothing to undo",
+                )
+            }
+            "health" => {
+                let text = self.session.health(&self.snapshot).map_err(err)?;
+                read(Json::parse(&text).map_err(|e| BusError::Failed { reason: e })?)
+            }
+            "analyze" => {
+                let warnings = self.session.analyze(&self.snapshot).map_err(err)?;
+                read(Json::obj(vec![("warnings", strings(&warnings))]))
+            }
+            "export_rules" => {
+                let text = self.session.export_rules(&self.snapshot).map_err(err)?;
+                read(Json::parse(&text).map_err(|e| BusError::Failed { reason: e })?)
+            }
+            "set_rule_enabled" => {
+                let plan = self
+                    .session
+                    .request_set_rule_enabled(
+                        &self.snapshot,
+                        arg_str(args, "id")?,
                         opt_bool(args, "enabled", false),
                         confirmed,
                     )
