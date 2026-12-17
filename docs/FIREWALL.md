@@ -4,11 +4,8 @@ Standalone firewall status + rules manager on the Crabby UI engine
 (own platform/render/text/theme crates, pure Rust, no new external
 dependencies, vector icons, no emojis). Crate: `crates/crabby-firewall`.
 
-> Status: P0/P1 slice. The crate is a **standalone workspace root**
-> (its own `[workspace]` table) so parallel suite work does not fight
-> over the root `Cargo.toml`/`Cargo.lock`. Integration is one line:
-> add `"crates/crabby-firewall"` to the root workspace members and
-> delete the `[workspace]` table in `crates/crabby-firewall/Cargo.toml`.
+> Status: whole-vertical bundle complete (2026-12-17). The crate is a
+> root-workspace member (`crates/crabby-firewall` in root `Cargo.toml`).
 
 ## Run
 
@@ -17,6 +14,8 @@ cargo run --manifest-path crates/crabby-firewall/Cargo.toml            # GUI (Gl
 cargo run --manifest-path crates/crabby-firewall/Cargo.toml -- --theme light
 cargo run --manifest-path crates/crabby-firewall/Cargo.toml -- --once [--json]
 cargo run --manifest-path crates/crabby-firewall/Cargo.toml -- --demo --render out.png
+cargo run --manifest-path crates/crabby-firewall/Cargo.toml -- --once --log /var/log/ufw.log  # read-only log summary
+cargo run --manifest-path crates/crabby-firewall/Cargo.toml -- --locale fr   # en/fr/de/es chrome
 cargo test --manifest-path crates/crabby-firewall/Cargo.toml
 ```
 
@@ -120,6 +119,41 @@ In `src/lib.rs` (`AgentSession`). An agent never touches argv:
 - **JSON**: `snapshot_to_json` / `rule_to_json` for host integration;
   `--once --json` prints the same shape.
 
+
+## Bundle completion (2026-12-17)
+
+- **i18n** en/fr/de/es for chrome/status/profile/action labels
+  (`--locale`, `CRABBY_FW_LOCALE`, or prefs); backend raw lines and
+  rule names stay untranslated. Deeper dialog/form strings remain
+  English — recorded in `docs/TESTING_BACKLOG.md`.
+- **Persistence**: theme/profile/locale prefs at
+  `$XDG_CONFIG_HOME/crabby-firewall/prefs.txt` (or `CRABBY_FW_PREFS`),
+  atomic tmp+rename, garbage-tolerant; demo mode never writes prefs.
+  Audit entries serialize to/from tab-escaped text
+  (`bundle::save_audit`/`load_audit`) so a host can persist the
+  hash-chained log; tail truncation still needs an anchored head.
+- **Confirmation token**: `confirmation_token(plan)` is a SHA-256 over
+  the exact argv; `execute_plan_with_token` refuses a token minted
+  for any other command, closing the caller-asserted-bool caveat for
+  hosts that use it (the bool path remains for the GUI dialog).
+- **Rule enable/disable**: planned only where a real in-place toggle
+  exists (Defender `netsh ... set rule new enable=`, macOS
+  `socketfilterfw --blockapp/--unblockapp` for app rules);
+  ufw/nftables/iptables refuse honestly (no delete+recreate identity
+  loss). Local reordering/analysis stays analysis-only.
+- **Log viewer (read-only)**: `bundle::parse_log` parses ufw/kernel
+  `[UFW BLOCK] SRC=.. DST=.. PROTO=.. DPT=..` lines from text/a named
+  file (`--once --log path`); junk lines are skipped, nothing is
+  tailed or invented.
+- **A11y semantics**: `bundle::a11y_tree`/`announcement` expose
+  roles, non-colour-only row labels (action/direction/target/profile),
+  selected/disabled state and unavailable alerts for a screen-reader
+  bridge; real Orca/UIA/VoiceOver proof is still owed.
+- **Agent verbs**: added read-only `firewall.health`,
+  `firewall.analyze` (exposure warnings), `firewall.export_rules`,
+  and confirmation+permission-gated `firewall.set_rule_enabled`.
+  No enforcement claim: mutations still only return a sealed plan.
+
 ## Tests
 
 Parser tests (ufw/nftables/iptables/pf/netsh fixtures), model
@@ -136,6 +170,7 @@ and a probe-honesty test for the current machine.
   if that table/chain does not exist the backend error is surfaced —
   creating the base table is a deliberate, separate confirmed action
   still to design.
-- Rule enable/disable in place (ufw has no toggle; Defender does),
-  rule reordering, and log viewer are future slices.
-- Join the root workspace (see top) once parallel suite work lands.
+- Backend rule reordering apply (analysis/local reorder exists;
+  applying order to ufw/nft/iptables is a separate confirmed design).
+- Full dialog/form i18n, live log tailing, typed-phrase step for
+  destructive agent actions, anchored audit head hash.
