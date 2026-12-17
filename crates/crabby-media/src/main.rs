@@ -35,7 +35,9 @@
 //! under the view title play / queue-next / add to playlist /
 //! create playlists; the list scrolls (wheel, PageUp/PageDown);
 //! search is click-to-focus (Ctrl+F), Space toggles playback only
-//! when search is not focused, M mutes, and the CC pill cycles
+//! when search is not focused, M mutes, N/P skip tracks,
+//! S toggles shuffle, R cycles repeat, +/- adjust volume,
+//! Up/Down move the selection, Enter plays it, and the CC pill cycles
 //! subtitle tracks. `--help` lists usage; unknown options are an
 //! error instead of being scanned as folders.
 //!
@@ -54,7 +56,7 @@
 //!   1280x800 logical window (issue #11 display-scale QA). Layout
 //!   geometry grows sub-linearly (sqrt of scale) while text grows
 //!   linearly, so labels keep fitting at 125%/150%.
-//!   CRABBY_MEDIA_RENDER_STATE=search-no-matches|queue-shuffle|recent
+//!   CRABBY_MEDIA_RENDER_STATE=search-no-matches|queue-shuffle|recent|keyboard
 //!     (screenshot states; unknown names are inert)
 
 use std::cell::RefCell;
@@ -3262,6 +3264,118 @@ Left/Right seek 10s, M mute, CC pill cycles subtitles. Real
 folders restore the last session paused - never autoplay.
 ";
 
+/// One keyboard action (extracted from the event loop so
+/// render states and tests drive the real handler).
+/// `primary` is the Ctrl/Cmd modifier. Transport keys are
+/// inert while search is focused, so typing a query never
+/// skips tracks or changes volume.
+fn handle_key(app: &mut App, key: Key, primary: bool) {
+    match key {
+        Key::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
+            app.search_focus = true;
+        }
+        Key::Escape => {
+            app.query.clear();
+            app.search_focus = false;
+            app.scroll = 0;
+        }
+        Key::Backspace if app.search_focus => {
+            app.query.pop();
+            app.scroll = 0;
+        }
+        Key::Space if !app.search_focus => {
+            app.player.toggle(&app.library, &mut app.recent, now_secs());
+            app.mark_state_dirty();
+        }
+        Key::Char(c) if !app.search_focus && c.eq_ignore_ascii_case(&'m') => {
+            app.player.toggle_mute();
+            app.status = if app.player.muted {
+                "Muted".into()
+            } else {
+                "Sound on".into()
+            };
+            app.mark_state_dirty();
+        }
+        Key::Char(c) if !app.search_focus && c.eq_ignore_ascii_case(&'n') => {
+            app.player.next(&app.library, &mut app.recent, now_secs());
+            app.selected = app.player.current_id();
+            app.mark_state_dirty();
+        }
+        Key::Char(c) if !app.search_focus && c.eq_ignore_ascii_case(&'p') => {
+            app.player
+                .previous(&app.library, &mut app.recent, now_secs());
+            app.selected = app.player.current_id();
+            app.mark_state_dirty();
+        }
+        Key::Char(c) if !app.search_focus && c.eq_ignore_ascii_case(&'s') => {
+            let on = !app.player.shuffle;
+            app.player.set_shuffle(on);
+            app.status = if on {
+                "Shuffle on".into()
+            } else {
+                "Shuffle off".into()
+            };
+            app.mark_state_dirty();
+        }
+        Key::Char(c) if !app.search_focus && c.eq_ignore_ascii_case(&'r') => {
+            app.player.repeat = app.player.repeat.cycle();
+            app.status = app.player.repeat.label().into();
+            app.mark_state_dirty();
+        }
+        Key::Char(c) if !app.search_focus && (c == '+' || c == '=') => {
+            let v = (app.player.volume + 0.05).clamp(0.0, 1.0);
+            app.player.set_volume(v);
+            app.status = format!("Volume {}%", (v * 100.0).round() as i32);
+            app.mark_state_dirty();
+        }
+        Key::Char(c) if !app.search_focus && (c == '-' || c == '_') => {
+            let v = (app.player.volume - 0.05).clamp(0.0, 1.0);
+            app.player.set_volume(v);
+            app.status = format!("Volume {}%", (v * 100.0).round() as i32);
+            app.mark_state_dirty();
+        }
+        Key::Left if !app.search_focus => {
+            app.player.seek_by(&app.library, -10.0);
+            app.mark_state_dirty();
+        }
+        Key::Right if !app.search_focus => {
+            app.player.seek_by(&app.library, 10.0);
+            app.mark_state_dirty();
+        }
+        Key::PageDown => {
+            let len = app.visible().len();
+            app.scroll = (app.scroll + 10).min(len.saturating_sub(1));
+        }
+        Key::PageUp => app.scroll = app.scroll.saturating_sub(10),
+        Key::Enter if !app.search_focus => {
+            if let Some(id) = app.selected {
+                app.play_track(id);
+            }
+        }
+        Key::Down | Key::Up if !app.search_focus => {
+            let visible = app.visible();
+            if !visible.is_empty() {
+                let pos = app
+                    .selected
+                    .and_then(|id| visible.iter().position(|t| t.id == id))
+                    .unwrap_or(0);
+                let next = if key == Key::Down {
+                    (pos + 1).min(visible.len() - 1)
+                } else {
+                    pos.saturating_sub(1)
+                };
+                app.selected = Some(visible[next].id);
+                if next < app.scroll {
+                    app.scroll = next;
+                } else if next >= app.scroll + 8 {
+                    app.scroll = next - 7;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Screenshot render states (`CRABBY_MEDIA_RENDER_STATE`), the
 /// same tested pattern as Clock/Archive/Backup: drive real
 /// model state for Light/Dark/Glass gallery trios. Unknown
@@ -3312,6 +3426,23 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
             app.scroll = 0;
             app.selected = app.player.current_id();
             app.status = "Recently played.".into();
+            true
+        }
+        // Keyboard transport: selection moved with Down,
+        // volume lowered with '-', shuffle toggled with S,
+        // all through the real key handler.
+        Some("keyboard") => {
+            app.view = View::Songs;
+            app.query.clear();
+            app.search_focus = false;
+            app.scroll = 0;
+            app.selected = app.visible().first().map(|t| t.id);
+            handle_key(app, Key::Down, false);
+            handle_key(app, Key::Down, false);
+            handle_key(app, Key::Char('-'), false);
+            handle_key(app, Key::Char('-'), false);
+            handle_key(app, Key::Char('s'), false);
+            app.status = "Keyboard: Down selects, - volume, S shuffle.".into();
             true
         }
         _ => false,
@@ -3507,72 +3638,7 @@ fn main() {
                 key,
                 pressed: true,
                 modifiers,
-            }) => match key {
-                Key::Char(c) if modifiers.primary() && c.eq_ignore_ascii_case(&'f') => {
-                    app.search_focus = true;
-                }
-                Key::Escape => {
-                    app.query.clear();
-                    app.search_focus = false;
-                    app.scroll = 0;
-                }
-                Key::Backspace if app.search_focus => {
-                    app.query.pop();
-                    app.scroll = 0;
-                }
-                Key::Space if !app.search_focus => {
-                    app.player.toggle(&app.library, &mut app.recent, now_secs());
-                    app.mark_state_dirty();
-                }
-                Key::Char(c) if !app.search_focus && c.eq_ignore_ascii_case(&'m') => {
-                    app.player.toggle_mute();
-                    app.status = if app.player.muted {
-                        "Muted".into()
-                    } else {
-                        "Sound on".into()
-                    };
-                    app.mark_state_dirty();
-                }
-                Key::Left if !app.search_focus => {
-                    app.player.seek_by(&app.library, -10.0);
-                    app.mark_state_dirty();
-                }
-                Key::Right if !app.search_focus => {
-                    app.player.seek_by(&app.library, 10.0);
-                    app.mark_state_dirty();
-                }
-                Key::PageDown => {
-                    let len = app.visible().len();
-                    app.scroll = (app.scroll + 10).min(len.saturating_sub(1));
-                }
-                Key::PageUp => app.scroll = app.scroll.saturating_sub(10),
-                Key::Enter => {
-                    if let Some(id) = app.selected {
-                        app.play_track(id);
-                    }
-                }
-                Key::Down | Key::Up => {
-                    let visible = app.visible();
-                    if !visible.is_empty() {
-                        let pos = app
-                            .selected
-                            .and_then(|id| visible.iter().position(|t| t.id == id))
-                            .unwrap_or(0);
-                        let next = if key == Key::Down {
-                            (pos + 1).min(visible.len() - 1)
-                        } else {
-                            pos.saturating_sub(1)
-                        };
-                        app.selected = Some(visible[next].id);
-                        if next < app.scroll {
-                            app.scroll = next;
-                        } else if next >= app.scroll + 8 {
-                            app.scroll = next - 7;
-                        }
-                    }
-                }
-                _ => {}
-            },
+            }) => handle_key(&mut app, key, modifiers.primary()),
             _ => {}
         }
         let scale = window.scale_factor();
@@ -3642,5 +3708,41 @@ mod tests {
         assert!(app.recent.ids().len() >= 4);
         assert_eq!(app.visible().len(), app.recent.ids().len());
         assert_eq!(app.selected, app.player.current_id());
+
+        // Keyboard state drives the real key handler.
+        let mut app = demo_app();
+        let volume = app.player.volume;
+        assert!(apply_render_state(&mut app, Some("keyboard")));
+        assert!(app.player.shuffle);
+        assert!((app.player.volume - (volume - 0.10)).abs() < 1e-6);
+        let visible = app.visible();
+        assert_eq!(app.selected, Some(visible[2].id));
+    }
+
+    #[test]
+    fn transport_keys_are_inert_while_search_focused() {
+        let mut app = demo_app();
+        app.search_focus = true;
+        let (volume, shuffle, repeat) = (app.player.volume, app.player.shuffle, app.player.repeat);
+        for key in [
+            Key::Char('n'),
+            Key::Char('p'),
+            Key::Char('s'),
+            Key::Char('r'),
+            Key::Char('+'),
+            Key::Char('-'),
+            Key::Down,
+        ] {
+            handle_key(&mut app, key, false);
+        }
+        assert_eq!(app.player.volume, volume);
+        assert_eq!(app.player.shuffle, shuffle);
+        assert_eq!(app.player.repeat, repeat);
+        // Unfocused, R cycles repeat and + raises volume.
+        app.search_focus = false;
+        handle_key(&mut app, Key::Char('r'), false);
+        assert_ne!(app.player.repeat, repeat);
+        handle_key(&mut app, Key::Char('+'), false);
+        assert!(app.player.volume > volume);
     }
 }

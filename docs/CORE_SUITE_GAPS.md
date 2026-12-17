@@ -21,6 +21,18 @@ nothing here claims real-Windows/Mac proof.
   docs/TESTING_BACKLOG.md): production signing key + remote
   catalog server, real Windows/Mac install proof, real screen
   reader pass, suite-app i18n framework + native speakers.
+## Closed 2026-12-17 (Mail whole-app run, chief)
+
+- Mail: multi-account switching with persisted active
+  account; .eml/mbox import+export; List-Unsubscribe and
+  calendar-invite RSVP surfaces; per-message CONDSTORE
+  modseq with conditional flag push + conflict reporting;
+  IDLE auth-expiry refresh; SuiteA11y wiring; en/es/fr/de
+  chrome catalog; agent accounts/export/import/unsubscribe/
+  RSVP verbs. Gallery 1675 to 1681 (accounts + invite
+  trios; inbox/smart recaptured). Still open: real
+  IMAP/SMTP/OAuth interop, PGP/Sieve, real screen-reader
+  and native-speaker proof (mock/local fixtures only).
 
 ## Closed 2026-12-17 (chief batch A + round 16 landing)
 

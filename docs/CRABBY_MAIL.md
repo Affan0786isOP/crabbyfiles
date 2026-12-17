@@ -50,7 +50,10 @@ tokens live in the OS keychain; access tokens stay in memory.
 - **IDLE push**: one persistent connection per account (one
   login, DONE + re-IDLE rounds) triggers resync on new mail,
   with exponential-backoff reconnect and a labeled 5-minute
-  polling fallback when the server has no IDLE.
+  polling fallback when the server has no IDLE. An auth
+  failure mid-watch (expired OAuth token) triggers a sync
+  cycle, which refreshes the token and respawns the watcher
+  with the new credential instead of backing off forever.
 - **APPEND wiring**: sent mail is filed to the server Sent
   folder through a persisted pending-append queue — failures
   back off and retry on later cycles, retries first search by
@@ -86,11 +89,7 @@ tokens live in the OS keychain; access tokens stay in memory.
   Manager / macOS Keychain round trips still need real-desktop
   verification. A locked keyring that needs an interactive
   unlock prompt surfaces as an honest error, not a prompt.
-- The IDLE watcher reuses the access token it started with; if
-  it expires mid-watch, reconnects fail with backoff until the
-  next sync cycle refreshes and respawns the watcher.
-- One configured account is shown; account switching is future
-  work. APPEND uses RFC 7888 LITERAL+ / LITERAL- (4096-octet
+- APPEND uses RFC 7888 LITERAL+ / LITERAL- (4096-octet
   cap) non-synchronizing literals when advertised and
   synchronizes otherwise. No Sieve (rules run locally), no
   PGP/S/MIME.
@@ -99,11 +98,57 @@ tokens live in the OS keychain; access tokens stay in memory.
   pending server changes and pushed on sync before importing
   (batched `UID STORE +|-FLAGS` deltas; `+FLAGS (\Deleted)` +
   `UID EXPUNGE`, refused without UIDPLUS with an import guard
-  against resurrection). The flag push is unconditional (no
-  per-message modseq is persisted), so `UNCHANGEDSINCE`
-  conditional STORE still has no production caller and a
-  same-flag edit by another client is last-writer-wins.
+  against resurrection). Per-message CONDSTORE modseqs are
+  persisted (FETCH/QRESYNC/CHANGEDSINCE records, cleared on
+  `[NOMODSEQ]`) and the flag push is conditional
+  (`UNCHANGEDSINCE m`) when a modseq is known: a message
+  another client touched first reports a conflict, adopts
+  the server state, and keeps the local delta pending for
+  the next cycle instead of silently overwriting. Without a
+  modseq the push stays unconditional (last-writer-wins).
 - TLS is the foundation TLS 1.3-only client; servers requiring
   TLS 1.2 fail the handshake. All protocol tests run against
   in-process loopback mock servers; no real-server interop has
   been verified yet.
+
+## Whole-app completion (2026-12-17)
+
+- **Multi-account**: account switcher panel (add / edit /
+  switch); each account keeps its own folders, queue, pending
+  changes and credential (keychain load on switch, previous
+  credential dropped, IDLE watcher stopped). The active
+  account persists in the store (`active_account_id`, absent
+  in older stores) and opens on launch.
+- **Import/export** (`src/interop.rs`): `.eml` export of the
+  selected message and mbox export of the folder to
+  ~/Downloads; `.eml`/mbox import from a local path in the
+  smart panel (mboxrd `>From ` unescaping, `X-Status` flags,
+  Message-ID dedupe, size/count caps, honest report).
+  Export serializes the stored message, not the wire
+  original; metadata-only attachments export as a labelled
+  placeholder part, never invented bytes.
+- **List-Unsubscribe** (RFC 2369/8058): header persisted on
+  sync/import; mailto opens a prefilled draft, https links
+  are shown and never fetched automatically (one-click POST
+  included - no tracking behaviour). http targets are not
+  offered.
+- **Calendar invites**: `text/calendar` parts keep their
+  bytes; the reading pane shows an invite card (summary,
+  start, organizer, location) with Accept/Tentative/Decline
+  opening an RSVP compose draft carrying a `METHOD:REPLY`
+  calendar part. Nothing is sent by opening the draft.
+- **Accessibility**: shared SuiteA11y wiring - every
+  clickable control registered with name/role/state in Tab
+  order (modals included), focus ring, Enter activation via
+  the same click path, status announcements, semantics tree
+  publishes clean in tests. No real screen-reader proof yet.
+- **i18n** (`src/i18n.rs`): window chrome catalog in
+  English/Spanish/French/German from `CRABBY_LOCALE` /
+  `LC_ALL` / `LANG`. Sync status/error detail stays English
+  for now - labelled, not machine-mangled.
+- **Agent facade**: `list_accounts` / `set_active_account`,
+  `export_message_eml` / `export_folder_mbox` (body grant,
+  audited), `import_mail` (control + confirmation),
+  `unsubscribe_actions`, `calendar_invite`,
+  `create_rsvp_draft` (draft only). Still no credentials,
+  transport, permanent delete, or sync verbs in the facade.
