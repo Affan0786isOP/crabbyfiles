@@ -54,7 +54,7 @@ use crabby_calculator::{encode_png_argb, Calculator, Key, Lang};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::ThemeKind;
+use ui::{LiveRegion, ThemeKind};
 
 const TABS: [&str; 6] = [
     "Standard",
@@ -180,6 +180,7 @@ struct App {
     /// Typing or clicking clears it, restoring Enter=evaluate.
     kb_focus: bool,
     status: String,
+    last_announced: String,
     demo: bool,
     store_path: Option<PathBuf>,
     pending_copy: Option<String>,
@@ -248,6 +249,7 @@ impl App {
                 lang.tr("status.ready").into()
             },
             demo,
+            last_announced: String::new(),
             pending_copy: None,
             want_paste: false,
             unit_cat: 0,
@@ -1312,6 +1314,20 @@ impl App {
 
 // ---------- drawing ----------
 
+/// Politeness for a status line: failures interrupt, results
+/// and confirmations queue politely.
+fn announcement_for(status: &str) -> LiveRegion {
+    let lower = status.to_ascii_lowercase();
+    if ["error", "refused", "could not", "invalid", "undefined", "division by zero"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        LiveRegion::Assertive
+    } else {
+        LiveRegion::Polite
+    }
+}
+
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     // Accessibility settings (high contrast, reduced
     // transparency) resolve through the shared surface.
@@ -1437,6 +1453,20 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             .role(ui::Role::StatusBar)
             .disabled(true),
     );
+    // Live region: every status change is announced once
+    // (assertive for errors/refusals, polite otherwise), so a
+    // screen-reader user hears results and failures without
+    // hunting for the status bar. The shared publish path
+    // drains announcements to AT (cross-lane note in PR).
+    if app.status != app.last_announced {
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        app.a11y
+            .announce(app.status.clone(), announcement_for(&app.status), at_ms);
+        app.last_announced = app.status.clone();
+    }
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, then paint the focus ring on top.
     app.a11y.sync_hits(&app.hits);
@@ -4443,5 +4473,26 @@ mod hardening_tests {
         app.unit_value = "5".into();
         app.type_text("-");
         assert_eq!(app.unit_value, "-5");
+    }
+    #[test]
+    fn status_announcements_politeness_and_once() {
+        assert_eq!(announcement_for("= 42"), LiveRegion::Polite);
+        assert_eq!(
+            announcement_for("Error: division by zero"),
+            LiveRegion::Assertive
+        );
+        assert_eq!(
+            announcement_for("Paste refused: too long."),
+            LiveRegion::Assertive
+        );
+        // Draw announces a changed status exactly once.
+        let mut app = app();
+        app.status = "= 42".into();
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        assert_eq!(app.last_announced, "= 42");
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        assert_eq!(app.last_announced, "= 42");
     }
 }
