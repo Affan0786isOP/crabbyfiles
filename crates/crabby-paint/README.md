@@ -71,7 +71,8 @@ tool shortcuts.
 
 - Text objects are editable (content/position/family/
   size/bold/colour retained per layer, persisted in
-  `.crabbypaint` v2 with their glyph raster so projects
+  `.crabbypaint` (v3; v1/v2 files still open) with their
+  glyph raster so projects
   display identically without the font; re-editing on a
   machine without the family falls back and says so).
   Bold is synthetic, IME composition sits at the entry
@@ -124,9 +125,17 @@ tool shortcuts.
   no skew yet, and no angle entry field or
   drag-to-rotate handle.
 - PNG/BMP export flattens layers (text included); use
-  Save Project (`.crabbypaint`, uncompressed v2 with
-  checksum; v1 files still open) to keep layers/masks/
-  blend/editable text across save/reopen.
+  Save Project (`.crabbypaint`, uncompressed v3 with
+  checksum; v1/v2 files still open) to keep layers/masks/
+  blend/editable text/adjustment layers across
+  save/reopen. Save is checked and atomic (synced temp
+  file + rename): a document the format cannot store —
+  e.g. over 512 text objects on one layer — is refused
+  with the reason instead of writing a project that would
+  not reopen, and a failed save leaves the previous file
+  untouched. A project from a newer format version is
+  reported as such. Long layer names/families truncate at
+  256 bytes on a character boundary.
 - PNG export uses the shared crabby-suite-ui encoder
   (per-row filters + fixed-Huffman DEFLATE, pure Rust). BMP export is 32-bit
   uncompressed.
@@ -151,7 +160,10 @@ tool shortcuts.
 - `paint_ops` — brush dynamics (pressure/velocity/taper/
   spacing/stabilizer) and multi-stop gradient fills.
 - `project` — layered `.crabbypaint` format (defensive decode:
-  caps, bounds checks, checksum; corrupt files are rejected).
+  caps, bounds checks, checksum, strict field values; corrupt
+  or newer-version files are rejected with the reason;
+  checked, atomic save that cannot write an unopenable
+  project or truncate the previous one).
 - `agent` — semantic facade: info/pick reads, export/clear/
   filter control behind permissions + confirmation, audit.
 - `png` — dependency-free PNG writer (screenshot QA + export).
