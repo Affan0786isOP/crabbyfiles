@@ -110,6 +110,12 @@ app, the testing still owed before the app can be called done.
 ### Office (chief)
 
 - [ ] Standard end gate for the completed app
+- [ ] Whole-app run (2026-12-17) owed: real screen-reader pass
+      over the new SuiteA11y semantics/focus/AT commands;
+      presenter view on real hardware/second display;
+      .crabworkbook reopen after real multi-tab import;
+      agent facade host integration (capability grant UX);
+      es/de/fr chrome review by native speakers
 - [ ] DOCX/XLSX/ODT/ODP round-trip against LibreOffice and
       Microsoft-produced files (open Crabby-written files in
       LibreOffice; open theirs in Crabby)
@@ -130,7 +136,7 @@ app, the testing still owed before the app can be called done.
       --manifest-url/--manifest-file mutual-exclusion refusal;
       39 Light/Dark/Glass screenshots under
       screenshots/apps/store/ visually inspected, gallery
-      refs == disk at 1699 after merging current main; CI result recorded on the PR)
+      refs == disk at 1705 after merging current main; CI result recorded on the PR)
 - [ ] Production signing key + remote catalog server (hard wall:
       no production key/server yet — staged rollout, signed
       security floor, version revocation/yank are model-tested)
