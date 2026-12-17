@@ -903,6 +903,32 @@ nothing here claims real-Windows/Mac proof.
   palette honoured. Not verified with a real screen reader.
   Light/Dark/Glass `apps/notes/notes-a11y-focus-*.png`.
 
+## Closed 2026-12-17 (Calculator a11y, issue #9)
+
+- Calculator: keyboard + AT-SPI accessibility wiring on the
+  Clock/Notes pattern (SuiteA11y): semantic hit registry in
+  Tab order on all six tabs (theme radios, tab strip,
+  expression display as text field with result/angle/memory,
+  Copy, memory row, keypads with spoken names, unit
+  category/from/to radios, programmer base/word radios, ops,
+  digit pad and bit toggles, graph field/presets/legend,
+  date/loan steppers, dataset field, history list, status
+  bar), Tab/Shift+Tab traversal with visible ring, spatial
+  keypad arrows and roving-group arrows with selection
+  following focus, Space activation, Alt+C/Alt+E mnemonics,
+  AT Action/Focus/EditableText/Selection commands through the
+  same activate path as pointer clicks, tree published to the
+  AT-SPI bridge on Unix, high-contrast palette honoured.
+  Digits/operators/Enter/Escape/Backspace keep their
+  calculator-native meanings wherever focus is. Disabled
+  memory keys and invalid programmer digits are registered
+  and refused; programmer hex digit C no longer shares the
+  Clear id. Not verified with a real screen reader; no caret
+  interface, graph/statistics results are summary labels.
+  Light/Dark/Glass
+  `apps/calculator/calculator-a11y-focus-*.png` (Calculator
+  15 to 18, gallery 1090 to 1093 on this branch).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
@@ -951,7 +977,7 @@ nothing here claims real-Windows/Mac proof.
    fixed Notes markdown spacing/card/button clipping at
    scale), Clock 27, Clipboard 24, Terminal 27, Task
    Manager 21, Paint 21, Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y; gallery 1090 PNGs, index
+   Clock a11y + Notes scales/a11y; gallery 1093 PNGs on the Calculator-a11y branch (1090 on main), index
    counts verified against disk, all PNGs referenced in
    the index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to media-aac-synth.
