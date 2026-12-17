@@ -55,15 +55,32 @@
 //! (RFC 6152: `BODY=8BITMIME` when the raw message carries
 //! non-ASCII bytes, which `build_raw`'s 8bit body can).
 //! Enhanced status codes (RFC 3463) on the final reply are
-//! surfaced on the receipt. All of it is mock-server tested.
+//! surfaced on the receipt. DSN (RFC 3461: `NOTIFY=`/`ORCPT=`
+//! on `RCPT TO`, `RET=`/`ENVID=` on `MAIL FROM`, ENVID/ORCPT
+//! values xtext-encoded) and SMTPUTF8 (RFC 6531: the
+//! `SMTPUTF8` MAIL parameter plus UTF-8 envelope addresses
+//! and header fields per RFC 6532) are available through
+//! [`SmtpSendOptions`] / `send_with_options`; requesting DSN
+//! parameters, or sending a UTF-8 envelope/header, to a
+//! server that did not advertise the extension is refused
+//! with [`MailError::Unsupported`] before `MAIL FROM`, never
+//! silently dropped or downgraded. All of it is mock-server
+//! tested.
 //!
 //! Honest limits: BDAT chunks are sent stop-and-wait (each
 //! chunk's 250 is read before the next chunk) rather than
 //! pipelined together, so a mid-message rejection can `RSET`
 //! cleanly; BINARYMIME is never negotiated (content is
-//! CRLF-normalized text, so `BODY=BINARYMIME` would be a lie);
-//! no SMTPUTF8 (RFC 6531) or DSN (RFC 3461) parameters are
-//! sent. QRESYNC seq-match-data is never sent (the
+//! CRLF-normalized text, so `BODY=BINARYMIME` would be a lie).
+//! DSN/SMTPUTF8 are protocol-layer only: no compose UI or
+//! outbox persistence for the options yet, quoted-string
+//! local-parts are not accepted, internationalized domain
+//! names are sent as U-labels (no IDNA/punycode conversion —
+//! the receiving server must handle them, which is exactly
+//! what SMTPUTF8 negotiation establishes), and a UTF-8
+//! message appended to Sent/Drafts over IMAP still depends on
+//! the server's `UTF8=ACCEPT` (RFC 6855), which is not
+//! negotiated. QRESYNC seq-match-data is never sent (the
 //! known-UIDs form is used; omitted when it would exceed the
 //! UID-set cap, in which case the server reports every
 //! expunge since the modseq), no SASL-IR,
@@ -83,10 +100,9 @@ use std::time::Duration;
 use foundation::tls_client::{RootStore, TlsConnectConfig, TlsStream};
 
 use crate::{
-    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, is_valid_email,
-    parse_mime_message, valid_mime_section, Address, Attachment, ComposeDraft, Flags, FolderKind,
-    MailStore, Message, ParsedMessage, ServerConfig, SyncState, TlsMode,
-    MAX_STORED_ATTACHMENT_BYTES,
+    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, parse_mime_message,
+    valid_mime_section, Address, Attachment, ComposeDraft, Flags, FolderKind, MailStore, Message,
+    ParsedMessage, ServerConfig, SyncState, TlsMode, MAX_STORED_ATTACHMENT_BYTES,
 };
 
 pub const MAX_LINE: usize = 64 * 1024;
@@ -2777,17 +2793,28 @@ fn encode_header_text(value: &str) -> String {
 
 fn format_address_header(addr: &Address) -> MailResult<String> {
     check_no_injection("address", &addr.email)?;
-    if !is_valid_email(&addr.email) {
+    if !is_valid_smtp_address(&addr.email) {
         return invalid(format!("invalid email address {:?}", addr.email));
     }
     match &addr.name {
         Some(name) if !name.trim().is_empty() => {
             check_no_injection("display name", name)?;
-            Ok(format!(
-                "{} <{}>",
-                encode_header_text(name.trim()),
-                addr.email
-            ))
+            let name = name.trim();
+            // RFC 6532: when the address itself is UTF-8 the
+            // whole header field is UTF-8, so the display name
+            // goes out raw (quoted if it carries specials)
+            // instead of as an RFC 2047 encoded-word, which
+            // RFC 6532 forbids in an internationalized field.
+            // A purely ASCII address keeps the encoded-word
+            // form, so existing messages are byte-identical.
+            let display = if addr.email.is_ascii() {
+                encode_header_text(name)
+            } else if name.chars().any(|c| "\"(),:;<>@[\\]".contains(c)) {
+                format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                name.to_string()
+            };
+            Ok(format!("{display} <{}>", addr.email))
         }
         _ => Ok(addr.email.clone()),
     }
@@ -2972,6 +2999,202 @@ pub const BDAT_CHUNK_BYTES: usize = 64 * 1024;
 /// instead of after the whole upload).
 pub const BDAT_AUTO_THRESHOLD_BYTES: usize = 256 * 1024;
 
+// ---------------------------------------------------------------- DSN / SMTPUTF8
+
+/// RFC 3461 `NOTIFY=` conditions for one recipient. `never`
+/// is exclusive: combining it with any other condition is a
+/// client error, refused before anything is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DsnNotify {
+    pub success: bool,
+    pub failure: bool,
+    pub delay: bool,
+    pub never: bool,
+}
+
+impl DsnNotify {
+    pub fn never() -> DsnNotify {
+        DsnNotify {
+            never: true,
+            ..Default::default()
+        }
+    }
+    /// The common request: tell me if it lands or bounces.
+    pub fn success_and_failure() -> DsnNotify {
+        DsnNotify {
+            success: true,
+            failure: true,
+            ..Default::default()
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        !self.success && !self.failure && !self.delay && !self.never
+    }
+    fn validate(&self) -> MailResult<()> {
+        if self.is_empty() {
+            return invalid("DSN NOTIFY requested with no conditions");
+        }
+        if self.never && (self.success || self.failure || self.delay) {
+            return invalid("DSN NOTIFY=NEVER cannot combine with SUCCESS/FAILURE/DELAY");
+        }
+        Ok(())
+    }
+    /// Wire form: `NEVER`, or the comma-joined conditions in
+    /// RFC order.
+    pub fn as_param(&self) -> String {
+        if self.never {
+            return "NEVER".into();
+        }
+        let mut parts = Vec::new();
+        if self.success {
+            parts.push("SUCCESS");
+        }
+        if self.failure {
+            parts.push("FAILURE");
+        }
+        if self.delay {
+            parts.push("DELAY");
+        }
+        parts.join(",")
+    }
+}
+
+/// RFC 3461 `RET=`: how much of the original message a DSN
+/// should return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DsnRet {
+    /// `RET=FULL` — the entire original message.
+    Full,
+    /// `RET=HDRS` — headers only.
+    Headers,
+}
+
+impl DsnRet {
+    pub fn as_param(&self) -> &'static str {
+        match self {
+            DsnRet::Full => "FULL",
+            DsnRet::Headers => "HDRS",
+        }
+    }
+}
+
+/// Per-send DSN (RFC 3461) options. The default requests
+/// nothing, which keeps plain `send` byte-identical to
+/// before. Any field set requires the server to advertise
+/// `DSN`; otherwise the send is refused with
+/// [`MailError::Unsupported`] before `MAIL FROM` — delivery
+/// notifications the caller asked for are never silently
+/// dropped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SmtpSendOptions {
+    /// `NOTIFY=` applied to every `RCPT TO`.
+    pub dsn_notify: Option<DsnNotify>,
+    /// `RET=` on `MAIL FROM`.
+    pub dsn_ret: Option<DsnRet>,
+    /// `ENVID=` envelope identifier on `MAIL FROM`
+    /// (xtext-encoded on the wire; the encoded form is
+    /// capped at the RFC's 100 characters).
+    pub dsn_envid: Option<String>,
+    /// Also send `ORCPT=` (the original recipient, xtext)
+    /// on every `RCPT TO`: `rfc822;` for ASCII recipients,
+    /// `utf-8;` (RFC 6533) for UTF-8 ones.
+    pub dsn_orcpt: bool,
+}
+
+impl SmtpSendOptions {
+    pub fn wants_dsn(&self) -> bool {
+        self.dsn_notify.is_some()
+            || self.dsn_ret.is_some()
+            || self.dsn_envid.is_some()
+            || self.dsn_orcpt
+    }
+    fn validate(&self) -> MailResult<()> {
+        if let Some(notify) = &self.dsn_notify {
+            notify.validate()?;
+        }
+        if let Some(envid) = &self.dsn_envid {
+            check_no_injection("DSN ENVID", envid)?;
+            if envid.is_empty() {
+                return invalid("DSN ENVID must not be empty");
+            }
+            if xtext_encode(envid).len() > 100 {
+                return invalid("DSN ENVID exceeds 100 characters once xtext-encoded");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// RFC 3461 xtext encoding: printable ASCII except `+` and
+/// `=` passes through; every other byte becomes `+XX`
+/// (uppercase hex). Used for `ENVID=` and the address part
+/// of `ORCPT=`.
+pub fn xtext_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if (0x21..=0x7e).contains(&b) && b != b'+' && b != b'=' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("+{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Envelope-address validation for SMTP submission,
+/// UTF-8 aware (RFC 6531): the local-part may carry UTF-8
+/// atext and the domain may be U-labels. Deliberately
+/// stricter than the UI's `is_valid_email` on ASCII shape
+/// (dot rules, label rules, length caps) because this value
+/// goes on the wire inside `MAIL FROM:`/`RCPT TO:`.
+/// Quoted-string local-parts are not supported.
+pub fn is_valid_smtp_address(address: &str) -> bool {
+    if address.is_empty()
+        || address.len() > 254
+        || address.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let mut parts = address.split('@');
+    let (local, domain) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(l), Some(d), None) => (l, d),
+        _ => return false,
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .chars()
+            .all(|c| c.is_alphanumeric() || "!#$%&'*+-/=?^_`{|}~.".contains(c))
+    {
+        return false;
+    }
+    domain.len() >= 4
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+}
+
+/// Whether this submission needs SMTPUTF8 (RFC 6531): a
+/// UTF-8 envelope address, or UTF-8 anywhere in the header
+/// block of the raw message. A UTF-8 *body* alone does not
+/// need it — that is 8BITMIME's job.
+pub fn needs_smtputf8(envelope_from: &str, recipients: &[String], raw_message: &str) -> bool {
+    if !envelope_from.is_ascii() || recipients.iter().any(|r| !r.is_ascii()) {
+        return true;
+    }
+    let normalized = raw_message.replace("\r\n", "\n").replace('\r', "\n");
+    let header_block = normalized.split("\n\n").next().unwrap_or("");
+    !header_block.is_ascii()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtpReceipt {
     pub accepted: Vec<String>,
@@ -2987,6 +3210,11 @@ pub struct SmtpReceipt {
     /// server did not offer.
     pub body_transport: SmtpBodyTransport,
     pub pipelined_envelope: bool,
+    /// DSN parameters (RFC 3461) were requested and sent.
+    pub dsn_requested: bool,
+    /// The `SMTPUTF8` MAIL parameter (RFC 6531) was sent
+    /// because the envelope or headers carry UTF-8.
+    pub smtputf8_used: bool,
 }
 
 /// Parse an RFC 3463 enhanced status code (`2.0.0`, `5.7.26`)
@@ -3082,6 +3310,14 @@ impl<T: Transport> SmtpClient<T> {
     /// RFC 6152 8BITMIME advertised in the last EHLO reply.
     pub fn supports_8bitmime(&self) -> bool {
         self.has_ext("8BITMIME")
+    }
+    /// RFC 3461 DSN advertised in the last EHLO reply.
+    pub fn supports_dsn(&self) -> bool {
+        self.has_ext("DSN")
+    }
+    /// RFC 6531 SMTPUTF8 advertised in the last EHLO reply.
+    pub fn supports_smtputf8(&self) -> bool {
+        self.has_ext("SMTPUTF8")
     }
     /// RFC 1870 SIZE limit in bytes. `None` when SIZE is not
     /// advertised or advertised as `SIZE 0` (no fixed limit).
@@ -3302,7 +3538,31 @@ impl<T: Transport> SmtpClient<T> {
         recipients: &[String],
         raw_message: &str,
     ) -> MailResult<SmtpReceipt> {
-        self.send_inner(envelope_from, recipients, raw_message, None)
+        self.send_inner(
+            envelope_from,
+            recipients,
+            raw_message,
+            None,
+            &SmtpSendOptions::default(),
+        )
+    }
+
+    /// Like [`SmtpClient::send`] with DSN options
+    /// ([`SmtpSendOptions`], RFC 3461). SMTPUTF8 (RFC 6531)
+    /// is not an option flag: it is used exactly when the
+    /// envelope or headers carry UTF-8, and refused with
+    /// [`MailError::Unsupported`] when the server did not
+    /// advertise it — as is any DSN request to a server
+    /// without the `DSN` extension. Both refusals happen
+    /// before `MAIL FROM` is sent.
+    pub fn send_with_options(
+        &mut self,
+        envelope_from: &str,
+        recipients: &[String],
+        raw_message: &str,
+        options: &SmtpSendOptions,
+    ) -> MailResult<SmtpReceipt> {
+        self.send_inner(envelope_from, recipients, raw_message, None, options)
     }
 
     /// Like [`SmtpClient::send`] but forces the RFC 3030
@@ -3322,7 +3582,32 @@ impl<T: Transport> SmtpClient<T> {
                 "server does not advertise CHUNKING (BDAT)".into(),
             ));
         }
-        self.send_inner(envelope_from, recipients, raw_message, Some(true))
+        self.send_inner(
+            envelope_from,
+            recipients,
+            raw_message,
+            Some(true),
+            &SmtpSendOptions::default(),
+        )
+    }
+
+    /// [`SmtpClient::send_bdat`] with DSN options; DSN and
+    /// SMTPUTF8 parameters ride the envelope exactly as in
+    /// [`SmtpClient::send_with_options`], only the body
+    /// transport differs.
+    pub fn send_bdat_with_options(
+        &mut self,
+        envelope_from: &str,
+        recipients: &[String],
+        raw_message: &str,
+        options: &SmtpSendOptions,
+    ) -> MailResult<SmtpReceipt> {
+        if !self.supports_chunking() {
+            return Err(MailError::Unsupported(
+                "server does not advertise CHUNKING (BDAT)".into(),
+            ));
+        }
+        self.send_inner(envelope_from, recipients, raw_message, Some(true), options)
     }
 
     fn send_inner(
@@ -3331,9 +3616,11 @@ impl<T: Transport> SmtpClient<T> {
         recipients: &[String],
         raw_message: &str,
         force_bdat: Option<bool>,
+        options: &SmtpSendOptions,
     ) -> MailResult<SmtpReceipt> {
+        options.validate()?;
         check_no_injection("envelope sender", envelope_from)?;
-        if !is_valid_email(envelope_from) {
+        if !is_valid_smtp_address(envelope_from) {
             return invalid(format!("invalid envelope sender {envelope_from:?}"));
         }
         if recipients.is_empty() {
@@ -3341,9 +3628,24 @@ impl<T: Transport> SmtpClient<T> {
         }
         for rcpt in recipients {
             check_no_injection("recipient", rcpt)?;
-            if !is_valid_email(rcpt) {
+            if !is_valid_smtp_address(rcpt) {
                 return invalid(format!("invalid recipient {rcpt:?}"));
             }
+        }
+        // Extension gates, before anything is sent: DSN
+        // parameters the caller asked for, and UTF-8 in the
+        // envelope/headers, must never be silently dropped
+        // or downgraded to a form the server did not agree to.
+        if options.wants_dsn() && !self.supports_dsn() {
+            return Err(MailError::Unsupported(
+                "server does not advertise DSN (delivery status notifications)".into(),
+            ));
+        }
+        let smtputf8_used = needs_smtputf8(envelope_from, recipients, raw_message);
+        if smtputf8_used && !self.supports_smtputf8() {
+            return Err(MailError::Unsupported(
+                "message envelope or headers carry UTF-8 but the server does not advertise SMTPUTF8".into(),
+            ));
         }
         // CRLF-normalize once; both transports send this form.
         // DATA additionally dot-stuffs, BDAT sends it verbatim
@@ -3374,6 +3676,28 @@ impl<T: Transport> SmtpClient<T> {
         if body.iter().any(|b| *b >= 0x80) && self.supports_8bitmime() {
             mail_cmd.push_str(" BODY=8BITMIME");
         }
+        // DSN MAIL parameters (RFC 3461); the gate above has
+        // already established the server advertised DSN.
+        if let Some(ret) = &options.dsn_ret {
+            mail_cmd.push_str(&format!(" RET={}", ret.as_param()));
+        }
+        if let Some(envid) = &options.dsn_envid {
+            mail_cmd.push_str(&format!(" ENVID={}", xtext_encode(envid)));
+        }
+        if smtputf8_used {
+            mail_cmd.push_str(" SMTPUTF8");
+        }
+        let rcpt_cmd = |rcpt: &str| -> String {
+            let mut cmd = format!("RCPT TO:<{rcpt}>");
+            if let Some(notify) = &options.dsn_notify {
+                cmd.push_str(&format!(" NOTIFY={}", notify.as_param()));
+            }
+            if options.dsn_orcpt {
+                let addr_type = if rcpt.is_ascii() { "rfc822" } else { "utf-8" };
+                cmd.push_str(&format!(" ORCPT={addr_type};{}", xtext_encode(rcpt)));
+            }
+            cmd
+        };
         let pipelined = self.supports_pipelining();
         let (accepted, rejected) = if pipelined {
             // RFC 2920: one flush for the whole envelope group,
@@ -3382,7 +3706,8 @@ impl<T: Transport> SmtpClient<T> {
             group.push_str(&mail_cmd);
             group.push_str("\r\n");
             for rcpt in recipients {
-                group.push_str(&format!("RCPT TO:<{rcpt}>\r\n"));
+                group.push_str(&rcpt_cmd(rcpt));
+                group.push_str("\r\n");
             }
             self.conn.write_all(group.as_bytes())?;
             let mail_reply = self.read_reply()?;
@@ -3410,7 +3735,7 @@ impl<T: Transport> SmtpClient<T> {
             self.expect(&[250], "MAIL FROM", None)?;
             let mut replies = Vec::with_capacity(recipients.len());
             for rcpt in recipients {
-                self.conn.write_line(&format!("RCPT TO:<{rcpt}>"))?;
+                self.conn.write_line(&rcpt_cmd(rcpt))?;
                 replies.push(self.read_reply()?);
             }
             collect_rcpt_outcomes(recipients, replies)
@@ -3442,6 +3767,8 @@ impl<T: Transport> SmtpClient<T> {
             server_reply: scrub(&reply.lines.join(" "), None),
             body_transport,
             pipelined_envelope: pipelined,
+            dsn_requested: options.wants_dsn(),
+            smtputf8_used,
         })
     }
 
@@ -3510,6 +3837,19 @@ impl<T: Transport> SmtpClient<T> {
     pub fn send_outgoing(&mut self, msg: &OutgoingMessage) -> MailResult<SmtpReceipt> {
         let raw = msg.build_raw()?;
         self.send(&msg.from.email, &msg.recipients(), &raw)
+    }
+
+    /// [`SmtpClient::send_outgoing`] with DSN options.
+    /// UTF-8 addresses in `msg` build RFC 6532 headers and
+    /// take the SMTPUTF8 path (refused up front when the
+    /// server did not advertise it).
+    pub fn send_outgoing_with_options(
+        &mut self,
+        msg: &OutgoingMessage,
+        options: &SmtpSendOptions,
+    ) -> MailResult<SmtpReceipt> {
+        let raw = msg.build_raw()?;
+        self.send_with_options(&msg.from.email, &msg.recipients(), &raw, options)
     }
 
     pub fn quit(&mut self) {
@@ -5492,6 +5832,8 @@ mod tests {
                 enhanced_code: None,
                 body_transport: SmtpBodyTransport::Data,
                 pipelined_envelope: false,
+                dsn_requested: false,
+                smtputf8_used: false,
             })
         });
         assert_eq!(report.sent_ids, vec!["q1"]);
@@ -7351,7 +7693,7 @@ mod tests {
     // ---------------- SMTP PIPELINING/CHUNKING/SIZE mock ----------------
 
     /// SMTP responder advertising PIPELINING, CHUNKING,
-    /// 8BITMIME and SIZE. `require_pipeline` withholds every
+    /// 8BITMIME, DSN, SMTPUTF8 and SIZE. `require_pipeline` withholds every
     /// envelope reply until MAIL + both RCPT lines have been
     /// read, so only a client that truly pipelines (RFC 2920)
     /// completes. `mail_fail_once` refuses the first MAIL FROM
@@ -7381,7 +7723,7 @@ mod tests {
                     send(
                         w,
                         &format!(
-                            "250-mock.example.com greets you\r\n250-PIPELINING\r\n250-CHUNKING\r\n250-8BITMIME\r\n250 SIZE {size_limit}\r\n"
+                            "250-mock.example.com greets you\r\n250-PIPELINING\r\n250-CHUNKING\r\n250-8BITMIME\r\n250-DSN\r\n250-SMTPUTF8\r\n250 SIZE {size_limit}\r\n"
                         ),
                     );
                 } else if upper.starts_with("MAIL FROM") {
@@ -7707,5 +8049,290 @@ mod tests {
         assert_eq!(parse_enhanced_code(250, "5.7.26 wrong class"), None);
         assert_eq!(parse_enhanced_code(250, "2.0.0abc queue id"), None);
         assert_eq!(parse_enhanced_code(250, "2.0.0.1 too many parts"), None);
+    }
+    // ---------------- SMTP DSN / SMTPUTF8 mock ----------------
+
+    #[test]
+    fn smtp_dsn_smtputf8_params_pipelined() {
+        // require_pipeline: replies withheld until MAIL + both
+        // RCPT lines arrive, so the DSN parameters must ride
+        // the pipelined envelope group, not a second round.
+        let (port, transcript, server) =
+            mock_server(smtp_ext_handler(10_485_760, true, false, None));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert!(client.supports_dsn());
+        assert!(client.supports_smtputf8());
+        let options = SmtpSendOptions {
+            dsn_notify: Some(DsnNotify {
+                success: true,
+                failure: true,
+                delay: true,
+                never: false,
+            }),
+            dsn_ret: Some(DsnRet::Headers),
+            dsn_envid: Some("order 42+ü".into()),
+            dsn_orcpt: true,
+        };
+        let receipt = client
+            .send_with_options(
+                "jürgen@crabby.local",
+                &[
+                    "dörte@sörensen.example.com".into(),
+                    "maya@example.com".into(),
+                ],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &options,
+            )
+            .unwrap();
+        assert_eq!(receipt.accepted.len(), 2);
+        assert!(receipt.dsn_requested);
+        assert!(receipt.smtputf8_used);
+        assert!(receipt.pipelined_envelope);
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        let mail_at = sent.find("MAIL FROM:<jürgen@crabby.local>").unwrap();
+        let mail_line = sent[mail_at..].lines().next().unwrap();
+        assert!(mail_line.contains("RET=HDRS"), "{mail_line}");
+        // ENVID xtext: space +20, '+' +2B, ü as +C3+BC.
+        assert!(
+            mail_line.contains("ENVID=order+2042+2B+C3+BC"),
+            "{mail_line}"
+        );
+        assert!(mail_line.contains("SMTPUTF8"), "{mail_line}");
+        assert!(
+            sent.contains(
+                "RCPT TO:<dörte@sörensen.example.com> NOTIFY=SUCCESS,FAILURE,DELAY \
+                 ORCPT=utf-8;d+C3+B6rte@s+C3+B6rensen.example.com"
+            ),
+            "{sent}"
+        );
+        assert!(
+            sent.contains(
+                "RCPT TO:<maya@example.com> NOTIFY=SUCCESS,FAILURE,DELAY \
+                 ORCPT=rfc822;maya@example.com"
+            ),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn smtp_dsn_never_and_bdat_options() {
+        let (port, transcript, server) =
+            mock_server(smtp_ext_handler(10_485_760, false, false, None));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        let options = SmtpSendOptions {
+            dsn_notify: Some(DsnNotify::never()),
+            dsn_ret: Some(DsnRet::Full),
+            ..Default::default()
+        };
+        let receipt = client
+            .send_bdat_with_options(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &options,
+            )
+            .unwrap();
+        assert!(receipt.dsn_requested);
+        assert!(!receipt.smtputf8_used);
+        assert_eq!(
+            receipt.body_transport,
+            SmtpBodyTransport::Bdat { chunks: 1 }
+        );
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("MAIL FROM:<demo@crabby.local>"), "{sent}");
+        assert!(sent.contains("RET=FULL"), "{sent}");
+        assert!(
+            sent.contains("RCPT TO:<maya@example.com> NOTIFY=NEVER"),
+            "{sent}"
+        );
+        assert!(!sent.contains("SMTPUTF8"), "{sent}");
+        assert!(!sent.contains("ORCPT="), "{sent}");
+    }
+
+    #[test]
+    fn smtp_dsn_smtputf8_unsupported_refused_before_mail() {
+        // Plain handler advertises neither DSN nor SMTPUTF8.
+        let (port, transcript, server) = mock_server(smtp_handler(true));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert!(!client.supports_dsn());
+        assert!(!client.supports_smtputf8());
+        let options = SmtpSendOptions {
+            dsn_notify: Some(DsnNotify::success_and_failure()),
+            ..Default::default()
+        };
+        let err = client
+            .send_with_options(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &options,
+            )
+            .unwrap_err();
+        assert!(matches!(err, MailError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("DSN"), "{err}");
+        // UTF-8 recipient, no DSN: SMTPUTF8 gate.
+        let err = client
+            .send(
+                "demo@crabby.local",
+                &["dörte@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+            )
+            .unwrap_err();
+        assert!(matches!(err, MailError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("SMTPUTF8"), "{err}");
+        // UTF-8 header field with ASCII envelope: same gate.
+        let err = client
+            .send(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: Grüße\r\n\r\nbody\r\n",
+            )
+            .unwrap_err();
+        assert!(matches!(err, MailError::Unsupported(_)), "{err}");
+        // Nothing was sent for any refusal; the session is in
+        // sync and a plain ASCII send still succeeds. A UTF-8
+        // body alone is 8BITMIME territory, not SMTPUTF8.
+        let receipt = client
+            .send(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nGrüße!\r\n",
+            )
+            .unwrap();
+        assert!(!receipt.dsn_requested);
+        assert!(!receipt.smtputf8_used);
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert_eq!(sent.matches("MAIL FROM").count(), 1, "{sent}");
+    }
+
+    #[test]
+    fn smtp_dsn_option_validation_and_address_rules() {
+        // NOTIFY=NEVER combined with SUCCESS: client error.
+        let bad = SmtpSendOptions {
+            dsn_notify: Some(DsnNotify {
+                success: true,
+                never: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+        let empty = SmtpSendOptions {
+            dsn_notify: Some(DsnNotify::default()),
+            ..Default::default()
+        };
+        assert!(empty.validate().is_err());
+        // ENVID: empty, control characters, and >100 chars
+        // once xtext-encoded are all refused.
+        for envid in ["", "a\r\nBcc: x@y.example.com", &"ü".repeat(30)] {
+            let opts = SmtpSendOptions {
+                dsn_envid: Some(envid.to_string()),
+                ..Default::default()
+            };
+            assert!(opts.validate().is_err(), "{envid:?}");
+        }
+        assert_eq!(
+            DsnNotify::success_and_failure().as_param(),
+            "SUCCESS,FAILURE"
+        );
+        assert_eq!(DsnNotify::never().as_param(), "NEVER");
+        assert_eq!(xtext_encode("a b+c=d@e"), "a+20b+2Bc+3Dd@e");
+        assert_eq!(xtext_encode("plain-._~"), "plain-._~");
+        // UTF-8 envelope addresses pass; wire-hostile shapes
+        // do not.
+        for ok in [
+            "maya@example.com",
+            "dörte@sörensen.example.com",
+            "first.last+tag@sub.example.co.uk",
+        ] {
+            assert!(is_valid_smtp_address(ok), "{ok}");
+        }
+        for bad in [
+            "no-at.example.com",
+            "two@@example.com",
+            ".maya@example.com",
+            "ma..ya@example.com",
+            "maya@-example.com",
+            "maya@example-.com",
+            "maya@example",
+            "ma ya@example.com",
+            "maya@exam ple.com",
+            "\"maya\"@example.com",
+            "maya@[127.0.0.1]",
+        ] {
+            assert!(!is_valid_smtp_address(bad), "{bad}");
+        }
+        // needs_smtputf8: envelope or headers, not body.
+        let rcpts = vec!["maya@example.com".to_string()];
+        assert!(!needs_smtputf8(
+            "demo@crabby.local",
+            &rcpts,
+            "Subject: hi\r\n\r\nGrüße\r\n"
+        ));
+        assert!(needs_smtputf8(
+            "demo@crabby.local",
+            &rcpts,
+            "Subject: Grüße\r\n\r\nbody\r\n"
+        ));
+        assert!(needs_smtputf8(
+            "jürgen@crabby.local",
+            &rcpts,
+            "Subject: hi\r\n\r\nbody\r\n"
+        ));
+    }
+
+    #[test]
+    fn smtp_outgoing_utf8_address_builds_rfc6532_headers() {
+        let (port, transcript, server) =
+            mock_server(smtp_ext_handler(10_485_760, false, false, None));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        let msg = OutgoingMessage {
+            from: Address {
+                name: Some("Jürgen Müller".into()),
+                email: "jürgen@crabby.local".into(),
+            },
+            to: vec![Address {
+                name: Some("Dörte, S.".into()),
+                email: "dörte@sörensen.example.com".into(),
+            }],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Grüße".into(),
+            body: "Hallo!\n".into(),
+            in_reply_to: None,
+            message_id: None,
+            date_unix: 1_700_000_000,
+            attachments: vec![],
+        };
+        let raw = msg.build_raw().unwrap();
+        // Raw UTF-8 display names (quoted where specials
+        // require), no encoded-words in address fields.
+        assert!(
+            raw.contains("From: Jürgen Müller <jürgen@crabby.local>"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("To: \"Dörte, S.\" <dörte@sörensen.example.com>"),
+            "{raw}"
+        );
+        let options = SmtpSendOptions {
+            dsn_notify: Some(DsnNotify::success_and_failure()),
+            ..Default::default()
+        };
+        let receipt = client.send_outgoing_with_options(&msg, &options).unwrap();
+        assert!(receipt.smtputf8_used);
+        assert!(receipt.dsn_requested);
+        assert_eq!(receipt.accepted, vec!["dörte@sörensen.example.com"]);
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("SMTPUTF8"), "{sent}");
+        assert!(sent.contains("NOTIFY=SUCCESS,FAILURE"), "{sent}");
     }
 }
