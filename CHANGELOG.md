@@ -7,6 +7,36 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Store keyboard + AT-SPI accessibility, issue #9, 2026-12-17)
+- **Store**: adopts `SuiteA11y` on the Clock/Notes/Backup
+  pattern — every control registers name/role/selected/
+  checked/disabled via `push_semantic` in Tab order (search
+  text field, nav views with pending-update count, visible
+  app cards/rows with category/version/availability/install
+  state, per-app action buttons naming their app, detail
+  Back/action/Uninstall with summary/About/facts labels,
+  Check for updates disabled while checking, update-channel
+  button, Library Verify/Reclaim (two-step arm announced)
+  with integrity-audit summary label, status bar). Tab/Shift+Tab traverse with a visible
+  focus ring, arrows move within nav/app-list/channel roving
+  groups with selection following focus (Enter opens the
+  focused app), Alt+F/B/C/U mnemonics, Ctrl+F focuses search,
+  Enter/Space activates, and AT-SPI Action/Focus/Selection/
+  EditableText (search) commands route through the same
+  activation path as pointer clicks; the audited tree is
+  published to the AT-SPI bridge on Unix
+  (`CRABBY_A11Y_DISABLE=1` opts out). The update-channel
+  dialog is modal in the registry (rollback consent
+  checkboxes with checked state) with focus-on-open and
+  return-on-close; suite palette honours high contrast /
+  reduced transparency. The legacy invisible detail-Uninstall
+  click target is removed. New render state
+  `CRABBY_STORE_RENDER_STATE=a11y-focus`; Light/Dark/Glass
+  `screenshots/apps/store/store-a11y-focus-*.png`. Honest
+  limits: no real Orca/AT-SPI desktop verification (Narrator/
+  VoiceOver also unverified), only visible cards/rows in the
+  tree, detail text as summary labels, no search caret/
+  selection interface.
 ### Integrated (chief round 10 + worker PR #63, 2026-12-17)
 - **Chief integration**: ten round-10 depth branches plus
   worker PR #63 Terminal find-no-matches/shell-exited/
