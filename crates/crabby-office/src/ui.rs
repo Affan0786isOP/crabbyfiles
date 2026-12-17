@@ -572,11 +572,7 @@ impl OfficeApp {
         self.find_cursor = idx + 1;
         self.status = self.locale.tf(
             "find.match",
-            &[
-                &(idx + 1).to_string(),
-                &hits.len().to_string(),
-                &needle,
-            ],
+            &[&(idx + 1).to_string(), &hits.len().to_string(), &needle],
         );
     }
 
