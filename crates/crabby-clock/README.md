@@ -22,6 +22,12 @@ cargo run --manifest-path crates/crabby-clock/Cargo.toml -- --store ~/alarms.cra
 cargo run --manifest-path crates/crabby-clock/Cargo.toml -- --theme glass --tab alarms --render out.png
 ```
 
+Screenshot QA states render headlessly with
+`CRABBY_CLOCK_RENDER_STATE=<state> --render out.png` (frozen
+demo data, real activation paths), including `alarm-new`,
+`focus-paused` and `24-hour`; unknown names leave the demo
+untouched.
+
 Alarms, timers, focus, stopwatch, pins and preferences
 persist only with `--store PATH` (atomic
 write-temp-then-rename; v2/v3 stores and legacy v1 alarm

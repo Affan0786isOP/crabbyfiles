@@ -2963,6 +2963,35 @@ fn apply_render_state(app: &mut App, state: &str) {
                 .map(|a| a.id);
             app.activate("alarm-snooze:10");
         }
+        "alarm-new" => {
+            app.tab = 3;
+            // Open the new-alarm editor through the real
+            // activation path, pick weekend days and focus
+            // the label field as a user starting an alarm.
+            app.activate("edit-new");
+            // Default editor days are weekdays; toggle them
+            // off and the weekend on for a weekend alarm.
+            for day in 1..=5 {
+                app.activate(&format!("edit-day:{day}"));
+            }
+            app.activate("edit-day:0");
+            app.activate("edit-day:6");
+            app.activate("edit-label");
+        }
+        "focus-paused" => {
+            app.tab = 4;
+            // Pause the running demo focus phase through the
+            // real toggle so remaining time and status are
+            // the paused user's.
+            app.activate("focus-toggle");
+        }
+        "24-hour" => {
+            app.tab = 0;
+            // Toggle the demo's 12-hour preference through
+            // the real activation so every digital time and
+            // the toggle state render in 24-hour form.
+            app.activate("hour12");
+        }
         "focus-break" => {
             app.tab = 4;
             app.activate("focus-skip");
@@ -3329,6 +3358,32 @@ mod gui_wiring_tests {
         assert_eq!(app.focus.phase, FocusPhase::ShortBreak);
         assert_eq!(app.focus.state, TimerState::Idle);
         assert_eq!(app.focus.completed_total, 3);
+
+        let mut app = demo();
+        apply_render_state(&mut app, "alarm-new");
+        assert_eq!(app.tab, 3);
+        assert_eq!(app.edit_id, None);
+        assert!(app.focus_label);
+        assert_eq!(
+            app.edit_days,
+            [true, false, false, false, false, false, true]
+        );
+        assert!(app.status.contains("New alarm"), "{}", app.status);
+
+        let mut app = demo();
+        let remaining = app.focus.remaining_ms(app.time.now_ms());
+        apply_render_state(&mut app, "focus-paused");
+        assert_eq!(app.tab, 4);
+        assert_eq!(app.focus.state, TimerState::Paused);
+        assert_eq!(app.focus.remaining_ms(app.time.now_ms()), remaining);
+        assert_eq!(app.status, "Focus paused.");
+
+        let mut app = demo();
+        assert!(app.hour12);
+        apply_render_state(&mut app, "24-hour");
+        assert_eq!(app.tab, 0);
+        assert!(!app.hour12);
+        assert_eq!(app.status, "24-hour clock.");
 
         // Unknown names are inert.
         let mut app = demo();
