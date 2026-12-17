@@ -16,7 +16,7 @@
 //!       Alt+Shift+= split right · Alt+Shift+- split down ·
 //!       Alt+arrows switch pane · Ctrl+Shift+X close pane ·
 //!       Ctrl+, or the Settings button opens the settings panel
-//!       (font size -/+/reset, Esc closes) ·
+//!       (font size -/+/reset, theme cycle, Esc closes) ·
 //!       Ctrl+Up/Down jump between shell-integration prompts ·
 //!       URLs/paths in output are underlined; Ctrl+click opens
 //!       them (http/https/mailto via the OS handler, file paths
@@ -81,8 +81,8 @@ use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
 use crabby_terminal::links::{find_links, link_at, LinkKind};
 use crabby_terminal::panes::{PaneDirection, PaneFocus, SplitLayout, SplitOrientation};
 use crabby_terminal::persistence::{
-    clamp_font_size, default_session_path, SessionState, SplitState, TabState, MAX_FONT_SIZE,
-    MIN_FONT_SIZE,
+    clamp_font_size, default_session_path, ChromeTheme, SessionState, SplitState, TabState,
+    MAX_FONT_SIZE, MIN_FONT_SIZE,
 };
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
 use crabby_terminal::search::{
@@ -286,6 +286,28 @@ fn display_title(tab: &TabSession) -> String {
     sanitize_tab_title(&tab.title(), tab.kind.label())
 }
 
+fn theme_kind(theme: ChromeTheme) -> ThemeKind {
+    match theme {
+        ChromeTheme::Light => ThemeKind::Light,
+        ChromeTheme::Dark => ThemeKind::Dark,
+        ChromeTheme::Glass => ThemeKind::Glass,
+    }
+}
+fn chrome_theme(kind: ThemeKind) -> ChromeTheme {
+    match kind {
+        ThemeKind::Light => ChromeTheme::Light,
+        ThemeKind::Dark => ChromeTheme::Dark,
+        ThemeKind::Glass => ChromeTheme::Glass,
+    }
+}
+fn theme_label(kind: ThemeKind) -> &'static str {
+    match kind {
+        ThemeKind::Light => "Light",
+        ThemeKind::Dark => "Dark",
+        ThemeKind::Glass => "Glass",
+    }
+}
+
 struct App {
     theme: Theme,
     tabs: TabSet<TabSession>,
@@ -310,9 +332,10 @@ struct App {
     font_size: f32,
     /// Settings panel (font size) open.
     settings_open: bool,
-    /// Font size changed; the main loop (which owns the
-    /// session path) persists it, whichever control changed it.
-    font_save_pending: bool,
+    /// Font size or theme changed; the main loop (which owns
+    /// the session path) persists it, whichever control
+    /// changed it.
+    session_save_pending: bool,
     /// Transient status-bar notice (copy/paste/link feedback).
     notice: Option<String>,
     /// Text waiting to be put on the OS clipboard by the main
@@ -367,7 +390,7 @@ impl App {
             selection: None,
             font_size: FONT_SIZE,
             settings_open: false,
-            font_save_pending: false,
+            session_save_pending: false,
             notice: None,
             pending_copy: None,
             last_click: None,
@@ -595,7 +618,7 @@ impl App {
             "settings" => {
                 if let Some(tab) = self.tabs.active_mut() {
                     tab.feed_output(
-                        b"\x1b[2J\x1b[H$ crabby-terminal\r\nSettings panel: font size, persisted in the session file\r\nCtrl+= / Ctrl+- / Ctrl+0 do the same from the keyboard\r\n$ ",
+                        b"\x1b[2J\x1b[H$ crabby-terminal\r\nSettings panel: font size and theme, persisted in the session file\r\nCtrl+= / Ctrl+- / Ctrl+0 and Ctrl+Shift+L do the same from the keyboard\r\n$ ",
                     );
                 }
                 // Non-default size so Reset is enabled in the
@@ -683,10 +706,10 @@ impl App {
     /// so clamp, notice and persistence cannot drift. Geometry
     /// follows automatically (the loop recomputes pane sizes
     /// from `font_size` every frame). The main loop saves the
-    /// session when `font_save_pending` is set.
+    /// session when `session_save_pending` is set.
     fn set_font_size(&mut self, size: f32) {
         self.font_size = clamp_font_size(size);
-        self.font_save_pending = true;
+        self.session_save_pending = true;
         self.notice = Some(if self.font_size == FONT_SIZE {
             format!("Font size {:.0}pt (saved)", self.font_size)
         } else {
@@ -696,13 +719,19 @@ impl App {
             )
         });
     }
+    /// The one theme path: Ctrl+Shift+L and the settings
+    /// panel both land here, so the notice and session
+    /// persistence cannot drift.
+    fn set_theme(&mut self, theme: ChromeTheme) {
+        self.theme = self.a11y.theme(theme_kind(theme));
+        self.session_save_pending = true;
+        self.notice = Some(format!(
+            "Theme: {} (saved) \u{b7} Ctrl+Shift+L cycles",
+            theme_label(self.theme.kind)
+        ));
+    }
     fn cycle_theme(&mut self) {
-        let kind = match self.theme.kind {
-            ThemeKind::Dark => ThemeKind::Glass,
-            ThemeKind::Glass => ThemeKind::Light,
-            ThemeKind::Light => ThemeKind::Dark,
-        };
-        self.theme = self.a11y.theme(kind);
+        self.set_theme(chrome_theme(self.theme.kind).next());
     }
 
     /// Activate a registered control id (keyboard, AT or the
@@ -778,6 +807,7 @@ impl App {
             "settings-font-decrease" => self.set_font_size(self.font_size - 1.0),
             "settings-font-increase" => self.set_font_size(self.font_size + 1.0),
             "settings-font-reset" => self.set_font_size(FONT_SIZE),
+            "settings-theme-cycle" => self.cycle_theme(),
             _ => {}
         }
     }
@@ -979,6 +1009,7 @@ impl App {
             self.tabs.active_index(),
         );
         state.font_size = clamp_font_size(self.font_size);
+        state.theme = chrome_theme(self.theme.kind);
         if let Some((layout, secondary)) = &self.split {
             state.split = Some(SplitState {
                 layout: *layout,
@@ -997,6 +1028,11 @@ impl App {
     fn restore_state(&mut self, mut state: SessionState, cols: usize, rows: usize) {
         state.repair_cwds(&self.cwd.clone());
         self.font_size = clamp_font_size(state.font_size);
+        // Restored theme applies unless the QA env override
+        // named one explicitly (screenshot runs stay exact).
+        if std::env::var_os("CRABBY_TERMINAL_THEME").is_none() {
+            self.theme = self.a11y.theme(theme_kind(state.theme));
+        }
         self.tabs = TabSet::new();
         self.tab_scroll = 0;
         self.tab_scroll_anchor = 0;
@@ -1306,16 +1342,18 @@ fn settings_button_rect(w: f32) -> Rect {
 }
 
 /// Settings card geometry: (card, decrease, increase, reset,
-/// close). Top-right under the tab bar, like the find card.
-fn settings_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect) {
+/// theme, close). Top-right under the tab bar, like the find
+/// card.
+fn settings_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
     let cw = 360.0f32.min(w - 24.0);
-    let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 150.0);
+    let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 196.0);
     let btn_y = card.y() + 62.0;
     let decrease = Rect::new(card.x() + 16.0, btn_y, 44.0, 36.0);
     let increase = Rect::new(card.x() + 68.0, btn_y, 44.0, 36.0);
     let reset = Rect::new(card.x() + 120.0, btn_y, 76.0, 36.0);
+    let theme = Rect::new(card.x() + 16.0, card.y() + 108.0, 180.0, 36.0);
     let close = Rect::new(card.right() - 44.0, card.y() + 10.0, 32.0, 32.0);
-    (card, decrease, increase, reset, close)
+    (card, decrease, increase, reset, theme, close)
 }
 const PANE_HEADER_H: f32 = 28.0;
 fn body_area(w: f32, h: f32) -> Rect {
@@ -1971,11 +2009,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 );
             }
         }
-        // Settings card: font size only — the one persisted
-        // setting with no other UI. Buttons route through
-        // App::activate -> set_font_size, the Ctrl+=/-/0 path.
+        // Settings card: the persisted settings (font size,
+        // theme). Buttons route through App::activate ->
+        // set_font_size / cycle_theme, the keyboard paths.
         if app.settings_open {
-            let (card, decrease, increase, reset, close) = settings_layout(w);
+            let (card, decrease, increase, reset, theme_btn, close) = settings_layout(w);
             p.shadow(
                 card,
                 10.0,
@@ -1989,8 +2027,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 card,
                 "settings-dialog",
                 HitMeta::button(format!(
-                    "Terminal settings: font size {:.0} points",
-                    app.font_size
+                    "Terminal settings: font size {:.0} points, {} theme",
+                    app.font_size,
+                    theme_label(app.theme.kind)
                 ))
                 .role(Role::Dialog)
                 .disabled(true),
@@ -2037,6 +2076,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     "Reset",
                     "Ctrl+0",
                 ),
+                (
+                    theme_btn,
+                    "settings-theme-cycle",
+                    "Cycle theme",
+                    match app.theme.kind {
+                        ThemeKind::Light => "Theme: Light",
+                        ThemeKind::Dark => "Theme: Dark",
+                        ThemeKind::Glass => "Theme: Glass",
+                    },
+                    "Ctrl+Shift+L",
+                ),
                 (close, "settings-close", "Close settings", "\u{d7}", "Esc"),
             ] {
                 let at_limit = (id == "settings-font-decrease" && app.font_size <= MIN_FONT_SIZE)
@@ -2074,7 +2124,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 &mut p,
                 "Saved in the session file on change, restored on start.",
                 card.x() + 16.0,
-                card.y() + 122.0,
+                card.y() + 168.0,
                 12.0,
                 t.text_muted,
             );
@@ -2082,7 +2132,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 &mut p,
                 "CRABBY_TERMINAL_SESSION=off disables persistence.",
                 card.x() + 16.0,
-                card.y() + 140.0,
+                card.y() + 186.0,
                 12.0,
                 t.text_muted,
             );
@@ -2637,11 +2687,12 @@ fn click(
 ) -> bool {
     let pt = Point::new(x, y);
     if app.settings_open {
-        let (card, decrease, increase, reset, close) = settings_layout(w);
+        let (card, decrease, increase, reset, theme_btn, close) = settings_layout(w);
         for (r, id) in [
             (decrease, "settings-font-decrease"),
             (increase, "settings-font-increase"),
             (reset, "settings-font-reset"),
+            (theme_btn, "settings-theme-cycle"),
             (close, "settings-close"),
         ] {
             if r.contains(pt) {
@@ -2904,19 +2955,20 @@ fn import_profiles_cli(path: &str) -> i32 {
     0
 }
 
-/// Persist tabs/panes/font size to the session file (creating
-/// the config dir). An empty tab set is not written: closing the
-/// last tab keeps the previous session (and its font size)
-/// restorable instead of overwriting it with an invalid file.
+/// Persist tabs/panes/font size/theme through the library
+/// path: atomic rename, owner-only file (and fresh config
+/// dir) on Unix, empty tab set refused — closing the last tab
+/// keeps the previous session restorable instead of
+/// overwriting it with an invalid file. Failures are reported
+/// on stderr, never silently swallowed.
 fn save_session(app: &App, session_path: &Option<PathBuf>) {
     let Some(path) = session_path else { return };
     if app.tabs.is_empty() {
         return;
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Err(e) = app.snapshot_state().save_to(path) {
+        eprintln!("crabby-terminal: cannot save session: {e}");
     }
-    let _ = std::fs::write(path, app.snapshot_state().serialize());
 }
 
 fn main() {
@@ -2949,15 +3001,19 @@ fn main() {
         Err(_) => default_session_path(),
     };
     if let Some(path) = &session_path {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            match SessionState::parse(&contents) {
-                Ok(state) => {
-                    app.restore_state(state, cols, rows);
-                    // Restored font zoom changes the grid geometry.
-                    (cols, rows) = grid_size(&text, w0 as f32, h0 as f32, app.font_size);
-                }
-                Err(e) => eprintln!("crabby-terminal: ignoring session file: {e}"),
+        // Library load: bounded read, non-regular files
+        // refused (a FIFO would block), distinct errors. A
+        // missing file is the normal first run, not an error.
+        match SessionState::load_from(path) {
+            Ok(state) => {
+                app.restore_state(state, cols, rows);
+                // Restored font zoom changes the grid geometry.
+                (cols, rows) = grid_size(&text, w0 as f32, h0 as f32, app.font_size);
             }
+            Err(e) if path.exists() => {
+                eprintln!("crabby-terminal: ignoring session file: {e}");
+            }
+            Err(_) => {}
         }
     }
     app.poll_all((cols, rows), None);
@@ -3581,8 +3637,8 @@ fn main() {
         if app.poll_a11y_commands(cols, rows) {
             dirty = true;
         }
-        if app.font_save_pending {
-            app.font_save_pending = false;
+        if app.session_save_pending {
+            app.session_save_pending = false;
             save_session(&app, &session_path);
         }
         if app.quit {
@@ -3661,8 +3717,8 @@ fn main() {
                     save_session(&app, &session_path);
                     break;
                 }
-                if app.font_save_pending {
-                    app.font_save_pending = false;
+                if app.session_save_pending {
+                    app.session_save_pending = false;
                     save_session(&app, &session_path);
                 }
                 dirty = true;
@@ -3895,8 +3951,8 @@ fn main() {
                         }
                     }
                 }
-                if app.font_save_pending {
-                    app.font_save_pending = false;
+                if app.session_save_pending {
+                    app.session_save_pending = false;
                     save_session(&app, &session_path);
                 }
                 dirty = true;
@@ -4071,7 +4127,7 @@ mod tests {
             selection: None,
             font_size: FONT_SIZE,
             settings_open: false,
-            font_save_pending: false,
+            session_save_pending: false,
             notice: None,
             pending_copy: None,
             last_click: None,
@@ -4149,15 +4205,15 @@ mod tests {
         // Ctrl+=/-/0 (all funnel through set_font_size).
         app.activate("settings-font-increase", 100, 30);
         assert_eq!(app.font_size, 17.0);
-        assert!(app.font_save_pending);
+        assert!(app.session_save_pending);
         assert!(app.notice.as_deref().unwrap().contains("Ctrl+0 resets"));
-        app.font_save_pending = false;
+        app.session_save_pending = false;
         app.activate("settings-font-decrease", 100, 30);
         app.activate("settings-font-decrease", 100, 30);
         assert_eq!(app.font_size, 15.0);
         app.activate("settings-font-reset", 100, 30);
         assert_eq!(app.font_size, FONT_SIZE);
-        assert!(app.font_save_pending);
+        assert!(app.session_save_pending);
         // Clamp at both ends, never past 9-28pt.
         app.set_font_size(100.0);
         assert_eq!(app.font_size, MAX_FONT_SIZE);
@@ -4170,6 +4226,21 @@ mod tests {
         // Snapshot (what save_session writes) carries the size.
         app.set_font_size(18.0);
         assert_eq!(app.snapshot_state().font_size, 18.0);
+        // Theme: panel button and Ctrl+Shift+L share
+        // cycle_theme; the choice persists in the snapshot.
+        app.session_save_pending = false;
+        let before = app.theme.kind;
+        app.activate("settings-theme-cycle", 100, 30);
+        assert_ne!(app.theme.kind, before);
+        assert!(app.session_save_pending);
+        assert!(app.notice.as_deref().unwrap().contains("Theme:"));
+        assert_eq!(
+            app.snapshot_state().theme,
+            chrome_theme(app.theme.kind)
+        );
+        app.cycle_theme();
+        app.cycle_theme();
+        assert_eq!(app.theme.kind, before, "three cycles return");
         // Toggle/close ids.
         app.activate("settings-close", 100, 30);
         assert!(!app.settings_open);
@@ -4203,6 +4274,8 @@ mod tests {
         assert!(!meta("settings-font-decrease").disabled);
         assert!(!meta("settings-font-reset").disabled);
         assert_eq!(meta("settings-close").label, "Close settings");
+        assert_eq!(meta("settings-theme-cycle").label, "Cycle theme");
+        assert!(!meta("settings-theme-cycle").disabled);
         // Esc in chrome focus closes the panel first.
         app.chrome_focus = true;
         assert!(app.handle_a11y_key(Key::Escape, Modifiers::NONE, 100, 30));

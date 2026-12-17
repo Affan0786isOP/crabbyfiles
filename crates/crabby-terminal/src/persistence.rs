@@ -8,6 +8,7 @@
 //! crabby-terminal-session 1
 //! active <index>
 //! font-size <points>
+//! theme <light|dark|glass>
 //! tab <profile> <cwd> <title>
 //! split <right|down> <ratio-milli> <primary|secondary> <profile> <cwd>
 //! ```
@@ -63,6 +64,44 @@ pub fn clamp_font_size(size: f32) -> f32 {
     }
 }
 
+/// Chrome theme persisted with the session. Own enum (not the
+/// UI crate's) so the library stays UI-free; main maps it to
+/// the renderer's theme kind. Legacy files without a `theme`
+/// line restore as Dark, the standalone default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChromeTheme {
+    Light,
+    #[default]
+    Dark,
+    Glass,
+}
+
+impl ChromeTheme {
+    pub fn key(self) -> &'static str {
+        match self {
+            ChromeTheme::Light => "light",
+            ChromeTheme::Dark => "dark",
+            ChromeTheme::Glass => "glass",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "light" => Some(ChromeTheme::Light),
+            "dark" => Some(ChromeTheme::Dark),
+            "glass" => Some(ChromeTheme::Glass),
+            _ => None,
+        }
+    }
+    /// Ctrl+Shift+L cycle order: Dark -> Glass -> Light -> Dark.
+    pub fn next(self) -> Self {
+        match self {
+            ChromeTheme::Dark => ChromeTheme::Glass,
+            ChromeTheme::Glass => ChromeTheme::Light,
+            ChromeTheme::Light => ChromeTheme::Dark,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabState {
     pub profile: ProfileKind,
@@ -87,6 +126,10 @@ pub struct SessionState {
     /// on start. Files saved before this field existed parse to
     /// the default size.
     pub font_size: f32,
+    /// Chrome theme (Ctrl+Shift+L / settings panel), restored
+    /// on start unless the QA env override names one. Files
+    /// saved before this field existed parse to Dark.
+    pub theme: ChromeTheme,
 }
 
 impl SessionState {
@@ -96,6 +139,7 @@ impl SessionState {
             active,
             split: None,
             font_size: crate::FONT_SIZE,
+            theme: ChromeTheme::default(),
         }
     }
 
@@ -112,6 +156,7 @@ impl SessionState {
             "font-size {}\n",
             format_points(clamp_font_size(self.font_size))
         ));
+        out.push_str(&format!("theme {}\n", self.theme.key()));
         for tab in tabs {
             out.push_str(&format!(
                 "tab\t{}\t{}\t{}\n",
@@ -178,6 +223,19 @@ impl SessionState {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
         };
+        // The session file lists directories/titles; a config
+        // dir we create is owner-only on Unix. An existing
+        // directory keeps its permissions (user's choice).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(&parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         let name = path
@@ -239,6 +297,16 @@ impl SessionState {
     /// Invalid UTF-8 is its own error, not a silent fresh start
     /// indistinguishable from a missing file.
     pub fn load_from(path: &Path) -> Result<SessionState, String> {
+        // Refuse non-regular files before opening: a FIFO at
+        // the session path would block the open forever, and a
+        // device is never a session. (A symlink to a regular
+        // file is the user's own arrangement and still loads;
+        // saves replace the link itself via rename.)
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
         let file = std::fs::File::open(path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         let mut bytes = Vec::new();
@@ -258,7 +326,7 @@ impl SessionState {
     /// Parse a saved session. Err on a missing/foreign header, a
     /// newer version, or an over-cap file; malformed individual
     /// lines are skipped so one bad tab does not lose the rest.
-    /// Singleton records (`active`, `font-size`, `split`) are
+    /// Singleton records (`active`, `font-size`, `theme`, `split`) are
     /// first-wins: a duplicated or appended record cannot
     /// override the one the writer emitted.
     pub fn parse(text: &str) -> Result<SessionState, String> {
@@ -288,8 +356,10 @@ impl SessionState {
             active: 0,
             split: None,
             font_size: crate::FONT_SIZE,
+            theme: ChromeTheme::default(),
         };
-        let (mut seen_active, mut seen_font, mut seen_split) = (false, false, false);
+        let (mut seen_active, mut seen_font, mut seen_theme, mut seen_split) =
+            (false, false, false, false);
         for line in lines {
             if let Some(rest) = line.strip_prefix("active ") {
                 if !seen_active {
@@ -317,6 +387,18 @@ impl SessionState {
                         if let Ok(size) = num.parse::<f32>() {
                             state.font_size = clamp_font_size(size);
                             seen_font = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("theme ") {
+                if !seen_theme {
+                    let mut parts = rest.split_whitespace();
+                    if let (Some(name), None) = (parts.next(), parts.next()) {
+                        if let Some(theme) = ChromeTheme::parse(name) {
+                            state.theme = theme;
+                            seen_theme = true;
                         }
                     }
                 }
@@ -642,6 +724,7 @@ mod tests {
             ],
             active: 1,
             font_size: 16.0,
+            theme: ChromeTheme::Glass,
             split: Some(SplitState {
                 layout,
                 secondary: TabState {
@@ -661,6 +744,7 @@ mod tests {
         assert_eq!(back.tabs.len(), 2);
         assert_eq!(back.active, 1);
         assert_eq!(back.font_size, 16.0);
+        assert_eq!(back.theme, ChromeTheme::Glass);
         assert_eq!(back.tabs[0], state.tabs[0]);
         assert_eq!(back.tabs[1].cwd, PathBuf::from("/home/roshan/my dir"));
         let split = back.split.unwrap();
@@ -727,6 +811,29 @@ mod tests {
         // Serializing an out-of-range in-memory size clamps too.
         state.font_size = 99.0;
         assert!(state.serialize().contains("font-size 28\n"));
+    }
+
+    #[test]
+    fn theme_round_trip_legacy_and_first_wins() {
+        for theme in [ChromeTheme::Light, ChromeTheme::Dark, ChromeTheme::Glass] {
+            let mut state = sample();
+            state.theme = theme;
+            let back = SessionState::parse(&state.serialize()).unwrap();
+            assert_eq!(back.theme, theme);
+        }
+        // Legacy file without the line: Dark default.
+        let legacy =
+            SessionState::parse("crabby-terminal-session 1\nactive 0\ntab\tbash\t/tmp\t\n")
+                .unwrap();
+        assert_eq!(legacy.theme, ChromeTheme::Dark);
+        // First valid record wins; malformed/unknown values are
+        // skipped, not a reset, and do not consume the slot.
+        let text = "crabby-terminal-session 1\ntheme banana\ntheme light junk\ntheme glass\ntheme light\ntab\tbash\t/tmp\t\n";
+        assert_eq!(SessionState::parse(text).unwrap().theme, ChromeTheme::Glass);
+        // Cycle order matches Ctrl+Shift+L.
+        assert_eq!(ChromeTheme::Dark.next(), ChromeTheme::Glass);
+        assert_eq!(ChromeTheme::Glass.next(), ChromeTheme::Light);
+        assert_eq!(ChromeTheme::Light.next(), ChromeTheme::Dark);
     }
 
     #[test]
@@ -846,6 +953,9 @@ mod tests {
         let empty = SessionState::new(Vec::new(), 0);
         assert!(empty.save_to(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // A directory at the session path is refused, not read.
+        let err = SessionState::load_from(path.parent().unwrap()).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
         // Invalid UTF-8 and oversized files are distinct errors.
         std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
         let err = SessionState::load_from(&path).unwrap_err();
