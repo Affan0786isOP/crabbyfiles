@@ -1404,16 +1404,142 @@ impl Sheet {
                 };
             }
             "INDEX" => {
-                // INDEX(range, n) 1-based over the flattened range.
-                if args.len() != 2 {
+                // INDEX(array, row_num[, column_num[, area_num]]),
+                // 1-based, as in Excel. With one index a single
+                // row or column is indexed along its length; a
+                // two-dimensional array with one index (or a 0
+                // row/column) asks for a whole row/column, which
+                // is an honest #VALUE! here as there is no spill
+                // model. Out-of-range indexes are #REF!, indexes
+                // truncate toward zero, and only the selected
+                // cell is evaluated (errors elsewhere in the
+                // array do not propagate). A scalar array is 1x1.
+                // Only one area exists, so area_num must be 1.
+                if args.len() < 2 || args.len() > 4 {
                     return Err("#VALUE!".into());
                 }
-                let values = self.arg_values(&args[0], visiting)?;
-                let n = self.eval(&args[1], visiting)?.as_number()? as i64;
-                if n < 1 || n as usize > values.len() {
+                if args.len() == 4 && self.eval(&args[3], visiting)?.as_number()? as i64 != 1 {
                     return Err("#REF!".into());
                 }
-                return Ok(values[n as usize - 1].clone());
+                let (origin, rows, cols) = match &args[0] {
+                    Expr::Range(a, b) => {
+                        let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
+                        let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
+                        let (rows, cols) = ((r1 - r0 + 1) as i64, (c1 - c0 + 1) as i64);
+                        if rows as u64 * cols as u64 > 100_000 {
+                            return Err("#VALUE!".into());
+                        }
+                        (Some(CellAddr::new(c0, r0)), rows, cols)
+                    }
+                    _ => (None, 1, 1),
+                };
+                let first = self.eval(&args[1], visiting)?.as_number()? as i64;
+                let (row, col) = match args.get(2) {
+                    Some(e) => (first, self.eval(e, visiting)?.as_number()? as i64),
+                    None if rows == 1 && cols > 1 => (1, first),
+                    None if cols == 1 => (first, 1),
+                    None => return Err("#VALUE!".into()),
+                };
+                if row == 0 || col == 0 {
+                    return Err("#VALUE!".into());
+                }
+                if row < 0 || row > rows || col < 0 || col > cols {
+                    return Err("#REF!".into());
+                }
+                return Ok(match origin {
+                    Some(o) => self.eval_cell(
+                        CellAddr::new(o.col + col as u32 - 1, o.row + row as u32 - 1),
+                        visiting,
+                    ),
+                    None => self.eval(&args[0], visiting)?,
+                });
+            }
+            "MATCH" => {
+                // MATCH(lookup, array[, match_type]): 1-based
+                // position in a one-dimensional array. Type 0 is
+                // an exact match (first hit; text lookups support
+                // the * ? ~ wildcards, as in Excel). Type 1 (the
+                // default) finds the largest value <= lookup and
+                // type -1 the smallest value >= lookup, the
+                // array being assumed sorted ascending resp.
+                // descending; ties keep the last position met.
+                // Only same-category keys order against the
+                // lookup (as in XLOOKUP), so text never matches
+                // a number. No candidate is #N/A. Only the sign
+                // of match_type matters (2 and 0.9 act as 1,
+                // -2 as -1, as in Excel/LibreOffice, checked
+                // headless against LibreOffice). Pair with
+                // INDEX for INDEX/MATCH.
+                if args.len() < 2 || args.len() > 3 {
+                    return Err("#VALUE!".into());
+                }
+                let lookup = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &lookup {
+                    return Err(e.clone());
+                }
+                let keys = self.lookup_array(&args[1], visiting)?;
+                let match_type = match args.get(2) {
+                    Some(e) => {
+                        let n = self.eval(e, visiting)?.as_number()?;
+                        if n > 0.0 {
+                            1
+                        } else if n < 0.0 {
+                            -1
+                        } else {
+                            0
+                        }
+                    }
+                    None => 1,
+                };
+                let mut found: Option<usize> = None;
+                for (i, key) in keys.iter().enumerate() {
+                    let hit = match match_type {
+                        0 => match (&lookup, key) {
+                            (CellValue::Text(pat), CellValue::Text(text)) if has_wildcard(pat) => {
+                                wildcard_match(pat, text)
+                            }
+                            _ => lookup_eq(key, &lookup),
+                        },
+                        _ => {
+                            let Some(ord) = lookup_cmp(key, &lookup) else {
+                                continue;
+                            };
+                            let eligible = if match_type == 1 {
+                                ord != std::cmp::Ordering::Greater
+                            } else {
+                                ord != std::cmp::Ordering::Less
+                            };
+                            if !eligible {
+                                continue;
+                            }
+                            // Keep the closest key on the
+                            // requested side; an equal key
+                            // replaces, so ties end on the last.
+                            match found {
+                                None => true,
+                                Some(prev) => {
+                                    let ord_prev = lookup_cmp(key, &keys[prev])
+                                        .unwrap_or(std::cmp::Ordering::Equal);
+                                    if match_type == 1 {
+                                        ord_prev != std::cmp::Ordering::Less
+                                    } else {
+                                        ord_prev != std::cmp::Ordering::Greater
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if hit {
+                        found = Some(i);
+                        if match_type == 0 {
+                            break;
+                        }
+                    }
+                }
+                return match found {
+                    Some(i) => Ok(CellValue::Number(i as f64 + 1.0)),
+                    None => Err("#N/A".into()),
+                };
             }
             "COUNTIF" | "SUMIF" | "AVERAGEIF" => {
                 // COUNTIF(range, criteria); SUMIF/AVERAGEIF(range,
@@ -3220,6 +3346,112 @@ mod tests {
         assert_eq!(val(&h, "E5"), CellValue::Error("#REF!".into()));
         assert_eq!(val(&h, "E6"), CellValue::Error("#REF!".into()));
         assert_eq!(val(&h, "E7"), CellValue::Error("#VALUE!".into()));
+    }
+
+    #[test]
+    fn match_and_index_functions() {
+        // item, qty, price rows 2..5 (apple twice for first-hit
+        // exact matching), plus a sorted numeric column G and a
+        // descending one in H for approximate MATCH.
+        let mut s = Sheet::from_csv(
+            "t",
+            "item,qty,price,,,,lo,hi\napple,10,2,,,,0,50\npear,4,3,,,,10,40\napple,6,2,,,,10,30\nplum,8,5,,,,20,20\n",
+        );
+        let set = |s: &mut Sheet, a: &str, f: &str| {
+            s.set(CellAddr::parse(a).unwrap(), f);
+        };
+        // Exact MATCH: first hit, case-insensitive, wildcards,
+        // horizontal array, and the INDEX/MATCH pair both ways.
+        set(&mut s, "E2", "=MATCH(\"APPLE\",A2:A5,0)");
+        set(&mut s, "E3", "=MATCH(\"p*r\",A2:A5,0)");
+        set(&mut s, "E4", "=MATCH(\"qty\",A1:C1,0)");
+        set(&mut s, "E5", "=INDEX(C2:C5,MATCH(\"pear\",A2:A5,0))");
+        set(
+            &mut s,
+            "E6",
+            "=INDEX(A2:C5,MATCH(\"plum\",A2:A5,0),MATCH(\"price\",A1:C1,0))",
+        );
+        set(&mut s, "E7", "=MATCH(\"fig\",A2:A5,0)");
+        set(&mut s, "E8", "=MATCH(10,A2:A5,0)"); // number never matches text
+        assert_eq!(num(&s, "E2"), 1.0);
+        assert_eq!(num(&s, "E3"), 2.0);
+        assert_eq!(num(&s, "E4"), 2.0);
+        assert_eq!(num(&s, "E5"), 3.0);
+        assert_eq!(num(&s, "E6"), 5.0);
+        assert_eq!(val(&s, "E7"), CellValue::Error("#N/A".into()));
+        assert_eq!(val(&s, "E8"), CellValue::Error("#N/A".into()));
+
+        // Approximate MATCH: type 1 (and the default) takes the
+        // largest value <= lookup, ties on the last position;
+        // type -1 takes the smallest value >= lookup in a
+        // descending array. Below/above the ends is #N/A.
+        set(&mut s, "I2", "=MATCH(15,G2:G5,1)");
+        set(&mut s, "I3", "=MATCH(10,G2:G5)");
+        set(&mut s, "I4", "=MATCH(99,G2:G5,1)");
+        set(&mut s, "I5", "=MATCH(-1,G2:G5,1)");
+        set(&mut s, "J2", "=MATCH(35,H2:H5,-1)");
+        set(&mut s, "J3", "=MATCH(20,H2:H5,-1)");
+        set(&mut s, "J4", "=MATCH(99,H2:H5,-1)");
+        set(&mut s, "J5", "=MATCH(5,H2:H5,-1)");
+        assert_eq!(num(&s, "I2"), 3.0);
+        assert_eq!(num(&s, "I3"), 3.0); // last of the two 10s
+        assert_eq!(num(&s, "I4"), 4.0);
+        assert_eq!(val(&s, "I5"), CellValue::Error("#N/A".into()));
+        assert_eq!(num(&s, "J2"), 2.0); // 40 is smallest >= 35
+        assert_eq!(num(&s, "J3"), 4.0);
+        assert_eq!(val(&s, "J4"), CellValue::Error("#N/A".into()));
+        assert_eq!(num(&s, "J5"), 4.0);
+
+        // INDEX shapes: column, single row along its length,
+        // two-dimensional row+column, reversed range, scalar,
+        // truncated index, and an error elsewhere in the array
+        // not propagating into the selected cell.
+        set(&mut s, "E9", "=INDEX(B2:B5,4)");
+        set(&mut s, "E10", "=INDEX(A1:C1,3)");
+        set(&mut s, "E11", "=INDEX(A2:C5,2,3)");
+        set(&mut s, "E12", "=INDEX(C5:A2,1,1)");
+        set(&mut s, "E13", "=INDEX(42,1)");
+        set(&mut s, "E14", "=INDEX(B2:B5,2.9)");
+        set(&mut s, "B6", "=1/0");
+        set(&mut s, "E15", "=INDEX(B2:B6,1)");
+        assert_eq!(num(&s, "E9"), 8.0);
+        assert_eq!(val(&s, "E10"), CellValue::Text("price".into()));
+        assert_eq!(num(&s, "E11"), 3.0);
+        assert_eq!(val(&s, "E12"), CellValue::Text("apple".into()));
+        assert_eq!(num(&s, "E13"), 42.0);
+        assert_eq!(num(&s, "E14"), 4.0);
+        assert_eq!(num(&s, "E15"), 10.0);
+
+        // Only the sign of match_type matters.
+        set(&mut s, "I6", "=MATCH(15,G2:G5,2)");
+        set(&mut s, "I7", "=MATCH(15,G2:G5,0.9)");
+        set(&mut s, "J6", "=MATCH(35,H2:H5,-2)");
+        assert_eq!(num(&s, "I6"), 3.0);
+        assert_eq!(num(&s, "I7"), 3.0);
+        assert_eq!(num(&s, "J6"), 2.0);
+
+        // Honest errors, no panic: whole-row/column INDEX is
+        // #VALUE! (no spill), out-of-range is #REF!, bad
+        // arity / 2-D MATCH array is #VALUE!, and a lookup
+        // error propagates.
+        for (addr, formula, err) in [
+            ("K2", "=INDEX(A2:C5,2)", "#VALUE!"),
+            ("K3", "=INDEX(A2:C5,0,2)", "#VALUE!"),
+            ("K4", "=INDEX(A2:C5,2,0)", "#VALUE!"),
+            ("K5", "=INDEX(B2:B5,5)", "#REF!"),
+            ("K6", "=INDEX(B2:B5,-1)", "#REF!"),
+            ("K7", "=INDEX(A2:C5,1,4)", "#REF!"),
+            ("K8", "=INDEX(B2:B5)", "#VALUE!"),
+            ("K10", "=MATCH(\"pear\",A2:B5,0)", "#VALUE!"),
+            ("K11", "=MATCH(\"pear\")", "#VALUE!"),
+            ("K12", "=MATCH(1/0,A2:A5,0)", "#DIV/0!"),
+            ("K13", "=INDEX(A2:C5,1,1,2)", "#REF!"),
+        ] {
+            set(&mut s, addr, formula);
+            assert_eq!(val(&s, addr), CellValue::Error(err.into()), "{formula}");
+        }
+        set(&mut s, "K14", "=INDEX(A2:C5,2,2,1)");
+        assert_eq!(num(&s, "K14"), 4.0);
     }
 
     #[test]
