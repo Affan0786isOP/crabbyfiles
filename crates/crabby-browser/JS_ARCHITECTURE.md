@@ -79,14 +79,21 @@ Rejected alternatives:
   `Promise` (then/catch/finally, resolve/reject/all over settled
   inputs), timers and `requestAnimationFrame` drained after load,
   synchronous `fetch()` returning a settled promise with
-  `text()`/`json()`, in-memory `localStorage`/`sessionStorage`.
+  `text()`/`json()`, per-origin persistent `localStorage`
+  (`src/storage.rs`, 5 MiB quota) and separate per-load
+  `sessionStorage`, both with `length`/`key()`/`clear()`.
 - DOM: `getElementById`, `querySelector(All)` (same selector
   subset as CSS), `getElementsByTagName/ClassName`, `textContent`,
   `innerHTML` get/set, attributes, `classList`, `style` proxy
   writing into the `style` attribute, `createElement`,
   `createTextNode`, `appendChild`, `remove`, `document.title`,
   `document.write`, `addEventListener` with `DOMContentLoaded`
-  and `load` fired, programmatic `click()` dispatch.
+  and `load` fired, programmatic `click()` dispatch. The
+  shell retains the runtime (`PageRuntime`) after load and
+  dispatches real click/keydown/input/change/submit/reset
+  events with capture/bubble, inline `on*` and property
+  handlers, `once`/`capture`, `removeEventListener`,
+  `dispatchEvent` and `preventDefault`.
 - Scripts: inline and external `src=` in document order
   (modules deferred), shared globals for classics, per-script
   error isolation, caps (64 scripts, 512 KiB each, 5M steps,
@@ -139,20 +146,18 @@ Rejected alternatives:
   heavy tree surgery a stale handle can point at a different
   node. Detached `createElement` nodes live in an interpreter
   store until appended.
-- Shell mouse/keyboard events do not dispatch into the page yet;
-  only `DOMContentLoaded`/`load` and programmatic `click()` fire.
-- `location.href = ...` is recorded and surfaced in the status
-  bar, not followed yet. `alert()` is recorded, not shown.
-  Storage is per-load memory, not persisted. `Math.random` is a
+- `location.href = ...` is followed by the shell with loop
+  protection; `alert()` queues a modal dialog.
+  `confirm()`/`prompt()` cannot block the synchronous
+  interpreter and return the cancel answer (labeled).
+  `Math.random` is a
   deterministic xorshift per load. Fetch/timers are synchronous
   (delay ignored, interval fires once).
 
 ## Next steps, in order
 
-1. Dispatch shell clicks/keys to page listeners; follow
-   script-requested navigation with a redirect-loop guard.
-2. Webfont fetch/decode/render per `WEBFONTS.md` (WOFF + TTF/OTF
-   first; Brotli decision for WOFF2).
-3. JS depth as real pages demand it: block scoping/TDZ,
+1. Brotli decision for WOFF2 webfonts (`WEBFONTS.md`).
+2. JS depth as real pages demand it: block scoping/TDZ,
    generators, optional-call short-circuiting;
    re-evaluate Boa if the subset ceiling becomes the bottleneck.
+3. Service-worker wiring per `SERVICE_WORKER.md`.
