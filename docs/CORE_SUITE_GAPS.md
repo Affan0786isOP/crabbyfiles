@@ -929,13 +929,22 @@ nothing here claims real-Windows/Mac proof.
   archive browsing has no password prompt; no UI surface
   changed, so no new screenshots.
 
+- Media: SILK/Hybrid Opus LP-layer stage-1 parsing
+  (PR #30) — config, VAD/LBRR header, stereo weights,
+  frame type, gains, LSF stage-1 index on libopus
+  fixtures; no PCM synthesis yet (see Remaining).
+
 ## Remaining, ranked
 
-1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
-   intensity-stereo application + playback wiring (ADTS
-   index, config parsing, dequantizer, IMDCT/filterbank and
-   Huffman spectral/scalefactor decoding landed rounds 4-5;
-   still indexed-only until those tools are applied),
+1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
+   stage-1 parsing landed PR #30: header/LBRR/stereo
+   weights/frame type/gains/LSF stage-1 on libopus
+   fixtures; LSF stage-2, pitch/LTP, excitation, LPC
+   synthesis still missing), AAC TNS/PNS/intensity-stereo
+   application + playback wiring (ADTS index, config
+   parsing, dequantizer, IMDCT/filterbank and Huffman
+   spectral/scalefactor decoding landed rounds 4-5; still
+   indexed-only until those tools are applied),
    video frame decoding, WASAPI/CoreAudio output backends.
    Largest honest-stub surface in the suite. (CEA-708
    decoding and ALAC synthesis landed; see Closed.)

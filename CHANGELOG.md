@@ -7,6 +7,26 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (SILK/Hybrid Opus stage-1 parsing, 2026-12-17)
+- **Media**: new `silk` module parses the Opus LP layer
+  (RFC 6716 §4.2) through the first frame's LSF stage-1
+  index: config derivation (bandwidth, internal rate,
+  frames/subframes, LPC order), VAD/LBRR header bits,
+  per-frame LBRR flags, stereo prediction weights (Q13)
+  and mid-only flag, frame type, subframe log/linear gains,
+  and the normalized-LSF stage-1 index, reusing the CELT
+  range decoder. Verified on new FFmpeg/libopus fixtures
+  (SILK NB, NB 60 ms, WB stereo with FEC/LBRR, Hybrid SWB)
+  plus the existing Hybrid/SILK fixture; header bits match
+  the RFC's MSB-extraction property. This is not PCM
+  synthesis: LSF stage-2/reconstruction, pitch/LTP,
+  excitation, LPC synthesis, unmixing, resampling, and the
+  Hybrid CELT band remain missing, and Opus stays
+  indexed-only (`decodable()` false). Tables transcribed
+  from RFC 6716 Tables 4, 6–14; provenance of the larger
+  remaining SILK tables is a coordinator decision. No UI
+  change, no screenshots, no new dependencies.
+
 ### Added (Task Manager screenshot states, 2026-12-16)
 - **Task Manager**: new headless QA render states
   `CRABBY_TM_RENDER_STATE=end-confirm` (armed End-task
