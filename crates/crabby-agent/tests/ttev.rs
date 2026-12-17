@@ -970,3 +970,230 @@ fn edit_copy_and_priority_flow_with_confirmation_and_undo() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn editor_whole_app_verbs_are_dispatched_with_gates() {
+    // replace_all_regex / sort_lines / trim_trailing_whitespace /
+    // document_stats were catalogued by the editor facade but had
+    // no adapter spec or dispatch arm, so they surfaced as
+    // unavailable stubs (UnknownAction on direct call).
+    let base = temp_workspace("editor-verbs");
+    std::fs::write(base.join("workspace/words.txt"), "zebra9  \napple1\n").unwrap();
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        grants: vec!["text_editor.*".into(), "bus.undo".into()],
+        allow_editor_body: true,
+        trust_client_confirmation: true,
+        trash_dir: Some(base.join("trash")),
+        actor: "test".into(),
+        ..Default::default()
+    };
+    let mut reg = opts.build_registry().unwrap();
+    reg.set_prompt(Box::new(|_| true));
+    // Catalog: available, honest classification, totals unchanged.
+    assert_eq!(reg.descriptors().len(), 352);
+    for (id, mutates, sensitive) in [
+        ("text_editor.replace_all_regex", true, false),
+        ("text_editor.sort_lines", true, false),
+        ("text_editor.trim_trailing_whitespace", true, false),
+        ("text_editor.document_stats", false, true),
+    ] {
+        let (desc, allowed, _) = reg
+            .descriptors()
+            .into_iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert!(desc.available, "{id}");
+        assert!(allowed, "{id}");
+        assert_eq!(desc.mutates, mutates, "{id}");
+        assert_eq!(desc.sensitive, sensitive, "{id}");
+        assert!(!desc.host_confirmation_only, "{id}");
+        assert_eq!(desc.requires_confirmation, mutates, "{id}");
+    }
+    let opened = reg
+        .call(
+            "test",
+            "text_editor.open_path",
+            &args(vec![(
+                "path",
+                Json::s(base.join("workspace/words.txt").to_string_lossy()),
+            )]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    let tab = opened.get("index").unwrap().as_f64().unwrap();
+    // Stats: counts only.
+    let stats = reg
+        .call(
+            "test",
+            "text_editor.document_stats",
+            &args(vec![("tab", Json::Num(tab))]),
+            CallOptions::default(),
+            101,
+        )
+        .unwrap();
+    assert_eq!(stats.get("lines").and_then(Json::as_f64), Some(3.0));
+    assert_eq!(stats.get("words").and_then(Json::as_f64), Some(2.0));
+    // Regex replace-all dispatches and undoes.
+    let replaced = reg
+        .call(
+            "test",
+            "text_editor.replace_all_regex",
+            &args(vec![
+                ("tab", Json::Num(tab)),
+                ("pattern", Json::s(r"([a-z]+)(\d)")),
+                ("replacement", Json::s("$2$1")),
+            ]),
+            confirmed(),
+            102,
+        )
+        .unwrap();
+    assert_eq!(replaced.get("replaced").and_then(Json::as_f64), Some(2.0));
+    let undo_id = replaced
+        .get("undo_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(&undo_id))]),
+        confirmed(),
+        103,
+    )
+    .unwrap();
+    // Identical replacement: count reported, no undo token (an
+    // undo token here would revert a prior, unrelated edit).
+    let same = reg
+        .call(
+            "test",
+            "text_editor.replace_all_regex",
+            &args(vec![
+                ("tab", Json::Num(tab)),
+                ("pattern", Json::s("zebra")),
+                ("replacement", Json::s("zebra")),
+            ]),
+            confirmed(),
+            104,
+        )
+        .unwrap();
+    assert_eq!(same.get("replaced").and_then(Json::as_f64), Some(1.0));
+    assert!(matches!(same.get("undo_id"), Some(Json::Null)));
+    let same = reg
+        .call(
+            "test",
+            "text_editor.replace_all",
+            &args(vec![
+                ("tab", Json::Num(tab)),
+                ("query", Json::s("zebra")),
+                ("replacement", Json::s("zebra")),
+            ]),
+            confirmed(),
+            105,
+        )
+        .unwrap();
+    assert!(matches!(same.get("undo_id"), Some(Json::Null)));
+    // Trim, then sort; sorting again is a no-op with no token.
+    let trimmed = reg
+        .call(
+            "test",
+            "text_editor.trim_trailing_whitespace",
+            &args(vec![("tab", Json::Num(tab))]),
+            confirmed(),
+            106,
+        )
+        .unwrap();
+    assert_eq!(
+        trimmed.get("lines_changed").and_then(Json::as_f64),
+        Some(1.0)
+    );
+    let sorted = reg
+        .call(
+            "test",
+            "text_editor.sort_lines",
+            &args(vec![("tab", Json::Num(tab))]),
+            confirmed(),
+            107,
+        )
+        .unwrap();
+    assert_eq!(sorted.get("changed").and_then(Json::as_bool), Some(true));
+    let body = reg
+        .call(
+            "test",
+            "text_editor.read_document",
+            &args(vec![("tab", Json::Num(tab))]),
+            CallOptions::default(),
+            108,
+        )
+        .unwrap();
+    assert_eq!(
+        body.get("text").and_then(Json::as_str),
+        Some("apple1\nzebra9\n")
+    );
+    let sorted = reg
+        .call(
+            "test",
+            "text_editor.sort_lines",
+            &args(vec![("tab", Json::Num(tab))]),
+            confirmed(),
+            109,
+        )
+        .unwrap();
+    assert_eq!(sorted.get("changed").and_then(Json::as_bool), Some(false));
+    assert!(matches!(sorted.get("undo_id"), Some(Json::Null)));
+    // Audit carries no pattern or body text.
+    for entry in reg.audit_log() {
+        assert!(!entry.detail.contains("zebra"), "{}", entry.detail);
+        assert!(!entry.detail.contains("[a-z]"), "{}", entry.detail);
+    }
+    // Without the body capability, stats and regex replace
+    // refuse at the facade gate even with a wildcard grant.
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        grants: vec!["text_editor.*".into()],
+        trust_client_confirmation: true,
+        trash_dir: Some(base.join("trash")),
+        actor: "test".into(),
+        ..Default::default()
+    };
+    let mut reg = opts.build_registry().unwrap();
+    reg.set_prompt(Box::new(|_| true));
+    // Tab 0 is the initial untitled tab; the body gate is
+    // checked before tab contents matter.
+    for (id, a) in [
+        (
+            "text_editor.document_stats",
+            args(vec![("tab", Json::Num(0.0))]),
+        ),
+        (
+            "text_editor.replace_all_regex",
+            args(vec![
+                ("tab", Json::Num(0.0)),
+                ("pattern", Json::s("zebra")),
+                ("replacement", Json::s("x")),
+            ]),
+        ),
+    ] {
+        let err = reg.call("test", id, &a, confirmed(), 201).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}");
+    }
+    // Readonly grant excludes the sensitive stats read and the
+    // mutations.
+    let mut reg = registry(&base, &["readonly"]);
+    for (id, a) in [
+        (
+            "text_editor.document_stats",
+            args(vec![("tab", Json::Num(0.0))]),
+        ),
+        (
+            "text_editor.sort_lines",
+            args(vec![("tab", Json::Num(0.0))]),
+        ),
+    ] {
+        let err = reg.call("test", id, &a, confirmed(), 300).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
