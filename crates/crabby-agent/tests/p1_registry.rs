@@ -230,9 +230,10 @@ fn every_facade_action_registered_exactly_once() {
     }
     let actual: BTreeSet<String> = ids.iter().map(|s| s.to_string()).collect();
     assert_eq!(actual, expected);
-    // Catalog verbs (incl. store.revoked_installed) + extras
-    // (incl. archive.probe); count exact after whole-app landing.
-    assert_eq!(actual.len(), 117);
+    // Catalog verbs (grown with the whole-app rounds) + 3
+    // extras (incl. archive.probe). Set equality above is
+    // the real check; this pins the total.
+    assert_eq!(actual.len(), 122);
 }
 
 #[test]
