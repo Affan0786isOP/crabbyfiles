@@ -44,7 +44,26 @@
 //! which completes with a configured client id until Crabby
 //! registers its own.
 //!
-//! Honest limits: QRESYNC seq-match-data is never sent (the
+//! SMTP submission uses PIPELINING (RFC 2920: `MAIL FROM` +
+//! all `RCPT TO` in one flush, replies read in order, a failed
+//! `MAIL FROM` drains the queued `RCPT TO` replies before
+//! `RSET`), CHUNKING/`BDAT` (RFC 3030: exact byte-count chunks,
+//! no dot-stuffing; chosen automatically for large messages
+//! when advertised, or forced via `SmtpClient::send_bdat`),
+//! SIZE (RFC 1870: pre-flight refusal over the advertised
+//! limit plus a `SIZE=` MAIL parameter) and 8BITMIME
+//! (RFC 6152: `BODY=8BITMIME` when the raw message carries
+//! non-ASCII bytes, which `build_raw`'s 8bit body can).
+//! Enhanced status codes (RFC 3463) on the final reply are
+//! surfaced on the receipt. All of it is mock-server tested.
+//!
+//! Honest limits: BDAT chunks are sent stop-and-wait (each
+//! chunk's 250 is read before the next chunk) rather than
+//! pipelined together, so a mid-message rejection can `RSET`
+//! cleanly; BINARYMIME is never negotiated (content is
+//! CRLF-normalized text, so `BODY=BINARYMIME` would be a lie);
+//! no SMTPUTF8 (RFC 6531) or DSN (RFC 3461) parameters are
+//! sent. QRESYNC seq-match-data is never sent (the
 //! known-UIDs form is used; omitted when it would exceed the
 //! UID-set cap, in which case the server reports every
 //! expunge since the modseq), no SASL-IR,
@@ -2931,12 +2950,66 @@ impl OutgoingMessage {
 
 // ---------------------------------------------------------------- SMTP
 
+/// How the message body crossed the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmtpBodyTransport {
+    /// Classic `DATA` with dot-stuffing (RFC 5321).
+    Data,
+    /// `BDAT` chunks (RFC 3030 CHUNKING); `chunks` counts the
+    /// BDAT commands sent, the last carrying `LAST`.
+    Bdat { chunks: u32 },
+}
+
+/// Bytes per `BDAT` chunk. 64 KiB keeps each stop-and-wait
+/// round trip's payload large enough to matter on a slow link
+/// while bounding how much is re-sent if a chunk is refused.
+pub const BDAT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// `send` switches from `DATA` to `BDAT` at this size when the
+/// server advertises CHUNKING: below it the DATA terminator
+/// scan/dot-stuffing cost is noise, above it exact byte counts
+/// win (and a mid-message size refusal arrives per chunk
+/// instead of after the whole upload).
+pub const BDAT_AUTO_THRESHOLD_BYTES: usize = 256 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtpReceipt {
     pub accepted: Vec<String>,
     pub rejected: Vec<(String, String)>,
     /// Server's final 250 text (usually carries a queue id).
     pub server_reply: String,
+    /// RFC 3463 enhanced status code from the final reply
+    /// (e.g. `2.0.0`), when the server sent one.
+    pub enhanced_code: Option<String>,
+    /// Body transport actually used, and whether the envelope
+    /// commands were pipelined (RFC 2920) — reported, not
+    /// assumed, so the UI/queue never claims a fast path the
+    /// server did not offer.
+    pub body_transport: SmtpBodyTransport,
+    pub pipelined_envelope: bool,
+}
+
+/// Parse an RFC 3463 enhanced status code (`2.0.0`, `5.7.26`)
+/// from the start of an SMTP reply line's text. Returns `None`
+/// for plain text replies; the class digit must match the
+/// reply code's class so a queue id like `2.0.0abc` or a
+/// version string is not mistaken for one.
+pub fn parse_enhanced_code(reply_code: u16, text: &str) -> Option<String> {
+    let first = text.split_whitespace().next()?;
+    let mut parts = first.split('.');
+    let class: u16 = parts.next()?.parse().ok()?;
+    let subject: u16 = parts.next()?.parse().ok()?;
+    let detail: u16 = parts.next()?.parse().ok()?;
+    if parts.next().is_some()
+        || !(2..=5).contains(&class)
+        || class != reply_code / 100
+        || subject > 999
+        || detail > 999
+        || first.len() > 11
+    {
+        return None;
+    }
+    Some(format!("{class}.{subject}.{detail}"))
 }
 
 struct SmtpReply {
@@ -2997,6 +3070,33 @@ impl<T: Transport> SmtpClient<T> {
         self.extensions
             .iter()
             .any(|e| e.split_whitespace().next() == Some(name))
+    }
+    /// RFC 2920 PIPELINING advertised in the last EHLO reply.
+    pub fn supports_pipelining(&self) -> bool {
+        self.has_ext("PIPELINING")
+    }
+    /// RFC 3030 CHUNKING (`BDAT`) advertised in the last EHLO.
+    pub fn supports_chunking(&self) -> bool {
+        self.has_ext("CHUNKING")
+    }
+    /// RFC 6152 8BITMIME advertised in the last EHLO reply.
+    pub fn supports_8bitmime(&self) -> bool {
+        self.has_ext("8BITMIME")
+    }
+    /// RFC 1870 SIZE limit in bytes. `None` when SIZE is not
+    /// advertised or advertised as `SIZE 0` (no fixed limit).
+    pub fn max_message_size(&self) -> Option<u64> {
+        self.extensions
+            .iter()
+            .find_map(|e| {
+                let mut parts = e.split_whitespace();
+                if parts.next() == Some("SIZE") {
+                    parts.next().and_then(|n| n.parse::<u64>().ok())
+                } else {
+                    None
+                }
+            })
+            .filter(|n| *n > 0)
     }
     fn auth_mechanisms(&self) -> Vec<String> {
         self.extensions
@@ -3188,13 +3288,49 @@ impl<T: Transport> SmtpClient<T> {
     }
 
     /// Submit one message: MAIL FROM, RCPT TO per recipient
-    /// (partial rejection is reported, not hidden), DATA with
-    /// dot-stuffing.
+    /// (partial rejection is reported, not hidden), then the
+    /// body. The envelope is pipelined when the server
+    /// advertises PIPELINING (RFC 2920); the body goes by
+    /// `BDAT` (RFC 3030) when CHUNKING is advertised and the
+    /// message is at least [`BDAT_AUTO_THRESHOLD_BYTES`],
+    /// otherwise by dot-stuffed `DATA`. Over the advertised
+    /// SIZE limit (RFC 1870) the message is refused before
+    /// `MAIL FROM` is sent.
     pub fn send(
         &mut self,
         envelope_from: &str,
         recipients: &[String],
         raw_message: &str,
+    ) -> MailResult<SmtpReceipt> {
+        self.send_inner(envelope_from, recipients, raw_message, None)
+    }
+
+    /// Like [`SmtpClient::send`] but forces the RFC 3030
+    /// `BDAT` body transport at any size. Errors with
+    /// [`MailError::Unsupported`] before sending anything when
+    /// the server did not advertise CHUNKING — never silently
+    /// falls back to DATA, so callers testing/depending on
+    /// exact byte-count transfer know what happened.
+    pub fn send_bdat(
+        &mut self,
+        envelope_from: &str,
+        recipients: &[String],
+        raw_message: &str,
+    ) -> MailResult<SmtpReceipt> {
+        if !self.supports_chunking() {
+            return Err(MailError::Unsupported(
+                "server does not advertise CHUNKING (BDAT)".into(),
+            ));
+        }
+        self.send_inner(envelope_from, recipients, raw_message, Some(true))
+    }
+
+    fn send_inner(
+        &mut self,
+        envelope_from: &str,
+        recipients: &[String],
+        raw_message: &str,
+        force_bdat: Option<bool>,
     ) -> MailResult<SmtpReceipt> {
         check_no_injection("envelope sender", envelope_from)?;
         if !is_valid_email(envelope_from) {
@@ -3209,23 +3345,76 @@ impl<T: Transport> SmtpClient<T> {
                 return invalid(format!("invalid recipient {rcpt:?}"));
             }
         }
-        self.conn
-            .write_line(&format!("MAIL FROM:<{envelope_from}>"))?;
-        self.expect(&[250], "MAIL FROM", None)?;
-        let mut accepted = Vec::new();
-        let mut rejected = Vec::new();
-        for rcpt in recipients {
-            self.conn.write_line(&format!("RCPT TO:<{rcpt}>"))?;
-            let reply = self.read_reply()?;
-            if reply.code == 250 || reply.code == 251 {
-                accepted.push(rcpt.clone());
-            } else {
-                rejected.push((
-                    rcpt.clone(),
-                    scrub(&format!("{} {}", reply.code, reply.lines.join(" ")), None),
-                ));
+        // CRLF-normalize once; both transports send this form.
+        // DATA additionally dot-stuffs, BDAT sends it verbatim
+        // under exact byte counts.
+        let normalized = raw_message
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n");
+        let body = normalized.as_bytes();
+        if let Some(limit) = self.max_message_size() {
+            if body.len() as u64 > limit {
+                return Err(MailError::Server(format!(
+                    "message is {} bytes, over the server's advertised SIZE limit of {limit} bytes; not sent",
+                    body.len()
+                )));
             }
         }
+        let use_bdat = force_bdat
+            .unwrap_or(self.supports_chunking() && body.len() >= BDAT_AUTO_THRESHOLD_BYTES);
+        // MAIL FROM parameters, only for extensions the server
+        // actually advertised: SIZE= (RFC 1870) and
+        // BODY=8BITMIME (RFC 6152) when the raw bytes are not
+        // plain ASCII (build_raw emits an 8bit UTF-8 body).
+        let mut mail_cmd = format!("MAIL FROM:<{envelope_from}>");
+        if self.has_ext("SIZE") {
+            mail_cmd.push_str(&format!(" SIZE={}", body.len()));
+        }
+        if body.iter().any(|b| *b >= 0x80) && self.supports_8bitmime() {
+            mail_cmd.push_str(" BODY=8BITMIME");
+        }
+        let pipelined = self.supports_pipelining();
+        let (accepted, rejected) = if pipelined {
+            // RFC 2920: one flush for the whole envelope group,
+            // then read exactly one reply per command, in order.
+            let mut group = String::new();
+            group.push_str(&mail_cmd);
+            group.push_str("\r\n");
+            for rcpt in recipients {
+                group.push_str(&format!("RCPT TO:<{rcpt}>\r\n"));
+            }
+            self.conn.write_all(group.as_bytes())?;
+            let mail_reply = self.read_reply()?;
+            let mut rcpt_replies = Vec::with_capacity(recipients.len());
+            for _ in recipients {
+                rcpt_replies.push(self.read_reply()?);
+            }
+            if mail_reply.code != 250 {
+                // RCPT replies (typically 503) are already
+                // drained above; RSET leaves a clean session.
+                let _ = self.conn.write_line("RSET");
+                let _ = self.read_reply();
+                return Err(MailError::Server(scrub(
+                    &format!(
+                        "MAIL FROM: {} {}",
+                        mail_reply.code,
+                        mail_reply.lines.join(" ")
+                    ),
+                    None,
+                )));
+            }
+            collect_rcpt_outcomes(recipients, rcpt_replies)
+        } else {
+            self.conn.write_line(&mail_cmd)?;
+            self.expect(&[250], "MAIL FROM", None)?;
+            let mut replies = Vec::with_capacity(recipients.len());
+            for rcpt in recipients {
+                self.conn.write_line(&format!("RCPT TO:<{rcpt}>"))?;
+                replies.push(self.read_reply()?);
+            }
+            collect_rcpt_outcomes(recipients, replies)
+        };
         if accepted.is_empty() {
             let _ = self.conn.write_line("RSET");
             let _ = self.read_reply();
@@ -3238,27 +3427,84 @@ impl<T: Transport> SmtpClient<T> {
                     .join(", ")
             )));
         }
+        let (reply, body_transport) = if use_bdat {
+            self.send_body_bdat(body)?
+        } else {
+            (self.send_body_data(&normalized)?, SmtpBodyTransport::Data)
+        };
+        Ok(SmtpReceipt {
+            accepted,
+            rejected,
+            enhanced_code: reply
+                .lines
+                .first()
+                .and_then(|l| parse_enhanced_code(reply.code, l)),
+            server_reply: scrub(&reply.lines.join(" "), None),
+            body_transport,
+            pipelined_envelope: pipelined,
+        })
+    }
+
+    /// Dot-stuffed `DATA` body (RFC 5321). `normalized` is
+    /// CRLF line endings throughout.
+    fn send_body_data(&mut self, normalized: &str) -> MailResult<SmtpReply> {
         self.conn.write_line("DATA")?;
         self.expect(&[354], "DATA", None)?;
-        let normalized = raw_message.replace("\r\n", "\n").replace('\r', "\n");
         let mut payload = String::new();
-        for line in normalized.split('\n') {
+        for line in normalized.split("\r\n") {
             if line.starts_with('.') {
                 payload.push('.');
             }
             payload.push_str(line);
             payload.push_str("\r\n");
         }
-        // split() leaves a trailing empty piece when raw ends with
-        // a newline, which already produced the final CRLF above.
+        // split() leaves a trailing empty piece when the message
+        // ends with CRLF, which already produced the final CRLF.
         payload.push_str(".\r\n");
         self.conn.write_all(payload.as_bytes())?;
-        let reply = self.expect(&[250], "message body", None)?;
-        Ok(SmtpReceipt {
-            accepted,
-            rejected,
-            server_reply: scrub(&reply.lines.join(" "), None),
-        })
+        self.expect(&[250], "message body", None)
+    }
+
+    /// `BDAT` body (RFC 3030): exact byte-count chunks, no
+    /// dot-stuffing, final chunk flagged `LAST`. Chunks are
+    /// stop-and-wait (see module docs); a refused chunk aborts
+    /// the transaction with `RSET` so the session stays usable
+    /// and the server discards the partial message. An empty
+    /// body is a single `BDAT 0 LAST`.
+    fn send_body_bdat(&mut self, body: &[u8]) -> MailResult<(SmtpReply, SmtpBodyTransport)> {
+        let mut chunks: u32 = 0;
+        let mut offset = 0usize;
+        loop {
+            let end = (offset + BDAT_CHUNK_BYTES).min(body.len());
+            let last = end == body.len();
+            let cmd = if last {
+                format!("BDAT {} LAST", end - offset)
+            } else {
+                format!("BDAT {}", end - offset)
+            };
+            self.conn.write_line(&cmd)?;
+            if end > offset {
+                self.conn.write_all(&body[offset..end])?;
+            }
+            chunks += 1;
+            let reply = self.read_reply()?;
+            if reply.code != 250 {
+                let _ = self.conn.write_line("RSET");
+                let _ = self.read_reply();
+                return Err(MailError::Server(scrub(
+                    &format!(
+                        "BDAT chunk {chunks} refused: {} {}",
+                        reply.code,
+                        reply.lines.join(" ")
+                    ),
+                    None,
+                )));
+            }
+            if last {
+                return Ok((reply, SmtpBodyTransport::Bdat { chunks }));
+            }
+            offset = end;
+        }
     }
 
     pub fn send_outgoing(&mut self, msg: &OutgoingMessage) -> MailResult<SmtpReceipt> {
@@ -3271,6 +3517,27 @@ impl<T: Transport> SmtpClient<T> {
         let _ = self.read_reply();
         self.state = ConnectionState::Disconnected;
     }
+}
+
+/// Split RCPT TO replies into accepted/rejected, preserving
+/// recipient order. 251 (forwarded) counts as accepted.
+fn collect_rcpt_outcomes(
+    recipients: &[String],
+    replies: Vec<SmtpReply>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    for (rcpt, reply) in recipients.iter().zip(replies) {
+        if reply.code == 250 || reply.code == 251 {
+            accepted.push(rcpt.clone());
+        } else {
+            rejected.push((
+                rcpt.clone(),
+                scrub(&format!("{} {}", reply.code, reply.lines.join(" ")), None),
+            ));
+        }
+    }
+    (accepted, rejected)
 }
 
 fn ehlo_domain_for(email: &str) -> String {
@@ -5222,6 +5489,9 @@ mod tests {
                 accepted: entry.recipients.clone(),
                 rejected: vec![],
                 server_reply: "queued".into(),
+                enhanced_code: None,
+                body_transport: SmtpBodyTransport::Data,
+                pipelined_envelope: false,
             })
         });
         assert_eq!(report.sent_ids, vec!["q1"]);
@@ -7077,5 +7347,365 @@ mod tests {
             99,
         )];
         assert!(msg.build_raw().is_err());
+    }
+    // ---------------- SMTP PIPELINING/CHUNKING/SIZE mock ----------------
+
+    /// SMTP responder advertising PIPELINING, CHUNKING,
+    /// 8BITMIME and SIZE. `require_pipeline` withholds every
+    /// envelope reply until MAIL + both RCPT lines have been
+    /// read, so only a client that truly pipelines (RFC 2920)
+    /// completes. `mail_fail_once` refuses the first MAIL FROM
+    /// (553) and its RCPTs (503). `bdat_fail_chunk` refuses
+    /// that 1-based BDAT chunk once with 552. BDAT payloads are
+    /// recorded as `BDAT> len=.. last=.. sum=..` plus, when
+    /// small, an escaped `BDATDATA> ..` content line.
+    fn smtp_ext_handler(
+        size_limit: u64,
+        require_pipeline: bool,
+        mail_fail_once: bool,
+        bdat_fail_chunk: Option<u32>,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(w, "220 mock.example.com ESMTP ready\r\n");
+            let mut mail_failed = false;
+            let mut mail_fail_pending = mail_fail_once;
+            let mut bdat_chunk = 0u32;
+            let mut bdat_fail_pending = bdat_fail_chunk;
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    send(
+                        w,
+                        &format!(
+                            "250-mock.example.com greets you\r\n250-PIPELINING\r\n250-CHUNKING\r\n250-8BITMIME\r\n250 SIZE {size_limit}\r\n"
+                        ),
+                    );
+                } else if upper.starts_with("MAIL FROM") {
+                    if require_pipeline {
+                        // Read both RCPT lines before replying to
+                        // anything: a stop-and-wait client hangs.
+                        let rcpt1 = recv(r, t);
+                        let rcpt2 = recv(r, t);
+                        send(w, "250 2.1.0 sender ok\r\n");
+                        for rcpt in [rcpt1, rcpt2] {
+                            if rcpt.to_ascii_uppercase().contains("REJECT@") {
+                                send(w, "550 5.1.1 mailbox unavailable\r\n");
+                            } else {
+                                send(w, "250 2.1.5 recipient ok\r\n");
+                            }
+                        }
+                    } else if mail_fail_pending {
+                        mail_fail_pending = false;
+                        mail_failed = true;
+                        send(w, "553 5.7.1 sender refused\r\n");
+                    } else {
+                        mail_failed = false;
+                        send(w, "250 2.1.0 sender ok\r\n");
+                    }
+                } else if upper.starts_with("RCPT TO") {
+                    if mail_failed {
+                        send(w, "503 5.5.1 need MAIL first\r\n");
+                    } else if upper.contains("REJECT@") {
+                        send(w, "550 5.1.1 mailbox unavailable\r\n");
+                    } else {
+                        send(w, "250 2.1.5 recipient ok\r\n");
+                    }
+                } else if upper == "DATA" {
+                    send(w, "354 end with <CR><LF>.<CR><LF>\r\n");
+                    loop {
+                        let data_line = recv(r, t);
+                        t.lock().unwrap().push(format!("DATA> {data_line}"));
+                        if data_line == "." {
+                            break;
+                        }
+                    }
+                    send(w, "250 2.0.0 queued as XYZ789\r\n");
+                } else if upper.starts_with("BDAT ") {
+                    let mut parts = upper.split_whitespace();
+                    let _ = parts.next();
+                    let n: usize = parts.next().unwrap().parse().unwrap();
+                    let last = parts.next() == Some("LAST");
+                    let mut buf = vec![0u8; n];
+                    r.read_exact(&mut buf).unwrap();
+                    bdat_chunk += 1;
+                    let sum: u64 = buf.iter().map(|b| *b as u64).sum();
+                    t.lock()
+                        .unwrap()
+                        .push(format!("BDAT> len={n} last={last} sum={sum}"));
+                    if n <= 4096 {
+                        let escaped = String::from_utf8_lossy(&buf).replace("\r\n", "\\r\\n");
+                        t.lock().unwrap().push(format!("BDATDATA> {escaped}"));
+                    }
+                    if bdat_fail_pending == Some(bdat_chunk) {
+                        bdat_fail_pending = None;
+                        send(w, "552 5.2.3 chunk refused\r\n");
+                    } else if last {
+                        bdat_chunk = 0;
+                        send(w, "250 2.0.0 queued as XYZ789\r\n");
+                    } else {
+                        send(w, "250 2.0.0 chunk ok\r\n");
+                    }
+                } else if upper == "RSET" {
+                    mail_failed = false;
+                    bdat_chunk = 0;
+                    send(w, "250 2.0.0 reset ok\r\n");
+                } else if upper == "QUIT" {
+                    send(w, "221 bye\r\n");
+                    return;
+                } else {
+                    send(w, "502 command not implemented\r\n");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn smtp_pipelined_envelope_size_8bitmime_enhanced_code() {
+        let (port, transcript, server) =
+            mock_server(smtp_ext_handler(10_485_760, true, false, None));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert!(client.supports_pipelining());
+        assert!(client.supports_chunking());
+        assert!(client.supports_8bitmime());
+        assert_eq!(client.max_message_size(), Some(10_485_760));
+        // Non-ASCII body, small: DATA transport, pipelined envelope.
+        let raw = "Subject: Grüße\r\n\r\n.hidden line\r\nBye\r\n";
+        let receipt = client
+            .send(
+                "demo@crabby.local",
+                &["maya@example.com".into(), "reject@example.com".into()],
+                raw,
+            )
+            .unwrap();
+        assert_eq!(receipt.accepted, vec!["maya@example.com"]);
+        assert_eq!(receipt.rejected.len(), 1);
+        assert!(receipt.rejected[0].1.contains("5.1.1"), "{receipt:?}");
+        assert_eq!(receipt.enhanced_code.as_deref(), Some("2.0.0"));
+        assert_eq!(receipt.body_transport, SmtpBodyTransport::Data);
+        assert!(receipt.pipelined_envelope);
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        let mail_at = sent.find("MAIL FROM:<demo@crabby.local>").unwrap();
+        let mail_line = sent[mail_at..].lines().next().unwrap();
+        assert!(
+            mail_line.contains(&format!("SIZE={}", raw.len())),
+            "{mail_line}"
+        );
+        assert!(mail_line.contains("BODY=8BITMIME"), "{mail_line}");
+        // Envelope order, then DATA; dot-stuffing still applied.
+        assert!(sent.find("RCPT TO:<maya@example.com>").unwrap() > mail_at);
+        assert!(sent.contains("DATA> ..hidden line"), "{sent}");
+    }
+
+    #[test]
+    fn smtp_pipelined_mail_rejection_drains_and_session_reusable() {
+        let (port, transcript, server) =
+            mock_server(smtp_ext_handler(10_485_760, false, true, None));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        let err = client
+            .send(
+                "demo@crabby.local",
+                &["maya@example.com".into(), "hidden@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("553"), "{err}");
+        // Drained 503s + RSET left the session in sync: a second
+        // send on the same connection succeeds.
+        let receipt = client
+            .send(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+            )
+            .unwrap();
+        assert_eq!(receipt.accepted, vec!["maya@example.com"]);
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert_eq!(sent.matches("RSET").count(), 1, "{sent}");
+    }
+
+    #[test]
+    fn smtp_bdat_exact_bytes_no_dotstuffing() {
+        let (port, transcript, server) =
+            mock_server(smtp_ext_handler(10_485_760, false, false, None));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        // Dot-leading line and no trailing newline: BDAT must
+        // carry the CRLF-normalized bytes verbatim.
+        let raw = "Subject: hi\n\n.first\n..second";
+        let receipt = client
+            .send_bdat("demo@crabby.local", &["maya@example.com".into()], raw)
+            .unwrap();
+        let normalized = "Subject: hi\r\n\r\n.first\r\n..second";
+        assert_eq!(
+            receipt.body_transport,
+            SmtpBodyTransport::Bdat { chunks: 1 }
+        );
+        assert_eq!(receipt.enhanced_code.as_deref(), Some("2.0.0"));
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(
+            sent.contains(&format!("BDAT {} LAST", normalized.len())),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("BDATDATA> Subject: hi\\r\\n\\r\\n.first\\r\\n..second"),
+            "{sent}"
+        );
+        assert!(!sent.contains("\nDATA"), "{sent}");
+    }
+
+    #[test]
+    fn smtp_bdat_auto_threshold_multichunk() {
+        let (port, transcript, server) =
+            mock_server(smtp_ext_handler(10_485_760, false, false, None));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        // Small message on a CHUNKING server still uses DATA.
+        let small = client
+            .send(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+            )
+            .unwrap();
+        assert_eq!(small.body_transport, SmtpBodyTransport::Data);
+        // Over the auto threshold: BDAT in 64 KiB chunks.
+        let mut raw = String::from("Subject: big\r\n\r\n");
+        while raw.len() < BDAT_AUTO_THRESHOLD_BYTES + 1000 {
+            raw.push_str("0123456789abcdef0123456789abcdef\r\n");
+        }
+        let expected_chunks = (raw.len() as u32).div_ceil(BDAT_CHUNK_BYTES as u32);
+        let receipt = client
+            .send("demo@crabby.local", &["maya@example.com".into()], &raw)
+            .unwrap();
+        assert_eq!(
+            receipt.body_transport,
+            SmtpBodyTransport::Bdat {
+                chunks: expected_chunks
+            }
+        );
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        let bdat_lines: Vec<&str> = sent.lines().filter(|l| l.starts_with("BDAT> ")).collect();
+        assert_eq!(bdat_lines.len(), expected_chunks as usize, "{sent:.200}");
+        assert!(bdat_lines[..bdat_lines.len() - 1]
+            .iter()
+            .all(|l| l.contains("last=false")));
+        assert!(bdat_lines.last().unwrap().contains("last=true"));
+        // Byte-exact reassembly: chunk lengths and sums add up.
+        let total_len: usize = bdat_lines
+            .iter()
+            .map(|l| {
+                l.split("len=")
+                    .nth(1)
+                    .unwrap()
+                    .split(' ')
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .sum();
+        let total_sum: u64 = bdat_lines
+            .iter()
+            .map(|l| l.split("sum=").nth(1).unwrap().parse::<u64>().unwrap())
+            .sum();
+        assert_eq!(total_len, raw.len());
+        assert_eq!(total_sum, raw.bytes().map(|b| b as u64).sum::<u64>());
+    }
+
+    #[test]
+    fn smtp_bdat_chunk_refusal_rsets_and_session_reusable() {
+        let (port, transcript, server) =
+            mock_server(smtp_ext_handler(10_485_760, false, false, Some(2)));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        let raw = "x".repeat(BDAT_CHUNK_BYTES + 10);
+        let err = client
+            .send_bdat("demo@crabby.local", &["maya@example.com".into()], &raw)
+            .unwrap_err();
+        assert!(err.to_string().contains("552"), "{err}");
+        assert!(err.to_string().contains("chunk 2"), "{err}");
+        // RSET aborted the partial transaction; session reusable.
+        let receipt = client
+            .send(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+            )
+            .unwrap();
+        assert_eq!(receipt.accepted, vec!["maya@example.com"]);
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert_eq!(sent.matches("RSET").count(), 1, "{sent}");
+    }
+
+    #[test]
+    fn smtp_size_preflight_bdat_unsupported_and_enhanced_parse() {
+        // Over the advertised SIZE limit: refused before MAIL.
+        let (port, transcript, server) = mock_server(smtp_ext_handler(100, false, false, None));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert_eq!(client.max_message_size(), Some(100));
+        let err = client
+            .send(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                &"x".repeat(101),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("SIZE limit of 100"), "{err}");
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("MAIL FROM"), "{sent}");
+
+        // SIZE 0 means no fixed limit (RFC 1870).
+        let (port, _t, server) = mock_server(smtp_ext_handler(0, false, false, None));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert_eq!(client.max_message_size(), None);
+        client.quit();
+        server.join().unwrap();
+
+        // send_bdat on a server without CHUNKING: Unsupported,
+        // nothing sent (existing handler advertises neither
+        // PIPELINING nor CHUNKING).
+        let (port, transcript, server) = mock_server(smtp_handler(true));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert!(!client.supports_chunking());
+        assert!(!client.supports_pipelining());
+        let err = client
+            .send_bdat(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+            )
+            .unwrap_err();
+        assert!(matches!(err, MailError::Unsupported(_)), "{err}");
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("MAIL FROM"), "{sent}");
+
+        // Enhanced-code parsing: real codes only.
+        assert_eq!(
+            parse_enhanced_code(250, "2.0.0 queued").as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            parse_enhanced_code(550, "5.7.26 blocked").as_deref(),
+            Some("5.7.26")
+        );
+        assert_eq!(parse_enhanced_code(250, "queued as ABC123"), None);
+        assert_eq!(parse_enhanced_code(250, "5.7.26 wrong class"), None);
+        assert_eq!(parse_enhanced_code(250, "2.0.0abc queue id"), None);
+        assert_eq!(parse_enhanced_code(250, "2.0.0.1 too many parts"), None);
     }
 }
