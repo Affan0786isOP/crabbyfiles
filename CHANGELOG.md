@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Quick Settings screenshot states, 2026-12-17)
+- **Quick Settings**: System Tray, Calendar flyout and
+  airplane-mode plan + confirm modal now have Light/Dark/Glass
+  screenshot trios (`apps/quicksettings/quicksettings-{tray,
+  calendar,confirm}-{light,dark,glass}.png`; gallery 1369 to
+  1378, Quick Settings 3 to 12). The existing `--view`
+  start-state dispatch is now a tested `apply_render_state`
+  (quick/tray/calendar/confirm/overflow through the same
+  fields/actions the window uses; confirm is a real pending
+  plan via `request`, not yet applied), also selectable for
+  headless renders via `CRABBY_QS_RENDER_STATE`; unknown
+  names error instead of silently rendering the canonical
+  shot. Demo data only, labelled in-window; no behaviour,
+  layout or dependency change.
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries
