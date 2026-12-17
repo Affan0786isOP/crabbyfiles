@@ -84,6 +84,8 @@ jobs:
         run: |
           python3 tools/signing/test_generate_sha256sums.py
           python3 tools/signing/test_generate_winget.py
+      - name: AUR PKGBUILD static check (not makepkg/namcap)
+        run: python3 packaging/aur/check-aur.py
       - name: Distro profile validates against the catalog
         run: sh packaging/distro/validate-distro.sh
       - name: Functional install/uninstall tests (temp prefix)
