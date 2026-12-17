@@ -1083,7 +1083,7 @@ impl BitOp {
             BitOp::Nand => "NAND",
             BitOp::Nor => "NOR",
             BitOp::Xnor => "XNOR",
-            BitOp::ByteSwap => "BSWAP",
+            BitOp::ByteSwap => "SWAP",
         }
     }
     pub fn is_unary(self) -> bool {

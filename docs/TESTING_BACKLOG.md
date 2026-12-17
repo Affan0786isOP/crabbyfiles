@@ -232,12 +232,15 @@ app, the testing still owed before the app can be called done.
 
 ### Calculator (Remy)
 
-- [ ] Standard end gate for the completed app
+- [x] Standard end gate for the completed app (whole-app run
+      2026-12-17: fmt check clean, 120 lib + 22 bin tests,
+      Light/Dark/Glass trios visually verified, gallery
+      recounted exact)
 - [ ] Numeric correctness corpus (tangential intersections,
       statistics, unit conversion incl. Frequency) against a
       reference calculator
 - [ ] Accessibility live region with a real screen reader
-- [ ] Whole-app run owed tests: i18n catalog completeness +
+- [x] Whole-app run owed tests (all landed with the run): i18n catalog completeness +
       GUI wiring, ui-* persistence roundtrip/default store,
       live-region announcement politeness, new unit
       categories + temperature difference, programmer

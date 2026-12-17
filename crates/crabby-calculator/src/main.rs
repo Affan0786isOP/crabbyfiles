@@ -224,6 +224,7 @@ impl App {
         Self::with_store(kind, demo, None)
     }
 
+    #[cfg(test)]
     fn with_store(kind: ThemeKind, demo: bool, store_path: Option<PathBuf>) -> Self {
         Self::with_store_lang(kind, demo, store_path, Lang::En, true, true)
     }
@@ -1089,7 +1090,7 @@ impl App {
                 "NAND" => BitOp::Nand,
                 "NOR" => BitOp::Nor,
                 "XNOR" => BitOp::Xnor,
-                "BSWAP" => BitOp::ByteSwap,
+                "SWAP" | "BSWAP" => BitOp::ByteSwap,
                 _ => return,
             };
             self.prog_op(op);
@@ -1598,9 +1599,12 @@ fn draw_display(
     // Result, sized down when long.
     let display = app.calc.display();
     let mut size = 44.0;
-    while size > 20.0 && text.width(&display, size) > w - 36.0 {
+    // Leave room for the Copy button at lower left; long
+    // error text shrinks and fits instead of overlapping it.
+    while size > 16.0 && text.width(&display, size) > w - 140.0 {
         size -= 2.0;
     }
+    let display = text.fit(&display, size, w - 140.0);
     let ink = if app.calc.error().is_some() {
         pal.danger
     } else {
@@ -2170,7 +2174,7 @@ fn draw_prog_tab(
         WordSize::Bits32,
         WordSize::Bits64,
     ] {
-        let r = Rect::new(cx, cy, 74.0, 32.0);
+        let r = Rect::new(cx, cy, 66.0, 32.0);
         let style = if word == app.prog_word {
             Btn::Selected
         } else {
@@ -2184,7 +2188,7 @@ fn draw_prog_tab(
             style,
             pal,
             r.contains(app.hover),
-            13.0,
+            12.0,
         );
         app.hits.push_semantic(
             r,
@@ -2195,7 +2199,7 @@ fn draw_prog_tab(
                 .selected(word == app.prog_word)
                 .checked(word == app.prog_word),
         );
-        cx += 82.0;
+        cx += 72.0;
     }
     cx += 10.0;
     let ops_x = cx;
@@ -2222,7 +2226,7 @@ fn draw_prog_tab(
             cx = ops_x;
             cy += 40.0;
         }
-        let r = Rect::new(cx, cy, 58.0, 32.0);
+        let r = Rect::new(cx, cy, 68.0, 32.0);
         let pending = app.prog_pending.map(|(_, o)| o) == Some(op);
         chrome::button(
             text,
@@ -2232,7 +2236,7 @@ fn draw_prog_tab(
             if pending { Btn::Accent } else { Btn::Normal },
             pal,
             r.contains(app.hover),
-            13.0,
+            12.0,
         );
         app.hits.push_semantic(
             r,
@@ -2258,7 +2262,7 @@ fn draw_prog_tab(
             .group("Bitwise operations")
             .selected(pending),
         );
-        cx += 66.0;
+        cx += 74.0;
     }
     cy += 44.0;
 
@@ -3424,7 +3428,10 @@ fn draw_history(
         pal,
     );
     if !app.calc.history.is_empty() {
-        let clear_r = Rect::new(x + w - 82.0, y + 12.0, 66.0, 26.0);
+        // Width follows the localized label (Borrar/Löschen
+        // are wider than Clear).
+        let clear_w = (text.width(app.lang.tr("key.clear"), 12.5) + 44.0).max(66.0);
+        let clear_r = Rect::new(x + w - 16.0 - clear_w, y + 12.0, clear_w, 26.0);
         chrome::button(
             text,
             p,

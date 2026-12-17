@@ -1120,7 +1120,6 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
                 if a0 > am || a0 > ap || (a0 == am && a0 == ap) {
                     continue;
                 }
-                let x = grid_x(lo, hi, k, GRID);
                 if let Some(touch) = refine_tangent(
                     a,
                     b,
