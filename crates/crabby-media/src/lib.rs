@@ -47,8 +47,8 @@
 //!   reference PCM), and AAC-LC mono/stereo ADTS streams
 //!   and MP4/M4A AAC tracks play ([`mp4::index_aac_frames`]
 //!   + [`mp4::Mp4AacDecoder`], ffmpeg M4A fixtures matching
-//!   reference PCM); other AAC profiles/layouts (HE-AAC
-//!   v2/PS, multichannel, Main/SSR/LTP) stay indexed-only;
+//!   reference PCM); other AAC profiles/layouts
+//!   (multichannel, Main/SSR/LTP) stay indexed-only;
 //!   HE-AAC SBR extension payloads are parsed and
 //!   envelope-decoded ([`aac_sbr`]: header/grid/dtdf, band
 //!   tables, envelope/noise Huffman data, QMF
@@ -58,8 +58,15 @@
 //!   addition) and wired into the ADTS decoder: implicit
 //!   SBR is probed from the first frames and decodes to
 //!   2x-rate PCM via a per-channel `SbrHfGenerator`, with
-//!   concealed SBR failures surfaced via `sbr_error`; PS
-//!   stereo reconstruction is not implemented.
+//!   concealed SBR failures surfaced via `sbr_error`.
+//!   Parametric Stereo ([`aac_ps`]: IID/ICC/IPD/OPD
+//!   Huffman parameter decoding plus decorrelation/
+//!   mixing synthesis over the SBR QMF slots) is wired
+//!   for mono-core implicit HE-AAC v2 in ADTS: stereo
+//!   output at twice the core rate, malformed PS
+//!   concealed and recorded; the synthesis is not the
+//!   normative hybrid filterbank and no encoder-produced
+//!   HE-AAC v2 fixture has cross-checked it yet.
 //!   ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
@@ -96,6 +103,7 @@
 //! file headlessly and prints codec/format/duration/peak stats.
 
 pub mod aac;
+pub mod aac_ps;
 pub mod aac_sbr;
 pub mod aac_spectral;
 pub mod aac_synth;
@@ -137,10 +145,15 @@ pub use aac::{
     verify_adts_frame_crc, AacDecoder, AacProfile, AdtsCrcStatus, AdtsCue, AdtsFrameEntry,
     AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
 };
+pub use aac_ps::{
+    parse_ps_data, ps_icc_value, ps_iid_ratio, PsDecoded, PsFrame, PsHeader, PsPrevState,
+    PsSynthesizer,
+};
 pub use aac_sbr::{
     apply_sbr_patches, compute_sbr_envelope_gains, decode_sbr_extension_data,
-    dequantize_sbr_coupled_envelope, dequantize_sbr_coupled_noise, dequantize_sbr_envelope,
-    dequantize_sbr_noise, derive_sbr_band_tables, derive_sbr_limiter_bands, derive_sbr_patches,
+    decode_sbr_extension_data_with_ps, dequantize_sbr_coupled_envelope,
+    dequantize_sbr_coupled_noise, dequantize_sbr_envelope, dequantize_sbr_noise,
+    derive_sbr_band_tables, derive_sbr_limiter_bands, derive_sbr_patches,
     derive_sbr_time_grid, parse_sbr_extension_data, sbr_chirp_factor,
     sbr_envelope_borders, sbr_extension_id_label, sbr_frame_data, sbr_qmf_prototype,
     SbrBandTables, SbrChannelData, SbrChannelGrid, SbrDecoded, SbrEnvelopeGains,

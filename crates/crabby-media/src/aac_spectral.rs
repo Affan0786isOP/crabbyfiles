@@ -94,6 +94,7 @@ pub struct AacToolsState {
     pns_seed: u32,
     sbr_header: Option<crate::aac_sbr::SbrHeader>,
     sbr_prev: Vec<Option<crate::aac_sbr::SbrPrevChannel>>,
+    ps_prev: Option<crate::aac_ps::PsPrevState>,
 }
 
 impl Default for AacToolsState {
@@ -108,17 +109,24 @@ impl AacToolsState {
             pns_seed: 0,
             sbr_header: None,
             sbr_prev: Vec::new(),
+            ps_prev: None,
         }
     }
     pub fn reset(&mut self) {
         self.pns_seed = 0;
         self.sbr_header = None;
         self.sbr_prev.clear();
+        self.ps_prev = None;
     }
     /// SBR header currently in force, when one has been
     /// seen in this stream.
     pub fn sbr_header(&self) -> Option<crate::aac_sbr::SbrHeader> {
         self.sbr_header
+    }
+    /// Parametric Stereo state currently in force, when
+    /// a PS element has been decoded in this stream.
+    pub fn ps_prev(&self) -> Option<&crate::aac_ps::PsPrevState> {
+        self.ps_prev.as_ref()
     }
     /// Next noise sample in [-1, 1): a Numerical-Recipes
     /// style LCG (constants are the classic 1664525 /
@@ -1084,7 +1092,7 @@ pub fn decode_raw_data_block_with_state(
                     // band replication (the streaming
                     // decoder conceals at the output rate).
                     let core_rate = crate::aac::AAC_SAMPLE_RATES[sampling_frequency_index as usize];
-                    match crate::aac_sbr::decode_sbr_extension_data(
+                    match crate::aac_sbr::decode_sbr_extension_data_with_ps(
                         payload,
                         bits.pos,
                         payload_bits,
@@ -1093,6 +1101,7 @@ pub fn decode_raw_data_block_with_state(
                         state.sbr_header,
                         core_rate * 2,
                         &state.sbr_prev,
+                        state.ps_prev.as_ref(),
                     ) {
                         Ok(decoded) => {
                             state.sbr_header = Some(decoded.header);
@@ -1116,6 +1125,9 @@ pub fn decode_raw_data_block_with_state(
                                     })
                                 })
                                 .collect();
+                            if let Some(ps) = &decoded.ps {
+                                state.ps_prev = Some(ps.prev_state());
+                            }
                             sbr.push(decoded);
                         }
                         Err(e) => {

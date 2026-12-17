@@ -100,9 +100,10 @@
 //! diagnostics by [`sbr_extension_id_label`] (2 =
 //! Parametric Stereo).
 //!
-//! What is not: CRC verification, Parametric Stereo
-//! decoding inside the extension container (named
-//! unsupported by the decoder, never faked), envelope
+//! Parametric Stereo inside the extension container is
+//! decoded by [`crate::aac_ps`].
+//!
+//! What is not: CRC verification, envelope
 //! borders crossing the nominal frame boundary (variable
 //! grids whose envelopes start/end outside `[0, 32]` QMF
 //! slots are rejected by the generator and concealed by
@@ -1068,9 +1069,22 @@ pub struct SbrDecoded {
     pub channels: Vec<SbrChannelData>,
     /// `bs_extension_id` of the first extension element
     /// (2 = Parametric Stereo) when extended data was
-    /// present; its payload is not decoded.
+    /// present.
     pub extension_id: Option<u8>,
-    /// Bits of `sbr_extension` payload skipped.
+    /// All extension element ids seen, in order. An
+    /// element with an unknown id has no length field,
+    /// so it consumes the rest of the container and is
+    /// the last id recorded.
+    pub extension_ids: Vec<u8>,
+    /// Decoded Parametric Stereo element, when the
+    /// container carried one and it parsed.
+    pub ps: Option<crate::aac_ps::PsDecoded>,
+    /// Why a Parametric Stereo element failed to parse,
+    /// when one was present but malformed. The SBR data
+    /// itself still decoded; the decoder conceals the
+    /// stereo reconstruction and records this.
+    pub ps_error: Option<String>,
+    /// Bits of `sbr_extension` payload (all elements).
     pub extension_bits: usize,
     /// Total payload bits consumed, extension included.
     pub bits_consumed: usize,
@@ -1248,6 +1262,35 @@ pub fn decode_sbr_extension_data(
     sample_rate: u32,
     prev: &[Option<SbrPrevChannel>],
 ) -> DecodeResult<SbrDecoded> {
+    decode_sbr_extension_data_with_ps(
+        data,
+        start_bit,
+        bit_len,
+        id_aac,
+        crc,
+        fallback_header,
+        sample_rate,
+        prev,
+        None,
+    )
+}
+
+/// [`decode_sbr_extension_data`] with cross-frame
+/// Parametric Stereo state (`ps_prev`: header in force
+/// and time-delta references) for the extension
+/// container's PS element, when present.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_sbr_extension_data_with_ps(
+    data: &[u8],
+    start_bit: usize,
+    bit_len: usize,
+    id_aac: u8,
+    crc: bool,
+    fallback_header: Option<SbrHeader>,
+    sample_rate: u32,
+    prev: &[Option<SbrPrevChannel>],
+    ps_prev: Option<&crate::aac_ps::PsPrevState>,
+) -> DecodeResult<SbrDecoded> {
     let extension = parse_sbr_extension_data(data, start_bit, bit_len, id_aac, crc)?;
     let header = extension.header.or(fallback_header).ok_or_else(|| {
         DecodeError::Invalid("AAC SBR payload without header or fallback header".into())
@@ -1364,8 +1407,16 @@ pub fn decode_sbr_extension_data(
 
     // sbr_extension container: size in bytes (15 escapes
     // to an 8-bit count added on), then that many bytes
-    // of extension elements (PS rides here; not decoded).
-    let (extension_id, extension_bits) = if bits.flag()? {
+    // of extension elements. Parametric Stereo (id 2)
+    // is decoded with the caller's cross-frame PS state;
+    // a malformed PS element is recorded in `ps_error`
+    // without sinking the SBR data. An element with an
+    // unknown id has no length field, so it consumes
+    // the rest of the container.
+    let mut extension_ids: Vec<u8> = Vec::new();
+    let mut ps = None;
+    let mut ps_error = None;
+    let extension_bits = if bits.flag()? {
         let mut count = bits.get(4)? as usize;
         if count == 15 {
             count += bits.get(8)? as usize;
@@ -1376,16 +1427,37 @@ pub fn decode_sbr_extension_data(
                 "AAC SBR extension container truncated".into(),
             ));
         }
-        let id = if count > 0 {
-            Some(bits.get(2)? as u8)
-        } else {
-            None
-        };
-        bits.pos += ext_bits - if count > 0 { 2 } else { 0 };
-        (id, ext_bits)
+        let ext_end = bits.pos + ext_bits;
+        while ext_end - bits.pos >= 8 {
+            let id = bits.get(2)? as u8;
+            extension_ids.push(id);
+            if id == crate::aac_ps::SBR_EXTENSION_PS {
+                if ps.is_some() {
+                    ps_error = Some(
+                        "AAC SBR extension container carries two Parametric Stereo elements".into(),
+                    );
+                    break;
+                }
+                match crate::aac_ps::parse_ps_data(data, bits.pos, ext_end - bits.pos, ps_prev) {
+                    Ok(decoded) => {
+                        bits.pos += decoded.bits_consumed;
+                        ps = Some(decoded);
+                    }
+                    Err(e) => {
+                        ps_error = Some(e.to_string());
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        bits.pos = ext_end;
+        ext_bits
     } else {
-        (None, 0)
+        0
     };
+    let extension_id = extension_ids.first().copied();
 
     let bits_consumed = bits.pos - start_bit;
     Ok(SbrDecoded {
@@ -1394,6 +1466,9 @@ pub fn decode_sbr_extension_data(
         tables,
         channels,
         extension_id,
+        extension_ids,
+        ps,
+        ps_error,
         extension_bits,
         bits_consumed,
         unparsed_bits: bit_len - bits_consumed,
@@ -3093,8 +3168,9 @@ pub struct SbrHfFrame {
 /// with an error; the added-noise sequence is a
 /// deterministic local generator with the reference
 /// distribution (uniform components), not the normative
-/// table; Parametric Stereo is not decoded. This is
-/// not yet wired into the AAC decoder path.
+/// table. Parametric Stereo rides the extension
+/// container and is decoded by [`crate::aac_ps`]; the
+/// assembled QMF slots are its input.
 #[derive(Clone, Debug)]
 pub struct SbrHfGenerator {
     analysis: SbrQmfAnalysis,
@@ -4062,6 +4138,18 @@ mod tests {
         assert_eq!(b.envelopes, vec![vec![2, 3, 2, 2, 2, 2, 2, 2]; 2]);
         assert_eq!(b.noise, vec![vec![-1, 1, -1], vec![-1, 1, -1]]);
         assert_eq!(decoded.extension_id, Some(2));
+        assert_eq!(decoded.extension_ids, vec![2]);
+        // The stub PS element (6 zero bits, no previous
+        // PS header) is recorded, not fatal to the SBR.
+        assert!(decoded.ps.is_none());
+        assert!(
+            decoded
+                .ps_error
+                .as_deref()
+                .is_some_and(|e| e.contains("without header")),
+            "{:?}",
+            decoded.ps_error
+        );
         assert_eq!(decoded.extension_bits, 8);
         assert_eq!(decoded.bits_consumed, w.bits.len());
         assert_eq!(decoded.unparsed_bits, 0);
@@ -4733,6 +4821,9 @@ mod tests {
                 add_harmonic,
             }],
             extension_id: None,
+            extension_ids: Vec::new(),
+            ps: None,
+            ps_error: None,
             extension_bits: 0,
             bits_consumed: 0,
             unparsed_bits: 0,
