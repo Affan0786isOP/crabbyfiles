@@ -950,6 +950,28 @@ nothing here claims real-Windows/Mac proof.
   frame type, gains, LSF stage-1 index on libopus
   fixtures; no PCM synthesis yet (see Remaining).
 
+- Media: AAC TNS/PNS/intensity-stereo application +
+  playback wiring (`aac_spectral` tools + `AacDecoder`
+  streaming/seek): PNS noise generation at coded band
+  energy (decoder-chosen LCG carried across frames,
+  M/S-correlated where signalled), intensity-stereo
+  reconstruction (`0.5^(0.25*position)`, out-of-phase and
+  M/S sign flips), TNS reflection-coefficient dequantization
+  by formula (no copied table), Levinson step-up and AR
+  filtering per window/band range. AAC-LC mono/stereo ADTS
+  now synthesizes interleaved PCM through `open_decoder`
+  with frame-boundary seek (overlap primed from the
+  previous frame); measured against ffmpeg's own decode of
+  the pinned fixtures: stereo RMS error 3.8e-4 (58 dB SNR,
+  was 43 dB with tools unapplied), mono 3.3e-4 (59 dB).
+  Limits: HE-AAC SBR/PS not applied (implicit-SBR streams
+  play the LC core at the ADTS rate), multichannel and
+  Main/SSR/LTP profiles and MP4/M4A AAC stay indexed-only
+  with the gap named, coupling/PCE honest Unsupported,
+  PNS noise sequence is decoder-chosen (differs from other
+  decoders and after seek). No UI surface changed, so no
+  new screenshots.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -974,6 +996,11 @@ nothing here claims real-Windows/Mac proof.
    prediction, motion compensation, loop filter — still
    missing, H.264 stays indexed-only), WASAPI/CoreAudio
    output backends.
+1. Media decode depth: SILK/Hybrid Opus, video frame
+   decoding, WASAPI/CoreAudio output backends. (AAC-LC
+   mono/stereo ADTS playback landed — TNS/PNS/intensity
+   applied and wired; HE-AAC SBR/PS, multichannel/Main/
+   SSR/LTP AAC and MP4/M4A AAC remain indexed-only.)
    Largest honest-stub surface in the suite. (CEA-708
    decoding and ALAC synthesis landed; see Closed.)
 2. Archive: RAR4 compressed, solid-archive and encrypted
