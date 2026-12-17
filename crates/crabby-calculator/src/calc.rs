@@ -16,7 +16,8 @@
 //! it can never be mistaken for thousands grouping.
 
 use crate::engine::{
-    evaluate, format_number, is_multi_arg_function, plain_number, prettify, AngleMode, CalcError,
+    evaluate, format_number, is_function, is_multi_arg_function, plain_number, prettify, AngleMode,
+    CalcError,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +75,23 @@ pub enum Key {
 
 pub const HISTORY_CAP: usize = 200;
 
+/// Longest expression the keypad state machine will hold.
+/// Equals auto-closes at most [`MAX_PAREN_DEPTH`] parentheses,
+/// so a recorded history expression is at most 500 chars and
+/// always fits the persist store's history-expression cap;
+/// a longer paste/typing run is truncated/refused instead of
+/// recording an entry the store would later reject wholesale.
+pub const MAX_EXPRESSION_CHARS: usize = 436;
+
+/// Deepest parenthesis nesting evaluated. The engine is a
+/// recursive-descent parser, so a hostile paste of hundreds of
+/// open parentheses must not be handed to it (stack depth);
+/// deeper expressions are kept for editing but not evaluated.
+pub const MAX_PAREN_DEPTH: usize = 64;
+
+/// Cap on [`sanitize`] output (the persist history cap).
+pub const MAX_SANITIZED_CHARS: usize = 500;
+
 #[derive(Clone, Debug)]
 pub struct Calculator {
     expr: String,
@@ -110,6 +128,7 @@ impl Calculator {
         let mut c = Self::new();
         for e in ["48*15+120", "sqrt(2)*1000", "sin(30)+cos(60)", "15%*240"] {
             c.expr = e.to_string();
+            c.just_evaluated = false;
             c.press(Key::Equals);
         }
         c.memory = 42.0;
@@ -151,7 +170,12 @@ impl Calculator {
         if self.expr.is_empty() {
             return Some(0.0);
         }
-        evaluate(&self.expr, self.angle).ok()
+        if paren_depth(&self.expr) > MAX_PAREN_DEPTH {
+            return None;
+        }
+        evaluate(&self.expr, self.angle)
+            .ok()
+            .filter(|v| v.is_finite())
     }
 
     /// Big display line: error, live preview, or 0.
@@ -167,7 +191,7 @@ impl Calculator {
 
     /// Replace the expression (paste, history click, agent API).
     pub fn set_expression(&mut self, expr: &str) {
-        self.expr = sanitize(expr);
+        self.expr = sanitize(expr).chars().take(MAX_EXPRESSION_CHARS).collect();
         self.just_evaluated = false;
         self.error = None;
     }
@@ -178,6 +202,10 @@ impl Calculator {
 
     pub fn set_memory(&mut self, value: Option<f64>) {
         match value {
+            // A non-finite register could never be recalled as a
+            // re-parseable number; refuse it and keep the old
+            // value rather than storing infinity/NaN.
+            Some(v) if !v.is_finite() => {}
             Some(v) => {
                 self.memory = v;
                 self.memory_set = true;
@@ -190,20 +218,51 @@ impl Calculator {
     }
 
     fn ends_with_operand(&self) -> bool {
-        matches!(
+        if matches!(
             self.expr.chars().last(),
             Some(c) if c.is_ascii_digit() || c == '.' || c == ')' || c == '!' || c == '%'
-        ) || ["pi", "tau", "phi", "egamma"]
-            .iter()
-            .any(|k| self.expr.ends_with(k))
+        ) {
+            return true;
+        }
+        self.ends_with_constant()
+    }
+
+    /// Ends with a named constant (`pi`, `tau`, `phi`, `egamma`, or a
+    /// standalone `e`) as a whole token. The `e` of an
+    /// incomplete exponent (`1e`) and identifier suffixes
+    /// (`api`) do not count.
+    fn ends_with_constant(&self) -> bool {
+        for name in ["egamma", "pi", "tau", "phi"] {
+            if let Some(head) = self.expr.strip_suffix(name) {
+                if !head
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return true;
+                }
+            }
+        }
+        self.expr == "e"
             || (self.expr.ends_with('e')
-                && !self.expr.ends_with("exp")
                 && self
                     .expr
                     .chars()
                     .nth_back(1)
-                    .map(|c| !c.is_ascii_alphabetic())
-                    .unwrap_or(true))
+                    .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '.' && c != '_'))
+    }
+
+    /// Expression with missing closing parentheses appended,
+    /// so wrapping keys transform the value on screen instead
+    /// of producing a newly-unbalanced expression.
+    fn closed_expr(&self) -> String {
+        let open = self.expr.matches('(').count();
+        let close = self.expr.matches(')').count();
+        let mut out = self.expr.clone();
+        for _ in close..open {
+            out.push(')');
+        }
+        out
     }
 
     fn start_fresh_if_evaluated(&mut self) {
@@ -215,20 +274,54 @@ impl Calculator {
     }
 
     pub fn press(&mut self, key: Key) {
+        // Length/depth caps: a press that would grow the
+        // expression past them is refused whole (no partial
+        // token), while shrinking presses (backspace, clear)
+        // always work even on an over-deep pasted expression.
+        let before_expr = self.expr.clone();
+        let before_just = self.just_evaluated;
+        let before_error = self.error.clone();
+        let before_len = self.expr.len();
+        let before_depth = paren_depth(&self.expr);
+        self.press_inner(key);
+        let too_long = self.expr.len() > MAX_EXPRESSION_CHARS && self.expr.len() > before_len;
+        let too_deep =
+            paren_depth(&self.expr) > MAX_PAREN_DEPTH && paren_depth(&self.expr) > before_depth;
+        if too_long || too_deep {
+            self.expr = before_expr;
+            self.just_evaluated = before_just;
+            self.error = before_error;
+        }
+    }
+
+    fn press_inner(&mut self, key: Key) {
         match key {
             Key::Digit(d) => {
                 self.start_fresh_if_evaluated();
                 // A lone leading zero is replaced, not extended.
                 if self.current_number_token() == Some("0") {
                     self.expr.pop();
+                } else if self.ends_with_constant() {
+                    // `pi` then 5 is pi*5, not the identifier pi5.
+                    self.expr.push('*');
                 }
                 self.expr.push((b'0' + d.min(9)) as char);
             }
             Key::Dot => {
                 self.start_fresh_if_evaluated();
                 match self.current_number_token() {
-                    Some(tok) if tok.contains('.') => {}
+                    // Already dotted, or an exponent (1e5. is not
+                    // a number): the dot does nothing.
+                    Some(tok) if tok.contains('.') || tok.contains(['e', 'E']) => {}
                     Some(_) => self.expr.push('.'),
+                    None if self.ends_with_operand() => self.expr.push_str("*0."),
+                    // Mid-identifier (typing `sin`): do not
+                    // corrupt it into `sin0.`.
+                    None if self
+                        .expr
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphabetic()) => {}
                     None => self.expr.push_str("0."),
                 }
             }
@@ -275,11 +368,7 @@ impl Calculator {
                 self.error = None;
                 if self.expr.is_empty() {
                     self.expr.push('-');
-                } else if let Some(rest) = self
-                    .expr
-                    .strip_prefix("-(")
-                    .and_then(|r| r.strip_suffix(')'))
-                {
+                } else if let Some(rest) = strip_negated_parens(&self.expr) {
                     self.expr = rest.to_string();
                 } else if is_single_number(&self.expr) {
                     if let Some(rest) = self.expr.strip_prefix('-') {
@@ -288,14 +377,14 @@ impl Calculator {
                         self.expr = format!("-{}", self.expr);
                     }
                 } else {
-                    self.expr = format!("-({})", self.expr);
+                    self.expr = format!("-({})", self.closed_expr());
                 }
                 self.just_evaluated = false;
             }
             Key::Reciprocal => {
                 self.error = None;
-                if !self.expr.is_empty() {
-                    self.expr = format!("1/({})", self.expr);
+                if self.ends_with_operand() {
+                    self.expr = format!("1/({})", self.closed_expr());
                     self.just_evaluated = false;
                 }
             }
@@ -307,17 +396,20 @@ impl Calculator {
                     if is_single_primary(&self.expr) {
                         self.expr.push_str("^2");
                     } else {
-                        self.expr = format!("({})^2", self.expr);
+                        self.expr = format!("({})^2", self.closed_expr());
                     }
                     self.just_evaluated = false;
                 }
             }
             Key::Func(name) => {
+                // Only real single-argument functions: a bogus
+                // name must not inject arbitrary text.
+                if !is_function(name) || is_multi_arg_function(name) {
+                    return;
+                }
                 self.error = None;
-                if self.ends_with_operand() && !self.just_evaluated {
-                    self.expr = format!("{name}({})", self.expr);
-                } else if self.just_evaluated && !self.expr.is_empty() {
-                    self.expr = format!("{name}({})", self.expr);
+                if self.ends_with_operand() {
+                    self.expr = format!("{name}({})", self.closed_expr());
                     self.just_evaluated = false;
                 } else {
                     self.expr.push_str(name);
@@ -325,12 +417,15 @@ impl Calculator {
                 }
             }
             Key::MultiFunc(name) => {
+                if !is_multi_arg_function(name) {
+                    return;
+                }
                 self.error = None;
                 if self.ends_with_operand() && !self.expr.is_empty() {
                     // Current value becomes the first argument;
                     // the trailing comma readies the next one.
                     // Covers the just-evaluated result too.
-                    self.expr = format!("{name}({},", self.expr);
+                    self.expr = format!("{name}({},", self.closed_expr());
                 } else {
                     self.expr.push_str(name);
                     self.expr.push('(');
@@ -345,7 +440,14 @@ impl Calculator {
                 }
             }
             Key::Constant(name) => {
+                if !matches!(name, "pi" | "e" | "tau" | "phi") {
+                    return;
+                }
                 self.start_fresh_if_evaluated();
+                if self.ends_with_constant() {
+                    // `pi` then `tau` is pi*tau, not `pitau`.
+                    self.expr.push('*');
+                }
                 self.expr.push_str(name);
             }
             Key::Equals => self.equals(),
@@ -373,26 +475,46 @@ impl Calculator {
             Key::MemoryRecall => {
                 if self.memory_set {
                     self.start_fresh_if_evaluated();
+                    // Recall replaces the number being typed, or
+                    // multiplies a complete operand: it must
+                    // never merge digits into it (2 then MR(50)
+                    // is not 250).
+                    if let Some(tok) = self.current_number_token() {
+                        let n = tok.len();
+                        self.expr.truncate(self.expr.len() - n);
+                    } else if self.ends_with_operand() {
+                        self.expr.push('*');
+                    }
                     self.expr.push_str(&plain_number(self.memory));
                 }
             }
             Key::MemoryStore => {
-                if let Some(v) = self.current_value() {
-                    self.set_memory(Some(v));
+                if !self.expr.is_empty() {
+                    if let Some(v) = self.current_value() {
+                        self.set_memory(Some(v));
+                    }
                 }
             }
-            Key::MemoryAdd => {
-                if let Some(v) = self.current_value() {
-                    self.set_memory(Some(self.memory + v));
-                }
-            }
-            Key::MemorySub => {
-                if let Some(v) = self.current_value() {
-                    self.set_memory(Some(self.memory - v));
-                }
-            }
+            Key::MemoryAdd => self.memory_accumulate(1.0),
+            Key::MemorySub => self.memory_accumulate(-1.0),
             Key::ToggleAngle => {
                 self.angle = self.angle.toggled();
+            }
+        }
+    }
+
+    fn memory_accumulate(&mut self, sign: f64) {
+        if self.expr.is_empty() {
+            return;
+        }
+        if let Some(v) = self.current_value() {
+            let next = self.memory + sign * v;
+            if next.is_finite() {
+                self.set_memory(Some(next));
+            } else {
+                // Keep the old register; overflow is an error,
+                // not an infinite memory that recalls as text.
+                self.error = Some("Result out of range".into());
             }
         }
     }
@@ -406,48 +528,93 @@ impl Calculator {
             return;
         }
         self.just_evaluated = false;
-        // Replace a trailing binary operator instead of stacking.
-        let trimmed = self.expr.trim_end();
-        if matches!(trimmed.chars().last(), Some('+' | '*' | '/' | '^'))
-            || (trimmed.ends_with('-') && trimmed.len() > 1)
+        let trimmed = self.expr.trim_end().to_string();
+        // After `mod`, a minus starts a negative operand
+        // (`5 mod -3`); any other operator replaces `mod`.
+        if trimmed.ends_with("mod")
+            && trimmed[..trimmed.len() - 3]
+                .chars()
+                .last()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
         {
-            self.expr = trimmed[..trimmed.len() - 1].to_string();
-            self.expr.push(op);
+            if op == '-' {
+                self.expr = format!("{trimmed} -");
+            } else {
+                self.expr = trimmed[..trimmed.len() - 3].trim_end().to_string();
+                self.expr.push(op);
+            }
             return;
         }
-        if trimmed.ends_with("mod") {
-            self.expr = trimmed[..trimmed.len() - 3].trim_end().to_string();
-            self.expr.push(op);
-            return;
-        }
-        if self.ends_with_operand() || self.expr.ends_with('(') && op == '-' {
-            self.expr.push(op);
+        match trimmed.chars().last() {
+            // Operand-start positions: only a unary minus acts
+            // (`min(2,-3)`, `(-3)`); other operators are inert.
+            Some('(' | ',') => {
+                if op == '-' {
+                    self.expr = trimmed;
+                    self.expr.push('-');
+                }
+            }
+            Some(last @ ('+' | '-' | '*' | '/' | '^')) => {
+                if op == '-' && matches!(last, '*' | '/' | '^') {
+                    // Negative operand: 2*-3, 2^-3 (not operator
+                    // replacement, which changed the value).
+                    self.expr = trimmed;
+                    self.expr.push('-');
+                } else if last == '-' && is_unary_minus(&trimmed) {
+                    if op != '-' {
+                        // Drop the unary minus, then replace the
+                        // operator before it (`2*-` then + is
+                        // `2+`, never `2*+`); at an operand start
+                        // the operator is simply inert (`(-` + +).
+                        let mut head = trimmed[..trimmed.len() - 1].to_string();
+                        if matches!(head.chars().last(), Some('+' | '*' | '/' | '^')) {
+                            head.pop();
+                            head.push(op);
+                        }
+                        self.expr = head;
+                    }
+                } else {
+                    // Replace a trailing binary operator instead
+                    // of stacking.
+                    self.expr = trimmed[..trimmed.len() - 1].to_string();
+                    self.expr.push(op);
+                }
+            }
+            _ if self.ends_with_operand() => {
+                self.expr.push(op);
+            }
+            _ => {}
         }
     }
 
     fn equals(&mut self) {
-        if self.expr.is_empty() {
+        if self.expr.is_empty() || self.just_evaluated {
+            // Repeated Equals does not re-record the result on
+            // the history tape.
+            return;
+        }
+        if paren_depth(&self.expr) > MAX_PAREN_DEPTH {
+            self.error = Some("Expression nested too deeply".into());
             return;
         }
         // Auto-close open parentheses, like most calculators.
-        let open = self.expr.matches('(').count();
-        let close = self.expr.matches(')').count();
-        let mut full = self.expr.clone();
-        for _ in close..open {
-            full.push(')');
-        }
+        let full = self.closed_expr();
         match evaluate(&full, self.angle) {
-            Ok(v) => {
+            Ok(v) if v.is_finite() => {
                 self.history.push(HistoryEntry {
                     expression: full,
                     result: v,
                 });
                 if self.history.len() > HISTORY_CAP {
-                    self.history.remove(0);
+                    let excess = self.history.len() - HISTORY_CAP;
+                    self.history.drain(..excess);
                 }
                 self.expr = plain_number(v);
                 self.just_evaluated = true;
                 self.error = None;
+            }
+            Ok(_) => {
+                self.error = Some("Result out of range".into());
             }
             Err(e) => {
                 self.error = Some(error_label(&e));
@@ -460,37 +627,82 @@ impl Calculator {
     fn current_number_token(&self) -> Option<&str> {
         let bytes = self.expr.as_bytes();
         let mut i = bytes.len();
-        while i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.') {
+        while i > 0
+            && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.' || bytes[i - 1] == b',')
+        {
             i -= 1;
         }
         if i == bytes.len() {
-            None
-        } else {
-            Some(&self.expr[i..])
+            return None;
         }
+        // Scientific notation is one token: in `1e-5` / `1.5e3`
+        // the trailing digits are the exponent, so ClearEntry,
+        // Dot and leading-zero replacement act on the whole
+        // number, not just the exponent. A thousands comma is
+        // part of the token for the same reason (`1,234`).
+        let mut start = i;
+        let exp_mark = if i >= 2 && matches!(bytes[i - 1], b'+' | b'-') {
+            i - 2
+        } else if i >= 1 {
+            i - 1
+        } else {
+            usize::MAX
+        };
+        if exp_mark != usize::MAX
+            && matches!(bytes[exp_mark], b'e' | b'E')
+            && exp_mark > 0
+            && (bytes[exp_mark - 1].is_ascii_digit() || bytes[exp_mark - 1] == b'.')
+        {
+            start = exp_mark;
+            while start > 0
+                && (bytes[start - 1].is_ascii_digit()
+                    || bytes[start - 1] == b'.'
+                    || bytes[start - 1] == b',')
+            {
+                start -= 1;
+            }
+        }
+        Some(&self.expr[start..])
     }
 
     fn backspace_token(&mut self) {
         if self.expr.is_empty() {
             return;
         }
-        // Whole-token removal for function names and ` mod `.
-        for name in [
-            "asec(", "acsc(", "acot(", "sech(", "csch(", "coth(", "log10(", "exp2(", "expm1(",
-            "log1p(", "asin(", "acos(", "atan(", "sinh(", "cosh(", "tanh(", "sqrt(", "cbrt(",
-            "log2(", "sec(", "csc(", "cot(", "deg(", "rad(", "sin(", "cos(", "tan(", "log(",
-            "abs(", "exp(", "ln(", "nthroot(", "atan2(", "logb(", "hypot(", "clamp(", "median(",
-            "product(", "mean(", "sum(", "avg(", "min(", "max(", "gcd(", "lcm(", "ncr(", "npr(",
-            "pow(", "egamma", "phi", "pi", "tau",
-        ] {
-            if self.expr.ends_with(name) {
-                self.expr.truncate(self.expr.len() - name.len());
+        // Whole-token removal for `name(` calls (any function
+        // the engine knows, not a hand-maintained subset),
+        // named constants, and ` mod `.
+        if self.expr.ends_with('(') {
+            let head = &self.expr[..self.expr.len() - 1];
+            let name_start = head
+                .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .map_or(0, |i| i + 1);
+            if is_function(&head[name_start..]) {
+                self.expr.truncate(name_start);
                 return;
+            }
+        }
+        for name in ["pi", "tau", "phi"] {
+            if let Some(head) = self.expr.strip_suffix(name) {
+                if !head
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    self.expr.truncate(head.len());
+                    return;
+                }
             }
         }
         if self.expr.ends_with(" mod ") {
             self.expr.truncate(self.expr.len() - 5);
             return;
+        }
+        if let Some(head) = self.expr.strip_suffix("mod") {
+            if head.chars().last().is_some_and(|c| c == ' ') {
+                self.expr.truncate(head.trim_end().len());
+                return;
+            }
         }
         self.expr.pop();
     }
@@ -510,12 +722,16 @@ impl Calculator {
             ')' => self.press(Key::RParen),
             '%' => self.press(Key::Percent),
             ',' => {
-                // Argument separator for multi-argument
-                // functions (min(2,3)); the engine decides
-                // whether a comma separates or groups thousands.
+                // Argument separator inside a multi-argument
+                // call (min(2,3)), or thousands grouping inside
+                // a number token; anywhere else (after `pi`,
+                // after `)`) a comma would only corrupt the
+                // expression, so it is inert.
                 self.error = None;
                 self.just_evaluated = false;
-                if self.ends_with_operand() {
+                if (self.comma_available() || self.current_number_token().is_some())
+                    && self.expr.len() < MAX_EXPRESSION_CHARS
+                {
                     self.expr.push(',');
                 }
             }
@@ -523,7 +739,23 @@ impl Calculator {
             '=' | '\n' => self.press(Key::Equals),
             'a'..='z' | 'A'..='Z' => {
                 self.start_fresh_if_evaluated();
-                self.expr.push(c.to_ascii_lowercase());
+                // `pi` then typing `sin(` is pi*sin(, not the
+                // identifier `pisin(`. (`e` is exempt: it may
+                // be the start of typing `exp(`.)
+                let star = ["pi", "tau", "phi"].iter().any(|name| {
+                    self.expr.strip_suffix(name).is_some_and(|head| {
+                        !head
+                            .chars()
+                            .last()
+                            .is_some_and(|h| h.is_ascii_alphanumeric() || h == '_')
+                    })
+                });
+                if self.expr.len() + usize::from(star) < MAX_EXPRESSION_CHARS {
+                    if star {
+                        self.expr.push('*');
+                    }
+                    self.expr.push(c.to_ascii_lowercase());
+                }
             }
             ' ' => {}
             _ => return false,
@@ -564,58 +796,162 @@ fn is_single_number(expr: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
+/// Maximum parenthesis nesting depth in `expr`.
+fn paren_depth(expr: &str) -> usize {
+    let mut depth = 0usize;
+    let mut max = 0usize;
+    for c in expr.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
+
+/// Whether the trailing `-` of `expr` is unary (at the start,
+/// or after an operator / `(` / `,`), as opposed to binary.
+fn is_unary_minus(expr: &str) -> bool {
+    let head = expr[..expr.len() - 1].trim_end();
+    head.is_empty()
+        || matches!(
+            head.chars().last(),
+            Some('+' | '-' | '*' | '/' | '^' | '(' | ',')
+        )
+        || head.ends_with("mod")
+}
+
+/// `-(...)` with the parenthesis actually spanning the whole
+/// expression: returns the inner text. `-(2)+(3)` is not a
+/// negated group and returns None (stripping its outer
+/// characters would corrupt it to `2)+(3`).
+fn strip_negated_parens(expr: &str) -> Option<&str> {
+    let rest = expr.strip_prefix("-(")?.strip_suffix(')')?;
+    let mut depth = 0i32;
+    for (i, c) in expr.char_indices().skip(1) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && i != expr.len() - 1 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(rest)
+}
+
 fn is_single_primary(expr: &str) -> bool {
-    if is_single_number(expr) {
+    // A negative number is not a primary for `^2` purposes:
+    // -5 squared must wrap to (-5)^2, since -5^2 is -(5^2).
+    if is_single_number(expr) && !expr.starts_with('-') {
         return true;
     }
-    // Fully parenthesised, or a single function call / constant.
-    if expr.starts_with('(') && expr.ends_with(')') {
-        let mut depth = 0i32;
-        for (i, c) in expr.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 && i != expr.len() - 1 {
-                        return false;
+    if matches!(expr, "pi" | "e" | "tau" | "phi") {
+        return true;
+    }
+    // Fully parenthesised, or a single function call whose
+    // parenthesis spans to the end.
+    if expr.ends_with(')') {
+        if let Some(open) = expr.find('(') {
+            let name = &expr[..open];
+            if open == 0 || is_function(name) {
+                let mut depth = 0i32;
+                for (i, c) in expr.char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 && i != expr.len() - 1 {
+                                return false;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
+                return depth == 0;
             }
         }
-        return depth == 0;
     }
-    matches!(expr, "pi" | "e" | "tau")
+    false
 }
 
 pub fn error_label(e: &CalcError) -> String {
+    // Embedded names/messages are bounded and control-free:
+    // the label lands on the display and in accessibility
+    // announcements, so a hostile identifier must not flood
+    // or inject control characters into either.
+    fn bounded(s: &str) -> String {
+        let mut out: String = s
+            .chars()
+            .take(32)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        if s.chars().count() > 32 {
+            out.push('…');
+        }
+        out
+    }
     match e {
         CalcError::DivideByZero => "Cannot divide by zero".into(),
         CalcError::Overflow => "Result out of range".into(),
-        CalcError::Domain(what) => format!("Domain error: {what}"),
+        CalcError::Domain(what) => format!("Domain error: {}", bounded(what)),
         CalcError::UnbalancedParen => "Unbalanced parenthesis".into(),
-        CalcError::UnknownName(n) => format!("Unknown name: {n}"),
-        CalcError::WrongArity(what) => format!("Wrong arguments: {what}"),
+        CalcError::UnknownName(n) => format!("Unknown name: {}", bounded(n)),
+        CalcError::WrongArity(what) => format!("Wrong arguments: {}", bounded(what)),
         CalcError::Empty => "Nothing to calculate".into(),
         CalcError::UnexpectedEnd => "Incomplete expression".into(),
-        CalcError::UnexpectedChar(c, _) => format!("Unexpected character: {c}"),
+        CalcError::UnexpectedChar(c, _) => {
+            format!("Unexpected character: {}", bounded(&c.to_string()))
+        }
     }
 }
 
 /// Keep only characters the engine understands (paste path).
+/// Common calculator glyphs are translated, not dropped:
+/// dropping `×` from `2×3` would silently merge it into `23`.
+/// Output is capped at [`MAX_SANITIZED_CHARS`] characters.
 pub fn sanitize(input: &str) -> String {
-    input
-        .chars()
-        .filter(|c| {
-            c.is_ascii_alphanumeric()
+    let mut out = String::new();
+    for c in input.chars() {
+        match c {
+            c if c.is_ascii_alphanumeric()
                 || matches!(
                     c,
-                    '.' | '+' | '-' | '*' | '/' | '^' | '(' | ')' | '%' | '!' | ' ' | ','
-                )
-        })
-        .collect::<String>()
-        .trim()
-        .to_string()
+                    '.' | '+' | '-' | '*' | '/' | '^' | '(' | ')' | '%' | '!' | ' ' | ',' | '_'
+                ) =>
+            {
+                out.push(c)
+            }
+            '×' | '✕' | '✖' | '·' | '＊' => out.push('*'),
+            '÷' | '／' => out.push('/'),
+            '−' | '–' | '—' | '－' => out.push('-'),
+            '＋' => out.push('+'),
+            '．' => out.push('.'),
+            '，' => out.push(','),
+            '（' => out.push('('),
+            '）' => out.push(')'),
+            '％' => out.push('%'),
+            '！' => out.push('!'),
+            '＾' => out.push('^'),
+            'π' => out.push_str("pi"),
+            'τ' => out.push_str("tau"),
+            'φ' => out.push_str("phi"),
+            '√' => out.push_str("sqrt"),
+            '０'..='９' => out.push((b'0' + (c as u32 - '０' as u32) as u8) as char),
+            _ => {}
+        }
+        if out.len() > MAX_SANITIZED_CHARS {
+            break;
+        }
+    }
+    out.trim().chars().take(MAX_SANITIZED_CHARS).collect()
 }
 
 #[cfg(test)]
@@ -837,5 +1173,231 @@ mod tests {
         assert_eq!(c.history.len(), 4);
         assert_eq!(c.memory(), Some(42.0));
         assert_eq!(c.display(), "7,924");
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn type_str(c: &mut Calculator, s: &str) {
+        for ch in s.chars() {
+            c.type_char(ch);
+        }
+    }
+
+    #[test]
+    fn expression_length_and_depth_caps() {
+        let mut c = Calculator::new();
+        c.set_expression(&"1+".repeat(1000));
+        assert_eq!(c.expression().chars().count(), MAX_EXPRESSION_CHARS);
+        // Typing past the cap is refused, not truncated mid-token.
+        c.set_expression(&"9".repeat(MAX_EXPRESSION_CHARS));
+        c.press(Key::Digit(1));
+        assert_eq!(c.expression().len(), MAX_EXPRESSION_CHARS);
+        // Wrapping past the depth cap is refused whole.
+        c.set_expression(&format!("{}1", "(".repeat(MAX_PAREN_DEPTH)));
+        c.press(Key::Func("sqrt"));
+        assert!(!c.expression().starts_with("sqrt"));
+        // Over-deep pasted input is kept for editing but never
+        // handed to the recursive-descent engine.
+        c.set_expression(&format!("{}1{}", "(".repeat(200), ")".repeat(200)));
+        assert_eq!(c.current_value(), None);
+        c.press(Key::Equals);
+        assert_eq!(c.error(), Some("Expression nested too deeply"));
+        assert!(c.history.is_empty());
+        // Backspace still works on it (shrinking always allowed).
+        let before = c.expression().len();
+        c.press(Key::Backspace);
+        assert_eq!(c.expression().len(), before - 1);
+        // History expressions always fit the 500-char store cap:
+        // max-length expression at max depth, auto-closed.
+        c.set_expression(&format!(
+            "{}1{}",
+            "(".repeat(MAX_PAREN_DEPTH),
+            "+1".repeat(180)
+        ));
+        c.press(Key::Equals);
+        if let Some(entry) = c.history.last() {
+            assert!(entry.expression.len() <= 500, "{}", entry.expression.len());
+        }
+    }
+
+    #[test]
+    fn memory_is_always_finite_and_recall_never_merges_digits() {
+        let mut c = Calculator::new();
+        c.set_memory(Some(f64::INFINITY));
+        assert_eq!(c.memory(), None);
+        c.set_memory(Some(f64::NAN));
+        assert_eq!(c.memory(), None);
+        c.set_memory(Some(1e308));
+        type_str(&mut c, "1e308");
+        c.press(Key::MemoryAdd);
+        assert_eq!(c.memory(), Some(1e308), "overflow keeps old register");
+        assert_eq!(c.error(), Some("Result out of range"));
+        // Recall replaces the typed number instead of merging.
+        c.set_memory(Some(50.0));
+        c.press(Key::Clear);
+        type_str(&mut c, "2");
+        c.press(Key::MemoryRecall);
+        assert_eq!(c.expression(), "50");
+        // Recall after a complete operand multiplies.
+        c.press(Key::Clear);
+        type_str(&mut c, "(2)");
+        c.press(Key::MemoryRecall);
+        assert_eq!(c.expression(), "(2)*50");
+        assert_eq!(c.display(), "100");
+        // Memory keys on an empty expression do not conjure a
+        // zero register.
+        let mut c = Calculator::new();
+        c.press(Key::MemoryStore);
+        c.press(Key::MemoryAdd);
+        assert_eq!(c.memory(), None);
+    }
+
+    #[test]
+    fn wrapping_keys_transform_the_displayed_value() {
+        let mut c = Calculator::new();
+        // Negate unwrap only for a genuinely negated group.
+        c.set_expression("-(2)+(3)");
+        c.press(Key::Negate);
+        assert_eq!(c.expression(), "-(-(2)+(3))");
+        assert_eq!(c.display(), "-1");
+        c.set_expression("-(2+3)");
+        c.press(Key::Negate);
+        assert_eq!(c.expression(), "2+3");
+        // Squaring a negative squares the value, not the term.
+        c.set_expression("-5");
+        c.press(Key::Square);
+        assert_eq!(c.expression(), "(-5)^2");
+        assert_eq!(c.display(), "25");
+        // Wrapping auto-closes instead of unbalancing further.
+        c.set_expression("(2+3");
+        c.press(Key::Func("sqrt"));
+        assert_eq!(c.expression(), "sqrt((2+3))");
+        // Reciprocal of an incomplete expression is inert.
+        c.set_expression("2+");
+        c.press(Key::Reciprocal);
+        assert_eq!(c.expression(), "2+");
+        // Bogus function/constant names inject nothing.
+        c.press(Key::Clear);
+        c.press(Key::Func("evil("));
+        c.press(Key::MultiFunc("sqrt"));
+        c.press(Key::Constant("hax"));
+        assert_eq!(c.expression(), "");
+    }
+
+    #[test]
+    fn constants_are_operands_and_never_merge() {
+        let mut c = Calculator::new();
+        c.press(Key::Constant("phi"));
+        c.press(Key::Add);
+        type_str(&mut c, "1=");
+        assert_eq!(c.history.last().unwrap().expression, "phi+1");
+        c.press(Key::Clear);
+        c.press(Key::Constant("pi"));
+        c.press(Key::Digit(5));
+        assert_eq!(c.expression(), "pi*5");
+        c.press(Key::Clear);
+        c.press(Key::Constant("pi"));
+        c.press(Key::Constant("tau"));
+        assert_eq!(c.expression(), "pi*tau");
+        // Typing a function after a constant inserts the product.
+        c.press(Key::Clear);
+        type_str(&mut c, "pisin(30)=");
+        assert_eq!(c.history.last().unwrap().expression, "pi*sin(30)");
+        // An incomplete exponent is not an operand.
+        c.press(Key::Clear);
+        type_str(&mut c, "1e");
+        c.press(Key::Percent);
+        assert_eq!(c.expression(), "1e");
+        type_str(&mut c, "3=");
+        assert_eq!(c.display(), "1,000");
+    }
+
+    #[test]
+    fn unary_minus_after_operators_and_commas() {
+        let mut c = Calculator::new();
+        type_str(&mut c, "2*-3=");
+        assert_eq!(c.display(), "-6");
+        c.press(Key::Clear);
+        type_str(&mut c, "2^-2=");
+        assert_eq!(c.display(), "0.25");
+        c.press(Key::Clear);
+        type_str(&mut c, "min(2,-3)=");
+        assert_eq!(c.display(), "-3");
+        // Replacing a dangling unary minus never stacks operators.
+        c.press(Key::Clear);
+        type_str(&mut c, "2*-");
+        c.press(Key::Add);
+        assert_eq!(c.expression(), "2+");
+        c.press(Key::Clear);
+        type_str(&mut c, "(-");
+        c.press(Key::Add);
+        assert_eq!(c.expression(), "(");
+        // Operator replacement still works for binary operators.
+        c.press(Key::Clear);
+        type_str(&mut c, "12+");
+        c.press(Key::Mul);
+        assert_eq!(c.expression(), "12*");
+    }
+
+    #[test]
+    fn number_token_covers_exponent_and_grouping() {
+        let mut c = Calculator::new();
+        c.set_expression("2+1.5e3");
+        c.press(Key::ClearEntry);
+        assert_eq!(c.expression(), "2+");
+        c.set_expression("1,234");
+        c.press(Key::ClearEntry);
+        assert_eq!(c.expression(), "");
+        // Dot inside an exponent is inert.
+        c.set_expression("1e5");
+        c.press(Key::Dot);
+        assert_eq!(c.expression(), "1e5");
+        // Backspace removes any known function whole, and
+        // named constants whole.
+        c.press(Key::Clear);
+        type_str(&mut c, "floor(");
+        c.press(Key::Backspace);
+        assert_eq!(c.expression(), "");
+        type_str(&mut c, "2+phi");
+        c.press(Key::Backspace);
+        assert_eq!(c.expression(), "2+");
+    }
+
+    #[test]
+    fn sanitize_translates_glyphs_and_caps() {
+        assert_eq!(sanitize("2×3÷4−1"), "2*3/4-1");
+        assert_eq!(sanitize("π+√(9)"), "pi+sqrt(9)");
+        assert_eq!(sanitize("１２＋３"), "12+3");
+        assert_eq!(sanitize(&"1".repeat(5000)).len(), MAX_SANITIZED_CHARS);
+        let mut c = Calculator::new();
+        c.set_expression("2×3");
+        assert_eq!(c.display(), "6");
+    }
+
+    #[test]
+    fn equals_and_error_label_bounds() {
+        let mut c = Calculator::new();
+        type_str(&mut c, "2+3==");
+        assert_eq!(c.history.len(), 1, "repeated equals does not re-record");
+        // A history vec pre-grown past the cap (pub field) is
+        // drained back to the cap on the next equals.
+        for i in 0..(HISTORY_CAP + 50) {
+            c.history.push(HistoryEntry {
+                expression: "1".into(),
+                result: i as f64,
+            });
+        }
+        type_str(&mut c, "4=");
+        assert_eq!(c.history.len(), HISTORY_CAP);
+        // Error labels bound and de-control embedded text.
+        let label = error_label(&CalcError::UnknownName(format!(
+            "{}\n\x1b[31m",
+            "x".repeat(200)
+        )));
+        assert!(label.chars().count() < 60, "{label:?}");
+        assert!(!label.contains('\n') && !label.contains('\x1b'));
     }
 }
