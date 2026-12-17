@@ -1395,6 +1395,41 @@ nothing here claims real-Windows/Mac proof.
   no real Windows/Mac/server/screen-reader proof; Linux
   VM + CI only.
 
+## Closed 2026-12-17 (worker: HE-AAC SBR stage 2)
+
+- Media: HE-AAC SBR stage 2 (`aac_sbr`, on PR #48
+  stage 1): master frequency band-table derivation
+  (bs_start_freq/bs_stop_freq to k0/k2 with the normative
+  start offsets and geometric stop steps, log-spaced
+  12/10/8-bands-per-octave and linear master tables,
+  two-region warp and boundary-width fix, bs_xover_band
+  high/low tables, bs_noise_bands noise table) and full
+  payload decoding after `sbr_dtdf` — inverse-filtering
+  modes, envelope and noise-floor Huffman decoding
+  (frequency/time delta, 1.5 dB and 3 dB books,
+  coupled-pair balance books, noise frequency deltas via
+  the 3 dB envelope books) into raw quantized
+  scalefactors, sinusoidal flags, and the extension
+  container size/id. Time-delta decoding takes previous
+  frame values from the caller with the spec band-count
+  remapping on frequency-resolution change. Huffman
+  codebooks and start offsets are the normative
+  ISO/IEC 14496-3 tables transcribed from published
+  listings (same provenance as the AAC Huffman/SILK
+  tables), validated as complete prefix codes (Kraft
+  sum 1). Fixtures are synthetic spec-syntax bitstreams
+  with hand-derived band tables (no HE-AAC encoder on
+  the VM; a real encoder fixture is still owed). Also
+  corrected stage-1 comments: `bs_amp_res` 0 = 1.5 dB /
+  1 = 3 dB (forced 1.5 dB for a single FIXFIX envelope)
+  and `bs_df_env`/`bs_df_noise` 0 = frequency delta /
+  1 = time delta. Limits: CRC located not verified, no
+  dequantization/stereo unmapping, no limiter band
+  table, PS payload not decoded, no QMF/HF
+  reconstruction — HE-AAC stays indexed-only and the
+  raw-data-block parser still uses the stage-1 parse.
+  No UI surface changed, so no screenshots.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1404,11 +1439,13 @@ nothing here claims real-Windows/Mac proof.
    NB/MB/WB/Hybrid fixtures; normalized-LSF
    reconstruction + stabilization landed round 10;
    LSF interpolation, excitation, LPC synthesis still
-   missing), HE-AAC SBR
-   envelope/noise Huffman decoding, master band-table
-   derivation, QMF HF reconstruction and PS (stage-1
-   header/grid/dtdf parsing landed PR #48; no HE-AAC
-   encoder fixture yet), video frame decoding (H.264
+   missing), HE-AAC SBR QMF HF reconstruction and PS
+   (stage-1 header/grid/dtdf parsing landed PR #48;
+   stage-2 master band-table derivation and
+   envelope/noise Huffman decoding landed, synthetic
+   fixtures only — no HE-AAC encoder fixture yet, CRC
+   unverified, no dequantization/stereo unmapping or
+   limiter table), video frame decoding (H.264
    stage-1+2 landed PR #38 and after: Annex B/AVCC NAL
    splitting, avcC, SPS/PPS, slice headers, and the CAVLC
    macroblock layer for I slices — mb_type, Intra_4x4/
