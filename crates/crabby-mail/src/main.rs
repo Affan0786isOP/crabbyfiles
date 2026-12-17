@@ -945,6 +945,13 @@ impl App {
     /// stay in the store untouched.
     fn switch_account(&mut self, account_id: &str) {
         self.accounts_open = false;
+        if self.is_syncing() {
+            // The sync worker holds a store clone + the old
+            // account's vault; switching now would be undone
+            // (or worse, mixed) when it lands.
+            self.status = "Sync in progress - switch accounts when it finishes".into();
+            return;
+        }
         if account_id == self.account_id {
             return;
         }
@@ -1059,17 +1066,42 @@ impl App {
     /// the current folder. Local file only; duplicates by
     /// Message-ID are skipped and reported.
     fn import_from_path(&mut self) {
+        if self.is_syncing() {
+            self.status = "Sync in progress - import when it finishes".into();
+            return;
+        }
         let path = self.import_path.trim().to_string();
         if path.is_empty() {
             self.status = "Type a .eml or mbox file path to import".into();
             return;
         }
-        let text = match std::fs::read(&path) {
-            Ok(bytes) if bytes.len() > MAX_IMPORT_BYTES => {
+        // Size-check before reading: reading first would
+        // allocate the whole hostile file before the cap in
+        // import_mail_text ever runs. The bounded take also
+        // covers a file that grows between stat and read.
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_IMPORT_BYTES as u64 => {
                 self.status = format!(
                     "Import refused: file is {} bytes, limit is {MAX_IMPORT_BYTES}",
-                    bytes.len()
+                    meta.len()
                 );
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.status = format!("Import failed: cannot read {path}: {e}");
+                return;
+            }
+        }
+        let text = match std::fs::File::open(&path).and_then(|f| {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            f.take(MAX_IMPORT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+        }) {
+            Ok(bytes) if bytes.len() > MAX_IMPORT_BYTES => {
+                self.status = format!("Import refused: file is over {MAX_IMPORT_BYTES} bytes");
                 return;
             }
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),

@@ -5446,22 +5446,67 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
                         let mut modified: Vec<u64> = Vec::new();
                         let mut records: Vec<(u64, Flags, Option<u64>)> = Vec::new();
                         let mut failure: Option<MailError> = None;
+                        // A combined add+remove delta is two
+                        // STOREs; the first bumps each applied
+                        // message's modseq, so reusing the
+                        // original UNCHANGEDSINCE for the second
+                        // would report a spurious conflict with
+                        // our own edit. Track the per-UID modseq
+                        // from the first result and condition
+                        // the second STORE on that. UIDs that
+                        // conflicted on the first STORE are
+                        // skipped on the second: neither half
+                        // applies, the whole delta stays pending.
+                        let mut current: Vec<(u64, u64)> =
+                            chunk.iter().map(|e| (e.uid, m)).collect();
                         for (mode, flags) in
                             [(FlagStoreMode::Add, &add), (FlagStoreMode::Remove, &remove)]
                         {
                             if flags_to_imap(flags) == "()" {
                                 continue;
                             }
-                            match client.store_flags_unchanged_since(&uid_set, mode, flags, m) {
-                                Ok(result) => {
-                                    modified.extend(result.modified);
-                                    records.extend(result.updated);
-                                    records.extend(result.conflict_state);
+                            let mut by_current: Vec<(u64, Vec<u64>)> = Vec::new();
+                            for (uid, cm) in &current {
+                                if modified.contains(uid) {
+                                    continue;
                                 }
-                                Err(e) => {
-                                    failure = Some(e);
-                                    break;
+                                match by_current.iter_mut().find(|(k, _)| k == cm) {
+                                    Some((_, group)) => group.push(*uid),
+                                    None => by_current.push((*cm, vec![*uid])),
                                 }
+                            }
+                            for (cm, group_uids) in by_current {
+                                let group_set = compact_uid_set(&group_uids).unwrap_or_else(|| {
+                                    group_uids
+                                        .iter()
+                                        .map(u64::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                });
+                                match client
+                                    .store_flags_unchanged_since(&group_set, mode, flags, cm)
+                                {
+                                    Ok(result) => {
+                                        for (uid, _, new_modseq) in &result.updated {
+                                            if let (Some(slot), Some(new)) = (
+                                                current.iter_mut().find(|(u, _)| u == uid),
+                                                new_modseq,
+                                            ) {
+                                                slot.1 = *new;
+                                            }
+                                        }
+                                        modified.extend(result.modified);
+                                        records.extend(result.updated);
+                                        records.extend(result.conflict_state);
+                                    }
+                                    Err(e) => {
+                                        failure = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            if failure.is_some() {
+                                break;
                             }
                         }
                         Some((modified, records, failure))
@@ -10060,6 +10105,26 @@ mod tests {
                 } else if upper.contains(" ENABLE") {
                     send(w, "* ENABLED CONDSTORE\r\n");
                     send(w, &format!("{tag} OK enabled\r\n"));
+                } else if upper.contains("UID STORE")
+                    && upper.contains("UNCHANGEDSINCE 900")
+                    && upper.contains("+FLAGS")
+                    && upper.contains("\\FLAGGED")
+                {
+                    // Combined-delta test: the add applies and
+                    // bumps UID 41 to modseq 950.
+                    send(
+                        w,
+                        "* 1 FETCH (UID 41 FLAGS (\\Seen \\Flagged) MODSEQ (950))\r\n",
+                    );
+                    send(w, &format!("{tag} OK conditional store done\r\n"));
+                } else if upper.contains("UID STORE")
+                    && upper.contains("UNCHANGEDSINCE 950")
+                    && upper.contains("-FLAGS")
+                {
+                    // ...so the remove must condition on 950,
+                    // not the original 900.
+                    send(w, "* 1 FETCH (UID 41 FLAGS (\\Flagged) MODSEQ (960))\r\n");
+                    send(w, &format!("{tag} OK conditional store done\r\n"));
                 } else if upper.contains("UID STORE") && upper.contains("UNCHANGEDSINCE") {
                     // Another client touched UID 41 first:
                     // conflict record + [MODIFIED 41].
@@ -10407,6 +10472,59 @@ mod tests {
         let joined = transcript.lock().unwrap().join("\n");
         assert!(
             joined.contains("UID STORE 41 (UNCHANGEDSINCE 900) +FLAGS (\\Seen)"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn conditional_flag_push_combined_delta_uses_bumped_modseq() {
+        let state = move_state("IMAP4rev1 UIDPLUS CONDSTORE ENABLE");
+        let (port, transcript, server) = mock_server(move_handler(state));
+        let (mut store, acc) = incremental_store();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let keep = seeded_message(&mut store, &acc, &inbox, 41, "imap:777:41");
+        {
+            let msg = store.message_mut(&keep).unwrap();
+            msg.modseq = Some(900);
+            msg.flags.read = true;
+        }
+        // One pending delta with both halves: +Flagged -Seen.
+        assert!(store.set_flagged(&keep, true));
+        assert!(store.mark_read(&keep, false));
+        assert_eq!(store.pending_flag_changes.len(), 1);
+
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        client.capability().unwrap();
+        let remote = vec![RemoteFolder {
+            name: "INBOX".into(),
+            delimiter: Some("/".into()),
+            attributes: Vec::new(),
+            kind: FolderKind::Inbox,
+            status: None,
+        }];
+        let report =
+            push_pending_server_changes_with_client(&mut store, &acc, &mut client, &remote);
+        assert_eq!(report.conflicts, 0, "{report:?}");
+        assert_eq!(report.flags_pushed, 1, "{report:?}");
+        assert!(store.pending_flag_changes.is_empty());
+        let msg = store.message(&keep).unwrap();
+        assert_eq!(msg.modseq, Some(960));
+        assert!(msg.flags.flagged && !msg.flags.read, "{:?}", msg.flags);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let joined = transcript.lock().unwrap().join("\n");
+        assert!(
+            joined.contains("UID STORE 41 (UNCHANGEDSINCE 900) +FLAGS (\\Flagged)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("UID STORE 41 (UNCHANGEDSINCE 950) -FLAGS (\\Seen)"),
             "{joined}"
         );
     }

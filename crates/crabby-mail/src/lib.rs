@@ -3939,6 +3939,12 @@ impl MailStore {
         }
         let mut store = MailStore::new();
         store.next_id = j.get("next_id").and_then(Json::as_u64).unwrap_or(0);
+        // Absent in older stores; active_account() ignores an
+        // id that no longer names an account.
+        store.active_account_id = j
+            .get("active_account_id")
+            .and_then(Json::as_str)
+            .map(str::to_string);
         for a in j.get("accounts").and_then(Json::as_arr).unwrap_or(&[]) {
             store.accounts.push(Account {
                 id: a.str_or("id", ""),
@@ -5136,6 +5142,8 @@ mod tests {
         let text = store.serialize();
         let back = MailStore::deserialize(&text).unwrap();
         assert_eq!(back.accounts, store.accounts);
+        assert_eq!(back.active_account_id, store.active_account_id);
+        assert!(back.active_account_id.is_some());
         assert_eq!(back.folders, store.folders);
         assert_eq!(back.messages, store.messages);
         assert_eq!(back.drafts, store.drafts);

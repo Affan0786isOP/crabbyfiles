@@ -128,6 +128,26 @@ pub fn message_to_eml(msg: &Message) -> String {
     if msg.list_unsubscribe_post {
         push("List-Unsubscribe-Post", "List-Unsubscribe=One-Click".into());
     }
+    // Flags ride in X-Status so an mbox/.eml round trip (ours
+    // or another client's) keeps read/flagged/answered state;
+    // the importer reads the same letters back.
+    let mut x_status = String::new();
+    if msg.flags.read {
+        x_status.push('R');
+    }
+    if msg.flags.flagged {
+        x_status.push('F');
+    }
+    if msg.flags.answered {
+        x_status.push('A');
+    }
+    if msg.flags.deleted {
+        x_status.push('D');
+    }
+    if msg.flags.draft {
+        x_status.push('T');
+    }
+    push("X-Status", x_status);
     out.push_str("MIME-Version: 1.0\r\n");
     out.push_str("X-Crabby-Mail-Export: stored-message serialization, not wire-original\r\n");
 
@@ -135,7 +155,7 @@ pub fn message_to_eml(msg: &Message) -> String {
         .body_html
         .as_deref()
         .is_some_and(|h| !h.trim().is_empty());
-    let boundary = format!(
+    let mut boundary = format!(
         "crabby-{}-{}",
         msg.date_unix.unsigned_abs(),
         msg.id
@@ -143,6 +163,19 @@ pub fn message_to_eml(msg: &Message) -> String {
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
     );
+    // The boundary is predictable, so a hostile body could
+    // contain a fake delimiter line and spoof the multipart
+    // structure on re-import. Lengthen it until it occurs
+    // nowhere in the text parts (base64 payloads cannot
+    // contain the hyphenated boundary at all).
+    while msg.body_text.contains(&boundary)
+        || msg
+            .body_html
+            .as_deref()
+            .is_some_and(|h| h.contains(&boundary))
+    {
+        boundary.push_str("-x");
+    }
     if msg.attachments.is_empty() && !has_html {
         out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
         out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
@@ -238,11 +271,6 @@ pub fn messages_to_mbox(messages: &[&Message]) -> String {
             out.push_str(line);
             out.push_str("\r\n");
         }
-        // X-Status after the fact would land in the body; flags
-        // ride in a header instead, inserted by re-serializing
-        // is overkill — mbox readers ignore unknown headers and
-        // our importer reads X-Crabby-Flags from the header
-        // block only, so emit it via a second pass below.
         out.push_str("\r\n");
     }
     out
@@ -345,8 +373,15 @@ impl MailStore {
                 text.len()
             ));
         }
-        if self.folder(folder_id).is_none() {
-            return Err("import target folder does not exist".into());
+        match self.folder(folder_id) {
+            None => return Err("import target folder does not exist".into()),
+            // A mismatched pair would file mail under one
+            // account in another account's folder (and dedupe
+            // against the wrong account).
+            Some(folder) if folder.account_id != account_id => {
+                return Err("import target folder belongs to a different account".into());
+            }
+            Some(_) => {}
         }
         let raws = parse_mbox(text);
         if raws.is_empty() {
@@ -410,10 +445,26 @@ pub fn unsubscribe_actions(msg: &Message) -> Vec<UnsubscribeAction> {
     let Some(raw) = &msg.list_unsubscribe else {
         return Vec::new();
     };
+    // RFC 2369 targets are angle-bracketed; a URL or mailto
+    // query may itself contain commas, so split on brackets
+    // when present instead of naively on ','.
+    let mut parts: Vec<String> = Vec::new();
+    let mut rest = raw.as_str();
+    while let Some(open) = rest.find('<') {
+        let Some(close) = rest[open..].find('>') else {
+            break;
+        };
+        parts.push(rest[open + 1..open + close].trim().to_string());
+        rest = &rest[open + close + 1..];
+    }
+    if parts.is_empty() {
+        parts = raw.split(',').map(|p| p.trim().to_string()).collect();
+    }
     let mut actions = Vec::new();
-    for part in raw.split(',') {
-        let part = part.trim().trim_start_matches('<').trim_end_matches('>');
-        if let Some(rest) = part.strip_prefix("mailto:") {
+    for part in &parts {
+        let part = part.trim();
+        let lower = part.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("mailto:").map(|_| &part[7..]) {
             let (address, query) = match rest.split_once('?') {
                 Some((a, q)) => (a, Some(q)),
                 None => (rest, None),
@@ -422,7 +473,16 @@ pub fn unsubscribe_actions(msg: &Message) -> Vec<UnsubscribeAction> {
             if let Some(query) = query {
                 for pair in query.split('&') {
                     if let Some(v) = pair.strip_prefix("subject=") {
-                        subject = percent_decode(v);
+                        // A decoded %0D%0A must never reach a
+                        // draft subject (header injection at
+                        // send time is refused, but the draft
+                        // should not carry it at all).
+                        subject = percent_decode(v)
+                            .chars()
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .collect::<String>()
+                            .trim()
+                            .to_string();
                     }
                 }
             }
@@ -432,7 +492,9 @@ pub fn unsubscribe_actions(msg: &Message) -> Vec<UnsubscribeAction> {
                     subject,
                 });
             }
-        } else if part.starts_with("https://") {
+        } else if lower.starts_with("https://")
+            && !part.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
             actions.push(UnsubscribeAction::Https {
                 url: part.to_string(),
                 one_click: msg.list_unsubscribe_post,
@@ -521,7 +583,8 @@ impl CalendarInvite {
     /// never a guessed timezone conversion).
     pub fn start_label(&self) -> String {
         match parse_ics_datetime(&self.dtstart) {
-            Some(unix) => format!("{} UTC", format_date_full(unix)),
+            // format_date_full already carries the UTC label.
+            Some(unix) => format_date_full(unix),
             None if self.dtstart.is_empty() => "time not specified".into(),
             None => self.dtstart.clone(),
         }
@@ -536,7 +599,14 @@ pub fn parse_ics_datetime(value: &str) -> Option<i64> {
         Some((d, t)) => (d, t),
         None => (v, "000000"),
     };
-    if date.len() != 8 || time.len() < 6 {
+    // Byte-length checks alone are not enough: slicing a
+    // multi-byte date/time at fixed offsets would panic on a
+    // hostile DTSTART, so require plain ASCII digits first.
+    if date.len() != 8
+        || time.len() < 6
+        || !date.bytes().all(|b| b.is_ascii_digit())
+        || !time.as_bytes()[..6].iter().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let num = |s: &str| s.parse::<i64>().ok();
@@ -752,6 +822,8 @@ mod tests {
             .clone();
         let mbox = store.export_folder_mbox(&inbox);
         assert!(mbox.starts_with("From "));
+        // Flags are exported (X-Status), not just imported.
+        assert!(mbox.contains("X-Status: R"), "{mbox}");
         // Re-import into the same account: every message with a
         // Message-ID dedupes; the rest import once.
         let before = store.messages.len();
@@ -802,6 +874,25 @@ mod tests {
                 ..
             }
         ));
+        // Angle-bracket parsing keeps commas inside a URL,
+        // schemes are case-insensitive, and a percent-decoded
+        // CRLF in the subject is neutralised.
+        msg.list_unsubscribe = Some(
+            "<HTTPS://lists.example.com/u?a=1,b=2>, <Mailto:leave@lists.example.com?subject=bye%0D%0ABcc:%20evil@example.com>"
+                .into(),
+        );
+        let actions = unsubscribe_actions(msg);
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert!(
+            matches!(&actions[0], UnsubscribeAction::Mailto { subject, .. }
+            if !subject.contains('\r') && !subject.contains('\n')),
+            "{actions:?}"
+        );
+        assert!(
+            matches!(&actions[1], UnsubscribeAction::Https { url, .. }
+            if url == "HTTPS://lists.example.com/u?a=1,b=2"),
+            "{actions:?}"
+        );
     }
 
     #[test]
@@ -826,6 +917,59 @@ mod tests {
         assert!(reply.contains("METHOD:REPLY"));
         assert!(reply.contains("PARTSTAT=ACCEPTED"));
         assert!(reply.contains("UID:evt-1@example.com"));
+    }
+
+    #[test]
+    fn hostile_ics_datetime_and_boundary_and_import_mismatch() {
+        // Multi-byte DTSTART must not panic the invite card.
+        assert_eq!(parse_ics_datetime("ab\u{20ac}cdeT123456"), None);
+        assert_eq!(parse_ics_datetime("20261218T12\u{20ac}456"), None);
+        let invite = CalendarInvite {
+            dtstart: "ab\u{20ac}cdeT123456".into(),
+            ..CalendarInvite::default()
+        };
+        assert_eq!(invite.start_label(), "ab\u{20ac}cdeT123456");
+        assert!(!CalendarInvite {
+            dtstart: "20261218T150000Z".into(),
+            ..CalendarInvite::default()
+        }
+        .start_label()
+        .contains("UTC UTC"));
+
+        // A body containing the predictable boundary gets a
+        // lengthened one, so it cannot spoof a part delimiter.
+        let mut store = demo_mailbox(1_800_000_000);
+        let acc = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let mut msg = store.messages[0].clone();
+        msg.attachments.clear();
+        msg.body_html = Some("<p>x</p>".into());
+        let guessed = format!(
+            "crabby-{}-{}",
+            msg.date_unix.unsigned_abs(),
+            msg.id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+        );
+        msg.body_text = format!("--{guessed}\r\nContent-Type: text/html\r\n\r\nspoof");
+        let eml = message_to_eml(&msg);
+        assert!(eml.contains(&format!("boundary=\"{guessed}-x\"")), "{eml}");
+
+        // Import into another account's folder is refused.
+        let other = store.add_account("Other", "other@example.com");
+        assert!(store
+            .import_mail_text(
+                &other,
+                &inbox,
+                "From: a@b.example\nSubject: hi\n\nbody\n",
+                1_800_000_100,
+            )
+            .is_err());
     }
 
     #[test]

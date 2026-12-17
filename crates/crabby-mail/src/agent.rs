@@ -495,7 +495,7 @@ impl AgentApi {
                 "Export a folder as mbox text (audited body read)",
                 p.can_read_body,
                 false,
-                body_reason,
+                body_reason.clone(),
             ),
             info(
                 "import_mail",
@@ -513,10 +513,10 @@ impl AgentApi {
             ),
             info(
                 "calendar_invite",
-                "Parsed calendar invite on a message, if any",
-                p.can_read,
+                "Parsed calendar invite on a message, if any (audited body read)",
+                p.can_read_body,
                 false,
-                read_reason,
+                body_reason,
             ),
             info(
                 "create_rsvp_draft",
@@ -956,7 +956,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            Err("permission denied: export needs the body grant".into())
+            Err("permission denied: this needs the body grant".into())
         }
     }
 
@@ -1058,12 +1058,41 @@ impl AgentApi {
             .ok_or_else(|| format!("no message with id {id}"))
     }
 
-    pub fn calendar_invite(&self, id: &str) -> Result<Option<CalendarInvite>, String> {
-        self.read_gate()?;
-        self.store
-            .message(id)
-            .map(message_invite)
-            .ok_or_else(|| format!("no message with id {id}"))
+    /// Invite contents (summary, description, location,
+    /// organizer) are attachment body data, so this is a body
+    /// read like `read_message`, not metadata: body grant
+    /// required and audited.
+    pub fn calendar_invite(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<CalendarInvite>, String> {
+        self.body_gate("calendar_invite", format!("message {id}"), now)?;
+        match self.store.message(id).map(message_invite) {
+            Some(invite) => {
+                self.log(
+                    now,
+                    "calendar_invite",
+                    format!(
+                        "message {id} invite {}",
+                        if invite.is_some() { "read" } else { "absent" }
+                    ),
+                    true,
+                    "invite read is read-only",
+                );
+                Ok(invite)
+            }
+            None => {
+                self.log(
+                    now,
+                    "calendar_invite",
+                    format!("no message {id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no message with id {id}"))
+            }
+        }
     }
 
     /// Create an RSVP reply draft for the invite on a message.
@@ -1342,7 +1371,7 @@ mod tests {
             .find(|m| message_invite(m).is_some())
             .map(|m| m.id.clone())
             .expect("demo invite");
-        let invite = api.calendar_invite(&invite_id).unwrap().unwrap();
+        let invite = api.calendar_invite(&invite_id, now).unwrap().unwrap();
         assert!(invite.is_request());
         let draft = api
             .create_rsvp_draft(&invite_id, Rsvp::Tentative, true, now)
@@ -1367,5 +1396,17 @@ mod tests {
             .audit()
             .iter()
             .any(|e| e.action == "export_folder_mbox" && e.ok));
+
+        // Invite contents are body data: metadata-only grant
+        // must not read them.
+        let (mut meta_api, _acc, _inbox) = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_body: false,
+            can_control: false,
+            can_send: false,
+            require_confirmation: true,
+        });
+        assert!(meta_api.calendar_invite(&invite_id, now).is_err());
+        assert!(meta_api.unsubscribe_actions(&news_id).is_ok());
     }
 }
