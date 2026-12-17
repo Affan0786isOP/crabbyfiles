@@ -1388,3 +1388,93 @@ mod tests {
         assert!(text.contains("/Outlines 11 0 R"));
     }
 }
+
+/// One-page PDF with embedded-file attachments: a
+/// FlateDecode text file and a raw CSV in the catalog
+/// `/Names /EmbeddedFiles` name tree (one entry nested in a
+/// `/Kids` subtree), with filespec descriptions and EF
+/// `/Params`. Screenshot QA: `CRABBY_PDF_SAMPLE=attachments`.
+pub fn attachments_sample_pdf() -> Vec<u8> {
+    let page = format!(
+        "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
+         BT /F1 30 Tf 1 1 1 rg 56 738 Td (Attachments) Tj ET\n\
+         {}",
+        text_block(&[
+            (56.0, 640.0, 19.0, "Embedded files ride along"),
+            (
+                56.0,
+                608.0,
+                13.0,
+                "Document tools, then Files, lists the attachments",
+            ),
+            (
+                56.0,
+                588.0,
+                13.0,
+                "carried inside this PDF and saves a copy out.",
+            ),
+        ]),
+    );
+    let notes: &[u8] = b"Crabby PDF attachment notes\nSaved from inside the PDF.\n";
+    let notes_z = zlib_stored(notes);
+    let csv: &[u8] = b"item,count\ncrabs,3\n";
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 8 0 R >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream(&page).into_bytes(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+        b"<< /Title (Crabby PDF Attachments) /Author (Crabby suite) >>".to_vec(),
+        // 7: nested name-tree kid holding the CSV entry.
+        b"<< /Names [(data.csv) 11 0 R] /Limits [(data.csv) (data.csv)] >>".to_vec(),
+        // 8: EmbeddedFiles name tree root.
+        b"<< /Kids [7 0 R] /Names [(notes.txt) 9 0 R] >>".to_vec(),
+        // 9: notes.txt filespec.
+        b"<< /Type /Filespec /F (notes.txt) /UF (notes.txt) /Desc (Release notes) /EF << /F 10 0 R /UF 10 0 R >> >>".to_vec(),
+    ];
+    // 10: notes EF stream (FlateDecode).
+    let mut ef = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fplain /Filter /FlateDecode /Length {} /Params << /Size {} /ModDate (D:20261217090000Z) >> >>\nstream\n",
+        notes_z.len(),
+        notes.len()
+    )
+    .into_bytes();
+    ef.extend_from_slice(&notes_z);
+    ef.extend_from_slice(b"\nendstream");
+    objects.push(ef);
+    // 11: data.csv filespec, 12: raw EF stream.
+    objects
+        .push(b"<< /Type /Filespec /F (data.csv) /Desc (Counts) /EF << /F 12 0 R >> >>".to_vec());
+    let mut ef2 = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fcsv /Length {} /Params << /Size {} >> >>\nstream\n",
+        csv.len(),
+        csv.len()
+    )
+    .into_bytes();
+    ef2.extend_from_slice(csv);
+    ef2.extend_from_slice(b"\nendstream");
+    objects.push(ef2);
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for off in &offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
