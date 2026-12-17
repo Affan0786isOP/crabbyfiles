@@ -2750,14 +2750,17 @@ impl OdfStyles {
                 }
                 "number-style" => {
                     if let Some(name) = el.attr("name") {
-                        let fmt = if el.has_descendant("number")
-                            && el
-                                .find_descendant("number")
-                                .and_then(|n| attr_i64(n, "decimal-places"))
-                                .map(|d| d >= 2)
-                                .unwrap_or(false)
-                        {
+                        let number_el = el.find_descendant("number");
+                        let decimals = number_el
+                            .and_then(|n| attr_i64(n, "decimal-places"))
+                            .unwrap_or(0);
+                        let grouping = number_el
+                            .and_then(|n| n.attr("grouping"))
+                            .is_some_and(|g| g == "true");
+                        let fmt = if decimals >= 2 {
                             NumFmt::Fixed2
+                        } else if grouping {
+                            NumFmt::Thousands
                         } else {
                             NumFmt::General
                         };
@@ -3159,6 +3162,7 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
         None => formula.strip_prefix('=')?,
     };
     let mut out = String::new();
+    let mut sheet_qualifier = false;
     let chars: Vec<char> = body.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -3191,15 +3195,19 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
             }
             '{' | '}' => return None, // array constants
             c => {
+                // A '!' outside a string literal is a sheet
+                // qualifier we did not convert; the evaluator
+                // is single-sheet, so refuse rather than
+                // miscompute. (`"!"` as text is fine.)
+                if c == '!' {
+                    sheet_qualifier = true;
+                }
                 out.push(c);
                 i += 1;
             }
         }
     }
-    // A remaining '.' before a reference or a '!' means a sheet
-    // qualifier we did not convert; the evaluator is
-    // single-sheet, so refuse rather than miscompute.
-    if out.contains('!') {
+    if sheet_qualifier {
         return None;
     }
     Some(out)
@@ -3222,6 +3230,26 @@ fn convert_odf_ref(inner: &str) -> Option<String> {
     Some(parts.join(":"))
 }
 
+/// Map an ODF error display (`Err:502`, `#DIV/0!`) to a Crabby
+/// error code.
+fn odf_error_code(text: &str) -> &'static str {
+    match text {
+        "#DIV/0!" => "#DIV/0!",
+        "#VALUE!" => "#VALUE!",
+        "#REF!" => "#REF!",
+        "#NAME?" => "#NAME?",
+        "#NUM!" => "#NUM!",
+        "#N/A" => "#N/A",
+        "#NULL!" => "#NULL!",
+        "Err:503" => "#NUM!",
+        "Err:522" => "#CYCLE!",
+        "Err:524" => "#REF!",
+        "Err:525" => "#NAME?",
+        _ if text.contains("/0") => "#DIV/0!",
+        _ => "#VALUE!",
+    }
+}
+
 fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
     let content = pkg.xml_required("content.xml")?;
     let styles = odf_styles(pkg, &content)?;
@@ -3236,6 +3264,42 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         }
         let name = table.attr("name").unwrap_or("Sheet").to_string();
         let mut sheet = Sheet::new(name);
+        // Column widths from table:table-column styles
+        // (style:column-width in cm/in/pt -> px at 96 dpi).
+        fn collect_columns<'a>(el: &'a Xml, out: &mut Vec<&'a Xml>) {
+            for child in el.elements() {
+                match child.local() {
+                    "table-column" => out.push(child),
+                    "table-column-group" => collect_columns(child, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut column_els = Vec::new();
+        collect_columns(table, &mut column_els);
+        let mut width_col: u32 = 0;
+        for col_el in column_els {
+            let repeated = attr_i64(col_el, "number-columns-repeated")
+                .unwrap_or(1)
+                .clamp(1, 16_384) as u32;
+            if let Some(px) = styles
+                .prop(col_el.attr("style-name"), "column-width")
+                .and_then(length_pt)
+                .map(|pt| (pt * 96.0 / 72.0) as f32)
+            {
+                for k in 0..repeated {
+                    if width_col + k <= 16_383 {
+                        sheet
+                            .col_widths
+                            .insert(width_col + k, px.clamp(16.0, 800.0));
+                    }
+                }
+            }
+            width_col = width_col.saturating_add(repeated);
+            if width_col > 16_384 {
+                break;
+            }
+        }
         let mut row_idx: u32 = 0;
         for row_el in table.elements() {
             if row_el.local() != "table-row" {
@@ -3256,7 +3320,31 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                 let cols_repeated = attr_i64(cell_el, "number-columns-repeated")
                     .unwrap_or(1)
                     .clamp(1, 16_384) as u32;
-                let input = ods_cell_input(cell_el, &styles, w);
+                // Merged range anchor: record the span; the
+                // covered cells that follow carry no value.
+                let span_cols = attr_i64(cell_el, "number-columns-spanned")
+                    .unwrap_or(1)
+                    .clamp(1, 16_384) as u32;
+                let span_rows = attr_i64(cell_el, "number-rows-spanned")
+                    .unwrap_or(1)
+                    .clamp(1, 1_048_576) as u32;
+                if (span_cols > 1 || span_rows > 1)
+                    && cell_el.local() == "table-cell"
+                    && rows_repeated == 1
+                {
+                    sheet.add_merge(
+                        CellAddr::new(col_idx, row_idx),
+                        CellAddr::new(
+                            col_idx.saturating_add(span_cols - 1),
+                            row_idx.saturating_add(span_rows - 1),
+                        ),
+                    );
+                }
+                let input = if cell_el.local() == "covered-table-cell" {
+                    None
+                } else {
+                    ods_cell_input(cell_el, &styles, w)
+                };
                 if let Some((input, format)) = input {
                     for k in 0..cols_repeated {
                         cells.push((
@@ -3332,7 +3420,10 @@ fn ods_cell_input(
             .prop(style_name, "background-color")
             .and_then(parse_color),
         ink: char.color,
-        align_right: false,
+        align_right: matches!(
+            styles.prop(style_name, "text-align"),
+            Some("end") | Some("right")
+        ),
         num_fmt: styles.num_fmt(style_name),
     };
     if cell.has_descendant("annotation") {
@@ -3351,6 +3442,17 @@ fn ods_cell_input(
                 "FALSE".to_string()
             }
         }),
+        // Error cells (LibreOffice writes office:value-type=
+        // "error" with Err:nnn / #CODE text): keep as an error
+        // literal formula so the value, not just text, survives.
+        "error" => {
+            let text = cell
+                .children_named("p")
+                .map(|p| p.text_all())
+                .collect::<Vec<_>>()
+                .join("");
+            Some(format!("={}", odf_error_code(text.trim())))
+        }
         "date" => cell.attr("date-value").map(|v| text_cell_input(v.trim())),
         "time" => cell.attr("time-value").map(|v| text_cell_input(v.trim())),
         "string" => {
@@ -3384,7 +3486,13 @@ fn ods_cell_input(
             }
         }
     }
-    cached.map(|input| (input, format))
+    match cached {
+        Some(input) => Some((input, format)),
+        // Style-only empty cell: keep the formatting (as the
+        // XLSX importer does) so styled blanks round-trip.
+        None if format != CellFormat::default() => Some((String::new(), format)),
+        None => None,
+    }
 }
 
 // ---------------- ODP ----------------

@@ -10,7 +10,7 @@
 //! Env equivalents: CRABBY_OFFICE_APP / _THEME / _RENDER / _OPEN.
 //! `--open` imports an Office file read-only (see
 //! `crabby_office::import`); saving writes Crabby formats and
-//! Export (Ctrl+E) writes .docx / .xlsx / Slides outline.
+//! Export (Ctrl+E) writes .docx / .xlsx+.ods / Slides outline.
 //!
 //! Keyboard: typing edits the current surface, Enter commits /
 //! new paragraph / next slide, arrows move selection,
@@ -149,10 +149,10 @@ Keyboard: typing edits, Enter commits, arrows move selection,
 Ctrl+O open, Ctrl+N new (unsaved edits ask first), Ctrl+F find
 (Writer), Ctrl+B/I/U formatting, Ctrl+Z/Y undo/redo, Ctrl+S
 saves the Crabby format file, Ctrl+E exports .docx (Writer) /
-.xlsx (Sheets, all tabs) / outline text (Slides), Delete
+.xlsx+.ods (Sheets, all tabs) / outline text (Slides), Delete
 clears/deletes, Home/End jump, Tab cycles the three apps.
 Honest limits: Office import is read-only and partial, and
-.docx/.xlsx export covers only the Crabby models — see
+.docx/.xlsx/.ods export covers only the Crabby models — see
 crates/crabby-office/GAPS.md.
 ";
 
@@ -225,7 +225,7 @@ fn main() {
         app.add_sheet();
         app.switch_sheet(0);
         app.status =
-            "Demo workbook: two sheets on the bottom tabs; Save writes the active sheet, Export writes all sheets as .xlsx."
+            "Demo workbook: two sheets on the bottom tabs; Save writes the active sheet, Export writes all sheets as .xlsx and .ods."
                 .into();
     }
     if let Some(initial) = &args.open_prompt {

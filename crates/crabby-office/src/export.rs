@@ -1,22 +1,26 @@
-//! OOXML writing: Writer documents as `.docx` and Sheets
-//! workbooks as `.xlsx`, built from the same models
-//! [`crate::import`] reads into. Packages are real OPC zip
-//! files (content types, relationships, main part, styles,
-//! numbering / shared strings) written with `crabby-core`'s
-//! own `ZipWriter` — pure Rust, no new dependencies.
+//! Interchange writing: Writer documents as `.docx` and
+//! Sheets workbooks as `.xlsx` (OOXML) or `.ods` (ODF), built
+//! from the same models [`crate::import`] reads into. Packages
+//! are real zip files (OPC content types / relationships for
+//! OOXML; stored-first `mimetype`, manifest, content / styles /
+//! meta / settings for ODF) written with `crabby-core`'s own
+//! `ZipWriter` — pure Rust, no new dependencies.
 //!
 //! Honest limits (no fidelity claim): only what the Crabby
 //! models hold is written. There are no images, headers /
-//! footers, footnotes, comments, hyperlinks, merged cells,
-//! charts, conditional formatting, defined names or themes;
-//! Slides has no `.pptx` writer yet (outline export only) and
-//! there is no ODF (`.odt` / `.ods` / `.odp`) writing. Formula
-//! text is written as typed in Sheets, so Crabby-only function
-//! aliases (e.g. `AVG`) will show `#NAME?` in Excel until
-//! edited; cached values are written alongside and
+//! footers, footnotes, comments, hyperlinks, charts,
+//! conditional formatting, defined names or themes; Slides has
+//! no `.pptx` writer yet (outline export only) and Writer has
+//! no `.odt` writer yet. Merged cells and column widths are
+//! written to `.ods` (the `.xlsx` writer does not emit merges
+//! yet). XLSX formula text is written as typed in Sheets, so
+//! Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
+//! until edited; ODS formulas are converted to OpenFormula
+//! (`of:=SUM([.A1:.A3])`, `AVG` -> `AVERAGE`). Cached values
+//! are written alongside formulas in both formats, and
 //! `fullCalcOnLoad` asks Excel to recalculate. Cells past the
-//! Excel grid (column XFD / row 1048576) are dropped, and
-//! characters XML 1.0 cannot represent are stripped.
+//! grid (column XFD / row 1048576) are dropped, and characters
+//! XML 1.0 cannot represent are stripped.
 
 use std::collections::HashMap;
 
@@ -995,6 +999,633 @@ pub fn export_xlsx(sheets: &[Sheet], active: usize) -> Vec<u8> {
     zip.finish()
 }
 
+// ---------------- ODS ----------------
+
+const ODS_MIME: &str = "application/vnd.oasis.opendocument.spreadsheet";
+const ODF_NS: &str = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" \
+    xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" \
+    xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" \
+    xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" \
+    xmlns:number=\"urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0\" \
+    xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" \
+    xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" \
+    xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+    xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\" \
+    xmlns:of=\"urn:oasis:names:tc:opendocument:xmlns:of:1.2\"";
+
+/// ODF table names: none of `[]:*?/\`, not blank, unique
+/// case-insensitively. Unlike Excel there is no 31-char cap.
+fn ods_sheet_names(sheets: &[Sheet]) -> Vec<String> {
+    let mut used: Vec<String> = Vec::new();
+    let mut names = Vec::with_capacity(sheets.len());
+    for (i, sheet) in sheets.iter().enumerate() {
+        let cleaned: String = sheet
+            .name
+            .chars()
+            .map(|c| {
+                if matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\') || (c as u32) < 0x20 {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let mut base: String = cleaned.trim().chars().take(255).collect();
+        if base.is_empty() {
+            base = format!("Sheet{}", i + 1);
+        }
+        let mut name = base.clone();
+        let mut n = 2;
+        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+            name = format!("{base} ({n})");
+            n += 1;
+        }
+        used.push(name.clone());
+        names.push(name);
+    }
+    names
+}
+
+/// Convert a Crabby formula body (no leading `=`) to
+/// OpenFormula: refs become `[.A1]` / `[.$A$1]`, ranges
+/// `[.A1:.B3]`, argument separators `;`, `AVG` becomes
+/// `AVERAGE`, bare `TRUE`/`FALSE` become `TRUE()`/`FALSE()`.
+/// String literals pass through verbatim (both grammars escape
+/// a quote by doubling it).
+fn crabby_formula_to_odf(body: &str) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let read_ident = |chars: &[char], start: usize| -> (String, usize) {
+        let mut j = start;
+        while j < chars.len()
+            && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '$' | '.'))
+        {
+            j += 1;
+        }
+        (chars[start..j].iter().collect(), j)
+    };
+    let is_ref = |s: &str| !s.contains(['_', '.']) && CellAddr::parse(s).is_some();
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '"' => {
+                out.push('"');
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    if chars[i] == '"' {
+                        if chars.get(i + 1) == Some(&'"') {
+                            out.push('"');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            ',' => {
+                out.push(';');
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == '_' || c == '$' => {
+                let (ident, next) = read_ident(&chars, i);
+                let upper = ident.to_ascii_uppercase();
+                if is_ref(&ident) {
+                    // Range `A1:B3` is one bracketed reference.
+                    if chars.get(next) == Some(&':') {
+                        let (end, after) = read_ident(&chars, next + 1);
+                        if is_ref(&end) {
+                            out.push_str(&format!("[.{}:.{}]", upper, end.to_ascii_uppercase()));
+                            i = after;
+                            continue;
+                        }
+                    }
+                    out.push_str(&format!("[.{upper}]"));
+                    i = next;
+                } else if chars.get(next) == Some(&'(') {
+                    out.push_str(if upper == "AVG" { "AVERAGE" } else { &upper });
+                    i = next;
+                } else if upper == "TRUE" || upper == "FALSE" {
+                    out.push_str(&format!("{upper}()"));
+                    i = next;
+                } else {
+                    out.push_str(&ident);
+                    i = next;
+                }
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// One `text:p` line with ODF whitespace encoding: leading,
+/// trailing and repeated spaces become `text:s`, tabs become
+/// `text:tab` (a literal run would collapse in LibreOffice).
+fn odf_paragraph(line: &str) -> String {
+    let mut out = String::from("<text:p>");
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            ' ' => {
+                let start = i;
+                while i < chars.len() && chars[i] == ' ' {
+                    i += 1;
+                }
+                let run = i - start;
+                if run == 1 && start > 0 && i < chars.len() {
+                    out.push(' ');
+                } else {
+                    out.push_str(&format!("<text:s text:c=\"{run}\"/>"));
+                }
+            }
+            '\t' => {
+                out.push_str("<text:tab/>");
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < chars.len() && chars[i] != ' ' && chars[i] != '\t' {
+                    i += 1;
+                }
+                out.push_str(&esc_text(&chars[start..i].iter().collect::<String>()));
+            }
+        }
+    }
+    out.push_str("</text:p>");
+    out
+}
+
+fn odf_text_paragraphs(text: &str) -> String {
+    text.split('\n')
+        .map(|line| odf_paragraph(line.strip_suffix('\r').unwrap_or(line)))
+        .collect()
+}
+
+/// Deduplicated automatic styles for `content.xml`: cell
+/// styles (`ceN`) keyed by `CellFormat`, column styles
+/// (`coN`) keyed by width in cm.
+#[derive(Default)]
+struct OdsStyles {
+    cells: Vec<CellFormat>,
+    columns: Vec<String>,
+}
+
+impl OdsStyles {
+    fn cell_style(&mut self, format: &CellFormat) -> Option<String> {
+        if *format == CellFormat::default() {
+            return None;
+        }
+        let idx = match self.cells.iter().position(|f| f == format) {
+            Some(i) => i,
+            None => {
+                self.cells.push(*format);
+                self.cells.len() - 1
+            }
+        };
+        Some(format!("ce{}", idx + 1))
+    }
+
+    fn column_style(&mut self, px: f32) -> String {
+        // Model widths are px at 96 dpi; ODF wants a length.
+        let cm = format!("{:.3}cm", (px.clamp(16.0, 800.0) as f64) * 2.54 / 96.0);
+        let idx = match self.columns.iter().position(|w| *w == cm) {
+            Some(i) => i,
+            None => {
+                self.columns.push(cm);
+                self.columns.len() - 1
+            }
+        };
+        format!("co{}", idx + 1)
+    }
+
+    fn automatic_styles_xml(&self) -> String {
+        let mut out = String::from("<office:automatic-styles>");
+        // Data styles the cell styles reference by name; the
+        // importer maps them back to NumFmt.
+        out.push_str(
+            "<number:number-style style:name=\"NFixed2\">\
+             <number:number number:decimal-places=\"2\" \
+             number:min-integer-digits=\"1\"/></number:number-style>\
+             <number:number-style style:name=\"NThousands\">\
+             <number:number number:decimal-places=\"0\" \
+             number:min-integer-digits=\"1\" number:grouping=\"true\"/>\
+             </number:number-style>\
+             <number:percentage-style style:name=\"NPercent\">\
+             <number:number number:decimal-places=\"1\" \
+             number:min-integer-digits=\"1\"/><number:text>%</number:text>\
+             </number:percentage-style>\
+             <number:currency-style style:name=\"NCurrency\">\
+             <number:currency-symbol number:language=\"en\" \
+             number:country=\"US\">$</number:currency-symbol>\
+             <number:number number:decimal-places=\"2\" \
+             number:min-integer-digits=\"1\" number:grouping=\"true\"/>\
+             </number:currency-style>",
+        );
+        for (i, width) in self.columns.iter().enumerate() {
+            out.push_str(&format!(
+                "<style:style style:name=\"co{}\" style:family=\"table-column\">\
+                 <style:table-column-properties style:column-width=\"{width}\"/>\
+                 </style:style>",
+                i + 1
+            ));
+        }
+        for (i, format) in self.cells.iter().enumerate() {
+            let data_style = match format.num_fmt {
+                NumFmt::General => None,
+                NumFmt::Fixed2 => Some("NFixed2"),
+                NumFmt::Thousands => Some("NThousands"),
+                NumFmt::Percent => Some("NPercent"),
+                NumFmt::Currency => Some("NCurrency"),
+            };
+            out.push_str(&format!(
+                "<style:style style:name=\"ce{}\" style:family=\"table-cell\"",
+                i + 1
+            ));
+            if let Some(data) = data_style {
+                out.push_str(&format!(" style:data-style-name=\"{data}\""));
+            }
+            out.push('>');
+            if let Some(fill) = format.fill {
+                out.push_str(&format!(
+                    "<style:table-cell-properties fo:background-color=\"#{:06X}\"/>",
+                    fill & 0xFF_FFFF
+                ));
+            }
+            if format.align_right {
+                out.push_str("<style:paragraph-properties fo:text-align=\"end\"/>");
+            }
+            if format.bold || format.italic || format.ink.is_some() {
+                out.push_str("<style:text-properties");
+                if format.bold {
+                    out.push_str(" fo:font-weight=\"bold\"");
+                }
+                if format.italic {
+                    out.push_str(" fo:font-style=\"italic\"");
+                }
+                if let Some(ink) = format.ink {
+                    out.push_str(&format!(" fo:color=\"#{:06X}\"", ink & 0xFF_FFFF));
+                }
+                out.push_str("/>");
+            }
+            out.push_str("</style:style>");
+        }
+        out.push_str("</office:automatic-styles>");
+        out
+    }
+}
+
+/// Cached-value attributes + display paragraphs for one cell.
+fn ods_value_xml(value: &CellValue, format: &CellFormat) -> (String, String) {
+    match value {
+        CellValue::Empty => (String::new(), String::new()),
+        CellValue::Number(n) if n.is_finite() => {
+            let (value_type, extra) = match format.num_fmt {
+                NumFmt::Percent => ("percentage", String::new()),
+                NumFmt::Currency => ("currency", " office:currency=\"USD\"".to_string()),
+                _ => ("float", String::new()),
+            };
+            (
+                format!(" office:value-type=\"{value_type}\" office:value=\"{n:?}\"{extra}"),
+                odf_paragraph(&format.num_fmt.format(value)),
+            )
+        }
+        CellValue::Number(_) => ods_error_xml("#NUM!"),
+        CellValue::Bool(b) => (
+            format!(
+                " office:value-type=\"boolean\" office:boolean-value=\"{}\"",
+                if *b { "true" } else { "false" }
+            ),
+            odf_paragraph(if *b { "TRUE" } else { "FALSE" }),
+        ),
+        CellValue::Text(s) => (
+            " office:value-type=\"string\"".to_string(),
+            odf_text_paragraphs(s),
+        ),
+        CellValue::Error(e) => ods_error_xml(e),
+    }
+}
+
+fn ods_error_xml(code: &str) -> (String, String) {
+    // `#CYCLE!` is Crabby-only; Err:522 is the ODF circular
+    // reference error and maps back on import.
+    let shown = if code == "#CYCLE!" { "Err:522" } else { code };
+    (
+        " office:value-type=\"error\"".to_string(),
+        odf_paragraph(shown),
+    )
+}
+
+fn ods_table_xml(sheet: &Sheet, name: &str, styles: &mut OdsStyles) -> String {
+    let mut sheet = sheet.clone();
+    sheet.recalc();
+    // Merges clipped to the grid; anchors past it are dropped.
+    let merges: Vec<(CellAddr, CellAddr)> = sheet
+        .merges
+        .iter()
+        .filter(|(a, _)| a.col <= 16_383 && a.row <= 1_048_575)
+        .map(|(a, b)| (*a, CellAddr::new(b.col.min(16_383), b.row.min(1_048_575))))
+        .filter(|(a, b)| a != b)
+        .collect();
+    let covered = |addr: CellAddr| {
+        merges.iter().any(|(a, b)| {
+            addr != *a
+                && addr.col >= a.col
+                && addr.col <= b.col
+                && addr.row >= a.row
+                && addr.row <= b.row
+        })
+    };
+    let anchor_span = |addr: CellAddr| {
+        merges
+            .iter()
+            .find(|(a, _)| *a == addr)
+            .map(|(a, b)| (b.col - a.col + 1, b.row - a.row + 1))
+    };
+    // A cell is written when it holds input, formatting, or is
+    // part of a merge (anchor or covered).
+    let written = |addr: CellAddr| {
+        covered(addr)
+            || anchor_span(addr).is_some()
+            || sheet
+                .cells
+                .get(&addr)
+                .is_some_and(|cell| !cell.input.is_empty() || cell.format != CellFormat::default())
+    };
+    let mut max_row: Option<u32> = None;
+    let mut max_col: u32 = 0;
+    for addr in sheet.cells.keys() {
+        if addr.col <= 16_383 && addr.row <= 1_048_575 && written(*addr) {
+            max_row = Some(max_row.map_or(addr.row, |r: u32| r.max(addr.row)));
+            max_col = max_col.max(addr.col);
+        }
+    }
+    for (_, b) in &merges {
+        max_row = Some(max_row.map_or(b.row, |r: u32| r.max(b.row)));
+        max_col = max_col.max(b.col);
+    }
+
+    let mut out = format!("<table:table table:name=\"{}\">", esc_attr(name));
+    // Column definitions up to the last styled/used column;
+    // unstyled columns between styled ones repeat as one entry.
+    let last_col = sheet
+        .col_widths
+        .keys()
+        .filter(|c| **c <= 16_383)
+        .max()
+        .copied()
+        .map_or(max_col, |c| c.max(max_col));
+    let mut col = 0;
+    while col <= last_col {
+        match sheet.col_widths.get(&col) {
+            Some(px) => {
+                let style = styles.column_style(*px);
+                out.push_str(&format!(
+                    "<table:table-column table:style-name=\"{style}\"/>"
+                ));
+                col += 1;
+            }
+            None => {
+                let mut run = 1;
+                while col + run <= last_col && !sheet.col_widths.contains_key(&(col + run)) {
+                    run += 1;
+                }
+                out.push_str(&format!(
+                    "<table:table-column table:number-columns-repeated=\"{run}\"/>"
+                ));
+                col += run;
+            }
+        }
+    }
+
+    let Some(max_row) = max_row else {
+        out.push_str("<table:table-row><table:table-cell/></table:table-row>");
+        out.push_str("</table:table>");
+        return out;
+    };
+    let mut empty_rows = 0u32;
+    for row in 0..=max_row {
+        // Last written column in this row; trailing empties trim.
+        let row_max = (0..=max_col)
+            .rev()
+            .find(|c| written(CellAddr::new(*c, row)));
+        let Some(row_max) = row_max else {
+            empty_rows += 1;
+            continue;
+        };
+        if empty_rows > 0 {
+            out.push_str(&format!(
+                "<table:table-row table:number-rows-repeated=\"{empty_rows}\">\
+                 <table:table-cell/></table:table-row>"
+            ));
+            empty_rows = 0;
+        }
+        out.push_str("<table:table-row>");
+        let mut empty_cells = 0u32;
+        for c in 0..=row_max {
+            let addr = CellAddr::new(c, row);
+            if !written(addr) {
+                empty_cells += 1;
+                continue;
+            }
+            if empty_cells > 0 {
+                out.push_str(&format!(
+                    "<table:table-cell table:number-columns-repeated=\"{empty_cells}\"/>"
+                ));
+                empty_cells = 0;
+            }
+            let format = sheet.format(addr);
+            let style = styles.cell_style(&format);
+            let style_attr = style
+                .map(|s| format!(" table:style-name=\"{s}\""))
+                .unwrap_or_default();
+            if covered(addr) {
+                out.push_str(&format!("<table:covered-table-cell{style_attr}/>"));
+                continue;
+            }
+            let span_attr = anchor_span(addr)
+                .map(|(cols, rows)| {
+                    let mut s = String::new();
+                    if cols > 1 {
+                        s.push_str(&format!(" table:number-columns-spanned=\"{cols}\""));
+                    }
+                    if rows > 1 {
+                        s.push_str(&format!(" table:number-rows-spanned=\"{rows}\""));
+                    }
+                    s
+                })
+                .unwrap_or_default();
+            let value = sheet.value(addr);
+            let (value_attrs, paragraphs) = ods_value_xml(&value, &format);
+            let formula_attr = if sheet.is_formula(addr) {
+                let body = sheet.input(addr)[1..].trim();
+                format!(
+                    " table:formula=\"of:={}\"",
+                    esc_attr(&crabby_formula_to_odf(body))
+                )
+            } else {
+                String::new()
+            };
+            if paragraphs.is_empty() && formula_attr.is_empty() {
+                out.push_str(&format!(
+                    "<table:table-cell{style_attr}{span_attr}{value_attrs}/>"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "<table:table-cell{style_attr}{span_attr}{formula_attr}{value_attrs}>\
+                     {paragraphs}</table:table-cell>"
+                ));
+            }
+        }
+        out.push_str("</table:table-row>");
+    }
+    out.push_str("</table:table>");
+    out
+}
+
+fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
+    let mut styles = OdsStyles::default();
+    // Tables first so every referenced style is collected,
+    // then assemble with the automatic-styles block.
+    let tables: Vec<String> = sheets
+        .iter()
+        .zip(names)
+        .map(|(sheet, name)| ods_table_xml(sheet, name, &mut styles))
+        .collect();
+    format!(
+        "{XML_DECL}<office:document-content {ODF_NS} office:version=\"1.2\">\
+         <office:scripts/>\
+         <office:font-face-decls>\
+         <style:font-face style:name=\"Liberation Sans\" \
+         svg:font-family=\"&apos;Liberation Sans&apos;\" \
+         style:font-family-generic=\"swiss\" style:font-pitch=\"variable\"/>\
+         </office:font-face-decls>{}\
+         <office:body><office:spreadsheet>{}</office:spreadsheet></office:body>\
+         </office:document-content>",
+        styles.automatic_styles_xml(),
+        tables.concat()
+    )
+}
+
+fn ods_styles_xml() -> String {
+    format!(
+        "{XML_DECL}<office:document-styles {ODF_NS} office:version=\"1.2\">\
+         <office:font-face-decls>\
+         <style:font-face style:name=\"Liberation Sans\" \
+         svg:font-family=\"&apos;Liberation Sans&apos;\" \
+         style:font-family-generic=\"swiss\" style:font-pitch=\"variable\"/>\
+         </office:font-face-decls>\
+         <office:styles>\
+         <style:default-style style:family=\"table-cell\">\
+         <style:table-cell-properties fo:padding=\"0.097cm\"/>\
+         <style:paragraph-properties style:tab-stop-distance=\"1.25cm\"/>\
+         <style:text-properties style:font-name=\"Liberation Sans\" \
+         fo:font-size=\"10pt\"/></style:default-style>\
+         <style:style style:name=\"Default\" style:family=\"table-cell\"/>\
+         </office:styles>\
+         <office:automatic-styles>\
+         <style:page-layout style:name=\"Mpm1\">\
+         <style:page-layout-properties fo:page-width=\"29.7cm\" \
+         fo:page-height=\"21cm\" style:print-orientation=\"landscape\" \
+         fo:margin-top=\"1cm\" fo:margin-bottom=\"1cm\" \
+         fo:margin-left=\"1cm\" fo:margin-right=\"1cm\"/>\
+         </style:page-layout></office:automatic-styles>\
+         <office:master-styles>\
+         <style:master-page style:name=\"Default\" \
+         style:page-layout-name=\"Mpm1\"/></office:master-styles>\
+         </office:document-styles>"
+    )
+}
+
+fn ods_meta_xml(title: &str) -> String {
+    format!(
+        "{XML_DECL}<office:document-meta {ODF_NS} office:version=\"1.2\">\
+         <office:meta><meta:generator>Crabby Office</meta:generator>\
+         <dc:title>{}</dc:title><meta:initial-creator>Crabby Office</meta:initial-creator>\
+         <dc:creator>Crabby Office</dc:creator></office:meta>\
+         </office:document-meta>",
+        esc_text(title)
+    )
+}
+
+fn ods_settings_xml(active_name: &str) -> String {
+    format!(
+        "{XML_DECL}<office:document-settings {ODF_NS} \
+         xmlns:config=\"urn:oasis:names:tc:opendocument:xmlns:config:1.0\" \
+         office:version=\"1.2\"><office:settings>\
+         <config:config-item-set config:name=\"ooo:view-settings\">\
+         <config:config-item-map-indexed config:name=\"Views\">\
+         <config:config-item-map-entry>\
+         <config:config-item config:name=\"ActiveTable\" \
+         config:type=\"string\">{}</config:config-item>\
+         </config:config-item-map-entry></config:config-item-map-indexed>\
+         </config:config-item-set></office:settings>\
+         </office:document-settings>",
+        esc_text(active_name)
+    )
+}
+
+fn ods_manifest_xml() -> String {
+    format!(
+        "{XML_DECL}<manifest:manifest \
+         xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" \
+         manifest:version=\"1.2\">\
+         <manifest:file-entry manifest:full-path=\"/\" \
+         manifest:version=\"1.2\" manifest:media-type=\"{ODS_MIME}\"/>\
+         <manifest:file-entry manifest:full-path=\"content.xml\" \
+         manifest:media-type=\"text/xml\"/>\
+         <manifest:file-entry manifest:full-path=\"styles.xml\" \
+         manifest:media-type=\"text/xml\"/>\
+         <manifest:file-entry manifest:full-path=\"meta.xml\" \
+         manifest:media-type=\"text/xml\"/>\
+         <manifest:file-entry manifest:full-path=\"settings.xml\" \
+         manifest:media-type=\"text/xml\"/>\
+         </manifest:manifest>"
+    )
+}
+
+/// Export a workbook (one or more sheets) as `.ods` bytes.
+/// `active` is the initially selected tab index (written to
+/// `settings.xml` as the view's `ActiveTable`).
+pub fn export_ods(sheets: &[Sheet], active: usize) -> Vec<u8> {
+    let fallback;
+    let sheets: &[Sheet] = if sheets.is_empty() {
+        fallback = [Sheet::new("Sheet1")];
+        &fallback
+    } else {
+        sheets
+    };
+    let names = ods_sheet_names(sheets);
+    let active = active.min(sheets.len() - 1);
+    let title = names.first().cloned().unwrap_or_default();
+
+    let mut zip = ZipWriter::new();
+    // ODF package rule: `mimetype` first and stored
+    // (uncompressed, no extra field) so the type is sniffable.
+    zip.add_file("mimetype", ODS_MIME.as_bytes(), false);
+    zip.add_file("META-INF/manifest.xml", ods_manifest_xml().as_bytes(), true);
+    zip.add_file(
+        "content.xml",
+        ods_content_xml(sheets, &names).as_bytes(),
+        true,
+    );
+    zip.add_file("styles.xml", ods_styles_xml().as_bytes(), true);
+    zip.add_file("meta.xml", ods_meta_xml(&title).as_bytes(), true);
+    zip.add_file(
+        "settings.xml",
+        ods_settings_xml(&names[active]).as_bytes(),
+        true,
+    );
+    zip.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1364,5 +1995,356 @@ mod tests {
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(sheets.len(), 1);
         assert!(!sheets[0].cells.is_empty());
+    }
+    /// Independent package validation: parse the zip local
+    /// headers and each XML part by hand (not via the Crabby
+    /// importer), checking the ODF package rules and basic
+    /// XML well-formedness (balanced tags, quoted attributes).
+    fn assert_ods_package(bytes: &[u8]) {
+        // First local header: mimetype, stored, no extra field.
+        assert_eq!(&bytes[0..4], b"PK\x03\x04");
+        let method = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let name_len = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+        assert_eq!(method, 0, "mimetype must be stored");
+        assert_eq!(extra_len, 0, "mimetype must have no extra field");
+        assert_eq!(&bytes[30..30 + name_len], b"mimetype");
+        let mime = "application/vnd.oasis.opendocument.spreadsheet";
+        assert_eq!(
+            &bytes[30 + name_len..30 + name_len + mime.len()],
+            mime.as_bytes()
+        );
+        assert_eq!(
+            part_names(bytes),
+            [
+                "mimetype",
+                "META-INF/manifest.xml",
+                "content.xml",
+                "styles.xml",
+                "meta.xml",
+                "settings.xml",
+            ]
+        );
+        let manifest = part(bytes, "META-INF/manifest.xml");
+        for entry in ["content.xml", "styles.xml", "meta.xml", "settings.xml"] {
+            assert!(
+                manifest.contains(&format!("manifest:full-path=\"{entry}\"")),
+                "{entry} in manifest"
+            );
+        }
+        assert!(manifest.contains(mime), "root media type in manifest");
+        for name in [
+            "META-INF/manifest.xml",
+            "content.xml",
+            "styles.xml",
+            "meta.xml",
+            "settings.xml",
+        ] {
+            assert_xml_well_formed(&part(bytes, name), name);
+        }
+    }
+
+    fn assert_xml_well_formed(xml: &str, part_name: &str) {
+        let mut stack: Vec<String> = Vec::new();
+        let mut rest = xml;
+        while let Some(start) = rest.find('<') {
+            rest = &rest[start..];
+            if let Some(after) = rest.strip_prefix("<?") {
+                let end = after.find("?>").expect("processing instruction");
+                rest = &after[end + 2..];
+                continue;
+            }
+            // Find the closing '>' outside quoted attributes.
+            let mut in_quote = false;
+            let mut end = None;
+            for (i, c) in rest.char_indices().skip(1) {
+                match c {
+                    '"' => in_quote = !in_quote,
+                    '>' if !in_quote => {
+                        end = Some(i);
+                        break;
+                    }
+                    '<' if !in_quote => panic!("{part_name}: stray '<' in tag"),
+                    _ => {}
+                }
+            }
+            let end = end.unwrap_or_else(|| panic!("{part_name}: unclosed tag"));
+            let tag = &rest[1..end];
+            assert!(!in_quote, "{part_name}: unclosed attribute quote");
+            if let Some(name) = tag.strip_prefix('/') {
+                let open = stack
+                    .pop()
+                    .unwrap_or_else(|| panic!("{part_name}: closing {name} with nothing open"));
+                assert_eq!(open, name.trim(), "{part_name}: mismatched tags");
+            } else if !tag.ends_with('/') {
+                let name = tag.split_whitespace().next().unwrap_or("");
+                assert!(!name.is_empty(), "{part_name}: empty tag");
+                stack.push(name.to_string());
+            }
+            rest = &rest[end + 1..];
+        }
+        assert!(stack.is_empty(), "{part_name}: unclosed {stack:?}");
+        // No raw ampersands outside entities.
+        let mut rest = xml;
+        while let Some(pos) = rest.find('&') {
+            let tail = &rest[pos..];
+            assert!(
+                ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"]
+                    .iter()
+                    .any(|e| tail.starts_with(e)),
+                "{part_name}: raw & near {:?}",
+                &tail[..tail.len().min(16)]
+            );
+            rest = &tail[1..];
+        }
+    }
+
+    #[test]
+    fn ods_round_trips_through_importer() {
+        use crate::import::import_ods_bytes;
+        let mut sheet = Sheet::new("Sales 2026");
+        sheet.set(CellAddr::new(0, 0), "Region");
+        sheet.set(CellAddr::new(1, 0), "Amount");
+        sheet.set(CellAddr::new(0, 1), "North & <South>");
+        sheet.set(CellAddr::new(1, 1), "1250.5");
+        sheet.set(CellAddr::new(0, 2), "'0042"); // text marker
+        sheet.set(CellAddr::new(1, 2), "0.25");
+        sheet.set(CellAddr::new(0, 3), "TRUE");
+        sheet.set(CellAddr::new(1, 3), "=SUM(B2:B2)+AVG(B2,B2)");
+        sheet.set(CellAddr::new(0, 4), "=CONCAT(A2,\"!\")");
+        sheet.set(CellAddr::new(1, 4), "=1/0");
+        sheet.set(CellAddr::new(0, 5), "=A6"); // cycle -> #CYCLE!
+        sheet.set(CellAddr::new(1, 5), "  padded  text\twith tab\nsecond line");
+        sheet.set(CellAddr::new(0, 7), "=IF(B2>1000,\"big\",\"small\")");
+        sheet.set(CellAddr::new(1, 7), "1234567");
+        sheet.set_format(
+            CellAddr::new(0, 0),
+            CellFormat {
+                bold: true,
+                fill: Some(0xD9E2F3),
+                ink: Some(0x1F3864),
+                ..Default::default()
+            },
+        );
+        sheet.set_format(
+            CellAddr::new(1, 1),
+            CellFormat {
+                num_fmt: NumFmt::Currency,
+                align_right: true,
+                ..Default::default()
+            },
+        );
+        sheet.set_format(
+            CellAddr::new(1, 2),
+            CellFormat {
+                num_fmt: NumFmt::Percent,
+                ..Default::default()
+            },
+        );
+        sheet.set_format(
+            CellAddr::new(1, 7),
+            CellFormat {
+                num_fmt: NumFmt::Thousands,
+                italic: true,
+                ..Default::default()
+            },
+        );
+        sheet.set_format(
+            CellAddr::new(3, 0),
+            CellFormat {
+                italic: true,
+                ink: Some(0xC00000),
+                ..Default::default()
+            },
+        );
+        sheet.col_widths.insert(0, 180.0);
+        sheet.col_widths.insert(2, 72.0);
+        // Merged title block away from the data, anchor value.
+        sheet.set(CellAddr::new(0, 9), "Merged title");
+        assert!(sheet.merge_cells(CellAddr::new(0, 9), CellAddr::new(2, 10)));
+
+        let mut second = Sheet::new("Notes");
+        second.set(CellAddr::new(0, 0), "Second sheet");
+        second.set(CellAddr::new(2, 4), "=Notes_missing_ref"); // error formula kept
+
+        let bytes = export_ods(&[sheet, second], 1);
+        assert_eq!(detect_kind(&bytes).unwrap(), ImportKind::Ods);
+        assert_ods_package(&bytes);
+        let content = part(&bytes, "content.xml");
+        assert!(
+            content.contains("xmlns:of=\"urn:oasis:names:tc:opendocument:xmlns:of:1.2\""),
+            "of: namespace declared (LibreOffice Err:510 without it)"
+        );
+        assert!(
+            content.contains("table:formula=\"of:=SUM([.B2:.B2])+AVERAGE([.B2];[.B2])\""),
+            "{content}"
+        );
+        assert!(
+            content.contains("table:number-columns-spanned=\"3\"")
+                && content.contains("table:number-rows-spanned=\"2\""),
+            "{content}"
+        );
+        assert!(content.contains("<table:covered-table-cell"), "{content}");
+        assert!(
+            content.contains("office:value-type=\"currency\""),
+            "{content}"
+        );
+        assert!(
+            content.contains("office:value-type=\"percentage\""),
+            "{content}"
+        );
+        assert!(content.contains("office:value-type=\"error\""), "{content}");
+        assert!(content.contains("Err:522"), "cycle cached: {content}");
+        assert!(content.contains("style:column-width="), "{content}");
+        let settings = part(&bytes, "settings.xml");
+        assert!(settings.contains("ActiveTable"), "{settings}");
+        assert!(settings.contains(">Notes<"), "{settings}");
+        let meta = part(&bytes, "meta.xml");
+        assert!(meta.contains("<dc:title>Sales 2026</dc:title>"), "{meta}");
+
+        let (sheets, report) = import_ods_bytes(&bytes).expect("reimport ods");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.title.as_deref(), Some("Sales 2026"));
+        assert_eq!(sheets.len(), 2);
+        let back = &sheets[0];
+        assert_eq!(back.name, "Sales 2026");
+        assert_eq!(
+            back.value(CellAddr::new(0, 0)),
+            CellValue::Text("Region".into())
+        );
+        assert_eq!(
+            back.value(CellAddr::new(0, 1)),
+            CellValue::Text("North & <South>".into())
+        );
+        assert_eq!(back.value(CellAddr::new(1, 1)), CellValue::Number(1250.5));
+        assert_eq!(
+            back.value(CellAddr::new(0, 2)),
+            CellValue::Text("0042".into())
+        );
+        assert_eq!(back.value(CellAddr::new(0, 3)), CellValue::Bool(true));
+        assert_eq!(
+            back.input(CellAddr::new(1, 3)),
+            "=SUM(B2:B2)+AVERAGE(B2,B2)"
+        );
+        assert_eq!(back.value(CellAddr::new(1, 3)), CellValue::Number(2501.0));
+        assert_eq!(back.input(CellAddr::new(0, 4)), "=CONCAT(A2,\"!\")");
+        assert_eq!(
+            back.value(CellAddr::new(1, 4)),
+            CellValue::Error("#DIV/0!".into())
+        );
+        assert_eq!(
+            back.value(CellAddr::new(0, 5)),
+            CellValue::Error("#CYCLE!".into())
+        );
+        assert_eq!(
+            back.value(CellAddr::new(1, 5)),
+            CellValue::Text("  padded  text\twith tab\nsecond line".into())
+        );
+        assert_eq!(
+            back.value(CellAddr::new(0, 7)),
+            CellValue::Text("big".into())
+        );
+        let header = back.format(CellAddr::new(0, 0));
+        assert!(header.bold);
+        assert_eq!(header.fill, Some(0xD9E2F3));
+        assert_eq!(header.ink, Some(0x1F3864));
+        let money = back.format(CellAddr::new(1, 1));
+        assert_eq!(money.num_fmt, NumFmt::Currency);
+        assert!(money.align_right);
+        assert_eq!(back.format(CellAddr::new(1, 2)).num_fmt, NumFmt::Percent);
+        let thousands = back.format(CellAddr::new(1, 7));
+        assert_eq!(thousands.num_fmt, NumFmt::Thousands);
+        assert!(thousands.italic);
+        let styled_empty = back.format(CellAddr::new(3, 0));
+        assert!(styled_empty.italic);
+        assert_eq!(styled_empty.ink, Some(0xC00000));
+        assert!(
+            (back.col_width(0) - 180.0).abs() < 2.0,
+            "{}",
+            back.col_width(0)
+        );
+        assert!(
+            (back.col_width(2) - 72.0).abs() < 2.0,
+            "{}",
+            back.col_width(2)
+        );
+        assert_eq!(
+            back.merges,
+            vec![(CellAddr::new(0, 9), CellAddr::new(2, 10))]
+        );
+        assert_eq!(
+            back.value(CellAddr::new(0, 9)),
+            CellValue::Text("Merged title".into())
+        );
+        assert!(back.is_covered(CellAddr::new(1, 10)));
+
+        let notes = &sheets[1];
+        assert_eq!(notes.name, "Notes");
+        assert_eq!(
+            notes.value(CellAddr::new(0, 0)),
+            CellValue::Text("Second sheet".into())
+        );
+    }
+
+    #[test]
+    fn ods_sheet_names_sanitised_and_empty_workbook() {
+        use crate::import::import_ods_bytes;
+        let sheets = vec![
+            Sheet::new("Bad/Name: [x]"),
+            Sheet::new("Bad_Name_ _x_"),
+            Sheet::new(""),
+            Sheet::new("A very long sheet name that exceeds the Excel limit easily"),
+        ];
+        let bytes = export_ods(&sheets, 99);
+        assert_ods_package(&bytes);
+        let (back, _) = import_ods_bytes(&bytes).expect("reimport names");
+        let names: Vec<&str> = back.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names[0], "Bad_Name_ _x_");
+        assert_ne!(names[1], names[0], "duplicates disambiguated");
+        assert_eq!(names[2], "Sheet3");
+        assert_eq!(
+            names[3], "A very long sheet name that exceeds the Excel limit easily",
+            "no Excel 31-char cap in ODS"
+        );
+
+        let bytes = export_ods(&[], 0);
+        assert_ods_package(&bytes);
+        let (back, _) = import_ods_bytes(&bytes).expect("reimport empty workbook");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].name, "Sheet1");
+        assert!(back[0].cells.is_empty());
+    }
+
+    #[test]
+    fn ods_formula_conversion() {
+        assert_eq!(
+            crabby_formula_to_odf("SUM(A1:B3)+$C$4"),
+            "SUM([.A1:.B3])+[.$C$4]"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("IF(A1>=2,\"x,y;z\",TRUE)"),
+            "IF([.A1]>=2;\"x,y;z\";TRUE())"
+        );
+        assert_eq!(crabby_formula_to_odf("AVG(A1,A2)"), "AVERAGE([.A1];[.A2])");
+        assert_eq!(crabby_formula_to_odf("A1&\" \"&B1"), "[.A1]&\" \"&[.B1]");
+        assert_eq!(crabby_formula_to_odf("50%+1"), "50%+1");
+        assert_eq!(
+            crabby_formula_to_odf("CONCAT(\"say \"\"hi\"\"\",A1)"),
+            "CONCAT(\"say \"\"hi\"\"\";[.A1])"
+        );
+    }
+    /// Writes a rich `.ods` fixture for external validation
+    /// (e.g. LibreOffice headless conversion) when
+    /// `CRABBY_ODS_FIXTURE` names a path; a no-op otherwise.
+    #[test]
+    fn ods_fixture_for_external_validation() {
+        let Ok(path) = std::env::var("CRABBY_ODS_FIXTURE") else {
+            return;
+        };
+        let mut sheet = Sheet::demo();
+        sheet.set(CellAddr::new(0, 12), "Merged fixture title");
+        assert!(sheet.merge_cells(CellAddr::new(0, 12), CellAddr::new(3, 12)));
+        let bytes = export_ods(&[sheet], 0);
+        std::fs::write(path, bytes).expect("write ods fixture");
     }
 }

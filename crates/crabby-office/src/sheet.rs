@@ -594,16 +594,23 @@ fn dependencies(e: &Expr, out: &mut Vec<CellAddr>) {
 
 const UNDO_CAP: usize = 100;
 
+/// Undo/redo snapshot: cells plus merged ranges.
+type SheetSnapshot = (BTreeMap<CellAddr, Cell>, Vec<(CellAddr, CellAddr)>);
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
     pub cells: BTreeMap<CellAddr, Cell>,
+    /// Merged ranges as normalized inclusive (top-left,
+    /// bottom-right) pairs, non-overlapping, never single-cell.
+    /// Only the top-left anchor holds a value.
+    pub merges: Vec<(CellAddr, CellAddr)>,
     pub col_widths: BTreeMap<u32, f32>,
     pub selected: CellAddr,
     pub dirty: bool,
     cache: HashMap<CellAddr, CellValue>,
-    undo: Vec<BTreeMap<CellAddr, Cell>>,
-    redo: Vec<BTreeMap<CellAddr, Cell>>,
+    undo: Vec<SheetSnapshot>,
+    redo: Vec<SheetSnapshot>,
 }
 
 impl Default for Sheet {
@@ -617,6 +624,7 @@ impl Sheet {
         Self {
             name: name.into(),
             cells: BTreeMap::new(),
+            merges: Vec::new(),
             col_widths: BTreeMap::new(),
             selected: CellAddr::new(0, 0),
             dirty: false,
@@ -627,7 +635,7 @@ impl Sheet {
     }
 
     fn checkpoint(&mut self) {
-        self.undo.push(self.cells.clone());
+        self.undo.push((self.cells.clone(), self.merges.clone()));
         if self.undo.len() > UNDO_CAP {
             self.undo.remove(0);
         }
@@ -639,8 +647,12 @@ impl Sheet {
     }
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
-            Some(prev) => {
-                self.redo.push(std::mem::replace(&mut self.cells, prev));
+            Some((prev_cells, prev_merges)) => {
+                let cur = (
+                    std::mem::replace(&mut self.cells, prev_cells),
+                    std::mem::replace(&mut self.merges, prev_merges),
+                );
+                self.redo.push(cur);
                 self.recalc();
                 true
             }
@@ -649,8 +661,12 @@ impl Sheet {
     }
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
-            Some(next) => {
-                self.undo.push(std::mem::replace(&mut self.cells, next));
+            Some((next_cells, next_merges)) => {
+                let cur = (
+                    std::mem::replace(&mut self.cells, next_cells),
+                    std::mem::replace(&mut self.merges, next_merges),
+                );
+                self.undo.push(cur);
                 self.recalc();
                 true
             }
@@ -711,6 +727,72 @@ impl Sheet {
     pub fn col_width(&self, col: u32) -> f32 {
         self.col_widths.get(&col).copied().unwrap_or(104.0)
     }
+    /// The merged range covering `addr`, if any.
+    pub fn merge_at(&self, addr: CellAddr) -> Option<(CellAddr, CellAddr)> {
+        self.merges.iter().copied().find(|(a, b)| {
+            addr.col >= a.col && addr.col <= b.col && addr.row >= a.row && addr.row <= b.row
+        })
+    }
+    /// True when `addr` is inside a merge but is not its anchor.
+    pub fn is_covered(&self, addr: CellAddr) -> bool {
+        self.merge_at(addr).is_some_and(|(a, _)| a != addr)
+    }
+    /// Record a normalized merge without touching cells or undo
+    /// (import / own-format load). Rejects single-cell ranges
+    /// and overlaps with existing merges.
+    pub(crate) fn add_merge(&mut self, a: CellAddr, b: CellAddr) -> bool {
+        let (lo, hi) = (
+            CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+            CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+        );
+        if lo == hi
+            || self.merges.iter().any(|(x, y)| {
+                lo.col <= y.col && hi.col >= x.col && lo.row <= y.row && hi.row >= x.row
+            })
+        {
+            return false;
+        }
+        self.merges.push((lo, hi));
+        self.merges.sort();
+        true
+    }
+    /// Merge `a..=b` into one cell anchored at the top-left;
+    /// non-anchor cells in the range are cleared (as in Excel /
+    /// LibreOffice). Returns false for a single cell or a range
+    /// overlapping an existing merge.
+    pub fn merge_cells(&mut self, a: CellAddr, b: CellAddr) -> bool {
+        let (lo, hi) = (
+            CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+            CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+        );
+        if lo == hi
+            || self.merges.iter().any(|(x, y)| {
+                lo.col <= y.col && hi.col >= x.col && lo.row <= y.row && hi.row >= x.row
+            })
+        {
+            return false;
+        }
+        self.checkpoint();
+        self.cells.retain(|addr, _| {
+            *addr == lo
+                || !(addr.col >= lo.col
+                    && addr.col <= hi.col
+                    && addr.row >= lo.row
+                    && addr.row <= hi.row)
+        });
+        self.add_merge(lo, hi);
+        self.recalc();
+        true
+    }
+    /// Remove the merge covering `addr`, if any.
+    pub fn unmerge_at(&mut self, addr: CellAddr) -> bool {
+        let Some(range) = self.merge_at(addr) else {
+            return false;
+        };
+        self.checkpoint();
+        self.merges.retain(|m| *m != range);
+        true
+    }
     /// Sum / count / average of numeric cells in a rectangle
     /// (status-bar selection stats).
     pub fn range_stats(&self, a: CellAddr, b: CellAddr) -> (f64, usize, Option<f64>) {
@@ -751,6 +833,14 @@ impl Sheet {
             };
             self.cells.insert(addr, cell);
         }
+        for (a, b) in &mut self.merges {
+            if a.row >= at {
+                a.row += 1;
+            }
+            if b.row >= at {
+                b.row += 1;
+            }
+        }
         self.recalc();
     }
     /// Delete row `at`, shifting cells up. Formula refs below the
@@ -783,6 +873,18 @@ impl Sheet {
             };
             self.cells.insert(addr, cell);
         }
+        self.merges.retain_mut(|(a, b)| {
+            if a.row == at && b.row == at {
+                return false; // whole merge on the deleted row
+            }
+            if a.row > at {
+                a.row -= 1;
+            }
+            if b.row >= at && b.row > a.row {
+                b.row -= 1;
+            }
+            *a != *b
+        });
         if self.selected.row > at {
             self.selected.row -= 1;
         }
@@ -816,6 +918,18 @@ impl Sheet {
             };
             self.cells.insert(addr, cell);
         }
+        self.merges.retain_mut(|(a, b)| {
+            if a.col == at && b.col == at {
+                return false; // whole merge on the deleted col
+            }
+            if a.col > at {
+                a.col -= 1;
+            }
+            if b.col >= at && b.col > a.col {
+                b.col -= 1;
+            }
+            *a != *b
+        });
         self.col_widths.remove(&at);
         if self.selected.col > at {
             self.selected.col -= 1;
@@ -830,6 +944,8 @@ impl Sheet {
             return;
         }
         self.checkpoint();
+        // Row order changes under a merge would corrupt it.
+        self.merges.retain(|(a, b)| b.row < first || a.row > last);
         let max_col = self.used_range().map(|(c, _)| c).unwrap_or(by_col);
         let rows: Vec<Vec<Option<Cell>>> = (first..=last)
             .map(|r| {
@@ -1412,6 +1528,9 @@ impl Sheet {
         for (col, w) in &self.col_widths {
             out.push_str(&format!("colw|{col}|{w:.0}\n"));
         }
+        for (a, b) in &self.merges {
+            out.push_str(&format!("merge|{}|{}|{}|{}\n", a.col, a.row, b.col, b.row));
+        }
         out
     }
     pub fn from_own_format(s: &str) -> Result<Self, String> {
@@ -1457,6 +1576,12 @@ impl Sheet {
                         if let Some(cell) = sheet.cells.get_mut(&addr) {
                             cell.input = f.get(1).cloned().unwrap_or_default();
                         }
+                    }
+                }
+                Some("merge") => {
+                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
+                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
+                        sheet.add_merge(CellAddr::new(c1, r1), CellAddr::new(c2, r2));
                     }
                 }
                 Some("colw") => {
@@ -2128,5 +2253,39 @@ mod tests {
         assert_eq!(val(&s, "A3"), CellValue::Text("a".into()));
         assert!(s.undo());
         assert_eq!(val(&s, "A1"), CellValue::Text("b".into()));
+    }
+    #[test]
+    fn merges_model_own_format_and_structural_edits() {
+        let mut s = Sheet::new("M");
+        s.set(CellAddr::new(0, 0), "Title");
+        s.set(CellAddr::new(1, 0), "cleared");
+        assert!(!s.merge_cells(CellAddr::new(3, 3), CellAddr::new(3, 3)));
+        assert!(s.merge_cells(CellAddr::new(2, 1), CellAddr::new(0, 0)));
+        assert_eq!(s.merges, vec![(CellAddr::new(0, 0), CellAddr::new(2, 1))]);
+        assert_eq!(
+            s.value(CellAddr::new(0, 0)),
+            CellValue::Text("Title".into())
+        );
+        assert_eq!(s.value(CellAddr::new(1, 0)), CellValue::Empty);
+        assert!(s.is_covered(CellAddr::new(2, 1)));
+        assert!(
+            !s.merge_cells(CellAddr::new(1, 1), CellAddr::new(4, 4)),
+            "overlap"
+        );
+        // Own format round-trips merges.
+        let back = Sheet::from_own_format(&s.to_own_format()).unwrap();
+        assert_eq!(back.merges, s.merges);
+        // Undo restores merges too.
+        assert!(s.unmerge_at(CellAddr::new(1, 1)));
+        assert!(s.merges.is_empty());
+        assert!(s.undo());
+        assert_eq!(s.merges.len(), 1);
+        // Insert/delete row shifts and shrinks merges.
+        s.insert_row(0);
+        assert_eq!(s.merges, vec![(CellAddr::new(0, 1), CellAddr::new(2, 2))]);
+        s.delete_row(2);
+        assert_eq!(s.merges, vec![(CellAddr::new(0, 1), CellAddr::new(2, 1))]);
+        s.delete_row(1);
+        assert!(s.merges.is_empty(), "merge on deleted row dropped");
     }
 }

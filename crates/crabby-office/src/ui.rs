@@ -9,7 +9,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
-use crate::export::{export_docx, export_xlsx};
+use crate::export::{export_docx, export_ods, export_xlsx};
 use crate::import::{import_path, ImportedOffice};
 use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
@@ -50,7 +50,7 @@ pub struct OfficeApp {
     /// tab index. The bottom sheet tabs switch the active sheet
     /// in place (edits are kept); Save writes the active sheet
     /// only (stated honestly in the status line), while Export
-    /// writes the whole workbook as .xlsx.
+    /// writes the whole workbook as .xlsx and .ods.
     pub extra_sheets: Vec<(usize, Sheet)>,
     /// Tab index of the active sheet within the workbook.
     pub sheet_index: usize,
@@ -175,7 +175,7 @@ impl OfficeApp {
         } else {
             format!(
                 "{source_name}: {summary} {} sheet(s) on the bottom tabs; \
-                 Save writes the active sheet; Export writes all sheets as .xlsx.",
+                 Save writes the active sheet; Export writes all sheets as .xlsx and .ods.",
                 self.extra_sheets.len() + 1
             )
         };
@@ -300,7 +300,7 @@ impl OfficeApp {
         self.sheet_index = index;
         self.sheet_edit = None;
         self.status = format!(
-            "Sheet {} of {}: {}. Save writes this sheet; Export writes all sheets as .xlsx.",
+            "Sheet {} of {}: {}. Save writes this sheet; Export writes all sheets as .xlsx and .ods.",
             index + 1,
             self.extra_sheets.len() + 1,
             self.sheet.name
@@ -347,8 +347,9 @@ impl OfficeApp {
     }
 
     /// Interchange export payload: Writer `.docx`, Sheets
-    /// `.xlsx` (every worksheet tab, active tab preserved),
-    /// Slides outline text (no `.pptx` writer yet).
+    /// `.xlsx` (every worksheet tab, active tab preserved;
+    /// `export_to_disk` also writes the same workbook as
+    /// `.ods`), Slides outline text (no `.pptx` writer yet).
     pub fn export_payload(&self) -> (String, Vec<u8>) {
         let (name, _) = self.save_payload();
         let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
@@ -374,8 +375,31 @@ impl OfficeApp {
 
     pub fn export_to_disk(&mut self) {
         let (name, payload) = self.export_payload();
+        // Sheets export also writes the workbook as .ods next
+        // to the .xlsx, so both interchange formats are one
+        // click away (merged cells / column widths included).
+        let ods = if self.mode == AppMode::Sheets {
+            let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+            let mut ordered: Vec<(usize, Sheet)> = self.extra_sheets.clone();
+            ordered.push((self.sheet_index, self.sheet.clone()));
+            ordered.sort_by_key(|(i, _)| *i);
+            let active = ordered
+                .iter()
+                .position(|(i, _)| *i == self.sheet_index)
+                .unwrap_or(0);
+            let sheets: Vec<Sheet> = ordered.into_iter().map(|(_, sh)| sh).collect();
+            Some((format!("{stem}.ods"), export_ods(&sheets, active)))
+        } else {
+            None
+        };
         self.status = match std::fs::write(&name, payload) {
-            Ok(()) => format!("Exported {name} in the working directory."),
+            Ok(()) => match ods {
+                Some((ods_name, ods_payload)) => match std::fs::write(&ods_name, ods_payload) {
+                    Ok(()) => format!("Exported {name} and {ods_name} in the working directory."),
+                    Err(e) => format!("Exported {name}; .ods export failed: {e}"),
+                },
+                None => format!("Exported {name} in the working directory."),
+            },
             Err(e) => format!("Export failed: {e}"),
         };
     }
@@ -1326,7 +1350,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
     // Tab 0 File, 1 Home, 2 Insert, 3 Layout/Formulas, 4 Review/View.
     // Every button maps to a real action in `OfficeApp::action`
     // (File > Open is the in-window path prompt; Save writes
-    // the Crabby format and Export writes .docx/.xlsx/outline
+    // the Crabby format and Export writes .docx/.xlsx+.ods/outline
     // to the working directory; no native file dialog yet.)
     match (mode, tab) {
         (_, 0) => vec![RibbonGroup {
@@ -2974,7 +2998,7 @@ fn draw_sheets(
     // are drawn just below).
     text.draw_right(
         p,
-        "Export .xlsx (all tabs)",
+        "Export .xlsx + .ods (all tabs)",
         grid.right() - 16.0,
         grid.bottom() - 16.0,
         11.0,
