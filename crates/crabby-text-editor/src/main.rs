@@ -165,6 +165,91 @@ enum Focus {
     Path,
     Goto,
     Rename,
+    Palette,
+}
+
+/// One command-palette entry (Ctrl+Shift+P). The palette is
+/// the discoverable home for commands without toolbar buttons;
+/// every entry runs the same code path as its keybinding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    SaveAll,
+    ToggleWrap,
+    ToggleRegex,
+    SortAsc,
+    SortDesc,
+    JoinLines,
+    MoveLinesUp,
+    MoveLinesDown,
+    UpperCase,
+    LowerCase,
+    TitleCase,
+    TrimTrailing,
+    FinalNewline,
+    BracketMatch,
+    IndentInfo,
+    FoldAll,
+    UnfoldAll,
+    DeleteLine,
+    DuplicateLine,
+    ToggleComment,
+    Outline,
+    Theme,
+    Find,
+    Replace,
+    GotoLine,
+}
+
+const COMMANDS: &[(Command, &str, &str)] = &[
+    (Command::SaveAll, "Save all files", "Ctrl+Alt+S"),
+    (Command::ToggleWrap, "Toggle word wrap", "Alt+Z"),
+    (Command::ToggleRegex, "Toggle regex find", "find bar .*"),
+    (Command::SortAsc, "Sort lines ascending", "selection or document"),
+    (Command::SortDesc, "Sort lines descending", "selection or document"),
+    (Command::JoinLines, "Join lines", ""),
+    (Command::MoveLinesUp, "Move lines up", "Ctrl+Shift+Up"),
+    (Command::MoveLinesDown, "Move lines down", "Ctrl+Shift+Down"),
+    (Command::UpperCase, "Transform to uppercase", "selection or word"),
+    (Command::LowerCase, "Transform to lowercase", "selection or word"),
+    (Command::TitleCase, "Transform to title case", "selection or word"),
+    (Command::TrimTrailing, "Trim trailing whitespace", "selection or document"),
+    (Command::FinalNewline, "Ensure final newline", ""),
+    (Command::BracketMatch, "Go to matching bracket", "Ctrl+Shift+\\"),
+    (Command::IndentInfo, "Show detected indentation", ""),
+    (Command::FoldAll, "Fold all blocks", "Ctrl+Alt+["),
+    (Command::UnfoldAll, "Unfold all blocks", "Ctrl+Alt+]"),
+    (Command::DeleteLine, "Delete line", "Ctrl+Shift+K"),
+    (Command::DuplicateLine, "Duplicate line", "Ctrl+D"),
+    (Command::ToggleComment, "Toggle comment", "Ctrl+/"),
+    (Command::Outline, "Toggle outline", "Ctrl+Shift+O"),
+    (Command::Theme, "Cycle theme", "Light/Dark/Glass"),
+    (Command::Find, "Find", "Ctrl+F"),
+    (Command::Replace, "Replace", "Ctrl+H"),
+    (Command::GotoLine, "Go to line", "Ctrl+G"),
+];
+
+/// Palette filter: case-insensitive subsequence match over
+/// the command name; empty query lists everything in declared
+/// order.
+fn palette_matches(query: &str) -> Vec<usize> {
+    let q: Vec<char> = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    COMMANDS
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, name, _))| {
+            if q.is_empty() {
+                return true;
+            }
+            let mut qi = 0;
+            for c in name.to_lowercase().chars() {
+                if qi < q.len() && c == q[qi] {
+                    qi += 1;
+                }
+            }
+            qi == q.len()
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -380,6 +465,8 @@ struct App {
     /// F2 rename prompt (modal card), Esc cancels.
     rename: Option<RenamePrompt>,
     rename_text: String,
+    palette_query: String,
+    palette_selected: usize,
 }
 
 impl App {
@@ -434,6 +521,8 @@ impl App {
             lsp_refs: None,
             rename: None,
             rename_text: String::new(),
+            palette_query: String::new(),
+            palette_selected: 0,
         }
     }
 
@@ -1077,6 +1166,14 @@ impl App {
             }
             return;
         }
+        if let Some(n) = id.strip_prefix("palette:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if let Some(&(command, _, _)) = COMMANDS.get(i) {
+                    self.run_command(command);
+                }
+            }
+            return;
+        }
         if let Some(n) = id.strip_prefix("refs:") {
             if let Ok(i) = n.parse::<usize>() {
                 self.lsp_refs_jump(i);
@@ -1272,6 +1369,121 @@ impl App {
             }
         }
         true
+    }
+
+    fn open_palette(&mut self) {
+        self.palette_query = String::new();
+        self.palette_selected = 0;
+        self.focus = Focus::Palette;
+        self.status = "Command palette — type to filter, Enter to run, Esc to cancel".into();
+    }
+
+    fn run_command(&mut self, command: Command) {
+        use crabby_text_editor::CaseTransform;
+        self.focus = Focus::Editor;
+        match command {
+            Command::SaveAll => self.save_all(),
+            Command::ToggleWrap => self.run_action(Action::Wrap),
+            Command::ToggleRegex => {
+                self.find_open = true;
+                self.run_action(Action::ToggleRegex);
+                self.focus = Focus::Find;
+            }
+            Command::SortAsc => {
+                self.status = if self.editor.doc_mut().sort_lines(false) {
+                    "Sorted lines ascending".into()
+                } else {
+                    "Nothing to sort".into()
+                };
+            }
+            Command::SortDesc => {
+                self.status = if self.editor.doc_mut().sort_lines(true) {
+                    "Sorted lines descending".into()
+                } else {
+                    "Nothing to sort".into()
+                };
+            }
+            Command::JoinLines => {
+                self.status = if self.editor.doc_mut().join_lines() {
+                    "Joined lines".into()
+                } else {
+                    "Nothing to join".into()
+                };
+            }
+            Command::MoveLinesUp => {
+                if !self.editor.doc_mut().move_lines(false) {
+                    self.status = "Already at the top".into();
+                }
+            }
+            Command::MoveLinesDown => {
+                if !self.editor.doc_mut().move_lines(true) {
+                    self.status = "Already at the bottom".into();
+                }
+            }
+            Command::UpperCase => {
+                self.editor.doc_mut().transform_case(CaseTransform::Upper);
+            }
+            Command::LowerCase => {
+                self.editor.doc_mut().transform_case(CaseTransform::Lower);
+            }
+            Command::TitleCase => {
+                self.editor.doc_mut().transform_case(CaseTransform::Title);
+            }
+            Command::TrimTrailing => {
+                let n = self.editor.doc_mut().trim_trailing_whitespace();
+                self.status = format!(
+                    "Trimmed trailing whitespace on {n} line{}",
+                    if n == 1 { "" } else { "s" }
+                );
+            }
+            Command::FinalNewline => {
+                self.status = if self.editor.doc_mut().ensure_final_newline() {
+                    "Added final newline".into()
+                } else {
+                    "Already ends with a newline".into()
+                };
+            }
+            Command::BracketMatch => {
+                self.status = if self.editor.doc_mut().jump_to_matching_bracket() {
+                    self.reveal_caret();
+                    "Matching bracket".into()
+                } else {
+                    "No matching bracket at the caret".into()
+                };
+            }
+            Command::IndentInfo => {
+                let doc = self.editor.doc();
+                self.status = format!(
+                    "Indentation: {} · {} · {} lines · {} words",
+                    doc.detect_indent().label(),
+                    doc.encoding.label(),
+                    doc.line_count(),
+                    doc.word_count()
+                );
+            }
+            Command::FoldAll => {
+                let folds = compute_folds(self.editor.doc());
+                let n = folds.len();
+                self.editor.doc_mut().folds.fold_all(&folds);
+                self.status = format!("Folded all {n} blocks");
+            }
+            Command::UnfoldAll => {
+                self.editor.doc_mut().folds.unfold_all();
+                self.status = "Unfolded all".into();
+            }
+            Command::DeleteLine => self.editor.doc_mut().delete_line(),
+            Command::DuplicateLine => self.run_action(Action::Duplicate),
+            Command::ToggleComment => self.run_action(Action::Comment),
+            Command::Outline => self.run_action(Action::Outline),
+            Command::Theme => self.run_action(Action::Theme),
+            Command::Find => self.run_action(Action::Find),
+            Command::Replace => self.run_action(Action::Replace),
+            Command::GotoLine => self.run_action(Action::Goto),
+        }
+        // Line commands reseed multi-cursor state from the
+        // primary selection so extra cursors never point at
+        // pre-edit offsets.
+        self.editor.doc_mut().reseed_multi();
     }
 
     fn run_action(&mut self, action: Action) {
@@ -2716,7 +2928,10 @@ fn draw(
     app.hits.clear();
     // Path/go-to cards are modal: only their field registers,
     // so keyboard/AT cannot reach covered chrome.
-    let modal = app.path_mode.is_some() || app.goto_open || app.rename.is_some();
+    let modal = app.path_mode.is_some()
+        || app.goto_open
+        || app.rename.is_some()
+        || app.focus == Focus::Palette;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     p.clear(t.background);
@@ -3473,6 +3688,113 @@ fn draw(
                 Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
                 t.accent,
             );
+        }
+    }
+
+    // ---- command palette (Ctrl+Shift+P, modal)
+    if app.focus == Focus::Palette {
+        let matches = palette_matches(&app.palette_query);
+        let shown = matches.len().min(10);
+        let cw = 560.0f32.min(w - 24.0);
+        let card = Rect::new(
+            (w - cw) / 2.0,
+            tab_h() + tool_h() + 14.0,
+            cw,
+            54.0 + shown.max(1) as f32 * 30.0 + 10.0,
+        );
+        p.shadow(
+            card,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(card, 10.0, t.dialog_surface());
+        p.border(card, 10.0, 1.0, t.border);
+        let field = Rect::new(card.x() + 14.0, card.y() + 12.0, cw - 28.0, 32.0);
+        app.hits.push_semantic(
+            field,
+            "palette-field",
+            HitMeta::button("Command palette").role(ui::Role::TextField),
+        );
+        p.rounded_rect(field, 6.0, t.content);
+        p.border(field, 6.0, 2.0, t.accent);
+        if app.palette_query.is_empty() {
+            ui_text.draw(
+                &mut p,
+                "Type a command name",
+                field.x() + 10.0,
+                field.center().y + 4.5,
+                13.5,
+                t.text_faint,
+            );
+        } else {
+            ui_text.draw(
+                &mut p,
+                &app.palette_query,
+                field.x() + 10.0,
+                field.center().y + 4.5,
+                13.5,
+                t.text,
+            );
+        }
+        if blink_on {
+            let cx = field.x() + 11.0 + ui_text.width(&app.palette_query, 13.5);
+            p.fill_rect(
+                Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
+                t.accent,
+            );
+        }
+        if matches.is_empty() {
+            ui_text.draw(
+                &mut p,
+                "No matching command",
+                card.x() + 14.0,
+                card.y() + 54.0 + 20.0,
+                13.0,
+                t.text_muted,
+            );
+        }
+        // Keep the selected row in the shown window.
+        let start = app
+            .palette_selected
+            .saturating_sub(shown.saturating_sub(1))
+            .min(matches.len().saturating_sub(shown));
+        for (row, &idx) in matches.iter().skip(start).take(shown).enumerate() {
+            let (_, name, hint) = COMMANDS[idx];
+            let rect = Rect::new(
+                card.x() + 8.0,
+                card.y() + 52.0 + row as f32 * 30.0,
+                cw - 16.0,
+                28.0,
+            );
+            app.hits.push_semantic(
+                rect,
+                &format!("palette:{idx}"),
+                HitMeta::button(name).group("Command palette"),
+            );
+            if start + row == app.palette_selected {
+                p.rounded_rect(rect, 6.0, t.surface_selected);
+            }
+            ui_text.draw(
+                &mut p,
+                name,
+                rect.x() + 10.0,
+                rect.center().y + 4.5,
+                13.0,
+                t.text,
+            );
+            if !hint.is_empty() {
+                let hw = ui_text.width(hint, 11.5);
+                ui_text.draw(
+                    &mut p,
+                    hint,
+                    rect.right() - hw - 10.0,
+                    rect.center().y + 4.0,
+                    11.5,
+                    t.text_faint,
+                );
+            }
         }
     }
 
@@ -4935,6 +5257,7 @@ Outline + minimap: click to jump/scroll."
                                 | "path-field"
                                 | "goto-field"
                                 | "rename-field"
+                                | "palette-field"
                         )
                     )
                 {
@@ -4949,6 +5272,10 @@ Outline + minimap: click to jump/scroll."
                         Focus::Path => app.path_text.push_str(s.trim()),
                         Focus::Goto => app.goto_text.push_str(s.trim()),
                         Focus::Rename => app.rename_text.push_str(s.trim()),
+                        Focus::Palette => {
+                            app.palette_query.push_str(s.trim());
+                            app.palette_selected = 0;
+                        }
                     }
                 }
                 dirty = true;
@@ -4989,6 +5316,10 @@ Outline + minimap: click to jump/scroll."
                         Focus::Path => app.path_text.push_str(&clean),
                         Focus::Goto => app.goto_text.push_str(&clean),
                         Focus::Rename => app.rename_text.push_str(&clean),
+                        Focus::Palette => {
+                            app.palette_query.push_str(&clean);
+                            app.palette_selected = 0;
+                        }
                     }
                     app.pending_quit = false;
                     dirty = true;
@@ -5461,6 +5792,33 @@ fn handle_key(
         app.lsp_format();
         return false;
     }
+    // Command palette navigation.
+    if app.focus == Focus::Palette && !primary {
+        match key {
+            Key::Down | Key::Up => {
+                let n = palette_matches(&app.palette_query).len();
+                if n > 0 {
+                    app.palette_selected = if key == Key::Down {
+                        (app.palette_selected + 1).min(n - 1)
+                    } else {
+                        app.palette_selected.saturating_sub(1)
+                    };
+                }
+                return false;
+            }
+            Key::Enter => {
+                let matches = palette_matches(&app.palette_query);
+                if let Some(&idx) = matches.get(app.palette_selected) {
+                    app.run_command(COMMANDS[idx].0);
+                } else {
+                    app.focus = Focus::Editor;
+                    app.status = "No matching command".into();
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
     // Field editing for find/replace/path.
     if app.focus != Focus::Editor && !primary {
         let field = match app.focus {
@@ -5469,6 +5827,7 @@ fn handle_key(
             Focus::Path => &mut app.path_text,
             Focus::Goto => &mut app.goto_text,
             Focus::Rename => &mut app.rename_text,
+            Focus::Palette => &mut app.palette_query,
             Focus::Editor => unreachable!(),
         };
         match key {
@@ -5476,6 +5835,9 @@ fn handle_key(
                 field.pop();
                 if app.focus == Focus::Find {
                     app.do_find(true);
+                }
+                if app.focus == Focus::Palette {
+                    app.palette_selected = 0;
                 }
                 return false;
             }
@@ -5486,6 +5848,7 @@ fn handle_key(
                     Focus::Path => app.submit_path(),
                     Focus::Goto => app.submit_goto(),
                     Focus::Rename => app.submit_rename(),
+                    Focus::Palette => {}
                     Focus::Editor => {}
                 }
                 return false;
@@ -5498,6 +5861,8 @@ fn handle_key(
                 } else if app.focus == Focus::Rename {
                     app.rename = None;
                     app.status = "Rename cancelled".into();
+                } else if app.focus == Focus::Palette {
+                    app.status = "Palette cancelled".into();
                 } else {
                     app.find_open = false;
                 }
@@ -5532,7 +5897,12 @@ fn handle_key(
                     .unwrap_or_default();
                 app.focus = Focus::Path;
             }
+            Key::Char('s') if m.alt => app.save_all(),
             Key::Char('s') => app.save(),
+            Key::Char('p') if m.shift => app.open_palette(),
+            Key::Up if m.shift => app.run_command(Command::MoveLinesUp),
+            Key::Down if m.shift => app.run_command(Command::MoveLinesDown),
+            Key::Char('\\') if m.shift => app.run_command(Command::BracketMatch),
             Key::Char('w') => {
                 let idx = app.editor.active;
                 app.request_close(idx);
