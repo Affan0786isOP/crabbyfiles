@@ -32,19 +32,15 @@
 //!   Neither makes Opus decodable yet (`decodable()` false).
 //!   Raw ADTS AAC ([`aac`]) is parsed and frame-indexed
 //!   (exact duration/bitrate/seek cues, AudioSpecificConfig
-//!   incl. SBR/PS and GA flags) but not synthesized yet.
-//!   The synthesis filterbank itself now exists
-//!   ([`aac_synth`]: inverse quantization, IMDCT, sine/KBD
-//!   windows, all four window sequences, overlap-add,
-//!   perfect-reconstruction tested), but Huffman spectral/
-//!   scalefactor decoding and the TNS/PNS/MS tools feeding
-//!   it are still missing, so AAC stays indexed-only like
-//!   Opus. ALAC-in-MP4/M4A
+//!   incl. SBR/PS and GA flags) but not synthesized yet —
+//!   Huffman/IMDCT/filterbank are the named missing stage,
+//!   so AAC stays indexed-only like Opus. ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
 //!   tables (exact coded samples/seek cues) and
-//!   synthesizes PCM (Rice/Golomb, LPC, matrixing),
-//!   verified lossless against ffmpeg fixtures.
+//!   synthesizes mono/stereo PCM (Rice/Golomb residuals,
+//!   adaptive LPC, stereo matrixing); multichannel ALAC
+//!   stays indexed-only with the limit named.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
@@ -75,7 +71,6 @@
 //! file headlessly and prints codec/format/duration/peak stats.
 
 pub mod aac;
-pub mod aac_synth;
 pub mod agent;
 pub mod alac;
 pub mod analysis;
@@ -110,12 +105,8 @@ pub use aac::{
     parse_adts_header, parse_audio_specific_config, AacDecoder, AacProfile, AdtsCue,
     AdtsFrameEntry, AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
 };
-pub use aac_synth::{
-    aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,
-    AAC_FRAME_SAMPLES, AAC_LONG_COEFFS, AAC_SHORT_COEFFS,
-};
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
-pub use alac::{AlacConfig, AlacDecoder};
+pub use alac::{decode_alac_packet, AlacConfig, AlacDecoder};
 pub use analysis::{
     dominant_frequency, downmix, fft_magnitudes, loudness, spectral_centroid, spectrogram,
     synthetic_pcm, waveform_buckets, zero_crossing_rate, Loudness, Spectrogram, WaveBucket,

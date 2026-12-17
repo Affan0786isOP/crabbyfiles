@@ -5659,8 +5659,9 @@ pub(crate) mod test_fixtures {
     /// 1000 samples at 48 kHz) in two chunks (frames 0-1,
     /// then frame 2), coded sizes 100/120/80 bytes. Frame
     /// payloads are opaque filler: the index locates them
-    /// by the sample tables and never interprets them, and
-    /// no synthesis exists to validate them against.
+    /// by the sample tables and never interprets them
+    /// (synthesis refusing them is covered in decoder.rs;
+    /// real-payload fixtures live in alac.rs).
     pub fn sample_alac_m4a() -> Vec<u8> {
         let payload = vec![0xA5u8; 300];
         let build = |offset: u32| {

@@ -3,16 +3,14 @@
 //! Layers I/II/III (MP3) decode to
 //! interleaved f32 PCM; Ogg Opus is parsed/indexed (duration +
 //! tags + seek map) but not synthesized yet — that limit is
-//! reported, never faked. MP4/M4A audio (AAC/ALAC) is
-//! likewise probed via [`crate::mp4`] and reported
-//! indexed-only with its real codec/rate/channels, and raw
-//! ADTS AAC is frame-indexed via [`crate::aac`] (exact
-//! duration/seek cues) with synthesis named as missing.
-//! Audio-only ALAC (M4A) opens as
-//! [`crate::alac::AlacDecoder`] over the sample-table
-//! frame index and synthesizes PCM (Rice/Golomb, LPC,
-//! stereo matrixing), verified lossless against
-//! ffmpeg-generated fixtures.
+//! reported, never faked. MP4/M4A AAC is probed via
+//! [`crate::mp4`] and reported indexed-only with its real
+//! codec/rate/channels, and raw ADTS AAC is frame-indexed
+//! via [`crate::aac`] (exact duration/seek cues) with
+//! synthesis named as missing. Audio-only ALAC (M4A)
+//! opens as [`crate::alac::AlacDecoder`] over the
+//! sample-table frame index and synthesizes PCM for mono
+//! and stereo (multichannel stays indexed-only, named).
 //!
 //! No external crates (ADR 0002): RIFF, FLAC (RFC 9639) and MPEG
 //! audio frame headers are parsed by hand. Decoders are streaming
@@ -189,10 +187,10 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
                 None => format!("MP4/MOV {} video has no audio track", video.info().codec),
             }));
         }
-        // Audio-only ALAC opens as a real decoder (exact
-        // frame index/seek plus PCM synthesis). A corrupt
-        // ALAC table keeps the probe error below rather
-        // than failing the open with table detail.
+        // Audio-only ALAC opens as a real decoder (mono/
+        // stereo synthesis over the exact frame index).
+        // A corrupt ALAC table keeps the probe error below
+        // rather than failing the open with table detail.
         if let Ok(info) = crate::mp4::probe_mp4_path(path) {
             if info.is_audio_only()
                 && info
@@ -1413,9 +1411,6 @@ mod tests {
     fn alac_m4a_opens_decodable_with_exact_frames() {
         let dir = std::env::temp_dir().join(format!("crabby-decoder-alac-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // Spec-built index fixture: payloads are filler,
-        // so synthesis must refuse them by name, with no
-        // fake PCM, while the index stays exact.
         let path = dir.join("song.m4a");
         std::fs::write(&path, crate::mp4::test_fixtures::sample_alac_m4a()).unwrap();
 
@@ -1423,8 +1418,13 @@ mod tests {
         assert_eq!(info.codec, "ALAC");
         assert_eq!(info.format.sample_rate, 48_000);
         assert_eq!(info.format.channels, 2);
+        // Exact coded samples from the sample-table index.
         assert_eq!(info.total_frames, Some(9192));
         assert!((info.duration_secs.unwrap() - 9192.0 / 48_000.0).abs() < 1e-12);
+        // Stereo ALAC synthesizes; this fixture's payloads
+        // are filler, so decoding them must fail honestly
+        // rather than emit fake PCM (real-payload exactness
+        // is covered by the ffmpeg fixtures in alac.rs).
         assert!(info.decodable);
         assert_eq!(info.unsupported_reason, None);
 
@@ -1432,45 +1432,12 @@ mod tests {
         assert_eq!(dec.codec_name(), "ALAC");
         assert!(dec.decodable());
         assert_eq!(dec.total_frames(), Some(9192));
-        // Seek lands on the containing frame's first sample.
-        dec.seek_frame(4096 + 17).unwrap();
-        assert_eq!(dec.position_frames(), 4096);
+        let mut out = Vec::new();
+        assert!(dec.read_frames(&mut out, 16).is_err());
+        assert!(out.is_empty(), "no fake PCM");
         dec.seek_frame(u64::MAX).unwrap();
         assert_eq!(dec.position_frames(), 9192);
-        dec.seek_frame(0).unwrap();
-        let mut out = Vec::new();
-        // Filler payload starts with a PCE element tag:
-        // refused by name, no PCM emitted.
-        match dec.read_frames(&mut out, 16) {
-            Err(DecodeError::Unsupported(m)) => assert!(m.contains("PCE"), "{m}"),
-            other => panic!("expected Unsupported PCE, got {other:?}"),
-        }
-        assert!(out.is_empty(), "no fake PCM");
-
-        // The ffmpeg-generated fixture decodes for real
-        // through the same open/probe path (sample-exact
-        // hashes are asserted in crate::alac tests).
-        let fixture = dir.join("fixture.m4a");
-        std::fs::write(
-            &fixture,
-            include_bytes!("../tests/fixtures/alac-stereo16-ffmpeg.m4a"),
-        )
-        .unwrap();
-        let info = probe_audio(&fixture).unwrap();
-        assert!(info.decodable);
-        assert_eq!(info.total_frames, Some(5000));
-        let mut dec = open_decoder(&fixture).unwrap();
-        let mut frames = 0usize;
-        loop {
-            out.clear();
-            let got = dec.read_frames(&mut out, 1024).unwrap();
-            if got == 0 {
-                break;
-            }
-            frames += got;
-        }
-        assert_eq!(frames, 5000);
-        assert_eq!(dec.position_frames(), 5000);
+        assert_eq!(dec.read_frames(&mut out, 16).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

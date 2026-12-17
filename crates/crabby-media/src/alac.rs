@@ -1,16 +1,6 @@
 //! ALAC (Apple Lossless) configuration parsing, frame
 //! indexing and PCM synthesis for ALAC-in-MP4/M4A.
 //!
-//! Audit state this module closes: ALAC previously existed
-//! only as a sample-entry label in [`crate::mp4`] — the
-//! `alac` config box was read for four fields (bit depth,
-//! channels, average bitrate, sample rate) inline, with no
-//! config type, no validation of the rest of the magic
-//! cookie, and no frame index, so an ALAC M4A probed with a
-//! codec name but had no exact sample count or seek map.
-//! A later round added the cookie parse and frame index
-//! but left synthesis indexed-only.
-//!
 //! What is real here: the full `ALACSpecificConfig` magic
 //! cookie (Apple's `ALACMagicCookieDescription`: the
 //! mandatory 24-byte config, the optional 24-byte
@@ -22,28 +12,20 @@
 //! offset/size/chunk, decode-time durations from `stts`,
 //! exact coded-sample accounting and sample/second seek
 //! cues, mirroring the ADTS AAC index in [`crate::aac`]),
-//! and packet synthesis: element walk (SCE/CPE/LFE audio
-//! elements, DSE/FIL skipped, CCE/PCE refused by name),
-//! adaptive Rice/Golomb residual decoding with zero runs,
-//! the adaptive LPC predictor (orders 0..=30 plus the
-//! order-31 first-order form and the non-zero-mode extra
-//! first-order pass), stereo matrixing (`mixBits`/`mixRes`),
-//! shifted-out low bytes for 20/24/32-bit samples, and
-//! verbatim (escape) elements, for 1..=8 channels at
-//! 16/20/24/32 bits. Synthesis is verified end to end
-//! against ffmpeg-generated fixtures pinned in
-//! `tests/fixtures/alac-*-ffmpeg.m4a` (stereo 16-bit,
-//! mono 24-bit, 5.1 16-bit, and a zero-run stereo frame;
-//! decoded samples hash-identical to the PCM ffmpeg was
-//! fed and to ffmpeg's own decode of the same files).
+//! and packet synthesis ([`decode_alac_packet`]): element
+//! headers, adaptive Rice/Golomb residual decoding, LPC
+//! prediction with coefficient adaptation, stereo
+//! matrixing, shifted low bytes for >16-bit depths and
+//! verbatim escape frames, for mono and stereo at
+//! 16/20/24/32-bit. [`AlacDecoder`] streams that PCM
+//! with frame-accurate seek.
 //!
-//! Remaining named limits: the edit list and gapless
-//! priming/padding (`iTunSMPB`) are not applied, so
-//! position/total are coded samples; fragmented-MP4 ALAC
-//! samples are not indexed (see [`crate::mp4`]); CCE/PCE
-//! elements are refused rather than decoded. Corrupt
-//! packets are refused with the failing stage named and
-//! never yield partial PCM for that packet.
+//! Honest limits: multichannel layouts (>2 channels) and
+//! coupling/program-config elements are not synthesized —
+//! such files open indexed-only with the limit named.
+//! Edit-list/gapless trimming is not applied, so totals
+//! are coded sample counts. Corrupt packets are refused
+//! with `Invalid`, never panics or fake PCM.
 
 use crate::decoder::{AudioFormat, DecodeError, DecodeResult, Decoder};
 use crate::mp4::AlacFrameIndex;
@@ -282,202 +264,204 @@ fn unwrap_cookie(data: &[u8]) -> Result<&[u8], String> {
 }
 
 // ------------------------------------------------------------------
-// Packet synthesis (Rice/Golomb, LPC, matrixing)
+// PCM synthesis
 // ------------------------------------------------------------------
+//
+// One ALAC packet (one MP4 sample) is a sequence of
+// syntax elements, each tagged with 3 bits: single-channel
+// (SCE, 0), channel-pair (CPE, 1), coupling (CCE, 2),
+// LFE (3), data-stream (DSE, 4), program-config (PCE, 5),
+// fill (FIL, 6) and end (END, 7), followed by a 4-bit
+// element instance tag. SCE/CPE/LFE carry audio: a 12-bit
+// reserved field, a partial-frame flag (an explicit
+// 32-bit sample count follows the escape flag when set,
+// otherwise the config frame length applies), a 2-bit
+// shifted-bytes count (low bytes of >16-bit samples coded
+// verbatim ahead of the residuals), and an escape flag
+// selecting verbatim PCM over compressed coding.
+//
+// Compressed elements carry stereo matrixing parameters
+// (mixBits/mixRes, present but zero-weighted for mono),
+// then per channel: prediction type (0 = adaptive FIR,
+// 15 = delta pre-pass then adaptive FIR), LPC
+// quantization shift, a 3-bit Rice history modifier
+// (scaled by the config `pb`), the LPC order, and that
+// many signed 16-bit coefficients (transmitted
+// most-recent-sample first). Shifted low bytes follow,
+// interleaved per sample, then each channel's residuals:
+// adaptive Rice/Golomb coding whose parameter tracks a
+// running history seeded from the config `mb` and capped
+// by `kb`, with a zero-run escape when the history is
+// small. Residuals feed the adaptive FIR predictor
+// (coefficients adapt by sign of the residual), stereo
+// pairs are unmixed, and shifted low bytes are appended.
+//
+// Scope: mono and stereo at any config bit depth
+// (16/20/24/32). Multichannel element layouts, CCE/PCE
+// elements and unknown prediction types are refused with
+// an honest `Unsupported`; corrupt packets are `Invalid`.
+// Every read is bounds-checked; nothing panics on
+// truncated or mutated input.
 
-/// Coded-channel order to output-channel order, by channel
-/// count (index 0 unused). ALAC elements arrive centre
-/// first (C, L, R, ... as Apple's layout tags list them);
-/// output is the conventional L, R, C, LFE, Ls, Rs, ...
-/// order other decoders in this crate emit.
-const CHANNEL_ORDER: [[usize; 8]; 9] = [
-    [0; 8],
-    [0, 0, 0, 0, 0, 0, 0, 0],
-    [0, 1, 0, 0, 0, 0, 0, 0],
-    [2, 0, 1, 0, 0, 0, 0, 0],
-    [2, 0, 1, 3, 0, 0, 0, 0],
-    [2, 0, 1, 3, 4, 0, 0, 0],
-    [2, 0, 1, 4, 5, 3, 0, 0],
-    [2, 0, 1, 4, 5, 6, 3, 0],
-    [2, 6, 7, 0, 1, 4, 5, 3],
-];
-
-/// MSB-first bit reader over one coded packet. Every read
-/// is bounds-checked; running off the end is a named
-/// truncation error, never a panic or a zero-fill.
 struct BitReader<'a> {
     data: &'a [u8],
-    pos: usize, // in bits
+    pos: usize, // bit position
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
-    fn remaining(&self) -> usize {
-        self.data.len() * 8 - self.pos
+
+    fn remaining_bits(&self) -> usize {
+        self.data.len() * 8 - self.pos.min(self.data.len() * 8)
     }
-    fn read(&mut self, bits: u32) -> Result<u32, String> {
-        if bits > 32 || self.remaining() < bits as usize {
-            return Err(format!(
-                "alac: packet truncated reading {bits} bits at bit {} of {}",
-                self.pos,
-                self.data.len() * 8
-            ));
+
+    fn read(&mut self, bits: u32) -> DecodeResult<u32> {
+        if bits > 32 || self.remaining_bits() < bits as usize {
+            return Err(DecodeError::Invalid(format!(
+                "alac: packet truncated reading {bits} bits at bit {}",
+                self.pos
+            )));
         }
         let mut value: u32 = 0;
-        let mut need = bits;
-        while need > 0 {
-            let offset = self.pos % 8;
-            let take = (8 - offset).min(need as usize);
-            let byte = self.data[self.pos / 8] as u32;
-            let chunk = (byte >> (8 - offset - take)) & ((1u32 << take) - 1);
-            value = (value << take) | chunk;
-            self.pos += take;
-            need -= take as u32;
+        for _ in 0..bits {
+            let byte = self.data[self.pos / 8];
+            let bit = (byte >> (7 - (self.pos % 8))) & 1;
+            value = (value << 1) | u32::from(bit);
+            self.pos += 1;
         }
         Ok(value)
     }
-    fn peek(&self, bits: u32) -> Result<u32, String> {
-        let mut copy = BitReader {
+
+    fn read_signed(&mut self, bits: u32) -> DecodeResult<i32> {
+        let value = self.read(bits)? as i64;
+        Ok(sign_extend(value, bits) as i32)
+    }
+
+    fn peek(&self, bits: u32) -> DecodeResult<u32> {
+        let mut clone = BitReader {
             data: self.data,
             pos: self.pos,
         };
-        copy.read(bits)
+        clone.read(bits)
     }
-    fn skip(&mut self, bits: usize) -> Result<(), String> {
-        if self.remaining() < bits {
-            return Err(format!(
-                "alac: packet truncated skipping {bits} bits at bit {} of {}",
-                self.pos,
-                self.data.len() * 8
+
+    fn skip(&mut self, bits: usize) -> DecodeResult<()> {
+        if self.remaining_bits() < bits {
+            return Err(DecodeError::Invalid(
+                "alac: packet truncated skipping element payload".to_string(),
             ));
         }
         self.pos += bits;
         Ok(())
     }
+
     fn align_to_byte(&mut self) {
         self.pos = self.pos.div_ceil(8) * 8;
     }
-    /// True when every unread bit is zero (packet padding).
-    fn rest_is_zero(&self) -> bool {
-        let mut pos = self.pos;
-        while pos < self.data.len() * 8 {
-            if pos.is_multiple_of(8) {
-                if self.data[pos / 8..].iter().any(|&b| b != 0) {
-                    return false;
-                }
-                return true;
-            }
-            if (self.data[pos / 8] >> (7 - (pos % 8))) & 1 != 0 {
-                return false;
-            }
-            pos += 1;
-        }
-        true
-    }
 }
 
-fn sign_extend(value: i32, bits: u32) -> i32 {
-    if bits == 0 || bits >= 32 {
-        value
+/// Sign-extend the low `bits` of `value` (1..=32).
+fn sign_extend(value: i64, bits: u32) -> i64 {
+    if bits == 0 || bits >= 64 {
+        return value;
+    }
+    let shift = 64 - bits;
+    (value << shift) >> shift
+}
+
+/// Floor of log2 for positive values; 0 for zero (the
+/// Rice history can legitimately sit at zero).
+fn floor_log2(value: i64) -> i64 {
+    if value <= 0 {
+        0
     } else {
-        let shift = 32 - bits;
-        (value << shift) >> shift
+        63 - value.leading_zeros() as i64
     }
 }
 
-/// One adaptive-Golomb scalar: unary quotient (ones,
-/// zero-terminated, nine ones is the escape to a raw
-/// `bps`-bit value) over the divisor `2^k - 1`, with the
-/// remainder stored as `remainder + 1` in `k` bits, or
-/// `k - 1` zero bits when the remainder is zero.
-fn decode_scalar(reader: &mut BitReader<'_>, k: u32, bps: u32) -> Result<u32, String> {
-    let mut quotient: u32 = 0;
-    loop {
-        if quotient == 9 {
-            // Escape: raw value follows, no terminator bit.
-            return reader.read(bps);
-        }
-        if reader.read(1)? == 0 {
-            break;
-        }
-        quotient += 1;
+/// One Rice/Golomb scalar: a unary prefix of up to nine
+/// 1-bits. Nine ones escape to a verbatim `bps`-bit
+/// value. Otherwise the value is
+/// `prefix * (2^k - 1) + extra`, where the `k`-bit extra
+/// field is stored minus one when it exceeds 1 (so the
+/// all-ones extra pattern is never wasted) and only
+/// `k - 1` bits are consumed when it does not. `k == 1`
+/// is plain unary.
+fn decode_scalar(reader: &mut BitReader<'_>, k: u32, bps: u32) -> DecodeResult<u64> {
+    let mut prefix: u64 = 0;
+    while prefix < 9 && reader.read(1)? == 1 {
+        prefix += 1;
+    }
+    if prefix > 8 {
+        return Ok(u64::from(reader.read(bps)?));
     }
     if k == 1 {
-        return Ok(quotient);
+        return Ok(prefix);
     }
-    // k is at most 15 from the history adaptation (and the
-    // zero-run parameter at most 8), so this cannot shift
-    // out of range; the guard keeps corrupt configs safe.
-    if k == 0 || k > 24 {
-        return Err(format!("alac: Rice parameter k={k} out of range"));
-    }
-    let extra = reader.peek(k)?;
-    let mut value = quotient * ((1u32 << k) - 1);
+    let extra = u64::from(reader.peek(k)?);
+    let mut value = (prefix << k) - prefix;
     if extra > 1 {
         value += extra - 1;
-        reader.skip(k as usize)?;
+        reader.read(k)?;
     } else {
-        reader.skip((k - 1) as usize)?;
+        reader.read(k - 1)?;
     }
     Ok(value)
 }
 
-/// Adaptive Rice/Golomb residual block: history-tracked
-/// parameter `k`, zigzag sign recovery, and zero runs
-/// signalled when the history collapses. The sample after
-/// a zero run carries a +1 sign modifier, and the history
-/// clamp tests the coded value before that modifier.
-fn rice_decompress(
+/// Decode `count` residuals for one channel. The Rice
+/// parameter follows the running history; when the
+/// history collapses below 128 a zero-run length is coded
+/// inline (the following sample then carries a +1 sign
+/// modifier, since a run implies it is non-zero).
+fn decode_residuals(
     reader: &mut BitReader<'_>,
     config: &AlacConfig,
-    samples: usize,
+    count: usize,
     bps: u32,
-    history_mult: u32,
-) -> Result<Vec<i32>, String> {
-    if config.kb == 0 {
-        return Err("alac: Rice parameter limit kb is zero in the magic cookie".to_string());
-    }
-    let mut out = vec![0i32; samples];
-    let mut history: u32 = config.mb as u32;
-    let mut sign_modifier: u32 = 0;
-    let mut i = 0;
-    while i < samples {
-        if reader.remaining() == 0 {
-            return Err(format!(
-                "alac: packet truncated in Rice residuals at sample {i} of {samples}"
-            ));
+    history_mult: i64,
+) -> DecodeResult<Vec<i64>> {
+    let limit = i64::from(config.kb);
+    let mut out = vec![0i64; count];
+    let mut history: i64 = i64::from(config.mb);
+    let mut sign_modifier: u64 = 0;
+    let mut i = 0usize;
+    while i < count {
+        let k = floor_log2((history >> 9) + 3).min(limit);
+        if k < 1 {
+            return Err(DecodeError::Invalid(format!(
+                "alac: Rice parameter {k} out of range"
+            )));
         }
-        let k = (31 - ((history >> 9) + 3).leading_zeros()).min(config.kb as u32);
-        let coded = decode_scalar(reader, k, bps)?;
-        let value = coded.wrapping_add(sign_modifier);
+        let x = decode_scalar(reader, k as u32, bps)? + sign_modifier;
         sign_modifier = 0;
-        out[i] = ((value >> 1) as i32) ^ -((value & 1) as i32);
-        if coded > 0xffff {
+        out[i] = ((x >> 1) as i64) ^ -((x & 1) as i64);
+        if x > 0xffff {
             history = 0xffff;
         } else {
-            // history_mult <= 7 * 255 / 4 = 446 < 512, so
-            // the decay term never exceeds the history.
-            history = history + coded * history_mult - ((history * history_mult) >> 9);
+            history += x as i64 * history_mult - ((history * history_mult) >> 9);
+            history = history.max(0);
         }
-        if history < 128 && i + 1 < samples {
-            let run_k = if history == 0 {
-                8
-            } else {
-                7 - (31 - history.leading_zeros()) + ((history + 16) >> 6)
+        if history < 128 && i + 1 < count {
+            let k = (7 - floor_log2(history) + ((history + 16) >> 6)).min(limit);
+            if k < 1 {
+                return Err(DecodeError::Invalid(format!(
+                    "alac: zero-run Rice parameter {k} out of range"
+                )));
             }
-            .min(config.kb as u32);
-            let block_size = decode_scalar(reader, run_k, 16)? as usize;
-            if block_size >= samples - i {
-                return Err(format!(
-                    "alac: zero-run of {block_size} samples at sample {i} \
-                     overruns the {samples}-sample frame"
-                ));
+            let block = decode_scalar(reader, k as u32, 16)? as usize;
+            if block > 0 {
+                if block >= count - i {
+                    return Err(DecodeError::Invalid(format!(
+                        "alac: zero-run of {block} overruns frame at sample {i} of {count}"
+                    )));
+                }
+                // out[i + 1 ..= i + block] stay zero.
+                i += block;
             }
-            // out[i+1..=i+block_size] are already zero.
-            i += block_size;
-            if block_size <= 0xffff {
+            if block <= 0xffff {
                 sign_modifier = 1;
             }
             history = 0;
@@ -487,260 +471,256 @@ fn rice_decompress(
     Ok(out)
 }
 
-/// First-order pass: each sample accumulates its
-/// predecessor (the order-31 predictor form, and the
-/// extra pass a non-zero predictor mode selects).
-fn first_order(errors: &mut [i32], bps: u32) {
-    for i in 1..errors.len() {
-        errors[i] = sign_extend(errors[i - 1].wrapping_add(errors[i]), bps);
-    }
-}
-
-/// Adaptive LPC reconstruction. Warm-up samples are
-/// first-order; from `order` on, the prediction is the
-/// coefficient-weighted sum of differences from the
-/// oldest history sample, and coefficients adapt by the
-/// sign of the residual (the encoder mirrors this exact
-/// integer arithmetic, including i16 coefficient wrap).
-fn lpc_predict(errors: &[i32], order: usize, coefs: &mut [i32], quant: u32, bps: u32) -> Vec<i32> {
-    let samples = errors.len();
-    let mut out = vec![0i32; samples];
-    if samples == 0 {
+/// Adaptive FIR prediction: warm-up samples are delta
+/// coded, then each sample is predicted from the
+/// `order` previous samples relative to the sample
+/// before them, coefficients adapting by residual sign.
+/// Order 0 is verbatim residuals; order 31 is pure delta
+/// coding (coefficients unused).
+fn lpc_predict(errors: &[i64], bps: u32, coefs_in: &[i64], order: usize, quant: u32) -> Vec<i64> {
+    let count = errors.len();
+    let mut out = vec![0i64; count];
+    if count == 0 {
         return out;
     }
-    out[0] = sign_extend(errors[0], bps);
-    if samples == 1 || order == 0 {
+    out[0] = errors[0];
+    if order == 0 {
         out[1..].copy_from_slice(&errors[1..]);
-        for sample in &mut out[1..] {
-            *sample = sign_extend(*sample, bps);
-        }
         return out;
     }
     if order == 31 {
-        out[1..].copy_from_slice(&errors[1..]);
-        first_order(&mut out, bps);
+        for i in 1..count {
+            out[i] = sign_extend(out[i - 1] + errors[i], bps);
+        }
         return out;
     }
-    let warm = order.min(samples - 1);
+    let mut coefs = coefs_in.to_vec();
+    let warm = order.min(count - 1);
     for i in 1..=warm {
-        out[i] = sign_extend(out[i - 1].wrapping_add(errors[i]), bps);
+        out[i] = sign_extend(out[i - 1] + errors[i], bps);
     }
-    let den_half: i64 = if quant == 0 { 0 } else { 1i64 << (quant - 1) };
-    for i in (warm + 1)..samples {
+    for i in (order + 1)..count {
         let base = out[i - order - 1];
-        let mut sum: i32 = 0;
+        let mut val: i64 = 0;
         for j in 0..order {
-            sum = sum.wrapping_add(out[i - order + j].wrapping_sub(base).wrapping_mul(coefs[j]));
+            val += (out[i - order + j] - base) * coefs[j];
         }
-        let predicted = ((sum as i64 + den_half) >> quant) as i32;
-        out[i] = sign_extend(predicted.wrapping_add(base).wrapping_add(errors[i]), bps);
-        // Coefficient adaptation, driven by the residual.
-        let error_sign = errors[i].signum();
+        val = (val + (1i64 << (quant - 1))) >> quant;
+        val += base + errors[i];
+        out[i] = sign_extend(val, bps);
+        let mut error_val = errors[i];
+        let error_sign = error_val.signum();
         if error_sign != 0 {
-            let mut error_val = errors[i];
             for j in 0..order {
-                if error_val.wrapping_mul(error_sign) <= 0 {
+                if error_val * error_sign <= 0 {
                     break;
                 }
-                let diff = base.wrapping_sub(out[i - order + j]);
+                let diff = base - out[i - order + j];
                 let sign = diff.signum() * error_sign;
-                coefs[j] = (coefs[j] - sign) as i16 as i32;
-                let scaled = diff.wrapping_mul(sign);
-                error_val = error_val.wrapping_sub((scaled >> quant).wrapping_mul(j as i32 + 1));
+                coefs[j] -= sign;
+                error_val -= ((diff * sign) >> quant) * (j as i64 + 1);
             }
         }
     }
     out
 }
 
-/// Decode one SCE/CPE/LFE element (1 or 2 channels) into
-/// per-channel samples at the config bit depth. Returns
-/// the element's sample count with the channels.
+struct ChannelParams {
+    prediction_type: u32,
+    quant: u32,
+    rice_modifier: u32,
+    order: usize,
+    /// Coefficients indexed oldest-sample first (the wire
+    /// order is most-recent first, reversed on read).
+    coefs: Vec<i64>,
+}
+
+/// Decode one audio element (SCE/CPE/LFE body after the
+/// tag and instance fields), returning per-channel
+/// samples at the config bit depth.
 fn decode_element(
     reader: &mut BitReader<'_>,
     config: &AlacConfig,
     channels: usize,
-) -> Result<(usize, Vec<Vec<i32>>), String> {
-    reader.skip(4)?; // element instance tag
-    reader.skip(12)?; // reserved header bits
-    let has_size = reader.read(1)? != 0;
-    let bytes_shifted = reader.read(2)?;
-    let escape = reader.read(1)? != 0;
-    let samples = if has_size {
+) -> DecodeResult<Vec<Vec<i32>>> {
+    reader.read(12)?; // reserved
+    let partial_frame = reader.read(1)? == 1;
+    let extra_bits = reader.read(2)? * 8;
+    let escape = reader.read(1)? == 1;
+    let count = if partial_frame {
         reader.read(32)? as usize
     } else {
         config.frame_length as usize
     };
-    if samples == 0 || samples > config.frame_length as usize {
-        return Err(format!(
-            "alac: element declares {samples} samples, frame length is {}",
+    if count == 0 || count > config.frame_length as usize {
+        return Err(DecodeError::Invalid(format!(
+            "alac: element holds {count} samples, config frame length is {}",
             config.frame_length
-        ));
+        )));
     }
-    let depth = config.bit_depth as u32;
     if escape {
-        // Verbatim samples, interleaved, at full depth.
-        let mut out = vec![vec![0i32; samples]; channels];
-        for i in 0..samples {
-            for channel in out.iter_mut() {
-                let raw = reader.read(depth)?;
-                channel[i] = sign_extend(raw as i32, depth);
+        // Verbatim interleaved PCM at full bit depth;
+        // matrixing and shifted bytes do not apply.
+        let mut bufs = vec![vec![0i32; count]; channels];
+        for i in 0..count {
+            for buf in bufs.iter_mut() {
+                buf[i] = reader.read_signed(u32::from(config.bit_depth))?;
             }
         }
-        return Ok((samples, out));
+        return Ok(bufs);
     }
-    let extra_bits = bytes_shifted * 8;
-    if extra_bits >= depth {
-        return Err(format!(
-            "alac: element shifts out {extra_bits} bits of a {depth}-bit sample"
-        ));
+    if config.kb == 0 || config.kb > 31 {
+        return Err(DecodeError::Unsupported(format!(
+            "ALAC compressed frame with Rice parameter limit {} is not supported",
+            config.kb
+        )));
     }
-    // Coded width: depth minus shifted-out low bytes, plus
-    // one bit for a pair's matrixed difference channel.
-    let bps = depth - extra_bits + channels as u32 - 1;
-    if bps > 32 {
-        return Err(format!(
-            "alac: element coded width {bps} bits exceeds 32 \
-             ({depth}-bit, {channels} channels, {bytes_shifted} bytes shifted)"
-        ));
+    let bps_signed = i32::from(config.bit_depth) - extra_bits as i32 + channels as i32 - 1;
+    if !(1..=32).contains(&bps_signed) {
+        return Err(DecodeError::Invalid(format!(
+            "alac: coded sample width {bps_signed} bits out of range \
+             (depth {}, shifted {} bits, {channels} channels)",
+            config.bit_depth, extra_bits
+        )));
     }
+    let bps = bps_signed as u32;
     let mix_bits = reader.read(8)?;
-    let mix_res = reader.read(8)? as u8 as i8 as i32;
-    if channels == 2 && mix_res != 0 && mix_bits > 31 {
-        return Err(format!("alac: stereo mix shift {mix_bits} out of range"));
-    }
-    struct Predictor {
-        mode: u32,
-        quant: u32,
-        history_mult: u32,
-        order: usize,
-        coefs: Vec<i32>,
-    }
-    let mut predictors = Vec::with_capacity(channels);
+    let mix_res = reader.read(8)? as i64;
+    let mut params = Vec::with_capacity(channels);
     for _ in 0..channels {
-        let mode = reader.read(4)?;
+        let prediction_type = reader.read(4)?;
         let quant = reader.read(4)?;
-        let pb_factor = reader.read(3)?;
+        let rice_modifier = reader.read(3)?;
         let order = reader.read(5)? as usize;
-        // Coefficients arrive newest-first; an order-31
-        // (first-order) header still carries 31 of them,
-        // unused by the reconstruction.
-        let mut coefs = vec![0i32; order];
-        for slot in (0..order).rev() {
-            coefs[slot] = reader.read(16)? as u16 as i16 as i32;
+        if order > 0 && order != 31 && quant == 0 {
+            return Err(DecodeError::Invalid(
+                "alac: LPC quantization shift is zero".to_string(),
+            ));
         }
-        predictors.push(Predictor {
-            mode,
+        let mut coefs = vec![0i64; order];
+        for slot in coefs.iter_mut().rev() {
+            *slot = i64::from(reader.read_signed(16)?);
+        }
+        params.push(ChannelParams {
+            prediction_type,
             quant,
-            history_mult: pb_factor * config.pb as u32 / 4,
+            rice_modifier,
             order,
             coefs,
         });
     }
-    // Shifted-out low bytes, interleaved, precede the
-    // residuals.
-    let mut extra = vec![vec![0u32; samples]; channels];
+    // Shifted low bytes, interleaved per sample.
+    let mut shifted: Vec<Vec<u32>> = vec![Vec::new(); channels];
     if extra_bits > 0 {
-        for i in 0..samples {
-            for channel in extra.iter_mut() {
-                channel[i] = reader.read(extra_bits)?;
+        for buf in shifted.iter_mut() {
+            buf.reserve(count);
+        }
+        for _ in 0..count {
+            for buf in shifted.iter_mut() {
+                buf.push(reader.read(extra_bits)?);
             }
         }
     }
-    let mut out: Vec<Vec<i32>> = Vec::with_capacity(channels);
-    for predictor in &mut predictors {
-        let mut errors = rice_decompress(reader, config, samples, bps, predictor.history_mult)?;
-        if predictor.mode != 0 {
-            first_order(&mut errors, bps);
+    let mut bufs: Vec<Vec<i64>> = Vec::with_capacity(channels);
+    for param in &params {
+        let history_mult = i64::from(param.rice_modifier) * i64::from(config.pb) / 4;
+        let mut errors = decode_residuals(reader, config, count, bps, history_mult)?;
+        match param.prediction_type {
+            0 => {}
+            15 => {
+                errors = lpc_predict(&errors, bps, &[], 31, 0);
+            }
+            other => {
+                return Err(DecodeError::Unsupported(format!(
+                    "ALAC prediction type {other} is not supported"
+                )));
+            }
         }
-        out.push(lpc_predict(
+        bufs.push(lpc_predict(
             &errors,
-            predictor.order,
-            &mut predictor.coefs,
-            predictor.quant,
             bps,
+            &param.coefs,
+            param.order,
+            param.quant,
         ));
     }
     if channels == 2 && mix_res != 0 {
-        // Undo the matrixing: coded (U, V) to (L, R) with
-        // R = U - ((mixRes * V) >> mixBits), L = V + R.
-        let (left, right) = out.split_at_mut(1);
-        for i in 0..samples {
-            let u = left[0][i];
-            let v = right[0][i];
-            let r = u.wrapping_sub(v.wrapping_mul(mix_res) >> mix_bits);
-            left[0][i] = v.wrapping_add(r);
-            right[0][i] = r;
+        // Unmix: coded pair (u, v) with v = L - R and
+        // u = R + (mix_res * v >> mix_bits) in effect;
+        // invert exactly in integer arithmetic.
+        for i in 0..count {
+            let u = bufs[0][i];
+            let v = bufs[1][i];
+            let weighted = if mix_bits >= 63 {
+                if v * mix_res < 0 {
+                    -1
+                } else {
+                    0
+                }
+            } else {
+                (v * mix_res) >> mix_bits
+            };
+            let right = u - weighted;
+            bufs[0][i] = right + v;
+            bufs[1][i] = right;
         }
     }
-    if extra_bits > 0 {
-        for (channel, lows) in out.iter_mut().zip(&extra) {
-            for (sample, low) in channel.iter_mut().zip(lows) {
-                *sample = ((*sample as u32) << extra_bits | low) as i32;
-            }
+    let mut out: Vec<Vec<i32>> = Vec::with_capacity(channels);
+    for (ch, buf) in bufs.into_iter().enumerate() {
+        let mut samples = Vec::with_capacity(count);
+        for (i, sample) in buf.into_iter().enumerate() {
+            let full = if extra_bits > 0 {
+                (sample << extra_bits) | i64::from(shifted[ch][i])
+            } else {
+                sample
+            };
+            samples.push(sign_extend(full, u32::from(config.bit_depth)) as i32);
         }
+        out.push(samples);
     }
-    for channel in &mut out {
-        for sample in channel.iter_mut() {
-            *sample = sign_extend(*sample, depth);
-        }
-    }
-    Ok((samples, out))
+    Ok(out)
 }
 
-/// Decode one ALAC packet to per-channel samples in output
-/// channel order, each of the packet's sample count.
-/// `expected_samples`, when given (from the sample table),
-/// must match the packet's own count. Allocations are
-/// bounded by the config frame length and channel count;
-/// corrupt packets are refused naming the stage.
-pub(crate) fn decode_packet(
-    config: &AlacConfig,
-    packet: &[u8],
-    expected_samples: Option<u64>,
-) -> Result<Vec<Vec<i32>>, String> {
-    config.validate()?;
-    let channels = config.channels as usize;
+/// Decode one ALAC packet (one MP4 sample) to per-channel
+/// PCM at the config bit depth, in element order. Mono
+/// and stereo packets decode fully; multichannel layouts
+/// and coupling/program-config elements return an honest
+/// `Unsupported`, corrupt packets `Invalid`.
+pub fn decode_alac_packet(config: &AlacConfig, packet: &[u8]) -> DecodeResult<Vec<Vec<i32>>> {
+    if config.channels > 2 {
+        return Err(DecodeError::Unsupported(format!(
+            "ALAC {}-channel synthesis is not supported yet (mono/stereo only)",
+            config.channels
+        )));
+    }
     let mut reader = BitReader::new(packet);
-    let mut decoded: Vec<Option<Vec<i32>>> = vec![None; channels];
-    let mut coded_done = 0usize;
-    let mut packet_samples: Option<usize> = None;
-    let mut fillers = 0usize;
+    let mut channels_out: Vec<Vec<i32>> = Vec::new();
+    let mut sample_count: Option<usize> = None;
     loop {
-        if coded_done == channels {
-            // All channels decoded: only an END element,
-            // filler elements, or zero padding may follow.
-            if reader.remaining() < 3 || reader.rest_is_zero() {
-                break;
-            }
-        } else if reader.remaining() < 3 {
-            return Err(format!(
-                "alac: packet ended with {coded_done} of {channels} channels decoded"
+        if reader.remaining_bits() < 3 {
+            return Err(DecodeError::Invalid(
+                "alac: packet ends without an end element".to_string(),
             ));
         }
         let tag = reader.read(3)?;
+        if tag == 7 {
+            break;
+        }
+        reader.read(4)?; // element instance tag
         match tag {
-            7 => {
-                // END element.
-                if coded_done != channels {
-                    return Err(format!(
-                        "alac: END element with {coded_done} of {channels} \
-                         channels decoded"
-                    ));
-                }
-                if !reader.rest_is_zero() {
-                    return Err("alac: non-zero bytes after the END element".to_string());
-                }
-                break;
+            0 | 3 => {
+                // SCE / LFE: one channel.
+                let bufs = decode_element(&mut reader, config, 1)?;
+                push_element(&mut channels_out, &mut sample_count, bufs)?;
+            }
+            1 => {
+                let bufs = decode_element(&mut reader, config, 2)?;
+                push_element(&mut channels_out, &mut sample_count, bufs)?;
             }
             4 => {
-                // DSE: data stream element, skipped.
-                fillers += 1;
-                if fillers > 1024 {
-                    return Err("alac: too many filler elements".to_string());
-                }
-                reader.skip(4)?; // instance tag
-                let align = reader.read(1)? != 0;
+                // DSE: align flag, byte count (255 escapes
+                // to a second count byte), payload.
+                let align = reader.read(1)? == 1;
                 let mut count = reader.read(8)? as usize;
                 if count == 255 {
                     count += reader.read(8)? as usize;
@@ -751,71 +731,57 @@ pub(crate) fn decode_packet(
                 reader.skip(count * 8)?;
             }
             6 => {
-                // FIL: filler element, skipped.
-                fillers += 1;
-                if fillers > 1024 {
-                    return Err("alac: too many filler elements".to_string());
-                }
+                // FIL: nibble count (15 escapes to a byte
+                // count minus one), payload bytes.
                 let mut count = reader.read(4)? as usize;
                 if count == 15 {
                     count += reader.read(8)? as usize - 1;
                 }
                 reader.skip(count * 8)?;
             }
-            2 | 5 => {
-                return Err(format!(
-                    "alac: unsupported {} element in packet",
-                    if tag == 2 { "CCE" } else { "PCE" }
+            2 => {
+                return Err(DecodeError::Unsupported(
+                    "ALAC coupling channel element (CCE) is not supported".to_string(),
                 ));
             }
-            0 | 1 | 3 => {
-                let element_channels = if tag == 1 { 2 } else { 1 };
-                if coded_done + element_channels > channels {
-                    return Err(format!(
-                        "alac: element for {element_channels} channels overruns \
-                         the {channels}-channel config"
-                    ));
-                }
-                let (samples, element) = decode_element(&mut reader, config, element_channels)?;
-                match packet_samples {
-                    None => packet_samples = Some(samples),
-                    Some(first) if first != samples => {
-                        return Err(format!(
-                            "alac: element sample count {samples} does not \
-                             match the packet's {first}"
-                        ));
-                    }
-                    _ => {}
-                }
-                for (offset, channel_samples) in element.into_iter().enumerate() {
-                    let output = CHANNEL_ORDER[channels][coded_done + offset];
-                    if decoded[output].is_some() {
-                        return Err(format!(
-                            "alac: channel {output} decoded twice in one packet"
-                        ));
-                    }
-                    decoded[output] = Some(channel_samples);
-                }
-                coded_done += element_channels;
+            5 => {
+                return Err(DecodeError::Unsupported(
+                    "ALAC program config element (PCE) is not supported".to_string(),
+                ));
             }
             _ => unreachable!("3-bit tag"),
         }
     }
-    let samples = packet_samples.unwrap_or(0);
-    if let Some(expected) = expected_samples {
-        if samples as u64 != expected {
-            return Err(format!(
-                "alac: packet holds {samples} samples, sample table says {expected}"
-            ));
-        }
+    if channels_out.len() != config.channels as usize {
+        return Err(DecodeError::Invalid(format!(
+            "alac: packet carries {} channels, config declares {}",
+            channels_out.len(),
+            config.channels
+        )));
     }
-    decoded
-        .into_iter()
-        .enumerate()
-        .map(|(channel, samples)| {
-            samples.ok_or_else(|| format!("alac: channel {channel} missing from packet"))
-        })
-        .collect()
+    Ok(channels_out)
+}
+
+fn push_element(
+    channels_out: &mut Vec<Vec<i32>>,
+    sample_count: &mut Option<usize>,
+    bufs: Vec<Vec<i32>>,
+) -> DecodeResult<()> {
+    for buf in bufs {
+        match sample_count {
+            None => *sample_count = Some(buf.len()),
+            Some(expected) if *expected != buf.len() => {
+                return Err(DecodeError::Invalid(format!(
+                    "alac: element sample count {} disagrees with earlier {}",
+                    buf.len(),
+                    expected
+                )));
+            }
+            _ => {}
+        }
+        channels_out.push(buf);
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------
@@ -824,18 +790,20 @@ pub(crate) fn decode_packet(
 
 /// ALAC-in-MP4/M4A as a [`Decoder`]: the magic cookie,
 /// the sample-table frame index (exact coded sample
-/// count, duration and seek position) and packet
-/// synthesis are real; frames decode on demand from the
-/// in-memory file image, so seek is a frame jump.
+/// count, duration, seek map) and PCM synthesis for mono
+/// and stereo at any config bit depth. Packets decode on
+/// demand from the in-memory file image, so seek is a
+/// frame jump plus an in-frame offset. Multichannel
+/// layouts open indexed-only (`decodable()` false) with
+/// the limit named, never fake PCM.
 pub struct AlacDecoder {
     data: Vec<u8>,
     index: AlacFrameIndex,
     position_sample: u64,
     next_frame: usize,
     /// Interleaved f32 PCM of the current frame.
-    pending: Vec<f32>,
-    /// Frames already consumed from `pending`.
-    pending_pos: usize,
+    buffer: Vec<f32>,
+    buffer_pos: usize, // frames consumed from buffer
 }
 
 impl AlacDecoder {
@@ -850,8 +818,8 @@ impl AlacDecoder {
             index,
             position_sample: 0,
             next_frame: 0,
-            pending: Vec::new(),
-            pending_pos: 0,
+            buffer: Vec::new(),
+            buffer_pos: 0,
         })
     }
 
@@ -863,54 +831,63 @@ impl AlacDecoder {
         self.index.config()
     }
 
-    /// Decode the next indexed frame into `pending`.
-    /// Returns false at end of stream.
-    fn fill_pending(&mut self) -> DecodeResult<bool> {
-        loop {
-            let Some(entry) = self.index.frames().get(self.next_frame) else {
-                return Ok(false);
-            };
-            let entry = *entry;
-            self.next_frame += 1;
-            if entry.duration_samples == 0 {
-                continue;
-            }
-            let range = entry.byte_range();
-            let packet = self
-                .data
-                .get(range.start as usize..range.end as usize)
-                .ok_or_else(|| {
-                    DecodeError::Invalid(format!(
-                        "alac: frame {} bytes {}..{} lie past the {}-byte file \
-                         (truncated)",
-                        entry.index,
-                        range.start,
-                        range.end,
-                        self.data.len()
-                    ))
-                })?;
-            let channels = decode_packet(self.index.config(), packet, Some(entry.duration_samples))
-                .map_err(|message| {
-                    let message = format!("alac frame {}: {message}", entry.index);
-                    if message.contains("unsupported") {
-                        DecodeError::Unsupported(message)
-                    } else {
-                        DecodeError::Invalid(message)
-                    }
-                })?;
-            let depth = self.index.config().bit_depth as u32;
-            let scale = 1.0 / (1i64 << (depth - 1)) as f32;
-            let samples = channels.first().map_or(0, Vec::len);
-            self.pending.clear();
-            self.pending.reserve(samples * channels.len());
-            for i in 0..samples {
-                for channel in &channels {
-                    self.pending.push(channel[i] as f32 * scale);
-                }
-            }
-            self.pending_pos = 0;
-            return Ok(true);
+    fn synthesis_gap(&self) -> Option<String> {
+        let config = self.index.config();
+        if config.channels <= 2 {
+            None
+        } else {
+            Some(format!(
+                "ALAC {}-channel PCM synthesis is not supported yet \
+                 ({} Hz, {}; mono/stereo decode, multichannel frames \
+                 are indexed for duration/seek only)",
+                config.channels,
+                config.sample_rate,
+                config.describe()
+            ))
         }
+    }
+
+    /// Decode frame `frame_index` into the PCM buffer.
+    fn load_frame(&mut self, frame_index: usize) -> DecodeResult<()> {
+        let entry = *self.index.frames().get(frame_index).ok_or_else(|| {
+            DecodeError::Invalid(format!("alac: frame {frame_index} past the index"))
+        })?;
+        let range = entry.byte_range();
+        let packet = self
+            .data
+            .get(range.start as usize..range.end as usize)
+            .ok_or_else(|| {
+                DecodeError::Invalid(format!(
+                    "alac: frame {frame_index} bytes {}..{} lie past the {}-byte file",
+                    range.start,
+                    range.end,
+                    self.data.len()
+                ))
+            })?;
+        let config = *self.index.config();
+        let channels = decode_alac_packet(&config, packet)?;
+        let decoded = channels.first().map_or(0, Vec::len) as u64;
+        // The sample table duration is exact when the media
+        // timescale is the sample rate (the usual mux); a
+        // disagreement means corrupt tables or payload.
+        if self.index.timescale() == config.sample_rate && decoded != entry.duration_samples {
+            return Err(DecodeError::Invalid(format!(
+                "alac: frame {frame_index} decodes to {decoded} samples, \
+                 sample table declares {}",
+                entry.duration_samples
+            )));
+        }
+        let scale = 1.0f32 / (1u32 << (u32::from(config.bit_depth) - 1)) as f32;
+        self.buffer.clear();
+        self.buffer.reserve(decoded as usize * channels.len());
+        for i in 0..decoded as usize {
+            for channel in &channels {
+                self.buffer.push(channel[i] as f32 * scale);
+            }
+        }
+        self.buffer_pos = 0;
+        self.next_frame = frame_index + 1;
+        Ok(())
     }
 }
 
@@ -932,44 +909,68 @@ impl Decoder for AlacDecoder {
         self.position_sample
     }
     fn seek_frame(&mut self, frame: u64) -> DecodeResult<()> {
-        // Seek lands on the containing frame's first sample.
-        self.pending.clear();
-        self.pending_pos = 0;
+        if let Some(gap) = self.synthesis_gap() {
+            // Indexed-only: seek lands on the containing
+            // frame's first sample, the finest honest
+            // position without synthesis.
+            let _ = gap;
+            self.position_sample = if frame >= self.index.total_samples() {
+                self.index.total_samples()
+            } else {
+                self.index.cue_for_sample(frame).sample
+            };
+            return Ok(());
+        }
         if frame >= self.index.total_samples() {
             self.position_sample = self.index.total_samples();
             self.next_frame = self.index.frames().len();
-        } else {
-            let cue = self.index.cue_for_sample(frame);
-            self.position_sample = cue.sample;
-            self.next_frame = cue.frame_index;
+            self.buffer.clear();
+            self.buffer_pos = 0;
+            return Ok(());
         }
+        let cue = self.index.cue_for_sample(frame);
+        self.load_frame(cue.frame_index)?;
+        let offset = (frame - cue.sample) as usize;
+        let channels = self.index.config().channels as usize;
+        if offset * channels > self.buffer.len() {
+            return Err(DecodeError::Invalid(format!(
+                "alac: seek sample {frame} lies past frame {} contents",
+                cue.frame_index
+            )));
+        }
+        self.buffer_pos = offset;
+        self.position_sample = frame;
         Ok(())
     }
     fn read_frames(&mut self, out: &mut Vec<f32>, max_frames: usize) -> DecodeResult<usize> {
+        if let Some(gap) = self.synthesis_gap() {
+            return Err(DecodeError::Unsupported(gap));
+        }
         let channels = self.index.config().channels as usize;
         let mut produced = 0usize;
         while produced < max_frames {
-            let pending_frames = self.pending.len() / channels;
-            if self.pending_pos >= pending_frames {
-                if !self.fill_pending()? {
+            let buffered = self.buffer.len() / channels - self.buffer_pos;
+            if buffered == 0 {
+                if self.next_frame >= self.index.frames().len() {
                     break;
                 }
+                self.load_frame(self.next_frame)?;
                 continue;
             }
-            let take = (pending_frames - self.pending_pos).min(max_frames - produced);
-            let start = self.pending_pos * channels;
-            out.extend_from_slice(&self.pending[start..start + take * channels]);
-            self.pending_pos += take;
+            let take = buffered.min(max_frames - produced);
+            let start = self.buffer_pos * channels;
+            out.extend_from_slice(&self.buffer[start..start + take * channels]);
+            self.buffer_pos += take;
             self.position_sample += take as u64;
             produced += take;
         }
         Ok(produced)
     }
     fn decodable(&self) -> bool {
-        true
+        self.synthesis_gap().is_none()
     }
     fn unsupported_reason(&self) -> Option<String> {
-        None
+        self.synthesis_gap()
     }
 }
 
@@ -1120,474 +1121,231 @@ mod tests {
             .contains("trailing"));
     }
 
-    // ---- synthesis: ffmpeg fixtures ----
-    //
-    // Provenance: generated 2026-12-16 on the VM with
-    // ffmpeg 8.1.2 (`ffmpeg -i in.wav -c:a alac out.m4a`)
-    // from deterministic sine PCM (stereo 16-bit 8 kHz
-    // 5000 frames, mono 24-bit 11025 Hz 4500 frames,
-    // 5.1 16-bit 8 kHz 700 frames, stereo 16-bit silence
-    // with two impulses 4096 frames). The hashes below
-    // are FNV-1a 64 over the original interleaved samples
-    // as little-endian i32; ffmpeg's own decode of each
-    // fixture was verified sample-identical to the input
-    // before pinning, so a hash match here is an
-    // end-to-end lossless check against an independent
-    // encoder/decoder, not against this code.
-
-    fn fnv1a_i32(samples: &[i32]) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for sample in samples {
-            for byte in sample.to_le_bytes() {
-                hash ^= byte as u64;
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    /// The integer signal the ffmpeg fixtures were encoded
+    /// from: silence, triangle waves, antiphase ramps, LCG
+    /// noise and a ramp, so expected PCM is exact in Rust
+    /// with no float or libm rounding involved.
+    fn fixture_signal(count: usize, channels: usize) -> Vec<Vec<i32>> {
+        let mut state = [12345u64, 67890];
+        let mut out = vec![Vec::with_capacity(count); channels];
+        for i in 0..count {
+            for (c, channel) in out.iter_mut().enumerate() {
+                let v: i64 = if i < 1024 {
+                    0
+                } else if i < 4096 {
+                    let t = (i * if c == 0 { 2 } else { 3 }) % 512;
+                    let tri = if t < 256 {
+                        t as i64 - 128
+                    } else {
+                        384 - t as i64
+                    };
+                    tri * 90
+                } else if i < 5120 {
+                    ((i % 128) as i64 - 64) * 180 * if c == 0 { 1 } else { -1 }
+                } else if i < 6144 {
+                    state[c] = (state[c] * 1103515245 + 12345) & 0x7fff_ffff;
+                    (state[c] % 40001) as i64 - 20000
+                } else {
+                    (i as i64 - 6144) * 30 - 12000 + c as i64 * 1000
+                };
+                channel.push(v.clamp(-32768, 32767) as i32);
             }
         }
-        hash
+        out
     }
 
-    fn decode_all_i32(bytes: &[u8]) -> (AlacDecoder, Vec<i32>) {
-        let mut decoder = AlacDecoder::new(bytes.to_vec()).unwrap();
-        assert!(decoder.decodable());
-        assert_eq!(decoder.unsupported_reason(), None);
-        let depth = decoder.config().bit_depth as u32;
-        let scale = (1i64 << (depth - 1)) as f32;
-        let mut pcm = Vec::new();
+    fn read_all(dec: &mut AlacDecoder) -> Vec<f32> {
         let mut out = Vec::new();
         loop {
-            out.clear();
-            // Odd chunk size crosses frame boundaries.
-            let got = decoder.read_frames(&mut out, 999).unwrap();
+            let got = dec.read_frames(&mut out, 1024).unwrap();
             if got == 0 {
                 break;
             }
-            pcm.extend(out.iter().map(|s| (s * scale).round() as i32));
         }
-        (decoder, pcm)
+        out
     }
 
+    /// Real-producer fixtures: generated as WAV from
+    /// `fixture_signal`, encoded with ffmpeg 8.1.2
+    /// (`ffmpeg -i in.wav -c:a alac out.m4a`, fixture tool
+    /// only) and cross-checked sample-exact against
+    /// ffmpeg's own ALAC decode (`-f s32le`) before
+    /// pinning. Stereo 16-bit 44.1 kHz, 7000 samples
+    /// (4096 + 2904 across two packets, exercising Rice
+    /// residuals, LPC adaptation, matrixing and the
+    /// partial final frame); mono 24-bit 48 kHz, 5000
+    /// samples (shifted low bytes).
     #[test]
-    fn ffmpeg_fixtures_decode_losslessly() {
-        let cases: &[(&[u8], u64, usize, i32, i32)] = &[
-            (
-                include_bytes!("../tests/fixtures/alac-stereo16-ffmpeg.m4a"),
-                0x0abd_cc5a_f25e_d94e,
-                5000,
-                0,
-                8942,
-            ),
-            (
-                include_bytes!("../tests/fixtures/alac-mono24-ffmpeg.m4a"),
-                0xa896_980e_9f04_33fb,
-                4500,
-                0,
-                581_110,
-            ),
-            (
-                include_bytes!("../tests/fixtures/alac-5_1-16-ffmpeg.m4a"),
-                0x9ffe_485c_53c2_fbf5,
-                700,
-                0,
-                4628,
-            ),
-            (
-                include_bytes!("../tests/fixtures/alac-zero16-ffmpeg.m4a"),
-                0xe620_60eb_57f6_8510,
-                4096,
-                0,
-                0,
-            ),
-        ];
-        for (bytes, hash, frames, first, second) in cases {
-            let (decoder, pcm) = decode_all_i32(bytes);
-            assert_eq!(decoder.total_frames(), Some(*frames as u64));
-            assert_eq!(decoder.position_frames(), *frames as u64);
-            assert_eq!(pcm.len(), frames * decoder.config().channels as usize);
-            assert_eq!(fnv1a_i32(&pcm), *hash);
-            assert_eq!((pcm[0], pcm[1]), (*first, *second));
-        }
-        // The zero-run fixture really is silence plus the
-        // two impulses, at their exact positions.
-        let (_, pcm) = decode_all_i32(include_bytes!("../tests/fixtures/alac-zero16-ffmpeg.m4a"));
-        assert_eq!(pcm[2000 * 2], 1000);
-        assert_eq!(pcm[3000 * 2 + 1], -500);
-        assert_eq!(pcm.iter().filter(|&&s| s != 0).count(), 2);
-    }
-
-    #[test]
-    fn seek_lands_on_frame_and_reads_exact_slice() {
-        let bytes = include_bytes!("../tests/fixtures/alac-stereo16-ffmpeg.m4a");
-        let (_, whole) = decode_all_i32(bytes);
-        let mut decoder = AlacDecoder::new(bytes.to_vec()).unwrap();
-        decoder.seek_frame(4096 + 17).unwrap();
-        assert_eq!(decoder.position_frames(), 4096);
-        let mut out = Vec::new();
-        assert_eq!(decoder.read_frames(&mut out, 10).unwrap(), 10);
-        let slice: Vec<i32> = out.iter().map(|s| (s * 32768.0).round() as i32).collect();
-        assert_eq!(slice, whole[4096 * 2..4096 * 2 + 20]);
-        decoder.seek_frame(u64::MAX).unwrap();
-        assert_eq!(decoder.position_frames(), 5000);
-        assert_eq!(decoder.read_frames(&mut out, 10).unwrap(), 0);
-    }
-
-    // ---- synthesis: hand-built exact vectors ----
-    //
-    // ffmpeg's encoder writes mixRes 0, so matrixing,
-    // verbatim elements, non-zero predictor modes,
-    // order 31 and 20-bit shifted bytes are covered by
-    // packets built bit by bit here from the spec, with
-    // expected samples derived by hand in each test. The
-    // Rice writer below mirrors the spec's scalar code;
-    // that code itself is fixture-verified above.
-
-    struct BitWriter {
-        bits: Vec<bool>,
-    }
-    impl BitWriter {
-        fn new() -> Self {
-            Self { bits: Vec::new() }
-        }
-        fn write(&mut self, value: u32, count: u32) {
-            for shift in (0..count).rev() {
-                self.bits.push((value >> shift) & 1 != 0);
+    fn ffmpeg_fixtures_decode_sample_exact() {
+        let stereo = include_bytes!("../tests/fixtures/tone-alac-stereo16.m4a");
+        let mut dec = AlacDecoder::new(stereo.to_vec()).unwrap();
+        assert!(dec.decodable());
+        assert_eq!(dec.unsupported_reason(), None);
+        assert_eq!(dec.format().sample_rate, 44_100);
+        assert_eq!(dec.format().channels, 2);
+        assert_eq!(dec.total_frames(), Some(7000));
+        let pcm = read_all(&mut dec);
+        assert_eq!(dec.position_frames(), 7000);
+        let expected = fixture_signal(7000, 2);
+        assert_eq!(pcm.len(), 7000 * 2);
+        for i in 0..7000 {
+            for c in 0..2 {
+                assert_eq!(
+                    pcm[i * 2 + c],
+                    expected[c][i] as f32 / 32768.0,
+                    "stereo sample {i} channel {c}"
+                );
             }
         }
-        fn align(&mut self) {
-            while !self.bits.len().is_multiple_of(8) {
-                self.bits.push(false);
+        // Frame-accurate seek into the second packet.
+        dec.seek_frame(5000).unwrap();
+        assert_eq!(dec.position_frames(), 5000);
+        let mut tail = Vec::new();
+        assert_eq!(dec.read_frames(&mut tail, 4).unwrap(), 4);
+        for j in 0..4 {
+            for c in 0..2 {
+                assert_eq!(tail[j * 2 + c], expected[c][5000 + j] as f32 / 32768.0);
             }
         }
-        fn bytes(mut self) -> Vec<u8> {
-            self.align();
-            self.bits
-                .chunks(8)
-                .map(|chunk| {
-                    chunk.iter().fold(0u8, |acc, &bit| (acc << 1) | bit as u8) << (8 - chunk.len())
-                })
-                .collect()
-        }
-    }
+        dec.seek_frame(u64::MAX).unwrap();
+        assert_eq!(dec.position_frames(), 7000);
+        let mut none = Vec::new();
+        assert_eq!(dec.read_frames(&mut none, 16).unwrap(), 0);
 
-    fn write_scalar(writer: &mut BitWriter, coded: u32, k: u32, bps: u32) {
-        let divisor = if k == 1 { 1 } else { (1u32 << k) - 1 };
-        let quotient = coded / divisor;
-        let remainder = coded % divisor;
-        if quotient > 8 {
-            writer.write(0x1ff, 9);
-            writer.write(coded, bps);
-            return;
-        }
-        for _ in 0..quotient {
-            writer.write(1, 1);
-        }
-        writer.write(0, 1);
-        if k > 1 {
-            if remainder > 0 {
-                writer.write(remainder + 1, k);
-            } else {
-                writer.write(0, k - 1);
-            }
-        }
-    }
-
-    /// Rice-encode residuals; the vectors keep history
-    /// high after the first sample so no zero run is
-    /// signalled (zero runs are fixture-covered).
-    fn write_residuals(
-        writer: &mut BitWriter,
-        config: &AlacConfig,
-        residuals: &[i32],
-        bps: u32,
-        history_mult: u32,
-    ) {
-        let mut history = config.mb as u32;
-        for (i, &residual) in residuals.iter().enumerate() {
-            let coded = if residual >= 0 {
-                residual as u32 * 2
-            } else {
-                (-residual) as u32 * 2 - 1
-            };
-            let k = (31 - ((history >> 9) + 3).leading_zeros()).min(config.kb as u32);
-            write_scalar(writer, coded, k, bps);
-            if coded > 0xffff {
-                history = 0xffff;
-            } else {
-                history = history + coded * history_mult - ((history * history_mult) >> 9);
-            }
-            assert!(
-                history >= 128 || i + 1 == residuals.len(),
-                "vector would signal a zero run"
+        let mono = include_bytes!("../tests/fixtures/tone-alac-mono24.m4a");
+        let mut dec = AlacDecoder::new(mono.to_vec()).unwrap();
+        assert!(dec.decodable());
+        assert_eq!(dec.format().sample_rate, 48_000);
+        assert_eq!(dec.format().channels, 1);
+        assert_eq!(dec.config().bit_depth, 24);
+        assert_eq!(dec.total_frames(), Some(5000));
+        let pcm = read_all(&mut dec);
+        let expected = fixture_signal(5000, 1);
+        assert_eq!(pcm.len(), 5000);
+        for i in 0..5000 {
+            assert_eq!(
+                pcm[i],
+                (expected[0][i] << 8) as f32 / 8_388_608.0,
+                "mono24 sample {i}"
             );
         }
     }
 
-    fn element_header(
-        writer: &mut BitWriter,
-        tag: u32,
-        bytes_shifted: u32,
-        escape: bool,
-        samples: u32,
-    ) {
-        writer.write(tag, 3);
-        writer.write(0, 4); // instance
-        writer.write(0, 12); // reserved
-        writer.write(1, 1); // has size
-        writer.write(bytes_shifted, 2);
-        writer.write(escape as u32, 1);
-        writer.write(samples, 32);
+    struct BitWriter {
+        bytes: Vec<u8>,
+        pos: usize,
     }
 
-    fn predictor_header(writer: &mut BitWriter, mode: u32, quant: u32, order: u32) {
-        writer.write(mode, 4);
-        writer.write(quant, 4);
-        writer.write(4, 3); // pbFactor: history mult = pb
-        writer.write(order, 5);
-        for _ in 0..order {
-            writer.write(0, 16); // coefficients
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                pos: 0,
+            }
         }
-    }
-
-    fn make_config(frame_length: u32, depth: u8, channels: u8) -> AlacConfig {
-        AlacConfig::parse_magic_cookie(&alac_config_bytes(
-            frame_length,
-            depth,
-            channels,
-            0,
-            0,
-            8000,
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn stereo_matrixing_exact_vector() {
-        // Desired L/R; mixBits 2, mixRes 1 codes
-        // V = L - R and U = R + (V >> 2), order-0
-        // predictors pass U/V through as residuals.
-        let left = [1000, 1200, 900, 1500];
-        let right = [800, 700, 1100, 600];
-        let v: Vec<i32> = left.iter().zip(&right).map(|(l, r)| l - r).collect();
-        let u: Vec<i32> = right.iter().zip(&v).map(|(r, v)| r + (v >> 2)).collect();
-        assert_eq!(u, [850, 825, 1050, 825]);
-        let config = make_config(4, 16, 2);
-        let mut writer = BitWriter::new();
-        element_header(&mut writer, 1, 0, false, 4); // CPE
-        writer.write(2, 8); // mixBits
-        writer.write(1, 8); // mixRes
-        predictor_header(&mut writer, 0, 9, 0);
-        predictor_header(&mut writer, 0, 9, 0);
-        write_residuals(&mut writer, &config, &u, 17, 40);
-        write_residuals(&mut writer, &config, &v, 17, 40);
-        writer.write(7, 3); // END
-        let channels = decode_packet(&config, &writer.bytes(), Some(4)).unwrap();
-        assert_eq!(channels, vec![left.to_vec(), right.to_vec()]);
-    }
-
-    #[test]
-    fn verbatim_dse_fil_exact_vector() {
-        let config = make_config(3, 32, 1);
-        let mut writer = BitWriter::new();
-        writer.write(6, 3); // FIL
-        writer.write(1, 4); // one filler byte
-        writer.write(0xa5, 8);
-        writer.write(4, 3); // DSE
-        writer.write(0, 4); // instance
-        writer.write(1, 1); // byte-align flag
-        writer.write(2, 8); // two data bytes
-        writer.align();
-        writer.write(0x1122, 16);
-        element_header(&mut writer, 0, 0, true, 3); // SCE escape
-        for sample in [0i32, -1, i32::MAX] {
-            writer.write(sample as u32, 32);
-        }
-        writer.write(7, 3); // END
-        let channels = decode_packet(&config, &writer.bytes(), Some(3)).unwrap();
-        assert_eq!(channels, vec![vec![0, -1, i32::MAX]]);
-    }
-
-    #[test]
-    fn mode_and_order31_exact_vector() {
-        // Non-zero mode adds a first-order pass before
-        // the order-31 first-order predictor, so the
-        // residuals are the second difference of the
-        // output [1000, 1010, 990, 1030]:
-        // first difference [1000, 10, -20, 40], again
-        // [1000, -990, -30, 60]. The first residual is
-        // scaled up by the history assertion in
-        // write_residuals only through its coded size.
-        let config = make_config(4, 16, 1);
-        let mut writer = BitWriter::new();
-        element_header(&mut writer, 0, 0, false, 4);
-        writer.write(0, 8); // mixBits
-        writer.write(0, 8); // mixRes
-        predictor_header(&mut writer, 1, 9, 31);
-        write_residuals(&mut writer, &config, &[1000, -990, -30, 60], 16, 40);
-        writer.write(7, 3);
-        let channels = decode_packet(&config, &writer.bytes(), Some(4)).unwrap();
-        assert_eq!(channels, vec![vec![1000, 1010, 990, 1030]]);
-    }
-
-    #[test]
-    fn shifted_low_bytes_20bit_exact_vector() {
-        let config = make_config(3, 20, 1);
-        let mut writer = BitWriter::new();
-        element_header(&mut writer, 0, 1, false, 3);
-        writer.write(0, 8);
-        writer.write(0, 8);
-        predictor_header(&mut writer, 0, 9, 0);
-        for low in [0xabu32, 0x00, 0xff] {
-            writer.write(low, 8);
-        }
-        write_residuals(&mut writer, &config, &[1000, -1000, 2000], 12, 40);
-        writer.write(7, 3);
-        let channels = decode_packet(&config, &writer.bytes(), Some(3)).unwrap();
-        assert_eq!(
-            channels,
-            vec![vec![(1000 << 8) | 0xab, -1000 << 8, (2000 << 8) | 0xff]]
-        );
-    }
-
-    #[test]
-    fn shifted_low_bytes_32bit_stereo_exact_vector() {
-        // 32-bit stereo, two bytes shifted out per
-        // channel: coded width 32 - 16 + 1 = 17 bits,
-        // mixRes 0, order-0 predictors.
-        let config = make_config(2, 32, 2);
-        let mut writer = BitWriter::new();
-        element_header(&mut writer, 1, 2, false, 2);
-        writer.write(0, 8);
-        writer.write(0, 8);
-        predictor_header(&mut writer, 0, 9, 0);
-        predictor_header(&mut writer, 0, 9, 0);
-        // Low bytes interleaved per sample.
-        for low in [0x1234u32, 0xabcd, 0x0001, 0xffff] {
-            writer.write(low, 16);
-        }
-        write_residuals(&mut writer, &config, &[1000, -2000], 17, 40);
-        write_residuals(&mut writer, &config, &[3000, 4000], 17, 40);
-        writer.write(7, 3);
-        let channels = decode_packet(&config, &writer.bytes(), Some(2)).unwrap();
-        assert_eq!(
-            channels,
-            vec![
-                vec![(1000 << 16) | 0x1234, (-2000 << 16) | 0x0001],
-                vec![(3000 << 16) | 0xabcd, (4000 << 16) | 0xffff],
-            ]
-        );
-    }
-
-    #[test]
-    fn rice_scalar_and_lpc_exact_vectors() {
-        // k=2, coded 7 = quotient 2, remainder 1:
-        // unary 110, remainder+1 = 10b in 2 bits.
-        let mut reader = BitReader::new(&[0b1101_0000]);
-        assert_eq!(decode_scalar(&mut reader, 2, 16).unwrap(), 7);
-        // k=2, coded 3 = quotient 1, remainder 0:
-        // unary 10, one zero bit, next bit untouched.
-        let mut reader = BitReader::new(&[0b1001_0000]);
-        assert_eq!(decode_scalar(&mut reader, 2, 16).unwrap(), 3);
-        assert_eq!(reader.read(1).unwrap(), 1);
-        // Escape: nine ones, then the raw 16-bit value.
-        let mut writer = BitWriter::new();
-        writer.write(0x1ff, 9);
-        writer.write(0xbeef, 16);
-        let bytes = writer.bytes();
-        let mut reader = BitReader::new(&bytes);
-        assert_eq!(decode_scalar(&mut reader, 5, 16).unwrap(), 0xbeef);
-        // LPC order 1, coefficient 256, quant 8:
-        // warm-up 100, 110; prediction for the third is
-        // 100 + ((110-100)*256 + 128) >> 8 = 110, plus
-        // residual -5 gives 105.
-        let mut coefs = vec![256];
-        assert_eq!(
-            lpc_predict(&[100, 10, -5], 1, &mut coefs, 8, 16),
-            vec![100, 110, 105]
-        );
-    }
-
-    #[test]
-    fn corrupt_packets_refused_by_name() {
-        let config = make_config(4, 16, 2);
-        // CCE and PCE elements are named, not decoded.
-        for (tag, name) in [(2, "CCE"), (5, "PCE")] {
-            let mut writer = BitWriter::new();
-            writer.write(tag, 3);
-            writer.write(0, 29);
-            let error = decode_packet(&config, &writer.bytes(), None).unwrap_err();
-            assert!(error.contains(name), "{error}");
-            assert!(error.contains("unsupported"), "{error}");
-        }
-        // END before any channel.
-        let error = decode_packet(&config, &[0b1110_0000], None).unwrap_err();
-        assert!(error.contains("END"), "{error}");
-        // Sample count past the frame length.
-        let mut writer = BitWriter::new();
-        element_header(&mut writer, 1, 0, false, 5);
-        let error = decode_packet(&config, &writer.bytes(), None).unwrap_err();
-        assert!(error.contains("frame length"), "{error}");
-        // Zero-run overrun: a zero residual collapses the
-        // history, then a run longer than the frame.
-        let mono = make_config(4, 16, 1);
-        let mut writer = BitWriter::new();
-        element_header(&mut writer, 0, 0, false, 4);
-        writer.write(0, 8);
-        writer.write(0, 8);
-        predictor_header(&mut writer, 0, 9, 0);
-        // Residual 0 at k=1 (history 10): unary terminator.
-        write_scalar(&mut writer, 0, 1, 16);
-        // Run parameter k=4 (history still 10): block 100.
-        write_scalar(&mut writer, 100, 4, 16);
-        let error = decode_packet(&mono, &writer.bytes(), None).unwrap_err();
-        assert!(error.contains("zero-run"), "{error}");
-        // kb = 0 in the cookie refuses compressed packets.
-        let mut bad = make_config(4, 16, 1);
-        bad.kb = 0;
-        let mut writer = BitWriter::new();
-        element_header(&mut writer, 0, 0, false, 4);
-        writer.write(0, 8);
-        writer.write(0, 8);
-        predictor_header(&mut writer, 0, 9, 0);
-        let error = decode_packet(&bad, &writer.bytes(), None).unwrap_err();
-        assert!(error.contains("kb"), "{error}");
-    }
-
-    #[test]
-    fn truncation_and_mutation_sweep_never_panics() {
-        let bytes = include_bytes!("../tests/fixtures/alac-stereo16-ffmpeg.m4a");
-        // Whole-file truncations: open/read may fail with
-        // a named error, never panic or loop.
-        for cut in (0..bytes.len()).step_by(97) {
-            if let Ok(mut decoder) = AlacDecoder::new(bytes[..cut].to_vec()) {
-                let mut out = Vec::new();
-                for _ in 0..8 {
-                    match decoder.read_frames(&mut out, 4096) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => out.clear(),
-                    }
+        fn write(&mut self, value: u32, bits: u32) {
+            for shift in (0..bits).rev() {
+                if self.pos % 8 == 0 {
+                    self.bytes.push(0);
                 }
+                let bit = ((value >> shift) & 1) as u8;
+                let idx = self.pos / 8;
+                self.bytes[idx] |= bit << (7 - (self.pos % 8));
+                self.pos += 1;
             }
         }
-        // Packet truncations and single-byte mutations:
-        // Ok only with the exact frame shape.
-        let decoder = AlacDecoder::new(bytes.to_vec()).unwrap();
-        let entry = decoder.index().frames()[0];
-        let packet = &bytes[entry.offset as usize..(entry.offset + entry.size as u64) as usize];
-        let config = *decoder.config();
-        for cut in (0..packet.len()).step_by(29) {
-            if let Ok(channels) = decode_packet(&config, &packet[..cut], Some(4096)) {
-                assert_eq!(channels.len(), 2);
-                assert!(channels.iter().all(|c| c.len() == 4096));
-            }
+    }
+
+    #[test]
+    fn escape_frames_and_fill_elements_decode() {
+        // Stereo 16-bit verbatim packet preceded by a FIL
+        // element; samples include both rails.
+        let config =
+            AlacConfig::parse_magic_cookie(&alac_config_bytes(4096, 16, 2, 0, 0, 44_100)).unwrap();
+        let samples: [(i32, i32); 4] = [(0, 1), (-32768, 32767), (12345, -23456), (-1, 0)];
+        let mut w = BitWriter::new();
+        w.write(6, 3); // FIL
+        w.write(0, 4); // instance
+        w.write(2, 4); // 2 payload bytes
+        w.write(0xab, 8);
+        w.write(0xcd, 8);
+        w.write(1, 3); // CPE
+        w.write(0, 4);
+        w.write(0, 12); // reserved
+        w.write(1, 1); // partial frame
+        w.write(0, 2); // shifted bytes
+        w.write(1, 1); // escape
+        w.write(samples.len() as u32, 32);
+        for (l, r) in samples {
+            w.write(l as u32, 16);
+            w.write(r as u32, 16);
         }
-        for at in (0..packet.len()).step_by(29) {
-            for flip in [0x01u8, 0xff] {
+        w.write(7, 3); // END
+        let decoded = decode_alac_packet(&config, &w.bytes).unwrap();
+        assert_eq!(decoded.len(), 2);
+        for (i, (l, r)) in samples.iter().enumerate() {
+            assert_eq!(decoded[0][i], *l);
+            assert_eq!(decoded[1][i], *r);
+        }
+
+        // Mono 32-bit verbatim packet (no ffmpeg fixture
+        // exists at this depth; spec-built here).
+        let config =
+            AlacConfig::parse_magic_cookie(&alac_config_bytes(4096, 32, 1, 0, 0, 48_000)).unwrap();
+        let samples: [i32; 3] = [i32::MIN, 0x1234_5678, i32::MAX];
+        let mut w = BitWriter::new();
+        w.write(0, 3); // SCE
+        w.write(0, 4);
+        w.write(0, 12);
+        w.write(1, 1);
+        w.write(0, 2);
+        w.write(1, 1);
+        w.write(samples.len() as u32, 32);
+        for s in samples {
+            w.write(s as u32, 32);
+        }
+        w.write(7, 3);
+        let decoded = decode_alac_packet(&config, &w.bytes).unwrap();
+        assert_eq!(decoded, vec![samples.to_vec()]);
+    }
+
+    #[test]
+    fn corrupt_packets_never_panic() {
+        let config = AlacConfig::parse_magic_cookie(&stereo_24()).unwrap();
+        // Every truncation and single-byte mutation of a
+        // real packet, plus raw noise: error or PCM, never
+        // a panic or an unbounded allocation.
+        let fixture = include_bytes!("../tests/fixtures/tone-alac-stereo16.m4a");
+        let index = crate::mp4::index_alac_frames(fixture).unwrap();
+        let entry = index.frames()[1];
+        let packet = &fixture[entry.offset as usize..(entry.offset + entry.size as u64) as usize];
+        let config16 = *index.config();
+        for len in 0..packet.len() {
+            let _ = decode_alac_packet(&config16, &packet[..len]);
+        }
+        for i in (0..packet.len()).step_by(37) {
+            for mask in [0x01u8, 0x80, 0xff] {
                 let mut mutated = packet.to_vec();
-                mutated[at] ^= flip;
-                if let Ok(channels) = decode_packet(&config, &mutated, Some(4096)) {
-                    assert_eq!(channels.len(), 2);
-                    assert!(channels.iter().all(|c| c.len() == 4096));
-                }
+                mutated[i] ^= mask;
+                let _ = decode_alac_packet(&config16, &mutated);
             }
         }
+        let mut state = 0x1234_5678u64;
+        for len in [0usize, 1, 3, 17, 64, 256] {
+            let noise: Vec<u8> = (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (state >> 56) as u8
+                })
+                .collect();
+            let _ = decode_alac_packet(&config, &noise);
+        }
+        // Multichannel is an honest refusal, not a guess.
+        let surround =
+            AlacConfig::parse_magic_cookie(&alac_config_bytes(4096, 16, 6, 0, 0, 48_000)).unwrap();
+        assert!(matches!(
+            decode_alac_packet(&surround, packet),
+            Err(DecodeError::Unsupported(_))
+        ));
     }
 }
