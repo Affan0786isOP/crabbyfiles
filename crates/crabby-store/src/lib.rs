@@ -19,6 +19,11 @@
 //!   before install. No production signing key exists yet, so the
 //!   shipped app pins no key and says so; the test/demo key in the CLI
 //!   is labeled test-only wherever it appears.
+//! - Library integrity audit + safe reclaim ([`library`]): every
+//!   installed/staged artifact directory is re-hashed and
+//!   classified against the persisted state (and a signed manifest
+//!   when available); superseded/orphan/redundant bytes are
+//!   reclaimable, the current install and unknown files never are.
 //! - Disk-space preflight ([`preflight`]): peak space (staged +
 //!   installed copies) is checked against the real free space of
 //!   the destination volume before any download, staging, or
@@ -54,11 +59,16 @@ pub use preflight::{
 };
 pub mod channels;
 pub mod delta;
+pub mod library;
 pub mod remote;
 pub mod state;
 pub use channels::{
     assess_channel_switch, evaluate_offer, evaluate_offers, plan_rollback, rollout_bucket, Channel,
     ChannelSwitch, OfferDecision, RollbackPlan, RollbackRefusal, UpdatePolicy, VersionHistory,
+};
+pub use library::{
+    audit_library, reclaim_library, ArtifactLocation, ArtifactRole, Integrity, LibraryAudit,
+    LibraryFinding, ReclaimReport,
 };
 pub use state::{load_state, save_state, state_path, StoreState, STATE_FILE};
 

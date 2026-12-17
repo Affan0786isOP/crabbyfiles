@@ -54,6 +54,23 @@ for the honest scope).
   in-memory fixture for screenshot QA) shows the flow but
   execution there is refused and persists nothing.
 
+- Library integrity audit + safe reclaim (`src/library.rs`, GUI
+  Library "Verify library" / two-step "Reclaim", CLI
+  `--audit-library [--home <dir>] [--reclaim]
+  [--manifest-file <signed> --pubkey <hex>]`): every
+  installed/staged artifact directory is re-hashed (streaming)
+  and classified against the persisted state — current,
+  superseded, orphan, staged pending/redundant/unusable, or
+  state-claimed-but-missing. With a signature-verified manifest,
+  bytes/marker disagreeing with the signed entry are a manifest
+  mismatch; without one the verdict is explicitly marker
+  self-consistency only (the marker is unsigned). Reclaim
+  re-audits from disk and removes only `artifact.bin` + marker of
+  superseded/orphan/redundant/unusable findings; the current
+  install (even corrupt), usable pending stages, unknown files,
+  and symlinks are never deleted or followed. CLI exits nonzero
+  when a current install needs attention.
+
 ## Agent API
 
 `src/agent.rs` is a semantic agent facade (suite pattern):
