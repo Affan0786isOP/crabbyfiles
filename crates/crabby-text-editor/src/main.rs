@@ -322,6 +322,9 @@ struct App {
     status: String,
     font_size: f32,
     pending_close: Option<usize>,
+    /// Save-as target that already exists: first Enter arms
+    /// this, second Enter on the same path overwrites.
+    pending_overwrite: Option<PathBuf>,
     pending_quit: bool,
     dragging: bool,
     outline_open: bool,
@@ -392,6 +395,7 @@ impl App {
             status: "Ready".into(),
             font_size: 14.0,
             pending_close: None,
+            pending_overwrite: None,
             pending_quit: false,
             dragging: false,
             outline_open: true,
@@ -550,21 +554,16 @@ impl App {
         }
     }
 
-    /// Write the session file atomically (tmp + rename) so a
-    /// crash mid-write cannot corrupt the recovery copy.
+    /// Write the session file via `SessionState::save_to`:
+    /// atomic create_new tmp + rename, owner-only (0600) on
+    /// Unix, so a crash mid-write cannot corrupt the recovery
+    /// copy and other local users cannot read unsaved buffers.
     fn save_session(&mut self) {
         let Some(path) = self.session_path.clone() else {
             return;
         };
         self.last_session_save = Instant::now();
-        let text = self.snapshot_session().serialize();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("txt.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = self.snapshot_session().save_to(&path);
     }
 
     /// Restore settings/recent, and (when `restore_tabs`) the tab
@@ -815,7 +814,7 @@ impl App {
             Some(path) => {
                 let (path, (bytes, lossy), enc_label) =
                     (path.clone(), doc.to_bytes(), doc.encoding.label());
-                match std::fs::write(&path, bytes) {
+                match crabby_text_editor::save::write_atomic(&path, &bytes) {
                     Ok(()) => {
                         self.editor.doc_mut().mark_saved(path.clone());
                         let entries = self.editor.doc().folds.collapsed_entries();
@@ -850,6 +849,44 @@ impl App {
         }
     }
 
+    /// Save every dirty tab that has a path (Ctrl+Alt+S /
+    /// palette). Untitled dirty tabs are counted, not silently
+    /// given invented filenames; failures are named.
+    fn save_all(&mut self) {
+        let mut saved = 0usize;
+        let mut untitled = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for idx in 0..self.editor.tabs.len() {
+            if !self.editor.tabs[idx].dirty {
+                continue;
+            }
+            let Some(path) = self.editor.tabs[idx].path.clone() else {
+                untitled += 1;
+                continue;
+            };
+            let (bytes, _lossy) = self.editor.tabs[idx].to_bytes();
+            match crabby_text_editor::save::write_atomic(&path, &bytes) {
+                Ok(()) => {
+                    self.editor.tabs[idx].mark_saved(path.clone());
+                    self.stamp_file(&path);
+                    self.note_recent(path.clone());
+                    self.external_warned.remove(&path);
+                    saved += 1;
+                }
+                Err(e) => failed.push(format!("{}: {e}", path.display())),
+            }
+        }
+        self.status = if !failed.is_empty() {
+            format!("Save all: {saved} saved, failed: {}", failed.join("; "))
+        } else if untitled > 0 {
+            format!("Save all: {saved} saved, {untitled} untitled still unsaved")
+        } else if saved == 0 {
+            "Save all: nothing to save".into()
+        } else {
+            format!("Save all: {saved} file{} saved", if saved == 1 { "" } else { "s" })
+        };
+    }
+
     fn submit_path(&mut self) {
         let raw = self.path_text.trim().to_string();
         let mode = self.path_mode.take();
@@ -878,13 +915,43 @@ impl App {
                 Err(e) => self.status = e,
             },
             Some(PathMode::SaveAs) => {
-                let (bytes, _lossy) = self.editor.doc().to_bytes();
-                match std::fs::write(&path, bytes) {
+                // Never silently clobber an existing file that
+                // is not this tab's own path (dangling symlinks
+                // count as existing): first Enter arms the
+                // confirmation and keeps the card open, second
+                // Enter on the same path overwrites atomically.
+                let own = self.editor.doc().path.as_deref() == Some(path.as_path());
+                if !own
+                    && std::fs::symlink_metadata(&path).is_ok()
+                    && self.pending_overwrite.as_deref() != Some(path.as_path())
+                {
+                    self.pending_overwrite = Some(path.clone());
+                    self.path_mode = Some(PathMode::SaveAs);
+                    self.focus = Focus::Path;
+                    self.status = format!(
+                        "{} already exists \u{2014} Enter again to overwrite, Esc to cancel",
+                        path.display()
+                    );
+                    return;
+                }
+                self.pending_overwrite = None;
+                let (bytes, lossy) = self.editor.doc().to_bytes();
+                let enc_label = self.editor.doc().encoding.label();
+                match crabby_text_editor::save::write_atomic(&path, &bytes) {
                     Ok(()) => {
                         self.editor.doc_mut().mark_saved(path.clone());
                         self.stamp_file(&path);
                         self.note_recent(path.clone());
-                        self.status = format!("Saved {}", path.display());
+                        self.external_warned.remove(&path);
+                        self.status = if lossy > 0 {
+                            format!(
+                                "Saved {} ({lossy} characters not representable in {}, written as ?)",
+                                path.display(),
+                                enc_label
+                            )
+                        } else {
+                            format!("Saved {}", path.display())
+                        };
                     }
                     Err(e) => self.status = format!("Save failed: {e}"),
                 }

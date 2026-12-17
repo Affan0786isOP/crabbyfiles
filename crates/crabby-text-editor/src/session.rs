@@ -366,9 +366,8 @@ impl SessionState {
     /// failure. A failed save leaves the previous session
     /// untouched. Note the rename replaces a symlinked
     /// destination itself rather than writing through it.
-    /// The GUI currently writes via `serialize` + its own
-    /// tmp+rename; wiring it to this is the follow-up that
-    /// gets the 0600/capped-read guarantees end to end.
+    /// The GUI writes through this (`App::save_session`), so
+    /// the 0600/capped-read guarantees hold end to end.
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         if path.as_os_str().is_empty() {
             return Err(io::Error::new(
