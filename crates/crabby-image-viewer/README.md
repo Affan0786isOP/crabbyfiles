@@ -13,7 +13,8 @@ model, with a search/filter/sort control bar — text, favorites,
 minimum stars, tag, five sort orders — and Info-panel curation:
 favorite toggle, star rating, tag entry, add-to-album, New Album.
 Curation persists in a `.crabby-library` text sidecar in the
-photo folder; demo curation is in-memory and labelled),
+photo folder (atomic write, planted symlinks refused,
+bounded read; demo curation is in-memory and labelled),
 and a non-destructive editor (crop aspect presets, rotate/flip,
 straighten, exposure/brightness/contrast/highlights/shadows/
 saturation/temperature/tint/vignette sliders, histogram with
