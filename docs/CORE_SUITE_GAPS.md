@@ -910,7 +910,21 @@ nothing here claims real-Windows/Mac proof.
    index, config parsing, dequantizer, IMDCT/filterbank and
    Huffman spectral/scalefactor decoding landed rounds 4-5;
    still indexed-only until those tools are applied),
-   video frame decoding, WASAPI/CoreAudio output backends.
+   video frame decoding (H.264 stage-1+2 landed: Annex
+   B/AVCC NAL splitting, avcC, SPS/PPS, slice headers, and
+   the CAVLC macroblock layer for I slices — mb_type,
+   Intra_4x4/chroma modes, CBP, QP tracking, residual
+   coefficient levels in scan order, exact RBSP
+   consumption — verified against libx264 High/Baseline
+   fixtures with FFmpeg mb_type/QP cross-checks; CAVLC
+   VLC tables are the normative H.264 Tables
+   9-4/9-5/9-7..9-10 transcribed from the specification,
+   same provenance question as AAC Huffman/SILK tables.
+   Still missing: CABAC and P/B/SP/SI macroblock layers,
+   prediction, inverse transform/quantisation, motion
+   compensation, loop filter — no picture is
+   reconstructed, H.264 stays indexed-only),
+   WASAPI/CoreAudio output backends.
    Largest honest-stub surface in the suite. (CEA-708
    decoding and ALAC synthesis landed; see Closed.)
 2. Archive: RAR4 compressed, solid-archive and encrypted
