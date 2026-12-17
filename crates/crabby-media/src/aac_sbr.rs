@@ -1,4 +1,4 @@
-//! HE-AAC Spectral Band Replication, stages 1–4: parsing,
+//! HE-AAC Spectral Band Replication, stages 1–5: parsing,
 //! envelope decoding, QMF/HF adjustment and HF
 //! generation for the `sbr_extension_data`
 //! payload carried in AAC `fill_element`s (extension types
@@ -67,19 +67,34 @@
 //! envelope targets, silence in gives silence out, and
 //! long frame sequences stay finite and bounded.
 //!
+//! Stage 5 (decoder wiring): the raw-data-block parser
+//! ([`crate::aac_spectral`]) fully decodes SBR fill
+//! payloads at twice the core rate, tracking the header
+//! in force and previous envelope/noise values in its
+//! tool state, and the ADTS decoder ([`crate::aac`])
+//! probes for SBR fill data, reports the doubled output
+//! rate, and runs one [`SbrHfGenerator`] per channel
+//! over the LC core PCM. A malformed payload does not
+//! sink the core: the frame is concealed (previous
+//! payload reused, else interpolation upsampling) and
+//! the failure recorded. Proven end to end on a
+//! spec-built implicit HE-AAC ADTS stream (silent LC
+//! core + SBR fill): exact doubled counts, generated HF
+//! energy, headerless/time-delta frames, coupled stereo,
+//! malformed-frame concealment and seek.
+//!
 //! What is not: CRC verification, Parametric Stereo
-//! inside the extension container, envelope borders
-//! crossing the nominal frame boundary (variable grids
-//! whose envelopes start/end outside `[0, 32]` QMF
-//! slots are rejected, not carried over), the normative
-//! added-noise table (a deterministic local generator
-//! with the same distribution is used), and wiring any
-//! of this into the decoder path. No HE-AAC playback
-//! is claimed anywhere: callers see SBR presence via
-//! [`crate::aac_spectral::AacUnappliedTools::sbr`], and
-//! the raw-data-block parser still uses the stage-1 parse
-//! (it does not track the SBR sample rate or previous
-//! envelopes needed for stage 2).
+//! inside the extension container (named unsupported by
+//! the decoder, never faked), envelope borders crossing
+//! the nominal frame boundary (variable grids whose
+//! envelopes start/end outside `[0, 32]` QMF slots are
+//! rejected by the generator and concealed by the
+//! decoder, not carried over), the normative added-noise
+//! table (a deterministic local generator with the same
+//! distribution is used), and MP4/M4A explicit-SBR
+//! routing (the MP4 AAC decoder is a separate slice; it
+//! can reuse the spectral layer's decoded payloads and
+//! tool state).
 //!
 //! Table provenance: the envelope/noise Huffman codebooks,
 //! the QMF prototype window and the start-frequency
@@ -2791,14 +2806,21 @@ impl SbrHfGenerator {
                     "AAC SBR coupled channel length mismatch".into(),
                 ));
             }
+            // Decoded balance values are pan-centred
+            // (start-value offset already subtracted, so 0
+            // is centre); the dequantizers take the pan
+            // value itself as centre, so add it back.
+            let pan: i16 = if amp_res { 12 } else { 24 };
             let mut envs = Vec::with_capacity(level.envelopes.len());
             for (l, b) in level.envelopes.iter().zip(&balance.envelopes) {
-                let (left, right) = dequantize_sbr_coupled_envelope(l, b, amp_res)?;
+                let b: Vec<i16> = b.iter().map(|v| v + pan).collect();
+                let (left, right) = dequantize_sbr_coupled_envelope(l, &b, amp_res)?;
                 envs.push(if channel == 0 { left } else { right });
             }
             let mut noises = Vec::with_capacity(level.noise.len());
             for (l, b) in level.noise.iter().zip(&balance.noise) {
-                let (left, right) = dequantize_sbr_coupled_noise(l, b)?;
+                let b: Vec<i16> = b.iter().map(|v| v + 12).collect();
+                let (left, right) = dequantize_sbr_coupled_noise(l, &b)?;
                 noises.push(if channel == 0 { left } else { right });
             }
             (envs, noises)
