@@ -9,7 +9,7 @@
 //! completeness test asserts every catalog verb is registered
 //! exactly once (plus the documented extras below).
 //!
-//! Catalog verbs with no facade method (`browser.start_download`,
+//! Catalog verbs with no facade method (`browser.set_privacy_settings`,
 //! `mail.delete_permanently`, `notes.purge_note`, …) are still
 //! registered, listed `available: false`, and are never
 //! grantable (not even by `*`); calling one returns
@@ -209,7 +209,7 @@ fn unavailable(app: &str, name: &str, reason: &str) -> BusError {
 fn is_unavailable(app: &str, name: &str) -> bool {
     matches!(
         (app, name),
-        ("browser", "start_download" | "set_privacy_settings")
+        ("browser", "set_privacy_settings")
             | (
                 "mail",
                 "send_message" | "delete_permanently" | "sync_account"
@@ -503,6 +503,7 @@ impl SemanticApp for BrowserApp {
                         ("downloads", "boolean", false),
                         ("cookies", "boolean", false),
                         ("cache", "boolean", false),
+                        ("storage", "boolean", false),
                     ],
                 ),
                 destructive("start_download", &[("url", "string", true)]),
@@ -774,6 +775,7 @@ impl SemanticApp for BrowserApp {
                     downloads: opt_bool(args, "downloads", false),
                     cookies: opt_bool(args, "cookies", false),
                     cache: opt_bool(args, "cache", false),
+                    storage: opt_bool(args, "storage", false),
                 };
                 let report = self
                     .api
@@ -791,15 +793,39 @@ impl SemanticApp for BrowserApp {
                             "cache_bytes_removed",
                             Json::Num(report.cache_bytes_removed as f64),
                         ),
+                        (
+                            "storage_entries_removed",
+                            Json::Num(report.storage_entries_removed as f64),
+                        ),
                     ]),
                     "cleared browsing data cannot be restored",
                 )
             }
-            "start_download" => Err(unavailable(
-                "browser",
-                action,
-                "no web engine or network fetch yet",
-            )),
+            "start_download" => {
+                let url = arg_str(args, "url")?.to_string();
+                let done = self
+                    .api
+                    .start_download(&url, confirmed, now, None)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(done.id as f64)),
+                        ("filename", Json::s(&done.filename)),
+                        ("source_url", Json::s(&done.source_url)),
+                        ("received_bytes", Json::Num(done.received_bytes as f64)),
+                        ("state", Json::s(done.state.label())),
+                        (
+                            "saved_path",
+                            done.saved_path.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "error",
+                            done.error.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                    "delete the saved file to undo the download",
+                )
+            }
             "set_privacy_settings" => Err(unavailable(
                 "browser",
                 action,
@@ -826,6 +852,7 @@ impl SemanticApp for BrowserApp {
                     privacy: self.api.privacy.clone(),
                     session: Some(self.api.session.clone()),
                     theme: existing.theme,
+                    language: existing.language,
                     reader_prefs: existing.reader_prefs,
                     site_zoom: existing.site_zoom,
                     skipped_lines: 0,
