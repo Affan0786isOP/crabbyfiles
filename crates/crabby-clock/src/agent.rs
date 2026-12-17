@@ -1206,6 +1206,7 @@ mod tests {
         for a in &actions {
             if a.name.starts_with("list_")
                 || [
+                    "health",
                     "next_alarm",
                     "world_clock",
                     "focus_state",
