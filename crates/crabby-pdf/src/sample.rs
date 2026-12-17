@@ -718,7 +718,9 @@ fn stream(content: &str) -> String {
 /// `/OC /name BDC ... EMC` marked content, so extraction,
 /// rendering and the Layers panel toggles can be checked
 /// against each other. Used by tests and screenshot QA
-/// (`CRABBY_PDF_SAMPLE=layers`).
+/// (`CRABBY_PDF_SAMPLE=layers`); committed byte-for-byte as
+/// `tests/fixtures/crabby-layers.pdf` for the Poppler
+/// cross-check (see that directory's README).
 pub fn layered_sample_pdf() -> Vec<u8> {
     let content = concat!(
         "0.07 0.13 0.24 rg 0 700 612 92 re f\n",
@@ -802,7 +804,9 @@ pub fn layered_sample_pdf() -> Vec<u8> {
 /// (`/Usage /User << /Type /Ind /Name [(Ada Lovelace)
 /// (Grace Hopper)] >>`, `/Category [/User]`). Used by
 /// tests and screenshot QA
-/// (`CRABBY_PDF_SAMPLE=context`).
+/// (`CRABBY_PDF_SAMPLE=context`); committed byte-for-byte
+/// as `tests/fixtures/crabby-layers-context.pdf` for the
+/// Poppler cross-check (see that directory's README).
 pub fn context_sample_pdf() -> Vec<u8> {
     let content = concat!(
         "0.07 0.13 0.24 rg 0 700 612 92 re f\n",
