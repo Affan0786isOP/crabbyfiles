@@ -87,8 +87,8 @@ pub use interop::{
 };
 
 pub use agent::{
-    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    FolderView, MessageSummary, MessageView,
+    AccountView, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
+    AuditEntry as AgentAuditEntry, FolderView, MessageSummary, MessageView,
 };
 
 use std::collections::HashMap;
