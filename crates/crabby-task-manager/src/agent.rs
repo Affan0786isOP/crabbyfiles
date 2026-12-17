@@ -23,19 +23,25 @@
 //!   unless the latest snapshot has that pid with exactly that
 //!   name (case-sensitive), so a reused pid or a name-only
 //!   guess cannot kill the wrong process. PID 0/1, kernel
-//!   threads (ppid 0) and the task manager itself are refused
-//!   before the OS is asked. `suspend_process` (SIGSTOP on
-//!   Unix, `NtSuspendProcess` on Windows) shares the same
-//!   grant, confirmation and exact pid+name check; resuming
-//!   (SIGCONT / `NtResumeProcess`) is its undo, not a separate
-//!   verb. `set_priority` (nice value, via `renice` on Unix and
-//!   mapped to a priority class via `SetPriorityClass` on
-//!   Windows) shares the same
-//!   grant, confirmation and exact pid+name check; the previous
-//!   nice value is captured where readable so the host can undo
-//!   (restoring a lower nice value may need privilege the OS
-//!   will refuse honestly). There is no kill-by-name or
-//!   kill-all verb.
+//!   threads (ppid 0), the task manager itself and its
+//!   ancestors in the snapshot are refused before the OS is
+//!   asked. The reversible verbs have their own default-off
+//!   grants so a host need not grant killing to allow them:
+//!   `suspend_process`/`resume_process` (SIGSTOP/SIGCONT on
+//!   Unix, `NtSuspendProcess`/`NtResumeProcess` on Windows)
+//!   need `can_suspend`, and `set_priority` (nice value, via
+//!   `renice` on Unix and mapped to a priority class via
+//!   `SetPriorityClass` on Windows) and `step_priority`
+//!   (raise/lower one GUI Priority +/- step) need
+//!   `can_priority`. `can_kill` implies both lesser grants
+//!   (killing is strictly more destructive, and existing
+//!   hosts that granted only `can_kill` keep working); the
+//!   converse never holds. All of them share kill's
+//!   confirmation-on-every-call and exact pid+name check, and
+//!   every attempt is audited. The previous nice value is
+//!   captured where readable so the host can undo (restoring
+//!   a lower nice value may need privilege the OS will refuse
+//!   honestly). There is no kill-by-name or kill-all verb.
 //! - Audit details carry pid, process name and signal. Command
 //!   lines are never written to the audit.
 //! - `list_startup_apps` is read-only under `can_read`; an
@@ -60,7 +66,7 @@
 
 use crate::startup::{scan_startup, StartupScan};
 use crate::{
-    filter_rows, kill_guard, sample_system, sort_rows, KillSignal, ProcRow, SortKey,
+    ancestors_of, filter_rows, kill_guard, sample_system, sort_rows, KillSignal, ProcRow, SortKey,
     SystemSnapshot, Tracker,
 };
 
@@ -79,7 +85,14 @@ pub struct AgentPermissions {
     pub can_control: bool,
     /// `kill_process`. Separate from `can_control`; always
     /// requires explicit confirmation and exact pid+name.
+    /// Implies `can_suspend` and `can_priority`.
     pub can_kill: bool,
+    /// `suspend_process`/`resume_process` without granting
+    /// killing. Always explicit confirmation + exact pid+name.
+    pub can_suspend: bool,
+    /// `set_priority`/`step_priority` without granting
+    /// killing. Always explicit confirmation + exact pid+name.
+    pub can_priority: bool,
     pub require_confirmation: bool,
 }
 
@@ -90,6 +103,8 @@ impl Default for AgentPermissions {
             can_read_cmdline: false,
             can_control: false,
             can_kill: false,
+            can_suspend: false,
+            can_priority: false,
             require_confirmation: true,
         }
     }
@@ -182,6 +197,24 @@ type Killer = Box<dyn FnMut(u32, KillSignal) -> Result<String, String> + Send>;
 /// representative nice of the previous priority class.
 type Renicer = Box<dyn FnMut(u32, i32) -> Result<(Option<i32>, String), String> + Send>;
 
+/// Priority-step backend: returns `(previous_nice, new_nice,
+/// message)`. Either nice is `None` when unreadable (see
+/// [`Renicer`]); the step itself may still have landed, so an
+/// unknown new nice is reported as unknown, never guessed.
+type Stepper =
+    Box<dyn FnMut(u32, bool) -> Result<(Option<i32>, Option<i32>, String), String> + Send>;
+
+/// Result of one `step_priority` call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriorityStep {
+    pub pid: u32,
+    /// True = priority raised (nice lowered / class stepped up).
+    pub raise: bool,
+    pub previous_nice: Option<i32>,
+    pub new_nice: Option<i32>,
+    pub message: String,
+}
+
 /// Result of one `set_priority` call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PriorityChange {
@@ -201,6 +234,7 @@ pub struct AgentApi {
     resample_before_kill: bool,
     killer: Killer,
     renicer: Renicer,
+    stepper: Stepper,
     /// Injected startup scan (tests/hosts); `None` scans live.
     startup_scan: Option<StartupScan>,
     audit: Vec<AuditEntry>,
@@ -223,6 +257,11 @@ impl AgentApi {
             renicer: Box::new(|pid, nice| {
                 let previous = crate::process_nice(pid);
                 crate::set_priority(pid, nice).map(|msg| (previous, msg))
+            }),
+            stepper: Box::new(|pid, raise| {
+                let previous = crate::process_nice(pid);
+                crate::step_process_priority(pid, raise)
+                    .map(|msg| (previous, crate::process_nice(pid), msg))
             }),
             startup_scan: None,
             audit: Vec::new(),
@@ -251,6 +290,22 @@ impl AgentApi {
     pub fn with_renicer(mut self, renicer: Renicer) -> Self {
         self.renicer = renicer;
         self
+    }
+
+    /// Override the priority-step backend (tests, host policy).
+    /// The permission, confirmation and pid+name gates still run
+    /// before it is called.
+    pub fn with_stepper(mut self, stepper: Stepper) -> Self {
+        self.stepper = stepper;
+        self
+    }
+
+    fn can_suspend(&self) -> bool {
+        self.permissions.can_suspend || self.permissions.can_kill
+    }
+
+    fn can_priority(&self) -> bool {
+        self.permissions.can_priority || self.permissions.can_kill
     }
 
     /// Inject the startup scan `list_startup_apps` reports
@@ -542,6 +597,16 @@ impl AgentApi {
         } else {
             "permission denied: killing needs its own grant".to_string()
         };
+        let suspend_reason = if self.can_suspend() {
+            "allowed with explicit confirmation and exact pid+name on every call".to_string()
+        } else {
+            "permission denied: suspend/resume needs its own grant".to_string()
+        };
+        let priority_reason = if self.can_priority() {
+            "allowed with explicit confirmation and exact pid+name on every call".to_string()
+        } else {
+            "permission denied: priority changes need their own grant".to_string()
+        };
         let info = |name, description, allowed, requires_confirmation, reason: String| ActionInfo {
             name,
             description,
@@ -616,16 +681,30 @@ impl AgentApi {
             info(
                 "suspend_process",
                 "Suspend one process by exact pid+name (SIGSTOP/NtSuspendProcess; undo resumes it)",
-                p.can_kill,
+                self.can_suspend(),
                 true,
-                kill_reason.clone(),
+                suspend_reason.clone(),
+            ),
+            info(
+                "resume_process",
+                "Resume one suspended process by exact pid+name (SIGCONT/NtResumeProcess; undo suspends it)",
+                self.can_suspend(),
+                true,
+                suspend_reason,
             ),
             info(
                 "set_priority",
                 "Set one process's nice value by exact pid+name (Windows: mapped to a priority class; undo restores the previous nice where readable)",
-                p.can_kill,
+                self.can_priority(),
                 true,
-                kill_reason,
+                priority_reason.clone(),
+            ),
+            info(
+                "step_priority",
+                "Raise or lower one process's priority by one step by exact pid+name (nice -/+ 5 on Unix, one priority class on Windows; undo steps back)",
+                self.can_priority(),
+                true,
+                priority_reason,
             ),
             info(
                 "start_process",
@@ -682,8 +761,8 @@ impl AgentApi {
     /// End one process. Needs `can_kill`, explicit confirmation
     /// on every call, and an exact `(pid, expected_name)` match
     /// in the latest snapshot (re-sampled first on a live
-    /// facade). PID 0/1, kernel threads and this process are
-    /// refused before the OS is asked.
+    /// facade). PID 0/1, kernel threads, this process and its
+    /// ancestors are refused before the OS is asked.
     pub fn kill_process(
         &mut self,
         pid: u32,
@@ -693,6 +772,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<String, String> {
         if matches!(signal, KillSignal::Stop | KillSignal::Cont) {
+            self.log(
+                now,
+                "kill_process",
+                format!("refused kill_process of pid {pid}: suspend/resume signal"),
+                false,
+                "no state changed",
+            );
             return Err(
                 "kill_process takes SIGTERM/SIGKILL; use suspend_process to suspend".into(),
             );
@@ -700,12 +786,11 @@ impl AgentApi {
         self.signal_process("kill_process", pid, expected_name, signal, confirmed, now)
     }
 
-    /// Suspend one process (SIGSTOP / NtSuspendProcess). Same gate as
-    /// [`Self::kill_process`]: `can_kill`, explicit confirmation
-    /// on every call, exact `(pid, expected_name)` in the latest
-    /// snapshot. Undoable by resuming (SIGCONT / NtResumeProcess) via
-    /// [`Self::resume_process`], which the bus wires as this
-    /// verb's undo token; there is no standalone resume verb.
+    /// Suspend one process (SIGSTOP / NtSuspendProcess). Needs
+    /// `can_suspend` (or `can_kill`, which implies it), explicit
+    /// confirmation on every call, and an exact
+    /// `(pid, expected_name)` in the latest snapshot. Undoable
+    /// by [`Self::resume_process`].
     pub fn suspend_process(
         &mut self,
         pid: u32,
@@ -724,9 +809,8 @@ impl AgentApi {
     }
 
     /// Resume a suspended process (SIGCONT / NtResumeProcess).
-    /// Not a catalog verb:
-    /// it exists so the bus can undo `suspend_process` with the
-    /// same exact pid+name check. Still gated and audited.
+    /// Same gate as [`Self::suspend_process`]; also serves as
+    /// its undo, with the same exact pid+name check.
     pub fn resume_process(
         &mut self,
         pid: u32,
@@ -753,15 +837,26 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        if !self.permissions.can_kill {
+        let (granted, denied) = if action == "kill_process" {
+            (
+                self.permissions.can_kill,
+                "permission denied: agent may not kill processes",
+            )
+        } else {
+            (
+                self.can_suspend(),
+                "permission denied: agent may not suspend or resume processes",
+            )
+        };
+        if !granted {
             self.log(
                 now,
                 action,
-                format!("refused {action} of pid {pid}: no kill permission"),
+                format!("refused {action} of pid {pid}: no permission grant"),
                 false,
                 "no state changed",
             );
-            return Err("permission denied: agent may not signal processes".into());
+            return Err(denied.into());
         }
         if !confirmed {
             self.log(
@@ -773,6 +868,53 @@ impl AgentApi {
             );
             return Err("confirmation required for this action".into());
         }
+        self.guard_target(action, pid, expected_name, now)?;
+        match (self.killer)(pid, signal) {
+            Ok(msg) => {
+                self.log(
+                    now,
+                    action,
+                    format!(
+                        "sent {} to pid {pid} {expected_name:?}",
+                        signal.platform_label()
+                    ),
+                    true,
+                    match signal {
+                        KillSignal::Stop => "resume the process to undo",
+                        KillSignal::Cont => "suspend the process to undo",
+                        _ => "a killed process cannot be unkilled; restart it to undo",
+                    },
+                );
+                Ok(msg)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    action,
+                    format!("{action} of pid {pid} {expected_name:?} failed"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Shared exact-target guard for every signal/priority
+    /// verb, run after the permission and confirmation gates:
+    /// re-sample on a live facade, then refuse PID 0/1 and
+    /// self ([`kill_guard`]), a pid absent from the latest
+    /// snapshot, an exact-name mismatch, kernel threads
+    /// (ppid 0) and ancestors of this process. Every refusal
+    /// is audited under `action`; success is audited by the
+    /// caller once the backend reports.
+    fn guard_target(
+        &mut self,
+        action: &str,
+        pid: u32,
+        expected_name: &str,
+        now: i64,
+    ) -> Result<(), String> {
         if self.resample_before_kill {
             self.snapshot = sample_system();
             self.rows = self.tracker.update(&self.snapshot, 1.0);
@@ -808,43 +950,60 @@ impl AgentApi {
             return Err(refuse(
                 self,
                 format!("refused {action} of pid {pid} {expected_name:?}: kernel thread"),
-                format!("refusing to signal pid {pid} (kernel thread)"),
+                format!("refusing to act on pid {pid} (kernel thread)"),
             ));
         }
-        match (self.killer)(pid, signal) {
-            Ok(msg) => {
-                self.log(
-                    now,
-                    action,
-                    format!(
-                        "sent {} to pid {pid} {expected_name:?}",
-                        signal.platform_label()
-                    ),
-                    true,
-                    match signal {
-                        KillSignal::Stop => "resume the process to undo",
-                        KillSignal::Cont => "suspend the process to undo",
-                        _ => "a killed process cannot be unkilled; restart it to undo",
-                    },
-                );
-                Ok(msg)
-            }
-            Err(e) => Err(refuse(
+        if ancestors_of(&self.rows, self.self_pid).contains(&pid) {
+            return Err(refuse(
                 self,
-                format!("{action} of pid {pid} {expected_name:?} failed"),
-                e,
-            )),
+                format!("refused {action} of pid {pid} {expected_name:?}: ancestor of self"),
+                format!("refusing to act on pid {pid} (ancestor of Crabby Task Manager)"),
+            ));
         }
+        Ok(())
     }
 
-    /// Set one process's nice value (-20..=19). Same gate as
-    /// [`Self::kill_process`]: `can_kill`, explicit confirmation
-    /// on every call, exact `(pid, expected_name)` in the latest
-    /// snapshot (re-sampled first on a live facade). PID 0/1,
-    /// kernel threads and this process are refused. The
-    /// previous nice value is returned when readable so the
-    /// host can offer undo; restoring a lower nice value may
-    /// be refused by the OS without privilege.
+    /// Permission + confirmation gate shared by the priority
+    /// verbs. Audits and returns the refusal, like kill's.
+    fn priority_gate(
+        &mut self,
+        action: &str,
+        pid: u32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        if !self.can_priority() {
+            self.log(
+                now,
+                action,
+                format!("refused {action} of pid {pid}: no priority permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not change process priority".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                action,
+                format!("refused {action} of pid {pid}: confirmation required"),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        Ok(())
+    }
+
+    /// Set one process's nice value (-20..=19). Needs
+    /// `can_priority` (or `can_kill`, which implies it),
+    /// explicit confirmation on every call, and an exact
+    /// `(pid, expected_name)` in the latest snapshot
+    /// (re-sampled first on a live facade). PID 0/1, kernel
+    /// threads, this process and its ancestors are refused.
+    /// The previous nice value is returned when readable so
+    /// the host can offer undo; restoring a lower nice value
+    /// may be refused by the OS without privilege.
     pub fn set_priority(
         &mut self,
         pid: u32,
@@ -853,63 +1012,18 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<PriorityChange, String> {
-        let refuse = |api: &mut Self, detail: String, err: String| {
-            api.log(now, "set_priority", detail, false, "no state changed");
-            err
-        };
-        if !self.permissions.can_kill {
-            return Err(refuse(
-                self,
-                format!("refused set_priority of pid {pid}: no kill permission"),
-                "permission denied: agent may not signal or renice processes".into(),
-            ));
-        }
-        if !confirmed {
-            return Err(refuse(
-                self,
-                format!("refused set_priority of pid {pid}: confirmation required"),
-                "confirmation required for this action".into(),
-            ));
-        }
+        self.priority_gate("set_priority", pid, confirmed, now)?;
         if !(-20..=19).contains(&nice) {
-            return Err(refuse(
-                self,
+            self.log(
+                now,
+                "set_priority",
                 format!("refused set_priority of pid {pid}: nice {nice} out of range"),
-                format!("nice value {nice} out of range -20..=19"),
-            ));
+                false,
+                "no state changed",
+            );
+            return Err(format!("nice value {nice} out of range -20..=19"));
         }
-        if self.resample_before_kill {
-            self.snapshot = sample_system();
-            self.rows = self.tracker.update(&self.snapshot, 1.0);
-        }
-        if let Err(e) = kill_guard(pid, self.self_pid) {
-            return Err(refuse(
-                self,
-                format!("refused set_priority of pid {pid}: {e}"),
-                e,
-            ));
-        }
-        let Some(row) = self.rows.iter().find(|r| r.proc.pid == pid) else {
-            return Err(refuse(
-                self,
-                format!("refused set_priority of pid {pid}: not in latest snapshot"),
-                format!("no process with pid {pid} in the latest snapshot; refresh and retry"),
-            ));
-        };
-        if row.proc.name != expected_name {
-            return Err(refuse(
-                self,
-                format!("refused set_priority of pid {pid}: name mismatch"),
-                format!("pid {pid} does not have the expected name; refresh and retry"),
-            ));
-        }
-        if row.proc.ppid == 0 {
-            return Err(refuse(
-                self,
-                format!("refused set_priority of pid {pid} {expected_name:?}: kernel thread"),
-                format!("refusing to renice pid {pid} (kernel thread)"),
-            ));
-        }
+        self.guard_target("set_priority", pid, expected_name, now)?;
         match (self.renicer)(pid, nice) {
             Ok((previous_nice, message)) => {
                 let undo_note = match previous_nice {
@@ -937,11 +1051,76 @@ impl AgentApi {
                     message,
                 })
             }
-            Err(e) => Err(refuse(
-                self,
-                format!("set_priority of pid {pid} {expected_name:?} failed"),
-                e,
-            )),
+            Err(e) => {
+                self.log(
+                    now,
+                    "set_priority",
+                    format!("set_priority of pid {pid} {expected_name:?} failed"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Raise (`raise = true`) or lower one process's priority
+    /// by one GUI Priority +/- step (nice -/+ 5 on Unix, one
+    /// priority class on Windows, never into Realtime). Same
+    /// gate as [`Self::set_priority`]. The backend re-reads
+    /// the current priority, so a stale preview cannot apply
+    /// a stale target; already-at-the-limit and unreadable
+    /// priority are honest backend refusals, audited like
+    /// every other attempt. Previous/new nice are returned
+    /// where readable so the host can step back to undo.
+    pub fn step_priority(
+        &mut self,
+        pid: u32,
+        expected_name: &str,
+        raise: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<PriorityStep, String> {
+        self.priority_gate("step_priority", pid, confirmed, now)?;
+        self.guard_target("step_priority", pid, expected_name, now)?;
+        let direction = if raise { "raise" } else { "lower" };
+        match (self.stepper)(pid, raise) {
+            Ok((previous_nice, new_nice, message)) => {
+                let fmt_nice =
+                    |n: Option<i32>| n.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into());
+                self.log(
+                    now,
+                    "step_priority",
+                    format!(
+                        "stepped pid {pid} {expected_name:?} priority {direction} (nice {} -> {})",
+                        fmt_nice(previous_nice),
+                        fmt_nice(new_nice)
+                    ),
+                    true,
+                    if raise {
+                        "step priority down to undo"
+                    } else {
+                        "step priority up to undo (may need privilege)"
+                    },
+                );
+                Ok(PriorityStep {
+                    pid,
+                    raise,
+                    previous_nice,
+                    new_nice,
+                    message,
+                })
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "step_priority",
+                    format!("step_priority ({direction}) of pid {pid} {expected_name:?} failed"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
         }
     }
 
@@ -1216,6 +1395,266 @@ mod tests {
         };
         assert!(find(&api).allowed && find(&api).requires_confirmation);
         assert!(!find(&ro).allowed);
+    }
+
+    #[test]
+    fn separate_suspend_and_priority_grants_do_not_grant_kill() {
+        use std::sync::Mutex;
+        let now = 1_700_000_100;
+        // can_suspend alone: suspend/resume work, kill and
+        // priority verbs refuse, catalog says exactly that.
+        let signals: std::sync::Arc<Mutex<Vec<(u32, KillSignal)>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&signals);
+        let perms = AgentPermissions {
+            can_suspend: true,
+            require_confirmation: false, // still confirms per call
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms)
+            .with_self_pid(7777)
+            .with_killer(Box::new(move |pid, signal| {
+                recorded.lock().unwrap().push((pid, signal));
+                Ok(format!("sent {} to {pid}", signal.label()))
+            }));
+        api.suspend_process(4242, "crabbyfiles", true, now).unwrap();
+        api.resume_process(4242, "crabbyfiles", true, now).unwrap();
+        assert!(api
+            .kill_process(4242, "crabbyfiles", KillSignal::Term, true, now)
+            .is_err());
+        assert!(api.set_priority(4242, "crabbyfiles", 5, true, now).is_err());
+        assert!(api
+            .step_priority(4242, "crabbyfiles", true, true, now)
+            .is_err());
+        assert_eq!(
+            *signals.lock().unwrap(),
+            vec![(4242, KillSignal::Stop), (4242, KillSignal::Cont)]
+        );
+        let find = |api: &AgentApi, name: &str| {
+            api.actions().into_iter().find(|a| a.name == name).unwrap()
+        };
+        assert!(find(&api, "suspend_process").allowed);
+        assert!(find(&api, "resume_process").allowed);
+        assert!(find(&api, "resume_process").requires_confirmation);
+        assert!(!find(&api, "kill_process").allowed);
+        assert!(!find(&api, "set_priority").allowed);
+        assert!(!find(&api, "step_priority").allowed);
+        assert!(find(&api, "step_priority").requires_confirmation);
+        // Every attempt above audited: 2 ok, 3 refused.
+        assert_eq!(api.audit().len(), 5);
+        assert_eq!(api.audit().iter().filter(|e| e.ok).count(), 2);
+
+        // can_priority alone: set/step work, suspend/kill refuse.
+        let perms = AgentPermissions {
+            can_priority: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms)
+            .with_self_pid(7777)
+            .with_renicer(Box::new(|pid, nice| {
+                Ok((Some(0), format!("reniced {pid} to {nice}")))
+            }))
+            .with_stepper(Box::new(|pid, raise| {
+                Ok((
+                    Some(0),
+                    Some(if raise { -5 } else { 5 }),
+                    format!("stepped {pid}"),
+                ))
+            }));
+        api.set_priority(4242, "crabbyfiles", 5, true, now).unwrap();
+        let step = api
+            .step_priority(4242, "crabbyfiles", false, true, now)
+            .unwrap();
+        assert_eq!((step.previous_nice, step.new_nice), (Some(0), Some(5)));
+        assert!(api.suspend_process(4242, "crabbyfiles", true, now).is_err());
+        assert!(api.resume_process(4242, "crabbyfiles", true, now).is_err());
+        assert!(api
+            .kill_process(4242, "crabbyfiles", KillSignal::Kill, true, now)
+            .is_err());
+        assert!(find(&api, "set_priority").allowed && find(&api, "step_priority").allowed);
+        assert!(!find(&api, "suspend_process").allowed);
+        assert!(!find(&api, "resume_process").allowed);
+        assert_eq!(api.audit().len(), 5);
+
+        // can_kill implies both lesser grants (existing hosts).
+        let perms = AgentPermissions {
+            can_kill: true,
+            ..Default::default()
+        };
+        let api = AgentApi::new(snapshot(), perms);
+        for name in [
+            "kill_process",
+            "suspend_process",
+            "resume_process",
+            "set_priority",
+            "step_priority",
+        ] {
+            let a = find(&api, name);
+            assert!(a.allowed && a.requires_confirmation, "{name}");
+        }
+        // Default grant: none of them.
+        let api = AgentApi::new(snapshot(), AgentPermissions::default());
+        for name in [
+            "suspend_process",
+            "resume_process",
+            "set_priority",
+            "step_priority",
+        ] {
+            assert!(!find(&api, name).allowed, "{name}");
+        }
+    }
+
+    #[test]
+    fn step_priority_mirrors_kill_gate_and_audits_every_attempt() {
+        use std::sync::Mutex;
+        let calls: std::sync::Arc<Mutex<Vec<(u32, bool)>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&calls);
+        let perms = AgentPermissions {
+            can_priority: true,
+            require_confirmation: false, // step must still confirm
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms)
+            .with_self_pid(7777)
+            .with_stepper(Box::new(move |pid, raise| {
+                recorded.lock().unwrap().push((pid, raise));
+                if pid == 4243 {
+                    Err("already at the limit".into())
+                } else {
+                    Ok((Some(5), Some(0), format!("stepped {pid}")))
+                }
+            }));
+        let now = 1_700_000_100;
+        // No confirmation, wrong/case-mismatched name, unknown
+        // pid, pid 0/1, kernel thread, self: refused, backend
+        // never runs, each attempt audited.
+        assert!(api
+            .step_priority(4242, "crabbyfiles", true, false, now)
+            .is_err());
+        assert!(api.step_priority(4242, "bash", true, true, now).is_err());
+        assert!(api
+            .step_priority(4242, "CrabbyFiles", false, true, now)
+            .is_err());
+        assert!(api.step_priority(5555, "ghost", true, true, now).is_err());
+        assert!(api.step_priority(0, "swapper", true, true, now).is_err());
+        assert!(api.step_priority(1, "init", false, true, now).is_err());
+        assert!(api.step_priority(99, "kthreadd", true, true, now).is_err());
+        assert!(api
+            .step_priority(7777, "crabby-task-manager", true, true, now)
+            .is_err());
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(api.audit().len(), 8);
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.ok && e.action == "step_priority"));
+        // Backend refusal (at limit) is audited, not faked.
+        assert!(api.step_priority(4243, "bash", false, true, now).is_err());
+        // Exact pid+name with confirmation goes through, both ways.
+        let up = api
+            .step_priority(4242, "crabbyfiles", true, true, now)
+            .unwrap();
+        assert!(up.raise);
+        assert_eq!((up.previous_nice, up.new_nice), (Some(5), Some(0)));
+        api.step_priority(4242, "crabbyfiles", false, true, now)
+            .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(4243, false), (4242, true), (4242, false)]
+        );
+        assert_eq!(api.audit().len(), 11);
+        assert_eq!(api.audit().iter().filter(|e| e.ok).count(), 2);
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secret-token")));
+    }
+
+    #[test]
+    fn signal_and_priority_verbs_refuse_ancestors_of_self() {
+        use std::sync::atomic::AtomicBool;
+        static RAN: AtomicBool = AtomicBool::new(false);
+        // 5000 -> 5001 (self) -> 5002; 4242 is unrelated.
+        let snap = SystemSnapshot {
+            procs: vec![
+                proc(1, 0, "init", "/sbin/init"),
+                proc(5000, 1, "shell", "shell"),
+                proc(5001, 5000, "crabby-task-manager", "crabby-task-manager"),
+                proc(5002, 5001, "child", "child"),
+                proc(4242, 1, "crabbyfiles", "crabbyfiles"),
+            ],
+            ..Default::default()
+        };
+        let perms = AgentPermissions {
+            can_kill: true,
+            can_suspend: true,
+            can_priority: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snap, perms)
+            .with_self_pid(5001)
+            .with_killer(Box::new(|pid, _| {
+                RAN.store(true, Ordering::SeqCst);
+                Ok(format!("sent to {pid}"))
+            }))
+            .with_renicer(Box::new(|pid, nice| {
+                RAN.store(true, Ordering::SeqCst);
+                Ok((Some(0), format!("reniced {pid} to {nice}")))
+            }))
+            .with_stepper(Box::new(|pid, _raise| {
+                RAN.store(true, Ordering::SeqCst);
+                Ok((Some(0), Some(5), format!("stepped {pid}")))
+            }));
+        let now = 1_700_000_100;
+        // Ancestor (5000) and grand-ancestor via init chain is
+        // pid 1 (already refused); self refused too. All verbs.
+        assert!(api
+            .kill_process(5000, "shell", KillSignal::Term, true, now)
+            .is_err());
+        assert!(api.suspend_process(5000, "shell", true, now).is_err());
+        assert!(api.resume_process(5000, "shell", true, now).is_err());
+        assert!(api.set_priority(5000, "shell", 5, true, now).is_err());
+        assert!(api.step_priority(5000, "shell", false, true, now).is_err());
+        assert!(api
+            .suspend_process(5001, "crabby-task-manager", true, now)
+            .is_err());
+        assert!(!RAN.load(Ordering::SeqCst), "no backend may run");
+        assert_eq!(api.audit().len(), 6);
+        assert!(api.audit().iter().all(|e| !e.ok));
+        assert!(
+            api.audit()
+                .iter()
+                .filter(|e| e.detail.contains("ancestor"))
+                .count()
+                >= 5
+        );
+        // A descendant and an unrelated process are not ancestors.
+        api.suspend_process(5002, "child", true, now).unwrap();
+        api.step_priority(4242, "crabbyfiles", false, true, now)
+            .unwrap();
+        assert!(RAN.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn kill_with_suspend_signal_is_refused_and_audited() {
+        let perms = AgentPermissions {
+            can_kill: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms).with_self_pid(7777);
+        let now = 1_700_000_100;
+        assert!(api
+            .kill_process(4242, "crabbyfiles", KillSignal::Stop, true, now)
+            .is_err());
+        assert!(api
+            .kill_process(4242, "crabbyfiles", KillSignal::Cont, true, now)
+            .is_err());
+        assert_eq!(api.audit().len(), 2);
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.ok && e.action == "kill_process"));
     }
 
     #[test]

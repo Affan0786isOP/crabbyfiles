@@ -25,10 +25,27 @@
 //! (managed by macOS, no plist) are not shown, and binary
 //! plists are counted as skipped, never guessed at.
 //!
-//! Honest limits: Windows (Run keys / Startup folder) has no
-//! backend yet, so the scan reports `supported: false` with a
-//! reason instead of an empty list that looks like "nothing
-//! starts". No startup-impact
+//! On Windows this reads the per-user and common (all-users)
+//! Startup folders: files directly in a folder run at login,
+//! and files under a `Disabled` subfolder are listed as
+//! disabled. That subfolder is this tab's own convention, not
+//! a Windows mechanism — Windows does not launch files from
+//! Startup subfolders, so moving a user file there stops it
+//! starting while keeping it recoverable, but other tools
+//! will not see a "disabled" state for it. Only user-folder
+//! entries can be toggled (by that move, never overwriting);
+//! common-folder entries are read-only because changing them
+//! affects every user and needs administrator rights.
+//!
+//! Honest limits: the Windows registry Run keys and the
+//! `StartupApproved` state Task Manager itself writes are not
+//! read, so an app Windows starts (or suppresses) that way is
+//! not shown (or may show enabled here while Windows has it
+//! suppressed). `.lnk` shortcut targets are not resolved — the
+//! shortcut file itself is what is listed, never a guessed
+//! target. This backend has never run on real Windows; it is
+//! pure path/file logic tested on Linux with temp directories.
+//! No startup-impact
 //! figure is shown: impact would need measured boot timings we
 //! do not collect, and an invented Low/Medium/High would be a
 //! guess dressed as data. `OnlyShowIn`/`NotShowIn` are reported
@@ -46,6 +63,8 @@ pub enum StartupSource {
     User,
     /// A system autostart directory (`/etc/xdg/autostart` …).
     System,
+    /// The Windows common (all-users) Startup folder.
+    Common,
 }
 
 impl StartupSource {
@@ -53,6 +72,7 @@ impl StartupSource {
         match self {
             Self::User => "User",
             Self::System => "System",
+            Self::Common => "Common",
         }
     }
 }
@@ -61,8 +81,10 @@ impl StartupSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartupStatus {
     Enabled,
-    /// `Hidden=true` (the autostart spec's off switch) or the
-    /// GNOME extension `X-GNOME-Autostart-enabled=false`.
+    /// `Hidden=true` (the autostart spec's off switch), the
+    /// GNOME extension `X-GNOME-Autostart-enabled=false`, a
+    /// LaunchAgent `Disabled=true`, or a Windows Startup file
+    /// parked in the `Disabled` subfolder.
     Disabled,
 }
 
@@ -86,6 +108,8 @@ pub enum StartupKind {
     XdgDesktop,
     /// macOS launchd LaunchAgent `.plist`.
     LaunchAgent,
+    /// Windows Startup-folder file (shortcut, executable, …).
+    WindowsStartupFolder,
 }
 
 impl StartupKind {
@@ -93,6 +117,7 @@ impl StartupKind {
         match self {
             Self::XdgDesktop => "XDG autostart",
             Self::LaunchAgent => "LaunchAgent",
+            Self::WindowsStartupFolder => "Windows Startup folder",
         }
     }
 }
@@ -127,12 +152,14 @@ impl StartupEntry {
     /// One-line restriction note, when the entry only applies to
     /// (or never to) named desktops.
     /// Whether Enable/Disable can act on this entry: XDG entries
-    /// always (via the user override), LaunchAgents only when
-    /// the plist is the user's own.
+    /// always (via the user override); LaunchAgents and Windows
+    /// Startup files only when they are the user's own.
     pub fn can_toggle(&self) -> bool {
         match self.kind {
             StartupKind::XdgDesktop => true,
-            StartupKind::LaunchAgent => self.source == StartupSource::User,
+            StartupKind::LaunchAgent | StartupKind::WindowsStartupFolder => {
+                self.source == StartupSource::User
+            }
         }
     }
 
@@ -155,8 +182,9 @@ pub struct StartupScan {
     /// Directory enable/disable writes overrides into.
     pub user_dir: PathBuf,
     pub system_dirs: Vec<PathBuf>,
-    /// False when the platform has no backend (Windows):
-    /// entries empty, `note` says why. When supported, `note`
+    /// False when the platform has no backend (or its folders
+    /// cannot be located): entries empty, `note` says why.
+    /// When supported, `note`
     /// may still carry a caveat (e.g. skipped binary plists).
     pub supported: bool,
     pub note: Option<String>,
@@ -202,6 +230,10 @@ impl StartupScan {
             ),
             StartupKind::LaunchAgent => format!(
                 "No LaunchAgents found in {}. Apps that start at login put a .plist there.                  LaunchDaemons and Login Items are not shown.",
+                dirs.join(" or ")
+            ),
+            StartupKind::WindowsStartupFolder => format!(
+                "No Startup folder entries found in {}. Apps that start at login put a shortcut or program there. Registry Run keys are not shown.",
                 dirs.join(" or ")
             ),
         }
@@ -489,9 +521,9 @@ pub fn scan_startup_in(user_dir: &Path, system_dirs: &[PathBuf]) -> StartupScan 
 }
 
 /// Scan this machine's startup entries. Linux reads XDG
-/// autostart, macOS reads LaunchAgents; elsewhere there is no
-/// backend yet (Windows Run keys / Startup folder) and the scan
-/// says so instead of pretending nothing starts.
+/// autostart, macOS reads LaunchAgents, Windows reads the
+/// Startup folders; elsewhere there is no backend yet and the
+/// scan says so instead of pretending nothing starts.
 pub fn scan_startup() -> StartupScan {
     #[cfg(target_os = "linux")]
     {
@@ -512,15 +544,32 @@ pub fn scan_startup() -> StartupScan {
             },
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let (user_dir, common_dir) = windows_startup_dirs_from_env(|k| std::env::var(k).ok());
+        if user_dir.as_os_str().is_empty() && common_dir.as_os_str().is_empty() {
+            StartupScan {
+                kind: StartupKind::WindowsStartupFolder,
+                supported: false,
+                note: Some(
+                    "APPDATA and ProgramData are not set, so the Windows \
+                     Startup folders cannot be located."
+                        .into(),
+                ),
+                ..Default::default()
+            }
+        } else {
+            scan_windows_startup_dirs(&user_dir, &common_dir)
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         StartupScan {
             supported: false,
             note: Some(
                 "Startup apps are not available on this platform yet \
-                 (Linux XDG autostart and macOS LaunchAgents are \
-                 supported; Windows Run keys and the Startup \
-                 folder are not)."
+                 (Linux XDG autostart, macOS LaunchAgents and the \
+                 Windows Startup folders are supported)."
                     .into(),
             ),
             ..Default::default()
@@ -1041,6 +1090,276 @@ pub fn scan_launch_agents_in(user_dir: &Path, system_dirs: &[PathBuf]) -> Startu
     }
 }
 
+/// Windows Startup folders from an environment lookup, so tests
+/// inject values instead of mutating the process environment.
+/// Returns `(user_dir, common_dir)`:
+/// `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`
+/// and the `%ProgramData%` equivalent. A missing/blank variable
+/// yields an empty path for that scope (the scan then simply
+/// finds nothing there); relative values are rejected the same
+/// way, since a Startup folder is never relative to wherever
+/// this process happens to run. Path segments are joined one by
+/// one so the separators are the host's — this logic is tested
+/// on Linux, where the same joins produce `/`-separated paths.
+pub fn windows_startup_dirs_from_env(get: impl Fn(&str) -> Option<String>) -> (PathBuf, PathBuf) {
+    let startup_under = |base: Option<String>| match base {
+        Some(base) if !base.trim().is_empty() && Path::new(&base).is_absolute() => {
+            PathBuf::from(base)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+        }
+        _ => PathBuf::new(),
+    };
+    (
+        startup_under(get("APPDATA")),
+        startup_under(get("ProgramData")),
+    )
+}
+
+/// Names never listed from a Windows Startup folder: Explorer's
+/// own bookkeeping (`desktop.ini`, thumbnail caches) and
+/// dotfiles, which on Windows are hidden/system-ish by
+/// convention rather than login programs someone placed there.
+/// Compared case-insensitively, as Windows file names are.
+fn is_skipped_windows_startup_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.starts_with('.')
+        || matches!(
+            lower.as_str(),
+            "desktop.ini" | "thumbs.db" | "ehthumbs.db" | "ehthumbs_vista.db"
+        )
+}
+
+fn read_windows_startup_dir(
+    dir: &Path,
+    source: StartupSource,
+    scope: &str,
+    entries: &mut Vec<StartupEntry>,
+) {
+    // Enabled files sit directly in the folder; disabled ones
+    // are parked in its `Disabled` subfolder (this tab's
+    // convention — see the module docs). Only that one
+    // subfolder is looked into; other subfolders and their
+    // contents are not startup entries.
+    for (folder, status) in [
+        (dir.to_path_buf(), StartupStatus::Enabled),
+        (dir.join("Disabled"), StartupStatus::Disabled),
+    ] {
+        let Ok(read) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for item in read.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if is_skipped_windows_startup_name(&file_name) {
+                continue;
+            }
+            let is_shortcut = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+            let name = path
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| file_name.clone());
+            entries.push(StartupEntry {
+                // Scope + state + file name: the same file name
+                // can exist enabled and disabled, and in both
+                // scopes, and every copy stays listed.
+                id: format!(
+                    "{scope}:{}:{file_name}",
+                    if status.is_enabled() {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                ),
+                name,
+                comment: if is_shortcut {
+                    "Shortcut (.lnk) — target not resolved".into()
+                } else {
+                    format!(
+                        "File in the {} Startup folder",
+                        source.label().to_ascii_lowercase()
+                    )
+                },
+                // The file itself, as written. A .lnk's binary
+                // target is never parsed or guessed at.
+                exec: path.display().to_string(),
+                icon: String::new(),
+                path,
+                source,
+                kind: StartupKind::WindowsStartupFolder,
+                status,
+                // Windows runs both scopes; neither shadows the
+                // other, so this is never an override.
+                overrides_system: false,
+                only_show_in: Vec::new(),
+                not_show_in: Vec::new(),
+            });
+        }
+    }
+}
+
+/// Scan explicit Windows Startup folders (the testable core):
+/// the per-user folder and the common (all-users) folder, each
+/// with its `Disabled` subfolder listed as disabled. Missing
+/// folders scan as empty. Sorted by name, case-insensitively,
+/// then id. The note carries the backend's limits so the UI
+/// summary states them instead of implying full coverage.
+pub fn scan_windows_startup_dirs(user_dir: &Path, common_dir: &Path) -> StartupScan {
+    let mut entries = Vec::new();
+    read_windows_startup_dir(user_dir, StartupSource::User, "user", &mut entries);
+    read_windows_startup_dir(common_dir, StartupSource::Common, "common", &mut entries);
+    entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    StartupScan {
+        entries,
+        kind: StartupKind::WindowsStartupFolder,
+        user_dir: user_dir.to_path_buf(),
+        system_dirs: if common_dir.as_os_str().is_empty() {
+            Vec::new()
+        } else {
+            vec![common_dir.to_path_buf()]
+        },
+        supported: true,
+        note: Some(
+            "Startup folders only — registry Run keys and StartupApproved \
+             are not read, and .lnk targets are not resolved"
+                .into(),
+        ),
+    }
+}
+
+fn set_windows_startup_enabled(
+    entry: &StartupEntry,
+    enabled: bool,
+    user_dir: &Path,
+) -> Result<String, String> {
+    if entry.source != StartupSource::User {
+        return Err(format!(
+            "{} is in the common (all-users) Startup folder ({}); moving it \
+             would change what starts for every user and needs administrator \
+             rights, so it stays read-only here.",
+            entry.name,
+            entry.path.display()
+        ));
+    }
+    // Path traversal guard, as for XDG ids: only a plain file
+    // name from a directory listing may be moved.
+    let Some(file_name) = entry
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+    else {
+        return Err(format!(
+            "refusing startup entry with no file name: {}",
+            entry.path.display()
+        ));
+    };
+    if file_name.contains('/')
+        || file_name.contains('\\')
+        || is_skipped_windows_startup_name(&file_name)
+        || !entry.id.starts_with("user:")
+        || !entry.id.ends_with(&format!(":{file_name}"))
+    {
+        return Err(format!("refusing suspicious startup id {:?}", entry.id));
+    }
+    if !entry.path.is_file() {
+        return Err(format!(
+            "{} no longer exists; refresh the list.",
+            entry.path.display()
+        ));
+    }
+    let parent = entry
+        .path
+        .parent()
+        .ok_or_else(|| format!("no parent directory for {}", entry.path.display()))?;
+    let in_disabled = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Disabled"));
+    // The Startup root this entry belongs to, whichever side of
+    // the Disabled subfolder it currently sits on.
+    let root = if in_disabled {
+        parent.parent().unwrap_or(parent)
+    } else {
+        parent
+    };
+    if !user_dir.as_os_str().is_empty() && root != user_dir {
+        return Err(format!(
+            "{} is not in the user Startup folder ({}); refusing to move it.",
+            entry.path.display(),
+            user_dir.display()
+        ));
+    }
+    let dest_dir = if enabled {
+        root.to_path_buf()
+    } else {
+        root.join("Disabled")
+    };
+    let dest = dest_dir.join(&file_name);
+    if dest == entry.path {
+        return Ok(format!(
+            "{} is already {}.",
+            entry.name,
+            if enabled { "enabled" } else { "disabled" }
+        ));
+    }
+    // Never overwrite: an enabled and a disabled copy of the
+    // same file name can both exist, and clobbering either
+    // would destroy a program the user placed there.
+    if dest.symlink_metadata().is_ok() {
+        return Err(format!(
+            "cannot {} {}: {} already exists, and moving would overwrite it. \
+             Remove or rename one of the two files first.",
+            if enabled { "enable" } else { "disable" },
+            entry.name,
+            dest.display()
+        ));
+    }
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("cannot create {}: {e}", dest_dir.display()))?;
+    // Re-check after creating the folder, immediately before
+    // the rename (which would otherwise replace on Unix).
+    if dest.symlink_metadata().is_ok() {
+        return Err(format!(
+            "cannot {} {}: {} already exists, and moving would overwrite it.",
+            if enabled { "enable" } else { "disable" },
+            entry.name,
+            dest.display()
+        ));
+    }
+    std::fs::rename(&entry.path, &dest).map_err(|e| {
+        format!(
+            "cannot move {} to {}: {e}",
+            entry.path.display(),
+            dest.display()
+        )
+    })?;
+    Ok(format!(
+        "{} {} — moved {} to {} (takes effect at next login; the Disabled \
+         subfolder is this tab's convention, not a Windows setting).",
+        entry.name,
+        if enabled { "enabled" } else { "disabled" },
+        entry.path.display(),
+        dest.display()
+    ))
+}
+
 /// Set the top-level `Disabled` key of a LaunchAgent plist,
 /// preserving every other byte. An existing top-level key has
 /// its `<true/>`/`<false/>` flipped (duplicate top-level keys
@@ -1197,8 +1516,10 @@ fn set_launch_agent_enabled(entry: &StartupEntry, enabled: bool) -> Result<Strin
 /// and any vendor keys survive) with `Hidden` (and the GNOME
 /// key, when present in the file) flipped. LaunchAgents flip
 /// the `Disabled` key in the user's own plist; system agents
-/// refuse honestly. Returns a human summary of exactly what
-/// was written where.
+/// refuse honestly. Windows Startup files move into or out of
+/// the user folder's `Disabled` subfolder, never overwriting;
+/// common-folder entries refuse honestly. Returns a human
+/// summary of exactly what was written or moved where.
 pub fn set_startup_enabled(
     entry: &StartupEntry,
     enabled: bool,
@@ -1213,6 +1534,9 @@ pub fn set_startup_enabled(
     }
     if entry.kind == StartupKind::LaunchAgent {
         return set_launch_agent_enabled(entry, enabled);
+    }
+    if entry.kind == StartupKind::WindowsStartupFolder {
+        return set_windows_startup_enabled(entry, enabled, user_dir);
     }
     // Path traversal guard: the id comes from a directory listing,
     // but refuse anything that is not a plain .desktop file name
@@ -1673,5 +1997,179 @@ mod tests {
         );
         assert!(launch_agent_dirs_from_env(None).is_none());
         assert!(launch_agent_dirs_from_env(Some("  ")).is_none());
+    }
+
+    #[test]
+    fn scan_windows_startup_dirs_lists_scopes_and_disabled() {
+        let base = temp_dir("win-scan");
+        let (user, common) = (base.join("user"), base.join("common"));
+        write(&user, "Sync Thing.lnk", "fake shortcut bytes");
+        write(&user, "helper.bat", "@echo off\n");
+        write(&user.join("Disabled"), "Old App.lnk", "fake shortcut bytes");
+        write(&common, "Company Agent.exe", "fake exe");
+        write(
+            &common.join("Disabled"),
+            "Retired.lnk",
+            "fake shortcut bytes",
+        );
+        // Explorer bookkeeping and dotfiles are not entries.
+        write(&user, "desktop.ini", "[.ShellClassInfo]\n");
+        write(&common, "Desktop.INI", "[.ShellClassInfo]\n");
+        write(&user, "Thumbs.db", "cache");
+        write(&user, ".hidden", "hidden");
+        // Other subfolders are not looked into.
+        write(&user.join("Stuff"), "Nested.lnk", "fake shortcut bytes");
+        let scan = scan_windows_startup_dirs(&user, &common);
+        assert!(scan.supported);
+        assert_eq!(scan.kind, StartupKind::WindowsStartupFolder);
+        assert_eq!(scan.user_dir, user);
+        assert_eq!(scan.system_dirs, vec![common.clone()]);
+        assert_eq!(scan.entries.len(), 5, "{:?}", scan.entries);
+        assert_eq!(scan.enabled_count(), 3);
+        let by_id = |id: &str| scan.entries.iter().find(|e| e.id == id).unwrap();
+        let sync = by_id("user:enabled:Sync Thing.lnk");
+        assert_eq!(sync.name, "Sync Thing");
+        assert_eq!(sync.source, StartupSource::User);
+        assert_eq!(sync.source.label(), "User");
+        assert_eq!(sync.status, StartupStatus::Enabled);
+        assert!(sync.can_toggle());
+        // The shortcut file itself is the command; no target
+        // is parsed out of the .lnk or invented.
+        assert_eq!(sync.exec, user.join("Sync Thing.lnk").display().to_string());
+        assert!(
+            sync.comment.contains("target not resolved"),
+            "{}",
+            sync.comment
+        );
+        let old = by_id("user:disabled:Old App.lnk");
+        assert_eq!(old.status, StartupStatus::Disabled);
+        assert_eq!(old.path, user.join("Disabled").join("Old App.lnk"));
+        let agent = by_id("common:enabled:Company Agent.exe");
+        assert_eq!(agent.source, StartupSource::Common);
+        assert_eq!(agent.source.label(), "Common");
+        assert!(!agent.can_toggle());
+        assert_eq!(
+            by_id("common:disabled:Retired.lnk").status,
+            StartupStatus::Disabled
+        );
+        assert!(!scan.entries.iter().any(|e| e.name.contains("desktop")));
+        assert!(scan.note.as_deref().unwrap().contains("Run keys"));
+        assert!(scan.summary_label().contains("5 startup apps · 3 enabled"));
+        // Missing folders scan as empty and explain themselves.
+        let empty = scan_windows_startup_dirs(&base.join("no-user"), &base.join("no-common"));
+        assert!(empty.entries.is_empty());
+        assert!(empty.empty_message().contains("No Startup folder entries"));
+        assert!(empty.empty_message().contains("Run keys are not shown"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_startup_dirs_come_from_appdata_and_programdata() {
+        let env = |k: &str| match k {
+            "APPDATA" => Some("/Users/u/AppData/Roaming".into()),
+            "ProgramData" => Some("/ProgramData".into()),
+            _ => None,
+        };
+        let (user, common) = windows_startup_dirs_from_env(env);
+        assert_eq!(
+            user,
+            PathBuf::from("/Users/u/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup")
+        );
+        assert_eq!(
+            common,
+            PathBuf::from("/ProgramData/Microsoft/Windows/Start Menu/Programs/Startup")
+        );
+        // Missing or relative values locate nothing for that scope.
+        let (user, common) = windows_startup_dirs_from_env(|_| None);
+        assert!(user.as_os_str().is_empty() && common.as_os_str().is_empty());
+        let env = |k: &str| match k {
+            "APPDATA" => Some("relative/Roaming".into()),
+            _ => None,
+        };
+        assert!(windows_startup_dirs_from_env(env).0.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn toggle_windows_user_entry_moves_into_and_out_of_disabled() {
+        let base = temp_dir("win-toggle");
+        let (user, common) = (base.join("user"), base.join("common"));
+        write(&user, "Sync Thing.lnk", "shortcut-bytes");
+        let scan = scan_windows_startup_dirs(&user, &common);
+        let entry = scan.entries[0].clone();
+        // Disable creates Disabled/ and moves the file there.
+        let msg = set_startup_enabled(&entry, false, &user).unwrap();
+        assert!(msg.contains("disabled"), "{msg}");
+        assert!(!user.join("Sync Thing.lnk").exists());
+        assert_eq!(
+            std::fs::read_to_string(user.join("Disabled").join("Sync Thing.lnk")).unwrap(),
+            "shortcut-bytes"
+        );
+        let scan = scan_windows_startup_dirs(&user, &common);
+        assert_eq!(scan.entries[0].status, StartupStatus::Disabled);
+        assert_eq!(scan.entries[0].id, "user:disabled:Sync Thing.lnk");
+        // Enable moves it back; round-trip is lossless.
+        let msg = set_startup_enabled(&scan.entries[0], true, &user).unwrap();
+        assert!(msg.contains("enabled"), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(user.join("Sync Thing.lnk")).unwrap(),
+            "shortcut-bytes"
+        );
+        let scan = scan_windows_startup_dirs(&user, &common);
+        assert_eq!(scan.entries[0].status, StartupStatus::Enabled);
+        // No-op when already in the requested state.
+        let msg = set_startup_enabled(&scan.entries[0], true, &user).unwrap();
+        assert!(msg.contains("already enabled"), "{msg}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn toggle_windows_refuses_overwrite_and_common_scope() {
+        let base = temp_dir("win-refuse");
+        let (user, common) = (base.join("user"), base.join("common"));
+        // Same file name on both sides: disabling must not
+        // clobber the parked copy, and vice versa.
+        write(&user, "App.lnk", "enabled-copy");
+        write(&user.join("Disabled"), "App.lnk", "disabled-copy");
+        write(&common, "Company Agent.exe", "fake exe");
+        let scan = scan_windows_startup_dirs(&user, &common);
+        assert_eq!(scan.entries.len(), 3);
+        let enabled = scan
+            .entries
+            .iter()
+            .find(|e| e.id == "user:enabled:App.lnk")
+            .unwrap()
+            .clone();
+        let err = set_startup_enabled(&enabled, false, &user).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(err.contains("overwrite"), "{err}");
+        let disabled = scan
+            .entries
+            .iter()
+            .find(|e| e.id == "user:disabled:App.lnk")
+            .unwrap()
+            .clone();
+        let err = set_startup_enabled(&disabled, true, &user).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        // Both copies untouched by the refusals.
+        assert_eq!(
+            std::fs::read_to_string(user.join("App.lnk")).unwrap(),
+            "enabled-copy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(user.join("Disabled").join("App.lnk")).unwrap(),
+            "disabled-copy"
+        );
+        // Common-scope entries are read-only, file untouched.
+        let agent = scan
+            .entries
+            .iter()
+            .find(|e| e.source == StartupSource::Common)
+            .unwrap()
+            .clone();
+        let err = set_startup_enabled(&agent, false, &user).unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+        assert!(err.contains("every user"), "{err}");
+        assert!(common.join("Company Agent.exe").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
