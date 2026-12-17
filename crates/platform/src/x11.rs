@@ -1977,9 +1977,11 @@ impl X11Window {
     /// under it (XdndEnter/Position/Leave), drop on button release, and
     /// serve XdndSelection until XdndFinished. The button is already
     /// held when this is called (pointer just left our window).
-    fn run_file_drag(&mut self, paths: &[PathBuf]) -> bool {
+    fn run_file_drag(&mut self, paths: &[PathBuf]) -> dnd::DragStartOutcome {
         if paths.is_empty() {
-            return false;
+            return dnd::DragStartOutcome::Rejected {
+                reason: "nothing to drag",
+            };
         }
         // Flush stale input (e.g. the motion that preceded the button
         // press) into the app queue, then confirm the button is still
@@ -2003,7 +2005,9 @@ impl X11Window {
                 && mask & (1 << 8) != 0 // Button1Mask
         };
         if !button_held {
-            return false;
+            return dnd::DragStartOutcome::Rejected {
+                reason: "pointer button already released",
+            };
         }
         self.drag_paths = paths.to_vec();
         let type_atoms = [
@@ -2042,7 +2046,9 @@ impl X11Window {
             XFlush(self.display);
             if XGetSelectionOwner(self.display, self.atoms.xdnd_selection) != self.window {
                 self.drag_paths.clear();
-                return false;
+                return dnd::DragStartOutcome::Rejected {
+                    reason: "could not own the XdndSelection",
+                };
             }
         }
         const GRAB_MASK: c_uint = (1 << 3) | (1 << 6); // ButtonRelease | PointerMotion
@@ -2067,7 +2073,9 @@ impl X11Window {
                 XFreeCursor(self.display, cursor_reject);
             }
             self.drag_paths.clear();
-            return false;
+            return dnd::DragStartOutcome::Rejected {
+                reason: "pointer grab refused",
+            };
         }
 
         let mut target: Option<(XID, u32)> = None;
@@ -2292,7 +2300,9 @@ impl X11Window {
         self.queue.push_back(Event::DragFinished {
             accepted: finished.unwrap_or(false),
         });
-        true
+        dnd::DragStartOutcome::Started {
+            protocol: dnd::DragProtocol::Xdnd,
+        }
     }
 
     fn update_drag_cursor(
@@ -2639,7 +2649,14 @@ impl Window for X11Window {
         );
     }
 
-    fn start_file_drag(&mut self, paths: &[PathBuf]) -> bool {
+    fn file_drag_support(&self) -> dnd::DragOutSupport {
+        dnd::DragOutSupport::Supported {
+            protocol: dnd::DragProtocol::Xdnd,
+            actions: &dnd::OFFERED_ACTIONS,
+        }
+    }
+
+    fn start_file_drag(&mut self, paths: &[PathBuf]) -> dnd::DragStartOutcome {
         self.run_file_drag(paths)
     }
 }
@@ -2893,7 +2910,10 @@ mod tests {
         };
 
         let started = source.start_file_drag(&[PathBuf::from("/tmp/dragged file.txt")]);
-        assert!(started, "drag source should take over");
+        assert!(
+            started.started(),
+            "drag source should take over: {started:?}"
+        );
         let mut finished = None;
         for _ in 0..20 {
             if let Some(Event::DragFinished { accepted }) =

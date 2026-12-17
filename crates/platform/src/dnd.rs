@@ -246,6 +246,299 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
     out
 }
 
+// ---- Drag-out capability / start outcome ----------------------------------
+//
+// `start_file_drag` used to return a bare `bool`, so the app reported
+// every failure -- empty selection, button already released, pointer
+// grab refused, compositor without a data device, backend with no
+// drag source at all -- as "not supported on this platform". These
+// types keep the three cases apart so the UI (and tests) can say
+// which one actually happened. Only `Unsupported` means the protocol
+// is unavailable; `Rejected` means it exists but this attempt could
+// not start, and retrying with the button held may work.
+
+/// Protocol a backend uses to drag files out to other applications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragProtocol {
+    /// XDND (X11, incl. XWayland).
+    Xdnd,
+    /// `wl_data_device.start_drag` (native Wayland).
+    WaylandDataDevice,
+    /// `NSDraggingSession` (macOS).
+    NsDraggingSession,
+}
+
+impl DragProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            DragProtocol::Xdnd => "XDND",
+            DragProtocol::WaylandDataDevice => "wl_data_device",
+            DragProtocol::NsDraggingSession => "NSDraggingSession",
+        }
+    }
+}
+
+/// Whether this backend/session can drag files out at all, and with
+/// which actions. Queried before a drag starts so callers never have
+/// to guess from a failed attempt. `actions` is what we offer the
+/// target; today every backend offers Copy only (a Move drop would
+/// oblige the source to delete the originals, which we do not do).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragOutSupport {
+    Supported {
+        protocol: DragProtocol,
+        actions: &'static [DropAction],
+    },
+    Unsupported {
+        reason: &'static str,
+    },
+}
+
+impl DragOutSupport {
+    pub fn is_supported(&self) -> bool {
+        matches!(self, DragOutSupport::Supported { .. })
+    }
+    pub fn protocol(&self) -> Option<DragProtocol> {
+        match self {
+            DragOutSupport::Supported { protocol, .. } => Some(*protocol),
+            DragOutSupport::Unsupported { .. } => None,
+        }
+    }
+    /// One-line honest description, for status text and diagnostics.
+    pub fn describe(&self) -> String {
+        match self {
+            DragOutSupport::Supported { protocol, actions } => {
+                let names: Vec<String> = actions.iter().map(|a| format!("{a:?}")).collect();
+                format!("drag-out via {} ({})", protocol.label(), names.join(", "))
+            }
+            DragOutSupport::Unsupported { reason } => {
+                format!("drag-out unsupported: {reason}")
+            }
+        }
+    }
+}
+
+/// Outcome of one `start_file_drag` attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragStartOutcome {
+    /// The platform took the drag over; completion arrives as
+    /// `Event::DragFinished` (the X11 backend runs modally, so its
+    /// `DragFinished` is already queued when this returns).
+    Started { protocol: DragProtocol },
+    /// No drag-out protocol is available in this backend/session.
+    Unsupported { reason: &'static str },
+    /// The protocol exists but this attempt could not start
+    /// (nothing to drag, button released, grab/serial refused...).
+    Rejected { reason: &'static str },
+}
+
+impl DragStartOutcome {
+    pub fn started(&self) -> bool {
+        matches!(self, DragStartOutcome::Started { .. })
+    }
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, DragStartOutcome::Unsupported { .. })
+    }
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            DragStartOutcome::Started { .. } => None,
+            DragStartOutcome::Unsupported { reason } | DragStartOutcome::Rejected { reason } => {
+                Some(reason)
+            }
+        }
+    }
+}
+
+// ---- Wayland data-device drag source model --------------------------------
+//
+// `wl_data_source` events for a drag (wl_data_device v1-v3):
+// `target(mime?)` as the pointer crosses targets, `action(bits)` and
+// `dnd_drop_performed` / `dnd_finished` from v3, `send(mime, fd)`
+// when a target actually takes the data, and `cancelled` when the
+// source dies. Pre-v3 compositors have no drop_performed/finished:
+// a successful drop is reported as `cancelled` after `send`, so
+// "cancelled" alone does not mean the user cancelled. This model
+// resolves exactly one accepted/rejected verdict per drag and
+// rejects out-of-order events instead of double-reporting.
+
+/// `wl_data_device_manager.dnd_action` bits.
+pub const WAYLAND_ACTION_COPY: u32 = 1;
+pub const WAYLAND_ACTION_MOVE: u32 = 2;
+pub const WAYLAND_ACTION_ASK: u32 = 4;
+
+/// Encode offered actions as `wl_data_source.set_actions` bits.
+/// Link/Private have no Wayland equivalent and contribute nothing.
+pub fn wayland_action_bits(actions: &[DropAction]) -> u32 {
+    actions.iter().fold(0, |bits, action| {
+        bits | match action {
+            DropAction::Copy => WAYLAND_ACTION_COPY,
+            DropAction::Move => WAYLAND_ACTION_MOVE,
+            DropAction::Ask => WAYLAND_ACTION_ASK,
+            DropAction::Link | DropAction::Private => 0,
+        }
+    })
+}
+
+/// Decode a single-action bitmask (`wl_data_source.action` /
+/// `wl_data_offer.action` carry exactly one action, or 0 for none).
+/// Zero, multi-bit and unknown values decode to `None`.
+pub fn wayland_action_from_bits(bits: u32) -> Option<DropAction> {
+    match bits {
+        WAYLAND_ACTION_COPY => Some(DropAction::Copy),
+        WAYLAND_ACTION_MOVE => Some(DropAction::Move),
+        WAYLAND_ACTION_ASK => Some(DropAction::Ask),
+        _ => None,
+    }
+}
+
+/// The action a target should pick: its preferred action when both
+/// sides allow it, else Copy, then Move, then Ask from the
+/// intersection of source-offered and target-accepted bits.
+pub fn negotiate_wayland_action(
+    source_bits: u32,
+    target_bits: u32,
+    preferred_bits: u32,
+) -> Option<DropAction> {
+    let both = source_bits & target_bits;
+    if let Some(preferred) = wayland_action_from_bits(preferred_bits) {
+        if both & preferred_bits != 0 {
+            return Some(preferred);
+        }
+    }
+    [WAYLAND_ACTION_COPY, WAYLAND_ACTION_MOVE, WAYLAND_ACTION_ASK]
+        .into_iter()
+        .find(|bit| both & bit != 0)
+        .and_then(wayland_action_from_bits)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaylandDragPhase {
+    /// Source created, no target has accepted a mime yet.
+    Offered,
+    /// A target accepted a mime (pointer over a willing target).
+    Targeted,
+    /// `dnd_drop_performed`: dropped; target is finishing.
+    DropPerformed,
+    /// `dnd_finished`: target completed the drop.
+    Finished,
+    /// `cancelled`: source invalidated (see verdict rules above).
+    Cancelled,
+}
+
+/// State of one outgoing Wayland drag. Feed it `wl_data_source`
+/// events; the terminal events return the single verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaylandDragSource {
+    phase: WaylandDragPhase,
+    target_mime: Option<String>,
+    action: Option<DropAction>,
+    sent: bool,
+}
+
+impl Default for WaylandDragSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WaylandDragSource {
+    pub fn new() -> Self {
+        Self {
+            phase: WaylandDragPhase::Offered,
+            target_mime: None,
+            action: None,
+            sent: false,
+        }
+    }
+    pub fn phase(&self) -> WaylandDragPhase {
+        self.phase
+    }
+    pub fn target_mime(&self) -> Option<&str> {
+        self.target_mime.as_deref()
+    }
+    pub fn action(&self) -> Option<DropAction> {
+        self.action
+    }
+    /// Whether a target has actually requested the payload (`send`).
+    pub fn sent(&self) -> bool {
+        self.sent
+    }
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.phase,
+            WaylandDragPhase::Finished | WaylandDragPhase::Cancelled
+        )
+    }
+    /// `target(mime)`: `Some` = willing target, `None` = none.
+    /// Ignored (returns false) once dropped or terminal.
+    pub fn on_target(&mut self, mime: Option<&str>) -> bool {
+        if !matches!(
+            self.phase,
+            WaylandDragPhase::Offered | WaylandDragPhase::Targeted
+        ) {
+            return false;
+        }
+        self.target_mime = mime.map(str::to_owned);
+        self.phase = if mime.is_some() {
+            WaylandDragPhase::Targeted
+        } else {
+            WaylandDragPhase::Offered
+        };
+        true
+    }
+    /// `action(bits)` (v3): the action the target will perform.
+    pub fn on_action(&mut self, bits: u32) -> bool {
+        if self.is_terminal() || self.phase == WaylandDragPhase::DropPerformed {
+            return false;
+        }
+        self.action = wayland_action_from_bits(bits);
+        true
+    }
+    /// `send(mime, fd)`: a target took the payload. Valid before
+    /// and after `dnd_drop_performed` (targets receive after drop).
+    pub fn on_send(&mut self) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
+        self.sent = true;
+        true
+    }
+    /// `dnd_drop_performed` (v3). Not yet a verdict: the target may
+    /// still fail, which arrives as `cancelled` instead of
+    /// `dnd_finished`.
+    pub fn on_drop_performed(&mut self) -> bool {
+        if !matches!(
+            self.phase,
+            WaylandDragPhase::Offered | WaylandDragPhase::Targeted
+        ) {
+            return false;
+        }
+        self.phase = WaylandDragPhase::DropPerformed;
+        true
+    }
+    /// `dnd_finished` (v3): the drop completed. Returns the verdict,
+    /// or `None` if a verdict was already given.
+    pub fn on_finished(&mut self) -> Option<bool> {
+        if self.is_terminal() {
+            return None;
+        }
+        self.phase = WaylandDragPhase::Finished;
+        Some(true)
+    }
+    /// `cancelled`: accepted only when the payload was already
+    /// delivered (`send` seen, the pre-v3 success signal) or the
+    /// drop was performed; otherwise the drag truly was cancelled
+    /// or rejected. Returns the verdict once.
+    pub fn on_cancelled(&mut self) -> Option<bool> {
+        if self.is_terminal() {
+            return None;
+        }
+        let accepted = self.sent || self.phase == WaylandDragPhase::DropPerformed;
+        self.phase = WaylandDragPhase::Cancelled;
+        Some(accepted)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +632,112 @@ mod tests {
             parse_xdnd_finished(&xdnd_finished_data(42, false, 0)),
             (42, false, 0)
         );
+    }
+    #[test]
+    fn drag_out_support_and_outcome() {
+        let supported = DragOutSupport::Supported {
+            protocol: DragProtocol::Xdnd,
+            actions: &OFFERED_ACTIONS,
+        };
+        assert!(supported.is_supported());
+        assert_eq!(supported.protocol(), Some(DragProtocol::Xdnd));
+        assert_eq!(supported.describe(), "drag-out via XDND (Copy)");
+        let unsupported = DragOutSupport::Unsupported {
+            reason: "no wl_data_device",
+        };
+        assert!(!unsupported.is_supported());
+        assert_eq!(unsupported.protocol(), None);
+        assert!(unsupported.describe().contains("no wl_data_device"));
+
+        let started = DragStartOutcome::Started {
+            protocol: DragProtocol::WaylandDataDevice,
+        };
+        assert!(started.started() && !started.is_unsupported());
+        assert_eq!(started.reason(), None);
+        // Rejected (retryable) must not read as unsupported.
+        let rejected = DragStartOutcome::Rejected {
+            reason: "button already released",
+        };
+        assert!(!rejected.started() && !rejected.is_unsupported());
+        assert_eq!(rejected.reason(), Some("button already released"));
+        assert!(DragStartOutcome::Unsupported { reason: "x" }.is_unsupported());
+    }
+
+    #[test]
+    fn wayland_action_bits_and_negotiation() {
+        assert_eq!(wayland_action_bits(&OFFERED_ACTIONS), WAYLAND_ACTION_COPY);
+        assert_eq!(
+            wayland_action_bits(&[DropAction::Copy, DropAction::Move, DropAction::Link]),
+            WAYLAND_ACTION_COPY | WAYLAND_ACTION_MOVE
+        );
+        assert_eq!(wayland_action_bits(&[DropAction::Private]), 0);
+        assert_eq!(
+            wayland_action_from_bits(WAYLAND_ACTION_ASK),
+            Some(DropAction::Ask)
+        );
+        assert_eq!(wayland_action_from_bits(0), None);
+        assert_eq!(
+            wayland_action_from_bits(WAYLAND_ACTION_COPY | WAYLAND_ACTION_MOVE),
+            None
+        );
+        assert_eq!(wayland_action_from_bits(8), None);
+
+        let both = WAYLAND_ACTION_COPY | WAYLAND_ACTION_MOVE;
+        // Preferred wins when both sides allow it...
+        assert_eq!(
+            negotiate_wayland_action(both, both, WAYLAND_ACTION_MOVE),
+            Some(DropAction::Move)
+        );
+        // ...but not when the source never offered it.
+        assert_eq!(
+            negotiate_wayland_action(WAYLAND_ACTION_COPY, both, WAYLAND_ACTION_MOVE),
+            Some(DropAction::Copy)
+        );
+        assert_eq!(
+            negotiate_wayland_action(WAYLAND_ACTION_MOVE, WAYLAND_ACTION_COPY, 0),
+            None
+        );
+        assert_eq!(negotiate_wayland_action(0, both, 0), None);
+    }
+
+    #[test]
+    fn wayland_drag_source_verdicts() {
+        // Happy path v3: target -> action -> drop -> send -> finished.
+        let mut drag = WaylandDragSource::new();
+        assert_eq!(drag.phase(), WaylandDragPhase::Offered);
+        assert!(drag.on_target(Some("text/uri-list")));
+        assert_eq!(drag.target_mime(), Some("text/uri-list"));
+        assert!(drag.on_action(WAYLAND_ACTION_COPY));
+        assert_eq!(drag.action(), Some(DropAction::Copy));
+        assert!(drag.on_drop_performed());
+        assert!(!drag.on_drop_performed()); // not twice
+        assert!(!drag.on_target(None)); // too late to retarget
+        assert!(drag.on_send());
+        assert_eq!(drag.on_finished(), Some(true));
+        assert!(drag.is_terminal());
+        assert_eq!(drag.on_cancelled(), None); // single verdict
+
+        // Pointer leaves every target, then cancelled: not accepted.
+        let mut drag = WaylandDragSource::new();
+        assert!(drag.on_target(Some("text/uri-list")));
+        assert!(drag.on_target(None));
+        assert_eq!(drag.phase(), WaylandDragPhase::Offered);
+        assert_eq!(drag.on_cancelled(), Some(false));
+        assert_eq!(drag.on_finished(), None);
+
+        // Pre-v3 compositor: no drop_performed/finished; a taken
+        // drop is send-then-cancelled and must read as accepted.
+        let mut drag = WaylandDragSource::new();
+        assert!(drag.on_target(Some("text/uri-list")));
+        assert!(drag.on_send());
+        assert!(drag.sent());
+        assert_eq!(drag.on_cancelled(), Some(true));
+
+        // Drop performed but target then fails (cancelled, no send):
+        // the drop happened, so accepted; action is frozen by then.
+        let mut drag = WaylandDragSource::new();
+        assert!(drag.on_drop_performed());
+        assert!(!drag.on_action(WAYLAND_ACTION_MOVE));
+        assert_eq!(drag.on_cancelled(), Some(true));
     }
 }

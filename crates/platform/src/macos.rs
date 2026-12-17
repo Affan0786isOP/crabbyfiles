@@ -1708,16 +1708,27 @@ impl Window for MacWindow {
         }
     }
 
-    fn start_file_drag(&mut self, paths: &[PathBuf]) -> bool {
+    fn file_drag_support(&self) -> crate::dnd::DragOutSupport {
+        crate::dnd::DragOutSupport::Supported {
+            protocol: crate::dnd::DragProtocol::NsDraggingSession,
+            actions: &crate::dnd::OFFERED_ACTIONS,
+        }
+    }
+
+    fn start_file_drag(&mut self, paths: &[PathBuf]) -> crate::dnd::DragStartOutcome {
         if paths.is_empty() {
-            return false;
+            return crate::dnd::DragStartOutcome::Rejected {
+                reason: "nothing to drag",
+            };
         }
         let (event, pos) = {
             let st = state().lock().unwrap();
             (st.last_mouse_event as Id, st.last_mouse_pos)
         };
         if event.is_null() {
-            return false;
+            return crate::dnd::DragStartOutcome::Rejected {
+                reason: "no mouse event to begin the dragging session",
+            };
         }
         unsafe {
             let items: Id = msg!(
@@ -1779,7 +1790,15 @@ impl Window for MacWindow {
                 event,
                 self.view
             );
-            !session.is_null()
+            if session.is_null() {
+                crate::dnd::DragStartOutcome::Rejected {
+                    reason: "NSDraggingSession could not be created",
+                }
+            } else {
+                crate::dnd::DragStartOutcome::Started {
+                    protocol: crate::dnd::DragProtocol::NsDraggingSession,
+                }
+            }
         }
     }
 }
