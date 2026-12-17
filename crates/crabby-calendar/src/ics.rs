@@ -44,7 +44,7 @@
 //!
 //! [`TzKind::NamedUnresolved`]: crate::datetime::TzKind::NamedUnresolved
 
-use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind};
+use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
 use crate::model::{
     absolute_trigger_wall, Calendar, CalendarStore, Event, EventStatus, Frequency, RecurrenceRule,
     Reminder, ReminderAction, ReminderRepeat, ReminderTrigger, WeekdayRule, MAX_REMINDER_REPEATS,
@@ -412,13 +412,19 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
                     r.by_set_pos.push(pos);
                 }
             }
-            // WKST/BYWEEKNO/BYHOUR/etc: not in the supported subset.
+            "WKST" => {
+                r.week_start = Some(
+                    Weekday::from_ics_code(&v.trim().to_ascii_uppercase())
+                        .ok_or_else(|| err(line, format!("bad WKST entry {v:?}")))?,
+                );
+            }
+            // BYWEEKNO/BYHOUR/etc: not in the supported subset.
             // They are ignored rather than failing the whole import;
             // parse_ics reports them as warnings via this marker.
             other => {
                 return Err(err(
                     line,
-                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH, BYYEARDAY, BYSETPOS)"),
+                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, WKST, BYDAY, BYMONTHDAY, BYMONTH, BYYEARDAY, BYSETPOS)"),
                 ));
             }
         }
@@ -455,6 +461,9 @@ pub fn format_rrule(rule: &RecurrenceRule) -> String {
     }
     if let Some(until) = rule.until {
         parts.push(format!("UNTIL={}", format_ics_datetime(until, false)));
+    }
+    if let Some(wkst) = rule.week_start {
+        parts.push(format!("WKST={}", wkst.ics_code()));
     }
     if !rule.by_month.is_empty() {
         let v: Vec<String> = rule.by_month.iter().map(|m| m.to_string()).collect();
@@ -1866,6 +1875,71 @@ END:VCALENDAR\r\n";
             "{:?}",
             imp.warnings
         );
+    }
+
+    #[test]
+    fn wkst_import_expand_and_round_trip() {
+        // Google/Outlook-style weekly rule: WKST=SU used to make
+        // the whole recurrence unsupported and drop it on import.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:wkst\n\
+                   DTSTART:20261216T090000\nDTEND:20261216T100000\nSUMMARY:Gym\n\
+                   RRULE:FREQ=WEEKLY;WKST=SU;BYDAY=WE,FR;COUNT=4\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let rule = imp.events[0].recurrence.as_ref().unwrap();
+        assert_eq!(rule.week_start, Some(Weekday::Sun));
+        assert!(
+            rule.describe().contains("week starts Sunday"),
+            "{}",
+            rule.describe()
+        );
+        let occ: Vec<String> = imp.events[0]
+            .occurrences_between(
+                DateTime::midnight(d(2026, 12, 1)),
+                DateTime::midnight(d(2027, 2, 1)),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(
+            occ,
+            vec![
+                "2026-12-16 09:00",
+                "2026-12-18 09:00",
+                "2026-12-23 09:00",
+                "2026-12-25 09:00"
+            ]
+        );
+        // Export writes WKST back and re-import is identical,
+        // including an explicit WKST=MO (the RFC default, kept
+        // rather than silently normalized away).
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(text.contains("WKST=SU"), "{text}");
+        let imp2 = parse_ics(&text, "c", "X", "#000000").unwrap();
+        assert_eq!(imp2.events[0].recurrence, imp.events[0].recurrence);
+        let r = parse_rrule("FREQ=WEEKLY;INTERVAL=2;WKST=MO;BYDAY=TU,SU", 1).unwrap();
+        assert_eq!(
+            format_rrule(&r),
+            "FREQ=WEEKLY;INTERVAL=2;WKST=MO;BYDAY=TU,SU"
+        );
+        // A rule without WKST exports without one (default Monday).
+        let r = parse_rrule("FREQ=WEEKLY;BYDAY=MO", 1).unwrap();
+        assert_eq!(r.week_start, None);
+        assert_eq!(format_rrule(&r), "FREQ=WEEKLY;BYDAY=MO");
+        // Malformed WKST values are errors, never silently dropped.
+        for bad in [
+            "FREQ=WEEKLY;WKST=XX",
+            "FREQ=WEEKLY;WKST=",
+            "FREQ=WEEKLY;WKST=SU,MO",
+            "FREQ=WEEKLY;WKST=1SU",
+        ] {
+            assert!(parse_rrule(bad, 7).is_err(), "{bad}");
+        }
     }
 
     #[test]

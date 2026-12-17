@@ -468,6 +468,16 @@ pub struct RecurrenceRule {
     /// become occurrences. Range -366..=-1 and 1..=366, and valid
     /// only alongside another BYxxx part.
     pub by_set_pos: Vec<i16>,
+    /// RFC 5545 `WKST`: the day the work week starts on. `None`
+    /// is the RFC default (Monday) and exports without a `WKST`
+    /// part; `Some` preserves an explicit part (Google/Outlook
+    /// weekly rules routinely carry `WKST=SU`) and re-exports it.
+    /// It anchors `FREQ=WEEKLY` interval grouping (which days
+    /// fall in the same period, hence also `BYSETPOS` selection
+    /// within a week); other frequencies ignore it, as the RFC
+    /// only gives it meaning for WEEKLY (and BYWEEKNO, not yet
+    /// supported).
+    pub week_start: Option<Weekday>,
 }
 
 impl RecurrenceRule {
@@ -482,6 +492,7 @@ impl RecurrenceRule {
             by_month: Vec::new(),
             by_year_day: Vec::new(),
             by_set_pos: Vec::new(),
+            week_start: None,
         }
     }
 
@@ -556,6 +567,11 @@ impl RecurrenceRule {
                 })
                 .collect();
             s += &format!(" ({} in each {unit})", positions.join(", "));
+        }
+        if let Some(wkst) = self.week_start {
+            if wkst != Weekday::Mon {
+                s += &format!(" (week starts {})", wkst.long());
+            }
         }
         if let Some(c) = self.count {
             s += &format!(", {c} times");
@@ -791,7 +807,15 @@ impl Event {
                     vec![self.start.date.add_days(period * interval)]
                 }
                 Frequency::Weekly => {
-                    let week0 = self.start.date.start_of_week(Weekday::Mon);
+                    // WKST anchors the interval: periods are the
+                    // WKST-aligned weeks containing DTSTART, every
+                    // `interval` weeks. With INTERVAL=2, BYDAY=TU,SU
+                    // from a Tuesday, WKST=MO groups the Sunday
+                    // after DTSTART into its period while WKST=SU
+                    // groups the Sunday before the next Tuesday
+                    // (RFC 5545 section 3.3.10 example).
+                    let wkst = rule.week_start.unwrap_or(Weekday::Mon);
+                    let week0 = self.start.date.start_of_week(wkst);
                     let week = week0.add_days(period * interval * 7);
                     let days: Vec<Weekday> = if rule.by_weekday.is_empty() {
                         vec![self.start.date.weekday()]
@@ -802,7 +826,15 @@ impl Event {
                         d.dedup();
                         d
                     };
-                    days.iter().map(|d| week.add_days(d.index())).collect()
+                    // Chronological within the WKST-aligned week,
+                    // so period termination and BYSETPOS see the
+                    // period's candidates in date order.
+                    let mut offsets: Vec<i64> = days
+                        .iter()
+                        .map(|d| (d.index() - wkst.index()).rem_euclid(7))
+                        .collect();
+                    offsets.sort_unstable();
+                    offsets.iter().map(|o| week.add_days(*o)).collect()
                 }
                 Frequency::Monthly => {
                     let anchor = self
@@ -1719,6 +1751,96 @@ mod tests {
                 "2026-12-18 09:30",
                 "2026-12-21 09:30",
                 "2026-12-25 09:30"
+            ]
+        );
+    }
+
+    #[test]
+    fn weekly_wkst_anchors_interval_grouping() {
+        // RFC 5545 section 3.3.10 example: every other week on
+        // Tue/Sun from Tue 1997-08-05, COUNT=4. WKST decides
+        // which Sunday shares DTSTART's period. Expected dates
+        // cross-checked against python-dateutil rrulestr.
+        let build = |wkst: Option<Weekday>| {
+            let mut e = Event::new(
+                "1",
+                "c",
+                "Biweekly",
+                dt(1997, 8, 5, 9, 0),
+                dt(1997, 8, 5, 10, 0),
+            );
+            let mut r = RecurrenceRule::every(Frequency::Weekly, 2);
+            r.count = Some(4);
+            r.by_weekday = vec![
+                WeekdayRule::every(Weekday::Tue),
+                WeekdayRule::every(Weekday::Sun),
+            ];
+            r.week_start = wkst;
+            e.recurrence = Some(r);
+            starts(&e, dt(1997, 8, 1, 0, 0), dt(1997, 10, 1, 0, 0))
+        };
+        // Default (no WKST) is Monday, same as explicit WKST=MO:
+        // the Sunday after DTSTART is in its period.
+        let monday = vec![
+            "1997-08-05 09:00",
+            "1997-08-10 09:00",
+            "1997-08-19 09:00",
+            "1997-08-24 09:00",
+        ];
+        assert_eq!(build(None), monday);
+        assert_eq!(build(Some(Weekday::Mon)), monday);
+        // WKST=SU: DTSTART's period began Sun 1997-08-03 (before
+        // DTSTART, so no Sunday from it), and each period's
+        // Sunday precedes its Tuesday.
+        assert_eq!(
+            build(Some(Weekday::Sun)),
+            vec![
+                "1997-08-05 09:00",
+                "1997-08-17 09:00",
+                "1997-08-19 09:00",
+                "1997-08-31 09:00"
+            ]
+        );
+
+        // BYSETPOS selects within the WKST-aligned week: first of
+        // {Sun, Mon} every other week from Mon 2026-12-14 is the
+        // Monday under WKST=MO but the Sunday under WKST=SU
+        // (dateutil-checked).
+        let build_setpos = |wkst: Weekday| {
+            let mut e = Event::new(
+                "2",
+                "c",
+                "First of week",
+                dt(2026, 12, 14, 9, 0),
+                dt(2026, 12, 14, 10, 0),
+            );
+            let mut r = RecurrenceRule::every(Frequency::Weekly, 2);
+            r.count = Some(4);
+            r.by_weekday = vec![
+                WeekdayRule::every(Weekday::Sun),
+                WeekdayRule::every(Weekday::Mon),
+            ];
+            r.by_set_pos = vec![1];
+            r.week_start = Some(wkst);
+            e.recurrence = Some(r);
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2027, 3, 1, 0, 0))
+        };
+        assert_eq!(
+            build_setpos(Weekday::Mon),
+            vec![
+                "2026-12-14 09:00",
+                "2026-12-28 09:00",
+                "2027-01-11 09:00",
+                "2027-01-25 09:00"
+            ]
+        );
+        assert_eq!(
+            build_setpos(Weekday::Sun),
+            vec![
+                "2026-12-14 09:00",
+                "2026-12-27 09:00",
+                "2027-01-10 09:00",
+                "2027-01-24 09:00"
             ]
         );
     }
