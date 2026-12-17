@@ -1,8 +1,11 @@
 //! Embedded terminal: a real PTY running the user's shell (Linux/
 //! macOS `forkpty`, Windows ConPTY), an ANSI/VT parser (SGR colors
 //! incl. 256/RGB, cursor movement, erase, scroll regions, alternate
-//! screen, OSC title, DECSET 2004 bracketed-paste mode), and
-//! scrollback. Rendering lives in
+//! screen, OSC title, DECSET 2004 bracketed-paste mode), sixel
+//! graphics (DCS ... q, see `SixelImage`), and scrollback.
+//! Kitty graphics (APC) and iTerm2 inline images (OSC 1337) are
+//! not rendered yet, but their payloads are consumed as string
+//! sequences so they never print as text. Rendering lives in
 //! `views.rs`; this module is the model plus the PTY session.
 //! Std-only; FFI straight to libc/libutil or kernel32 symbols
 //! already in the process. Other platforms (and Windows older
@@ -12,6 +15,7 @@ use foundation::Color;
 use platform::{Key, Modifiers};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(crate) const TERM_H: f32 = 264.0;
 pub(crate) const TERM_HEADER_H: f32 = 30.0;
@@ -82,7 +86,64 @@ enum ParseState {
     Osc,
     OscEsc,
     Charset,
+    /// DCS string (ESC P ... ST): sixel when the final byte is
+    /// `q`, otherwise consumed and ignored (XTGETTCAP etc.).
+    Dcs,
+    DcsEsc,
+    /// APC/SOS/PM string (ESC _ / X / ^ ... ST), e.g. kitty
+    /// graphics: consumed and ignored, never printed.
+    Str,
+    StrEsc,
 }
+
+/// One decoded sixel image: row-major pixels, `None` is
+/// transparent (unset with P2=1). Shared by `Arc` so renderers
+/// can hold a frame's placements without copying pixels.
+#[derive(Debug)]
+pub(crate) struct SixelImage {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Arc<[Option<Color>]>,
+}
+
+impl SixelImage {
+    pub fn pixel(&self, x: usize, y: usize) -> Option<Color> {
+        if x < self.width && y < self.height {
+            self.pixels[y * self.width + x]
+        } else {
+            None
+        }
+    }
+    /// Cell rows the image spans at the model's cell height;
+    /// the cursor advances this many rows after placement.
+    pub fn rows_spanned(&self) -> usize {
+        self.height.div_ceil(CELL_H as usize).max(1)
+    }
+}
+
+/// A sixel image anchored to the grid. `row` is relative to the
+/// live screen top: negative rows are in scrollback, so images
+/// scroll with the text they were printed next to and are
+/// evicted once they scroll past the scrollback cap.
+#[derive(Debug)]
+pub(crate) struct ImagePlacement {
+    pub col: usize,
+    pub row: isize,
+    pub image: Arc<SixelImage>,
+}
+
+/// Sixel bounds: a hostile or buggy program must not be able to
+/// allocate unbounded memory through one DCS string. Payloads
+/// over the cap are consumed to ST and discarded; images are
+/// clipped to the dimension/pixel caps; at most
+/// `MAX_PLACEMENTS` images (and `MAX_TOTAL_PIXELS` pixels in
+/// total) are retained, oldest evicted first.
+pub(crate) const MAX_DCS_PAYLOAD: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_SIXEL_W: usize = 4096;
+pub(crate) const MAX_SIXEL_H: usize = 4096;
+pub(crate) const MAX_SIXEL_PIXELS: usize = 2_097_152;
+pub(crate) const MAX_PLACEMENTS: usize = 16;
+pub(crate) const MAX_TOTAL_PIXELS: usize = 4_194_304;
 
 /// Terminal screen model: grid + cursor + scrollback + ANSI parser.
 pub(crate) struct TermGrid {
@@ -104,11 +165,15 @@ pub(crate) struct TermGrid {
     scroll_top: usize,
     scroll_bottom: usize, // inclusive
     saved_cursor: (usize, usize),
-    alt: Option<(Vec<Cell>, usize, usize)>,
+    /// Saved main screen: cells, cursor, image placements.
+    alt: Option<(Vec<Cell>, usize, usize, Vec<ImagePlacement>)>,
+    images: Vec<ImagePlacement>,
     pub title: String,
     state: ParseState,
     csi: Vec<u8>,
     osc: Vec<u8>,
+    dcs: Vec<u8>,
+    dcs_overflow: bool,
     utf8: Vec<u8>,
     wrap_pending: bool,
 }
@@ -135,10 +200,13 @@ impl TermGrid {
             scroll_bottom: rows - 1,
             saved_cursor: (0, 0),
             alt: None,
+            images: Vec::new(),
             title: String::new(),
             state: ParseState::Ground,
             csi: Vec::new(),
             osc: Vec::new(),
+            dcs: Vec::new(),
+            dcs_overflow: false,
             utf8: Vec::new(),
             wrap_pending: false,
         }
@@ -186,6 +254,27 @@ impl TermGrid {
         }
     }
 
+    /// Placements retained (standalone terminal + tests; the
+    /// embedded pane only draws them).
+    #[allow(dead_code)]
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    /// Placements intersecting the visible window when scrolled
+    /// back `offset` lines, as (row in window, col, image).
+    /// Row may be negative / past the bottom for images partly
+    /// scrolled out; renderers clip.
+    pub fn visible_images(&self, offset: usize) -> Vec<(isize, usize, Arc<SixelImage>)> {
+        let top = -(offset as isize);
+        let bottom = top + self.rows as isize;
+        self.images
+            .iter()
+            .filter(|pl| pl.row < bottom && pl.row + pl.image.rows_spanned() as isize > top)
+            .map(|pl| (pl.row - top, pl.col, Arc::clone(&pl.image)))
+            .collect()
+    }
+
     fn blank(&self) -> Cell {
         Cell {
             ch: ' ',
@@ -197,7 +286,29 @@ impl TermGrid {
 
     fn scroll_up(&mut self, n: usize) {
         let (top, bottom) = (self.scroll_top, self.scroll_bottom.min(self.rows - 1));
-        for _ in 0..n.min(bottom - top + 1) {
+        let n = n.min(bottom - top + 1);
+        if top == 0 && self.alt.is_none() {
+            // Whole-screen scroll: images move into scrollback
+            // with their text; evict once past the cap.
+            for pl in &mut self.images {
+                pl.row -= n as isize;
+            }
+            let floor = -(MAX_SCROLLBACK as isize);
+            self.images
+                .retain(|pl| pl.row + pl.image.rows_spanned() as isize > floor);
+        } else {
+            // Scroll region / alt screen: images inside the
+            // region move with it, ones pushed past its top go.
+            self.images.retain_mut(|pl| {
+                if pl.row >= top as isize && pl.row <= bottom as isize {
+                    pl.row -= n as isize;
+                    pl.row >= top as isize
+                } else {
+                    true
+                }
+            });
+        }
+        for _ in 0..n {
             if top == 0 && self.alt.is_none() {
                 let line: Vec<Cell> = self.cells[0..self.cols].to_vec();
                 if self.scrollback.len() >= MAX_SCROLLBACK {
@@ -218,7 +329,18 @@ impl TermGrid {
 
     fn scroll_down(&mut self, n: usize) {
         let (top, bottom) = (self.scroll_top, self.scroll_bottom.min(self.rows - 1));
-        for _ in 0..n.min(bottom - top + 1) {
+        let n = n.min(bottom - top + 1);
+        // Images inside the region move down with the text;
+        // ones pushed past its bottom are dropped.
+        self.images.retain_mut(|pl| {
+            if pl.row >= top as isize && pl.row <= bottom as isize {
+                pl.row += n as isize;
+                pl.row <= bottom as isize
+            } else {
+                true
+            }
+        });
+        for _ in 0..n {
             for y in (top + 1..=bottom).rev() {
                 self.cells
                     .copy_within((y - 1) * self.cols..y * self.cols, y * self.cols);
@@ -361,14 +483,28 @@ impl TermGrid {
                 0 => {
                     let from = self.cursor_y * self.cols + self.cursor_x;
                     self.erase_cells(from, self.cells.len());
+                    let cy = self.cursor_y as isize;
+                    self.images
+                        .retain(|pl| pl.row + pl.image.rows_spanned() as isize <= cy);
                 }
                 1 => {
                     let to = self.cursor_y * self.cols + self.cursor_x + 1;
                     self.erase_cells(0, to);
+                    let cy = self.cursor_y as isize;
+                    self.images.retain(|pl| pl.row > cy);
+                }
+                3 => {
+                    // ED 3 also clears scrollback (and its images).
+                    let n = self.cells.len();
+                    self.erase_cells(0, n);
+                    self.scrollback.clear();
+                    self.images.clear();
                 }
                 _ => {
                     let n = self.cells.len();
                     self.erase_cells(0, n);
+                    // Live-screen images go; scrollback ones stay.
+                    self.images.retain(|pl| pl.row < 0);
                 }
             },
             b'K' => {
@@ -442,14 +578,16 @@ impl TermGrid {
                             if set && self.alt.is_none() {
                                 let blank = vec![Cell::default(); self.cells.len()];
                                 let old = std::mem::replace(&mut self.cells, blank);
-                                self.alt = Some((old, self.cursor_x, self.cursor_y));
+                                let imgs = std::mem::take(&mut self.images);
+                                self.alt = Some((old, self.cursor_x, self.cursor_y, imgs));
                                 self.cursor_x = 0;
                                 self.cursor_y = 0;
                             } else if !set {
-                                if let Some((old, cx, cy)) = self.alt.take() {
+                                if let Some((old, cx, cy, imgs)) = self.alt.take() {
                                     if old.len() == self.cells.len() {
                                         self.cells = old;
                                     }
+                                    self.images = imgs;
                                     self.cursor_x = cx.min(self.cols - 1);
                                     self.cursor_y = cy.min(self.rows - 1);
                                 }
@@ -503,48 +641,7 @@ impl TermGrid {
                         }
                     }
                 },
-                ParseState::Esc => match b {
-                    b'[' => {
-                        self.csi.clear();
-                        self.state = ParseState::Csi;
-                    }
-                    b']' => {
-                        self.osc.clear();
-                        self.state = ParseState::Osc;
-                    }
-                    b'(' | b')' | b'*' | b'+' | b'#' => self.state = ParseState::Charset,
-                    b'7' => {
-                        self.saved_cursor = (self.cursor_x, self.cursor_y);
-                        self.state = ParseState::Ground;
-                    }
-                    b'8' => {
-                        self.cursor_x = self.saved_cursor.0.min(self.cols - 1);
-                        self.cursor_y = self.saved_cursor.1.min(self.rows - 1);
-                        self.state = ParseState::Ground;
-                    }
-                    b'D' => {
-                        self.newline();
-                        self.state = ParseState::Ground;
-                    }
-                    b'E' => {
-                        self.cursor_x = 0;
-                        self.newline();
-                        self.state = ParseState::Ground;
-                    }
-                    b'M' => {
-                        if self.cursor_y == self.scroll_top {
-                            self.scroll_down(1);
-                        } else {
-                            self.cursor_y = self.cursor_y.saturating_sub(1);
-                        }
-                        self.state = ParseState::Ground;
-                    }
-                    b'c' => {
-                        let (cols, rows) = (self.cols, self.rows);
-                        *self = TermGrid::new(cols, rows);
-                    }
-                    _ => self.state = ParseState::Ground,
-                },
+                ParseState::Esc => self.esc_byte(b),
                 ParseState::Charset => self.state = ParseState::Ground,
                 ParseState::Csi => {
                     if (0x40..=0x7e).contains(&b) {
@@ -572,8 +669,166 @@ impl TermGrid {
                     }
                     self.state = ParseState::Ground;
                 }
+                ParseState::Dcs => match b {
+                    0x1b => self.state = ParseState::DcsEsc,
+                    // CAN / SUB abort the string, discarding it.
+                    0x18 | 0x1a => {
+                        self.dcs.clear();
+                        self.state = ParseState::Ground;
+                    }
+                    _ => {
+                        if self.dcs.len() < MAX_DCS_PAYLOAD {
+                            self.dcs.push(b);
+                        } else {
+                            // Keep consuming to ST, drop the image.
+                            self.dcs_overflow = true;
+                        }
+                    }
+                },
+                ParseState::DcsEsc => {
+                    if b == b'\\' {
+                        self.dcs_dispatch();
+                        self.state = ParseState::Ground;
+                    } else {
+                        // Aborted by a new escape sequence.
+                        self.dcs.clear();
+                        self.dcs_overflow = false;
+                        self.esc_byte(b);
+                    }
+                }
+                ParseState::Str => match b {
+                    0x1b => self.state = ParseState::StrEsc,
+                    0x18 | 0x1a => self.state = ParseState::Ground,
+                    _ => {} // APC/SOS/PM payload: consumed, ignored
+                },
+                ParseState::StrEsc => {
+                    if b == b'\\' {
+                        self.state = ParseState::Ground;
+                    } else {
+                        self.esc_byte(b);
+                    }
+                }
             }
         }
+    }
+
+    /// Byte after ESC (also re-entered when a string sequence
+    /// is aborted by a new escape).
+    fn esc_byte(&mut self, b: u8) {
+        match b {
+            b'[' => {
+                self.csi.clear();
+                self.state = ParseState::Csi;
+            }
+            b']' => {
+                self.osc.clear();
+                self.state = ParseState::Osc;
+            }
+            b'P' => {
+                self.dcs.clear();
+                self.dcs_overflow = false;
+                self.state = ParseState::Dcs;
+            }
+            // APC (kitty graphics), SOS, PM: string sequences
+            // terminated by ST; consumed so payloads never print.
+            b'_' | b'X' | b'^' => self.state = ParseState::Str,
+            b'(' | b')' | b'*' | b'+' | b'#' => self.state = ParseState::Charset,
+            b'7' => {
+                self.saved_cursor = (self.cursor_x, self.cursor_y);
+                self.state = ParseState::Ground;
+            }
+            b'8' => {
+                self.cursor_x = self.saved_cursor.0.min(self.cols - 1);
+                self.cursor_y = self.saved_cursor.1.min(self.rows - 1);
+                self.state = ParseState::Ground;
+            }
+            b'D' => {
+                self.newline();
+                self.state = ParseState::Ground;
+            }
+            b'E' => {
+                self.cursor_x = 0;
+                self.newline();
+                self.state = ParseState::Ground;
+            }
+            b'M' => {
+                if self.cursor_y == self.scroll_top {
+                    self.scroll_down(1);
+                } else {
+                    self.cursor_y = self.cursor_y.saturating_sub(1);
+                }
+                self.state = ParseState::Ground;
+            }
+            b'c' => {
+                let (cols, rows) = (self.cols, self.rows);
+                *self = TermGrid::new(cols, rows);
+            }
+            _ => self.state = ParseState::Ground,
+        }
+    }
+
+    /// DCS string finished (ST seen). Sixel is
+    /// `ESC P P1 ; P2 ; P3 q <data> ESC \\`; every other DCS
+    /// (XTGETTCAP, DECRQSS, ...) is consumed and ignored.
+    fn dcs_dispatch(&mut self) {
+        let payload = std::mem::take(&mut self.dcs);
+        let overflow = std::mem::take(&mut self.dcs_overflow);
+        if overflow {
+            return;
+        }
+        // Header: parameter bytes, then intermediates, then final.
+        let mut i = 0;
+        while i < payload.len() && (0x30..=0x3f).contains(&payload[i]) {
+            i += 1;
+        }
+        let params = &payload[..i];
+        let mut j = i;
+        while j < payload.len() && (0x20..=0x2f).contains(&payload[j]) {
+            j += 1;
+        }
+        if j != i || payload.get(j) != Some(&b'q') {
+            return; // not sixel
+        }
+        let mut it = params.split(|&c| c == b';');
+        let _p1 = it.next();
+        let p2: u32 = it
+            .next()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if let Some(image) = parse_sixel(&payload[j + 1..], p2 == 1, self.bg) {
+            self.place_image(image);
+        }
+    }
+
+    fn place_image(&mut self, image: SixelImage) {
+        let rows_spanned = image.rows_spanned();
+        let col = self.cursor_x;
+        self.images.push(ImagePlacement {
+            col,
+            row: self.cursor_y as isize,
+            image: Arc::new(image),
+        });
+        // Retention budget: oldest placements evicted first.
+        while self.images.len() > MAX_PLACEMENTS
+            || self
+                .images
+                .iter()
+                .map(|pl| pl.image.width * pl.image.height)
+                .sum::<usize>()
+                > MAX_TOTAL_PIXELS
+        {
+            self.images.remove(0);
+        }
+        // Cursor moves to the line below the image (xterm
+        // default; DECSET 8452 "sixel scrolling" off), scrolling
+        // the screen -- and the placement with it -- as needed.
+        self.wrap_pending = false;
+        self.cursor_x = col;
+        for _ in 0..rows_spanned {
+            self.newline();
+        }
+        self.cursor_x = col;
     }
 
     fn osc_dispatch(&mut self) {
@@ -599,6 +854,282 @@ impl TermGrid {
             })
             .collect()
     }
+}
+
+/// Decode a sixel data string (the part after `DCS ... q`).
+///
+/// Supported: color introducer `#Pc` / `#Pc;Pu;Px;Py;Pz`
+/// (Pu 1 = HLS, 2 = RGB, both 0-100 scaled), raster attributes
+/// `"Pan;Pad;Ph;Pv` (declared size honored, aspect ratio
+/// recorded by encoders but pixels are drawn 1:1), repeat
+/// `!Pn<char>`, graphics carriage return `$`, graphics newline
+/// `-`, and data characters 0x3f..=0x7e (six vertical pixels,
+/// LSB on top). Undefined palette entries fall back to the
+/// 256-color palette. `transparent_bg` is P2=1; otherwise unset
+/// pixels take the current background (black when the pane
+/// background is transparent). Drawing past the dimension /
+/// pixel caps is clipped, never allocated.
+pub(crate) fn parse_sixel(data: &[u8], transparent_bg: bool, bg: Color) -> Option<SixelImage> {
+    let mut palette: [Option<Color>; 256] = [None; 256];
+    let mut current: usize = 0;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut pixels: Vec<Option<Color>> = Vec::new();
+    let mut declared: Option<(usize, usize)> = None;
+    let (mut x, mut y) = (0usize, 0usize); // y = top of current 6px band
+    let (mut max_x, mut max_y) = (0usize, 0usize); // extent of set pixels
+
+    // Grow the canvas to at least (w, h), clipped to the caps.
+    // Returns the size actually granted.
+    fn grow(
+        pixels: &mut Vec<Option<Color>>,
+        width: &mut usize,
+        height: &mut usize,
+        want_w: usize,
+        want_h: usize,
+    ) {
+        let mut w = want_w.min(MAX_SIXEL_W).max(*width);
+        let mut h = want_h.min(MAX_SIXEL_H).max(*height);
+        if w * h > MAX_SIXEL_PIXELS {
+            h = (MAX_SIXEL_PIXELS / w.max(1)).max(*height);
+            if w * h > MAX_SIXEL_PIXELS {
+                w = (MAX_SIXEL_PIXELS / h.max(1)).max(*width);
+            }
+        }
+        if w == *width && h == *height {
+            return;
+        }
+        let mut next = vec![None; w * h];
+        for row in 0..*height {
+            next[row * w..row * w + *width]
+                .copy_from_slice(&pixels[row * *width..(row + 1) * *width]);
+        }
+        *pixels = next;
+        *width = w;
+        *height = h;
+    }
+
+    // Parse `n;n;n` starting at `i` (digits and semicolons).
+    fn numbers(data: &[u8], i: &mut usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut cur: Option<u32> = None;
+        while *i < data.len() {
+            match data[*i] {
+                b'0'..=b'9' => {
+                    cur = Some(
+                        cur.unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add((data[*i] - b'0') as u32),
+                    );
+                }
+                b';' => {
+                    out.push(cur.take().unwrap_or(0));
+                }
+                _ => break,
+            }
+            *i += 1;
+        }
+        if let Some(v) = cur {
+            out.push(v);
+        }
+        out
+    }
+
+    let mut i = 0;
+    while i < data.len() {
+        match data[i] {
+            b'#' => {
+                i += 1;
+                let nums = numbers(data, &mut i);
+                if let Some(&pc) = nums.first() {
+                    let pc = (pc.min(255)) as usize;
+                    if nums.len() >= 5 {
+                        let (pu, a, b, c) = (nums[1], nums[2], nums[3], nums[4]);
+                        palette[pc] = Some(match pu {
+                            1 => hls_to_rgb(a, b, c),
+                            _ => Color::rgb(scale100(a), scale100(b), scale100(c)),
+                        });
+                    }
+                    current = pc;
+                }
+            }
+            b'"' => {
+                i += 1;
+                let nums = numbers(data, &mut i);
+                if nums.len() >= 4 && nums[2] > 0 && nums[3] > 0 {
+                    declared = Some((nums[2] as usize, nums[3] as usize));
+                    grow(
+                        &mut pixels,
+                        &mut width,
+                        &mut height,
+                        nums[2] as usize,
+                        nums[3] as usize,
+                    );
+                }
+            }
+            b'!' => {
+                i += 1;
+                let nums = numbers(data, &mut i);
+                let count = nums.first().copied().unwrap_or(0) as usize;
+                if i < data.len() && (0x3f..=0x7e).contains(&data[i]) {
+                    let ch = data[i];
+                    i += 1;
+                    // Clamp the run to the width cap: repeats
+                    // past it are clipped, not iterated.
+                    let count = count.min(MAX_SIXEL_W.saturating_sub(x) + 1);
+                    for _ in 0..count {
+                        draw_sixel_char(
+                            ch,
+                            x,
+                            y,
+                            palette[current].unwrap_or_else(|| color_256(current as u32)),
+                            &mut pixels,
+                            &mut width,
+                            &mut height,
+                            &mut max_x,
+                            &mut max_y,
+                        );
+                        x += 1;
+                    }
+                }
+            }
+            b'$' => {
+                x = 0;
+                i += 1;
+            }
+            b'-' => {
+                x = 0;
+                y = y.saturating_add(6).min(MAX_SIXEL_H);
+                i += 1;
+            }
+            0x3f..=0x7e => {
+                let ch = data[i];
+                i += 1;
+                draw_sixel_char(
+                    ch,
+                    x,
+                    y,
+                    palette[current].unwrap_or_else(|| color_256(current as u32)),
+                    &mut pixels,
+                    &mut width,
+                    &mut height,
+                    &mut max_x,
+                    &mut max_y,
+                );
+                x = x.saturating_add(1).min(MAX_SIXEL_W);
+            }
+            _ => i += 1, // whitespace / unknown: skip
+        }
+    }
+    if max_x == 0 && max_y == 0 && declared.is_none() {
+        return None; // nothing drawn, no declared size
+    }
+    // Without raster attributes the image is the drawn extent;
+    // with them the declared (clipped) size stands.
+    let (w, h) = match declared {
+        Some(_) => (width, height),
+        None => (max_x, max_y),
+    };
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut out = vec![None; w * h];
+    for row in 0..h.min(height) {
+        out[row * w..row * w + w.min(width)]
+            .copy_from_slice(&pixels[row * width..row * width + w.min(width)]);
+    }
+    if !transparent_bg {
+        let fill = if bg.a == 0 { Color::BLACK } else { bg };
+        for px in &mut out {
+            if px.is_none() {
+                *px = Some(fill);
+            }
+        }
+    }
+    Some(SixelImage {
+        width: w,
+        height: h,
+        pixels: out.into(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sixel_char(
+    ch: u8,
+    x: usize,
+    y: usize,
+    color: Color,
+    pixels: &mut Vec<Option<Color>>,
+    width: &mut usize,
+    height: &mut usize,
+    max_x: &mut usize,
+    max_y: &mut usize,
+) {
+    let bits = ch - 0x3f;
+    if bits == 0 || x >= MAX_SIXEL_W || y >= MAX_SIXEL_H {
+        return;
+    }
+    // Grow to cover this column/band (clipped by the caps).
+    let want_w = (x + 1).min(MAX_SIXEL_W);
+    let want_h = (y + 6).min(MAX_SIXEL_H);
+    if want_w > *width || want_h > *height {
+        let mut w = want_w.max(*width);
+        let mut h = want_h.max(*height);
+        if w * h > MAX_SIXEL_PIXELS {
+            h = (MAX_SIXEL_PIXELS / w.max(1)).max(*height);
+            if w * h > MAX_SIXEL_PIXELS {
+                w = (MAX_SIXEL_PIXELS / h.max(1)).max(*width);
+            }
+        }
+        if w != *width || h != *height {
+            let mut next = vec![None; w * h];
+            for row in 0..*height {
+                next[row * w..row * w + *width]
+                    .copy_from_slice(&pixels[row * *width..(row + 1) * *width]);
+            }
+            *pixels = next;
+            *width = w;
+            *height = h;
+        }
+    }
+    if x >= *width {
+        return;
+    }
+    for bit in 0..6 {
+        if bits & (1 << bit) != 0 {
+            let py = y + bit;
+            if py < *height {
+                pixels[py * *width + x] = Some(color);
+                *max_x = (*max_x).max(x + 1);
+                *max_y = (*max_y).max(py + 1);
+            }
+        }
+    }
+}
+
+fn scale100(v: u32) -> u8 {
+    ((v.min(100) * 255 + 50) / 100) as u8
+}
+
+/// DEC HLS: hue 0-360 with 0 at blue (120 red, 240 green),
+/// lightness/saturation 0-100.
+fn hls_to_rgb(h: u32, l: u32, s: u32) -> Color {
+    let h = ((h % 360) + 240) % 360;
+    let l = l.min(100) as f32 / 100.0;
+    let s = s.min(100) as f32 / 100.0;
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h as f32 / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match h {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let conv = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color::rgb(conv(r), conv(g), conv(b))
 }
 
 /// Bracketed-paste markers (DECSET 2004): the terminal wraps a
@@ -1761,6 +2292,114 @@ mod tests {
         assert_eq!(out, "\x1b[200~xy\x1b[201~");
         assert_eq!(out.matches("\x1b[200~").count(), 1);
         assert_eq!(out.matches("\x1b[201~").count(), 1);
+    }
+
+    #[test]
+    fn sixel_palette_repeat_raster_and_cursor() {
+        let mut g = TermGrid::new(40, 10);
+        // Red defined as RGB 100;0;0, raster 4x6, repeat of the
+        // all-bits char '~' four times, then ST. Caption follows.
+        g.feed(b"\x1bP0;1;0q\"1;1;4;6#1;2;100;0;0#1!4~\x1b\\after");
+        assert_eq!(g.image_count(), 1);
+        let imgs = g.visible_images(0);
+        let (row, col, img) = &imgs[0];
+        assert_eq!((*row, *col), (0, 0));
+        assert_eq!((img.width, img.height), (4, 6));
+        assert_eq!(img.pixel(0, 0), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(img.pixel(3, 5), Some(Color::rgb(255, 0, 0)));
+        // Cursor advanced one cell row (6px < CELL_H) and the
+        // caption printed there, not over the image anchor row.
+        assert_eq!(g.screen_text()[1], "after");
+        assert_eq!(g.screen_text()[0], "");
+    }
+
+    #[test]
+    fn sixel_bands_cr_hls_and_transparency() {
+        let mut g = TermGrid::new(40, 10);
+        // P2=1 transparent. HLS hue 120 = red at l=50,s=100.
+        // Band 1: top pixel only ('@' = bit0); $ returns, second
+        // color paints bottom pixel ('_' = bit5); - next band.
+        g.feed(b"\x1bP0;1;0q#0;1;120;50;100#1;2;0;0;100#0@#1$_-#0~\x1b\\");
+        let img = &g.visible_images(0)[0].2;
+        assert_eq!((img.width, img.height), (1, 12));
+        assert_eq!(img.pixel(0, 0), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(img.pixel(0, 5), Some(Color::rgb(0, 0, 255)));
+        assert_eq!(img.pixel(0, 1), None, "transparent unset pixel");
+        assert_eq!(img.pixel(0, 11), Some(Color::rgb(255, 0, 0)));
+        // P2=0 opaque: unset pixels take the background (black
+        // here, pane bg is transparent).
+        let mut g2 = TermGrid::new(40, 10);
+        g2.feed(b"\x1bP0;0;0q\"1;1;2;6#1;2;100;100;100#1@\x1b\\");
+        let img2 = &g2.visible_images(0)[0].2;
+        assert_eq!(img2.pixel(0, 0), Some(Color::rgb(255, 255, 255)));
+        assert_eq!(img2.pixel(1, 5), Some(Color::BLACK));
+    }
+
+    #[test]
+    fn sixel_split_across_feeds_and_string_payloads_consumed() {
+        let mut g = TermGrid::new(40, 10);
+        // DCS split across PTY chunks, incl. inside the ST.
+        g.feed(b"hi\x1bP0;1;0q#1;2;0;100;0#1~");
+        g.feed(b"~~\x1b");
+        g.feed(b"\\bye");
+        assert_eq!(g.image_count(), 1);
+        assert_eq!(g.screen_text()[0], "hi");
+        assert_eq!(g.screen_text()[1], "  bye");
+        // Kitty graphics APC and a non-sixel DCS are consumed,
+        // never printed as text.
+        g.feed(b"\x1b_Ga=T,f=100;QUJD\x1b\\\x1bP+q544e\x1b\\done");
+        let text = g.screen_text().join("\n");
+        assert!(!text.contains("QUJD") && !text.contains("544e"), "{text}");
+        assert!(text.contains("done"));
+        // CAN aborts a DCS; following text prints normally.
+        g.feed(b"\x1bP0;1;0q#1~~~~\x18ok");
+        assert_eq!(g.image_count(), 1, "aborted sixel discarded");
+        assert!(g.screen_text().join(" ").contains("ok"));
+    }
+
+    #[test]
+    fn sixel_scrolls_into_scrollback_and_erases() {
+        let mut g = TermGrid::new(20, 4);
+        g.feed(b"\x1bP0;1;0q#1;2;100;0;0#1!4~\x1b\\");
+        for i in 0..6 {
+            g.feed(format!("line{i}\r\n").as_bytes());
+        }
+        assert!(g.scrollback_len() > 0);
+        // Gone from the live window, visible when scrolled back.
+        assert!(g.visible_images(0).is_empty());
+        let back = g.visible_images(g.scrollback_len());
+        assert_eq!(back.len(), 1);
+        assert!(back[0].0 >= 0 && back[0].0 < 4);
+        // ED 2 clears live images but keeps scrollback ones;
+        // ED 3 clears everything incl. scrollback.
+        let mut g2 = TermGrid::new(20, 4);
+        g2.feed(b"\x1bP0;1;0q#1;2;100;0;0#1~\x1b\\\x1b[2J");
+        assert_eq!(g2.image_count(), 0);
+        g.feed(b"\x1b[3J");
+        assert_eq!(g.image_count(), 0);
+        assert_eq!(g.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn sixel_alt_screen_and_bounds() {
+        let mut g = TermGrid::new(20, 4);
+        g.feed(b"\x1bP0;1;0q#1;2;100;0;0#1~\x1b\\");
+        g.feed(b"\x1b[?1049h");
+        assert_eq!(g.image_count(), 0, "alt screen starts imageless");
+        g.feed(b"\x1b[?1049l");
+        assert_eq!(g.image_count(), 1, "main image restored");
+        // Hostile repeat / declared size are clipped to budget.
+        let mut g2 = TermGrid::new(20, 4);
+        g2.feed(b"\x1bP0;1;0q\"1;1;99999;99999#1;2;100;0;0#1!999999999~\x1b\\");
+        let img = &g2.visible_images(0)[0].2;
+        assert!(img.width <= MAX_SIXEL_W && img.height <= MAX_SIXEL_H);
+        assert!(img.width * img.height <= MAX_SIXEL_PIXELS);
+        // Placement retention budget evicts oldest.
+        let mut g3 = TermGrid::new(20, 40);
+        for _ in 0..(MAX_PLACEMENTS + 4) {
+            g3.feed(b"\x1bP0;1;0q#1;2;100;0;0#1~\x1b\\");
+        }
+        assert_eq!(g3.image_count(), MAX_PLACEMENTS);
     }
 
     #[test]

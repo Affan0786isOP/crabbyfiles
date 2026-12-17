@@ -1116,6 +1116,29 @@ impl App {
                 }
             }
         }
+        // Sixel images over the cells (1:1 pixels, run-length
+        // merged per row; the pane clip bounds them).
+        for (row, col, image) in grid.visible_images(self.terminal.scroll_offset) {
+            let ix = origin_x + col as f32 * cell_w;
+            let iy = origin_y + row as f32 * CELL_H;
+            for py in 0..image.height {
+                let mut px = 0;
+                while px < image.width {
+                    let Some(color) = image.pixel(px, py) else {
+                        px += 1;
+                        continue;
+                    };
+                    let start = px;
+                    while px < image.width && image.pixel(px, py) == Some(color) {
+                        px += 1;
+                    }
+                    p.fill_rect(
+                        Rect::new(ix + start as f32, iy + py as f32, (px - start) as f32, 1.0),
+                        color,
+                    );
+                }
+            }
+        }
         // Cursor
         if self.terminal.focused && self.terminal.scroll_offset == 0 && grid.cursor_visible {
             let x = origin_x + grid.cursor_x as f32 * cell_w;
