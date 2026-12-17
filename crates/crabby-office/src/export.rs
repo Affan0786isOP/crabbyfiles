@@ -941,12 +941,14 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     out
 }
 
-/// Formula text for an XLSX `<f>` element. XLOOKUP is a
-/// post-2007 function, so Excel stores (and expects) it with
-/// the `_xlfn.` future-function prefix; writing the bare name
-/// would show `#NAME?` in Excel. The importer strips the
-/// prefix back off. Occurrences inside string literals and
-/// longer identifiers (e.g. `MYXLOOKUP`) are left alone.
+/// Formula text for an XLSX `<f>` element. XLOOKUP and
+/// MAXIFS/MINIFS are post-2007 functions, so Excel stores
+/// (and expects) them with the `_xlfn.` future-function
+/// prefix; writing the bare name would show `#NAME?` in
+/// Excel. (COUNTIFS/SUMIFS/AVERAGEIFS are native to the
+/// format and stay bare.) The importer strips the prefix
+/// back off. Occurrences inside string literals and longer
+/// identifiers (e.g. `MYXLOOKUP`) are left alone.
 fn xlsx_formula_text(body: &str) -> String {
     let chars: Vec<char> = body.chars().collect();
     let mut out = String::new();
@@ -978,8 +980,12 @@ fn xlsx_formula_text(body: &str) -> String {
                     i += 1;
                 }
                 let ident: String = chars[start..i].iter().collect();
-                if ident.eq_ignore_ascii_case("XLOOKUP") && chars.get(i) == Some(&'(') {
-                    out.push_str("_xlfn.XLOOKUP");
+                let upper = ident.to_ascii_uppercase();
+                if matches!(upper.as_str(), "XLOOKUP" | "MAXIFS" | "MINIFS")
+                    && chars.get(i) == Some(&'(')
+                {
+                    out.push_str("_xlfn.");
+                    out.push_str(&upper);
                 } else {
                     out.push_str(&ident);
                 }
@@ -1219,7 +1225,16 @@ fn crabby_formula_to_odf(body: &str) -> String {
                     out.push_str(&format!("[.{upper}]"));
                     i = next;
                 } else if chars.get(next) == Some(&'(') {
-                    out.push_str(if upper == "AVG" { "AVERAGE" } else { &upper });
+                    // MAXIFS/MINIFS are not in OpenFormula 1.2;
+                    // LibreOffice writes (and expects) the
+                    // COM.MICROSOFT. spelling, plain MAXIFS is
+                    // #NAME? there (checked headless 2026-12-17).
+                    out.push_str(match upper.as_str() {
+                        "AVG" => "AVERAGE",
+                        "MAXIFS" => "COM.MICROSOFT.MAXIFS",
+                        "MINIFS" => "COM.MICROSOFT.MINIFS",
+                        _ => &upper,
+                    });
                     i = next;
                 } else if upper == "TRUE" || upper == "FALSE" {
                     out.push_str(&format!("{upper}()"));
@@ -1582,6 +1597,11 @@ fn ods_table_xml(sheet: &Sheet, name: &str, styles: &mut OdsStyles) -> String {
     out
 }
 
+/// ODS `content.xml`. The calculation settings declare the
+/// Crabby criteria semantics (case-insensitive `*`/`?`
+/// wildcards, no regular expressions); without
+/// `use-wildcards` LibreOffice recalcs COUNTIF "ap*" to 0
+/// (checked headless 2026-12-17).
 fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
     let mut styles = OdsStyles::default();
     // Tables first so every referenced style is collected,
@@ -1599,7 +1619,10 @@ fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
          svg:font-family=\"&apos;Liberation Sans&apos;\" \
          style:font-family-generic=\"swiss\" style:font-pitch=\"variable\"/>\
          </office:font-face-decls>{}\
-         <office:body><office:spreadsheet>{}</office:spreadsheet></office:body>\
+         <office:body><office:spreadsheet>\
+         <table:calculation-settings table:case-sensitive=\"false\" \
+         table:use-regular-expressions=\"false\" \
+         table:use-wildcards=\"true\"/>{}</office:spreadsheet></office:body>\
          </office:document-content>",
         styles.automatic_styles_xml(),
         tables.concat()
@@ -4968,6 +4991,159 @@ mod tests {
         assert_eq!(
             crabby_formula_to_odf("XLOOKUP(A1,B1:B3,C1:C3)"),
             "XLOOKUP([.A1];[.B1:.B3];[.C1:.C3])"
+        );
+    }
+
+    #[test]
+    fn ifs_functions_xlsx_prefix_and_ods_round_trip() {
+        use crate::import::import_ods_bytes;
+        // MAXIFS/MINIFS are post-2007: _xlfn. prefix in XLSX.
+        // COUNTIFS/SUMIFS/AVERAGEIFS are native and stay bare.
+        assert_eq!(
+            xlsx_formula_text("MAXIFS(B1:B3,A1:A3,\"x\")+MINIFS(B1:B3,A1:A3,\"x\")"),
+            "_xlfn.MAXIFS(B1:B3,A1:A3,\"x\")+_xlfn.MINIFS(B1:B3,A1:A3,\"x\")"
+        );
+        assert_eq!(
+            xlsx_formula_text("COUNTIFS(A1:A3,\"x\")+SUMIFS(B1:B3,A1:A3,\"x\")"),
+            "COUNTIFS(A1:A3,\"x\")+SUMIFS(B1:B3,A1:A3,\"x\")"
+        );
+        assert_eq!(xlsx_formula_text("MYMAXIFS(A1)"), "MYMAXIFS(A1)");
+
+        let mut sheet = Sheet::from_csv("t", "apple,10\npear,4\napple,6\n");
+        for (addr, formula) in [
+            ("D1", "=COUNTIFS(A1:A3,\"apple\",B1:B3,\">=6\")"),
+            ("D2", "=SUMIFS(B1:B3,A1:A3,\"apple\")"),
+            ("D3", "=MAXIFS(B1:B3,A1:A3,\"ap*\")"),
+            ("D4", "=MINIFS(B1:B3,A1:A3,\"apple\")"),
+            ("D5", "=AVERAGEIFS(B1:B3,A1:A3,\"apple\")"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), formula);
+        }
+        let bytes = export_xlsx(&[sheet.clone()], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("_xlfn.MAXIFS("), "{xml}");
+        assert!(xml.contains("_xlfn.MINIFS("), "{xml}");
+        assert!(
+            xml.contains("COUNTIFS(") && !xml.contains("_xlfn.COUNTIFS"),
+            "{xml}"
+        );
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport ifs xlsx");
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("newer/external")),
+            "{:?}",
+            report.warnings
+        );
+        for (addr, want) in [
+            ("D1", 2.0),
+            ("D2", 16.0),
+            ("D3", 10.0),
+            ("D4", 6.0),
+            ("D5", 8.0),
+        ] {
+            assert_eq!(
+                back[0].value(CellAddr::parse(addr).unwrap()),
+                CellValue::Number(want),
+                "{addr} input {:?}",
+                back[0].input(CellAddr::parse(addr).unwrap())
+            );
+        }
+        assert_eq!(
+            back[0].input(CellAddr::parse("D3").unwrap()),
+            "=MAXIFS(B1:B3,A1:A3,\"ap*\")"
+        );
+
+        // ODS carries plain OpenFormula names for
+        // COUNTIFS/SUMIFS/AVERAGEIFS but the COM.MICROSOFT.
+        // spelling LibreOffice expects for MAXIFS/MINIFS, and
+        // declares wildcard criteria; the importer reads all
+        // of them back as live formulas.
+        assert_eq!(
+            crabby_formula_to_odf("SUMIFS(B1:B3,A1:A3,\"apple\")"),
+            "SUMIFS([.B1:.B3];[.A1:.A3];\"apple\")"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("MAXIFS(B1:B3,A1:A3,\"ap*\")"),
+            "COM.MICROSOFT.MAXIFS([.B1:.B3];[.A1:.A3];\"ap*\")"
+        );
+        let bytes = export_ods(&[sheet], 0);
+        let content = part(&bytes, "content.xml");
+        assert!(content.contains("COM.MICROSOFT.MAXIFS("), "{content}");
+        assert!(
+            content.contains("table:use-wildcards=\"true\""),
+            "{content}"
+        );
+        let (back, _) = import_ods_bytes(&bytes).expect("reimport ifs ods");
+        for (addr, want) in [
+            ("D1", 2.0),
+            ("D2", 16.0),
+            ("D3", 10.0),
+            ("D4", 6.0),
+            ("D5", 8.0),
+        ] {
+            assert_eq!(
+                back[0].value(CellAddr::parse(addr).unwrap()),
+                CellValue::Number(want),
+                "ods {addr} input {:?}",
+                back[0].input(CellAddr::parse(addr).unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn match_index_xlsx_and_ods_round_trip() {
+        use crate::import::import_ods_bytes;
+        // MATCH/INDEX are native to both formats: bare names in
+        // XLSX (no _xlfn. prefix) and plain OpenFormula names
+        // in ODS, reimported as live formulas.
+        assert_eq!(
+            xlsx_formula_text("INDEX(C1:C3,MATCH(\"pear\",A1:A3,0))"),
+            "INDEX(C1:C3,MATCH(\"pear\",A1:A3,0))"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("INDEX(A1:C3,2,MATCH(\"qty\",A1:C1,0))"),
+            "INDEX([.A1:.C3];2;MATCH(\"qty\";[.A1:.C1];0))"
+        );
+        let mut sheet = Sheet::from_csv("t", "item,qty,price\napple,10,2\npear,4,3\n");
+        for (addr, formula) in [
+            ("E1", "=MATCH(\"pear\",A2:A3,0)"),
+            ("E2", "=INDEX(C2:C3,MATCH(\"pear\",A2:A3,0))"),
+            ("E3", "=INDEX(A2:C3,1,MATCH(\"qty\",A1:C1,0))"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), formula);
+        }
+        let bytes = export_xlsx(&[sheet.clone()], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            xml.contains("MATCH(") && !xml.contains("_xlfn.MATCH"),
+            "{xml}"
+        );
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport match/index xlsx");
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("newer/external")),
+            "{:?}",
+            report.warnings
+        );
+        for (addr, want) in [("E1", 2.0), ("E2", 3.0), ("E3", 10.0)] {
+            assert_eq!(
+                back[0].value(CellAddr::parse(addr).unwrap()),
+                CellValue::Number(want),
+                "xlsx {addr} input {:?}",
+                back[0].input(CellAddr::parse(addr).unwrap())
+            );
+        }
+        let bytes = export_ods(&[sheet], 0);
+        let (back, _) = import_ods_bytes(&bytes).expect("reimport match/index ods");
+        for (addr, want) in [("E1", 2.0), ("E2", 3.0), ("E3", 10.0)] {
+            assert_eq!(
+                back[0].value(CellAddr::parse(addr).unwrap()),
+                CellValue::Number(want),
+                "ods {addr} input {:?}",
+                back[0].input(CellAddr::parse(addr).unwrap())
+            );
+        }
+        assert_eq!(
+            back[0].input(CellAddr::parse("E2").unwrap()),
+            "=INDEX(C2:C3,MATCH(\"pear\",A2:A3,0))"
         );
     }
 

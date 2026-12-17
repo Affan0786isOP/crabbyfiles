@@ -47,7 +47,7 @@ only, the preview pane stays opaque paper in every theme.
 | Settings | Catalog only | 13 settings pages with keywords (`wifi` → Network). No shell settings deep links yet. |
 | Actions | Mixed | Theme switching and clear-recents are real inside the overlay (clear is undoable). Lock/sleep/restart/shut down/empty trash/screenshot/new folder/terminal-here are catalog-only. |
 | Calculator | Live | Own evaluator (`+ - * / % ^`, parens, postfix percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/sin/cos/tan); Enter copies the result via the platform clipboard. No units/variables — that is Crabby Calculator's job. |
-| Clipboard | Demo data / Not wired yet | Demo entries under `--demo` (labelled, copy-back works); otherwise no entries until wired to the Crabby Clipboard store. The provider accepts injected entries for host integration. |
+| Clipboard | Live store / Demo data / Not wired yet | With `--clipboard-store PATH`, real Crabby Clipboard history loaded once at startup via `crabby-clipboard`'s public load API (read-only, never saved back; corrupt/sensitive/duplicate drops reported by count in the provider note). Sensitive-looking entries are excluded at the provider boundary — no result field carries them and a secret-substring query matches nothing. Body-text token matching with provider rank hints; caps 50 (empty query) / 100 (query). Crabby Clipboard has no canonical default store path, so without the flag: no entries, labelled not wired. Demo entries under `--demo`; injected entries still accepted for host integration. No watcher: restart to refresh. |
 
 Executing a catalog item never pretends: the GUI status bar
 and the agent `Execution { wired: false, message }` name the
@@ -84,6 +84,7 @@ following the suite pattern (crabby-clipboard/crabby-services):
 ```sh
 cargo run  --manifest-path crates/crabby-search/Cargo.toml -- --demo
 cargo run  --manifest-path crates/crabby-search/Cargo.toml -- --store ~/search-history.crabby
+cargo run  --manifest-path crates/crabby-search/Cargo.toml -- --clipboard-store ~/clipboard.crabby
 cargo test --manifest-path crates/crabby-search/Cargo.toml
 cargo run  --manifest-path crates/crabby-search/Cargo.toml -- \
   --theme glass --query terminal --render out.png
@@ -105,7 +106,9 @@ files).
    `--index-cache`); remaining: background indexing + watch
    updates so it can become the default without blocking
    overlay startup, and a saved-searches UI surface.
-4. Crabby Clipboard store: inject real entries (respecting its
-   sensitive-entry masking) into `ClipboardProvider`.
+4. Crabby Clipboard store: done as opt-in (`--clipboard-store`,
+   sensitive entries excluded). Remaining: a canonical default
+   store location shared by Clipboard/Search/shell, and
+   refresh-on-open instead of load-once-at-startup.
 5. OS installed-apps enumeration per platform (Start Menu,
    `.desktop`, LaunchServices) behind the same provider trait.
