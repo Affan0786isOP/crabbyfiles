@@ -818,6 +818,7 @@ mod tests {
         rule.count = Some(6);
         rule.by_weekday = vec![WeekdayRule::nth(-1, Weekday::Fri)];
         rule.by_month = vec![1, 7];
+        rule.by_set_pos = vec![-1];
         event.recurrence = Some(rule);
         event.exdates = vec![dt(2027, 1, 29, 9, 30)];
         event.rdates = vec![dt(2026, 12, 20, 9, 30)];
