@@ -178,6 +178,10 @@ struct App {
     export_format: ExportFormat,
     limit: usize,
     sort: EventSort,
+    locale: Locale,
+    views: Vec<SavedView>,
+    view_idx: Option<usize>,
+    follow: Option<TailWatcher>,
 }
 
 impl App {
@@ -227,8 +231,34 @@ impl App {
             export_format: args.export.unwrap_or(ExportFormat::Csv),
             limit: args.limit,
             sort: EventSort::Newest,
+            locale: args.locale.unwrap_or_else(Locale::from_env),
+            views: default_views_path()
+                .and_then(|p| load_views(&p).ok())
+                .unwrap_or_default(),
+            view_idx: None,
+            follow: None,
         };
+        if let Some(name) = &args.view {
+            if let Some(v) = app
+                .views
+                .iter()
+                .find(|v| v.name.eq_ignore_ascii_case(name))
+                .cloned()
+            {
+                if let Some(src) = &v.source {
+                    if app.sources.iter().any(|x| &x.id == src) {
+                        app.current = src.clone();
+                    }
+                }
+                app.filter = v.filter.clone();
+                app.sort = v.sort;
+                app.status = format!("Applied saved view {:?}", v.name);
+            }
+        }
         app.reload();
+        if args.view.is_some() {
+            app.selected = app.visible().first().map(|e| e.id);
+        }
         app
     }
 
@@ -290,18 +320,182 @@ impl App {
     fn export(&mut self) {
         let rows = self.visible();
         let text = export_events(&rows, self.export_format);
-        let path = format!(
-            "crabby-eventviewer-export.{}",
-            self.export_format.extension()
-        );
-        self.status = match std::fs::write(&path, &text) {
-            Ok(()) => format!(
+        // No-clobber, owner-only: log exports can hold secrets and
+        // must never silently overwrite an existing file.
+        let mut result = Err("export file name space exhausted".to_string());
+        for n in 0..100u32 {
+            let path = if n == 0 {
+                format!(
+                    "crabby-eventviewer-export.{}",
+                    self.export_format.extension()
+                )
+            } else {
+                format!(
+                    "crabby-eventviewer-export-{n}.{}",
+                    self.export_format.extension()
+                )
+            };
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    result = f
+                        .write_all(text.as_bytes())
+                        .map(|()| path)
+                        .map_err(|e| e.to_string());
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    result = Err(e.to_string());
+                    break;
+                }
+            }
+        }
+        self.status = match result {
+            Ok(path) => format!(
                 "Exported {} events as {} to {path}",
                 rows.len(),
                 self.export_format.label()
             ),
             Err(e) => format!("Export failed: {e}"),
         };
+    }
+
+    fn save_current_view(&mut self) {
+        let base = if self.filter.query.trim().is_empty() {
+            format!("View {}", self.views.len() + 1)
+        } else {
+            self.filter
+                .query
+                .trim()
+                .chars()
+                .take(40)
+                .collect::<String>()
+        };
+        match SavedView::new(
+            &base,
+            Some(self.current.clone()),
+            self.filter.clone(),
+            self.sort,
+        ) {
+            Ok(v) => {
+                let name = v.name.clone();
+                match upsert_view(&mut self.views, v) {
+                    Ok(()) => {
+                        self.status = match default_views_path() {
+                            Some(path) => match save_views(&path, &self.views) {
+                                Ok(()) => format!(
+                                    "Saved view {name:?} ({} views, F6 cycles)",
+                                    self.views.len()
+                                ),
+                                Err(e) => format!("View kept in memory; save failed: {e}"),
+                            },
+                            None => format!("Saved view {name:?} in memory (no config dir)"),
+                        };
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn cycle_view(&mut self) {
+        if self.views.is_empty() {
+            self.status = "No saved views yet - Ctrl+S saves the current filter".into();
+            return;
+        }
+        let next = self
+            .view_idx
+            .map(|i| (i + 1) % self.views.len())
+            .unwrap_or(0);
+        self.view_idx = Some(next);
+        let v = self.views[next].clone();
+        if let Some(src) = &v.source {
+            if self.sources.iter().any(|x| &x.id == src) && *src != self.current {
+                self.current = src.clone();
+                self.follow = None;
+                self.reload();
+            }
+        }
+        self.filter = v.filter.clone();
+        self.sort = v.sort;
+        self.scroll = 0;
+        self.selected = self.visible().first().map(|e| e.id);
+        self.status = format!("Saved view {}/{}: {}", next + 1, self.views.len(), v.name);
+    }
+
+    fn toggle_follow(&mut self) {
+        if self.follow.is_some() {
+            self.follow = None;
+            self.status = "Follow stopped".into();
+            return;
+        }
+        let Some(src) = self.current_source().cloned() else {
+            return;
+        };
+        let path = src
+            .id
+            .strip_prefix("file:")
+            .or_else(|| src.id.strip_prefix("crabby:"));
+        match path {
+            Some(path) => match TailWatcher::open(std::path::Path::new(path), &src.id, false) {
+                Ok(w) => {
+                    self.follow = Some(w);
+                    self.status = format!(
+                        "Following {} - new lines append live (Ctrl+F stops)",
+                        src.label
+                    );
+                }
+                Err(e) => self.status = e,
+            },
+            None => {
+                self.status = format!(
+                    "Follow is for plain log files; {} refreshes with F5",
+                    src.label
+                );
+            }
+        }
+    }
+
+    fn poll_follow(&mut self) -> bool {
+        let Some(w) = self.follow.as_mut() else {
+            return false;
+        };
+        match w.poll() {
+            Ok(batch) if !batch.events.is_empty() || batch.rotated => {
+                let n = batch.events.len();
+                let base = self.events.iter().map(|e| e.id).max().unwrap_or(0);
+                for (i, mut e) in batch.events.into_iter().enumerate() {
+                    e.id = base + 1 + i as u64;
+                    self.events.push(e);
+                }
+                // Bounded follow buffer: drop oldest past the cap.
+                const MAX_EVENTS: usize = 20_000;
+                if self.events.len() > MAX_EVENTS {
+                    self.events.drain(..self.events.len() - MAX_EVENTS);
+                }
+                self.status = if batch.rotated {
+                    format!("Log rotated; following new file (+{n} events)")
+                } else {
+                    format!("Following: +{n} new events ({} total)", self.events.len())
+                };
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                self.status = e;
+                self.follow = None;
+                true
+            }
+        }
     }
 
     fn do_clear(&mut self) {
@@ -680,7 +874,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     );
     text.draw_right(
         &mut p,
-        "Type to search · Up/Down select · Ctrl+E export · F5 refresh",
+        "Type to search · Ctrl+S save view · F6 views · Ctrl+F follow · Ctrl+E export · F5 refresh",
         l.table.right(),
         l.footer_y,
         13.0,
@@ -697,7 +891,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     panel(app, p, l.sidebar, t.radius_lg);
     text.draw(
         p,
-        "SOURCES",
+        tr(app.locale, Msg::Sources),
         l.sidebar.x() + 16.0,
         l.sidebar.y() + 28.0,
         12.0,
@@ -809,7 +1003,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Levels with toggles + counts.
     text.draw(
         p,
-        "LEVELS",
+        tr(app.locale, Msg::Levels),
         l.sidebar.x() + 16.0,
         l.levels_y + 18.0,
         12.0,
@@ -925,7 +1119,7 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
     if app.filter.query.is_empty() {
         text.draw(
             p,
-            "Search message, provider or level…",
+            tr(app.locale, Msg::Search),
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
@@ -1196,7 +1390,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let d = l.detail;
     text.draw(
         p,
-        "EVENT DETAIL",
+        tr(app.locale, Msg::EventDetail),
         d.x() + 16.0,
         d.y() + 26.0,
         12.0,
@@ -1549,6 +1743,41 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     if std::env::var("CRABBY_EV_DIALOG").is_ok_and(|v| v == "1") {
         app.confirm_clear = true;
     }
+    match std::env::var("CRABBY_EV_STATE").as_deref() {
+        Ok("filtered") => {
+            app.filter.query = "error".into();
+            app.filter.levels = LevelSet::at_least(Level::Warn);
+            app.selected = app.visible().first().map(|e| e.id);
+            app.status = "Saved view applied: errors and warnings".into();
+        }
+        Ok("empty") => {
+            app.filter.query = "no-such-event-zzz".into();
+            app.selected = None;
+            app.status = tr(app.locale, Msg::NoEvents).into();
+        }
+        Ok("views") => {
+            app.status = format!(
+                "{}: {} (Ctrl+S save, F6 cycle)",
+                tr(app.locale, Msg::SavedViews),
+                if app.views.is_empty() {
+                    "none yet".into()
+                } else {
+                    app.views
+                        .iter()
+                        .map(|v| v.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
+        }
+        Ok("following") => {
+            app.status = format!(
+                "{}: sample source (live tail appends new lines)",
+                tr(app.locale, Msg::Following)
+            );
+        }
+        _ => {}
+    }
     let (w, h) = (1280u32, 800u32);
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
@@ -1571,6 +1800,18 @@ fn main() {
     }
     if args.list_sources {
         print_sources();
+        return;
+    }
+    if args.list_views {
+        let views = default_views_path()
+            .and_then(|p| load_views(&p).ok())
+            .unwrap_or_default();
+        if views.is_empty() {
+            println!("(no saved views; Ctrl+S in the window saves the current filter)");
+        }
+        for v in &views {
+            println!("{}", v.summary());
+        }
         return;
     }
     if args.once {
@@ -1683,10 +1924,16 @@ fn main() {
                     Key::F(5) => app.reload(),
                     Key::Char('r') if modifiers.primary() => app.reload(),
                     Key::Char('e') if modifiers.primary() => app.export(),
+                    Key::Char('s') if modifiers.primary() => app.save_current_view(),
+                    Key::Char('f') if modifiers.primary() => app.toggle_follow(),
+                    Key::F(6) => app.cycle_view(),
                     _ => dirty = false,
                 }
             }
             _ => {}
+        }
+        if app.poll_follow() {
+            dirty = true;
         }
         if dirty {
             let scale = window.scale_factor();

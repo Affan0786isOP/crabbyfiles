@@ -84,8 +84,14 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         ) | ("notifications", "list" | "search")
             | ("wm", "list_windows")
             | ("search", "search")
-            | ("eventviewer", "load" | "query" | "export")
-            | ("settings", "get" | "audit" | "list")
+            | (
+                "eventviewer",
+                "load" | "query" | "export" | "describe" | "apply_view" | "list_views"
+            )
+            | (
+                "settings",
+                "get" | "audit" | "list" | "history" | "export" | "search" | "plan_import"
+            )
             | ("security", "audit")
             | ("devmgr", "audit")
     )
@@ -107,6 +113,7 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
             | ("shell", "launch_app")
             | ("launcher", "launch")
             | ("wm", "close")
+            | ("settings", "import")
     )
 }
 
@@ -614,6 +621,11 @@ impl SemanticApp for SettingsApp {
             desc("settings", "plan_reset", "Plan a reset (id, category:Name, or all) without mutating", false, false, schema(&[("target", "string", false)])),
             desc("settings", "reset", "Reset one setting, a category, or all; sensitive/category/all resets need host confirmation", true, true, schema(&[("target", "string", false)])),
             desc("settings", "audit", "Recent settings agent audit entries, including denials", false, false, schema(&[])),
+            desc("settings", "search", "Ranked multi-token search over core + extension settings (keywords, accent-folded); returns deep-links", false, false, schema(&[("query", "string", true)])),
+            desc("settings", "history", "Recent local settings changes (sensitive values redacted at write time)", false, false, schema(&[("limit", "integer", false)])),
+            desc("settings", "export", "Export the settings document as text; sensitive values are redacted, never returned", false, false, schema(&[])),
+            desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys) without writing", false, false, schema(&[("text", "string", true)])),
+            desc("settings", "import", "Apply a validated settings import as a merge; sensitive keys refused; host confirmation required", true, true, schema(&[("text", "string", true)])),
         ]
     }
 
@@ -625,6 +637,18 @@ impl SemanticApp for SettingsApp {
                 .plan_set(arg_str(args, "id")?, arg_str(args, "value")?)
                 .map_err(err),
             "reset" => self.api.plan_reset(opt_str(args, "target")).map_err(err),
+            "import" => {
+                let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                let preview =
+                    crabby_shell::settings_bundle::import_preview(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
+                Ok(format!(
+                    "import {} changed, {} unchanged, {} refused",
+                    preview.changed.len(),
+                    preview.unchanged,
+                    preview.refused.len()
+                ))
+            }
             other => Ok(format!("settings.{other}")),
         }
     }
@@ -701,6 +725,104 @@ impl SemanticApp for SettingsApp {
                 mutated(
                     Json::obj(vec![("status", Json::s(status))]),
                     "no undo for reset",
+                )
+            }
+            "search" => {
+                let query = arg_str(args, "query")?;
+                let snapshot = crabby_shell::settings::snapshot();
+                let mut all = Vec::new();
+                for cat in crabby_shell::settings::Category::ALL {
+                    for row in crabby_shell::settings::rows(cat, &self.api.settings, &snapshot) {
+                        all.push((cat, row));
+                    }
+                    for row in crabby_shell::settings_registry::category_rows(cat) {
+                        all.push((cat, row));
+                    }
+                }
+                let hits = crabby_shell::settings_registry::search(query, &all);
+                read(Json::obj(vec![(
+                    "hits",
+                    Json::Arr(
+                        hits.iter()
+                            .take(50)
+                            .map(|h| {
+                                Json::obj(vec![
+                                    (
+                                        "link",
+                                        Json::s(crabby_shell::settings_registry::deep_link(
+                                            h.category, &h.row.id,
+                                        )),
+                                    ),
+                                    ("label", Json::s(&h.row.label)),
+                                    ("score", Json::Num(h.score as f64)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "history" => {
+                let limit = opt_u64(args, "limit").unwrap_or(20).min(200) as usize;
+                read(Json::obj(vec![(
+                    "entries",
+                    Json::Arr(
+                        crabby_shell::settings_bundle::recent_history(limit)
+                            .iter()
+                            .map(|e| {
+                                Json::obj(vec![
+                                    ("unix_secs", Json::Num(e.unix_secs as f64)),
+                                    ("id", Json::s(&e.id)),
+                                    ("value", Json::s(&e.value)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "export" => {
+                let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                read(Json::obj(vec![(
+                    "text",
+                    Json::s(crabby_shell::settings_bundle::export_text(&current)),
+                )]))
+            }
+            "plan_import" => {
+                let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                let preview =
+                    crabby_shell::settings_bundle::import_preview(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
+                read(Json::obj(vec![
+                    (
+                        "changed",
+                        Json::Arr(preview.changed.iter().map(Json::s).collect()),
+                    ),
+                    ("unchanged", Json::Num(preview.unchanged as f64)),
+                    (
+                        "refused",
+                        Json::Arr(preview.refused.iter().map(Json::s).collect()),
+                    ),
+                ]))
+            }
+            "import" => {
+                if !confirmed {
+                    return Err(err("settings.import requires host confirmation".to_string()));
+                }
+                let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                let (merged, preview) =
+                    crabby_shell::settings_bundle::import_apply(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
+                crabby_shell::settings::write_config_document(&merged)
+                    .map_err(|e| err(format!("save settings: {e}")))?;
+                let _ = crabby_shell::settings_bundle::record_history(
+                    "settings.import",
+                    &format!("{} keys (agent)", preview.changed.len()),
+                );
+                mutated(
+                    Json::obj(vec![
+                        ("changed", Json::Num(preview.changed.len() as f64)),
+                        ("refused", Json::Num(preview.refused.len() as f64)),
+                    ]),
+                    "no undo for import; re-import the previous export",
                 )
             }
             "audit" => read(Json::obj(vec![(
@@ -786,6 +908,7 @@ impl NotificationsApp {
                 can_invoke_actions: true,
                 can_manage_focus: true,
                 can_manage_permissions: true,
+                can_post: true,
                 require_confirmation: true,
             },
         ))
@@ -822,7 +945,18 @@ impl SemanticApp for NotificationsApp {
             .iter()
             .map(|a| {
                 let (mutates, input) = match a.name {
-                    "list" | "summary" | "history" => (false, schema(&[])),
+                    "list" | "summary" | "history" | "health" => (false, schema(&[])),
+                    "post" => (
+                        true,
+                        schema(&[
+                            ("app_id", "string", true),
+                            ("app_name", "string", false),
+                            ("title", "string", true),
+                            ("body", "string", false),
+                            ("urgency", "string", false),
+                            ("group", "string", false),
+                        ]),
+                    ),
                     "dismiss" => (true, schema(&[("id", "integer", true)])),
                     "snooze" => (
                         true,
@@ -906,6 +1040,45 @@ impl SemanticApp for NotificationsApp {
                     ("history", Json::Num(s.history as f64)),
                     ("focus", Json::s(s.focus.label())),
                 ]))
+            }
+            "health" => {
+                let line = self.api.health(now).map_err(err)?;
+                read(Json::obj(vec![("health", Json::s(line))]))
+            }
+            "post" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let mut new = crabby_notifications::model::NewNotification::new(
+                    &app_id,
+                    opt_str(args, "app_name").unwrap_or(&app_id),
+                    arg_str(args, "title")?,
+                    opt_str(args, "body").unwrap_or(""),
+                );
+                if let Some(u) = opt_str(args, "urgency") {
+                    new.urgency =
+                        crabby_notifications::model::Urgency::parse(u).ok_or_else(|| {
+                            BusError::InvalidInput {
+                                reason: format!("unknown urgency {u:?} (low|normal|critical)"),
+                            }
+                        })?;
+                }
+                if let Some(g) = opt_str(args, "group") {
+                    new = new.group(g);
+                }
+                let outcome = self.api.post(new, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        (
+                            "id",
+                            outcome
+                                .id
+                                .map(|v| Json::Num(v as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        ("delivery", Json::s(outcome.delivery.label())),
+                        ("replaced", Json::Bool(outcome.replaced)),
+                    ]),
+                    "dismiss the posted id to undo",
+                )
             }
             "history" => {
                 let n = self.api.history(now).map_err(err)?.len();
@@ -2696,6 +2869,11 @@ impl SemanticApp for DevmgrApp {
             desc("devmgr", "get", "Get one device by id", false, false, schema(&[("id", "string", true)])),
             desc("devmgr", "perform", "Enable/disable/uninstall/update_driver/rescan; operator/admin permission is granted by the bus grant plus host confirmation, update_driver is not implemented in the facade", true, true, schema(&[("action", "string", true), ("id", "string", false)])),
             desc("devmgr", "audit", "Device action audit log, including denials", false, false, schema(&[])),
+            desc("devmgr", "health", "Health summary: totals by severity and devices needing attention", false, false, schema(&[])),
+            desc("devmgr", "categories", "Device counts per category", false, false, schema(&[])),
+            desc("devmgr", "diagnose", "Evidence-backed diagnosis for one device", false, false, schema(&[("id", "string", true)])),
+            desc("devmgr", "export", "Inventory export as csv or text (point-in-time snapshot)", false, false, schema(&[("format", "string", false)])),
+            desc("devmgr", "accessibility_tree", "Semantic accessibility tree (roles/labels/selection)", false, false, schema(&[])),
         ]
     }
     fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
@@ -2810,6 +2988,93 @@ impl SemanticApp for DevmgrApp {
                         .collect(),
                 ),
             )])),
+            "health" => {
+                let h = crabby_devmgr::health_summary(self.manager.devices());
+                read(Json::obj(vec![
+                    ("total", Json::Num(h.total as f64)),
+                    ("ok", Json::Num(h.ok as f64)),
+                    ("info", Json::Num(h.info as f64)),
+                    ("warning", Json::Num(h.warning as f64)),
+                    ("problem", Json::Num(h.problem as f64)),
+                    (
+                        "attention",
+                        Json::Arr(h.attention_ids.iter().map(|id| Json::s(id)).collect()),
+                    ),
+                ]))
+            }
+            "categories" => read(Json::obj(vec![(
+                "categories",
+                Json::Arr(
+                    self.manager
+                        .category_counts()
+                        .iter()
+                        .map(|(c, n)| {
+                            Json::obj(vec![
+                                ("category", Json::s(c.short_label())),
+                                ("count", Json::Num(*n as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            )])),
+            "diagnose" => {
+                let id = arg_str(args, "id")?;
+                let d = self
+                    .manager
+                    .get_device(id)
+                    .ok_or_else(|| BusError::NotFound {
+                        reason: format!("no device with id {id:?}"),
+                    })?;
+                let diag = crabby_devmgr::diagnose(d);
+                read(Json::obj(vec![
+                    ("severity", Json::s(diag.severity.label())),
+                    ("headline", Json::s(&diag.headline)),
+                    ("detail", Json::s(&diag.detail)),
+                    (
+                        "evidence",
+                        Json::Arr(diag.evidence.iter().map(|e| Json::s(e)).collect()),
+                    ),
+                    (
+                        "next_steps",
+                        Json::Arr(diag.next_steps.iter().map(|e| Json::s(e)).collect()),
+                    ),
+                ]))
+            }
+            "export" => {
+                let fmt = opt_str(args, "format").unwrap_or("csv");
+                let body = match fmt {
+                    "csv" => crabby_devmgr::export_csv(self.manager.devices()),
+                    "text" => crabby_devmgr::export_text(self.manager.devices()),
+                    other => {
+                        return Err(err(format!("unknown export format {other:?} (csv|text)")))
+                    }
+                };
+                read(Json::obj(vec![
+                    ("format", Json::s(fmt)),
+                    ("body", Json::s(&body)),
+                ]))
+            }
+            "accessibility_tree" => read(Json::obj(vec![(
+                "nodes",
+                Json::Arr(
+                    crabby_devmgr::accessibility_tree(
+                        self.manager.devices(),
+                        None,
+                        None,
+                        crabby_devmgr::Locale::En,
+                    )
+                    .iter()
+                    .map(|n| {
+                        Json::obj(vec![
+                            ("role", Json::s(n.role)),
+                            ("label", Json::s(&n.label)),
+                            ("selected", Json::Bool(n.selected)),
+                            ("level", Json::Num(n.level as f64)),
+                        ])
+                    })
+                    .collect(),
+                ),
+            )])),
             other => Err(unknown("devmgr", other)),
         }
     }
@@ -2890,6 +3155,8 @@ impl SemanticApp for DiskmgrApp {
     }
     fn descriptors(&self) -> Vec<ActionDescriptor> {
         vec![
+            desc("diskmgr", "health", "Disk/partition/volume counts and attention summary", false, false, schema(&[])),
+            desc("diskmgr", "fstab", "Parsed /etc/fstab entries (read-only model)", false, false, schema(&[])),
             desc("diskmgr", "list", "List disks and volumes from the live snapshot", false, false, schema(&[])),
             desc("diskmgr", "actions_for", "Actions for a disk/partition/mount id with permission and risk", false, false, schema(&[("id", "string", true)])),
             desc("diskmgr", "plan", "Plan a disk action without executing; destructive kinds are disabled in the facade", false, false, schema(&[("kind", "string", true), ("id", "string", true)])),
@@ -2921,6 +3188,25 @@ impl SemanticApp for DiskmgrApp {
     ) -> Result<CallOutcome, BusError> {
         guard_args(args)?;
         match action {
+            "health" => read(Json::obj(vec![(
+                "summary",
+                Json::s(self.manager.health_summary()),
+            )])),
+            "fstab" => read(Json::obj(vec![(
+                "entries",
+                Json::Arr(
+                    crabby_diskmgr::read_fstab()
+                        .iter()
+                        .map(|e| {
+                            Json::obj(vec![
+                                ("spec", Json::s(&e.spec)),
+                                ("mount_point", Json::s(&e.mount_point)),
+                                ("fs_type", Json::s(&e.fs_type)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            )])),
             "list" => read(Json::obj(vec![
                 (
                     "disks",
@@ -3116,6 +3402,42 @@ impl SemanticApp for EventViewerApp {
             ),
             desc(
                 "eventviewer",
+                "list_views",
+                "List saved views (named filter presets)",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "eventviewer",
+                "save_view",
+                "Save current query as a named view (viewer state only)",
+                true,
+                true,
+                schema(&[
+                    ("name", "string", true),
+                    ("query", "string", false),
+                    ("source_id", "string", false),
+                ]),
+            ),
+            desc(
+                "eventviewer",
+                "apply_view",
+                "Apply a saved view, loading its source",
+                true,
+                true,
+                schema(&[("name", "string", true), ("limit", "integer", false)]),
+            ),
+            desc(
+                "eventviewer",
+                "describe",
+                "Accessibility description of the loaded view",
+                false,
+                false,
+                schema(&[("query", "string", false)]),
+            ),
+            desc(
+                "eventviewer",
                 "clear_view",
                 "Clear the in-memory view (never system logs)",
                 true,
@@ -3226,6 +3548,52 @@ impl SemanticApp for EventViewerApp {
                 let text = self.api.export(format, &filter).map_err(err)?;
                 read(Json::obj(vec![("export", Json::s(text))]))
             }
+            "list_views" => {
+                let views = self.api.list_views().map_err(err)?;
+                read(Json::obj(vec![(
+                    "views",
+                    Json::Arr(views.iter().map(|v| Json::s(v)).collect()),
+                )]))
+            }
+            "save_view" => {
+                let view = crabby_eventviewer::SavedView::new(
+                    arg_str(args, "name")?,
+                    opt_str(args, "source_id").map(|s| s.to_string()),
+                    filter.clone(),
+                    crabby_eventviewer::EventSort::Newest,
+                )
+                .map_err(err)?;
+                self.api.save_view(view).map_err(err)?;
+                mutated(
+                    Json::obj(vec![("saved", Json::Bool(true))]),
+                    "saved view can be overwritten or deleted",
+                )
+            }
+            "apply_view" => {
+                let (applied, sort) = self
+                    .api
+                    .apply_view(
+                        arg_str(args, "name")?,
+                        opt_u64(args, "limit").unwrap_or(1000) as usize,
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("query", Json::s(applied.query)),
+                    ("sort", Json::s(sort.label())),
+                ]))
+            }
+            "describe" => {
+                let current = self
+                    .loaded
+                    .as_ref()
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_default();
+                let nodes = self.api.describe(&filter, &current).map_err(err)?;
+                read(Json::obj(vec![(
+                    "nodes",
+                    Json::Arr(nodes.iter().map(|n| Json::s(n)).collect()),
+                )]))
+            }
             "clear_view" => {
                 let previous = self.loaded.clone();
                 let n = self.api.clear_view(confirmed).map_err(err)?;
@@ -3328,6 +3696,9 @@ impl SemanticApp for ServicesApp {
             desc("services", "list", "List discovered services", false, false, schema(&[("query", "string", false)])),
             desc("services", "get", "Get one service by id or name", false, false, schema(&[("id", "string", true)])),
             desc("services", "actions_for", "Per-action availability, command preview and undo note for a service", false, false, schema(&[("id", "string", true)])),
+            desc("services", "health", "Service health summary: counts, unknown/masked, verdict", false, false, schema(&[])),
+            desc("services", "dependencies", "Requires/Wants/After/Before/Conflicts for one service", false, false, schema(&[("id", "string", true)])),
+            desc("services", "export", "Export discovered services as CSV", false, false, schema(&[])),
             desc("services", "request_action", "Start/stop/restart/enable/disable a service (system services usually need privilege; the facade reports it)", true, true, schema(&[("id", "string", true), ("action", "string", true)])),
         ]
     }
@@ -3400,6 +3771,36 @@ impl SemanticApp for ServicesApp {
                     ),
                 )]))
             }
+            "health" => {
+                let h = self.api.health().map_err(err)?;
+                read(Json::obj(vec![
+                    ("total", Json::Num(h.counts.total as f64)),
+                    ("running", Json::Num(h.counts.running as f64)),
+                    ("stopped", Json::Num(h.counts.stopped as f64)),
+                    ("failed", Json::Num(h.counts.failed as f64)),
+                    ("unknown", Json::Num(h.unknown as f64)),
+                    ("masked", Json::Num(h.masked as f64)),
+                    ("verdict", Json::s(h.verdict)),
+                ]))
+            }
+            "dependencies" => {
+                let id = arg_str(args, "id")?;
+                let svc = self.api.get(id).map_err(err)?;
+                let det = crabby_services::service_detail(svc.backend, &svc.id).map_err(err)?;
+                let arr = |v: &[String]| Json::Arr(v.iter().map(|x| Json::s(x)).collect());
+                read(Json::obj(vec![
+                    ("id", Json::s(det.id)),
+                    ("requires", arr(&det.requires)),
+                    ("wants", arr(&det.wants)),
+                    ("after", arr(&det.after)),
+                    ("before", arr(&det.before)),
+                    ("conflicts", arr(&det.conflicts)),
+                ]))
+            }
+            "export" => read(Json::obj(vec![(
+                "csv",
+                Json::s(self.api.export_csv().map_err(err)?),
+            )])),
             "request_action" => {
                 let verb = arg_str(args, "action")?;
                 let act = crabby_services::Action::ALL
@@ -3893,6 +4294,9 @@ impl SemanticApp for RecoveryApp {
             desc("recovery", "list", "Providers, restore points, boot and reset options", false, false, schema(&[])),
             desc("recovery", "get", "Get one recovery object by id (provider:/boot:/reset:/backup:/point)", false, false, schema(&[("id", "string", true)])),
             desc("recovery", "plan_create", "Plan restore-point creation (plan only; execution is disabled, admin ack/typed phrase never taken from agent args)", true, true, schema(&[("provider_id", "string", true), ("label", "string", false)])),
+            desc("recovery", "health", "Readiness score, reasons and evidence-based recommendations", false, false, schema(&[])),
+            desc("recovery", "export", "Inventory export as CSV (providers, points, backups)", false, false, schema(&[])),
+            desc("recovery", "plan_retention", "Plan restore-point retention thinning (plan only; pruning disabled)", true, true, schema(&[("keep_last", "number", false)])),
             desc("recovery", "plan_drive", "Plan a recovery drive (plan only; writing is disabled)", true, true, schema(&[("label", "string", false)])),
         ]
     }
@@ -3908,6 +4312,17 @@ impl SemanticApp for RecoveryApp {
             "summary" => read(self.dispatch("recovery.summary", "", "")?),
             "list" => read(self.dispatch("recovery.list", "", "")?),
             "get" => read(self.dispatch("recovery.get", arg_str(args, "id")?, "")?),
+            "health" => read(self.dispatch("recovery.health", "", "")?),
+            "export" => read(self.dispatch("recovery.export", "", "")?),
+            "plan_retention" => {
+                let keep = args
+                    .get("keep_last")
+                    .and_then(|v| v.as_f64())
+                    .map(|n| (n as i64).to_string())
+                    .unwrap_or_default();
+                let result = self.dispatch("recovery.plan_retention", "", &keep)?;
+                mutated(result, "plan only; nothing pruned, nothing to undo")
+            }
             "plan_create" => {
                 let result = self.dispatch(
                     "recovery.plan_create",

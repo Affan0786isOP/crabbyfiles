@@ -16,6 +16,7 @@ pub mod settings_accounts;
 pub mod settings_apps;
 pub mod settings_backends;
 pub mod settings_backends_platform;
+pub mod settings_bundle;
 pub mod settings_control_applets;
 pub mod settings_devices;
 pub mod settings_display;
