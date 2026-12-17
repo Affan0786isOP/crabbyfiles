@@ -15,18 +15,19 @@
 //!   at a corrupt config backs up the wrong thing.
 //! - Disabled and Manual jobs never run; Overdue jobs run only
 //!   under [`CatchUpPolicy::RunOnceNow`].
-//! - A per-job lock file (`<job-dir>/.daemon.lock`, created with
-//!   `create_new`) prevents overlapping runs of the same job
-//!   from two ticks/hosts. A lock that already exists is
-//!   reported, never blindly deleted: it may be a live run, and
-//!   only a human (or a host that knows the owner died) removes
-//!   a stale one.
+//! - Overlapping runs of the same job (two ticks/hosts, or a
+//!   tick racing a manual backup/GC/restore/retention) are
+//!   prevented by the shared per-job inter-process lock
+//!   ([`crate::lock`]) that `run_backup` itself takes; a tick
+//!   that finds it held reports `Locked` and deletes nothing.
+//!   A crash-leftover lock is never stolen automatically — a
+//!   human breaks it via the lock plan/confirm flow.
 //! - One job's failure does not stop the others; every outcome
 //!   is reported per job.
 //! - Retention is never run implicitly, here or anywhere.
 
 use crate::planning::{assess_job, last_success_from_history, CatchUpPolicy, DueState};
-use crate::{load_history, run_backup, BackupJob, Result, Retention, Schedule};
+use crate::{load_history, run_backup, BackupError, BackupJob, Result, Retention, Schedule};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -86,49 +87,18 @@ pub fn run_due_jobs(
                     },
                 };
             }
-            // Per-job lock: create_new or report Locked. The
-            // job dir may not exist yet (first run).
-            if let Err(e) = fs::create_dir_all(job.job_dir()) {
-                return JobTickReport {
-                    job_id: job.id.clone(),
-                    outcome: JobOutcome::Failed {
-                        error: e.to_string(),
-                    },
-                };
-            }
-            let lock_path = job.job_dir().join(".daemon.lock");
-            let mut lock = match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return JobTickReport {
-                        job_id: job.id.clone(),
-                        outcome: JobOutcome::Locked,
-                    };
-                }
-                Err(e) => {
-                    return JobTickReport {
-                        job_id: job.id.clone(),
-                        outcome: JobOutcome::Failed {
-                            error: e.to_string(),
-                        },
-                    };
-                }
-            };
-            let _ = writeln!(lock, "pid {} started {now_unix}", std::process::id());
+            // run_backup takes the shared per-job lock itself;
+            // contention (another tick/host, or GC/restore/
+            // retention of this job) is reported, not queued.
             let outcome = match run_backup(job, now_unix) {
                 Ok(report) => JobOutcome::Ran {
                     snapshot_id: report.snapshot_id,
                 },
+                Err(BackupError::Locked(_)) => JobOutcome::Locked,
                 Err(e) => JobOutcome::Failed {
                     error: e.to_string(),
                 },
             };
-            drop(lock);
-            let _ = fs::remove_file(&lock_path);
             JobTickReport {
                 job_id: job.id.clone(),
                 outcome,

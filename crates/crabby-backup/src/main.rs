@@ -1636,6 +1636,79 @@ fn main() {
         }
         return;
     }
+    if args.lock_break_plan.is_some() || args.lock_break_execute.is_some() {
+        // Plan/confirm stale-lock break: plan prints the owner
+        // and a confirmation token and deletes nothing; execute
+        // requires that exact token, so it can only break the
+        // lock contents the human actually saw.
+        let (id, confirm_token) = match &args.lock_break_execute {
+            Some(spec) => match spec.rsplit_once(':') {
+                Some((id, token)) if !id.is_empty() && !token.is_empty() => {
+                    (id.to_string(), Some(token.to_string()))
+                }
+                _ => {
+                    eprintln!("crabby-backup: --lock-break-execute needs <id>:<token> from --lock-break-plan");
+                    std::process::exit(2);
+                }
+            },
+            None => (args.lock_break_plan.clone().unwrap(), None),
+        };
+        let Some(path) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(path) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    path.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let Some(job) = jobs.iter().find(|j| j.id == id) else {
+            eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+            std::process::exit(2);
+        };
+        match plan_lock_break(&job.job_dir()) {
+            Ok(plan) => {
+                println!("{}: leftover job lock:", job.id);
+                println!("{}", plan.summary());
+                match confirm_token {
+                    None => println!(
+                        "nothing deleted; if that owner process is dead, re-run with --lock-break-execute {}:{}",
+                        job.id,
+                        plan.confirmation_token()
+                    ),
+                    Some(token) if token == plan.confirmation_token() => {
+                        match execute_lock_break(&plan) {
+                            Ok(removed) => println!(
+                                "{}: broke {removed} lock file(s); the job can run again",
+                                job.id
+                            ),
+                            Err(e) => {
+                                eprintln!("crabby-backup: lock break failed: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        eprintln!(
+                            "crabby-backup: confirmation token does not match the current lock; re-run --lock-break-plan {} and confirm the owner is dead",
+                            job.id
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: lock break planning failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.gc_plan.is_some() || args.gc_execute.is_some() {
         let execute = args.gc_execute.is_some();
         let id = args.gc_execute.as_ref().or(args.gc_plan.as_ref()).unwrap();
