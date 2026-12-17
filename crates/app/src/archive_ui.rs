@@ -18,9 +18,16 @@
 //! from beside it (a missing volume is reported by name), and
 //! split entries reassemble across volumes; solid, PPMd-block
 //! and VM-filter RAR entries report an honest unsupported
-//! error, and encrypted RAR entries need the Crabby Archive
-//! password prompt (RAR4 AES-128 and RAR5 AES-256 stored/header
-//! decryption live there; this browser has no prompt).
+//! error. Encrypted archives prompt for their password here
+//! (masked modal, wrong-password retry, cancel): ZipCrypto /
+//! WinZip AES ZIP, AES-256 7z entries and headers, and RAR4
+//! AES-128 / RAR5 AES-256 stored entries and headers decrypt
+//! through core's `*_with_password` APIs. The password is used
+//! for exactly one operation, scrubbed, and never retained,
+//! logged, or persisted — the next encrypted operation prompts
+//! again. ZIP strong encryption and compressed/solid RAR
+//! entries refuse with their reason and never prompt for a
+//! password that cannot help.
 //! Extraction restores
 //! stored modification times (files as written, explicit
 //! directories deepest-first after children; entries with no
@@ -30,12 +37,17 @@
 
 use crate::*;
 use crabby_core::archive::{
-    create_contained_dir, detect_format, extract_archive_with_report, list_archive, prepare_dest,
-    read_archive_entry, write_contained_file, ArchiveEntry, ArchiveFormat, ExtractionBudget,
+    create_contained_dir, detect_format, extract_archive_with_password_and_report,
+    list_archive_with_password, prepare_dest, read_archive_entry_with_password,
+    write_contained_file, ArchiveEntry, ArchiveError, ArchiveFormat, ExtractionBudget,
     ExtractionReport, MtimeRestorer, ZipWriter,
+};
+use crabby_core::password_prompt::{
+    password_required, scrub_password, wrong_password, PasswordPrompt,
 };
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 use crabby_core::tar::{gzip, TarWriter};
+use std::rc::Rc;
 
 /// Largest archive we will load into memory for browsing.
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -153,11 +165,13 @@ pub(crate) struct ArchiveRow {
     pub index: Option<usize>,
     /// Entries at or under this row (1 for a plain file).
     pub count: usize,
+    /// This row (or anything under it) is password-protected.
+    pub encrypted: bool,
 }
 
 impl ArchiveRow {
     fn kind_label(&self) -> String {
-        if self.is_dir {
+        let base = if self.is_dir {
             crate::i18n::t("kind.folder")
         } else if self.is_symlink {
             crate::i18n::t("kind.link")
@@ -168,6 +182,11 @@ impl ArchiveRow {
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .unwrap_or_default();
             crate::i18n::kind_label(crabby_core::Kind::from_extension(&ext))
+        };
+        if self.encrypted {
+            format!("{base} · {}", crate::i18n::t("common.password"))
+        } else {
+            base
         }
     }
 }
@@ -211,6 +230,7 @@ pub(crate) fn rows_for(entries: &[ArchiveEntry], dir: &str) -> Vec<ArchiveRow> {
                 row.index = Some(index);
                 row.is_symlink = is_symlink_mode(entry.mode);
             }
+            row.encrypted |= entry.encrypted;
             continue;
         }
         rows.push(ArchiveRow {
@@ -226,6 +246,7 @@ pub(crate) fn rows_for(entries: &[ArchiveEntry], dir: &str) -> Vec<ArchiveRow> {
                 Some(index)
             },
             count: 1,
+            encrypted: entry.encrypted,
         });
     }
     rows.sort_by(|a, b| {
@@ -398,14 +419,20 @@ impl CompressFormat {
 /// preserving names below `dir`. Returns the extraction report
 /// (files written plus modification-time accounting); symlink and
 /// unsafe entries are skipped. Existing files are overwritten.
+///
+/// Every chosen file is decoded once before anything is written
+/// (the verify pass): a password-required or wrong-password
+/// failure therefore aborts with `dest` untouched, so the caller
+/// can prompt/retry against the same destination. Other
+/// undecodable entries (tar devices/fifos, corrupt payloads) are
+/// skipped in both passes, as before.
 pub(crate) fn extract_selected(
-    read: &dyn Fn(usize) -> Result<Vec<u8>, String>,
+    read: &dyn Fn(usize) -> Result<Vec<u8>, ArchiveError>,
     entries: &[ArchiveEntry],
     dir: &str,
     selected: &HashSet<String>,
     dest: &Path,
-) -> Result<ExtractionReport, String> {
-    let dest = prepare_dest(dest).map_err(|e| e.to_string())?;
+) -> Result<ExtractionReport, ArchiveError> {
     let prefix = if dir.is_empty() {
         String::new()
     } else {
@@ -431,29 +458,47 @@ pub(crate) fn extract_selected(
         if is_symlink_mode(entry.mode) {
             continue;
         }
-        budget
-            .check_entry(if entry.is_dir { 0 } else { entry.size }, None)
-            .map_err(|e| e.to_string())?;
+        budget.check_entry(if entry.is_dir { 0 } else { entry.size }, None)?;
         chosen.push((index, entry, rest.to_string()));
     }
+    // Verify pass (see fn docs): password failures abort before
+    // `dest` is created; anything else undecodable is skipped.
+    let mut skip: HashSet<usize> = HashSet::new();
+    for (index, entry, _) in &chosen {
+        if entry.is_dir {
+            continue;
+        }
+        match read(*index) {
+            Ok(bytes) => {
+                if bytes.len() as u64 != entry.size {
+                    // Declared size lied; the budget was charged the
+                    // declared size, so refuse rather than write more.
+                    return Err(ArchiveError::Invalid("archive entry size mismatch"));
+                }
+            }
+            Err(e) if password_required(&e) || wrong_password(&e) => return Err(e),
+            Err(_) => {
+                skip.insert(*index);
+            }
+        }
+    }
+    let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
     for (index, entry, rest) in chosen {
         if entry.is_dir {
-            let path = create_contained_dir(&dest, &rest).map_err(|e| e.to_string())?;
+            let path = create_contained_dir(&dest, &rest)?;
             mtimes.dir(&path, entry.modified_unix);
-        } else {
-            // Non-regular entries (tar devices/fifos) error here and
-            // are skipped rather than aborting the whole extract.
-            let Ok(bytes) = read(index) else {
-                continue;
+        } else if !skip.contains(&index) {
+            let bytes = match read(index) {
+                Ok(bytes) => bytes,
+                Err(e) if password_required(&e) || wrong_password(&e) => return Err(e),
+                Err(_) => continue,
             };
             if bytes.len() as u64 != entry.size {
-                // Declared size lied; the budget was charged the
-                // declared size, so refuse rather than write more.
-                return Err(format!("archive entry size mismatch: {}", entry.name));
+                return Err(ArchiveError::Invalid("archive entry size mismatch"));
             }
-            let path = write_contained_file(&dest, &rest, &bytes).map_err(|e| e.to_string())?;
+            let path = write_contained_file(&dest, &rest, &bytes)?;
             mtimes.file(&path, entry.modified_unix);
             written.push(path);
         }
@@ -467,29 +512,31 @@ pub(crate) fn extract_selected(
 }
 
 /// Extract everything under `dest` via the core extractor (which
-/// streams sparse tar files and skips links/devices). A lone
+/// streams sparse tar files and skips links/devices), with an
+/// optional password for encrypted entries/headers. A lone
 /// single-file entry keeps the name shown in the listing.
 pub(crate) fn extract_all(
     data: &[u8],
     entries: &[ArchiveEntry],
     dest: &Path,
     rar_set: Option<&crabby_core::rar::RarVolumeSet>,
-) -> Result<ExtractionReport, String> {
+    password: Option<&[u8]>,
+) -> Result<ExtractionReport, ArchiveError> {
     // A complete RAR volume set extracts through core's set
     // extractor (split stored entries reassemble across volumes,
     // with zip-slip/budget/CRC pre-checks before writing).
     if let Some(set) = rar_set {
-        return set.extract_with_report(dest).map_err(|e| e.to_string());
+        return set.extract_with_password_and_report(dest, password);
     }
     if entries.len() == 1 && !entries[0].is_dir {
         let name = normalize_entry_name(&entries[0].name)
-            .ok_or_else(|| crate::i18n::t("archive.unsafe_entry"))?;
-        ExtractionBudget::default()
-            .check_single(entries[0].size, None)
-            .map_err(|e| e.to_string())?;
-        let dest = prepare_dest(dest).map_err(|e| e.to_string())?;
-        let bytes = read_archive_entry(data, 0).map_err(|e| e.to_string())?;
-        let path = write_contained_file(&dest, &name, &bytes).map_err(|e| e.to_string())?;
+            .ok_or(ArchiveError::UnsafePath(entries[0].name.clone()))?;
+        ExtractionBudget::default().check_single(entries[0].size, None)?;
+        // Read before creating dest: a password failure must
+        // leave the destination untouched for prompt/retry.
+        let bytes = read_archive_entry_with_password(data, 0, password)?;
+        let dest = prepare_dest(dest)?;
+        let path = write_contained_file(&dest, &name, &bytes)?;
         let mut mtimes = MtimeRestorer::new();
         mtimes.file(&path, entries[0].modified_unix);
         let (mtimes_restored, mtime_warnings) = mtimes.finish();
@@ -499,7 +546,7 @@ pub(crate) fn extract_all(
             mtime_warnings,
         });
     }
-    extract_archive_with_report(data, dest).map_err(|e| e.to_string())
+    extract_archive_with_password_and_report(data, dest, password)
 }
 
 // ---- session -------------------------------------------------------------
@@ -510,13 +557,19 @@ pub(crate) struct ArchiveSession {
     /// Name shown in the header (the archive's file name).
     pub display: String,
     pub format: ArchiveFormat,
-    pub data: Vec<u8>,
+    /// Archive bytes, shared with a pending password prompt
+    /// when one is waiting on this session's operation.
+    pub data: Rc<[u8]>,
     /// Complete RAR volume set when opened from a split set on
     /// disk (`data` is then empty; reads go through the set).
     pub rar_set: Option<crabby_core::rar::RarVolumeSet>,
     pub entries: Vec<ArchiveEntry>,
     /// Entries hidden because their names are unsafe.
     pub skipped: usize,
+    /// The listing itself was encrypted (7z/RAR header): entry
+    /// reads need the password again even when the entry data
+    /// is plain, because it is never retained.
+    pub header_encrypted: bool,
     /// Current virtual directory, `""` at the root.
     pub dir: String,
     pub rows: Vec<ArchiveRow>,
@@ -543,15 +596,24 @@ fn rar_archive_entries(set: &crabby_core::rar::RarVolumeSet) -> Vec<ArchiveEntry
             } else {
                 e.mode
             },
+            encrypted: e.encrypted,
+            decryptable: e.is_decryptable_stored(),
         })
         .collect()
 }
 
 impl ArchiveSession {
-    fn read_entry(&self, index: usize) -> Result<Vec<u8>, String> {
+    fn read_entry(&self, index: usize) -> Result<Vec<u8>, ArchiveError> {
+        self.read_entry_with_password(index, None)
+    }
+    fn read_entry_with_password(
+        &self,
+        index: usize,
+        password: Option<&[u8]>,
+    ) -> Result<Vec<u8>, ArchiveError> {
         match &self.rar_set {
-            Some(set) => set.read_entry(index).map_err(|e| e.to_string()),
-            None => read_archive_entry(&self.data, index).map_err(|e| e.to_string()),
+            Some(set) => set.read_entry_with_password(index, password),
+            None => read_archive_entry_with_password(&self.data, index, password),
         }
     }
     fn refresh_rows(&mut self) {
@@ -582,15 +644,61 @@ impl ArchiveSession {
     }
 }
 
+/// Operation waiting on the archive password prompt. Carries
+/// everything needed to retry it with the typed password;
+/// destinations are computed once, before the first attempt,
+/// so a wrong-password retry extracts to the same folder
+/// instead of a numbered sibling.
+#[derive(Clone)]
+pub(crate) enum ArchivePending {
+    /// Open a header-encrypted archive from its bytes
+    /// (including a nested archive's temp copy).
+    Open {
+        path: PathBuf,
+        display: String,
+        format: ArchiveFormat,
+        data: Rc<[u8]>,
+    },
+    /// Open a header-encrypted RAR (volume set beside `path`).
+    OpenRar { path: PathBuf, display: String },
+    /// Open one entry of the current session.
+    OpenEntry { index: usize, name: String },
+    /// Extract from the current session into `dest`.
+    Extract { all: bool, dest: PathBuf },
+    /// Extract an archive file without opening it first.
+    ExtractFile { path: PathBuf, dest: PathBuf },
+}
+
+impl ArchivePending {
+    /// Archive display name the prompt detail/cancel text uses.
+    fn archive_name(&self, session: Option<&ArchiveSession>) -> String {
+        match self {
+            ArchivePending::Open { display, .. } => display.clone(),
+            ArchivePending::OpenRar { display, .. } => display.clone(),
+            ArchivePending::OpenEntry { .. } | ArchivePending::Extract { .. } => {
+                session.map(|s| s.display.clone()).unwrap_or_default()
+            }
+            ArchivePending::ExtractFile { path, .. } => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ArchiveState {
     pub session: Option<ArchiveSession>,
+    /// Modal password prompt, when an encrypted operation is
+    /// waiting on one. While set, it owns keyboard/clicks.
+    pub prompt: Option<PasswordPrompt<ArchivePending>>,
 }
 
 impl App {
     /// Try to open `path` as a browsable archive. Returns false when
     /// it isn't one (caller falls back to the OS handler); errors in
-    /// a recognized archive are reported in the status bar.
+    /// a recognized archive are reported in the status bar, and a
+    /// header-encrypted archive raises the password prompt.
     pub(crate) fn try_open_archive(&mut self, path: &Path) -> bool {
         let name = path
             .file_name()
@@ -627,31 +735,13 @@ impl App {
             return false; // named like an archive, isn't one
         };
         if format == ArchiveFormat::Rar {
-            // Sequence the volume set beside the opened file; a
-            // missing volume is reported by name.
-            match crabby_core::rar::load_rar_volume_set_with_limit(path, MAX_ARCHIVE_BYTES) {
-                Ok(set) => {
-                    let entries = rar_archive_entries(&set);
-                    // Keep the set when it spans volumes, or when
-                    // the opened file is not the set's first
-                    // volume (entries then belong to that volume,
-                    // not the bytes just read).
-                    let rar_set = if set.is_multivolume()
-                        || set.volume_names().first().map(|n| n.as_str()) != Some(name.as_str())
-                    {
-                        Some(set)
-                    } else {
-                        None
-                    };
-                    let data = if rar_set.is_some() { Vec::new() } else { data };
-                    self.open_archive_session(
-                        path.to_path_buf(),
-                        name,
-                        format,
-                        data,
-                        entries,
-                        rar_set,
-                    );
+            match self.open_rar_result(path, &name, &data, None) {
+                Ok(()) => {}
+                Err(e) if password_required(&e) => {
+                    self.show_archive_prompt(ArchivePending::OpenRar {
+                        path: path.to_path_buf(),
+                        display: name.clone(),
+                    });
                 }
                 Err(e) => {
                     self.tab().status = crate::i18n::tf(
@@ -662,33 +752,97 @@ impl App {
             }
             return true;
         }
-        self.open_archive_bytes(path.to_path_buf(), name, format, data);
-        true
-    }
-
-    fn open_archive_bytes(
-        &mut self,
-        path: PathBuf,
-        display: String,
-        format: ArchiveFormat,
-        data: Vec<u8>,
-    ) {
-        match list_archive(&data) {
-            Ok(mut entries) => {
-                // A plain .xz/.zst/... wrapping one unnamed file:
-                // show it under the archive's stem, not "data".
-                if entries.len() == 1 && entries[0].name == "data" {
-                    entries[0].name = archive_stem(&display);
-                }
-                self.open_archive_session(path, display, format, data, entries, None);
+        let data: Rc<[u8]> = Rc::from(data);
+        match self.open_archive_bytes_result(path.to_path_buf(), &name, format, &data, None) {
+            Ok(()) => {}
+            Err(e) if password_required(&e) => {
+                self.show_archive_prompt(ArchivePending::Open {
+                    path: path.to_path_buf(),
+                    display: name.clone(),
+                    format,
+                    data,
+                });
             }
             Err(e) => {
                 self.tab().status = crate::i18n::tf(
                     "common.cannot_open",
-                    &[("name", &display), ("error", &e.to_string())],
+                    &[("name", &name), ("error", &e.to_string())],
                 );
             }
         }
+        true
+    }
+
+    /// Open a RAR from disk (sequencing its volume set beside
+    /// it; a missing volume is reported by name), optionally
+    /// with the header password. `data` is the opened file's
+    /// bytes, retained for a single-volume set.
+    fn open_rar_result(
+        &mut self,
+        path: &Path,
+        name: &str,
+        data: &[u8],
+        password: Option<&[u8]>,
+    ) -> Result<(), ArchiveError> {
+        let set = crabby_core::rar::load_rar_volume_set_with_limit_and_password(
+            path,
+            MAX_ARCHIVE_BYTES,
+            password,
+        )?;
+        let entries = rar_archive_entries(&set);
+        // Keep the set when it spans volumes, or when the opened
+        // file is not the set's first volume (entries then belong
+        // to that volume, not the bytes just read).
+        let rar_set = if set.is_multivolume()
+            || set.volume_names().first().map(|n| n.as_str()) != Some(name)
+        {
+            Some(set)
+        } else {
+            None
+        };
+        let data: Rc<[u8]> = if rar_set.is_some() {
+            Rc::from(&[][..])
+        } else {
+            Rc::from(data)
+        };
+        self.open_archive_session(
+            path.to_path_buf(),
+            name.to_string(),
+            ArchiveFormat::Rar,
+            data,
+            entries,
+            rar_set,
+            password.is_some(),
+        );
+        Ok(())
+    }
+
+    /// List `data` (optionally with the header password) and
+    /// open it as the browsing session.
+    fn open_archive_bytes_result(
+        &mut self,
+        path: PathBuf,
+        display: &str,
+        format: ArchiveFormat,
+        data: &Rc<[u8]>,
+        password: Option<&[u8]>,
+    ) -> Result<(), ArchiveError> {
+        let mut entries = list_archive_with_password(data, password)?;
+        // A plain .xz/.zst/... wrapping one unnamed file:
+        // show it under the archive's stem, not "data".
+        if entries.len() == 1 && entries[0].name == "data" {
+            entries[0].name = archive_stem(display);
+        }
+        self.open_archive_session(
+            path,
+            display.to_string(),
+            format,
+            data.clone(),
+            entries,
+            None,
+            password.is_some(),
+        );
+        Ok(())
     }
 
     fn open_archive_session(
@@ -696,14 +850,16 @@ impl App {
         path: PathBuf,
         display: String,
         format: ArchiveFormat,
-        data: Vec<u8>,
+        data: Rc<[u8]>,
         entries: Vec<ArchiveEntry>,
         rar_set: Option<crabby_core::rar::RarVolumeSet>,
+        header_encrypted: bool,
     ) {
         let skipped = entries
             .iter()
             .filter(|e| normalize_entry_name(&e.name).is_none())
             .count();
+        let encrypted = entries.iter().filter(|e| e.encrypted).count();
         let mut session = ArchiveSession {
             path,
             display: display.clone(),
@@ -712,6 +868,7 @@ impl App {
             rar_set,
             entries,
             skipped,
+            header_encrypted,
             dir: String::new(),
             rows: Vec::new(),
             selected: HashSet::new(),
@@ -739,6 +896,12 @@ impl App {
                 ),
             ],
         );
+        if encrypted > 0 || header_encrypted {
+            session.status.push_str(&crate::i18n::tf(
+                "archive.status_encrypted",
+                &[("count", &crate::i18n::fmt_int(encrypted.max(1) as i64))],
+            ));
+        }
         self.network.session = None;
         self.archive.session = Some(session);
         self.focus = Focus::None;
@@ -752,7 +915,316 @@ impl App {
         }
     }
 
-    fn archive_open_row(&mut self, idx: usize) {
+    // ---- password prompt ---------------------------------------------------
+    /// Show the modal password prompt for `pending`. The
+    /// password is used for that one operation only and is
+    /// never retained, logged, or persisted.
+    pub(crate) fn show_archive_prompt(&mut self, pending: ArchivePending) {
+        let archive = pending.archive_name(self.archive.session.as_ref());
+        let detail = match &pending {
+            ArchivePending::Open { .. } | ArchivePending::OpenRar { .. } => {
+                crate::i18n::tf("archive.password_open", &[("name", &archive)])
+            }
+            ArchivePending::OpenEntry { name, .. } => crate::i18n::tf(
+                "archive.password_entry",
+                &[("name", name), ("archive", &archive)],
+            ),
+            ArchivePending::Extract { .. } | ArchivePending::ExtractFile { .. } => {
+                crate::i18n::tf("archive.password_extract", &[("name", &archive)])
+            }
+        };
+        self.menu = None;
+        self.archive.prompt = Some(PasswordPrompt::new(
+            pending,
+            crate::i18n::t("archive.password_title"),
+            detail,
+        ));
+        self.tab().status = crate::i18n::t("archive.password_status");
+    }
+
+    /// Run `pending` with `password` exactly once.
+    fn run_archive_pending(
+        &mut self,
+        pending: &ArchivePending,
+        password: &[u8],
+    ) -> Result<(), ArchiveError> {
+        match pending {
+            ArchivePending::Open {
+                path,
+                display,
+                format,
+                data,
+            } => {
+                self.open_archive_bytes_result(path.clone(), display, *format, data, Some(password))
+            }
+            ArchivePending::OpenRar { path, display } => {
+                let data = std::fs::read(path)?;
+                self.open_rar_result(path, display, &data, Some(password))
+            }
+            ArchivePending::OpenEntry { index, name } => {
+                let bytes = match &self.archive.session {
+                    Some(session) => session.read_entry_with_password(*index, Some(password))?,
+                    None => return Err(ArchiveError::Invalid("archive entry index")),
+                };
+                self.finish_open_entry(name, bytes);
+                Ok(())
+            }
+            ArchivePending::Extract { all, dest } => {
+                self.archive_extract_result(*all, dest, Some(password))
+            }
+            ArchivePending::ExtractFile { path, dest } => {
+                self.extract_archive_file_result(path, dest, Some(password))
+            }
+        }
+    }
+
+    /// Enter / Unlock button: run the pending operation with
+    /// the typed password exactly once, scrub our copy, then
+    /// close on success, keep the prompt (error state, empty
+    /// field) on a wrong password, or close and report any
+    /// other failure honestly. A nested archive that itself
+    /// needs a password replaces the prompt during the run;
+    /// that new prompt is kept.
+    pub(crate) fn submit_archive_prompt(&mut self) {
+        let Some(mut prompt) = self.archive.prompt.take() else {
+            return;
+        };
+        let pending = prompt.action().clone();
+        let mut password = prompt.take_password();
+        let result = self.run_archive_pending(&pending, &password);
+        scrub_password(&mut password);
+        match result {
+            Ok(()) => drop(prompt),
+            Err(e) if wrong_password(&e) => {
+                let attempts = prompt.reject(crate::i18n::t("archive.password_wrong"));
+                self.archive.prompt = Some(prompt);
+                self.tab().status = crate::i18n::tf(
+                    "archive.password_rejected",
+                    &[("count", &crate::i18n::fmt_int(attempts as i64))],
+                );
+            }
+            Err(e) => {
+                drop(prompt);
+                let archive = pending.archive_name(self.archive.session.as_ref());
+                let msg = match &pending {
+                    ArchivePending::Open { .. } | ArchivePending::OpenRar { .. } => {
+                        crate::i18n::tf(
+                            "common.cannot_open",
+                            &[("name", &archive), ("error", &e.to_string())],
+                        )
+                    }
+                    ArchivePending::OpenEntry { name, .. } => crate::i18n::tf(
+                        "common.cannot_read",
+                        &[("name", name), ("error", &e.to_string())],
+                    ),
+                    ArchivePending::Extract { .. } | ArchivePending::ExtractFile { .. } => {
+                        crate::i18n::tf("archive.extract_failed", &[("error", &e.to_string())])
+                    }
+                };
+                if let Some(s) = &mut self.archive.session {
+                    s.status = msg.clone();
+                }
+                self.tab().status = msg;
+            }
+        }
+    }
+
+    /// Esc / Cancel button: discard the typed password and
+    /// say plainly what did not happen.
+    pub(crate) fn cancel_archive_prompt(&mut self) {
+        let Some(prompt) = self.archive.prompt.take() else {
+            return;
+        };
+        let archive = prompt.action().archive_name(self.archive.session.as_ref());
+        let msg = match prompt.cancel() {
+            ArchivePending::Open { .. } | ArchivePending::OpenRar { .. } => {
+                crate::i18n::tf("archive.password_cancelled_open", &[("name", &archive)])
+            }
+            ArchivePending::OpenEntry { name, .. } => {
+                crate::i18n::tf("archive.password_cancelled_entry", &[("name", &name)])
+            }
+            ArchivePending::Extract { .. } | ArchivePending::ExtractFile { .. } => {
+                crate::i18n::tf("archive.password_cancelled_extract", &[("name", &archive)])
+            }
+        };
+        if let Some(s) = &mut self.archive.session {
+            s.status = msg.clone();
+        }
+        self.tab().status = msg;
+    }
+
+    /// Modal prompt keyboard: Enter submits, Esc cancels,
+    /// Backspace edits; everything else is swallowed so keys
+    /// never reach the listing underneath.
+    pub(crate) fn archive_prompt_key(&mut self, key: Key) -> bool {
+        if self.archive.prompt.is_none() {
+            return false;
+        }
+        match key {
+            Key::Enter => self.submit_archive_prompt(),
+            Key::Escape => self.cancel_archive_prompt(),
+            Key::Backspace => {
+                if let Some(prompt) = &mut self.archive.prompt {
+                    prompt.backspace();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Typed/pasted text goes only into the masked buffer.
+    pub(crate) fn archive_prompt_text(&mut self, s: &str) -> bool {
+        match &mut self.archive.prompt {
+            Some(prompt) => {
+                prompt.push_str(s);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Prompt geometry: (dialog, field, unlock, cancel).
+    /// Height grows by one line when an error is shown.
+    pub(crate) fn archive_prompt_rects(
+        w: f32,
+        h: f32,
+        has_error: bool,
+    ) -> (Rect, Rect, Rect, Rect) {
+        let bw = 520.0f32.min(w - 32.0);
+        let bh = if has_error { 268.0 } else { 240.0 };
+        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        let field = Rect::new(r.left() + 24.0, r.top() + 118.0, bw - 48.0, 38.0);
+        let (cancel, unlock) = if crate::i18n::is_rtl() {
+            (
+                Rect::new(r.right() - 184.0, r.bottom() - 60.0, 160.0, 36.0),
+                Rect::new(r.left() + 24.0, r.bottom() - 60.0, 160.0, 36.0),
+            )
+        } else {
+            (
+                Rect::new(r.left() + 24.0, r.bottom() - 60.0, 160.0, 36.0),
+                Rect::new(r.right() - 184.0, r.bottom() - 60.0, 160.0, 36.0),
+            )
+        };
+        (r, field, unlock, cancel)
+    }
+
+    /// Modal prompt clicks: Unlock submits, Cancel (or a click
+    /// outside the dialog) cancels; clicks inside are swallowed.
+    pub(crate) fn archive_prompt_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let Some(prompt) = &self.archive.prompt else {
+            return false;
+        };
+        let (r, _field, unlock, cancel) =
+            Self::archive_prompt_rects(w, h, prompt.error().is_some());
+        let pt = Point::new(x, y);
+        if unlock.contains(pt) {
+            self.submit_archive_prompt();
+        } else if cancel.contains(pt) || !r.contains(pt) {
+            self.cancel_archive_prompt();
+        }
+        true
+    }
+
+    pub(crate) fn draw_archive_prompt(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(prompt) = &self.archive.prompt else {
+            return;
+        };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let (r, field, unlock, cancel) = Self::archive_prompt_rects(w, h, prompt.error().is_some());
+        p.shadow(
+            r,
+            8.0,
+            Point::new(0.0, 12.0),
+            32.0,
+            Color::from_argb_u32(0x4000_0000),
+        );
+        p.rounded_rect(r, 8.0, t.dialog_surface());
+        p.border(r, 8.0, 1.0, t.border);
+        let rtl = crate::i18n::is_rtl();
+        let draw_line = |p: &mut Painter, s: &str, y: f32, size: f32, color: Color| {
+            let s = text.fit(s, size, r.width() - 48.0);
+            let x = if rtl {
+                r.right() - 24.0 - text.width(&s, size)
+            } else {
+                r.left() + 24.0
+            };
+            text.draw(p, &s, x, y, size, color);
+        };
+        draw_line(p, &prompt.title, r.top() + 42.0, 17.0, t.text);
+        draw_line(p, &prompt.detail, r.top() + 70.0, 13.0, t.text_muted);
+        draw_line(
+            p,
+            &crate::i18n::t("archive.password_hint"),
+            r.top() + 92.0,
+            12.5,
+            t.text_muted,
+        );
+        // Masked field: bullets only, never the characters.
+        p.rounded_rect(field, 6.0, t.control);
+        p.border(field, 6.0, 2.0, t.accent);
+        let masked = prompt.masked();
+        if masked.is_empty() {
+            let hint = crate::i18n::t("common.password");
+            text.draw(
+                p,
+                &hint,
+                field.left() + 12.0,
+                field.center().y + 5.0,
+                t.font_size,
+                t.text_muted,
+            );
+        } else {
+            // Show the tail when the bullets overflow the field.
+            let shown: String = masked
+                .chars()
+                .skip(masked.chars().count().saturating_sub(40))
+                .collect();
+            text.draw(
+                p,
+                &text.fit(&shown, t.font_size, field.width() - 24.0),
+                field.left() + 12.0,
+                field.center().y + 5.0,
+                t.font_size,
+                t.text,
+            );
+        }
+        if let Some(error) = prompt.error() {
+            let line = if prompt.attempts() > 0 {
+                format!(
+                    "{error} ({})",
+                    crate::i18n::tf(
+                        "archive.password_attempt",
+                        &[("count", &crate::i18n::fmt_int(prompt.attempts() as i64 + 1))],
+                    )
+                )
+            } else {
+                error.to_string()
+            };
+            draw_line(p, &line, field.bottom() + 26.0, 12.5, t.danger);
+        }
+        self.draw_segment(
+            p,
+            text,
+            cancel,
+            &format!("{} (Esc)", crate::i18n::t("dialog.cancel")),
+            false,
+        );
+        p.rounded_rect(unlock, 6.0, t.accent);
+        let label = crate::i18n::t("archive.password_unlock");
+        let tw = text.width(&label, 13.0);
+        text.draw(
+            p,
+            &label,
+            unlock.left() + (unlock.width() - tw) / 2.0,
+            unlock.center().y + 5.0,
+            13.0,
+            t.accent_text,
+        );
+    }
+
+    pub(crate) fn archive_open_row(&mut self, idx: usize) {
         let Some(session) = &self.archive.session else {
             return;
         };
@@ -779,8 +1251,14 @@ impl App {
         let Some(index) = row.index else {
             return;
         };
-        let bytes = match session.read_entry(index) {
-            Ok(bytes) => bytes,
+        match session.read_entry(index) {
+            Ok(bytes) => self.finish_open_entry(&row.name, bytes),
+            Err(e) if password_required(&e) => {
+                self.show_archive_prompt(ArchivePending::OpenEntry {
+                    index,
+                    name: row.name.clone(),
+                });
+            }
             Err(e) => {
                 if let Some(s) = &mut self.archive.session {
                     s.status = crate::i18n::tf(
@@ -788,31 +1266,74 @@ impl App {
                         &[("name", &row.name), ("error", &e.to_string())],
                     );
                 }
-                return;
             }
-        };
-        // A nested archive opens as its own virtual folder.
-        if is_archive_name(&row.name) {
+        }
+    }
+
+    /// Hand a decrypted/read entry to the OS handler via a temp
+    /// copy, or open it as a nested archive (which may itself
+    /// raise the password prompt).
+    fn finish_open_entry(&mut self, name: &str, bytes: Vec<u8>) {
+        if is_archive_name(name) {
             if let Some(format) = detect_format(&bytes) {
                 let dir = std::env::temp_dir().join("crabbyfiles-archive");
                 let _ = std::fs::create_dir_all(&dir);
-                let temp = dir.join(&row.name);
+                let temp = dir.join(name);
                 let _ = std::fs::write(&temp, &bytes);
-                self.open_archive_bytes(temp, row.name.clone(), format, bytes);
+                if format == ArchiveFormat::Rar {
+                    match self.open_rar_result(&temp, name, &bytes, None) {
+                        Ok(()) => {}
+                        Err(e) if password_required(&e) => {
+                            self.show_archive_prompt(ArchivePending::OpenRar {
+                                path: temp,
+                                display: name.to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            if let Some(s) = &mut self.archive.session {
+                                s.status = crate::i18n::tf(
+                                    "common.cannot_open",
+                                    &[("name", name), ("error", &e.to_string())],
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                let data: Rc<[u8]> = Rc::from(bytes);
+                match self.open_archive_bytes_result(temp.clone(), name, format, &data, None) {
+                    Ok(()) => {}
+                    Err(e) if password_required(&e) => {
+                        self.show_archive_prompt(ArchivePending::Open {
+                            path: temp,
+                            display: name.to_string(),
+                            format,
+                            data,
+                        });
+                    }
+                    Err(e) => {
+                        if let Some(s) = &mut self.archive.session {
+                            s.status = crate::i18n::tf(
+                                "common.cannot_open",
+                                &[("name", name), ("error", &e.to_string())],
+                            );
+                        }
+                    }
+                }
                 return;
             }
         }
         // Otherwise extract to temp and hand to the OS handler.
         let dir = std::env::temp_dir().join("crabbyfiles-archive");
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(&row.name);
+        let path = dir.join(name);
         match std::fs::write(&path, &bytes) {
             Ok(()) => {
                 if let Some(s) = &mut self.archive.session {
                     s.status = crate::i18n::tf(
                         "archive.extracted_temp",
                         &[
-                            ("name", &row.name),
+                            ("name", name),
                             ("size", &crate::i18n::fmt_size(bytes.len() as u64)),
                         ],
                     );
@@ -845,7 +1366,8 @@ impl App {
 
     /// Extract from the open session. `all` ignores the selection;
     /// `to_folder` extracts into a new folder named after the
-    /// archive instead of beside it.
+    /// archive instead of beside it. Encrypted content raises
+    /// the password prompt with the destination already fixed.
     pub(crate) fn archive_extract(&mut self, all: bool, to_folder: bool) {
         let Some(session) = &self.archive.session else {
             return;
@@ -866,47 +1388,10 @@ impl App {
         } else {
             base
         };
-        let result = if all {
-            extract_all(
-                &session.data,
-                &session.entries,
-                &dest,
-                session.rar_set.as_ref(),
-            )
-        } else {
-            extract_selected(
-                &|index| session.read_entry(index),
-                &session.entries,
-                &session.dir,
-                &session.selected,
-                &dest,
-            )
-        };
-        match result {
-            Ok(report) => {
-                let warning = report.mtime_warning_summary();
-                let written = report.written;
-                let mut msg = crate::i18n::tf(
-                    "archive.extracted_to",
-                    &[
-                        ("count", &crate::i18n::fmt_int(written.len() as i64)),
-                        ("path", &dest.display().to_string()),
-                    ],
-                );
-                if let Some(warning) = warning {
-                    msg = format!("{msg} — {warning}");
-                }
-                if let Some(s) = &mut self.archive.session {
-                    s.status = msg.clone();
-                }
-                self.tab().status = msg;
-                // Keep the underlying folder listing fresh for when
-                // the archive is closed.
-                let selected: HashSet<PathBuf> = written.into_iter().collect();
-                self.reload();
-                if !selected.is_empty() {
-                    self.tab().selected = selected;
-                }
+        match self.archive_extract_result(all, &dest, None) {
+            Ok(()) => {}
+            Err(e) if password_required(&e) => {
+                self.show_archive_prompt(ArchivePending::Extract { all, dest });
             }
             Err(e) => {
                 if let Some(s) = &mut self.archive.session {
@@ -917,57 +1402,67 @@ impl App {
         }
     }
 
+    fn archive_extract_result(
+        &mut self,
+        all: bool,
+        dest: &Path,
+        password: Option<&[u8]>,
+    ) -> Result<(), ArchiveError> {
+        let Some(session) = &self.archive.session else {
+            return Err(ArchiveError::Invalid("archive entry index"));
+        };
+        let result = if all {
+            extract_all(
+                &session.data,
+                &session.entries,
+                dest,
+                session.rar_set.as_ref(),
+                password,
+            )
+        } else {
+            extract_selected(
+                &|index| session.read_entry_with_password(index, password),
+                &session.entries,
+                &session.dir,
+                &session.selected,
+                dest,
+            )
+        };
+        let report = result?;
+        let warning = report.mtime_warning_summary();
+        let written = report.written;
+        let mut msg = crate::i18n::tf(
+            "archive.extracted_to",
+            &[
+                ("count", &crate::i18n::fmt_int(written.len() as i64)),
+                ("path", &dest.display().to_string()),
+            ],
+        );
+        if let Some(warning) = warning {
+            msg = format!("{msg} — {warning}");
+        }
+        if let Some(s) = &mut self.archive.session {
+            s.status = msg.clone();
+        }
+        self.tab().status = msg;
+        // Keep the underlying folder listing fresh for when
+        // the archive is closed.
+        let selected: HashSet<PathBuf> = written.into_iter().collect();
+        self.reload();
+        if !selected.is_empty() {
+            self.tab().selected = selected;
+        }
+        Ok(())
+    }
+
     /// Extract a local archive file (context menu / palette) without
-    /// opening it first.
+    /// opening it first. Encrypted content raises the password
+    /// prompt with the destination already fixed.
     pub(crate) fn extract_archive_file(&mut self, path: &Path, to_folder: bool) {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let data = match std::fs::read(path) {
-            Ok(data) => data,
-            Err(e) => {
-                self.tab().status = crate::i18n::tf(
-                    "common.cannot_read",
-                    &[("name", &name), ("error", &e.to_string())],
-                );
-                return;
-            }
-        };
-        // RAR: load the complete volume set beside the file (a
-        // missing volume errors naming the expected file).
-        let rar_set = if detect_format(&data) == Some(ArchiveFormat::Rar) {
-            match crabby_core::rar::load_rar_volume_set_with_limit(path, MAX_ARCHIVE_BYTES) {
-                Ok(set) => Some(set),
-                Err(e) => {
-                    self.tab().status = crate::i18n::tf(
-                        "archive.cannot_extract",
-                        &[("name", &name), ("error", &e.to_string())],
-                    );
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let entries = match &rar_set {
-            Some(set) => rar_archive_entries(set),
-            None => match list_archive(&data) {
-                Ok(mut entries) => {
-                    if entries.len() == 1 && entries[0].name == "data" {
-                        entries[0].name = archive_stem(&name);
-                    }
-                    entries
-                }
-                Err(e) => {
-                    self.tab().status = crate::i18n::tf(
-                        "archive.cannot_extract",
-                        &[("name", &name), ("error", &e.to_string())],
-                    );
-                    return;
-                }
-            },
-        };
         let base = path
             .parent()
             .map(|p| p.to_path_buf())
@@ -977,28 +1472,71 @@ impl App {
         } else {
             base
         };
-        match extract_all(&data, &entries, &dest, rar_set.as_ref()) {
-            Ok(report) => {
-                self.reload();
-                self.tab().selected = report.written.iter().cloned().collect();
-                let mut status = crate::i18n::tf(
-                    "archive.extracted_from",
-                    &[
-                        ("count", &crate::i18n::fmt_int(report.written.len() as i64)),
-                        ("name", &name),
-                        ("path", &dest.display().to_string()),
-                    ],
-                );
-                if let Some(warning) = report.mtime_warning_summary() {
-                    status = format!("{status} — {warning}");
-                }
-                self.tab().status = status;
+        match self.extract_archive_file_result(path, &dest, None) {
+            Ok(()) => {}
+            Err(e) if password_required(&e) => {
+                self.show_archive_prompt(ArchivePending::ExtractFile {
+                    path: path.to_path_buf(),
+                    dest,
+                });
             }
             Err(e) => {
                 self.tab().status =
-                    crate::i18n::tf("archive.extract_failed", &[("error", &e.to_string())])
+                    crate::i18n::tf("archive.extract_failed", &[("error", &e.to_string())]);
             }
         }
+    }
+
+    fn extract_archive_file_result(
+        &mut self,
+        path: &Path,
+        dest: &Path,
+        password: Option<&[u8]>,
+    ) -> Result<(), ArchiveError> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let data = std::fs::read(path)?;
+        // RAR: load the complete volume set beside the file (a
+        // missing volume errors naming the expected file).
+        let rar_set = if detect_format(&data) == Some(ArchiveFormat::Rar) {
+            Some(
+                crabby_core::rar::load_rar_volume_set_with_limit_and_password(
+                    path,
+                    MAX_ARCHIVE_BYTES,
+                    password,
+                )?,
+            )
+        } else {
+            None
+        };
+        let entries = match &rar_set {
+            Some(set) => rar_archive_entries(set),
+            None => {
+                let mut entries = list_archive_with_password(&data, password)?;
+                if entries.len() == 1 && entries[0].name == "data" {
+                    entries[0].name = archive_stem(&name);
+                }
+                entries
+            }
+        };
+        let report = extract_all(&data, &entries, dest, rar_set.as_ref(), password)?;
+        self.reload();
+        self.tab().selected = report.written.iter().cloned().collect();
+        let mut status = crate::i18n::tf(
+            "archive.extracted_from",
+            &[
+                ("count", &crate::i18n::fmt_int(report.written.len() as i64)),
+                ("name", &name),
+                ("path", &dest.display().to_string()),
+            ],
+        );
+        if let Some(warning) = report.mtime_warning_summary() {
+            status = format!("{status} — {warning}");
+        }
+        self.tab().status = status;
+        Ok(())
     }
 
     /// Compress the current local selection to ZIP, TAR.GZ, or 7Z
@@ -1318,10 +1856,14 @@ impl App {
 
     /// Header line shown above the virtual listing.
     pub(crate) fn archive_header_label(&self) -> Option<String> {
-        self.archive
-            .session
-            .as_ref()
-            .map(|s| crate::i18n::tf("archive.header", &[("name", &s.display), ("dir", &s.dir)]))
+        self.archive.session.as_ref().map(|s| {
+            let mut label =
+                crate::i18n::tf("archive.header", &[("name", &s.display), ("dir", &s.dir)]);
+            if s.header_encrypted || s.entries.iter().any(|e| e.encrypted) {
+                label.push_str(&format!(" · {}", crate::i18n::t("common.password")));
+            }
+            label
+        })
     }
 
     // ---- drawing -------------------------------------------------------------
@@ -1451,6 +1993,8 @@ mod tests {
             is_dir,
             modified_unix: Some(1_700_000_000),
             mode: None,
+            encrypted: false,
+            decryptable: false,
         }
     }
 
@@ -1560,7 +2104,7 @@ mod tests {
             assert_eq!(count, 5); // proj, proj/a.txt, proj/sub, proj/sub/b.txt, loose.md
             let data = std::fs::read(&dest).unwrap();
             assert!(detect_format(&data).is_some());
-            let entries = list_archive(&data).unwrap();
+            let entries = list_archive_with_password(&data, None).unwrap();
             let time_of = |name: &str| {
                 entries
                     .iter()
@@ -1578,7 +2122,7 @@ mod tests {
             let out = dir.join(format!("sel-{tag}"));
             let selected = HashSet::from(["proj".to_string()]);
             let written = extract_selected(
-                &|i| read_archive_entry(&data, i).map_err(|e| e.to_string()),
+                &|i| read_archive_entry_with_password(&data, i, None),
                 &entries,
                 "",
                 &selected,
@@ -1608,7 +2152,7 @@ mod tests {
             let out2 = dir.join(format!("one-{tag}"));
             let selected = HashSet::from(["proj/a.txt".to_string()]);
             let written = extract_selected(
-                &|i| read_archive_entry(&data, i).map_err(|e| e.to_string()),
+                &|i| read_archive_entry_with_password(&data, i, None),
                 &entries,
                 "proj",
                 &selected,
@@ -1623,12 +2167,109 @@ mod tests {
 
             // Extract all.
             let out3 = dir.join(format!("all-{tag}"));
-            let written = extract_all(&data, &entries, &out3, None).unwrap();
+            let written = extract_all(&data, &entries, &out3, None, None).unwrap();
             assert_eq!(written.written.len(), 3);
             assert!(written.mtime_warnings.is_empty(), "{tag}");
             assert_eq!(disk_mtime(&out3.join("proj/a.txt")), 1_709_251_199, "{tag}");
             assert_eq!(disk_mtime(&out3.join("loose.md")), 1_700_000_000, "{tag}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rows_aggregate_encryption() {
+        let mut secret = entry("docs/secret.txt", 10, false);
+        secret.encrypted = true;
+        secret.decryptable = true;
+        let entries = vec![
+            secret,
+            entry("docs/plain.txt", 5, false),
+            entry("top.txt", 1, false),
+        ];
+        let root = rows_for(&entries, "");
+        let docs = root.iter().find(|r| r.name == "docs").unwrap();
+        assert!(docs.encrypted, "folder row flags protected contents");
+        let top = root.iter().find(|r| r.name == "top.txt").unwrap();
+        assert!(!top.encrypted);
+        let in_docs = rows_for(&entries, "docs");
+        assert!(
+            in_docs
+                .iter()
+                .find(|r| r.name == "secret.txt")
+                .unwrap()
+                .encrypted
+        );
+        assert!(
+            !in_docs
+                .iter()
+                .find(|r| r.name == "plain.txt")
+                .unwrap()
+                .encrypted
+        );
+    }
+
+    #[test]
+    fn extract_selected_password_verify_writes_nothing_on_failure() {
+        use crabby_core::zipcrypto::test_fixtures::{build_zip, FixtureEntry};
+        let dir = tempdir("extract-pw");
+        let data = build_zip(&[
+            FixtureEntry {
+                name: "plain.txt",
+                data: b"plain contents",
+                compress: false,
+                password: None,
+                data_descriptor: false,
+                header_pad: [0; 11],
+            },
+            FixtureEntry::encrypted("secret.txt", b"classified contents", b"correct horse"),
+        ]);
+        let entries = list_archive_with_password(&data, None).unwrap();
+        let selected = HashSet::from(["plain.txt".to_string(), "secret.txt".to_string()]);
+        let dest = dir.join("out");
+        // No password: password-required, dest never created.
+        let err = extract_selected(
+            &|i| read_archive_entry_with_password(&data, i, None),
+            &entries,
+            "",
+            &selected,
+            &dest,
+        )
+        .unwrap_err();
+        assert!(password_required(&err), "{err}");
+        assert!(!dest.exists());
+        // Wrong password: rejected in the verify pass, still
+        // nothing written (not even the plain entry).
+        let err = extract_selected(
+            &|i| read_archive_entry_with_password(&data, i, Some(b"wrong")),
+            &entries,
+            "",
+            &selected,
+            &dest,
+        )
+        .unwrap_err();
+        assert!(wrong_password(&err), "{err}");
+        assert!(!dest.exists());
+        // Right password extracts both.
+        let report = extract_selected(
+            &|i| read_archive_entry_with_password(&data, i, Some(b"correct horse")),
+            &entries,
+            "",
+            &selected,
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(report.written.len(), 2);
+        assert_eq!(
+            std::fs::read(dest.join("secret.txt")).unwrap(),
+            b"classified contents"
+        );
+        // Extract-all wrapper follows the same contract.
+        let dest2 = dir.join("out2");
+        let err = extract_all(&data, &entries, &dest2, None, Some(b"wrong")).unwrap_err();
+        assert!(wrong_password(&err), "{err}");
+        assert!(!dest2.exists());
+        let report = extract_all(&data, &entries, &dest2, None, Some(b"correct horse")).unwrap();
+        assert_eq!(report.written.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -30,7 +30,8 @@
 //! crate deliberately offers no encrypted-ZIP *writer* in its
 //! public API, so we never steer anyone into creating new
 //! password-protected archives with these legacy schemes. The
-//! encryptors below exist only under `#[cfg(test)]` to
+//! encryptors below exist only under `#[cfg(test)]` /
+//! the `test-fixtures` feature to
 //! generate fixtures programmatically.
 //!
 //! Passwords are raw bytes. The ZIP spec historically used
@@ -53,7 +54,7 @@
 //! with its own message. A wrong password therefore never
 //! yields `Ok` bytes from either scheme.
 
-use crabby_core::archive::{crc32, inflate_capped, ArchiveError, ExtractionBudget, Result};
+use crate::archive::{crc32, inflate_capped, ArchiveError, ExtractionBudget, Result};
 
 /// How a ZIP entry is protected, as far as the central
 /// directory says. Used to give precise refusals instead of a
@@ -83,7 +84,7 @@ impl ZipEncryption {
     }
     /// The refusal for kinds we cannot decrypt, `None` for
     /// kinds we can (or that need no decryption).
-    pub(crate) fn refusal(&self) -> Option<ArchiveError> {
+    pub fn refusal(&self) -> Option<ArchiveError> {
         match self {
             ZipEncryption::None | ZipEncryption::Traditional | ZipEncryption::WinZipAes => None,
             ZipEncryption::Strong => Some(ArchiveError::Unsupported("ZIP strong-encryption entry")),
@@ -221,6 +222,26 @@ pub fn zip_entry_encryption(data: &[u8], index: usize) -> Result<ZipEncryption> 
         .ok_or(ArchiveError::Invalid("archive entry index"))
 }
 
+/// Classify every entry's protection in one central-directory
+/// pass (listing code must not re-parse per entry).
+pub fn zip_entry_encryptions(data: &[u8]) -> Result<Vec<ZipEncryption>> {
+    Ok(central_entries(data)?
+        .iter()
+        .map(|e| e.encryption())
+        .collect())
+}
+
+impl ZipEncryption {
+    /// Whether a password can decrypt this kind here.
+    pub fn decryptable(&self) -> bool {
+        matches!(self, ZipEncryption::Traditional | ZipEncryption::WinZipAes)
+    }
+    /// Whether the entry is protected at all.
+    pub fn is_encrypted(&self) -> bool {
+        !matches!(self, ZipEncryption::None)
+    }
+}
+
 // ---------- ZipCrypto key schedule (APPNOTE §6.1) ----------
 
 const fn make_crc_table() -> [u32; 256] {
@@ -286,7 +307,7 @@ impl Keys {
         self.update(plain);
         plain
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     fn encrypt_byte(&mut self, plain: u8) -> u8 {
         let cipher = plain ^ self.magic_byte();
         self.update(plain);
@@ -587,8 +608,8 @@ fn decrypt_winzip_aes(
     Ok(out)
 }
 
-#[cfg(test)]
-pub(crate) mod test_fixtures {
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_fixtures {
     //! Programmatic ZipCrypto/WinZip-AES fixture builders
     //! (tests only — see module docs for why there is no
     //! public writer).
@@ -601,7 +622,7 @@ pub(crate) mod test_fixtures {
     //! known-vector tests below pin that interop in-tree.
 
     use super::*;
-    use crabby_core::archive::deflate;
+    use crate::archive::deflate;
 
     pub struct FixtureEntry<'a> {
         pub name: &'a str,

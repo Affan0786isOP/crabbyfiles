@@ -564,6 +564,9 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZipEntry {
     pub name: String,
+    /// General-purpose bit flags (bit 0 = encrypted, bit 6 =
+    /// strong encryption, bit 11 = UTF-8 names).
+    pub flags: u16,
     pub method: u16,
     pub compressed_size: u64,
     pub uncompressed_size: u64,
@@ -576,6 +579,22 @@ pub struct ZipEntry {
     /// date/time read as UTC. `None` only when the DOS fields are
     /// invalid/zeroed and no UT extra is present.
     pub modified_unix: Option<i64>,
+}
+
+impl ZipEntry {
+    /// How this entry is protected, from flags/method alone.
+    pub fn encryption(&self) -> crate::zipcrypto::ZipEncryption {
+        use crate::zipcrypto::ZipEncryption;
+        if self.method == 99 {
+            ZipEncryption::WinZipAes
+        } else if self.flags & 0x0040 != 0 {
+            ZipEncryption::Strong
+        } else if self.flags & 0x0001 != 0 {
+            ZipEncryption::Traditional
+        } else {
+            ZipEncryption::None
+        }
+    }
 }
 
 /// ZIP DOS date/time -> Unix seconds. DOS times carry no timezone;
@@ -734,6 +753,7 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
         if data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
             return Err(ArchiveError::Invalid("bad central directory signature"));
         }
+        let flags = u16le(data, pos + 8)?;
         let method = u16le(data, pos + 10)?;
         let crc = u32le(data, pos + 16)?;
         let compressed = u32le(data, pos + 20)? as u64;
@@ -759,6 +779,7 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
         let is_dir = name.ends_with('/');
         entries.push(ZipEntry {
             name,
+            flags,
             method,
             compressed_size: compressed,
             uncompressed_size: uncompressed,
@@ -773,7 +794,51 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
     Ok(entries)
 }
 
+/// [`read_zip_entry`] with an optional password: encrypted
+/// entries (ZipCrypto / WinZip AES) decrypt via
+/// [`crate::zipcrypto::decrypt_zip_entry`], refuse as
+/// password-required without one, and ZIP strong encryption
+/// refuses with its reason either way. The entry is located
+/// by identity in the central directory, so a stale entry
+/// from another archive cannot decrypt the wrong payload.
+pub fn read_zip_entry_with_password(
+    data: &[u8],
+    entry: &ZipEntry,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let kind = entry.encryption();
+    if kind.is_encrypted() {
+        if let Some(refusal) = kind.refusal() {
+            return Err(refusal);
+        }
+        let Some(password) = password else {
+            return Err(ArchiveError::Unsupported(
+                "password-protected entry (password required)",
+            ));
+        };
+        let entries = list_zip(data)?;
+        let index = entries
+            .iter()
+            .position(|e| e == entry)
+            .ok_or(ArchiveError::Invalid("archive entry index"))?;
+        return crate::zipcrypto::decrypt_zip_entry(data, index, password);
+    }
+    read_zip_entry(data, entry)
+}
+
 pub fn read_zip_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
+    // Encrypted payloads must never be returned as if plain
+    // (stored ciphertext would otherwise surface as a CRC
+    // mismatch, deflated ciphertext as an inflate error).
+    let kind = entry.encryption();
+    if kind.is_encrypted() {
+        if let Some(refusal) = kind.refusal() {
+            return Err(refusal);
+        }
+        return Err(ArchiveError::Unsupported(
+            "password-protected entry (password required)",
+        ));
+    }
     // Declared sizes are budget-checked before inflating, and inflate
     // is capped at the declared size so a lying header cannot expand
     // past it in memory.
@@ -1632,9 +1697,24 @@ pub fn extract_zip(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
 /// times (UT extra field preferred, else DOS date/time as UTC;
 /// entries with no valid stored time are left untouched).
 pub fn extract_zip_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
+    extract_zip_with_password_and_report(data, dest, None)
+}
+
+/// [`extract_zip_with_report`] with an optional password for
+/// ZipCrypto / WinZip AES entries. Encryption is preflighted
+/// (strong encryption and password-required refuse before
+/// `dest` is created) and every file entry is decoded once
+/// before anything is written, so a wrong password leaves
+/// the destination unwritten instead of a partial tree.
+pub fn extract_zip_with_password_and_report(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+) -> Result<ExtractionReport> {
     let entries = list_zip(data)?;
-    // Pre-pass: symlink entries, unsafe names, and the bomb budget
-    // are all refused before anything is written.
+    // Pre-pass: symlink entries, unsafe names, encryption
+    // refusals, and the bomb budget are all refused before
+    // anything is written.
     let mut budget = ExtractionBudget::default();
     for entry in &entries {
         let unix_mode = entry.external_attrs >> 16;
@@ -1642,6 +1722,17 @@ pub fn extract_zip_with_report(data: &[u8], dest: &Path) -> Result<ExtractionRep
             return Err(ArchiveError::UnsafePath(entry.name.clone()));
         }
         safe_join(dest, &entry.name)?;
+        let kind = entry.encryption();
+        if kind.is_encrypted() && !entry.is_dir {
+            if let Some(refusal) = kind.refusal() {
+                return Err(refusal);
+            }
+            if password.is_none() {
+                return Err(ArchiveError::Unsupported(
+                    "password-protected entry (password required)",
+                ));
+            }
+        }
         budget.check_entry(
             if entry.is_dir {
                 0
@@ -1651,6 +1742,17 @@ pub fn extract_zip_with_report(data: &[u8], dest: &Path) -> Result<ExtractionRep
             Some(entry.compressed_size),
         )?;
     }
+    // Verify pass: decode (and CRC-check) every file before
+    // writing, discarding the bytes; memory stays bounded by
+    // the largest single entry. Only needed when a password
+    // is in play — plain extraction keeps its single pass.
+    if password.is_some() {
+        for entry in &entries {
+            if !entry.is_dir {
+                read_zip_entry_with_password(data, entry, password)?;
+            }
+        }
+    }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
@@ -1659,7 +1761,7 @@ pub fn extract_zip_with_report(data: &[u8], dest: &Path) -> Result<ExtractionRep
             let path = create_contained_dir(&dest, &entry.name)?;
             mtimes.dir(&path, entry.modified_unix);
         } else {
-            let bytes = read_zip_entry(data, entry)?;
+            let bytes = read_zip_entry_with_password(data, entry, password)?;
             let path = write_contained_file(&dest, &entry.name, &bytes)?;
             mtimes.file(&path, entry.modified_unix);
             written.push(path);
@@ -1909,6 +2011,18 @@ pub struct ArchiveEntry {
     pub is_dir: bool,
     pub modified_unix: Option<i64>,
     pub mode: Option<u32>,
+    /// The entry's data is password-protected (ZIP
+    /// ZipCrypto/WinZip AES/strong, 7z AES folder, RAR
+    /// encryption record). Header-encrypted archives do not
+    /// list at all without the password, so a listed entry
+    /// behind an encrypted header may still read as
+    /// password-required when no password is supplied.
+    pub encrypted: bool,
+    /// A password can actually decrypt this entry here
+    /// (false for ZIP strong encryption and compressed/
+    /// solid RAR): callers prompt only when this is true,
+    /// never for a password that cannot help.
+    pub decryptable: bool,
 }
 
 fn tar_entries(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
@@ -1920,6 +2034,8 @@ fn tar_entries(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
             size: e.size,
             modified_unix: Some(e.mtime),
             mode: Some(e.mode),
+            encrypted: false,
+            decryptable: false,
         })
         .collect())
 }
@@ -1927,15 +2043,34 @@ fn tar_entries(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
 /// List any supported archive. A gzip/xz/bzip2/zstd stream wrapping a
 /// tar lists the tar's entries; a plain stream lists its single file.
 pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
+    list_archive_with_password(data, None)
+}
+
+/// [`list_archive`] with an optional password, needed only
+/// when the listing itself is encrypted (7z "encrypt file
+/// names", RAR header encryption): without one those refuse
+/// as password-required instead of listing empty, and a
+/// wrong one is wrong-password(-or-corrupt). Plain-header
+/// archives list their encrypted entries without a password
+/// (see [`ArchiveEntry::encrypted`]).
+pub fn list_archive_with_password(
+    data: &[u8],
+    password: Option<&[u8]>,
+) -> Result<Vec<ArchiveEntry>> {
     match detect_format(data) {
         Some(ArchiveFormat::Zip) => Ok(list_zip(data)?
             .into_iter()
-            .map(|e| ArchiveEntry {
-                name: e.name,
-                size: e.uncompressed_size,
-                is_dir: e.is_dir,
-                modified_unix: e.modified_unix,
-                mode: Some(e.external_attrs >> 16),
+            .map(|e| {
+                let kind = e.encryption();
+                ArchiveEntry {
+                    name: e.name,
+                    size: e.uncompressed_size,
+                    is_dir: e.is_dir,
+                    modified_unix: e.modified_unix,
+                    mode: Some(e.external_attrs >> 16),
+                    encrypted: kind.is_encrypted(),
+                    decryptable: kind.decryptable(),
+                }
             })
             .collect()),
         Some(ArchiveFormat::Tar) => tar_entries(data),
@@ -1950,12 +2085,16 @@ pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
                     is_dir: false,
                     modified_unix: mtime,
                     mode: None,
+                    encrypted: false,
+                    decryptable: false,
                 }])
             }
         }
-        Some(ArchiveFormat::Rar) => Ok(crate::rar::list_rar(data)?
+        Some(ArchiveFormat::Rar) => Ok(crate::rar::list_rar_with_password(data, password)?
             .into_iter()
             .map(|e| ArchiveEntry {
+                encrypted: e.encrypted,
+                decryptable: e.is_decryptable_stored(),
                 name: e.name,
                 size: e.size,
                 is_dir: e.is_dir,
@@ -1963,16 +2102,20 @@ pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
                 mode: e.mode,
             })
             .collect()),
-        Some(ArchiveFormat::SevenZip) => Ok(crate::sevenzip::list_7z(data)?
-            .into_iter()
-            .map(|e| ArchiveEntry {
-                name: e.name,
-                size: e.size,
-                is_dir: e.is_dir,
-                modified_unix: e.mtime_unix,
-                mode: e.attrib.map(|a| a >> 16),
-            })
-            .collect()),
+        Some(ArchiveFormat::SevenZip) => {
+            Ok(crate::sevenzip::list_7z_with_password(data, password)?
+                .into_iter()
+                .map(|e| ArchiveEntry {
+                    encrypted: e.encrypted,
+                    decryptable: e.encrypted,
+                    name: e.name,
+                    size: e.size,
+                    is_dir: e.is_dir,
+                    modified_unix: e.mtime_unix,
+                    mode: e.attrib.map(|a| a >> 16),
+                })
+                .collect())
+        }
         _ => Err(ArchiveError::Unsupported("archive format")),
     }
 }
@@ -1980,13 +2123,33 @@ pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
 /// Read the entry at `index` (as returned by [`list_archive`]) from any
 /// supported archive.
 pub fn read_archive_entry(data: &[u8], index: usize) -> Result<Vec<u8>> {
+    read_archive_entry_with_password(data, index, None)
+}
+
+/// [`read_archive_entry`] with an optional password (raw
+/// bytes; for a typed password its UTF-8 encoding).
+/// ZipCrypto/WinZip AES ZIP, AES-256 7z (entry or header),
+/// and RAR5 AES-256 / RAR4 AES-128 stored entries decrypt
+/// with the correct password; without one they refuse as
+/// password-required, with a wrong one as
+/// wrong-password(-or-corrupt), and undecryptable kinds
+/// (ZIP strong, compressed/solid RAR) refuse with their
+/// reason either way. Unencrypted entries ignore the
+/// password, so one password can be offered for a mixed
+/// archive. The password is used for this call only and
+/// never retained.
+pub fn read_archive_entry_with_password(
+    data: &[u8],
+    index: usize,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     match detect_format(data) {
         Some(ArchiveFormat::Zip) => {
             let entries = list_zip(data)?;
             let entry = entries
                 .get(index)
                 .ok_or(ArchiveError::Invalid("archive entry index"))?;
-            read_zip_entry(data, entry)
+            read_zip_entry_with_password(data, entry, password)
         }
         Some(ArchiveFormat::Tar) => {
             let entries = crate::tar::list_tar(data)?;
@@ -2010,18 +2173,10 @@ pub fn read_archive_entry(data: &[u8], index: usize) -> Result<Vec<u8>> {
             }
         }
         Some(ArchiveFormat::Rar) => {
-            let entries = crate::rar::list_rar(data)?;
-            let entry = entries
-                .get(index)
-                .ok_or(ArchiveError::Invalid("archive entry index"))?;
-            crate::rar::read_rar_entry(data, entry)
+            crate::rar::read_rar_entry_index_with_password(data, index, password)
         }
         Some(ArchiveFormat::SevenZip) => {
-            let entries = crate::sevenzip::list_7z(data)?;
-            let entry = entries
-                .get(index)
-                .ok_or(ArchiveError::Invalid("archive entry index"))?;
-            crate::sevenzip::read_7z_entry(data, entry)
+            crate::sevenzip::read_7z_entry_index_with_password(data, index, password)
         }
         _ => Err(ArchiveError::Unsupported("archive format")),
     }
@@ -2040,8 +2195,26 @@ pub fn extract_archive(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
 /// (non-zero); xz/bzip2/zstd wrappers store none and leave the
 /// file untouched.
 pub fn extract_archive_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
+    extract_archive_with_password_and_report(data, dest, None)
+}
+
+/// [`extract_archive_with_report`] with an optional password
+/// for encrypted ZIP/7z/RAR entries and headers (see
+/// [`read_archive_entry_with_password`] for which kinds
+/// decrypt). Encrypted entries without a password refuse as
+/// password-required before writing; ZIP and RAR verify
+/// every entry before writing anything, so a wrong password
+/// leaves `dest` unwritten there. 7z decodes folder by
+/// folder, so a wrong password can leave earlier plain
+/// folders written (reported by the error, never claimed as
+/// success).
+pub fn extract_archive_with_password_and_report(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+) -> Result<ExtractionReport> {
     match detect_format(data) {
-        Some(ArchiveFormat::Zip) => extract_zip_with_report(data, dest),
+        Some(ArchiveFormat::Zip) => extract_zip_with_password_and_report(data, dest, password),
         Some(ArchiveFormat::Tar) => crate::tar::extract_tar_with_report(data, dest),
         Some(format) if is_single_file_wrapper(format) => {
             let (inner, name, mtime) = unwrap_single_file(format, data)?;
@@ -2061,8 +2234,12 @@ pub fn extract_archive_with_report(data: &[u8], dest: &Path) -> Result<Extractio
                 })
             }
         }
-        Some(ArchiveFormat::SevenZip) => crate::sevenzip::extract_7z_with_report(data, dest),
-        Some(ArchiveFormat::Rar) => crate::rar::extract_rar_with_report(data, dest),
+        Some(ArchiveFormat::SevenZip) => {
+            crate::sevenzip::extract_7z_with_password_with_report(data, dest, password)
+        }
+        Some(ArchiveFormat::Rar) => {
+            crate::rar::extract_rar_with_password_and_report(data, dest, password)
+        }
         _ => Err(ArchiveError::Unsupported("archive format")),
     }
 }
@@ -2522,6 +2699,7 @@ mod tests {
         // Forged central-directory sizes: 20 MiB from 100 bytes.
         let entry = ZipEntry {
             name: "bomb.bin".into(),
+            flags: 0,
             method: 8,
             compressed_size: 100,
             uncompressed_size: 20 * 1024 * 1024,
@@ -2663,5 +2841,140 @@ mod tests {
         assert_eq!(warnings[0].applied_unix, None);
         assert_eq!(mtime_of(&outside), before);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn hex_fixture(hex: &str) -> Vec<u8> {
+        let digits: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        digits
+            .chunks(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn password_dispatch_zip_mixed_entries() {
+        use crate::zipcrypto::test_fixtures::{build_zip, FixtureEntry};
+        // One plain + one ZipCrypto entry: listing flags only
+        // the encrypted one, plain reads ignore the password,
+        // encrypted reads prompt/refuse/decrypt by password.
+        let data = build_zip(&[
+            FixtureEntry {
+                name: "plain.txt",
+                data: b"plain contents",
+                compress: false,
+                password: None,
+                data_descriptor: false,
+                header_pad: [0; 11],
+            },
+            FixtureEntry::encrypted("secret.txt", b"classified contents", b"correct horse"),
+        ]);
+        let entries = list_archive(&data).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(!entries[0].encrypted && !entries[0].decryptable);
+        assert!(entries[1].encrypted && entries[1].decryptable);
+        assert_eq!(read_archive_entry(&data, 0).unwrap(), b"plain contents");
+        assert_eq!(
+            read_archive_entry_with_password(&data, 0, Some(b"ignored")).unwrap(),
+            b"plain contents"
+        );
+        let err = read_archive_entry(&data, 1).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = read_archive_entry_with_password(&data, 1, Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        assert_eq!(
+            read_archive_entry_with_password(&data, 1, Some(b"correct horse")).unwrap(),
+            b"classified contents"
+        );
+        // Extract: no password and wrong password both leave
+        // the destination unwritten (verify pass), the right
+        // password extracts both entries.
+        let dir = tempdir("zip-pw-dispatch");
+        let dest = dir.join("out");
+        let err = extract_archive_with_report(&data, &dest).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        assert!(!dest.exists());
+        let err =
+            extract_archive_with_password_and_report(&data, &dest, Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        assert!(!dest.exists());
+        let report =
+            extract_archive_with_password_and_report(&data, &dest, Some(b"correct horse")).unwrap();
+        assert_eq!(report.written.len(), 2);
+        assert_eq!(
+            fs::read(dest.join("secret.txt")).unwrap(),
+            b"classified contents"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_dispatch_7z_and_rar_headers() {
+        // Header-encrypted 7z: listing itself needs the
+        // password through the format-neutral dispatch.
+        let data = hex_fixture(include_str!("sevenzip_fixture_aes_header.hex"));
+        let err = list_archive(&data).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = list_archive_with_password(&data, Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        let entries = list_archive_with_password(&data, Some(b"header-pw")).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].encrypted && entries[0].decryptable);
+        let err = read_archive_entry(&data, 0).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        assert_eq!(
+            read_archive_entry_with_password(&data, 0, Some(b"header-pw")).unwrap(),
+            b"header-encrypted secret file contents\n".repeat(4)
+        );
+        // Header-encrypted RAR5 through the same dispatch.
+        let data = hex_fixture(include_str!("rar5_fixture_header_crypt.hex"));
+        let password = "p\u{e4}ssw\u{f6}rd-rar5".as_bytes();
+        let err = list_archive(&data).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let entries = list_archive_with_password(&data, Some(password)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].encrypted && entries[0].decryptable);
+        assert_eq!(
+            read_archive_entry_with_password(&data, 0, Some(password)).unwrap(),
+            b"header-encrypted archive payload 0123456789"
+        );
+        let dir = tempdir("rar-pw-dispatch");
+        let dest = dir.join("out");
+        assert!(extract_archive_with_password_and_report(&data, &dest, Some(b"wrong")).is_err());
+        assert!(!dest.join("hidden/name.txt").exists());
+        let report =
+            extract_archive_with_password_and_report(&data, &dest, Some(password)).unwrap();
+        assert_eq!(report.written.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_dispatch_truncation_mutation_no_panic() {
+        // Parser-like surface: every truncation prefix and
+        // strided single-byte mutations of an encrypted ZIP
+        // and a header-encrypted 7z must error or succeed,
+        // never panic, through list/read with and without a
+        // password.
+        use crate::zipcrypto::test_fixtures::{build_zip, FixtureEntry};
+        let zip = build_zip(&[FixtureEntry::encrypted(
+            "secret.txt",
+            b"classified contents, long enough to mutate",
+            b"correct horse",
+        )]);
+        let seven = hex_fixture(include_str!("sevenzip_fixture_aes_header.hex"));
+        for (data, password) in [(&zip, &b"correct horse"[..]), (&seven, &b"header-pw"[..])] {
+            for len in 0..=data.len() {
+                let _ = list_archive_with_password(&data[..len], Some(password));
+                let _ = read_archive_entry_with_password(&data[..len], 0, Some(password));
+                let _ = read_archive_entry_with_password(&data[..len], 0, None);
+            }
+            for pos in (0..data.len()).step_by(7) {
+                for flip in [0xFFu8, 0x00] {
+                    let mut mutated = data.clone();
+                    mutated[pos] ^= flip;
+                    let _ = list_archive_with_password(&mutated, Some(password));
+                    let _ = read_archive_entry_with_password(&mutated, 0, Some(password));
+                }
+            }
+        }
     }
 }

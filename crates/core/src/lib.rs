@@ -19,7 +19,11 @@
 //! - [`index`]: persistent search index (own binary format,
 //!   incremental mtime-pruned updates, folder sizes)
 //! - [`archive`]: ZIP read/write, own CRC-32 + inflate/deflate, zip-slip safe
-//!   extract, plus magic-based dispatch across ZIP/TAR/gzip/xz/bzip2/zstd/7z
+//!   extract, plus magic-based dispatch across ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR
+//!   with `*_with_password` variants for encrypted entries/headers
+//! - [`zipcrypto`]: ZipCrypto + WinZip AES ZIP entry decryption (no writer)
+//! - [`password_prompt`]: masked one-shot password prompt state machine
+//!   (scrubbed, never retained) shared by Explorer and the Archive app
 //! - [`tar`]: TAR (ustar/pax/GNU, sparse) read/write + gzip
 //! - [`lzma`]: LZMA1 decoder + encoder, LZMA2 decoder (range coder, rep matches, resets)
 //! - [`xz`]: xz container reader (blocks, index, CRC32/64/SHA-256 checks)
@@ -67,6 +71,7 @@ pub mod net;
 pub mod ntfs_acl;
 pub mod opqueue;
 pub mod ops;
+pub mod password_prompt;
 pub mod permissions;
 pub mod preview;
 pub mod qr;
@@ -85,6 +90,7 @@ pub mod update;
 pub mod viewport;
 pub mod watch;
 pub mod xz;
+pub mod zipcrypto;
 pub mod zstd;
 
 pub use agent::{
