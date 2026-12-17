@@ -52,7 +52,9 @@ starts/pauses the stopwatch or focus phase, L records a lap.
 Local offset discovery follows the Crabby Shell precedent:
 `--offset-min`, else `CRABBY_TZ_OFFSET_SECS`, else
 `date +%z` on Unix, else UTC — and the window labels which
-source was used.
+source was used. An env value that is not a real whole-minute
+offset (UTC-12:00..UTC+14:00) is ignored and discovery falls
+through instead of truncating or wrapping it.
 
 ## Honest limits
 
@@ -66,11 +68,20 @@ source was used.
 - The agent API is a library facade with permissions,
   confirmation and audit; it is not a network endpoint until
   a suite agent bus with caller authentication exists.
+- Civil time is proleptic Gregorian with astronomical year
+  numbering (year 0 is 1 BC) and 86,400-second days: leap
+  seconds are not modelled, so a `:60` second is rejected by
+  the parsers rather than mapped onto a Unix timestamp.
 
 ## Core (`src/lib.rs`)
 
-- `time` — civil date/time conversion (Hinnant algorithms),
-  fixed-offset formatting, offset discovery, durations.
+- `time` — civil date/time conversion (Hinnant algorithms,
+  saturating at `i64` extremes, with `checked_*` variants
+  that reject invalid dates/times instead of normalising
+  them), leap-year/month-length/day-of-year/ISO-week
+  helpers, strict offset and time-of-day parsing, ISO
+  date/datetime format and parse, fixed-offset formatting,
+  offset discovery, durations.
 - `model` — stopwatch, countdown timers, alarms (next
   trigger, repeat days, snooze, triggered-between window),
   focus cycles, world cities. All state machines take `now`
