@@ -26,9 +26,9 @@
 //!   (exact duration/tags/seek map) but not exposed for
 //!   playback synthesis yet, and says so; [`opus`] is packet
 //!   framing, [`silk`] parses the SILK/Hybrid LP layer
-//!   through the first frame's indices, reconstructs and
-//!   stabilizes its NLSF vector, and carries cross-frame
-//!   LSF interpolation state (no PCM),
+//!   through the first frame's reconstructed LSFs, decoded
+//!   excitation, and cross-frame LSF interpolation state
+//!   (no LPC/LTP synthesis, no PCM),
 //!   and [`celt`] decodes CELT range-coded
 //!   header/energies/allocation plus PVQ/IMDCT synthesis
 //!   producing real PCM (design: `docs/OPUS_CELT_DESIGN.md`),
@@ -188,8 +188,9 @@ pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, 
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use resample::Resampler;
 pub use silk::{
-    interpolate_lsf_q15, parse_silk_frame, reconstruct_lsf_q15, silk_config, silk_lsf_halves,
-    SilkConfig, SilkFirstFrame, SilkFrame, SilkLsfHalves, SilkLsfState, SilkSignalType,
+    interpolate_lsf_q15, parse_silk_frame, reconstruct_excitation_q23, reconstruct_lsf_q15,
+    silk_config, silk_lsf_halves, SilkConfig, SilkExcitation, SilkFirstFrame, SilkFrame,
+    SilkLsfHalves, SilkLsfState, SilkSignalType,
 };
 pub use smart::{
     presets as smart_presets, stats_from_recent, MatchMode, Rule, RuleField, RuleOp, RuleValue,
