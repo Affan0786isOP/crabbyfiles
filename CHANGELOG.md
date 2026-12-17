@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup whole-app run (chief, 2026-12-17)
+- **Crabby Backup**: in-window job editor (create/edit/
+  enable-disable, two-step delete removing config only,
+  inline validation, keyboard/AT text fields), editor
+  backend with atomic jobs-file CRUD + delete confirmation
+  token, worker-thread backups with progress bar + cancel
+  (`run_backup_with_progress`, cancel keeps no snapshot),
+  i18n catalog en/es/de/fr for chrome/editor/status, agent
+  job management behind `can_manage_jobs`, CLI
+  `--list-jobs`/`--enable-job`/`--disable-job`/
+  `--delete-job-plan`/`--delete-job`/`--verify-job`.
+  Honest limits: no folder picker, end-of-field caret only,
+  cancel between files, RTL not mirrored, no compression/
+  network/signed manifests. Testing/screenshots at end gate.
+
 ### Integrated (chief batch A + round 16 landing, 2026-12-17)
 - **Chief integration**: worker PRs #106 (Calculator
   percentiles/trimmed mean/MAD/SEM/Spearman) and #113
