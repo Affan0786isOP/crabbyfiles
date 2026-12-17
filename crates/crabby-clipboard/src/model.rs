@@ -437,10 +437,16 @@ pub fn looks_sensitive(text: &str) -> bool {
                 })
                 .count();
             let token = &t[pos + scheme.len()..pos + scheme.len() + token_chars];
+            // A long pure-alpha token is also a credential:
+            // prose after "bearer"/"basic" is a short word
+            // ("bearer of this note", "basic training"), so
+            // 20+ token chars with no digit/punctuation is
+            // still key-shaped, not a sentence.
             if token_chars >= 8
-                && token.bytes().any(|b| {
-                    b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
-                })
+                && (token_chars >= 20
+                    || token.bytes().any(|b| {
+                        b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+                    }))
             {
                 return true;
             }
@@ -575,7 +581,19 @@ pub fn looks_sensitive(text: &str) -> bool {
     // must be a whole word followed by an assignment, so
     // "secretary: ..." and "tokenizer = ..." stay visible
     // while "password: hunter2" in a long log still masks.
-    for name in ["password", "passwd", "api_key", "apikey", "secret", "token"] {
+    for name in [
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "api-key",
+        "x-api-key",
+        "x-auth-token",
+        "x-access-token",
+        "authorization",
+        "secret",
+        "token",
+    ] {
         if has_secret_assignment(&lower_early, name) {
             return true;
         }
@@ -584,12 +602,17 @@ pub fn looks_sensitive(text: &str) -> bool {
 }
 
 /// True when `name` appears in lowercased `lower` as a whole
-/// word (not glued to other identifier characters) followed
-/// by an optional quote and `=`/`:` plus a non-empty value.
+/// word or as the final `_`-separated component of an
+/// identifier (`DB_PASSWORD=...`, `oauth_client_secret=...`)
+/// followed by an optional quote and `=`/`:` plus a
+/// non-empty value. The after-name assignment check is what
+/// keeps `secretary:` / `tokenizer =` / `password_hint=`
+/// visible: there the name is a prefix, not the whole final
+/// component.
 fn has_secret_assignment(lower: &str, name: &str) -> bool {
     for (pos, _) in lower.match_indices(name) {
         let before_ok =
-            pos == 0 || !matches!(lower.as_bytes()[pos - 1], b'a'..=b'z' | b'0'..=b'9' | b'_');
+            pos == 0 || !matches!(lower.as_bytes()[pos - 1], b'a'..=b'z' | b'0'..=b'9');
         if !before_ok {
             continue;
         }
@@ -1846,6 +1869,25 @@ mod tests {
             "{} password: hunter2",
             "log line ".repeat(50)
         )));
+        // Env-style names: the secret name is the final
+        // `_`-component of a longer identifier.
+        assert!(looks_sensitive("DB_PASSWORD=hunter2"));
+        assert!(looks_sensitive("oauth_client_secret=abc123def456"));
+        assert!(looks_sensitive("export APP_API_KEY=abc123def456"));
+        // ...but a name that is only a prefix component, or
+        // a bare mention, stays visible.
+        assert!(!looks_sensitive("password_hint=blue"));
+        assert!(!looks_sensitive("token_count=5"));
+        assert!(!looks_sensitive("the DB_PASSWORD variable is documented"));
+        // Header-style assignments.
+        assert!(looks_sensitive("X-Api-Key: abc123def456"));
+        assert!(looks_sensitive("Authorization: abc123def456ghi789"));
+        assert!(!looks_sensitive("the x-api-key header is documented"));
+        // Long pure-alpha bearer token; short prose is not.
+        assert!(looks_sensitive(
+            "Authorization: Bearer abcdefghijklmnopqrstuvwx"
+        ));
+        assert!(!looks_sensitive("the bearer responsibilities are listed"));
         // Embedded SSN / card / JWT; malformed JWT does not.
         assert!(looks_sensitive("ssn 078-05-1120 on file"));
         assert!(looks_sensitive("card 4111 1111 1111 1111 expires soon"));

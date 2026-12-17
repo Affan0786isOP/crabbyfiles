@@ -254,6 +254,13 @@ app, the testing still owed before the app can be called done.
       vice versa
 - [ ] Sensitive-entry handling: never bulk-revealed, excluded
       from Search provider; backup-store recovery after corruption
+- [ ] Whole-app run owed tests: sensitivity false negatives
+      (DB_PASSWORD / oauth_client_secret / X-Api-Key / long
+      pure-alpha bearer) with false-positive guards; hostile
+      transform corpus (no panic, output caps enforced during
+      generation); agent pin/clear-sensitive/stats + search
+      grammar parity; persist byte-budget save refusal;
+      GUI cap-drop status, reveal auto-hide, clear-all confirm
 
 ## Shared platform (chief lane, shared duty)
 
