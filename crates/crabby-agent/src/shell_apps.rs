@@ -85,7 +85,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             | ("wm", "list_windows")
             | ("search", "search")
             | ("eventviewer", "load" | "query" | "export")
-            | ("settings", "get" | "audit" | "list" | "history" | "export" | "search")
+            | (
+                "settings",
+                "get" | "audit" | "list" | "history" | "export" | "search"
+            )
             | ("security", "audit")
             | ("devmgr", "audit")
     )
@@ -800,16 +803,12 @@ impl SemanticApp for SettingsApp {
             }
             "import" => {
                 if !confirmed {
-                    return Err(err(
-                        "settings.import requires host confirmation".to_string(),
-                    ));
+                    return Err(err("settings.import requires host confirmation".to_string()));
                 }
                 let current = crabby_shell::settings::load_config_file();
-                let (merged, preview) = crabby_shell::settings_bundle::import_apply(
-                    &current,
-                    arg_str(args, "text")?,
-                )
-                .map_err(err)?;
+                let (merged, preview) =
+                    crabby_shell::settings_bundle::import_apply(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
                 crabby_shell::settings::write_config_document(&merged)
                     .map_err(|e| err(format!("save settings: {e}")))?;
                 let _ = crabby_shell::settings_bundle::record_history(

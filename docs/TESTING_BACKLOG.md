@@ -457,10 +457,12 @@ app, the testing still owed before the app can be called done.
 
 ## Settings / Control Panel bundle (2026-12-17, chief)
 
-- [ ] End gate: fmt, crabby-shell + crabby-agent + foundation
-      tests, workspace check, Light/Dark/Glass screenshots
-      (i18n-es sidebar, search, control-panel applets), gallery
-      recount exact
+- [x] End gate 2026-12-17: fmt clean; foundation 108,
+      crabby-shell 407+5, crabby-agent lib 24 + integration
+      suites passed; CLI export/search/applets/import/history
+      smoke (sensitive refused); bundle-{i18n-es,search,applets}
+      Light/Dark/Glass trios visually verified, gallery 1832
+      exact (header == refs == disk == TOC)
 - [ ] Real Windows/Mac/Linux: applet sibling launches, deep-link
       category switches, export/import round-trip on a real
       profile, history file permissions

@@ -829,9 +829,8 @@ impl Shell {
             let cfg = settings::load_config_file();
             let mut state = settings_bundle::load_applet_state(&cfg);
             if state.record_launch(applet_id).is_ok() {
-                let _ = settings::write_config_merged(
-                    &settings_bundle::applet_state_config(&state),
-                );
+                let _ =
+                    settings::write_config_merged(&settings_bundle::applet_state_config(&state));
             }
             let _ = settings_bundle::record_history(
                 &format!("ext.control_applets.{applet_id}"),
@@ -843,7 +842,10 @@ impl Shell {
                 self.category = cat;
                 self.settings_query.clear();
                 self.settings_scroll = 0;
-                format!("{label}: {}", settings_bundle::category_label(cat, Lang::from_id(&self.settings.language)))
+                format!(
+                    "{label}: {}",
+                    settings_bundle::category_label(cat, Lang::from_id(&self.settings.language))
+                )
             }
             AppletActivation::LaunchSibling { program, args } => {
                 let exec = if args.is_empty() {
@@ -6654,10 +6656,7 @@ fn settings_cli(args: &[String]) -> i32 {
                                             "settings.import",
                                             &format!("{} keys", applied.changed.len()),
                                         );
-                                        println!(
-                                            "imported {} setting(s)",
-                                            applied.changed.len()
-                                        );
+                                        println!("imported {} setting(s)", applied.changed.len());
                                         0
                                     }
                                     Err(e) => {
@@ -6692,7 +6691,9 @@ fn settings_cli(args: &[String]) -> i32 {
         }
         Some("reset-all") => {
             if !confirmed {
-                println!("reset-all clears every category and extension override; re-run with --confirm");
+                println!(
+                    "reset-all clears every category and extension override; re-run with --confirm"
+                );
                 return 0;
             }
             let mut cfg = settings::load_config_file();

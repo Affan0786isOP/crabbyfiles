@@ -44,7 +44,11 @@ impl Lang {
     /// Languages without a Settings catalogue yet map to English;
     /// `has_catalogue` says so honestly to callers that surface it.
     pub fn from_id(id: &str) -> Lang {
-        let head = id.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+        let head = id
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         match head.as_str() {
             "es" => Lang::Es,
             "fr" => Lang::Fr,
@@ -55,7 +59,11 @@ impl Lang {
     }
 
     pub fn has_catalogue(id: &str) -> bool {
-        let head = id.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+        let head = id
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         matches!(head.as_str(), "en" | "es" | "fr" | "de" | "pt")
     }
 
@@ -73,27 +81,75 @@ impl Lang {
 /// Sidebar category label. Index order matches `Category::ALL`.
 pub fn category_label(cat: Category, lang: Lang) -> &'static str {
     const ES: [&str; 16] = [
-        "Pantalla", "Sonido", "Red", "Energía", "Almacenamiento", "Bluetooth",
-        "Impresoras", "Aplicaciones predeterminadas", "Inicio", "Personalización",
-        "Juegos", "Usuarios", "Hora e idioma", "Actualización", "Privacidad",
+        "Pantalla",
+        "Sonido",
+        "Red",
+        "Energía",
+        "Almacenamiento",
+        "Bluetooth",
+        "Impresoras",
+        "Aplicaciones predeterminadas",
+        "Inicio",
+        "Personalización",
+        "Juegos",
+        "Usuarios",
+        "Hora e idioma",
+        "Actualización",
+        "Privacidad",
         "Accesibilidad",
     ];
     const FR: [&str; 16] = [
-        "Affichage", "Son", "Réseau", "Alimentation", "Stockage", "Bluetooth",
-        "Imprimantes", "Applications par défaut", "Démarrage", "Personnalisation",
-        "Jeux", "Utilisateurs", "Heure et langue", "Mise à jour",
-        "Confidentialité", "Accessibilité",
+        "Affichage",
+        "Son",
+        "Réseau",
+        "Alimentation",
+        "Stockage",
+        "Bluetooth",
+        "Imprimantes",
+        "Applications par défaut",
+        "Démarrage",
+        "Personnalisation",
+        "Jeux",
+        "Utilisateurs",
+        "Heure et langue",
+        "Mise à jour",
+        "Confidentialité",
+        "Accessibilité",
     ];
     const DE: [&str; 16] = [
-        "Anzeige", "Sound", "Netzwerk", "Energie", "Speicher", "Bluetooth",
-        "Drucker", "Standard-Apps", "Autostart", "Personalisierung", "Gaming",
-        "Benutzer", "Zeit und Sprache", "Update", "Datenschutz",
+        "Anzeige",
+        "Sound",
+        "Netzwerk",
+        "Energie",
+        "Speicher",
+        "Bluetooth",
+        "Drucker",
+        "Standard-Apps",
+        "Autostart",
+        "Personalisierung",
+        "Gaming",
+        "Benutzer",
+        "Zeit und Sprache",
+        "Update",
+        "Datenschutz",
         "Barrierefreiheit",
     ];
     const PT: [&str; 16] = [
-        "Tela", "Som", "Rede", "Energia", "Armazenamento", "Bluetooth",
-        "Impressoras", "Aplicativos padrão", "Inicialização", "Personalização",
-        "Jogos", "Usuários", "Hora e idioma", "Atualização", "Privacidade",
+        "Tela",
+        "Som",
+        "Rede",
+        "Energia",
+        "Armazenamento",
+        "Bluetooth",
+        "Impressoras",
+        "Aplicativos padrão",
+        "Inicialização",
+        "Personalização",
+        "Jogos",
+        "Usuários",
+        "Hora e idioma",
+        "Atualização",
+        "Privacidade",
         "Acessibilidade",
     ];
     let i = Category::ALL.iter().position(|c| *c == cat).unwrap_or(0);
@@ -135,7 +191,13 @@ pub fn chrome(key: Chrome, lang: Lang) -> &'static str {
             "Keine Einstellungen entsprechen der Suche.",
             "Nenhuma configuração corresponde à pesquisa.",
         ],
-        Results => ["results", "resultados", "résultats", "Ergebnisse", "resultados"],
+        Results => [
+            "results",
+            "resultados",
+            "résultats",
+            "Ergebnisse",
+            "resultados",
+        ],
         SettingsCount => [
             "settings",
             "ajustes",
@@ -536,10 +598,7 @@ pub fn load_applet_state(cfg: &Config) -> applets::UserState {
 
 pub fn applet_state_config(state: &applets::UserState) -> Config {
     let mut cfg = Config::new();
-    cfg.set(
-        APPLET_STATE_KEY,
-        ConfigValue::String(state.serialize()),
-    );
+    cfg.set(APPLET_STATE_KEY, ConfigValue::String(state.serialize()));
     cfg
 }
 

@@ -214,16 +214,23 @@ fn apply_override(cfg: &Config, r: &mut Row) {
     // or peg a stepper.
     let applied = match &mut r.kind {
         RowKind::Toggle { on, .. } => match v {
-            "on" => { *on = true; true }
-            "off" => { *on = false; true }
+            "on" => {
+                *on = true;
+                true
+            }
+            "off" => {
+                *on = false;
+                true
+            }
             _ => false,
         },
-        RowKind::Choice { options, selected } => {
-            match options.iter().position(|o| o == v) {
-                Some(i) => { *selected = i; true }
-                None => false,
+        RowKind::Choice { options, selected } => match options.iter().position(|o| o == v) {
+            Some(i) => {
+                *selected = i;
+                true
             }
-        }
+            None => false,
+        },
         RowKind::Stepper { label, frac } => {
             match v.strip_suffix('%').and_then(|n| n.parse::<i64>().ok()) {
                 Some(n) if (0..=100).contains(&n) => {
@@ -800,13 +807,12 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
             let label = fold(&r.label);
             let desc = fold(&r.desc);
             let id = fold(&r.id);
-            let keywords = r
-                .id
-                .strip_prefix("ext.")
-                .and_then(|rest| rest.split('.').next())
-                .and_then(page_for_module)
-                .map(|p| fold(p.keywords))
-                .unwrap_or_default();
+            let keywords =
+                r.id.strip_prefix("ext.")
+                    .and_then(|rest| rest.split('.').next())
+                    .and_then(page_for_module)
+                    .map(|p| fold(p.keywords))
+                    .unwrap_or_default();
             let cat_labels = Lang::ALL
                 .iter()
                 .map(|l| fold(category_label(*cat, *l)))
@@ -818,7 +824,10 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
                     100
                 } else if label.contains(tok.as_str()) {
                     60
-                } else if keywords.split_whitespace().any(|k| k.starts_with(tok.as_str())) {
+                } else if keywords
+                    .split_whitespace()
+                    .any(|k| k.starts_with(tok.as_str()))
+                {
                     45
                 } else if desc.contains(tok.as_str()) || id.contains(tok.as_str()) {
                     30
@@ -963,7 +972,6 @@ pub fn apply_write(
         row.label
     ))
 }
-
 
 /// Clear one extension override, returning the row to its model
 /// default. False when no override existed.
