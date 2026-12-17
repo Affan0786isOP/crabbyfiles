@@ -146,6 +146,12 @@ app, the testing still owed before the app can be called done.
 - [ ] AAC multichannel/Main/SSR/LTP and MP4/M4A AAC playback
 - [ ] WASAPI (Windows) and CoreAudio (macOS) output backends on
       real hardware; A/V sync on real files
+- [ ] AAC coupling channel elements (dependent/independent)
+      against a real encoder fixture; PCE-defined layout
+      (channel_configuration 0) wired into ADTS/MP4 format
+      reporting (PCE syntax itself now parses)
+- [ ] Media i18n (no suite string system yet; UI English-only)
+      and screen-reader semantics proof
 
 ### PDF (Tejaswi)
 
