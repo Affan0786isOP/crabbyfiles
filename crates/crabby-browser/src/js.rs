@@ -55,9 +55,16 @@
 //! incrementally during parsing, so a head script can see body
 //! elements. Element handles are child-index paths into the DOM
 //! tree; heavy tree surgery can make a stale handle point at a
-//! different node. Event listeners other than
-//! `DOMContentLoaded`/`load` are stored but the shell does not
-//! dispatch clicks/keys into the page yet. Execution is bounded
+//! different node. The shell retains the runtime after load
+//! ([`PageRuntime`]) and dispatches click/key/change/input/
+//! submit events with bubbling, inline `on*` handlers and
+//! `preventDefault`; script navigation is followed by the
+//! shell with a loop guard, and `alert()` queues a real
+//! dialog. `confirm()`/`prompt()` cannot block the
+//! synchronous interpreter, so they return false/null and are
+//! counted in the banner (labeled). `localStorage` persists
+//! per origin (see `storage`); `sessionStorage` is separate
+//! and per page load. Execution is bounded
 //! by a step budget and call-depth cap so a hostile or broken
 //! page cannot hang the browser.
 
@@ -3055,6 +3062,47 @@ enum Microtask {
     Job(Value),
 }
 
+#[derive(Clone)]
+struct Listener {
+    /// Element path, or None for document/window.
+    target: Option<Vec<usize>>,
+    event: String,
+    handler: Value,
+    /// `el.onclick = fn` property handler (replaced on set).
+    property: bool,
+    once: bool,
+    capture: bool,
+}
+
+/// Retained page runtime: everything the interpreter keeps
+/// after load so the shell can dispatch real input events
+/// into the page. The document itself stays with the shell;
+/// dispatch borrows it back.
+pub struct PageRuntime {
+    globals: EnvRef,
+    listeners: Vec<Listener>,
+    detached: Vec<Element>,
+    modules: HashMap<String, Value>,
+    session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
+    rng_state: u64,
+}
+
+impl PageRuntime {
+    pub fn listener_count(&self) -> usize {
+        self.listeners.len()
+    }
+
+}
+
+/// Outcome of one shell-dispatched page event.
+#[derive(Clone, Debug, Default)]
+pub struct DispatchOutcome {
+    pub default_prevented: bool,
+    pub navigation: Option<String>,
+    pub alerts: Vec<String>,
+    pub errors: Vec<String>,
+}
+
 pub struct Interp<'d> {
     pub doc: &'d mut Document,
     globals: EnvRef,
@@ -3065,8 +3113,8 @@ pub struct Interp<'d> {
     depth: usize,
     this_stack: Vec<Value>,
     detached: Vec<Element>,
-    /// (element path or None for document/window, event, handler)
-    listeners: Vec<(Option<Vec<usize>>, String, Value)>,
+    listeners: Vec<Listener>,
+    session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
     timers: Vec<Value>,
     microtasks: Vec<Microtask>,
     rng_state: u64,
@@ -3091,6 +3139,9 @@ impl<'d> Interp<'d> {
             this_stack: vec![Value::Window],
             detached: Vec::new(),
             listeners: Vec::new(),
+            session_storage: std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::BTreeMap::new(),
+            )),
             timers: Vec::new(),
             microtasks: Vec::new(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
@@ -3117,6 +3168,242 @@ impl<'d> Interp<'d> {
         self.listeners.len()
     }
 
+    /// Extract the retained runtime (globals, listeners,
+    /// session storage) for shell event dispatch after load.
+    pub fn into_runtime(self) -> PageRuntime {
+        PageRuntime {
+            globals: self.globals,
+            listeners: self.listeners,
+            detached: self.detached,
+            modules: self.modules,
+            session_storage: self.session_storage,
+            rng_state: self.rng_state,
+        }
+    }
+
+    /// Rebuild an interpreter over `doc` from a retained
+    /// runtime (one dispatch). Globals are not reinstalled:
+    /// they already carry the page's bindings.
+    pub fn with_runtime(doc: &'d mut Document, runtime: PageRuntime) -> Interp<'d> {
+        Interp {
+            doc,
+            globals: runtime.globals,
+            console: Vec::new(),
+            alerts: Vec::new(),
+            navigation: None,
+            steps: 0,
+            depth: 0,
+            this_stack: vec![Value::Window],
+            detached: runtime.detached,
+            listeners: runtime.listeners,
+            session_storage: runtime.session_storage,
+            timers: Vec::new(),
+            microtasks: Vec::new(),
+            rng_state: runtime.rng_state,
+            home_stack: Vec::new(),
+            modules: runtime.modules,
+            current_module_url: None,
+        }
+    }
+
+    /// Dispatch one event at `target` (element path, or None
+    /// for document/window) with capture/bubble phases,
+    /// inline `on*` handlers, and `preventDefault` /
+    /// `stopPropagation` / `stopImmediatePropagation`.
+    /// `key` fills KeyboardEvent fields; `value` syncs a form
+    /// control's current value into the DOM before handlers
+    /// run (so `this.value` is what the user typed).
+    pub fn dispatch_event(
+        &mut self,
+        target: Option<&[usize]>,
+        event_type: &str,
+        key: Option<&str>,
+        value: Option<&str>,
+    ) -> DispatchOutcome {
+        let mut outcome = DispatchOutcome::default();
+        if let (Some(path), Some(value)) = (target, value) {
+            if let Some(el) = element_at_mut(&mut self.doc.root, path) {
+                if el.tag == "textarea" {
+                    el.children = vec![Node::Text(value.to_string())];
+                } else {
+                    set_attr(el, "value", value);
+                }
+            }
+        }
+        let prevented = std::rc::Rc::new(std::cell::Cell::new(false));
+        let stopped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let immediate = std::rc::Rc::new(std::cell::Cell::new(false));
+        let chain: Vec<Vec<usize>> = match target {
+            Some(path) => (0..path.len()).map(|n| path[..n].to_vec()).collect(),
+            None => Vec::new(),
+        };
+        let mut phases: Vec<(Option<Vec<usize>>, bool)> = Vec::new();
+        for ancestor in &chain {
+            phases.push((Some(ancestor.clone()), true));
+        }
+        phases.push((target.map(|t| t.to_vec()), false));
+        for ancestor in chain.iter().rev() {
+            phases.push((Some(ancestor.clone()), false));
+        }
+        phases.push((None, false));
+        for (current, capture_phase) in phases {
+            if stopped.get() && current.as_deref() != target {
+                break;
+            }
+            let mut handlers: Vec<(Value, bool)> = Vec::new();
+            if !capture_phase {
+                if let Some(path) = &current {
+                    if let Some(el) = element_at(&self.doc.root, path) {
+                        if let Some(source) = el.attr(&format!("on{event_type}")) {
+                            handlers.push((Value::Str(source.to_string()), true));
+                        }
+                    }
+                }
+            }
+            let mut once_indices: Vec<usize> = Vec::new();
+            for (index, listener) in self.listeners.iter().enumerate() {
+                if listener.event != event_type {
+                    continue;
+                }
+                let at_node = match (&listener.target, &current) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                if !at_node {
+                    continue;
+                }
+                let is_target = current.as_deref() == target;
+                if !is_target && listener.capture != capture_phase {
+                    continue;
+                }
+                handlers.push((listener.handler.clone(), listener.property));
+                if listener.once {
+                    once_indices.push(index);
+                }
+            }
+            for (handler, is_inline_or_property) in handlers {
+                if immediate.get() {
+                    break;
+                }
+                let (p1, s1, s2, i1) = (
+                    prevented.clone(),
+                    stopped.clone(),
+                    stopped.clone(),
+                    immediate.clone(),
+                );
+                let mut pairs: Vec<(String, Value)> = vec![
+                    ("type".into(), Value::Str(event_type.to_string())),
+                    (
+                        "target".into(),
+                        target
+                            .map(|t| Value::Element(t.to_vec()))
+                            .unwrap_or(Value::Document),
+                    ),
+                    (
+                        "currentTarget".into(),
+                        current
+                            .as_ref()
+                            .map(|t| Value::Element(t.clone()))
+                            .unwrap_or(Value::Document),
+                    ),
+                    ("bubbles".into(), Value::Bool(true)),
+                    ("cancelable".into(), Value::Bool(true)),
+                    (
+                        "preventDefault".into(),
+                        Value::native("preventDefault", move |_i, _t, _a| {
+                            p1.set(true);
+                            Ok(Value::Undefined)
+                        }),
+                    ),
+                    (
+                        "stopPropagation".into(),
+                        Value::native("stopPropagation", move |_i, _t, _a| {
+                            s1.set(true);
+                            Ok(Value::Undefined)
+                        }),
+                    ),
+                    (
+                        "stopImmediatePropagation".into(),
+                        Value::native("stopImmediatePropagation", move |_i, _t, _a| {
+                            i1.set(true);
+                            s2.set(true);
+                            Ok(Value::Undefined)
+                        }),
+                    ),
+                ];
+                if let Some(key) = key {
+                    pairs.push(("key".into(), Value::Str(key.to_string())));
+                    pairs.push(("code".into(), Value::Str(key.to_string())));
+                }
+                let event = Value::obj(pairs);
+                let this = current
+                    .as_ref()
+                    .map(|p| Value::Element(p.clone()))
+                    .unwrap_or(Value::Document);
+                let result = if let Value::Str(source) = &handler {
+                    self.run_inline_handler(source, this, event)
+                } else {
+                    self.call_value(&handler, this, &[event])
+                };
+                match result {
+                    Ok(value) => {
+                        if is_inline_or_property && matches!(value, Value::Bool(false)) {
+                            prevented.set(true);
+                        }
+                    }
+                    Err(Flow::Throw(value)) => {
+                        outcome.errors.push(format!(
+                            "{event_type} handler: {}",
+                            describe_thrown(&value)
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !once_indices.is_empty() {
+                let mut kept = Vec::new();
+                for (index, listener) in self.listeners.drain(..).enumerate() {
+                    if !once_indices.contains(&index) {
+                        kept.push(listener);
+                    }
+                }
+                self.listeners = kept;
+            }
+            if immediate.get() {
+                break;
+            }
+        }
+        for _ in 0..100 {
+            if !self.drain_round(&mut outcome.errors) {
+                break;
+            }
+        }
+        outcome.default_prevented = prevented.get();
+        outcome.navigation = self.navigation.take();
+        outcome.alerts = std::mem::take(&mut self.alerts);
+        outcome
+    }
+
+    fn run_inline_handler(
+        &mut self,
+        source: &str,
+        this: Value,
+        event: Value,
+    ) -> Result<Value, Flow> {
+        let wrapped = format!("(function (event) {{ {source} }})");
+        let stmts = parse_script(&wrapped)
+            .map_err(|e| throw_error("SyntaxError", format!("inline handler: {e}")))?;
+        let env = self.globals.clone();
+        let mut func = Value::Undefined;
+        for stmt in &stmts {
+            if let Stmt::Expr(expr) = stmt {
+                func = self.eval(expr, &env)?;
+            }
+        }
+        self.call_value(&func, this, &[event])
+    }
+
     /// Run one script source in the shared global scope.
     pub fn run_source(&mut self, source: &str) -> Result<(), String> {
         let stmts = parse_script(source).map_err(|e| format!("SyntaxError: {e}"))?;
@@ -3139,8 +3426,8 @@ impl<'d> Interp<'d> {
             let handlers: Vec<Value> = self
                 .listeners
                 .iter()
-                .filter(|(target, name, _)| target.is_none() && name == event)
-                .map(|(_, _, handler)| handler.clone())
+                .filter(|l| l.target.is_none() && l.event == event)
+                .map(|l| l.handler.clone())
                 .collect();
             for handler in handlers {
                 if let Err(flow) = self.call_value(&handler, Value::Document, &[]) {
@@ -6249,12 +6536,31 @@ impl<'d> Interp<'d> {
             }),
             "addEventListener" => Value::native("addEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    interp
-                        .listeners
-                        .push((None, event.to_js_string(), handler.clone()));
+                    let (once, capture) = listener_options(args.get(2));
+                    interp.listeners.push(Listener {
+                        target: None,
+                        event: event.to_js_string(),
+                        handler: handler.clone(),
+                        property: false,
+                        once,
+                        capture,
+                    });
                 }
                 Ok(Value::Undefined)
             }),
+            "removeEventListener" => {
+                Value::native("removeEventListener", |interp, _t, args| {
+                    if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                        let event = event.to_js_string();
+                        interp.listeners.retain(|l| {
+                            !(l.target.is_none()
+                                && l.event == event
+                                && same_handler(&l.handler, handler))
+                        });
+                    }
+                    Ok(Value::Undefined)
+                })
+            }
             _ => Value::Undefined,
         }
     }
@@ -6314,7 +6620,26 @@ impl<'d> Interp<'d> {
                 Some(path) => Value::ClassList(path.clone()),
                 None => Value::obj(Vec::new()),
             },
-            "value" => Value::Str(el.attr("value").unwrap_or("").into()),
+            "value" => Value::Str(match el.tag.as_str() {
+                "textarea" => el.text_content(),
+                "select" => el
+                    .children
+                    .iter()
+                    .filter_map(|n| match n {
+                        Node::Element(o) if o.tag == "option" => Some(o),
+                        _ => None,
+                    })
+                    .find(|o| o.attr("selected").is_some())
+                    .map(|o| {
+                        o.attr("value")
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| o.text_content().trim().to_string())
+                    })
+                    .unwrap_or_default(),
+                _ => el.attr("value").unwrap_or("").into(),
+            }),
+            "checked" => Value::Bool(el.attr("checked").is_some()),
+            "disabled" => Value::Bool(el.attr("disabled").is_some()),
             "href" => Value::Str(
                 el.attr("href")
                     .and_then(|href| resolve_url(&self.doc.base_url, href))
@@ -6418,30 +6743,53 @@ impl<'d> Interp<'d> {
                 let target = path.clone();
                 Value::native("addEventListener", move |interp, _t, args| {
                     if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                        interp.listeners.push((
-                            target.clone(),
-                            event.to_js_string(),
-                            handler.clone(),
-                        ));
+                        let (once, capture) = listener_options(args.get(2));
+                        interp.listeners.push(Listener {
+                            target: target.clone(),
+                            event: event.to_js_string(),
+                            handler: handler.clone(),
+                            property: false,
+                            once,
+                            capture,
+                        });
                     }
                     Ok(Value::Undefined)
+                })
+            }
+            "removeEventListener" => {
+                let target = path.clone();
+                Value::native("removeEventListener", move |interp, _t, args| {
+                    if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                        let event = event.to_js_string();
+                        interp.listeners.retain(|l| {
+                            !(l.target == target
+                                && l.event == event
+                                && same_handler(&l.handler, handler))
+                        });
+                    }
+                    Ok(Value::Undefined)
+                })
+            }
+            "dispatchEvent" => {
+                let target = path.clone();
+                Value::native("dispatchEvent", move |interp, _t, args| {
+                    let event = args.first().cloned().unwrap_or(Value::Undefined);
+                    let event_type = object_get_own(&event, "type")
+                        .map(|v| v.to_js_string())
+                        .unwrap_or_default();
+                    let outcome = interp.dispatch_event(
+                        target.as_deref(),
+                        &event_type,
+                        None,
+                        None,
+                    );
+                    Ok(Value::Bool(!outcome.default_prevented))
                 })
             }
             "click" => {
                 let target = path.clone();
                 Value::native("click", move |interp, _t, _args| {
-                    // Programmatic click dispatches stored handlers
-                    // synchronously (real); shell mouse clicks do
-                    // not reach the page yet (labeled limit).
-                    let handlers: Vec<Value> = interp
-                        .listeners
-                        .iter()
-                        .filter(|(t, event, _)| *t == target && event == "click")
-                        .map(|(_, _, h)| h.clone())
-                        .collect();
-                    for handler in handlers {
-                        interp.call_value(&handler, Value::Undefined, &[])?;
-                    }
+                    interp.dispatch_event(target.as_deref(), "click", None, None);
                     Ok(Value::Undefined)
                 })
             }
@@ -6509,6 +6857,38 @@ impl<'d> Interp<'d> {
                 let text = value.to_js_string();
                 if let Some(el) = self.handle_element_mut(object) {
                     set_attr(el, attr, &text);
+                }
+            }
+            "checked" | "disabled" | "selected" => {
+                let on = value.truthy();
+                if let Some(el) = self.handle_element_mut(object) {
+                    if on {
+                        set_attr(el, name, "");
+                    } else {
+                        el.attrs.retain(|(k, _)| k != name);
+                    }
+                }
+            }
+            _ if name.starts_with("on") && name.len() > 2 => {
+                // Property event handler: replaces any previous
+                // property handler for this event on this element.
+                if let Value::Element(path) = object {
+                    let event = name[2..].to_string();
+                    self.listeners.retain(|l| {
+                        !(l.property
+                            && l.target.as_deref() == Some(path.as_slice())
+                            && l.event == event)
+                    });
+                    if is_callable(&value) {
+                        self.listeners.push(Listener {
+                            target: Some(path.clone()),
+                            event,
+                            handler: value,
+                            property: true,
+                            once: false,
+                            capture: false,
+                        });
+                    }
                 }
             }
             _ => {
@@ -9285,13 +9665,87 @@ impl<'d> Interp<'d> {
             "addEventListener",
             Value::native("addEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    interp
-                        .listeners
-                        .push((None, event.to_js_string(), handler.clone()));
+                    let (once, capture) = listener_options(args.get(2));
+                    interp.listeners.push(Listener {
+                        target: None,
+                        event: event.to_js_string(),
+                        handler: handler.clone(),
+                        property: false,
+                        once,
+                        capture,
+                    });
                 }
                 Ok(Value::Undefined)
             }),
         );
+        set(
+            "removeEventListener",
+            Value::native("removeEventListener", |interp, _t, args| {
+                if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                    let event = event.to_js_string();
+                    interp.listeners.retain(|l| {
+                        !(l.target.is_none()
+                            && l.event == event
+                            && same_handler(&l.handler, handler))
+                    });
+                }
+                Ok(Value::Undefined)
+            }),
+        );
+        // confirm/prompt cannot block the synchronous
+        // interpreter: they record a dialog note and return
+        // the cancel answer (labeled in the banner/docs).
+        set(
+            "confirm",
+            Value::native("confirm", |interp, _t, args| {
+                interp.alerts.push(format!(
+                    "confirm: {} (answered Cancel - synchronous subset)",
+                    args.first().map(|v| v.to_js_string()).unwrap_or_default()
+                ));
+                Ok(Value::Bool(false))
+            }),
+        );
+        set(
+            "prompt",
+            Value::native("prompt", |interp, _t, args| {
+                interp.alerts.push(format!(
+                    "prompt: {} (answered Cancel - synchronous subset)",
+                    args.first().map(|v| v.to_js_string()).unwrap_or_default()
+                ));
+                Ok(Value::Null)
+            }),
+        );
+        for event_ctor in ["Event", "CustomEvent", "MouseEvent", "KeyboardEvent"] {
+            set(
+                event_ctor,
+                Value::native(event_ctor, |_i, _t, args| {
+                    let event_type = args
+                        .first()
+                        .map(|v| v.to_js_string())
+                        .unwrap_or_default();
+                    let init = args.get(1).cloned().unwrap_or(Value::Undefined);
+                    let detail = object_get_own(&init, "detail").unwrap_or(Value::Null);
+                    Ok(Value::obj(vec![
+                        ("type".into(), Value::Str(event_type)),
+                        ("bubbles".into(), Value::Bool(true)),
+                        ("cancelable".into(), Value::Bool(true)),
+                        ("detail".into(), detail),
+                        (
+                            "preventDefault".into(),
+                            Value::native("preventDefault", |_i, _t, _a| {
+                                Ok(Value::Undefined)
+                            }),
+                        ),
+                        (
+                            "stopPropagation".into(),
+                            Value::native("stopPropagation", |_i, _t, _a| {
+                                Ok(Value::Undefined)
+                            }),
+                        ),
+                    ]))
+                }),
+            );
+        }
         set(
             "fetch",
             Value::native("fetch", |interp, _t, args| {
@@ -9422,46 +9876,170 @@ impl<'d> Interp<'d> {
                 }
             }),
         );
-        // In-memory storage (not persisted across loads; labeled).
-        let storage: Rc<RefCell<HashMap<String, String>>> = Rc::new(RefCell::new(HashMap::new()));
-        let make_storage = |storage: Rc<RefCell<HashMap<String, String>>>| {
-            let get_store = storage.clone();
-            let set_store = storage.clone();
-            let remove_store = storage.clone();
-            Value::obj(vec![
-                (
-                    "getItem".into(),
-                    Value::native("getItem", move |_i, _t, args| {
-                        let key = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                        Ok(get_store
-                            .borrow()
-                            .get(&key)
-                            .map(|v| Value::Str(v.clone()))
-                            .unwrap_or(Value::Null))
-                    }),
-                ),
-                (
-                    "setItem".into(),
-                    Value::native("setItem", move |_i, _t, args| {
-                        let key = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                        let value = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
-                        set_store.borrow_mut().insert(key, value);
-                        Ok(Value::Undefined)
-                    }),
-                ),
-                (
-                    "removeItem".into(),
-                    Value::native("removeItem", move |_i, _t, args| {
-                        let key = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                        remove_store.borrow_mut().remove(&key);
-                        Ok(Value::Undefined)
-                    }),
-                ),
-            ])
-        };
-        set("localStorage", make_storage(storage.clone()));
-        set("sessionStorage", make_storage(storage));
+        // Web Storage: localStorage persists per origin via
+        // crate::storage (disk only when the shell opened the
+        // profile); opaque origins get a per-load map.
+        // sessionStorage is a separate per-load map retained
+        // in the page runtime.
+        let origin = crate::storage::origin_for_url(&self.doc.source_url.clone());
+        set("localStorage", make_local_storage(origin));
+        set(
+            "sessionStorage",
+            make_session_storage(self.session_storage.clone()),
+        );
     }
+}
+
+fn listener_options(options: Option<&Value>) -> (bool, bool) {
+    match options {
+        Some(Value::Bool(capture)) => (false, *capture),
+        Some(value) => (
+            object_get_own(value, "once")
+                .map(|v| v.truthy())
+                .unwrap_or(false),
+            object_get_own(value, "capture")
+                .map(|v| v.truthy())
+                .unwrap_or(false),
+        ),
+        None => (false, false),
+    }
+}
+
+fn same_handler(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Func(x), Value::Func(y)) => std::rc::Rc::ptr_eq(x, y),
+        (Value::Native(x), Value::Native(y)) => std::rc::Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+fn storage_object(
+    get: impl Fn(&str) -> Option<String> + 'static,
+    set_item: impl Fn(&str, &str) -> Result<(), String> + 'static,
+    remove: impl Fn(&str) + 'static,
+    clear: impl Fn() + 'static,
+    keys: impl Fn() -> Vec<String> + 'static,
+) -> Value {
+    let get = std::rc::Rc::new(get);
+    let set_item = std::rc::Rc::new(set_item);
+    let remove = std::rc::Rc::new(remove);
+    let clear = std::rc::Rc::new(clear);
+    let keys = std::rc::Rc::new(keys);
+    let (g, st, rm, cl, ky, ky2) = (
+        get.clone(),
+        set_item.clone(),
+        remove.clone(),
+        clear.clone(),
+        keys.clone(),
+        keys,
+    );
+    Value::obj(vec![
+        (
+            "getItem".into(),
+            Value::native("getItem", move |_i, _t, args| {
+                let key = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                Ok(g(&key).map(Value::Str).unwrap_or(Value::Null))
+            }),
+        ),
+        (
+            "setItem".into(),
+            Value::native("setItem", move |_i, _t, args| {
+                let key = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                let value = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
+                match st(&key, &value) {
+                    Ok(()) => Ok(Value::Undefined),
+                    Err(message) => Err(throw_error("QuotaExceededError", message)),
+                }
+            }),
+        ),
+        (
+            "removeItem".into(),
+            Value::native("removeItem", move |_i, _t, args| {
+                let key = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                rm(&key);
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "clear".into(),
+            Value::native("clear", move |_i, _t, _a| {
+                cl();
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "key".into(),
+            Value::native("key", move |_i, _t, args| {
+                let index = args.first().map(|v| v.to_number() as usize).unwrap_or(0);
+                Ok(ky()
+                    .get(index)
+                    .map(|k| Value::Str(k.clone()))
+                    .unwrap_or(Value::Null))
+            }),
+        ),
+        (
+            "__crabby_get_length".into(),
+            Value::native("get length", move |_i, _t, _a| {
+                Ok(Value::Num(ky2().len() as f64))
+            }),
+        ),
+    ])
+}
+
+fn make_local_storage(origin: Option<String>) -> Value {
+    match origin {
+        Some(origin) => {
+            let (o1, o2, o3, o4, o5) = (
+                origin.clone(),
+                origin.clone(),
+                origin.clone(),
+                origin.clone(),
+                origin,
+            );
+            storage_object(
+                move |key| crate::storage::storage_get(&o1, key),
+                move |key, value| crate::storage::storage_set(&o2, key, value),
+                move |key| crate::storage::storage_remove(&o3, key),
+                move || crate::storage::storage_clear_origin(&o4),
+                move || crate::storage::storage_keys(&o5),
+            )
+        }
+        None => {
+            let map: std::rc::Rc<
+                std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+            > = std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
+            make_session_storage(map)
+        }
+    }
+}
+
+fn make_session_storage(
+    map: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
+) -> Value {
+    let (m1, m2, m3, m4, m5) = (map.clone(), map.clone(), map.clone(), map.clone(), map);
+    storage_object(
+        move |key| m1.borrow().get(key).cloned(),
+        move |key, value| {
+            let projected: usize = m2
+                .borrow()
+                .iter()
+                .filter(|(k, _)| *k != key)
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+                + key.len()
+                + value.len();
+            if projected > crate::storage::MAX_STORAGE_BYTES_PER_ORIGIN {
+                return Err("sessionStorage quota exceeded (5 MiB)".into());
+            }
+            m2.borrow_mut().insert(key.to_string(), value.to_string());
+            Ok(())
+        },
+        move |key| {
+            m3.borrow_mut().remove(key);
+        },
+        move || m4.borrow_mut().clear(),
+        move || m5.borrow().keys().cloned().collect(),
+    )
 }
 
 fn object_keys(value: Option<&Value>) -> Vec<String> {
@@ -9568,6 +10146,8 @@ pub struct ScriptReport {
     pub console: Vec<String>,
     pub errors: Vec<String>,
     pub alerts: usize,
+    /// Alert/confirm/prompt messages for the shell dialog queue.
+    pub alert_messages: Vec<String>,
     pub listeners: usize,
     /// `location.href = ...` target, if a script asked to navigate.
     /// The shell decides whether to follow it.
@@ -9590,7 +10170,7 @@ impl ScriptReport {
             note.push_str(&format!(", {} skipped (non-JS/over cap)", self.skipped));
         }
         if self.alerts > 0 {
-            note.push_str(&format!("; {} alert(s) recorded, not shown", self.alerts));
+            note.push_str(&format!("; {} script dialog(s) queued", self.alerts));
         }
         Some(note)
     }
@@ -9622,12 +10202,20 @@ fn collect_scripts(el: &Element, out: &mut Vec<ScriptTag>) {
 /// timers/microtasks, and refresh the document's notes/title/
 /// stylesheets to reflect what scripts changed.
 pub fn run_document_scripts(doc: &mut Document) -> ScriptReport {
+    run_document_scripts_with_runtime(doc).0
+}
+
+/// Like [`run_document_scripts`], but also returns the
+/// retained [`PageRuntime`] so the shell can dispatch input
+/// events into the page after load. A runtime is returned
+/// even when the page has no scripts, so inline `on*`
+/// handlers still work.
+pub fn run_document_scripts_with_runtime(
+    doc: &mut Document,
+) -> (ScriptReport, PageRuntime) {
     let mut scripts = Vec::new();
     collect_scripts(&doc.root.clone(), &mut scripts);
     let mut report = ScriptReport::default();
-    if scripts.is_empty() {
-        return report;
-    }
     let style_count_before = doc.root.count_tag("style");
     let mut interp = Interp::new(doc);
     // Classic scripts run in document order; module scripts are
@@ -9738,9 +10326,10 @@ pub fn run_document_scripts(doc: &mut Document) -> ScriptReport {
     report.errors.extend(load_errors);
     report.console = interp.console.clone();
     report.alerts = interp.alerts.len();
+    report.alert_messages = interp.alerts.clone();
     report.listeners = interp.listener_count();
     report.navigation = interp.navigation.clone();
-    drop(interp);
+    let runtime = interp.into_runtime();
 
     // Reflect script effects: title element, new <style> blocks,
     // image count, and an honest banner note replacing the
@@ -9763,7 +10352,31 @@ pub fn run_document_scripts(doc: &mut Document) -> ScriptReport {
     if let Some(note) = report.banner_note() {
         doc.notes.insert(0, note);
     }
-    report
+    (report, runtime)
+}
+
+/// Dispatch one shell input event into a loaded page,
+/// returning the updated runtime. See
+/// [`Interp::dispatch_event`].
+pub fn dispatch_page_event(
+    doc: &mut Document,
+    runtime: PageRuntime,
+    target: Option<&[usize]>,
+    event_type: &str,
+    key: Option<&str>,
+    value: Option<&str>,
+) -> (DispatchOutcome, PageRuntime) {
+    let mut interp = Interp::with_runtime(doc, runtime);
+    let outcome = interp.dispatch_event(target, event_type, key, value);
+    // Reflect script effects on title/styles like load does.
+    if let Some(title_el) = interp.doc.root.find_first("title") {
+        let title = collapse_ws(&title_el.text_content());
+        if !title.is_empty() {
+            interp.doc.title = title;
+        }
+    }
+    let runtime = interp.into_runtime();
+    (outcome, runtime)
 }
 
 // ------------------------------------------------------------------ tests
@@ -10964,5 +11577,85 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected:?} in {text}");
         }
+    
+    fn path_of_id(el: &Element, id: &str, path: &mut Vec<usize>) -> Option<Vec<usize>> {
+        if el.attr("id") == Some(id) {
+            return Some(path.clone());
+        }
+        for (i, child) in el.children.iter().enumerate() {
+            if let Node::Element(child_el) = child {
+                path.push(i);
+                if let Some(found) = path_of_id(child_el, id, path) {
+                    return Some(found);
+                }
+                path.pop();
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn shell_dispatch_click_bubbles_and_prevent_default() {
+        let html = r#"<html><body>
+            <div id="outer"><button id="btn">Go</button>
+            <a id="lnk" href="/next">Next</a></div>
+            <p id="out">idle</p>
+            <script>
+              const out = document.getElementById("out");
+              document.getElementById("btn").addEventListener("click", (e) => {
+                out.textContent = "clicked " + e.target.id;
+              });
+              document.getElementById("outer").addEventListener("click", () => {
+                out.textContent += " bubbled";
+              });
+              document.getElementById("lnk").onclick = () => false;
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let btn = path_of_id(&doc.root, "btn", &mut Vec::new()).unwrap();
+        let (outcome, runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
+        assert!(!outcome.default_prevented);
+        assert!(doc.plain_text().contains("clicked btn bubbled"));
+        let lnk = path_of_id(&doc.root, "lnk", &mut Vec::new()).unwrap();
+        let (outcome, _runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&lnk), "click", None, None);
+        assert!(outcome.default_prevented);
+    }
+
+    #[test]
+    fn shell_dispatch_inline_handler_and_script_navigation() {
+        let html = r#"<html><body>
+            <button id="b" onclick="location.href = '/there'; alert('hi')">Go</button>
+            </body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (_report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        let btn = path_of_id(&doc.root, "b", &mut Vec::new()).unwrap();
+        let (outcome, _runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
+        assert_eq!(outcome.navigation.as_deref(), Some("/there"));
+        assert_eq!(outcome.alerts, vec!["hi".to_string()]);
+    }
+
+    #[test]
+    fn web_storage_separate_and_persistent_per_origin() {
+        crate::storage::storage_clear_origin("https://example.com");
+        let html = r#"<html><body><p id="out">x</p><script>
+            localStorage.setItem("k", "local");
+            sessionStorage.setItem("k", "session");
+            document.getElementById("out").textContent =
+              localStorage.getItem("k") + "/" + sessionStorage.getItem("k") +
+              "/" + localStorage.length + "/" + localStorage.key(0);
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("local/session/1/k"));
+        // Persisted in the per-origin store; session value is not.
+        assert_eq!(
+            crate::storage::storage_get("https://example.com", "k").as_deref(),
+            Some("local")
+        );
+        crate::storage::storage_clear_origin("https://example.com");
     }
 }
