@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use render::{Image, PdfDocument};
 
+use crate::decrypt::{decrypt_pdf, DecryptError, EncryptionInfo};
 use crate::forms::{parse_form, Form};
 use crate::scan::{self, OutlineItem, Scan};
 
@@ -29,6 +30,11 @@ pub enum OpenError {
     /// File exceeds [`MAX_PDF_BYTES`]; refused before reading it
     /// all into memory.
     TooLarge(u64),
+    /// Encrypted with a non-empty user password; retry with
+    /// [`Document::open_bytes_with_password`].
+    PasswordRequired,
+    /// The supplied password is neither user nor owner.
+    WrongPassword,
 }
 
 impl std::fmt::Display for OpenError {
@@ -37,6 +43,13 @@ impl std::fmt::Display for OpenError {
             OpenError::Io(e) => write!(f, "{e}"),
             OpenError::Parse(m) => write!(f, "could not open PDF: {m}"),
             OpenError::NotPdf => write!(f, "not a PDF file"),
+            OpenError::PasswordRequired => {
+                write!(
+                    f,
+                    "PDF is password-protected (a password is required to open it)"
+                )
+            }
+            OpenError::WrongPassword => write!(f, "wrong PDF password"),
             OpenError::TooLarge(n) => write!(
                 f,
                 "PDF is {} - larger than the {} in-memory limit",
@@ -62,6 +75,11 @@ pub struct Document {
     /// XFDF/FDF; writing values back into PDF bytes is a later
     /// slice (see `forms` module docs).
     pub form: Form,
+    /// Set when the file was encrypted and has been decrypted
+    /// in memory for reading (see [`crate::decrypt`]). The
+    /// original bytes on disk are untouched, and write-back
+    /// paths (bake/sign) still refuse the encrypted original.
+    pub encryption: Option<EncryptionInfo>,
 }
 
 impl Document {
@@ -93,18 +111,38 @@ impl Document {
     }
 
     pub fn open_bytes(bytes: &[u8]) -> Result<Document, OpenError> {
+        Self::open_bytes_with_password(bytes, b"")
+    }
+
+    /// Open with a password for encrypted PDFs. The empty
+    /// password (owner-restricted files with no open password)
+    /// is tried by [`Document::open_bytes`] automatically; a
+    /// non-empty user/owner password can be supplied here.
+    pub fn open_bytes_with_password(bytes: &[u8], password: &[u8]) -> Result<Document, OpenError> {
         if bytes.len() as u64 > MAX_PDF_BYTES {
             return Err(OpenError::TooLarge(bytes.len() as u64));
         }
         if !render::is_pdf(bytes) {
             return Err(OpenError::NotPdf);
         }
-        let inner = PdfDocument::open(bytes).map_err(|e| OpenError::Parse(format!("{e:?}")))?;
-        let scan = scan::scan(bytes);
+        // Encrypted files are decrypted in memory first; the
+        // render/scan/form layers then read the rewrite exactly
+        // like a plain PDF.
+        let decrypted = decrypt_pdf(bytes, password).map_err(|e| match e {
+            DecryptError::WrongPassword if password.is_empty() => OpenError::PasswordRequired,
+            DecryptError::WrongPassword => OpenError::WrongPassword,
+            other => OpenError::Parse(other.to_string()),
+        })?;
+        let (effective, encryption) = match &decrypted {
+            Some(d) => (d.bytes.as_slice(), Some(d.info.clone())),
+            None => (bytes, None),
+        };
+        let inner = PdfDocument::open(effective).map_err(|e| OpenError::Parse(format!("{e:?}")))?;
+        let scan = scan::scan(effective);
         // Form parsing is best-effort at open: a malformed
         // AcroForm must not block reading the document. The
         // empty model + has_xfa flag keep the UI honest.
-        let form = parse_form(bytes).unwrap_or_default();
+        let form = parse_form(effective).unwrap_or_default();
         let title = scan
             .title
             .clone()
@@ -119,6 +157,7 @@ impl Document {
             title,
             file_size: bytes.len() as u64,
             form,
+            encryption,
         })
     }
 
@@ -180,7 +219,7 @@ impl Document {
         self.scan.complete
     }
 
-    /// Structural scan problem (encrypted/corrupt xref or
+    /// Structural scan problem (corrupt xref or
     /// object stream), when one limited outline/search/forms.
     pub fn scan_error(&self) -> Option<&str> {
         self.scan.error.as_deref()
@@ -232,13 +271,17 @@ impl Document {
 
     /// "3 pages - PDF 1.4 - 12 KB" style summary.
     pub fn summary(&self) -> String {
-        format!(
+        let mut summary = format!(
             "{} page{} - PDF {} - {}",
             self.page_count(),
             if self.page_count() == 1 { "" } else { "s" },
             self.version,
             human_size(self.file_size),
-        )
+        );
+        if let Some(info) = &self.encryption {
+            summary.push_str(&format!(" - decrypted ({})", info.label()));
+        }
+        summary
     }
 }
 
@@ -304,6 +347,69 @@ mod tests {
         let px = img.pixel(10, 10);
         assert_ne!(px & 0x00ff_ffff, 0x00ff_ffff, "header band rendered");
         assert!(doc.export_text().contains("quokka"));
+    }
+
+    #[test]
+    fn opens_encrypted_sample_end_to_end() {
+        // Owner-restricted RC4-128 (empty user password):
+        // render, outline, search text and form all read the
+        // decrypted in-memory rewrite.
+        let bytes = crate::sample::encrypted_sample_pdf();
+        let doc = Document::open_bytes(&bytes).unwrap();
+        let info = doc.encryption.as_ref().expect("encryption reported");
+        assert_eq!(info.revision, 3);
+        assert_eq!(info.label(), "RC4-128, R3");
+        assert_eq!(info.authenticated_as, "empty user password");
+        assert_eq!(doc.title, "Encrypted Crabby PDF");
+        assert_eq!(doc.page_count(), 1);
+        assert!(doc.scan_complete(), "{:?}", doc.scan_error());
+        assert_eq!(doc.outline()[0].title, "Decrypted chapter");
+        assert!(
+            doc.page_text(0).contains("quokka"),
+            "{:?}",
+            doc.page_text(0)
+        );
+        assert!(doc.has_form());
+        assert!(
+            doc.summary().contains("decrypted (RC4-128, R3)"),
+            "{}",
+            doc.summary()
+        );
+        let img = doc.render_page(0, 0.5).unwrap();
+        let px = img.pixel(10, 10);
+        assert_ne!(px & 0x00ff_ffff, 0x00ff_ffff, "header band rendered");
+        // Owner password also opens it.
+        let doc = Document::open_bytes_with_password(&bytes, b"crabby-owner").unwrap();
+        assert_eq!(
+            doc.encryption.as_ref().unwrap().authenticated_as,
+            "owner password"
+        );
+    }
+
+    #[test]
+    fn opens_linearized_sample_end_to_end() {
+        // First-page xref + hint stream + main xref whose
+        // /Prev points back: both sections must merge for the
+        // second page and outline to resolve.
+        let doc = Document::open_bytes(&crate::sample::linearized_sample_pdf()).unwrap();
+        assert_eq!(doc.page_count(), 2);
+        assert_eq!(doc.title, "Linearized Crabby PDF");
+        assert!(doc.scan_complete(), "{:?}", doc.scan_error());
+        assert_eq!(doc.outline()[0].title, "Linearized chapter");
+        assert!(
+            doc.page_text(0).contains("First page first"),
+            "{:?}",
+            doc.page_text(0)
+        );
+        assert!(
+            doc.page_text(1).contains("rendezvous"),
+            "{:?}",
+            doc.page_text(1)
+        );
+        assert!(doc.encryption.is_none());
+        let img = doc.render_page(1, 0.5).unwrap();
+        let px = img.pixel(10, 10);
+        assert_ne!(px & 0x00ff_ffff, 0x00ff_ffff, "header band rendered");
     }
 
     #[test]

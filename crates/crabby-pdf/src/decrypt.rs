@@ -1,0 +1,2281 @@
+//! Standard security handler decryption (ISO 32000 §7.6):
+//! encrypted PDFs are authenticated and rewritten, in memory
+//! only, as an equivalent unencrypted PDF that the existing
+//! render (`render::PdfDocument`) and scan layers then read
+//! exactly like a plain file. The original file is never
+//! modified, and no decrypted copy is written to disk.
+//!
+//! Supported, honestly delimited:
+//! - `/Filter /Standard` revisions R2 (RC4-40), R3/R4
+//!   (RC4 up to 128-bit, `/V 4` crypt filters `/V2`,
+//!   `/AESV2` AES-128-CBC and `/Identity`), and R5/R6
+//!   (`/V 5`, `/AESV3` AES-256-CBC, SHA-256 / Algorithm 2.B
+//!   password hashing).
+//! - Empty user password (the common owner-restricted file:
+//!   permissions set, no open password), a supplied user
+//!   password, or the owner password. [`Document`] tries the
+//!   empty password automatically; a password prompt UI is a
+//!   later slice, so a non-empty user password currently
+//!   surfaces as a clear "password-protected" open error
+//!   unless the caller uses `open_bytes_with_password`.
+//! - Strings and streams in plain indirect objects and in
+//!   FlateDecode object streams behind xref tables or xref
+//!   streams (incremental-update `/Prev` chains and hybrid
+//!   `/XRefStm` included). Per spec, strings inside object
+//!   streams and xref streams are not individually encrypted,
+//!   the encryption dictionary / file ID / signature
+//!   `/Contents` are exempt, and an unencrypted metadata
+//!   stream (`/EncryptMetadata false`) stays untouched.
+//!
+//! Passwords are taken as raw bytes (UTF-8 for R5/R6, as
+//! supplied for R2-R4); SASLprep / PDFDocEncoding transcoding
+//! of non-ASCII passwords is not done.
+//!
+//! Not supported: public-key handlers (`/SubFilter`, e.g.
+//! PubSec), non-Standard filters, embedded-file crypt filter
+//! (`/EFF`) differing from `/StmF`, and writing back into an
+//! encrypted file (annotation bake / signing still refuse
+//! encrypted originals). Permission bits (`/P`) are reported
+//! in [`EncryptionInfo`] but not enforced: like other open
+//! readers, opening the document decrypts it fully.
+//!
+//! MD5 and RC4 are implemented here from RFC 1321 / RFC 6229
+//! (no audited pure-Rust crate for either is in the tree, and
+//! both are needed only to read legacy files, never to
+//! protect new data); AES and SHA-2 come from `foundation`'s
+//! audited RustCrypto-backed API. No new dependencies.
+//!
+//! [`Document`]: crate::document::Document
+
+use std::collections::{BTreeMap, HashSet};
+
+/// What was decrypted, for status/summary display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncryptionInfo {
+    /// `/V` of the encryption dictionary.
+    pub version: i64,
+    /// `/R` of the encryption dictionary.
+    pub revision: i64,
+    /// File key length in bits (40/128/256 for R2/R3-R4/R5-R6).
+    pub key_bits: u32,
+    /// Stream crypt filter label: "RC4", "AES-128", "AES-256"
+    /// or "Identity".
+    pub stream_cipher: &'static str,
+    /// String crypt filter label, same vocabulary.
+    pub string_cipher: &'static str,
+    /// `/P` permission bits as stored (signed).
+    pub permissions: i32,
+    /// `/EncryptMetadata` (default true).
+    pub encrypt_metadata: bool,
+    /// Which password authenticated: "empty user password",
+    /// "user password" or "owner password".
+    pub authenticated_as: &'static str,
+}
+
+impl EncryptionInfo {
+    /// Short label like `AES-128, R4`.
+    pub fn label(&self) -> String {
+        // "RC4-128, R3" / "AES-256, R6" / "Identity, R4".
+        if self.stream_cipher.contains('-') || self.stream_cipher == "Identity" {
+            format!("{}, R{}", self.stream_cipher, self.revision)
+        } else {
+            format!(
+                "{}-{}, R{}",
+                self.stream_cipher, self.key_bits, self.revision
+            )
+        }
+    }
+}
+
+/// A decrypted in-memory rewrite of an encrypted PDF.
+#[derive(Clone, Debug)]
+pub struct DecryptedPdf {
+    pub bytes: Vec<u8>,
+    pub info: EncryptionInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecryptError {
+    /// The supplied password (empty by default) is neither the
+    /// user nor the owner password.
+    WrongPassword,
+    /// A security handler / revision / crypt filter this
+    /// reader does not implement.
+    Unsupported(String),
+    /// The file claims encryption but is structurally broken.
+    Corrupt(String),
+}
+
+impl std::fmt::Display for DecryptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecryptError::WrongPassword => {
+                write!(f, "password-protected PDF: wrong or missing password")
+            }
+            DecryptError::Unsupported(m) => write!(f, "unsupported encrypted PDF: {m}"),
+            DecryptError::Corrupt(m) => write!(f, "corrupt encrypted PDF: {m}"),
+        }
+    }
+}
+impl std::error::Error for DecryptError {}
+
+type Result<T> = std::result::Result<T, DecryptError>;
+
+fn corrupt(msg: impl Into<String>) -> DecryptError {
+    DecryptError::Corrupt(msg.into())
+}
+fn unsupported(msg: impl Into<String>) -> DecryptError {
+    DecryptError::Unsupported(msg.into())
+}
+
+// ---------------------------------------------------------- PDF values
+
+/// Minimal PDF object value, enough to decrypt and re-emit.
+/// Numbers keep their raw token so no precision is lost.
+#[derive(Clone, Debug, PartialEq)]
+enum Value {
+    Null,
+    Bool(bool),
+    Number(String),
+    Name(Vec<u8>),
+    Str(Vec<u8>),
+    Array(Vec<Value>),
+    Dict(Vec<(Vec<u8>, Value)>),
+    Ref(u32, u16),
+}
+
+impl Value {
+    fn as_dict(&self) -> Option<&[(Vec<u8>, Value)]> {
+        match self {
+            Value::Dict(d) => Some(d),
+            _ => None,
+        }
+    }
+    fn as_int(&self) -> Option<i64> {
+        match self {
+            Value::Number(n) => n.parse().ok(),
+            _ => None,
+        }
+    }
+    fn as_name(&self) -> Option<&[u8]> {
+        match self {
+            Value::Name(n) => Some(n),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&[u8]> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+fn dict_get<'a>(dict: &'a [(Vec<u8>, Value)], key: &[u8]) -> Option<&'a Value> {
+    dict.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn is_ws(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+fn is_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+struct Lexer<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Lexer { data, pos }
+    }
+
+    fn skip_ws(&mut self) {
+        loop {
+            while self.pos < self.data.len() && is_ws(self.data[self.pos]) {
+                self.pos += 1;
+            }
+            if self.pos < self.data.len() && self.data[self.pos] == b'%' {
+                while self.pos < self.data.len() && self.data[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.data.get(self.pos).copied()
+    }
+
+    fn keyword(&mut self) -> Option<String> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.data.len()
+            && !is_ws(self.data[self.pos])
+            && !is_delim(self.data[self.pos])
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&self.data[start..self.pos]).into_owned())
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value> {
+        if depth > 64 {
+            return Err(corrupt("object nesting too deep"));
+        }
+        match self
+            .peek()
+            .ok_or_else(|| corrupt("unexpected end of file"))?
+        {
+            b'<' if self.data.get(self.pos + 1) == Some(&b'<') => {
+                self.pos += 2;
+                let mut entries = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.data[self.pos..].starts_with(b">>") {
+                        self.pos += 2;
+                        return Ok(Value::Dict(entries));
+                    }
+                    if self.peek() != Some(b'/') {
+                        return Err(corrupt("dictionary key is not a name"));
+                    }
+                    let key = match self.value(depth + 1)? {
+                        Value::Name(n) => n,
+                        _ => return Err(corrupt("dictionary key is not a name")),
+                    };
+                    let val = self.value(depth + 1)?;
+                    entries.push((key, val));
+                }
+            }
+            b'<' => {
+                // Hex string.
+                self.pos += 1;
+                let start = self.pos;
+                while self.pos < self.data.len() && self.data[self.pos] != b'>' {
+                    self.pos += 1;
+                }
+                if self.pos >= self.data.len() {
+                    return Err(corrupt("unterminated hex string"));
+                }
+                let hex = &self.data[start..self.pos];
+                self.pos += 1;
+                Ok(Value::Str(crate::scan::decode_hex_bytes(hex)))
+            }
+            b'(' => {
+                self.pos += 1;
+                let (bytes, used) = crate::scan::read_literal(&self.data[self.pos..], 0);
+                self.pos += used;
+                Ok(Value::Str(bytes))
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    match self.peek() {
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(Value::Array(items));
+                        }
+                        Some(_) => items.push(self.value(depth + 1)?),
+                        None => return Err(corrupt("unterminated array")),
+                    }
+                }
+            }
+            b'/' => {
+                self.pos += 1;
+                let start = self.pos;
+                while self.pos < self.data.len()
+                    && !is_ws(self.data[self.pos])
+                    && !is_delim(self.data[self.pos])
+                {
+                    self.pos += 1;
+                }
+                Ok(Value::Name(unescape_name(&self.data[start..self.pos])))
+            }
+            _ => {
+                let tok = self
+                    .keyword()
+                    .ok_or_else(|| corrupt("expected an object"))?;
+                match tok.as_str() {
+                    "true" => return Ok(Value::Bool(true)),
+                    "false" => return Ok(Value::Bool(false)),
+                    "null" => return Ok(Value::Null),
+                    _ => {}
+                }
+                if let Ok(num) = tok.parse::<u32>() {
+                    // Look ahead for "gen R".
+                    let save = self.pos;
+                    if let Some(gen_tok) = self.keyword() {
+                        if let Ok(gen) = gen_tok.parse::<u16>() {
+                            let save2 = self.pos;
+                            if self.keyword().as_deref() == Some("R") {
+                                return Ok(Value::Ref(num, gen));
+                            }
+                            self.pos = save2;
+                        }
+                    }
+                    self.pos = save;
+                }
+                if tok.parse::<f64>().is_ok() {
+                    return Ok(Value::Number(tok));
+                }
+                Err(corrupt(format!("unexpected token {tok:?} in object")))
+            }
+        }
+    }
+}
+
+/// PDF name `#XX` unescaping on raw bytes.
+fn unescape_name(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'#'
+            && i + 2 < raw.len()
+            && raw[i + 1].is_ascii_hexdigit()
+            && raw[i + 2].is_ascii_hexdigit()
+        {
+            let hi = (raw[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (raw[i + 2] as char).to_digit(16).unwrap_or(0) as u8;
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn write_name(out: &mut Vec<u8>, name: &[u8]) {
+    out.push(b'/');
+    for &b in name {
+        if is_ws(b) || is_delim(b) || b == b'#' || !(0x21..=0x7e).contains(&b) {
+            out.extend_from_slice(format!("#{b:02X}").as_bytes());
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+fn write_value(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Number(n) => out.extend_from_slice(n.as_bytes()),
+        Value::Name(n) => write_name(out, n),
+        Value::Str(s) => {
+            out.push(b'<');
+            for b in s {
+                out.extend_from_slice(format!("{b:02X}").as_bytes());
+            }
+            out.push(b'>');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b' ');
+                }
+                write_value(out, item);
+            }
+            out.push(b']');
+        }
+        Value::Dict(entries) => {
+            out.extend_from_slice(b"<<");
+            for (key, val) in entries {
+                out.push(b' ');
+                write_name(out, key);
+                out.push(b' ');
+                write_value(out, val);
+            }
+            out.extend_from_slice(b" >>");
+        }
+        Value::Ref(num, gen) => {
+            out.extend_from_slice(format!("{num} {gen} R").as_bytes());
+        }
+    }
+}
+
+/// Transform every string in an object body (used by the
+/// encrypted sample generator to encrypt a plain body).
+pub(crate) fn map_strings_in_body(
+    body: &[u8],
+    f: &mut dyn FnMut(&[u8]) -> Vec<u8>,
+) -> Option<Vec<u8>> {
+    let mut lex = Lexer::new(body, 0);
+    let mut value = lex.value(0).ok()?;
+    map_strings(&mut value, f);
+    let mut out = Vec::new();
+    write_value(&mut out, &value);
+    Some(out)
+}
+
+fn map_strings(value: &mut Value, f: &mut dyn FnMut(&[u8]) -> Vec<u8>) {
+    match value {
+        Value::Str(s) => *s = f(s),
+        Value::Array(items) => items.iter_mut().for_each(|v| map_strings(v, f)),
+        Value::Dict(entries) => {
+            // Signature /Contents is exempt from encryption.
+            let is_sig = dict_get(entries, b"Type").and_then(Value::as_name) == Some(b"Sig");
+            for (key, val) in entries.iter_mut() {
+                if is_sig && key == b"Contents" {
+                    continue;
+                }
+                map_strings(val, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------- file structure
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Entry {
+    Free,
+    Normal { offset: usize, gen: u16 },
+    Compressed { stm: u32, index: u32 },
+}
+
+#[derive(Clone, Debug)]
+struct RawObject {
+    gen: u16,
+    value: Value,
+    stream: Option<Vec<u8>>,
+}
+
+struct Structure {
+    entries: BTreeMap<u32, Entry>,
+    trailers: Vec<Vec<(Vec<u8>, Value)>>,
+    /// Plain-scan objects (broken/absent xref fill), newest
+    /// revision in file order wins.
+    plain: BTreeMap<u32, RawObject>,
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Parse `N G obj <value> [stream ... endstream]` at `offset`.
+/// `length_of` resolves an indirect `/Length` reference.
+fn parse_indirect(
+    data: &[u8],
+    offset: usize,
+    length_of: &dyn Fn(u32) -> Option<usize>,
+) -> Result<(u32, RawObject)> {
+    let mut lex = Lexer::new(data, offset);
+    let num: u32 = lex
+        .keyword()
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| corrupt("object header missing"))?;
+    let gen: u16 = lex
+        .keyword()
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| corrupt("object generation missing"))?;
+    if lex.keyword().as_deref() != Some("obj") {
+        return Err(corrupt("object header missing 'obj'"));
+    }
+    let value = lex.value(0)?;
+    // Optional stream body.
+    lex.skip_ws();
+    let stream =
+        if data[lex.pos..].starts_with(b"stream") && !data[lex.pos..].starts_with(b"streamline") {
+            let mut start = lex.pos + "stream".len();
+            if data[start..].starts_with(b"\r\n") {
+                start += 2;
+            } else if matches!(data.get(start), Some(b'\n' | b'\r')) {
+                start += 1;
+            }
+            let declared = value
+                .as_dict()
+                .and_then(|d| dict_get(d, b"Length"))
+                .and_then(|v| match v {
+                    Value::Number(_) => v.as_int().and_then(|n| usize::try_from(n).ok()),
+                    Value::Ref(n, _) => length_of(*n),
+                    _ => None,
+                });
+            let bytes = match declared {
+                Some(len) if start + len <= data.len() => data[start..start + len].to_vec(),
+                _ => {
+                    let end = find_bytes(&data[start..], b"endstream")
+                        .map(|e| start + e)
+                        .unwrap_or(data.len());
+                    let mut slice = data[start..end].to_vec();
+                    while matches!(slice.last(), Some(b'\n' | b'\r')) {
+                        slice.pop();
+                    }
+                    slice
+                }
+            };
+            Some(bytes)
+        } else {
+            None
+        };
+    Ok((num, RawObject { gen, value, stream }))
+}
+
+fn startxref_candidates(data: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = find_bytes(&data[from..], b"startxref") {
+        let at = from + rel + "startxref".len();
+        let text = String::from_utf8_lossy(&data[at..data.len().min(at + 32)]);
+        if let Some(tok) = text.split_whitespace().next() {
+            if let Ok(offset) = tok.parse::<usize>() {
+                if offset < data.len() {
+                    out.push(offset);
+                }
+            }
+        }
+        from = at;
+    }
+    out.reverse();
+    out.dedup();
+    out.truncate(8);
+    out
+}
+
+/// Read one xref section (table or stream) plus `/XRefStm` and
+/// `/Prev` companions. Entries already present (newer) win;
+/// trailers accumulate newest first.
+fn read_xref_chain(
+    data: &[u8],
+    offset: usize,
+    entries: &mut BTreeMap<u32, Entry>,
+    trailers: &mut Vec<Vec<(Vec<u8>, Value)>>,
+    visited: &mut HashSet<usize>,
+) -> Result<()> {
+    if !visited.insert(offset) || visited.len() > 64 {
+        return Ok(());
+    }
+    let mut lex = Lexer::new(data, offset);
+    lex.skip_ws();
+    let trailer = if data[lex.pos..].starts_with(b"xref") {
+        lex.pos += 4;
+        loop {
+            lex.skip_ws();
+            if data[lex.pos..].starts_with(b"trailer") {
+                lex.pos += "trailer".len();
+                break;
+            }
+            let first: u32 = lex
+                .keyword()
+                .and_then(|t| t.parse().ok())
+                .ok_or_else(|| corrupt("bad xref section start"))?;
+            let count: u32 = lex
+                .keyword()
+                .and_then(|t| t.parse().ok())
+                .ok_or_else(|| corrupt("bad xref section count"))?;
+            if count > 4_000_000 {
+                return Err(corrupt("xref section claims too many entries"));
+            }
+            for i in 0..count {
+                let off: usize = lex
+                    .keyword()
+                    .and_then(|t| t.parse().ok())
+                    .ok_or_else(|| corrupt("bad xref entry offset"))?;
+                let gen: u16 = lex
+                    .keyword()
+                    .and_then(|t| t.parse().ok())
+                    .ok_or_else(|| corrupt("bad xref entry generation"))?;
+                let kind = lex
+                    .keyword()
+                    .ok_or_else(|| corrupt("bad xref entry kind"))?;
+                let entry = match kind.as_str() {
+                    "n" => Entry::Normal { offset: off, gen },
+                    "f" => Entry::Free,
+                    other => return Err(corrupt(format!("bad xref entry kind {other:?}"))),
+                };
+                entries.entry(first + i).or_insert(entry);
+            }
+        }
+        match lex.value(0)? {
+            Value::Dict(d) => d,
+            _ => return Err(corrupt("xref trailer is not a dictionary")),
+        }
+    } else {
+        // Cross-reference stream (never encrypted itself).
+        let (_num, obj) = parse_indirect(data, lex.pos, &|_| None)?;
+        let dict = obj
+            .value
+            .as_dict()
+            .ok_or_else(|| corrupt("startxref does not point at an xref table or stream"))?
+            .to_vec();
+        let stream = obj
+            .stream
+            .ok_or_else(|| corrupt("xref stream object has no stream body"))?;
+        let w: Vec<usize> = match dict_get(&dict, b"W") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| v.as_int().and_then(|n| usize::try_from(n).ok()))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| corrupt("xref stream has invalid /W"))?,
+            _ => return Err(corrupt("xref stream missing /W")),
+        };
+        if w.len() != 3 || w.iter().any(|&width| width > 8) || w.iter().sum::<usize>() == 0 {
+            return Err(corrupt("xref stream has invalid /W"));
+        }
+        let entry_len: usize = w.iter().sum();
+        let size = dict_get(&dict, b"Size")
+            .and_then(Value::as_int)
+            .unwrap_or(0)
+            .max(0) as usize;
+        let index: Vec<(usize, usize)> = match dict_get(&dict, b"Index") {
+            Some(Value::Array(items)) => {
+                let nums: Vec<usize> = items
+                    .iter()
+                    .map(|v| v.as_int().and_then(|n| usize::try_from(n).ok()))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| corrupt("xref stream has invalid /Index"))?;
+                if nums.len() % 2 != 0 {
+                    return Err(corrupt("xref stream has invalid /Index"));
+                }
+                nums.chunks_exact(2).map(|p| (p[0], p[1])).collect()
+            }
+            _ => vec![(0, size)],
+        };
+        let total: usize = index.iter().map(|(_, c)| *c).sum();
+        if total > 4_000_000 {
+            return Err(corrupt("xref stream claims too many entries"));
+        }
+        // Reuse the scan layer's strict FlateDecode+predictor
+        // decode; it takes the dictionary as text.
+        let mut dict_text = Vec::new();
+        write_value(&mut dict_text, &Value::Dict(dict.clone()));
+        let decoded =
+            crate::scan::decode_stream_strict(&String::from_utf8_lossy(&dict_text), &stream)
+                .map_err(|e| corrupt(format!("xref stream: {e}")))?;
+        if decoded.len() < total * entry_len {
+            return Err(corrupt("xref stream truncated"));
+        }
+        let field = |bytes: &[u8], width: usize, default: u64| -> u64 {
+            if width == 0 {
+                return default;
+            }
+            bytes[..width]
+                .iter()
+                .fold(0u64, |v, &b| (v << 8) | b as u64)
+        };
+        let mut at = 0usize;
+        for (first, count) in index {
+            for i in 0..count {
+                let e = &decoded[at..at + entry_len];
+                at += entry_len;
+                let kind = field(e, w[0], 1);
+                let f2 = field(&e[w[0]..], w[1], 0);
+                let f3 = field(&e[w[0] + w[1]..], w[2], 0);
+                let entry = match kind {
+                    0 => Entry::Free,
+                    1 => Entry::Normal {
+                        offset: f2 as usize,
+                        gen: f3 as u16,
+                    },
+                    2 => Entry::Compressed {
+                        stm: f2 as u32,
+                        index: f3 as u32,
+                    },
+                    other => {
+                        return Err(corrupt(format!(
+                            "xref stream entry has unknown type {other}"
+                        )))
+                    }
+                };
+                entries.entry((first + i) as u32).or_insert(entry);
+            }
+        }
+        dict
+    };
+    let xref_stm = dict_get(&trailer, b"XRefStm")
+        .and_then(Value::as_int)
+        .and_then(|n| usize::try_from(n).ok());
+    let prev = dict_get(&trailer, b"Prev")
+        .and_then(Value::as_int)
+        .and_then(|n| usize::try_from(n).ok());
+    trailers.push(trailer);
+    let mut first_error = None;
+    for next in [xref_stm, prev].into_iter().flatten() {
+        if let Err(e) = read_xref_chain(data, next, entries, trailers, visited) {
+            first_error.get_or_insert(e);
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Scan-for-objects fallback (broken/absent xref): every
+/// `N G obj` at a line boundary, later revisions win, plus
+/// trailer dictionaries recovered from raw text.
+fn plain_scan(data: &[u8]) -> (BTreeMap<u32, RawObject>, Vec<Vec<(Vec<u8>, Value)>>) {
+    let mut objects = BTreeMap::new();
+    let mut i = 0;
+    while i < data.len() {
+        if data[i].is_ascii_digit() && (i == 0 || matches!(data[i - 1], b'\n' | b'\r')) {
+            if let Ok((num, obj)) = parse_indirect(data, i, &|_| None) {
+                objects.insert(num, obj);
+            }
+        }
+        i += 1;
+    }
+    let mut trailers = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = find_bytes(&data[from..], b"trailer") {
+        let at = from + rel + "trailer".len();
+        let mut lex = Lexer::new(data, at);
+        if let Ok(Value::Dict(d)) = lex.value(0) {
+            trailers.push(d);
+        }
+        from = at;
+    }
+    trailers.reverse();
+    (objects, trailers)
+}
+
+fn parse_structure(data: &[u8]) -> Structure {
+    let mut entries = BTreeMap::new();
+    let mut trailers = Vec::new();
+    for offset in startxref_candidates(data) {
+        let mut visited = HashSet::new();
+        let _ = read_xref_chain(data, offset, &mut entries, &mut trailers, &mut visited);
+        if !entries.is_empty() || !trailers.is_empty() {
+            break;
+        }
+    }
+    // The plain scan is only needed when the file might be
+    // encrypted (a trailer says so, the xref chain gave us no
+    // trailer, or an /Encrypt token exists somewhere the chain
+    // did not reach). Unencrypted files return before paying
+    // for a second full object parse on every open.
+    let might_be_encrypted = trailers.is_empty()
+        || trailers.iter().any(|t| dict_get(t, b"Encrypt").is_some())
+        || find_bytes(data, b"/Encrypt").is_some();
+    let (plain, recovered) = if might_be_encrypted {
+        plain_scan(data)
+    } else {
+        (BTreeMap::new(), Vec::new())
+    };
+    if trailers.is_empty() {
+        trailers = recovered;
+    }
+    Structure {
+        entries,
+        trailers,
+        plain,
+    }
+}
+
+impl Structure {
+    fn trailer_value(&self, key: &[u8]) -> Option<&Value> {
+        self.trailers.iter().find_map(|t| dict_get(t, key))
+    }
+
+    /// Resolve an indirect object (xref entry first, then the
+    /// plain-scan fill), with indirect `/Length` support.
+    fn object(&self, data: &[u8], num: u32) -> Option<RawObject> {
+        if let Some(Entry::Normal { offset, .. }) = self.entries.get(&num) {
+            let length_of = |n: u32| -> Option<usize> {
+                // One level: a Length object is a plain integer.
+                if let Some(Entry::Normal { offset, .. }) = self.entries.get(&n) {
+                    if let Ok((_, obj)) = parse_indirect(data, *offset, &|_| None) {
+                        return obj.value.as_int().and_then(|v| usize::try_from(v).ok());
+                    }
+                }
+                self.plain
+                    .get(&n)
+                    .and_then(|o| o.value.as_int())
+                    .and_then(|v| usize::try_from(v).ok())
+            };
+            if let Ok((found, obj)) = parse_indirect(data, *offset, &length_of) {
+                if found == num {
+                    return Some(obj);
+                }
+            }
+        }
+        self.plain.get(&num).cloned()
+    }
+}
+
+// ---------------------------------------------------------- primitives
+
+/// MD5 (RFC 1321). Legacy-file reading only: the Standard
+/// handler's R2-R4 key derivation is defined over MD5.
+pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, //
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, //
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, //
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476);
+    for chunk in msg.chunks_exact(64) {
+        let m: Vec<u32> = chunk
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+/// RC4 stream cipher (RFC 6229). Symmetric; legacy reading
+/// and the encrypted sample generator only.
+pub(crate) fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut s: Vec<u8> = (0..=255u8).collect();
+    let mut j = 0usize;
+    for i in 0..256 {
+        j = (j + s[i] as usize + key[i % key.len()] as usize) % 256;
+        s.swap(i, j);
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    data.iter()
+        .map(|&byte| {
+            i = (i + 1) % 256;
+            j = (j + s[i] as usize) % 256;
+            s.swap(i, j);
+            byte ^ s[(s[i] as usize + s[j] as usize) % 256]
+        })
+        .collect()
+}
+
+/// AES-CBC decrypt with PKCS#7 unpadding (foundation AES).
+fn aes_cbc_decrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
+    let aes = foundation::aes::Aes::new(key).ok_or_else(|| corrupt("invalid AES key length"))?;
+    if data.is_empty() || !data.len().is_multiple_of(16) {
+        return Err(corrupt("AES ciphertext is not a multiple of 16 bytes"));
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = *iv;
+    for chunk in data.chunks_exact(16) {
+        let block: [u8; 16] = chunk.try_into().unwrap();
+        let plain = aes.decrypt_block(&block);
+        out.extend(plain.iter().zip(prev.iter()).map(|(p, q)| p ^ q));
+        prev = block;
+    }
+    let pad = *out.last().unwrap() as usize;
+    if pad == 0
+        || pad > 16
+        || pad > out.len()
+        || out[out.len() - pad..].iter().any(|&b| b as usize != pad)
+    {
+        return Err(corrupt("AES padding check failed"));
+    }
+    out.truncate(out.len() - pad);
+    Ok(out)
+}
+
+/// AES-CBC decrypt without padding removal (R5/R6 `/UE` and
+/// `/OE` store exactly 32 bytes: the file key itself).
+fn aes_cbc_decrypt_raw(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
+    let aes = foundation::aes::Aes::new(key).ok_or_else(|| corrupt("invalid AES key length"))?;
+    if data.is_empty() || !data.len().is_multiple_of(16) {
+        return Err(corrupt("AES ciphertext is not a multiple of 16 bytes"));
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = *iv;
+    for chunk in data.chunks_exact(16) {
+        let block: [u8; 16] = chunk.try_into().unwrap();
+        let plain = aes.decrypt_block(&block);
+        out.extend(plain.iter().zip(prev.iter()).map(|(p, q)| p ^ q));
+        prev = block;
+    }
+    Ok(out)
+}
+
+/// AES-CBC encrypt with PKCS#7 padding (test fixtures).
+#[cfg(test)]
+pub(crate) fn aes_cbc_encrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let aes = foundation::aes::Aes::new(key).expect("valid AES key length");
+    let pad = 16 - (data.len() % 16);
+    let mut padded = data.to_vec();
+    padded.extend(std::iter::repeat_n(pad as u8, pad));
+    let mut out = Vec::with_capacity(padded.len());
+    let mut prev = *iv;
+    for chunk in padded.chunks_exact(16) {
+        let block: [u8; 16] = std::array::from_fn(|i| chunk[i] ^ prev[i]);
+        prev = aes.encrypt_block(&block);
+        out.extend_from_slice(&prev);
+    }
+    out
+}
+
+// ---------------------------------------------------------- Standard handler
+
+/// ISO 32000 password padding string.
+pub(crate) const PASSWORD_PADDING: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+];
+
+pub(crate) fn pad_password(password: &[u8]) -> [u8; 32] {
+    // Truncate to 32, then append padding-string bytes from
+    // the start (not overlay them at their original offsets).
+    let mut out = [0u8; 32];
+    let take = password.len().min(32);
+    out[..take].copy_from_slice(&password[..take]);
+    out[take..].copy_from_slice(&PASSWORD_PADDING[..32 - take]);
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cipher {
+    Identity,
+    Rc4,
+    Aes128,
+    Aes256,
+}
+
+impl Cipher {
+    fn label(self) -> &'static str {
+        match self {
+            Cipher::Identity => "Identity",
+            Cipher::Rc4 => "RC4",
+            Cipher::Aes128 => "AES-128",
+            Cipher::Aes256 => "AES-256",
+        }
+    }
+}
+
+struct Handler {
+    info: EncryptionInfo,
+    file_key: Vec<u8>,
+    string_cipher: Cipher,
+    stream_cipher: Cipher,
+}
+
+impl Handler {
+    /// Decrypt one string/stream body for object `num`/`gen`.
+    fn decrypt(&self, cipher: Cipher, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
+        match cipher {
+            Cipher::Identity => Ok(data.to_vec()),
+            Cipher::Rc4 => Ok(rc4(&self.object_key(num, gen, false), data)),
+            Cipher::Aes128 => {
+                if data.len() < 16 {
+                    return Err(corrupt("AES-128 object too short for its IV"));
+                }
+                let (iv, body) = data.split_at(16);
+                aes_cbc_decrypt(
+                    &self.object_key(num, gen, true),
+                    iv.try_into().unwrap(),
+                    body,
+                )
+            }
+            Cipher::Aes256 => {
+                if data.len() < 16 {
+                    return Err(corrupt("AES-256 object too short for its IV"));
+                }
+                let (iv, body) = data.split_at(16);
+                aes_cbc_decrypt(&self.file_key, iv.try_into().unwrap(), body)
+            }
+        }
+    }
+
+    /// Algorithm 1 object key (R2-R4): MD5 of file key, object
+    /// number (3 LE bytes), generation (2 LE bytes), plus the
+    /// `sAlT` suffix for AESV2.
+    fn object_key(&self, num: u32, gen: u16, aes: bool) -> Vec<u8> {
+        let mut input = self.file_key.clone();
+        input.extend_from_slice(&num.to_le_bytes()[..3]);
+        input.extend_from_slice(&gen.to_le_bytes());
+        if aes {
+            input.extend_from_slice(b"sAlT");
+        }
+        let digest = md5(&input);
+        let len = (self.file_key.len() + 5).min(16);
+        digest[..len].to_vec()
+    }
+}
+
+/// Algorithm 2 file key from a (padded) user password, R2-R4.
+fn file_key_r234(
+    padded_password: &[u8; 32],
+    owner_entry: &[u8],
+    permissions: i32,
+    id0: &[u8],
+    revision: i64,
+    key_len: usize,
+    encrypt_metadata: bool,
+) -> Vec<u8> {
+    let mut input = Vec::new();
+    input.extend_from_slice(padded_password);
+    input.extend_from_slice(&owner_entry[..owner_entry.len().min(32)]);
+    input.extend_from_slice(&permissions.to_le_bytes());
+    input.extend_from_slice(id0);
+    if revision >= 4 && !encrypt_metadata {
+        input.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+    let mut digest = md5(&input);
+    if revision >= 3 {
+        for _ in 0..50 {
+            digest = md5(&digest[..key_len]);
+        }
+    }
+    digest[..key_len].to_vec()
+}
+
+/// User-password check value (Algorithm 4/5): what `/U`
+/// should start with for this file key.
+fn user_entry_r234(file_key: &[u8], id0: &[u8], revision: i64) -> Vec<u8> {
+    if revision == 2 {
+        rc4(file_key, &PASSWORD_PADDING)
+    } else {
+        let mut input = PASSWORD_PADDING.to_vec();
+        input.extend_from_slice(id0);
+        let mut value = md5(&input).to_vec();
+        for i in 0..20u8 {
+            let key: Vec<u8> = file_key.iter().map(|b| b ^ i).collect();
+            value = rc4(&key, &value);
+        }
+        value
+    }
+}
+
+/// Recover the padded user password from `/O` with an owner
+/// password candidate (Algorithm 3, inverse).
+fn recover_user_password(
+    owner_password: &[u8],
+    owner_entry: &[u8],
+    revision: i64,
+    key_len: usize,
+) -> [u8; 32] {
+    let mut digest = md5(&pad_password(owner_password));
+    if revision >= 3 {
+        for _ in 0..50 {
+            digest = md5(&digest);
+        }
+    }
+    let key = &digest[..key_len];
+    let mut value = owner_entry[..owner_entry.len().min(32)].to_vec();
+    if revision == 2 {
+        value = rc4(key, &value);
+    } else {
+        for i in (0..20u8).rev() {
+            let k: Vec<u8> = key.iter().map(|b| b ^ i).collect();
+            value = rc4(&k, &value);
+        }
+    }
+    let mut out = [0u8; 32];
+    out[..value.len()].copy_from_slice(&value);
+    out
+}
+
+/// Compute `/O`, `/U` and the file key for a new R3/R4-style
+/// document (encrypted sample generator; also the test
+/// fixture encryptor's core).
+pub(crate) fn entries_r234(
+    user_password: &[u8],
+    owner_password: &[u8],
+    permissions: i32,
+    id0: &[u8],
+    revision: i64,
+    key_len: usize,
+    encrypt_metadata: bool,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    // /O: RC4 of the padded user password under the owner key.
+    let mut digest = md5(&pad_password(owner_password));
+    if revision >= 3 {
+        for _ in 0..50 {
+            digest = md5(&digest);
+        }
+    }
+    let owner_key = &digest[..key_len];
+    let mut o = pad_password(user_password).to_vec();
+    if revision == 2 {
+        o = rc4(owner_key, &o);
+    } else {
+        for i in 0..20u8 {
+            let k: Vec<u8> = owner_key.iter().map(|b| b ^ i).collect();
+            o = rc4(&k, &o);
+        }
+    }
+    let file_key = file_key_r234(
+        &pad_password(user_password),
+        &o,
+        permissions,
+        id0,
+        revision,
+        key_len,
+        encrypt_metadata,
+    );
+    let mut u = user_entry_r234(&file_key, id0, revision);
+    if revision >= 3 {
+        u.extend_from_slice(&[0u8; 16]); // arbitrary padding to 32
+    }
+    (o, u, file_key)
+}
+
+/// Algorithm 2.B iterative hash (R6). `variant` selects the
+/// round-counting interpretation; authentication against the
+/// stored `/U`/`/O` hash decides which is right, so trying
+/// the plausible variants can never false-accept.
+fn hash_r6(password: &[u8], salt: &[u8], user_key: &[u8], variant: u32) -> [u8; 32] {
+    let mut input = Vec::new();
+    input.extend_from_slice(password);
+    input.extend_from_slice(salt);
+    input.extend_from_slice(user_key);
+    let mut k = foundation::crypto::sha256(&input).to_vec();
+    let mut round = 0u32;
+    loop {
+        let mut k1 = Vec::with_capacity((password.len() + k.len() + user_key.len()) * 64);
+        for _ in 0..64 {
+            k1.extend_from_slice(password);
+            k1.extend_from_slice(&k);
+            k1.extend_from_slice(user_key);
+        }
+        let aes = foundation::aes::Aes::new(&k[..16]).expect("16-byte key");
+        let mut e = Vec::with_capacity(k1.len());
+        let mut prev: [u8; 16] = k[16..32].try_into().unwrap();
+        for chunk in k1.chunks_exact(16) {
+            let block: [u8; 16] = std::array::from_fn(|i| chunk[i] ^ prev[i]);
+            prev = aes.encrypt_block(&block);
+            e.extend_from_slice(&prev);
+        }
+        let hash_choice = e[..16].iter().map(|&b| b as usize).sum::<usize>() % 3;
+        k = match hash_choice {
+            0 => foundation::crypto::sha256(&e).to_vec(),
+            1 => foundation::crypto::sha384(&e).to_vec(),
+            _ => foundation::crypto::sha512(&e).to_vec(),
+        };
+        round += 1;
+        // Spec: at least 64 rounds, then stop when the last
+        // byte of E is <= round - 32. Variant 1 counts the
+        // first round as round 0 (one extra minimum round).
+        let (min_rounds, offset) = if variant == 0 { (64, 32) } else { (65, 33) };
+        if round >= min_rounds && (*e.last().unwrap() as u32) <= round - offset {
+            break;
+        }
+        if round > 10_000 {
+            break; // unreachable in practice; bounds hostile input
+        }
+    }
+    k[..32].try_into().unwrap()
+}
+
+/// R5/R6 password hash: SHA-256 for R5, Algorithm 2.B for R6.
+fn hash_r56(
+    revision: i64,
+    password: &[u8],
+    salt: &[u8],
+    user_key: &[u8],
+    variant: u32,
+) -> [u8; 32] {
+    if revision == 5 {
+        let mut input = Vec::new();
+        input.extend_from_slice(password);
+        input.extend_from_slice(salt);
+        input.extend_from_slice(user_key);
+        foundation::crypto::sha256(&input)
+    } else {
+        hash_r6(password, salt, user_key, variant)
+    }
+}
+
+/// Parse one crypt filter selection (`/StrF` or `/StmF`) for
+/// `/V 4`/`/V 5`; `default` applies when the key is absent.
+fn crypt_filter(dict: &[(Vec<u8>, Value)], key: &[u8], default: Cipher) -> Result<Cipher> {
+    let Some(name) = dict_get(dict, key).and_then(Value::as_name) else {
+        return Ok(default);
+    };
+    if name == b"Identity" {
+        return Ok(Cipher::Identity);
+    }
+    let cf = dict_get(dict, b"CF")
+        .and_then(Value::as_dict)
+        .ok_or_else(|| corrupt("crypt filter named but /CF missing"))?;
+    let filter = dict_get(cf, name)
+        .and_then(Value::as_dict)
+        .ok_or_else(|| corrupt("named crypt filter missing from /CF"))?;
+    match dict_get(filter, b"CFM").and_then(Value::as_name) {
+        Some(b"None") => Ok(Cipher::Identity),
+        Some(b"V2") => Ok(Cipher::Rc4),
+        Some(b"AESV2") => Ok(Cipher::Aes128),
+        Some(b"AESV3") => Ok(Cipher::Aes256),
+        Some(other) => Err(unsupported(format!(
+            "crypt filter method /{}",
+            String::from_utf8_lossy(other)
+        ))),
+        None => Err(corrupt("crypt filter missing /CFM")),
+    }
+}
+
+/// Authenticate `password` against the encryption dictionary
+/// and build the handler. Tries user, then owner.
+fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Result<Handler> {
+    if let Some(sub) = dict_get(dict, b"SubFilter") {
+        let _ = sub;
+        return Err(unsupported(
+            "public-key security handler (/SubFilter) is not implemented",
+        ));
+    }
+    match dict_get(dict, b"Filter").and_then(Value::as_name) {
+        Some(b"Standard") | None => {}
+        Some(other) => {
+            return Err(unsupported(format!(
+                "security handler /{} is not implemented",
+                String::from_utf8_lossy(other)
+            )))
+        }
+    }
+    let version = dict_get(dict, b"V").and_then(Value::as_int).unwrap_or(0);
+    let revision = dict_get(dict, b"R").and_then(Value::as_int).unwrap_or(0);
+    let permissions = dict_get(dict, b"P").and_then(Value::as_int).unwrap_or(0) as i32;
+    let encrypt_metadata = !matches!(dict_get(dict, b"EncryptMetadata"), Some(Value::Bool(false)));
+    let entry = |key: &[u8]| -> Result<Vec<u8>> {
+        dict_get(dict, key)
+            .and_then(Value::as_str)
+            .map(|s| s.to_vec())
+            .ok_or_else(|| {
+                corrupt(format!(
+                    "/{} missing from encryption dictionary",
+                    String::from_utf8_lossy(key)
+                ))
+            })
+    };
+
+    let (file_key, key_bits, string_cipher, stream_cipher, authenticated_as) = match revision {
+        2 | 3 | 4 => {
+            let key_len = if revision == 2 {
+                5
+            } else {
+                match dict_get(dict, b"Length").and_then(Value::as_int) {
+                    Some(bits) if (40..=128).contains(&bits) && bits % 8 == 0 => {
+                        (bits / 8) as usize
+                    }
+                    Some(bits) => return Err(unsupported(format!("key length {bits} bits"))),
+                    None => 5,
+                }
+            };
+            let (string_cipher, stream_cipher) = if version >= 4 {
+                (
+                    crypt_filter(dict, b"StrF", Cipher::Identity)?,
+                    crypt_filter(dict, b"StmF", Cipher::Identity)?,
+                )
+            } else {
+                (Cipher::Rc4, Cipher::Rc4)
+            };
+            let o = entry(b"O")?;
+            let u = entry(b"U")?;
+            if o.len() < 32 || u.len() < 32 {
+                return Err(corrupt("/O or /U shorter than 32 bytes"));
+            }
+            let check = |padded: &[u8; 32]| -> Option<Vec<u8>> {
+                let key = file_key_r234(
+                    padded,
+                    &o,
+                    permissions,
+                    id0,
+                    revision,
+                    key_len,
+                    encrypt_metadata,
+                );
+                let expected = user_entry_r234(&key, id0, revision);
+                (u[..expected.len()] == expected[..]).then_some(key)
+            };
+            if let Some(key) = check(&pad_password(password)) {
+                let who = if password.is_empty() {
+                    "empty user password"
+                } else {
+                    "user password"
+                };
+                (key, (key_len * 8) as u32, string_cipher, stream_cipher, who)
+            } else {
+                let recovered = recover_user_password(password, &o, revision, key_len);
+                match check(&recovered) {
+                    Some(key) => (
+                        key,
+                        (key_len * 8) as u32,
+                        string_cipher,
+                        stream_cipher,
+                        "owner password",
+                    ),
+                    None => return Err(DecryptError::WrongPassword),
+                }
+            }
+        }
+        5 | 6 => {
+            if version != 5 {
+                return Err(unsupported(format!("/V {version} with /R {revision}")));
+            }
+            let string_cipher = crypt_filter(dict, b"StrF", Cipher::Aes256)?;
+            let stream_cipher = crypt_filter(dict, b"StmF", Cipher::Aes256)?;
+            let o = entry(b"O")?;
+            let u = entry(b"U")?;
+            let oe = entry(b"OE")?;
+            let ue = entry(b"UE")?;
+            if o.len() < 48 || u.len() < 48 || oe.len() < 32 || ue.len() < 32 {
+                return Err(corrupt("/O, /U, /OE or /UE too short for R5/R6"));
+            }
+            // Passwords are UTF-8, truncated to 127 bytes.
+            let password = &password[..password.len().min(127)];
+            let variants: &[u32] = if revision == 5 { &[0] } else { &[0, 1] };
+            let mut found = None;
+            for &variant in variants {
+                // User: hash over validation salt, file key in
+                // /UE under a hash over the key salt.
+                if hash_r56(revision, password, &u[32..40], &[], variant) == u[..32] {
+                    let kek = hash_r56(revision, password, &u[40..48], &[], variant);
+                    let file_key = aes_cbc_decrypt_raw(&kek, &[0u8; 16], &ue[..32])?;
+                    let who = if password.is_empty() {
+                        "empty user password"
+                    } else {
+                        "user password"
+                    };
+                    found = Some((file_key, who));
+                    break;
+                }
+                // Owner: hash additionally covers the whole /U.
+                if hash_r56(revision, password, &o[32..40], &u[..48], variant) == o[..32] {
+                    let kek = hash_r56(revision, password, &o[40..48], &u[..48], variant);
+                    let file_key = aes_cbc_decrypt_raw(&kek, &[0u8; 16], &oe[..32])?;
+                    found = Some((file_key, "owner password"));
+                    break;
+                }
+            }
+            let (file_key, who) = found.ok_or(DecryptError::WrongPassword)?;
+            (file_key, 256, string_cipher, stream_cipher, who)
+        }
+        other => {
+            return Err(unsupported(format!(
+                "Standard handler revision R{other} (/V {version})"
+            )))
+        }
+    };
+
+    Ok(Handler {
+        info: EncryptionInfo {
+            version,
+            revision,
+            key_bits,
+            stream_cipher: stream_cipher.label(),
+            string_cipher: string_cipher.label(),
+            permissions,
+            encrypt_metadata,
+            authenticated_as,
+        },
+        file_key,
+        string_cipher,
+        stream_cipher,
+    })
+}
+
+/// AES-CBC encrypt without padding (fixture `/UE`/`/OE`).
+#[cfg(test)]
+pub(crate) fn aes_cbc_encrypt_raw(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let aes = foundation::aes::Aes::new(key).expect("valid AES key length");
+    assert!(data.len().is_multiple_of(16));
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = *iv;
+    for chunk in data.chunks_exact(16) {
+        let block: [u8; 16] = std::array::from_fn(|i| chunk[i] ^ prev[i]);
+        prev = aes.encrypt_block(&block);
+        out.extend_from_slice(&prev);
+    }
+    out
+}
+
+// ---------------------------------------------------------- rewrite
+
+/// Decrypt `data` if it is an encrypted PDF. `Ok(None)` when
+/// no trailer carries `/Encrypt` (including broken-xref files
+/// the render/scan layers already handle their own way), so
+/// callers can run this unconditionally on open.
+pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>> {
+    let structure = parse_structure(data);
+    let Some(encrypt_value) = structure.trailer_value(b"Encrypt").cloned() else {
+        return Ok(None);
+    };
+    let (encrypt_dict, encrypt_num) = match &encrypt_value {
+        Value::Dict(d) => (d.clone(), None),
+        Value::Ref(num, _) => {
+            let obj = structure
+                .object(data, *num)
+                .ok_or_else(|| corrupt("encryption dictionary object missing"))?;
+            let dict = obj
+                .value
+                .as_dict()
+                .ok_or_else(|| corrupt("encryption dictionary is not a dictionary"))?
+                .to_vec();
+            (dict, Some(*num))
+        }
+        _ => return Err(corrupt("/Encrypt is neither a dictionary nor a reference")),
+    };
+    let id0: Vec<u8> = match structure.trailer_value(b"ID") {
+        Some(Value::Array(items)) => items
+            .first()
+            .and_then(Value::as_str)
+            .map(|s| s.to_vec())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let handler = authenticate(&encrypt_dict, &id0, password)?;
+
+    // Resolve objects: xref-claimed normal objects first, then
+    // object-stream contents, then the plain-scan fill for
+    // numbers nothing else claimed (broken xref entries).
+    let mut objects: BTreeMap<u32, RawObject> = BTreeMap::new();
+    let mut claimed: HashSet<u32> = HashSet::new();
+    for (num, entry) in &structure.entries {
+        claimed.insert(*num);
+        if let Entry::Normal { .. } = entry {
+            if let Some(obj) = structure.object(data, *num) {
+                objects.insert(*num, obj);
+            }
+        }
+    }
+    // Expand object streams (their stream body is encrypted;
+    // contained strings are not individually encrypted).
+    let objstm_nums: Vec<u32> = {
+        let mut nums: Vec<u32> = objects
+            .iter()
+            .filter(|(_, o)| {
+                o.stream.is_some()
+                    && o.value.as_dict().is_some_and(|d| {
+                        dict_get(d, b"Type").and_then(Value::as_name) == Some(b"ObjStm")
+                    })
+            })
+            .map(|(n, _)| *n)
+            .collect();
+        for entry in structure.entries.values() {
+            if let Entry::Compressed { stm, .. } = entry {
+                if !nums.contains(stm) {
+                    nums.push(*stm);
+                }
+            }
+        }
+        // Hybrid files: an ObjStm only the plain scan found.
+        for (num, obj) in &structure.plain {
+            if obj.stream.is_some()
+                && obj.value.as_dict().is_some_and(|d| {
+                    dict_get(d, b"Type").and_then(Value::as_name) == Some(b"ObjStm")
+                })
+                && !nums.contains(num)
+            {
+                nums.push(*num);
+            }
+        }
+        nums
+    };
+    let mut contained: BTreeMap<u32, RawObject> = BTreeMap::new();
+    for stm in &objstm_nums {
+        let Some(obj) = objects.get(stm).or_else(|| structure.plain.get(stm)) else {
+            return Err(corrupt(format!(
+                "object stream {stm} is referenced by the xref but missing"
+            )));
+        };
+        let dict = obj.value.as_dict().map(|d| d.to_vec()).unwrap_or_default();
+        let stream = obj
+            .stream
+            .as_ref()
+            .ok_or_else(|| corrupt(format!("object stream {stm} has no stream body")))?;
+        let decrypted = handler.decrypt(handler.stream_cipher, *stm, obj.gen, stream)?;
+        let mut dict_text = Vec::new();
+        write_value(&mut dict_text, &Value::Dict(dict.clone()));
+        let decoded =
+            crate::scan::decode_stream_strict(&String::from_utf8_lossy(&dict_text), &decrypted)
+                .map_err(|e| corrupt(format!("object stream {stm}: {e}")))?;
+        let count = dict_get(&dict, b"N").and_then(Value::as_int).unwrap_or(0);
+        let first = dict_get(&dict, b"First")
+            .and_then(Value::as_int)
+            .unwrap_or(0);
+        if count < 0 || first < 0 || first as usize > decoded.len() {
+            return Err(corrupt(format!("object stream {stm} has a bad header")));
+        }
+        let header = String::from_utf8_lossy(&decoded[..first as usize]).into_owned();
+        let tokens: Vec<&str> = header.split_whitespace().collect();
+        if tokens.len() < count as usize * 2 {
+            return Err(corrupt(format!("object stream {stm} header truncated")));
+        }
+        let mut pairs: Vec<(u32, usize)> = Vec::new();
+        for i in 0..count as usize {
+            let num: u32 = tokens[i * 2]
+                .parse()
+                .map_err(|_| corrupt(format!("object stream {stm} header corrupt")))?;
+            let off: usize = tokens[i * 2 + 1]
+                .parse()
+                .map_err(|_| corrupt(format!("object stream {stm} header corrupt")))?;
+            pairs.push((num, off));
+        }
+        for (i, (num, off)) in pairs.iter().enumerate() {
+            let start = first as usize + off;
+            let end = pairs
+                .get(i + 1)
+                .map(|(_, next)| first as usize + next)
+                .unwrap_or(decoded.len());
+            if start > end || end > decoded.len() {
+                return Err(corrupt(format!(
+                    "object {num} offset in object stream {stm} is out of range"
+                )));
+            }
+            let mut lex = Lexer::new(&decoded[start..end], 0);
+            let value = lex.value(0)?;
+            contained.entry(*num).or_insert(RawObject {
+                gen: 0,
+                value,
+                stream: None,
+            });
+        }
+    }
+    // Contained objects: their strings were never individually
+    // encrypted (only the object stream body was), so the
+    // string pass below must skip them.
+    let mut contained_nums: HashSet<u32> = HashSet::new();
+    for (num, obj) in contained {
+        if !matches!(structure.entries.get(&num), Some(Entry::Free)) && !objects.contains_key(&num)
+        {
+            contained_nums.insert(num);
+            objects.insert(num, obj);
+        }
+    }
+    for (num, obj) in &structure.plain {
+        if !claimed.contains(num) {
+            objects.entry(*num).or_insert_with(|| obj.clone());
+        }
+    }
+    // Anything the xref claimed as compressed must have been
+    // recovered; silently dropping it would fake a document.
+    for (num, entry) in &structure.entries {
+        if let Entry::Compressed { stm, .. } = entry {
+            if !objects.contains_key(num) {
+                return Err(corrupt(format!(
+                    "object {num} compressed in object stream {stm} was not recovered"
+                )));
+            }
+        }
+    }
+
+    // Decrypt and re-emit as a plain xref-table PDF. Object
+    // numbers/generations, Root, Info and ID are preserved;
+    // the encryption dictionary, xref streams, object streams
+    // and the (now stale) linearization dictionary are dropped.
+    let version = pdf_version(data);
+    let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    out.extend_from_slice(format!("%PDF-{version}\n%").as_bytes());
+    out.extend_from_slice(&[0xE2, 0xE3, 0xCF, 0xD3, b'\n']);
+    let mut offsets: BTreeMap<u32, (usize, u16)> = BTreeMap::new();
+    for (num, obj) in &objects {
+        if Some(*num) == encrypt_num {
+            continue;
+        }
+        let dict = obj.value.as_dict().map(|d| d.to_vec());
+        if let Some(dict) = &dict {
+            let ty = dict_get(dict, b"Type").and_then(Value::as_name);
+            if ty == Some(b"XRef") || ty == Some(b"ObjStm") {
+                continue;
+            }
+            if dict_get(dict, b"Linearized").is_some() {
+                continue;
+            }
+        }
+        let mut value = obj.value.clone();
+        let mut decrypt_err: Option<DecryptError> = None;
+        if !contained_nums.contains(num) {
+            map_strings(&mut value, &mut |s| match handler.decrypt(
+                handler.string_cipher,
+                *num,
+                obj.gen,
+                s,
+            ) {
+                Ok(plain) => plain,
+                Err(e) => {
+                    decrypt_err.get_or_insert(e);
+                    s.to_vec()
+                }
+            });
+        }
+        if let Some(e) = decrypt_err {
+            return Err(e);
+        }
+        let stream = match &obj.stream {
+            Some(raw) => {
+                let is_metadata = dict.as_ref().is_some_and(|d| {
+                    dict_get(d, b"Type").and_then(Value::as_name) == Some(b"Metadata")
+                });
+                // Unencrypted metadata: either the dictionary
+                // says so (/EncryptMetadata false, R4+), or the
+                // stream is plainly XMP already — pre-R4
+                // producers (Ghostscript) leave it readable
+                // with no flag to say so. Ciphertext starting
+                // with an xpacket header is not a real case.
+                let plain_xmp = raw.starts_with(b"<?xpacket") || raw.starts_with(b"<x:xmpmeta");
+                if is_metadata && (!handler.info.encrypt_metadata || plain_xmp) {
+                    Some(raw.clone())
+                } else {
+                    Some(handler.decrypt(handler.stream_cipher, *num, obj.gen, raw)?)
+                }
+            }
+            None => None,
+        };
+        if let (Some(bytes), Value::Dict(entries)) = (&stream, &mut value) {
+            entries.retain(|(k, _)| k != b"Length");
+            strip_crypt_filter(entries);
+            entries.push((b"Length".to_vec(), Value::Number(bytes.len().to_string())));
+        }
+        offsets.insert(*num, (out.len(), obj.gen));
+        out.extend_from_slice(format!("{num} {} obj\n", obj.gen).as_bytes());
+        write_value(&mut out, &value);
+        if let Some(bytes) = &stream {
+            out.extend_from_slice(b"\nstream\n");
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(b"\nendstream");
+        }
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    if offsets.is_empty() {
+        return Err(corrupt("no objects recovered from encrypted PDF"));
+    }
+    let xref_at = out.len();
+    let size = offsets.keys().max().copied().unwrap_or(0) + 1;
+    out.extend_from_slice(b"xref\n");
+    let nums: Vec<u32> = offsets.keys().copied().collect();
+    let mut i = 0;
+    while i < nums.len() {
+        let start = nums[i];
+        let mut j = i;
+        while j + 1 < nums.len() && nums[j + 1] == nums[j] + 1 {
+            j += 1;
+        }
+        out.extend_from_slice(format!("{start} {}\n", j - i + 1).as_bytes());
+        for num in &nums[i..=j] {
+            let (offset, gen) = offsets[num];
+            out.extend_from_slice(format!("{offset:010} {gen:05} n \n").as_bytes());
+        }
+        i = j + 1;
+    }
+    let mut trailer = format!("trailer\n<< /Size {size}");
+    if let Some(Value::Ref(n, g)) = structure.trailer_value(b"Root") {
+        trailer.push_str(&format!(" /Root {n} {g} R"));
+    }
+    if let Some(Value::Ref(n, g)) = structure.trailer_value(b"Info") {
+        trailer.push_str(&format!(" /Info {n} {g} R"));
+    }
+    if let Some(id) = structure.trailer_value(b"ID") {
+        let mut id_bytes = Vec::new();
+        write_value(&mut id_bytes, id);
+        trailer.push_str(" /ID ");
+        trailer.push_str(&String::from_utf8_lossy(&id_bytes));
+    }
+    trailer.push_str(&format!(" >>\nstartxref\n{xref_at}\n%%EOF\n"));
+    out.extend_from_slice(trailer.as_bytes());
+
+    Ok(Some(DecryptedPdf {
+        bytes: out,
+        info: handler.info,
+    }))
+}
+
+fn pdf_version(data: &[u8]) -> String {
+    if let Some(at) = find_bytes(&data[..data.len().min(1024)], b"%PDF-") {
+        let v = String::from_utf8_lossy(&data[at + 5..(at + 8).min(data.len())])
+            .trim()
+            .to_string();
+        if v.len() == 3 && v.as_bytes()[1] == b'.' {
+            return v;
+        }
+    }
+    "1.4".into()
+}
+
+/// Remove an explicit `/Crypt` filter from a stream dictionary
+/// (the stream body has just been decrypted, so the filter
+/// must not be applied again by the reader).
+fn strip_crypt_filter(entries: &mut Vec<(Vec<u8>, Value)>) {
+    let Some(pos) = entries.iter().position(|(k, _)| k == b"Filter") else {
+        return;
+    };
+    match &entries[pos].1 {
+        Value::Name(n) if n == b"Crypt" => {
+            entries.remove(pos);
+            entries.retain(|(k, _)| k != b"DecodeParms" && k != b"DP");
+        }
+        Value::Array(items) => {
+            let kept: Vec<Value> = items
+                .iter()
+                .filter(|v| v.as_name() != Some(b"Crypt"))
+                .cloned()
+                .collect();
+            if kept.len() != items.len() {
+                if kept.is_empty() {
+                    entries.remove(pos);
+                } else if kept.len() == 1 {
+                    entries[pos].1 = kept.into_iter().next().unwrap();
+                } else {
+                    entries[pos].1 = Value::Array(kept);
+                }
+                // Per-filter DecodeParms alignment is lost;
+                // dropping it is right for the common case
+                // (Crypt carried the only parms).
+                entries.retain(|(k, _)| k != b"DecodeParms" && k != b"DP");
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{Document, OpenError};
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02X}")).collect()
+    }
+
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        if data.is_empty() {
+            out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+        }
+        for (idx, chunk) in data.chunks(65535).enumerate() {
+            let last = (idx + 1) * 65535 >= data.len();
+            out.push(u8::from(last));
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        R2,
+        R3Rc4,
+        R4Aes,
+        R4IdentityStrings,
+        R5,
+        R6,
+    }
+
+    /// Producer-style encrypted fixture: catalog/outline/Info/
+    /// AcroForm strings and the content stream encrypted under
+    /// the chosen handler, encryption dictionary as object 20,
+    /// file ID in the trailer. With `objstm`, the dictionary
+    /// objects move into a FlateDecode object stream (15)
+    /// behind an xref stream (21), Acrobat-style.
+    fn build_encrypted(kind: Kind, user: &[u8], owner: &[u8], objstm: bool) -> Vec<u8> {
+        let content = "BT /F1 24 Tf 56 720 Td (Secret quokka rendezvous) Tj ET\n\
+                       0.07 0.13 0.24 rg 56 640 300 40 re f\n";
+        let bodies: Vec<(u32, String, Option<Vec<u8>>)> = vec![
+            (1, "<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R /AcroForm 11 0 R >>".into(), None),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), None),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 4 0 R /Annots [13 0 R] >>".into(), None),
+            (4, format!("<< /Length {} >>", content.len()), Some(content.as_bytes().to_vec())),
+            (6, "<< /Title (Encrypted Fixture) /Author (Crabby suite) >>".into(), None),
+            (7, "<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>".into(), None),
+            (8, "<< /Title (Secret chapter) /Parent 7 0 R /Dest [3 0 R /XYZ 0 792 0] >>".into(), None),
+            (9, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(), None),
+            (11, "<< /Fields [12 0 R] >>".into(), None),
+            (12, "<< /FT /Tx /T (full_name) /V (Ada Lovelace) /Kids [13 0 R] >>".into(), None),
+            (13, "<< /Type /Annot /Subtype /Widget /Rect [56 300 320 324] /Parent 12 0 R /P 3 0 R /F 4 >>".into(), None),
+        ];
+        let id: [u8; 16] = *b"crabby-fixture!!";
+        let permissions = -3904i32;
+
+        // Per-kind key material + encrypt closures.
+        let (encrypt_dict, file_key, revision) = match kind {
+            Kind::R2 | Kind::R3Rc4 | Kind::R4Aes | Kind::R4IdentityStrings => {
+                let (revision, key_len) = match kind {
+                    Kind::R2 => (2, 5),
+                    Kind::R3Rc4 => (3, 16),
+                    _ => (4, 16),
+                };
+                let (o, u, key) =
+                    entries_r234(user, owner, permissions, &id, revision, key_len, true);
+                let dict = match kind {
+                    Kind::R2 => format!(
+                        "<< /Filter /Standard /V 1 /Length 40 /R 2 /P {permissions} /O <{}> /U <{}> >>",
+                        hex(&o), hex(&u)
+                    ),
+                    Kind::R3Rc4 => format!(
+                        "<< /Filter /Standard /V 2 /Length 128 /R 3 /P {permissions} /O <{}> /U <{}> >>",
+                        hex(&o), hex(&u)
+                    ),
+                    _ => format!(
+                        "<< /Filter /Standard /V 4 /Length 128 /R 4 /P {permissions} /O <{}> /U <{}> \
+                         /CF << /StdCF << /CFM /AESV2 /Length 16 /AuthEvent /DocOpen >> >> \
+                         /StmF /StdCF /StrF {} >>",
+                        hex(&o),
+                        hex(&u),
+                        if kind == Kind::R4IdentityStrings { "/Identity" } else { "/StdCF" }
+                    ),
+                };
+                (dict, key, revision)
+            }
+            Kind::R5 | Kind::R6 => {
+                let revision = if kind == Kind::R5 { 5 } else { 6 };
+                let file_key: Vec<u8> = (0..32u8)
+                    .map(|i| i.wrapping_mul(7).wrapping_add(3))
+                    .collect();
+                let u_vs = [0x11u8; 8];
+                let u_ks = [0x22u8; 8];
+                let o_vs = [0x33u8; 8];
+                let o_ks = [0x44u8; 8];
+                let mut u = hash_r56(revision, user, &u_vs, &[], 0).to_vec();
+                u.extend_from_slice(&u_vs);
+                u.extend_from_slice(&u_ks);
+                let ue = aes_cbc_encrypt_raw(
+                    &hash_r56(revision, user, &u_ks, &[], 0),
+                    &[0u8; 16],
+                    &file_key,
+                );
+                let mut o = hash_r56(revision, owner, &o_vs, &u, 0).to_vec();
+                o.extend_from_slice(&o_vs);
+                o.extend_from_slice(&o_ks);
+                let oe = aes_cbc_encrypt_raw(
+                    &hash_r56(revision, owner, &o_ks, &u, 0),
+                    &[0u8; 16],
+                    &file_key,
+                );
+                let mut perms_plain = permissions.to_le_bytes().to_vec();
+                perms_plain.extend_from_slice(&[
+                    0xFF, 0xFF, 0xFF, 0xFF, b'T', b'a', b'd', b'b', 1, 2, 3, 4,
+                ]);
+                let perms = foundation::aes::Aes::new(&file_key)
+                    .unwrap()
+                    .encrypt_block(perms_plain[..16].try_into().unwrap());
+                let dict = format!(
+                    "<< /Filter /Standard /V 5 /Length 256 /R {revision} /P {permissions} \
+                     /O <{}> /U <{}> /OE <{}> /UE <{}> /Perms <{}> \
+                     /CF << /StdCF << /CFM /AESV3 /Length 32 /AuthEvent /DocOpen >> >> \
+                     /StmF /StdCF /StrF /StdCF >>",
+                    hex(&o),
+                    hex(&u),
+                    hex(&oe),
+                    hex(&ue),
+                    hex(&perms)
+                );
+                (dict, file_key, revision)
+            }
+        };
+        let _ = revision;
+
+        let object_key = |num: u32, aes: bool| -> Vec<u8> {
+            let mut input = file_key.clone();
+            input.extend_from_slice(&num.to_le_bytes()[..3]);
+            input.extend_from_slice(&0u16.to_le_bytes());
+            if aes {
+                input.extend_from_slice(b"sAlT");
+            }
+            let digest = md5(&input);
+            digest[..(file_key.len() + 5).min(16)].to_vec()
+        };
+        let encrypt_string = |num: u32, bytes: &[u8]| -> Vec<u8> {
+            match kind {
+                Kind::R2 | Kind::R3Rc4 => rc4(&object_key(num, false), bytes),
+                Kind::R4Aes => {
+                    let iv = [num as u8; 16];
+                    let mut out = iv.to_vec();
+                    out.extend(aes_cbc_encrypt(&object_key(num, true), &iv, bytes));
+                    out
+                }
+                Kind::R4IdentityStrings => bytes.to_vec(),
+                Kind::R5 | Kind::R6 => {
+                    let iv = [num as u8; 16];
+                    let mut out = iv.to_vec();
+                    out.extend(aes_cbc_encrypt(&file_key, &iv, bytes));
+                    out
+                }
+            }
+        };
+        let encrypt_stream = |num: u32, bytes: &[u8]| -> Vec<u8> {
+            match kind {
+                Kind::R2 | Kind::R3Rc4 => rc4(&object_key(num, false), bytes),
+                Kind::R4Aes | Kind::R4IdentityStrings => {
+                    let iv = [num as u8; 16];
+                    let mut out = iv.to_vec();
+                    out.extend(aes_cbc_encrypt(&object_key(num, true), &iv, bytes));
+                    out
+                }
+                Kind::R5 | Kind::R6 => {
+                    let iv = [num as u8; 16];
+                    let mut out = iv.to_vec();
+                    out.extend(aes_cbc_encrypt(&file_key, &iv, bytes));
+                    out
+                }
+            }
+        };
+
+        // Split into plain objects and (optionally) object-stream
+        // contents. Contained bodies keep plaintext strings.
+        let contained_nums = [1u32, 2, 6, 7, 8, 11, 12];
+        let mut plain_objects: Vec<(u32, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        let mut contained: Vec<(u32, String)> = Vec::new();
+        for (num, body, stream) in &bodies {
+            if objstm && contained_nums.contains(num) {
+                contained.push((*num, body.clone()));
+                continue;
+            }
+            let encrypted_body =
+                map_strings_in_body(body.as_bytes(), &mut |s| encrypt_string(*num, s))
+                    .expect("fixture body parses");
+            // Stream length changes under AES (IV + padding):
+            // rewrite /Length in the dict body.
+            let encrypted_stream = stream.as_ref().map(|s| encrypt_stream(*num, s));
+            let encrypted_body = match &encrypted_stream {
+                Some(bytes) => {
+                    let text = String::from_utf8_lossy(&encrypted_body).into_owned();
+                    text.replace(
+                        &format!("/Length {}", stream.as_ref().unwrap().len()),
+                        &format!("/Length {}", bytes.len()),
+                    )
+                    .into_bytes()
+                }
+                None => encrypted_body,
+            };
+            plain_objects.push((*num, encrypted_body, encrypted_stream));
+        }
+        if objstm {
+            let mut header = String::new();
+            let mut bodies_text = String::new();
+            for (num, body) in &contained {
+                header.push_str(&format!("{num} {} ", bodies_text.len()));
+                bodies_text.push_str(body);
+                bodies_text.push('\n');
+            }
+            let plain = format!("{header}{bodies_text}");
+            let compressed = zlib_stored(plain.as_bytes());
+            let encrypted = encrypt_stream(15, &compressed);
+            plain_objects.push((
+                15,
+                format!(
+                    "<< /Type /ObjStm /N {} /First {} /Length {} /Filter /FlateDecode >>",
+                    contained.len(),
+                    header.len(),
+                    encrypted.len()
+                )
+                .into_bytes(),
+                Some(encrypted),
+            ));
+        }
+        plain_objects.push((20, encrypt_dict.into_bytes(), None));
+        plain_objects.sort_by_key(|(num, _, _)| *num);
+
+        let mut pdf: Vec<u8> = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets: BTreeMap<u32, usize> = BTreeMap::new();
+        for (num, body, stream) in &plain_objects {
+            offsets.insert(*num, pdf.len());
+            pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            if let Some(stream) = stream {
+                pdf.extend_from_slice(b"\nstream\n");
+                pdf.extend_from_slice(stream);
+                pdf.extend_from_slice(b"\nendstream");
+            }
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        if objstm {
+            // Xref stream (21): type 2 for contained, type 1
+            // for plain, trailer keys in the stream dictionary.
+            let xref_at = pdf.len();
+            let contained_index: BTreeMap<u32, u32> = contained
+                .iter()
+                .enumerate()
+                .map(|(i, (num, _))| (*num, i as u32))
+                .collect();
+            let mut rows = Vec::new();
+            for num in 0..22u32 {
+                if num == 0 {
+                    rows.extend_from_slice(&[0, 0, 0, 0, 0, 0xff, 0xff]);
+                } else if let Some(index) = contained_index.get(&num) {
+                    rows.push(2);
+                    rows.extend_from_slice(&15u32.to_be_bytes());
+                    rows.extend_from_slice(&(*index as u16).to_be_bytes());
+                } else if num == 21 {
+                    rows.push(1);
+                    rows.extend_from_slice(&(xref_at as u32).to_be_bytes());
+                    rows.extend_from_slice(&0u16.to_be_bytes());
+                } else if let Some(off) = offsets.get(&num) {
+                    rows.push(1);
+                    rows.extend_from_slice(&(*off as u32).to_be_bytes());
+                    rows.extend_from_slice(&0u16.to_be_bytes());
+                } else {
+                    rows.extend_from_slice(&[0, 0, 0, 0, 0, 0xff, 0xff]);
+                }
+            }
+            let xref_data = zlib_stored(&rows);
+            pdf.extend_from_slice(
+                format!(
+                    "21 0 obj\n<< /Type /XRef /Size 22 /Root 1 0 R /Info 6 0 R \
+                     /Encrypt 20 0 R /ID [<{}><{}>] /W [1 4 2] /Index [0 22] \
+                     /Length {} /Filter /FlateDecode >>\nstream\n",
+                    hex(&id),
+                    hex(&id),
+                    xref_data.len()
+                )
+                .as_bytes(),
+            );
+            pdf.extend_from_slice(&xref_data);
+            pdf.extend_from_slice(
+                format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes(),
+            );
+        } else {
+            let xref = pdf.len();
+            pdf.extend_from_slice(b"xref\n0 21\n0000000000 65535 f \n");
+            for num in 1..21u32 {
+                match offsets.get(&num) {
+                    Some(off) => pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes()),
+                    None => pdf.extend_from_slice(b"0000000000 65535 f \n"),
+                }
+            }
+            pdf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size 21 /Root 1 0 R /Info 6 0 R /Encrypt 20 0 R \
+                     /ID [<{}><{}>] >>\nstartxref\n{xref}\n%%EOF\n",
+                    hex(&id),
+                    hex(&id)
+                )
+                .as_bytes(),
+            );
+        }
+        pdf
+    }
+
+    fn assert_opens(bytes: &[u8], password: &[u8], revision: i64, cipher: &str) {
+        let doc = Document::open_bytes_with_password(bytes, password)
+            .unwrap_or_else(|e| panic!("R{revision} fixture opens: {e}"));
+        let info = doc.encryption.as_ref().expect("encryption reported");
+        assert_eq!(info.revision, revision);
+        assert_eq!(info.stream_cipher, cipher);
+        assert_eq!(doc.title, "Encrypted Fixture");
+        assert_eq!(doc.page_count(), 1);
+        assert!(doc.scan_complete(), "scan error: {:?}", doc.scan_error());
+        assert_eq!(doc.outline().len(), 1);
+        assert_eq!(doc.outline()[0].title, "Secret chapter");
+        assert!(
+            doc.page_text(0).contains("quokka"),
+            "page text: {:?}",
+            doc.page_text(0)
+        );
+        let field = doc.form.field("full_name").expect("form field decrypted");
+        assert!(
+            format!("{:?}", field.value).contains("Ada Lovelace"),
+            "{:?}",
+            field.value
+        );
+        let img = doc.render_page(0, 0.5).unwrap();
+        assert!(
+            img.pixels.iter().any(|&px| px & 0x00ff_ffff != 0x00ff_ffff),
+            "rendered page is not blank"
+        );
+        assert!(doc.summary().contains("decrypted"), "{}", doc.summary());
+    }
+
+    #[test]
+    fn md5_and_rc4_known_vectors() {
+        // RFC 1321 test suite.
+        assert_eq!(hex(&md5(b"")), "D41D8CD98F00B204E9800998ECF8427E");
+        assert_eq!(hex(&md5(b"abc")), "900150983CD24FB0D6963F7D28E17F72");
+        assert_eq!(
+            hex(&md5(b"The quick brown fox jumps over the lazy dog")),
+            "9E107D9D372BB6826BD81D3542A419D6"
+        );
+        // Multi-block inputs (key derivation hashes 84 bytes).
+        assert_eq!(hex(&md5(&[b'a'; 80])), "B15AF9CDABBAEA0516866A33D8FD0F98");
+        assert_eq!(hex(&md5(&[b'a'; 1000])), "CABE45DCC9AE5B66BA86600CCA6B8BA8");
+        // RFC 6229 / classic RC4 vector.
+        assert_eq!(hex(&rc4(b"Key", b"Plaintext")), "BBF316E8D940AF0AD3");
+        assert_eq!(hex(&rc4(b"Wiki", b"pedia")), "1021BF0420");
+        // Password padding appends from the start of the
+        // padding string (a Ghostscript fixture caught an
+        // overlay version that synthetic fixtures could not).
+        assert_eq!(&pad_password(b"userpw")[..8], b"userpw\x28\xbf");
+        assert_eq!(pad_password(b""), PASSWORD_PADDING);
+    }
+
+    #[test]
+    fn r2_rc4_40_user_and_owner_passwords() {
+        let bytes = build_encrypted(Kind::R2, b"userpw", b"ownerpw", false);
+        assert_opens(&bytes, b"userpw", 2, "RC4");
+        assert_opens(&bytes, b"ownerpw", 2, "RC4");
+    }
+
+    #[test]
+    fn r3_rc4_128_user_and_owner_passwords() {
+        let bytes = build_encrypted(Kind::R3Rc4, b"userpw", b"ownerpw", false);
+        assert_opens(&bytes, b"userpw", 3, "RC4");
+        let doc = Document::open_bytes_with_password(&bytes, b"ownerpw").unwrap();
+        assert_eq!(
+            doc.encryption.as_ref().unwrap().authenticated_as,
+            "owner password"
+        );
+    }
+
+    #[test]
+    fn r4_aesv2_and_identity_strings() {
+        let bytes = build_encrypted(Kind::R4Aes, b"userpw", b"ownerpw", false);
+        assert_opens(&bytes, b"userpw", 4, "AES-128");
+        assert_opens(&bytes, b"ownerpw", 4, "AES-128");
+        let bytes = build_encrypted(Kind::R4IdentityStrings, b"", b"ownerpw", false);
+        assert_opens(&bytes, b"", 4, "AES-128");
+        let doc = Document::open_bytes(&bytes).unwrap();
+        assert_eq!(doc.encryption.as_ref().unwrap().string_cipher, "Identity");
+    }
+
+    #[test]
+    fn r4_aesv2_object_stream_behind_xref_stream() {
+        let bytes = build_encrypted(Kind::R4Aes, b"", b"ownerpw", true);
+        assert_opens(&bytes, b"", 4, "AES-128");
+    }
+
+    #[test]
+    fn r5_aes256_user_and_owner_passwords() {
+        let bytes = build_encrypted(Kind::R5, b"userpw", b"ownerpw", false);
+        assert_opens(&bytes, b"userpw", 5, "AES-256");
+        assert_opens(&bytes, b"ownerpw", 5, "AES-256");
+    }
+
+    #[test]
+    fn r6_aes256_user_and_owner_passwords() {
+        let bytes = build_encrypted(Kind::R6, b"userpw", b"ownerpw", false);
+        assert_opens(&bytes, b"userpw", 6, "AES-256");
+        assert_opens(&bytes, b"ownerpw", 6, "AES-256");
+        // Wrong password must not authenticate under either
+        // round-counting variant.
+        assert!(matches!(
+            decrypt_pdf(&bytes, b"nope"),
+            Err(DecryptError::WrongPassword)
+        ));
+    }
+
+    #[test]
+    fn password_required_and_wrong_password_errors() {
+        let bytes = build_encrypted(Kind::R3Rc4, b"userpw", b"ownerpw", false);
+        assert!(matches!(
+            Document::open_bytes(&bytes),
+            Err(OpenError::PasswordRequired)
+        ));
+        assert!(matches!(
+            Document::open_bytes_with_password(&bytes, b"nope"),
+            Err(OpenError::WrongPassword)
+        ));
+    }
+
+    #[test]
+    fn unencrypted_pdf_is_left_alone() {
+        let plain = crate::sample::sample_pdf();
+        assert!(decrypt_pdf(&plain, b"").unwrap().is_none());
+        let linearized = crate::sample::linearized_sample_pdf();
+        assert!(decrypt_pdf(&linearized, b"").unwrap().is_none());
+    }
+
+    #[test]
+    fn non_standard_handler_is_unsupported_not_garbage() {
+        let mut bytes = build_encrypted(Kind::R3Rc4, b"", b"ownerpw", false);
+        let at = find_bytes(&bytes, b"/Filter /Standard").unwrap();
+        bytes[at..at + "/Filter /Standard".len()].copy_from_slice(b"/Filter /PubSec  ");
+        assert!(matches!(
+            decrypt_pdf(&bytes, b""),
+            Err(DecryptError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn ghostscript_producer_fixtures_open() {
+        // Independent producer corpus: Ghostscript 10.02
+        // pdfwrite, R3/RC4-128 empty user password and
+        // R2/RC4-40 user password (owner "ownerpw" for both).
+        // GS writes indirect stream /Length objects and a
+        // plaintext XMP metadata stream, neither of which the
+        // synthetic fixtures above produce.
+        let r3 = include_bytes!("../tests/fixtures/gs-r3-128-empty-user.pdf");
+        let doc = Document::open_bytes(r3).unwrap();
+        assert_eq!(doc.title, "Ghostscript Encrypted Fixture");
+        assert_eq!(doc.encryption.as_ref().unwrap().revision, 3);
+        assert!(
+            doc.page_text(0).contains("Hello encrypted world"),
+            "{:?}",
+            doc.page_text(0)
+        );
+        let decrypted = decrypt_pdf(r3, b"").unwrap().unwrap();
+        assert!(
+            String::from_utf8_lossy(&decrypted.bytes).contains("Ghostscript Encrypted Fixture"),
+            "plaintext XMP metadata survives the rewrite"
+        );
+        let r2 = include_bytes!("../tests/fixtures/gs-r2-40-user.pdf");
+        assert!(matches!(
+            Document::open_bytes(r2),
+            Err(OpenError::PasswordRequired)
+        ));
+        let doc = Document::open_bytes_with_password(r2, b"userpw").unwrap();
+        assert_eq!(doc.title, "Ghostscript Encrypted Fixture");
+        assert_eq!(doc.encryption.as_ref().unwrap().key_bits, 40);
+        let doc = Document::open_bytes_with_password(r2, b"ownerpw").unwrap();
+        assert_eq!(
+            doc.encryption.as_ref().unwrap().authenticated_as,
+            "owner password"
+        );
+    }
+
+    #[test]
+    fn decrypted_rewrite_has_no_encrypt_and_preserves_id() {
+        let bytes = build_encrypted(Kind::R4Aes, b"", b"ownerpw", false);
+        let decrypted = decrypt_pdf(&bytes, b"").unwrap().expect("encrypted");
+        let text = String::from_utf8_lossy(&decrypted.bytes);
+        assert!(!text.contains("/Encrypt"), "rewrite drops /Encrypt");
+        assert!(text.contains("/ID [<"), "file ID preserved");
+        assert_eq!(decrypted.info.authenticated_as, "empty user password");
+        assert_eq!(decrypted.info.permissions, -3904);
+        // The rewrite itself is a plain PDF now.
+        assert!(decrypt_pdf(&decrypted.bytes, b"").unwrap().is_none());
+    }
+}
