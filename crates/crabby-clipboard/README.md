@@ -46,7 +46,15 @@ entries and retention with a prune-now action.
   backup beside the store (`<store>.bak`, same protections,
   sensitive entries withheld from both); deleting the store
   to erase history means deleting the backup too, while an
-  in-app clear empties both.
+  in-app clear empties both. The load status line itemises
+  what did not load — unreadable lines, sensitive and
+  duplicate entries dropped, entries over the history cap
+  (once the persist layer reports them), and retention
+  pruning — including on backup recovery, counts only,
+  never contents. GUI masking re-detects sensitive-looking
+  text instead of trusting the stored flag alone, so
+  previews, accessible names, detail facts and transform
+  previews stay masked even if a flag is stale.
 - No background watcher service: Capture is on-demand and
   Watch polls only while the window is open, so copies made
   while the app is closed are not recorded.

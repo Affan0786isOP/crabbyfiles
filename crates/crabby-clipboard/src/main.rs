@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_clipboard::model::{
-    demo_history, AddOutcome, Entry, EntryKind, History, RetentionPolicy, Source,
+    demo_history, looks_sensitive, AddOutcome, Entry, EntryKind, History, RetentionPolicy, Source,
 };
 use crabby_clipboard::transform::{apply as apply_transform, Transform};
 use crabby_clipboard::{
@@ -62,6 +62,105 @@ enum Focus {
     None,
     Search,
     Manual,
+}
+
+/// Sensitive for display purposes: the stored flag OR a fresh
+/// detection pass. Entries normally arrive with the flag set
+/// by the model/persist layers, but the GUI must not trust
+/// the flag alone — a stale/false flag on secret-looking
+/// text would otherwise leak through previews, accessible
+/// names, detail facts and transform previews. Every
+/// status/a11y/masking decision in this file goes through
+/// here (or `safe_preview`) rather than `entry.sensitive`.
+fn entry_is_sensitive(entry: &Entry) -> bool {
+    entry.sensitive || looks_sensitive(&entry.text)
+}
+
+/// Preview that can never carry secret-looking text into the
+/// list, insights, or the semantics tree, even when the
+/// entry's stored sensitive flag is wrong.
+fn safe_preview(entry: &Entry) -> String {
+    if entry_is_sensitive(entry) {
+        masked_preview(&entry.text)
+    } else {
+        entry.preview()
+    }
+}
+
+/// Detail facts that cannot leak secret-derived metadata
+/// (URL host, email domain, ...) for a re-detected sensitive
+/// entry whose stored flag is wrong; `Entry::detail_facts`
+/// only checks the flag.
+fn safe_detail_facts(entry: &Entry) -> Vec<(&'static str, String)> {
+    if entry_is_sensitive(entry) && !entry.sensitive {
+        vec![
+            ("Visibility", "Masked; reveal to inspect".into()),
+            ("Storage", "Never written to disk".into()),
+            ("Length", format!("{} chars", entry.char_count())),
+        ]
+    } else {
+        entry.detail_facts()
+    }
+}
+
+/// Itemised load-drop summary for the status line, or `None`
+/// when nothing was dropped. Only non-zero categories are
+/// named, so the line never claims "0 sensitive dropped"
+/// noise — and never hides a category either.
+///
+/// `cap_dropped` is `Option` because PR #158 adds
+/// `LoadReport::cap_dropped` in persist.rs and it is not in
+/// this branch's base: the call site passes `None` here and
+/// the union with #158 is the one-line change to
+/// `Some(report.cap_dropped)` (see the call-site comment).
+/// Until then, if `dropped_anything` is set but every
+/// itemised count is zero, some unitemised category (the
+/// cap, once #158 lands) dropped entries and the summary
+/// says so instead of reporting a clean-looking zero.
+fn load_drop_summary(
+    skipped_total: usize,
+    sensitive_dropped: usize,
+    duplicates_dropped: usize,
+    cap_dropped: Option<usize>,
+    dropped_anything: bool,
+) -> Option<String> {
+    fn entries(n: usize) -> &'static str {
+        if n == 1 {
+            "entry"
+        } else {
+            "entries"
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if skipped_total > 0 {
+        parts.push(format!(
+            "{skipped_total} unreadable {}",
+            if skipped_total == 1 { "line" } else { "lines" }
+        ));
+    }
+    if sensitive_dropped > 0 {
+        parts.push(format!(
+            "{sensitive_dropped} sensitive {}",
+            entries(sensitive_dropped)
+        ));
+    }
+    if duplicates_dropped > 0 {
+        parts.push(format!(
+            "{duplicates_dropped} duplicate {}",
+            entries(duplicates_dropped)
+        ));
+    }
+    if let Some(cap) = cap_dropped {
+        if cap > 0 {
+            parts.push(format!("{cap} {} over the history cap", entries(cap)));
+        }
+    }
+    if parts.is_empty() {
+        return dropped_anything.then(|| {
+            "some entries this build cannot itemise (for example over the history cap)".to_string()
+        });
+    }
+    Some(parts.join(", "))
 }
 
 struct App {
@@ -133,6 +232,18 @@ impl App {
                 SessionLoad::Loaded(report) => {
                     let dropped = report.dropped_anything();
                     let recovered_from_backup = report.recovered_from_backup;
+                    // UNION with PR #158 (persist cap_dropped,
+                    // not in this base): pass
+                    // `Some(report.cap_dropped)` here instead
+                    // of `None` and the status line itemises
+                    // cap evictions with no other change.
+                    let drop_summary = load_drop_summary(
+                        report.skipped_total,
+                        report.sensitive_dropped,
+                        report.duplicates_dropped,
+                        None,
+                        dropped,
+                    );
                     let mut history = report.history;
                     // Retention: 30 days ordinary (sensitive
                     // entries are never stored, so none load).
@@ -145,28 +256,49 @@ impl App {
                     // something: the skipped lines (or the
                     // corrupt primary a backup replaced) stay
                     // on disk for manual rescue until then.
-                    if pruned > 0 && !dropped && !recovered_from_backup {
-                        app.persist();
-                    }
+                    // Every branch itemises what did not make
+                    // it (load drops and retention pruning):
+                    // the next save rewrites the store without
+                    // those entries, so hiding a category
+                    // behind the backup-recovery or clean-load
+                    // wording would make the loss silent.
+                    // Counts only — dropped contents (above
+                    // all sensitive ones) never reach status.
+                    let pruned_note = if pruned > 0 {
+                        format!(
+                            " {pruned} expired {} pruned.",
+                            if pruned == 1 { "entry" } else { "entries" }
+                        )
+                    } else {
+                        String::new()
+                    };
                     app.status = if recovered_from_backup {
                         // The primary store was unreadable as a
                         // whole; the last-good backup supplied
                         // the history and saving stays on. The
-                        // next change rewrites both files.
+                        // next change rewrites both files. The
+                        // backup itself may have dropped lines;
+                        // say so too.
+                        let drops = drop_summary
+                            .map(|d| format!(" Dropped: {d}."))
+                            .unwrap_or_default();
                         format!(
-                            "Primary store {} could not be read; recovered {recovered} entries from its backup. Saving stays on; the next change rewrites both.",
+                            "Primary store unreadable; recovered {recovered} entries from backup.{drops}{pruned_note} Saving stays on; next change rewrites both ({}).",
                             path.display()
                         )
-                    } else if dropped {
-                        // Corrupt lines were skipped, not fatal;
-                        // say so before the next save rewrites
-                        // the store without them.
+                    } else if let Some(drops) = drop_summary {
+                        // Corrupt/sensitive/duplicate/cap
+                        // entries were dropped, not fatal; say
+                        // exactly which before the next save
+                        // rewrites the store without them.
                         format!(
-                            "Recovered {recovered} entries from {}; {} unreadable line(s), {} sensitive and {} duplicate entr(ies) dropped.",
-                            path.display(),
-                            report.skipped_total,
-                            report.sensitive_dropped,
-                            report.duplicates_dropped
+                            "Recovered {recovered} entries; dropped {drops}.{pruned_note} Store: {}.",
+                            path.display()
+                        )
+                    } else if pruned > 0 {
+                        format!(
+                            "History loaded from {};{pruned_note} Sensitive entries are never stored.",
+                            path.display()
                         )
                     } else {
                         format!(
@@ -174,6 +306,13 @@ impl App {
                             path.display()
                         )
                     };
+                    // Persist the pruning only after the load
+                    // status is set, so a save failure
+                    // overwrites it instead of being hidden
+                    // behind a clean-load message.
+                    if pruned > 0 && !dropped && !recovered_from_backup {
+                        app.persist();
+                    }
                 }
                 SessionLoad::Unreadable(e) => {
                     // Something exists at the primary or
@@ -226,15 +365,17 @@ impl App {
         }
     }
 
-    fn add_entry(&mut self, text: &str, source: Source, announce: bool) {
-        match self.history.add(text, source, self.now()) {
+    fn add_entry(&mut self, text: &str, source: Source, announce: bool) -> AddOutcome {
+        let outcome = self.history.add(text, source, self.now());
+        match &outcome {
             AddOutcome::Added(id) => {
+                let id = *id;
                 self.selected = Some(id);
                 self.list_scroll = 0;
                 if announce {
                     let entry = self.history.get(id);
                     self.status = match entry {
-                        Some(e) if e.sensitive => {
+                        Some(e) if entry_is_sensitive(e) => {
                             "Captured a sensitive-looking entry; it is masked and will not be stored."
                                 .into()
                         }
@@ -249,8 +390,21 @@ impl App {
                 // second; a quiet dedupe must not steal the
                 // user's selection while they browse history.
                 if announce {
-                    self.selected = Some(id);
-                    self.status = "Already in history; moved to the top.".into();
+                    self.selected = Some(*id);
+                    // A deduped sensitive entry is still
+                    // sensitive: do not let the duplicate
+                    // path announce it as an ordinary entry.
+                    self.status = if self
+                        .history
+                        .get(*id)
+                        .map(entry_is_sensitive)
+                        .unwrap_or(false)
+                    {
+                        "Already in history (sensitive-looking, masked, not stored); moved to the top."
+                            .into()
+                    } else {
+                        "Already in history; moved to the top.".into()
+                    };
                 }
             }
             AddOutcome::Rejected(reason) => {
@@ -259,13 +413,14 @@ impl App {
                 }
             }
         }
+        outcome
     }
 
     fn copy_entry(&mut self, id: u64) {
         if let Some(entry) = self.history.get(id).cloned() {
             self.pending_copy = Some(entry.text.clone());
             self.history.record_copy(id);
-            self.status = if entry.sensitive {
+            self.status = if entry_is_sensitive(&entry) {
                 "Sensitive entry copied to the clipboard.".into()
             } else {
                 format!("Copied {} entry to the clipboard.", entry.kind.label())
@@ -619,7 +774,12 @@ impl App {
                         "reveal" | "reveal-detail" => {
                             // Reveal is only meaningful (and only
                             // enabled) for sensitive entries.
-                            if !self.history.get(eid).map(|e| e.sensitive).unwrap_or(false) {
+                            if !self
+                                .history
+                                .get(eid)
+                                .map(entry_is_sensitive)
+                                .unwrap_or(false)
+                            {
                                 return;
                             }
                             self.revealed = if self.revealed == Some(eid) {
@@ -697,17 +857,59 @@ impl App {
                     return;
                 };
                 let transform = Transform::ALL[self.transform_index];
+                // Re-detect here as well as in the engine:
+                // a stale sensitive flag must not let a
+                // secret be transformed into a stored entry.
+                if entry_is_sensitive(&entry) {
+                    self.status =
+                        "Transform refused: sensitive entries cannot be transformed.".into();
+                    return;
+                }
                 match apply_transform(&entry, transform) {
                     Ok(result) if result == entry.text => {
                         self.status =
                             format!("{} made no change; nothing added.", transform.label());
                     }
                     Ok(result) => {
-                        self.add_entry(&result, Source::Manual, false);
-                        self.status = format!(
-                            "{} applied as a new entry; original kept.",
-                            transform.label()
-                        );
+                        // Report what actually happened: the
+                        // result may dedupe against an existing
+                        // entry, be rejected (oversized), or
+                        // itself look sensitive (masked, never
+                        // stored) — none of those is simply
+                        // "applied as a new entry".
+                        let outcome = self.add_entry(&result, Source::Manual, false);
+                        // A save failure inside add_entry is
+                        // the more important status; do not
+                        // overwrite it with the transform line.
+                        if self.status.starts_with("Could not save history") {
+                            return;
+                        }
+                        self.status = match outcome {
+                            AddOutcome::Added(id)
+                                if self
+                                    .history
+                                    .get(id)
+                                    .map(entry_is_sensitive)
+                                    .unwrap_or(false) =>
+                            {
+                                format!(
+                                    "{} result looks sensitive; added masked and will not be stored. Original kept.",
+                                    transform.label()
+                                )
+                            }
+                            AddOutcome::Added(_) => format!(
+                                "{} applied as a new entry; original kept.",
+                                transform.label()
+                            ),
+                            AddOutcome::Deduped(_) => format!(
+                                "{} result is already in history; moved to the top, nothing added.",
+                                transform.label()
+                            ),
+                            AddOutcome::Rejected(reason) => format!(
+                                "{} result not added: {reason}. Original kept.",
+                                transform.label()
+                            ),
+                        };
                     }
                     Err(e) => {
                         self.status = format!("Transform refused: {e}.");
@@ -765,6 +967,9 @@ impl App {
     /// the preview can never leak a transformed secret.
     fn transform_preview(&self) -> Option<Result<String, String>> {
         let entry = self.selected.and_then(|id| self.history.get(id))?;
+        if entry_is_sensitive(entry) {
+            return Some(Err("sensitive entries cannot be transformed".into()));
+        }
         Some(apply_transform(entry, Transform::ALL[self.transform_index]))
     }
 
@@ -960,8 +1165,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Point::new(main_x + 24.0, cy + 21.0),
         pal.faint,
     );
+    // Typed text is echoed into the accessible name only
+    // when it does not itself look like a secret: a search
+    // probe or manual paste of a token must not reach the
+    // semantics tree verbatim.
     let search_label = if app.query.is_empty() {
         "Search history".to_string()
+    } else if looks_sensitive(&app.query) {
+        "Search history, sensitive-looking text (masked)".to_string()
     } else {
         format!("Search history, {}", app.query)
     };
@@ -1246,6 +1457,8 @@ fn draw_sidebar(
     );
     let manual_label = if app.manual_text.is_empty() {
         "Add manually".to_string()
+    } else if looks_sensitive(&app.manual_text) {
+        "Add manually, sensitive-looking text (masked)".to_string()
     } else {
         format!("Add manually, {}", app.manual_text)
     };
@@ -1269,11 +1482,15 @@ fn draw_sidebar(
     app.hits
         .push_semantic(add, "manual-add", HitMeta::button("Add to history"));
 
-    // History stats + sensitive panic button.
+    // History stats + sensitive panic button. The sensitive
+    // count re-detects (sensitive_count) rather than trusting
+    // stored flags (stats.sensitive), so the count and the
+    // Clear button agree with what clear_sensitive removes.
     let stats = app.history.stats();
+    let sensitive = app.history.sensitive_count();
     let stats_line = format!(
         "{} entries · {} pinned · {} sensitive",
-        stats.total, stats.pinned, stats.sensitive
+        stats.total, stats.pinned, sensitive
     );
     text.draw(
         p,
@@ -1289,7 +1506,7 @@ fn draw_sidebar(
         p,
         clear_sensitive,
         "Clear sensitive",
-        if stats.sensitive > 0 {
+        if sensitive > 0 {
             Btn::Danger
         } else {
             Btn::Disabled
@@ -1301,11 +1518,8 @@ fn draw_sidebar(
     app.hits.push_semantic(
         clear_sensitive,
         "clear-sensitive",
-        HitMeta::button(format!(
-            "Clear sensitive entries, {} present",
-            stats.sensitive
-        ))
-        .disabled(stats.sensitive == 0),
+        HitMeta::button(format!("Clear sensitive entries, {sensitive} present"))
+            .disabled(sensitive == 0),
     );
     let clear = Rect::new(x + 16.0, y + h - 112.0, w - 32.0, 36.0);
     chrome::button(
@@ -1392,7 +1606,7 @@ fn draw_list(
         }
         // Kind icon in a tinted disc; colour entries show swatch.
         let disc_c = Point::new(x + 34.0, cy + 32.0);
-        if entry.kind == EntryKind::Color && !entry.sensitive {
+        if entry.kind == EntryKind::Color && !entry_is_sensitive(entry) {
             let color = parse_color(&entry.text).unwrap_or(0xff88_8888);
             p.circle(disc_c, 17.0, Color::from_argb_u32(color));
             p.circle_border(disc_c, 17.0, 1.0, pal.border);
@@ -1402,17 +1616,25 @@ fn draw_list(
                 p,
                 entry.kind,
                 disc_c,
-                if entry.sensitive { pal.danger } else { CRAB },
+                if entry_is_sensitive(entry) {
+                    pal.danger
+                } else {
+                    CRAB
+                },
             );
         }
-        let preview = text.fit(&entry.preview(), 14.5, w - 204.0);
+        let preview = text.fit(&safe_preview(&entry), 14.5, w - 204.0);
         text.draw_bold(p, &preview, x + 64.0, cy + 30.0, 14.5, pal.ink);
         let meta = format!(
             "{} · {} · {}{}",
             entry.kind.label(),
             relative_time(now, entry.created_unix),
             entry.source.label(),
-            if entry.sensitive { " · sensitive" } else { "" }
+            if entry_is_sensitive(entry) {
+                " · sensitive"
+            } else {
+                ""
+            }
         );
         text.draw(
             p,
@@ -1420,7 +1642,7 @@ fn draw_list(
             x + 64.0,
             cy + 52.0,
             12.0,
-            if entry.sensitive {
+            if entry_is_sensitive(&entry) {
                 pal.danger
             } else {
                 pal.muted
@@ -1451,7 +1673,7 @@ fn draw_list(
         // reaches the semantics tree.
         let mut entry_label = format!(
             "{}, {}, {}, {}",
-            entry.preview(),
+            safe_preview(&entry),
             entry.kind.label(),
             relative_time(now, entry.created_unix),
             entry.source.label()
@@ -1459,7 +1681,7 @@ fn draw_list(
         if entry.pinned {
             entry_label.push_str(", pinned");
         }
-        if entry.sensitive {
+        if entry_is_sensitive(&entry) {
             entry_label.push_str(", sensitive, masked");
         }
         app.hits.push_semantic(
@@ -1476,7 +1698,7 @@ fn draw_list(
             HitMeta::button(format!(
                 "{} entry: {}",
                 if entry.pinned { "Unpin" } else { "Pin" },
-                entry.preview()
+                safe_preview(&entry)
             ))
             .role(ui::Role::ToggleButton)
             .checked(entry.pinned)
@@ -1485,7 +1707,7 @@ fn draw_list(
         app.hits.push_semantic(
             copy_r,
             format!("act-copy:{}", entry.id),
-            HitMeta::button(format!("Copy entry: {}", entry.preview())),
+            HitMeta::button(format!("Copy entry: {}", safe_preview(&entry))),
         );
         cy += row_h;
     }
@@ -1577,7 +1799,7 @@ fn draw_detail(
     if entry.pinned {
         chip_x += chrome::chip(text, p, "Pinned", chip_x, y + 16.0, pal) + 8.0;
     }
-    if entry.sensitive {
+    if entry_is_sensitive(&entry) {
         let label = "Sensitive";
         let cw = text.width(label, 11.5) + 18.0;
         p.rounded_rect(
@@ -1588,7 +1810,8 @@ fn draw_detail(
         text.draw(p, label, chip_x + 9.0, y + 31.5, 11.5, pal.danger);
     }
     // Body.
-    let revealed = !entry.sensitive || app.revealed == Some(entry.id);
+    let sensitive = entry_is_sensitive(&entry);
+    let revealed = !sensitive || app.revealed == Some(entry.id);
     let body = if revealed {
         entry.text.clone()
     } else {
@@ -1598,7 +1821,7 @@ fn draw_detail(
         )
     };
     // Preview card fills the pane above the facts card.
-    let facts_pre = entry.detail_facts();
+    let facts_pre = safe_detail_facts(&entry);
     let fact_h_pre = 54.0 + (facts_pre.len() + 3) as f32 * 24.0;
     let preview_bottom = y + h - 196.0 - fact_h_pre - 32.0;
     if preview_bottom > y + 110.0 {
@@ -1626,13 +1849,13 @@ fn draw_detail(
     }
     // Kind-specific facts card: fills the detail pane with
     // useful, honest metadata instead of empty paper.
-    let facts = entry.detail_facts();
+    let facts = safe_detail_facts(&entry);
     let fact_h = 54.0 + (facts.len() + 3) as f32 * 24.0;
     let fact_y = (y + h - 196.0 - fact_h - 18.0).max(cy + 14.0);
     let fact_card = Rect::new(x + 18.0, fact_y, w - 36.0, fact_h);
     p.rounded_rect(fact_card, 10.0, pal.card);
     p.border(fact_card, 10.0, 1.0, pal.border);
-    if entry.kind == EntryKind::Color && !entry.sensitive {
+    if entry.kind == EntryKind::Color && !sensitive {
         if let Some(c) = parse_color(&entry.text) {
             p.rounded_rect(
                 Rect::new(fact_card.x() + 14.0, fact_y + 10.0, 26.0, 26.0),
@@ -1819,7 +2042,7 @@ fn draw_detail(
             13.0,
             pal.ink,
         );
-        let can = !entry.sensitive;
+        let can = !entry_is_sensitive(&entry);
         chrome::button(
             text,
             p,
@@ -1857,7 +2080,7 @@ fn draw_detail(
             Btn::Normal,
         ),
         (
-            if entry.sensitive {
+            if entry_is_sensitive(&entry) {
                 if revealed {
                     "Hide"
                 } else {
@@ -1867,7 +2090,7 @@ fn draw_detail(
                 "Reveal"
             },
             format!("act-reveal-detail:{}", entry.id),
-            if entry.sensitive {
+            if entry_is_sensitive(&entry) {
                 Btn::Normal
             } else {
                 Btn::Disabled
@@ -1886,18 +2109,18 @@ fn draw_detail(
         // focus/AT lookup is unambiguous; disabled actions are
         // registered (announced) but skipped by traversal.
         let name = match i {
-            0 => format!("Copy selected entry: {}", entry.preview()),
+            0 => format!("Copy selected entry: {}", safe_preview(&entry)),
             1 => format!(
                 "{} selected entry: {}",
                 if entry.pinned { "Unpin" } else { "Pin" },
-                entry.preview()
+                safe_preview(&entry)
             ),
-            2 if entry.sensitive => format!(
+            2 if sensitive => format!(
                 "{} sensitive entry",
                 if revealed { "Hide" } else { "Reveal" }
             ),
             2 => "Reveal, only for sensitive entries".to_string(),
-            _ => format!("Delete selected entry: {}", entry.preview()),
+            _ => format!("Delete selected entry: {}", safe_preview(&entry)),
         };
         let mut meta = HitMeta::button(name).disabled(*style == Btn::Disabled);
         if i == 1 {
@@ -1906,7 +2129,7 @@ fn draw_detail(
                 .checked(entry.pinned)
                 .shortcut("Ctrl+P");
         }
-        if i == 2 && entry.sensitive {
+        if i == 2 && sensitive {
             meta = meta.role(ui::Role::ToggleButton).checked(revealed);
         }
         app.hits.push_semantic(r, id.clone(), meta);
@@ -1967,7 +2190,10 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
         p,
         &format!(
             "{} entries · {} pinned · {} sensitive · {} copies from here",
-            stats.total, stats.pinned, stats.sensitive, stats.total_copies
+            stats.total,
+            stats.pinned,
+            app.history.sensitive_count(),
+            stats.total_copies
         ),
         x,
         y,
@@ -2041,7 +2267,7 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
             p.border(row, 9.0, 1.0, pal.border);
             text.draw_bold(
                 p,
-                &text.fit(&entry.preview(), 13.0, inner - 120.0),
+                &text.fit(&safe_preview(&entry), 13.0, inner - 120.0),
                 x + 12.0,
                 y + 20.0,
                 13.0,
@@ -2073,7 +2299,7 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
                 format!("insights-entry:{}", entry.id),
                 HitMeta::button(format!(
                     "{}, {}, copied {} {}",
-                    entry.preview(),
+                    safe_preview(&entry),
                     entry.kind.label(),
                     entry.copy_count,
                     if entry.copy_count == 1 {
@@ -2847,6 +3073,138 @@ mod gui_wiring_tests {
                 issues.iter().all(|i| i.severity != ui::Severity::Error),
                 "insights={insights}: {issues:?}"
             );
+        }
+    }
+
+    #[test]
+    fn load_drop_summary_itemises_counts_and_cap() {
+        // Clean load: no summary at all.
+        assert_eq!(load_drop_summary(0, 0, 0, None, false), None);
+        assert_eq!(load_drop_summary(0, 0, 0, Some(0), false), None);
+        // Only non-zero categories, correctly pluralised.
+        assert_eq!(
+            load_drop_summary(1, 0, 2, None, true).unwrap(),
+            "1 unreadable line, 2 duplicate entries"
+        );
+        assert_eq!(
+            load_drop_summary(0, 1, 0, None, true).unwrap(),
+            "1 sensitive entry"
+        );
+        // PR #158 union shape: cap count itemised when present.
+        assert_eq!(
+            load_drop_summary(2, 1, 3, Some(4), true).unwrap(),
+            "2 unreadable lines, 1 sensitive entry, 3 duplicate entries, \
+             4 entries over the history cap"
+        );
+        assert_eq!(
+            load_drop_summary(0, 0, 0, Some(1), true).unwrap(),
+            "1 entry over the history cap"
+        );
+        // Pre-#158 defensive case: dropped_anything set by a
+        // category this build cannot itemise must not read as
+        // a clean zero.
+        let unknown = load_drop_summary(0, 0, 0, None, true).unwrap();
+        assert!(unknown.contains("cannot itemise"), "{unknown}");
+        assert!(unknown.contains("history cap"), "{unknown}");
+    }
+
+    #[test]
+    fn stale_sensitive_flag_never_leaks_status_a11y_or_transform() {
+        // An entry whose stored flag is wrong (false) but
+        // whose text looks like a secret: every GUI surface
+        // must re-detect rather than trust the flag.
+        let mut app = App::new(ThemeKind::Light, true, None);
+        let secret = "ghp_1234567890abcdefghijklmnopqrstuv";
+        assert!(looks_sensitive(secret));
+        let rogue = Entry {
+            id: 999_001,
+            text: secret.to_string(),
+            kind: EntryKind::Text,
+            pinned: false,
+            created_unix: app.now(),
+            source: Source::Manual,
+            sensitive: false,
+            copy_count: 0,
+        };
+        assert!(entry_is_sensitive(&rogue));
+        assert!(!safe_preview(&rogue).contains("ghp_"));
+        assert!(safe_detail_facts(&rogue)
+            .iter()
+            .all(|(_, v)| !v.contains("ghp_")));
+        app.history.entries.insert(0, rogue);
+        app.selected = Some(999_001);
+        // Transform preview and apply both refuse.
+        assert!(app.transform_preview().unwrap().is_err());
+        let before = app.history.entries.len();
+        app.activate("transform-apply");
+        assert_eq!(app.history.entries.len(), before);
+        assert!(app.status.contains("refused"), "{}", app.status);
+        assert!(!app.status.contains("ghp_"), "{}", app.status);
+        // Copy status names it sensitive, never its contents.
+        app.copy_entry(999_001);
+        assert!(app.status.contains("Sensitive"), "{}", app.status);
+        assert!(!app.status.contains("ghp_"), "{}", app.status);
+        // Drawn semantics tree: masked name, no secret text,
+        // and the sensitive count includes the rogue entry.
+        redraw(&mut app);
+        for (_rect, _id, meta) in app.hits.entries() {
+            assert!(!meta.label.contains("ghp_"), "{}", meta.label);
+        }
+        let clear = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "clear-sensitive")
+            .map(|(_, _, meta)| meta.label.clone())
+            .expect("clear-sensitive control");
+        // Demo secret + rogue = 2 present.
+        assert!(clear.contains("2 present"), "{clear}");
+    }
+
+    #[test]
+    fn transform_apply_status_reports_dedupe_and_sensitive_result() {
+        let mut app = App::new(ThemeKind::Light, true, None);
+        // Uppercase of the meeting note, applied twice: the
+        // second apply dedupes and must say so, not claim a
+        // new entry.
+        let meeting = app
+            .history
+            .entries
+            .iter()
+            .find(|e| e.text.starts_with("Meeting"))
+            .map(|e| e.id)
+            .expect("meeting entry");
+        app.selected = Some(meeting);
+        app.transform_index = 0; // UPPERCASE per default ordering check below
+        if Transform::ALL[app.transform_index].label() != "UPPERCASE" {
+            app.transform_index = Transform::ALL
+                .iter()
+                .position(|t| t.label() == "UPPERCASE")
+                .expect("uppercase transform");
+        }
+        app.activate("transform-apply");
+        assert!(
+            app.status.contains("applied as a new entry"),
+            "{}",
+            app.status
+        );
+        app.selected = Some(meeting);
+        let before = app.history.entries.len();
+        app.activate("transform-apply");
+        assert_eq!(app.history.entries.len(), before);
+        assert!(app.status.contains("already in history"), "{}", app.status);
+    }
+
+    #[test]
+    fn sensitive_typed_text_is_masked_in_a11y_labels() {
+        let mut app = drawn_app();
+        app.query = "ghp_1234567890abcdefghijklmnopqrstuv".into();
+        app.manual_text = "ghp_1234567890abcdefghijklmnopqrstuv".into();
+        redraw(&mut app);
+        for (_rect, id, meta) in app.hits.entries() {
+            assert!(!meta.label.contains("ghp_"), "{id}: {}", meta.label);
+            if id == "search-field" || id == "manual-field" {
+                assert!(meta.label.contains("masked"), "{id}: {}", meta.label);
+            }
         }
     }
 
