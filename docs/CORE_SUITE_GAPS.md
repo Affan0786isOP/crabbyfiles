@@ -905,7 +905,16 @@ nothing here claims real-Windows/Mac proof.
 
 ## Remaining, ranked
 
-1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
+1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
+   stages 1-2 parsing landed: header/LBRR/stereo weights/
+   frame type/gains/LSF stage-1+2 residuals/interpolation/
+   pitch/LTP/LCG seed on libopus NB/MB/WB/Hybrid fixtures;
+   LSF interpolation math landed as exact RFC §4.2.7.5.5
+   Q15 blending over decoded LSF vectors, synthetic-vector
+   tested — not yet wired to reconstructed LSFs in that
+   branch, and no codebook tables were invented/copied for
+   it; LSF reconstruction, excitation, LPC synthesis still
+   missing), AAC TNS/PNS/
    intensity-stereo application + playback wiring (ADTS
    index, config parsing, dequantizer, IMDCT/filterbank and
    Huffman spectral/scalefactor decoding landed rounds 4-5;
