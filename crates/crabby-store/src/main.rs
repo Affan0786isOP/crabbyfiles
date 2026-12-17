@@ -184,6 +184,11 @@ struct App {
     /// test-signed scenario so the dialog can be screenshot/QA'd.
     /// Execution is refused in this mode and nothing persists.
     rollback_demo: bool,
+    /// Explicit `--view plan` demo fixture: test-signed manifest
+    /// so the install-plan panel (incl. the disk-space preflight
+    /// against the real stage volume) can be screenshot/QA'd.
+    /// Execution is refused in this mode and nothing persists.
+    plan_demo: bool,
     /// Persisted real state (installed/history/channel/anti-
     /// rollback clock). Preview seed state is never written here.
     state: StoreState,
@@ -340,6 +345,7 @@ impl App {
             channel_dialog: false,
             rollback_consent: None,
             rollback_demo: false,
+            plan_demo: false,
             state,
             persisted,
             state_blocked,
@@ -417,6 +423,12 @@ impl App {
             | InstallState::Failed {
                 retryable: true, ..
             } if entry.installable() => {
+                if self.plan_demo {
+                    self.status =
+                        "Demo install-plan preview only: nothing was downloaded, installed, or persisted."
+                            .into();
+                    return;
+                }
                 let target = match &state {
                     InstallState::UpdateAvailable { available, .. } => available.clone(),
                     _ => entry.version.clone().unwrap(),
@@ -555,7 +567,16 @@ impl App {
                     None,
                     &mut progress,
                 )
-                .or_else(|_| {
+                .or_else(|e| {
+                    if matches!(
+                        e,
+                        RemoteError::InsufficientSpace { .. } | RemoteError::Cancelled
+                    ) {
+                        // A full download needs the same peak
+                        // space and the user already said stop:
+                        // retrying would only repeat the refusal.
+                        return Err(e);
+                    }
                     // Delta failed verification: one full-download
                     // fallback, still fully verified, never partial.
                     download_and_stage(
@@ -872,6 +893,54 @@ impl App {
         });
         self.status =
             "Demo rollback preview (test-signed manifest, in-memory only): execution is disabled in preview and persists nothing"
+                .into();
+    }
+
+    /// Explicit demo fixture (`--view plan`, for screenshot QA):
+    /// in-memory installed v0.1.3 plus a test-signed, verified
+    /// manifest listing v0.1.4, opened on the detail page so the
+    /// install plan — including the disk-space preflight probed
+    /// against the real stage volume — is visible. `plan_demo`
+    /// makes execution refuse and nothing here is persisted.
+    fn seed_plan_demo(&mut self) {
+        let v = |s: &str| Version::parse(s).unwrap();
+        self.persisted = false;
+        self.state_blocked = false;
+        self.plan_demo = true;
+        self.store
+            .set_installed("com.crabbyfiles.files", v("0.1.3"));
+        let _ = self.store.apply(
+            "com.crabbyfiles.files",
+            StoreEvent::UpdateFound {
+                available: v("0.1.4"),
+            },
+        );
+        // Real bytes, so the signed size/hash are honest for the
+        // demo artifact; it is never fetched (example.invalid).
+        let artifact = vec![0u8; 8 * 1024 * 1024];
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: v("0.1.4"),
+                size_bytes: artifact.len() as u64,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(&artifact)),
+                url: "https://example.invalid/crabbyfiles-0.1.4-demo.zip".into(),
+                release_notes: "Demo update entry from the test manifest".into(),
+                deltas: Vec::new(),
+            }],
+        };
+        let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        signed
+            .verify(&pubkey)
+            .expect("demo manifest verifies against the test key");
+        self.remote_manifest = Some(signed.manifest);
+        self.selected = "com.crabbyfiles.files".to_string();
+        self.view = View::Detail;
+        self.status =
+            "Demo install-plan preview (test-signed manifest, in-memory only): execution is disabled in preview and persists nothing"
                 .into();
     }
 
@@ -2138,16 +2207,26 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         .remote_manifest
         .as_ref()
         .and_then(|m| m.entry(&entry.id));
-    let plan = build_install_plan(entry, &state, manifest_entry, manifest_entry.is_some());
+    let plan = build_install_plan_with_space(
+        entry,
+        &state,
+        manifest_entry,
+        manifest_entry.is_some(),
+        // Real free space of the volume staging/install will use.
+        available_space_bytes(&app.home.join("stage")),
+    );
     let plan_w = cw - 280.0;
     let mut step_lines: Vec<Vec<String>> = Vec::new();
-    let mut plan_h = 68.0f32;
+    // Compact rows: a five-step update plan (incl. disk-space
+    // preflight) must fit under About/What's-new at 760px tall;
+    // the previous spacing silently dropped the whole panel.
+    let mut plan_h = 52.0f32;
     for st in &plan.steps {
         let lines = text.wrap(&st.detail, 12.0, plan_w - 44.0, 2);
-        plan_h += 20.0 + lines.len() as f32 * 15.0 + 6.0;
+        plan_h += 18.0 + lines.len() as f32 * 14.0 + 4.0;
         step_lines.push(lines);
     }
-    let plan_rect = Rect::new(cx, y + 16.0, plan_w, plan_h);
+    let plan_rect = Rect::new(cx, y + 12.0, plan_w, plan_h);
     if plan_rect.origin.y + plan_rect.size.height < h - status_h() - 8.0 {
         p.rounded_rect(plan_rect, 12.0, theme.dialog_card());
         p.border(plan_rect, 12.0, 1.0, theme.border);
@@ -2173,7 +2252,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
             p,
             "INSTALL PLAN",
             cx + 16.0,
-            plan_rect.origin.y + 24.0,
+            plan_rect.origin.y + 20.0,
             10.5,
             theme.text_faint,
         );
@@ -2181,13 +2260,13 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
             p,
             &plan.headline,
             cx + 16.0,
-            plan_rect.origin.y + 44.0,
+            plan_rect.origin.y + 38.0,
             14.5,
             theme.text,
         );
-        let mut py = plan_rect.origin.y + 52.0;
+        let mut py = plan_rect.origin.y + 44.0;
         for (st, lines) in plan.steps.iter().zip(step_lines.iter()) {
-            py += 20.0;
+            py += 18.0;
             let dot = match st.status {
                 PlanStepStatus::Done => Color::rgb(0x16, 0xa3, 0x4a),
                 PlanStepStatus::Ready | PlanStepStatus::InProgress => theme.accent,
@@ -2199,10 +2278,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
             text.draw(p, &st.title, cx + 34.0, py, 13.0, theme.text);
             text.draw_right(p, st.status.label(), cx + plan_w - 16.0, py, 11.5, dot);
             for line in lines {
-                py += 15.0;
+                py += 14.0;
                 text.draw(p, line, cx + 34.0, py, 12.0, theme.text_muted);
             }
-            py += 6.0;
+            py += 4.0;
         }
     }
     // facts panel
@@ -2329,7 +2408,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --check-remote <https-url> --pubkey <64 hex> [--installed <app-id>=<version> ...]
@@ -2927,6 +3006,7 @@ fn main() {
                     Some("detail") => View::Detail,
                     Some("channel") => View::Updates,
                     Some("rollback") => View::Updates,
+                    Some("plan") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -3022,6 +3102,11 @@ fn main() {
     app.view = start_view;
     if args.iter().any(|a| a == "channel") {
         app.channel_dialog = true;
+    }
+    if args.iter().any(|a| a == "plan") {
+        // Labeled demo fixture only; execution refuses and
+        // nothing persists (see `seed_plan_demo`).
+        app.seed_plan_demo();
     }
     if args.iter().any(|a| a == "rollback") {
         // Labeled demo fixture only; execution refuses and
@@ -3331,6 +3416,41 @@ mod gui_wiring_tests {
         // Both boxes are checked in the demo, yet execution is a
         // labeled refusal and writes nothing.
         app.execute_rollback();
+        assert!(app.status.contains("preview only"), "{}", app.status);
+        assert!(app.real_downloading.is_empty());
+        assert!(!state_path(&dir).exists());
+        assert!(!dir.join("install").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_demo_shows_preflight_but_never_executes_or_persists() {
+        let dir = rollback_test_dir("plan-demo");
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.seed_plan_demo();
+        assert!(app.view == View::Detail);
+        let entry = app.catalog.get("com.crabbyfiles.files").unwrap().clone();
+        let state = app.store.state("com.crabbyfiles.files");
+        let manifest_entry = app
+            .remote_manifest
+            .as_ref()
+            .and_then(|m| m.entry("com.crabbyfiles.files"));
+        let plan = build_install_plan_with_space(
+            &entry,
+            &state,
+            manifest_entry,
+            manifest_entry.is_some(),
+            available_space_bytes(&app.home.join("stage")),
+        );
+        assert!(plan.headline.contains("Update"), "{}", plan.headline);
+        // 8 MiB artifact: peak is two copies + margin, and the
+        // verdict is whatever the real volume probe says (never
+        // invented): Enough on the VM, Unknown where unprobeable.
+        let space = plan.space.expect("verified size is checked");
+        assert_eq!(space.needed(), 2 * 8 * 1024 * 1024 + SPACE_MARGIN_BYTES);
+        assert!(plan.steps.iter().any(|s| s.title == "Check disk space"));
+        // Pressing Update in the demo is a labeled refusal.
+        app.primary_action("com.crabbyfiles.files");
         assert!(app.status.contains("preview only"), "{}", app.status);
         assert!(app.real_downloading.is_empty());
         assert!(!state_path(&dir).exists());

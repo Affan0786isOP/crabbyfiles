@@ -7,6 +7,26 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Store disk-space preflight, 2026-12-17)
+- **Store**: verified installs now check disk space before
+  downloading anything. New `preflight` module models peak
+  need (staged + installed copies coexist, +1 MiB margin;
+  a delta shrinks the transfer, not the peak) and probes real
+  free space (`statvfs` f_bavail on Linux,
+  `GetDiskFreeSpaceExW` on Windows; macOS honestly
+  "unchecked", never "enough"). A known shortfall refuses
+  pre-download, at staging, and at the install copy with
+  exact needed/free/shortfall numbers
+  (`RemoteError::InsufficientSpace`); the install plan gains
+  a "Check disk space" step fed by the real stage-volume
+  probe, and `--view plan` is a labeled test-signed demo of
+  that panel (execution refused, nothing persists), with
+  Light/Dark/Glass `apps/store/store-disk-preflight-*.png`.
+  Plan panel rows compacted so a five-step update plan fits
+  at 760px instead of silently vanishing; headline arrow
+  glyph fixed. No new dependencies, no telemetry; no
+  production store server/signing key exists yet, unchanged.
+
 ### Added (Clipboard screenshot states, 2026-12-17)
 - **Clipboard**: three new QA render states
   (`CRABBY_CLIPBOARD_RENDER_STATE=pinned|watch|revealed`)

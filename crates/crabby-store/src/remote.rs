@@ -46,6 +46,7 @@ use std::path::{Component, Path, PathBuf};
 use crabby_core::net::{HttpClient, Url};
 
 use crate::channels::Channel;
+use crate::preflight::{check_space_for, SpaceRequirement, SpaceVerdict};
 use crate::{
     assess_manifest_freshness, check_updates, delta, generated_at_epoch, hex_decode, hex_encode,
     DeltaEntry, DownloadProgress, Manifest, ManifestEntry, ManifestError, ManifestFreshness,
@@ -87,6 +88,12 @@ pub enum RemoteError {
     },
     /// The caller's progress callback asked to stop.
     Cancelled,
+    /// Known disk-space shortfall at peak (staged + installed
+    /// copies), refused before downloading/writing anything.
+    InsufficientSpace {
+        needed: u64,
+        available: u64,
+    },
     Io(String),
 }
 
@@ -106,6 +113,13 @@ impl fmt::Display for RemoteError {
                 "artifact hash mismatch (expected {expected}, got {actual}); refusing"
             ),
             RemoteError::Cancelled => write!(f, "download cancelled"),
+            RemoteError::InsufficientSpace { needed, available } => write!(
+                f,
+                "not enough disk space: need {} at peak (staged + installed copies), only {} free; free at least {} and retry",
+                crate::format_bytes(*needed),
+                crate::format_bytes(*available),
+                crate::format_bytes(needed.saturating_sub(*available))
+            ),
             RemoteError::Io(m) => write!(f, "remote store I/O error: {m}"),
         }
     }
@@ -478,8 +492,29 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Refuse on a *known* space shortfall for `needed` peak bytes on
+/// the volume holding `root`. Unknown (unprobeable platform)
+/// proceeds: the write itself will surface an honest I/O error,
+/// and blocking every install there would be worse. See
+/// [`crate::preflight`].
+fn ensure_space(root: &Path, needed: u64) -> Result<()> {
+    match check_space_for(root, needed) {
+        SpaceVerdict::Insufficient {
+            needed, available, ..
+        } => Err(RemoteError::InsufficientSpace { needed, available }),
+        SpaceVerdict::Enough { .. } | SpaceVerdict::Unknown { .. } => Ok(()),
+    }
+}
+
+/// Bytes an atomic rewrite transiently needs beyond the new copy:
+/// the file being replaced still exists until the rename.
+fn existing_len(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
 /// Verify already-downloaded bytes against the signed entry and
-/// stage them. On any mismatch nothing is written.
+/// stage them. On any mismatch nothing is written. A known
+/// disk-space shortfall for the staged copy also writes nothing.
 pub fn stage_artifact_bytes(
     entry: &ManifestEntry,
     bytes: &[u8],
@@ -492,6 +527,12 @@ pub fn stage_artifact_bytes(
     verify_bytes(entry, bytes)?;
     let dir = stage_dir_for(stage_root, &entry.app_id, &entry.version)?;
     let staged_path = dir.join("artifact.bin");
+    ensure_space(
+        stage_root,
+        SpaceRequirement::for_entry(entry, None)
+            .single_copy_bytes()
+            .saturating_add(existing_len(&staged_path)),
+    )?;
     write_atomic(&staged_path, bytes)?;
     write_atomic(
         &dir.join("staged.txt"),
@@ -582,6 +623,15 @@ pub fn install_staged(
         install_root.join(app_id).join(&version.raw)
     };
     let dest = dest_dir.join("artifact.bin");
+    // The staged copy still exists while the installed copy is
+    // written, so the install volume needs one more full copy
+    // (plus any copy being replaced, until the rename).
+    ensure_space(
+        install_root,
+        SpaceRequirement::for_entry(entry, None)
+            .single_copy_bytes()
+            .saturating_add(existing_len(&dest)),
+    )?;
     let bytes = fs::read(&staged.staged_path)?;
     // Re-verify the exact bytes being installed (TOCTOU guard).
     verify_file(&staged.staged_path, &staged.sha256_hex, staged.size_bytes)?;
@@ -624,6 +674,14 @@ pub fn download_and_stage(
     base_dir: Option<&Path>,
     progress: &mut dyn FnMut(DownloadProgress) -> bool,
 ) -> Result<StagedInstall> {
+    // Preflight before any transfer: peak is staged + installed
+    // copies on the stage volume (shipped layout keeps both
+    // under one home). Refusing here costs no bandwidth and
+    // leaves nothing partial behind.
+    ensure_space(
+        stage_root,
+        SpaceRequirement::for_entry(entry, None).peak_bytes,
+    )?;
     let mut prog = DownloadProgress::new(entry.size_bytes);
     if !progress(prog) {
         return Err(RemoteError::Cancelled);
@@ -756,6 +814,10 @@ pub fn download_delta_and_stage(
             actual: base_sha,
         });
     }
+    ensure_space(
+        stage_root,
+        SpaceRequirement::for_entry(entry, Some(delta_entry)).peak_bytes,
+    )?;
     let pseudo_entry = ManifestEntry {
         app_id: entry.app_id.clone(),
         version: entry.version.clone(),
@@ -1070,6 +1132,75 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Linux: `/dev` is a small tmpfs in the VM/CI, so a verified
+    /// entry whose peak exceeds its real free space must be
+    /// refused before any transfer or write. Sized from the live
+    /// probe so the test does not assume a particular `/dev`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn insufficient_space_refuses_before_download_and_staging() {
+        let stage_root = Path::new("/dev/crabby-store-preflight-stage");
+        let Some(available) = crate::available_space_bytes(stage_root) else {
+            return; // probe unavailable: nothing honest to assert
+        };
+        if available >= 2 * MAX_ARTIFACT_BYTES {
+            return; // volume too large to exceed with a legal entry
+        }
+        // Peak (2 copies + margin) exceeds free space, while the
+        // artifact itself stays under the size cap.
+        let size = (available / 2 + 1).min(MAX_ARTIFACT_BYTES);
+        let entry = ManifestEntry {
+            size_bytes: size,
+            ..entry_for("artifacts/files.zip".into(), b"x")
+        };
+        assert!(
+            SpaceRequirement::for_entry(&entry, None).peak_bytes > available,
+            "peak must exceed probed free space for this test"
+        );
+
+        // Download path: refused before progress, file read, or
+        // any stage directory creation.
+        let client = HttpClient::default();
+        let mut progress_calls = 0;
+        let err = download_and_stage(
+            &client,
+            &entry,
+            stage_root,
+            Some(Path::new("/nonexistent-base")),
+            &mut |_| {
+                progress_calls += 1;
+                true
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RemoteError::InsufficientSpace { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("not enough disk space"), "{err}");
+        assert_eq!(progress_calls, 0);
+        assert!(!stage_root.exists());
+
+        // Staging already-downloaded bytes: a single copy that
+        // alone exceeds free space is refused, nothing written.
+        // (The download check above is stricter: peak, two
+        // copies.) Only when allocating matching bytes is cheap.
+        if available <= 64 * 1024 * 1024 {
+            let bytes = vec![0u8; available as usize];
+            let big = ManifestEntry {
+                size_bytes: available,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(&bytes)),
+                ..entry.clone()
+            };
+            let err = stage_artifact_bytes(&big, &bytes, stage_root, "test").unwrap_err();
+            assert!(
+                matches!(err, RemoteError::InsufficientSpace { .. }),
+                "{err}"
+            );
+            assert!(!stage_root.exists());
+        }
     }
 
     #[test]
