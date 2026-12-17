@@ -182,7 +182,8 @@ struct App {
     offset_source: OffsetSource,
     hour12: bool,
     /// UI locale (chrome strings + long date). Chosen by
-    /// --lang / CRABBY_CLOCK_LANG / persisted pref / LANG.
+    /// --locale / CRABBY_CLOCK_LOCALE / CRABBY_LOCALE /
+    /// persisted pref / LC_ALL / LANG.
     locale: Locale,
     /// Locale from the persisted prefs, if one was chosen;
     /// feeds Locale::resolve at startup.
@@ -3651,12 +3652,14 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
-            "--lang" => {
-                let v = value(&mut it, "--lang")?;
-                a.lang = Some(
-                    Locale::parse(&v)
-                        .ok_or_else(|| format!("unknown language {v:?} (en|es|de|fr|pt)"))?,
-                );
+            "--locale" | "--lang" => {
+                // --locale is the suite spelling (Leap-1);
+                // --lang stays as a legacy alias. Both are
+                // strict: unsupported/malformed exits 2.
+                let v = value(&mut it, "--locale")?;
+                a.lang = Some(Locale::parse_strict(&v).ok_or_else(|| {
+                    format!("unknown locale {v:?} (en|es|de|fr|pt, regional tags ok)")
+                })?);
             }
             "--tab" => {
                 let v = value(&mut it, "--tab")?;
@@ -3708,13 +3711,16 @@ Crabby Clock — world clock, stopwatch, timers, alarms and focus
 Usage: crabby-clock [--theme light|dark|glass] [--demo]
                     [--store PATH] [--offset-min N] [--now UNIX]
                     [--tab clock|stopwatch|timer|alarms|focus]
-                    [--lang en|es|de|fr|pt] [--render out.png]
+                    [--locale en|es|de|fr|pt] [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CLOCK_THEME works too)
   --demo           Frozen demo clock with seeded data (labelled)
-  --lang <code>    UI language en|es|de|fr|pt (default: env
-                   CRABBY_CLOCK_LANG, persisted pref, LANG, en)
+  --locale <tag>   UI language en|es|de|fr|pt, regional tags
+                   ok; unsupported exits 2 (alias --lang;
+                   default: CRABBY_CLOCK_LOCALE,
+                   CRABBY_CLOCK_LANG, CRABBY_LOCALE, persisted
+                   pref, LC_ALL, LANG, en)
   --store <path>   Persist alarms (incl. snooze), timers, focus,
                    stopwatch, pinned cities and preferences
                    (env CRABBY_CLOCK_STORE works too)
@@ -3732,7 +3738,7 @@ the top of the world list; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
 city-no-matches|ringing|alarm-snoozed|focus-break|a11y-focus|
-world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed|store-recovered|spanish|world-page2|timer-custom|clock-no-seconds
+world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed|store-recovered|spanish|locale-fr|world-page2|timer-custom|clock-no-seconds
 renders those states for screenshots.
 Keyboard: Tab/Shift+Tab move focus, arrows move within the
 tab strip and between controls, Enter/Space activates.
@@ -3929,6 +3935,11 @@ fn apply_render_state(app: &mut App, state: &str) {
             app.hour12 = false;
             app.tab = 0;
         }
+        "locale-fr" => {
+            app.locale = Locale::Fr;
+            app.hour12 = false;
+            app.tab = 0;
+        }
         "world-page2" => {
             app.tab = 0;
             app.city_page = 1;
@@ -3993,14 +4004,19 @@ fn main() {
             .or_else(|| std::env::var_os("CRABBY_CLOCK_STORE").map(PathBuf::from))
     };
     let mut app = App::new(kind, demo, offset_min, offset_source, store, args.now);
-    // Locale priority: --lang, CRABBY_CLOCK_LANG, persisted
-    // preference, LC_ALL/LANG, English. The hour format is
-    // decoupled: it defaults from the resolved locale only
-    // when no prefs record persisted a choice, so --lang
-    // never clobbers a saved 12/24-hour preference.
+    // Locale priority: --locale, CRABBY_CLOCK_LOCALE,
+    // CRABBY_CLOCK_LANG, CRABBY_LOCALE, persisted preference,
+    // LC_ALL/LANG, English. The hour format is decoupled: it
+    // defaults from the resolved locale only when no prefs
+    // record persisted a choice, so --locale never clobbers
+    // a saved 12/24-hour preference.
     app.locale = Locale::resolve(
         args.lang,
-        std::env::var("CRABBY_CLOCK_LANG").ok().as_deref(),
+        &[
+            std::env::var("CRABBY_CLOCK_LOCALE").ok(),
+            std::env::var("CRABBY_CLOCK_LANG").ok(),
+            std::env::var("CRABBY_LOCALE").ok(),
+        ],
         app.locale_persisted,
         &[std::env::var("LC_ALL").ok(), std::env::var("LANG").ok()],
     );
