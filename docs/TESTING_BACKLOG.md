@@ -99,13 +99,25 @@ app, the testing still owed before the app can be called done.
 ### Backup (chief)
 
 - [ ] Standard end gate for the completed app
+- [ ] Whole-app run (release/backup-wholeapp): editor backend
+      CRUD + delete token, i18n catalog completeness/fallback/
+      plurals, progress/cancel (no snapshot, no partial,
+      history failure), agent can_manage_jobs gates, CLI
+      list/enable/disable/delete-plan/delete/verify, GUI
+      editor create/edit/toggle/delete + async backup —
+      temp-dir tests only, destructive paths confirmation-gated
+- [ ] Editor/progress screenshots Light/Dark/Glass
+      (editor-new/editor-edit/editor-error/backup-progress +
+      recaptured main trio), visually inspected, gallery
+      index refs == disk
 - [ ] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
       clean tree and diff
 - [ ] Signed manifests / daemon / cloud destination if
       implemented; interrupted-backup resume
 - [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
-      points, extended attributes)
+      points, extended attributes); real screen reader pass
+      for editor text fields; RTL layout mirroring
 
 ### Office (chief)
 
