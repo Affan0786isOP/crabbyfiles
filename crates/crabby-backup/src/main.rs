@@ -11,8 +11,14 @@
 //! of sample files under the system temp folder only.
 //!
 //!   crabby-backup [--theme light|dark|glass]
-//!   crabby-backup --render out.png   (headless screenshot)
+//!   crabby-backup --render out.png   (headless screenshot;
+//!     CRABBY_BACKUP_RENDER_JOB=<index> selects that job first,
+//!     for paging screenshot QA)
 //!   crabby-backup --once             (demo job table, then exit)
+//!
+//! The job list shows three jobs at a time and pages/scrolls past
+//! them: Previous/Next buttons, mouse wheel over the list,
+//! Up/Down, PageUp/PageDown and Home/End.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -199,10 +205,14 @@ fn real_view(job: BackupJob) -> JobView {
         assess_job(&job, last_success, now_unix(), 3600).label()
     };
     let diff = match (snapshots.len(), last) {
-        (n, Some(snap)) if n >= 2 => {
-            diff_against(Some(&snapshots[n - 2].manifest), &snap.manifest.files)
+        (n, Some(snap)) if n >= 2 => diff_against_with_empty_dirs(
+            Some(&snapshots[n - 2].manifest),
+            &snap.manifest.files,
+            &snap.manifest.empty_dirs,
+        ),
+        (_, Some(snap)) => {
+            diff_against_with_empty_dirs(None, &snap.manifest.files, &snap.manifest.empty_dirs)
         }
-        (_, Some(snap)) => diff_against(None, &snap.manifest.files),
         _ => Diff::default(),
     };
     JobView {
@@ -227,6 +237,8 @@ struct App {
     real: bool,
     jobs_path: Option<PathBuf>,
     selected: usize,
+    /// First visible job index; the list shows JOBS_PER_PAGE rows.
+    job_scroll: usize,
     hover: Point,
     status: String,
     dialog: bool,
@@ -277,6 +289,7 @@ impl App {
             real,
             jobs_path,
             selected: 0,
+            job_scroll: 0,
             hover: Point::new(-100.0, -100.0),
             status,
             dialog: false,
@@ -291,6 +304,70 @@ impl App {
         self.jobs[self.selected.min(self.jobs.len() - 1)]
             .job
             .clone()
+    }
+
+    /// Largest legal first-visible index (last page stays full
+    /// when there are more jobs than fit).
+    fn max_job_scroll(&self) -> usize {
+        self.jobs.len().saturating_sub(JOBS_PER_PAGE)
+    }
+
+    fn clamp_job_scroll(&mut self) {
+        self.job_scroll = self.job_scroll.min(self.max_job_scroll());
+        if !self.jobs.is_empty() {
+            self.selected = self.selected.min(self.jobs.len() - 1);
+        }
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        self.clamp_job_scroll();
+        if self.selected < self.job_scroll {
+            self.job_scroll = self.selected;
+        } else if self.selected >= self.job_scroll + JOBS_PER_PAGE {
+            self.job_scroll = self.selected + 1 - JOBS_PER_PAGE;
+        }
+        self.clamp_job_scroll();
+    }
+
+    fn select_job(&mut self, index: usize) {
+        if self.jobs.is_empty() {
+            return;
+        }
+        self.selected = index.min(self.jobs.len() - 1);
+        self.ensure_selected_visible();
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.jobs.is_empty() {
+            return;
+        }
+        let next = (self.selected as isize + delta).clamp(0, self.jobs.len() as isize - 1) as usize;
+        self.select_job(next);
+    }
+
+    /// PageUp/PageDown and the Previous/Next buttons: move the
+    /// selection a page and align the viewport to that page, so
+    /// the visible range is always a whole page where possible.
+    fn page_selection(&mut self, pages: isize) {
+        if self.jobs.is_empty() {
+            return;
+        }
+        let next = (self.selected as isize + pages * JOBS_PER_PAGE as isize)
+            .clamp(0, self.jobs.len() as isize - 1) as usize;
+        self.selected = next;
+        self.job_scroll = (next / JOBS_PER_PAGE) * JOBS_PER_PAGE;
+        self.clamp_job_scroll();
+        self.ensure_selected_visible();
+    }
+
+    /// Mouse wheel over the job list: scroll the viewport one job
+    /// per notch without changing the selection.
+    fn scroll_jobs(&mut self, delta_y: f32) {
+        if delta_y > 0.0 {
+            self.job_scroll = (self.job_scroll + 1).min(self.max_job_scroll());
+        } else if delta_y < 0.0 {
+            self.job_scroll = self.job_scroll.saturating_sub(1);
+        }
     }
 
     fn refresh_real(&mut self) {
@@ -309,6 +386,7 @@ impl App {
                     .iter()
                     .position(|j| j.job.id == selected_id)
                     .unwrap_or(0);
+                self.ensure_selected_visible();
             }
         }
     }
@@ -343,11 +421,12 @@ impl App {
         match run_backup(&job, now_unix()) {
             Ok(report) => {
                 self.status = format!(
-                    "Snapshot {} for {}: {} copied, {} hard-linked ({})",
+                    "Snapshot {} for {}: {} copied, {} hard-linked, {} empty dirs ({})",
                     report.snapshot_id,
                     job.name,
                     report.copied_files,
                     report.hardlinked_files,
+                    report.empty_dirs,
                     report.diff.summary()
                 );
                 self.refresh_real();
@@ -372,6 +451,9 @@ impl App {
         let src = root.join("documents");
         let setup = (|| -> std::io::Result<()> {
             std::fs::create_dir_all(src.join("reports"))?;
+            // A nested empty directory, so the demo backup records
+            // and restores empty-dir structure for real.
+            std::fs::create_dir_all(src.join("empty/nested"))?;
             if !src.join("notes.txt").exists() {
                 std::fs::write(src.join("notes.txt"), "Crabby Backup demo notes\n")?;
                 std::fs::write(src.join("reports/q1.txt"), "quarter one\n")?;
@@ -391,10 +473,11 @@ impl App {
         match run_backup(&job, now) {
             Ok(report) => {
                 self.status = format!(
-                    "Real demo snapshot {}: {} copied, {} hard-linked ({})",
+                    "Real demo snapshot {}: {} copied, {} hard-linked, {} empty dirs ({})",
                     report.snapshot_id,
                     report.copied_files,
                     report.hardlinked_files,
+                    report.empty_dirs,
                     report.diff.summary()
                 );
                 self.demo_summary = Some(format!(
@@ -565,12 +648,13 @@ impl App {
         match plan_restore(&dir, &target, self.policy).and_then(|p| execute_restore(&p)) {
             Ok(r) => {
                 self.status = format!(
-                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped",
+                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped, {} empty dirs created",
                     target.display(),
                     r.copied,
                     r.overwritten,
                     r.renamed,
-                    r.skipped
+                    r.skipped,
+                    r.empty_dirs_created
                 );
                 self.dialog = false;
             }
@@ -580,11 +664,16 @@ impl App {
 }
 
 // ---------- layout ----------
+/// Job rows visible at once; the rest are a page/scroll away.
+const JOBS_PER_PAGE: usize = 3;
+
 struct Layout {
     theme_btns: [Rect; 3],
     run_btn: Rect,
     job_rows: Vec<Rect>,
     jobs_panel: Rect,
+    prev_jobs_btn: Rect,
+    next_jobs_btn: Rect,
     detail: Rect,
     history: Rect,
     verify_btn: Rect,
@@ -592,12 +681,13 @@ struct Layout {
     backup_btn: Rect,
     health_btn: Rect,
 }
-fn layout(w: f32, _h: f32, job_count: usize) -> Layout {
+fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
     let margin = 24.0;
     let theme_x = w - margin - 188.0 - 12.0 - 192.0;
     let jobs_panel = Rect::new(margin, 92.0, 300.0, 452.0);
-    let job_rows = (0..job_count.min(3))
-        .map(|i| Rect::new(margin + 12.0, 138.0 + i as f32 * 122.0, 276.0, 112.0))
+    let visible = job_count.saturating_sub(job_scroll).min(JOBS_PER_PAGE);
+    let job_rows = (0..visible)
+        .map(|i| Rect::new(margin + 12.0, 138.0 + i as f32 * 112.0, 276.0, 104.0))
         .collect();
     let detail = Rect::new(340.0, 92.0, w - 340.0 - margin, 300.0);
     Layout {
@@ -609,6 +699,8 @@ fn layout(w: f32, _h: f32, job_count: usize) -> Layout {
         run_btn: Rect::new(w - margin - 188.0, 20.0, 188.0, 36.0),
         job_rows,
         jobs_panel,
+        prev_jobs_btn: Rect::new(margin + 12.0, 476.0, 88.0, 30.0),
+        next_jobs_btn: Rect::new(margin + 200.0, 476.0, 88.0, 30.0),
         detail,
         history: Rect::new(340.0, 452.0, w - 340.0 - margin, 244.0),
         backup_btn: Rect::new(340.0, 404.0, 200.0, 36.0),
@@ -677,6 +769,22 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, primary
     );
 }
 
+fn button_enabled(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, enabled: bool) {
+    if enabled {
+        button(app, text, p, r, label, false);
+    } else {
+        p.rounded_rect(r, 8.0, app.pal.chip.with_alpha(120));
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 5.0,
+            13.5,
+            app.pal.faint,
+        );
+    }
+}
+
 fn pill(
     app: &App,
     text: &Text,
@@ -697,7 +805,7 @@ fn pill(
 
 fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let pal = &app.pal;
-    let l = layout(w, h, app.jobs.len());
+    let l = layout(w, h, app.jobs.len(), app.job_scroll);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
@@ -808,8 +916,15 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         12.0,
         pal.faint,
     );
-    for (i, demo) in app.jobs.iter().take(3).enumerate() {
-        let r = l.job_rows[i];
+    for (slot, (i, demo)) in app
+        .jobs
+        .iter()
+        .enumerate()
+        .skip(app.job_scroll)
+        .take(JOBS_PER_PAGE)
+        .enumerate()
+    {
+        let r = l.job_rows[slot];
         suite::list_row(
             p,
             r,
@@ -862,6 +977,48 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             pal.muted,
         );
     }
+    // Paging row: Previous / range / Next, plus a thin scrollbar
+    // on the panel edge when jobs overflow the three visible rows.
+    let total = app.jobs.len();
+    let first = if total == 0 { 0 } else { app.job_scroll + 1 };
+    let last = (app.job_scroll + JOBS_PER_PAGE).min(total);
+    button_enabled(
+        app,
+        text,
+        p,
+        l.prev_jobs_btn,
+        "Previous",
+        app.job_scroll > 0,
+    );
+    button_enabled(
+        app,
+        text,
+        p,
+        l.next_jobs_btn,
+        "Next",
+        app.job_scroll < app.max_job_scroll(),
+    );
+    text.draw_center(
+        p,
+        &format!("{first}-{last} of {total}"),
+        l.jobs_panel.center().x,
+        l.prev_jobs_btn.center().y + 5.0,
+        12.5,
+        pal.muted,
+    );
+    if total > JOBS_PER_PAGE {
+        let track = Rect::new(l.jobs_panel.right() - 8.0, 138.0, 4.0, 328.0);
+        p.rounded_rect(track, 2.0, pal.chip);
+        let thumb_h = (track.height() * JOBS_PER_PAGE as f32 / total as f32).max(28.0);
+        let travel = track.height() - thumb_h;
+        let thumb_y =
+            track.y() + travel * app.job_scroll as f32 / app.max_job_scroll().max(1) as f32;
+        p.rounded_rect(
+            Rect::new(track.x(), thumb_y, track.width(), thumb_h),
+            2.0,
+            pal.muted,
+        );
+    }
     let jobs_hint = match (&app.jobs_path, app.real) {
         (Some(path), true) => format!("Jobs file: {}", path.display()),
         (Some(_), false) => "Add a real job: crabby-backup --add-job <name> ...".to_string(),
@@ -871,7 +1028,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         &text.fit(&jobs_hint, 12.5, l.jobs_panel.width() - 32.0),
         40.0,
-        l.jobs_panel.bottom() - 18.0,
+        l.jobs_panel.bottom() - 14.0,
         12.5,
         pal.faint,
     );
@@ -1307,7 +1464,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
-    let l = layout(w, h, app.jobs.len());
+    let l = layout(w, h, app.jobs.len(), app.job_scroll);
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
         .iter()
         .enumerate()
@@ -1334,9 +1491,17 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.status = "Health: chain, compare and retention plan. Esc closes.".into();
         return;
     }
-    for (i, row) in l.job_rows.iter().enumerate() {
+    if l.prev_jobs_btn.contains(pt) {
+        app.page_selection(-1);
+        return;
+    }
+    if l.next_jobs_btn.contains(pt) {
+        app.page_selection(1);
+        return;
+    }
+    for (slot, row) in l.job_rows.iter().enumerate() {
         if row.contains(pt) {
-            app.selected = i;
+            app.select_job(app.job_scroll + slot);
             return;
         }
     }
@@ -1524,6 +1689,18 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_BACKUP_RENDER").ok())
     {
+        // Screenshot QA: select (and page to) a job past the first
+        // three, e.g. CRABBY_BACKUP_RENDER_JOB=4 with 7 jobs.
+        if let Some(index) = std::env::var("CRABBY_BACKUP_RENDER_JOB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if !app.jobs.is_empty() {
+                app.selected = index.min(app.jobs.len() - 1);
+                app.job_scroll = (app.selected / JOBS_PER_PAGE) * JOBS_PER_PAGE;
+                app.clamp_job_scroll();
+            }
+        }
         if app.real {
             // Real-jobs screenshot: main view over the persisted
             // jobs/snapshots/history exactly as loaded.
@@ -1581,6 +1758,17 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            Some(Event::Wheel { x, y, delta_y, .. }) => {
+                let l = layout(w as f32, h as f32, app.jobs.len(), app.job_scroll);
+                if !app.dialog
+                    && !app.health_dialog
+                    && l.jobs_panel.contains(Point::new(x as f32, y as f32))
+                {
+                    app.scroll_jobs(delta_y);
+                } else {
+                    dirty = false;
+                }
+            }
             Some(Event::Key {
                 key, pressed: true, ..
             }) => match key {
@@ -1596,11 +1784,13 @@ fn main() {
                 Key::Char(c) if c.eq_ignore_ascii_case(&'h') => {
                     app.health_dialog = !app.health_dialog;
                 }
-                Key::Down => {
-                    app.selected = (app.selected + 1).min(app.jobs.len().min(3) - 1);
-                }
-                Key::Up => {
-                    app.selected = app.selected.saturating_sub(1);
+                Key::Down if !app.dialog && !app.health_dialog => app.move_selection(1),
+                Key::Up if !app.dialog && !app.health_dialog => app.move_selection(-1),
+                Key::PageDown if !app.dialog && !app.health_dialog => app.page_selection(1),
+                Key::PageUp if !app.dialog && !app.health_dialog => app.page_selection(-1),
+                Key::Home if !app.dialog && !app.health_dialog => app.select_job(0),
+                Key::End if !app.dialog && !app.health_dialog => {
+                    app.select_job(app.jobs.len().saturating_sub(1))
                 }
                 _ => dirty = false,
             },
@@ -1659,5 +1849,136 @@ mod gui_wiring_tests {
         app.execute_restore_action();
         assert!(dir.join("backups/docs-restore/0-docs/a.txt").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn app_with_jobs(count: usize) -> App {
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        while app.jobs.len() < count {
+            let n = app.jobs.len() + 1;
+            app.jobs.push(JobView {
+                job: BackupJob::new(
+                    format!("Job {n}"),
+                    vec![PathBuf::from(format!("/tmp/job-{n}"))],
+                    PathBuf::from("/tmp/backups"),
+                ),
+                status: "Manual".into(),
+                last_run: "Never".into(),
+                last_snapshot: "none yet".into(),
+                files: 0,
+                size_bytes: 0,
+                diff: Diff::default(),
+            });
+        }
+        app.jobs.truncate(count);
+        app
+    }
+
+    #[test]
+    fn job_list_pages_past_three_with_clicks() {
+        let mut app = app_with_jobs(7);
+        let l = layout(1180.0, 760.0, app.jobs.len(), app.job_scroll);
+        assert_eq!(l.job_rows.len(), JOBS_PER_PAGE);
+        // Next button: second page, selection follows.
+        click(
+            &mut app,
+            l.next_jobs_btn.center().x,
+            l.next_jobs_btn.center().y,
+            1180.0,
+            760.0,
+        );
+        assert_eq!((app.selected, app.job_scroll), (3, 3));
+        // Next again: last partial page, viewport clamps so the
+        // final three jobs show.
+        let l = layout(1180.0, 760.0, app.jobs.len(), app.job_scroll);
+        click(
+            &mut app,
+            l.next_jobs_btn.center().x,
+            l.next_jobs_btn.center().y,
+            1180.0,
+            760.0,
+        );
+        assert_eq!((app.selected, app.job_scroll), (6, 4));
+        // Clicking the first visible row selects its global index.
+        let l = layout(1180.0, 760.0, app.jobs.len(), app.job_scroll);
+        click(
+            &mut app,
+            l.job_rows[0].center().x,
+            l.job_rows[0].center().y,
+            1180.0,
+            760.0,
+        );
+        assert_eq!(app.selected, 4);
+        // Previous pages back; at the top it is a no-op.
+        click(
+            &mut app,
+            l.prev_jobs_btn.center().x,
+            l.prev_jobs_btn.center().y,
+            1180.0,
+            760.0,
+        );
+        assert_eq!((app.selected, app.job_scroll), (1, 0));
+        click(
+            &mut app,
+            l.prev_jobs_btn.center().x,
+            l.prev_jobs_btn.center().y,
+            1180.0,
+            760.0,
+        );
+        assert_eq!((app.selected, app.job_scroll), (0, 0));
+    }
+
+    #[test]
+    fn job_list_keyboard_and_wheel_beyond_three() {
+        let mut app = app_with_jobs(7);
+        // Down past the visible rows scrolls the viewport along.
+        for _ in 0..4 {
+            app.move_selection(1);
+        }
+        assert_eq!((app.selected, app.job_scroll), (4, 2));
+        app.move_selection(100);
+        assert_eq!((app.selected, app.job_scroll), (6, 4));
+        app.move_selection(-100);
+        assert_eq!((app.selected, app.job_scroll), (0, 0));
+        // Page keys align to whole pages.
+        app.page_selection(1);
+        assert_eq!((app.selected, app.job_scroll), (3, 3));
+        app.page_selection(-1);
+        assert_eq!((app.selected, app.job_scroll), (0, 0));
+        // Home/End.
+        app.select_job(app.jobs.len() - 1);
+        assert_eq!((app.selected, app.job_scroll), (6, 4));
+        app.select_job(0);
+        assert_eq!((app.selected, app.job_scroll), (0, 0));
+        // Wheel scrolls the viewport only, clamped at both ends.
+        for _ in 0..10 {
+            app.scroll_jobs(1.0);
+        }
+        assert_eq!((app.selected, app.job_scroll), (0, 4));
+        for _ in 0..10 {
+            app.scroll_jobs(-1.0);
+        }
+        assert_eq!(app.job_scroll, 0);
+        // Three or fewer jobs: nothing to page.
+        let mut small = app_with_jobs(3);
+        small.page_selection(1);
+        small.scroll_jobs(1.0);
+        assert_eq!((small.selected, small.job_scroll), (2, 0));
+    }
+
+    #[test]
+    fn job_list_paging_draws_non_blank_in_all_themes() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut app = app_with_jobs(7);
+            app.pal = palette(kind);
+            app.selected = 4;
+            app.job_scroll = 3;
+            let text = Text::load();
+            let mut fb = Framebuffer::new(1180, 760);
+            draw(&app, &text, &mut fb, 1180.0, 760.0, 1.0);
+            let mut distinct: Vec<u32> = fb.pixels().to_vec();
+            distinct.sort_unstable();
+            distinct.dedup();
+            assert!(distinct.len() > 20, "{kind:?} frame looks blank");
+        }
     }
 }

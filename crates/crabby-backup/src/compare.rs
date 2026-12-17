@@ -15,8 +15,8 @@
 //! [`crate::execute_restore`] path.
 
 use crate::{
-    plan_restore, BackupError, ConflictPolicy, RestoreActionKind, RestorePlan, Result,
-    SnapshotManifest, MANIFEST_NAME,
+    plan_restore, BackupError, ConflictPolicy, RestoreActionKind, RestoreDirActionKind,
+    RestorePlan, Result, SnapshotManifest, MANIFEST_NAME,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -33,6 +33,11 @@ pub struct SnapshotDiff {
     /// Present in `from`, absent in `to`.
     pub deleted: Vec<String>,
     pub unchanged: usize,
+    /// Empty directories recorded only in `to` / only in `from`.
+    /// A directory that gained files leaves the empty set, so it
+    /// appears in `deleted_empty_dirs` alongside its added files.
+    pub added_empty_dirs: Vec<String>,
+    pub deleted_empty_dirs: Vec<String>,
     pub added_bytes: u64,
     pub changed_bytes: u64,
     pub deleted_bytes: u64,
@@ -42,7 +47,11 @@ pub struct SnapshotDiff {
 
 impl SnapshotDiff {
     pub fn is_identical(&self) -> bool {
-        self.added.is_empty() && self.changed.is_empty() && self.deleted.is_empty()
+        self.added.is_empty()
+            && self.changed.is_empty()
+            && self.deleted.is_empty()
+            && self.added_empty_dirs.is_empty()
+            && self.deleted_empty_dirs.is_empty()
     }
 
     pub fn summary(&self) -> String {
@@ -52,7 +61,7 @@ impl SnapshotDiff {
                 self.from_id, self.to_id
             );
         }
-        format!(
+        let mut s = format!(
             "{} -> {}: +{} added, ~{} changed, -{} deleted, {} unchanged (net {:+} bytes; manifest compare, Verify re-hashes)",
             self.from_id,
             self.to_id,
@@ -61,7 +70,15 @@ impl SnapshotDiff {
             self.deleted.len(),
             self.unchanged,
             self.net_bytes
-        )
+        );
+        if !self.added_empty_dirs.is_empty() || !self.deleted_empty_dirs.is_empty() {
+            s += &format!(
+                "; empty dirs +{} -{}",
+                self.added_empty_dirs.len(),
+                self.deleted_empty_dirs.len()
+            );
+        }
+        s
     }
 
     /// Changed/added/deleted grouped by top-level source prefix
@@ -108,9 +125,21 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
             diff.deleted_bytes += f.size;
         }
     }
+    for dir in &to.empty_dirs {
+        if !from.empty_dirs.contains(dir) {
+            diff.added_empty_dirs.push(dir.clone());
+        }
+    }
+    for dir in &from.empty_dirs {
+        if !to.empty_dirs.contains(dir) {
+            diff.deleted_empty_dirs.push(dir.clone());
+        }
+    }
     diff.added.sort();
     diff.changed.sort();
     diff.deleted.sort();
+    diff.added_empty_dirs.sort();
+    diff.deleted_empty_dirs.sort();
     diff.net_bytes = to.total_bytes() as i64 - from.total_bytes() as i64;
     diff
 }
@@ -171,6 +200,8 @@ pub struct RestoreEstimate {
     pub renamed: usize,
     pub skipped_identical_or_existing: usize,
     pub conflicts: usize,
+    /// Recorded empty directories the plan would create.
+    pub empty_dirs_to_create: usize,
     /// Selected paths that matched nothing in the snapshot —
     /// surfaced instead of silently restoring less than asked.
     pub unmatched: Vec<String>,
@@ -194,6 +225,17 @@ impl RestoreEstimate {
         }
         if self.conflicts > 0 {
             s += &format!(", {} conflict(s) block restore", self.conflicts);
+        }
+        if self.empty_dirs_to_create > 0 {
+            s += &format!(
+                ", {} empty director{} to create",
+                self.empty_dirs_to_create,
+                if self.empty_dirs_to_create == 1 {
+                    "y"
+                } else {
+                    "ies"
+                }
+            );
         }
         if !self.unmatched.is_empty() {
             s += &format!(", {} selection(s) matched nothing", self.unmatched.len());
@@ -227,6 +269,13 @@ pub fn estimate_plan(plan: &RestorePlan, unmatched: Vec<String>) -> RestoreEstim
             RestoreActionKind::Fail => est.conflicts += 1,
         }
     }
+    for d in &plan.empty_dirs {
+        match d.kind {
+            RestoreDirActionKind::Create => est.empty_dirs_to_create += 1,
+            RestoreDirActionKind::Fail => est.conflicts += 1,
+            RestoreDirActionKind::Skip => {}
+        }
+    }
     est
 }
 
@@ -242,7 +291,7 @@ pub fn plan_selective_restore(
     let manifest = load_manifest(snapshot_dir)?;
     let mut unmatched: Vec<String> = Vec::new();
     for p in &selection.paths {
-        if manifest.get(p).is_none() {
+        if manifest.get(p).is_none() && !manifest.empty_dirs.contains(p) {
             unmatched.push(p.clone());
         }
     }
@@ -251,12 +300,15 @@ pub fn plan_selective_restore(
             paths: Vec::new(),
             prefixes: vec![prefix.clone()],
         };
-        if !manifest.files.iter().any(|f| probe.includes(&f.rel_path)) {
+        if !manifest.files.iter().any(|f| probe.includes(&f.rel_path))
+            && !manifest.empty_dirs.iter().any(|d| probe.includes(d))
+        {
             unmatched.push(prefix.clone());
         }
     }
     let mut plan = plan_restore(snapshot_dir, target_root, policy)?;
     plan.actions.retain(|a| selection.includes(&a.rel_path));
+    plan.empty_dirs.retain(|d| selection.includes(&d.rel_path));
     let estimate = estimate_plan(&plan, unmatched);
     Ok((plan, estimate))
 }
@@ -276,6 +328,7 @@ mod tests {
             parent_id: None,
             parent_manifest_sha256: None,
             sources: vec![],
+            empty_dirs: vec![],
             files: files
                 .iter()
                 .map(|(rel, size, hash)| FileEntry {

@@ -32,7 +32,11 @@
 //!   parseable manifest; it is never run implicitly by a backup.
 //! - Restore is plan-first: [`plan_restore`] classifies every file
 //!   against the target (copy / overwrite / skip / keep-both / fail)
-//!   before [`execute_restore`] touches anything.
+//!   before [`execute_restore`] touches anything. Directories that
+//!   hold no backed-up file (empty, or only excluded/skipped
+//!   content) are recorded in the manifest as `empty-dir` records
+//!   and recreated by restore; manifests written before that record
+//!   existed simply have none and parse unchanged.
 //! - Integrity is deep, not manifest-deep: [`verify_snapshot`] also
 //!   flags files present on disk but absent from the manifest, and
 //!   [`integrity`] checks the parent chain across snapshots and
@@ -424,6 +428,14 @@ pub struct SnapshotManifest {
     pub parent_manifest_sha256: Option<String>,
     /// Display labels of the sources, in job order.
     pub sources: Vec<String>,
+    /// Snapshot-relative paths of directories holding no backed-up
+    /// file in their subtree (truly empty, or only excluded /
+    /// skipped-symlink content), sorted. Nested empty directories
+    /// are each listed, as is a source root that backed up no
+    /// files. Directories implied by a file path are not listed.
+    /// Empty for manifests written before `empty-dir` records
+    /// existed: those parse exactly as before.
+    pub empty_dirs: Vec<String>,
     pub files: Vec<FileEntry>,
 }
 
@@ -461,6 +473,9 @@ impl SnapshotManifest {
         for src in &self.sources {
             s.push_str(&format!("source\t{}\n", escape(src)));
         }
+        for dir in &self.empty_dirs {
+            s.push_str(&format!("empty-dir\t{}\n", escape(dir)));
+        }
         for f in &self.files {
             s.push_str(&format!(
                 "file\t{}\t{}\t{}\t{}\n",
@@ -487,6 +502,7 @@ impl SnapshotManifest {
             parent_id: None,
             parent_manifest_sha256: None,
             sources: Vec::new(),
+            empty_dirs: Vec::new(),
             files: Vec::new(),
         };
         for (lineno, line) in text.lines().enumerate() {
@@ -547,6 +563,17 @@ impl SnapshotManifest {
                 "source" => m
                     .sources
                     .push(unescape(parts.get(1).ok_or_else(|| bad("source"))?)),
+                "empty-dir" => {
+                    if parts.len() != 2 {
+                        return Err(bad("empty-dir needs exactly one rel path"));
+                    }
+                    let rel_path = unescape(parts[1]);
+                    check_rel_path(&rel_path)?;
+                    if m.empty_dirs.contains(&rel_path) {
+                        return Err(bad(&format!("duplicate empty-dir record {rel_path:?}")));
+                    }
+                    m.empty_dirs.push(rel_path);
+                }
                 "file" => {
                     if parts.len() != 5 {
                         return Err(bad("file needs rel, size, mtime, sha256"));
@@ -572,6 +599,23 @@ impl SnapshotManifest {
         if m.version == 0 || m.snapshot_id.is_empty() || m.job_id.is_empty() {
             return invalid("manifest is missing its header");
         }
+        // An empty-dir record must not contradict the file list: the
+        // same path cannot be both, a directory claimed empty cannot
+        // hold a recorded file, and nothing can live under a file.
+        for dir in &m.empty_dirs {
+            for f in &m.files {
+                if f.rel_path == *dir
+                    || f.rel_path.starts_with(&format!("{dir}/"))
+                    || dir.starts_with(&format!("{}/", f.rel_path))
+                {
+                    return invalid(format!(
+                        "manifest empty-dir {dir:?} contradicts file record {:?}",
+                        f.rel_path
+                    ));
+                }
+            }
+        }
+        m.empty_dirs.sort();
         m.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         Ok(m)
     }
@@ -657,6 +701,12 @@ pub fn hex(bytes: &[u8]) -> String {
 pub struct ScanResult {
     /// (entry, absolute source path), sorted by rel_path.
     pub files: Vec<(FileEntry, PathBuf)>,
+    /// Directories (snapshot-relative, sorted) with no backed-up
+    /// file anywhere under them. A directory containing only
+    /// excluded files or skipped symlinks counts: nothing of its
+    /// content is in the snapshot, so restore recreates it empty
+    /// rather than dropping the structure.
+    pub empty_dirs: Vec<String>,
     pub skipped_symlinks: usize,
     pub skipped_excluded: usize,
 }
@@ -674,6 +724,7 @@ fn modified_unix(md: &fs::Metadata) -> u64 {
 pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
     job.validate()?;
     let mut scan = ScanResult::default();
+    let mut dirs: Vec<String> = Vec::new();
     for (index, source) in job.sources.iter().enumerate() {
         let md = fs::symlink_metadata(source)
             .map_err(|e| BackupError::NotFound(format!("source {}: {e}", source.display())))?;
@@ -691,14 +742,33 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
                 push_file(&mut scan, prefix, source.clone())?;
             }
         } else if md.is_dir() {
-            walk_dir(job, source, &prefix, &mut scan)?;
+            check_rel_path(&prefix)?;
+            dirs.push(prefix.clone());
+            walk_dir(job, source, &prefix, &mut scan, &mut dirs)?;
         }
     }
     scan.files.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
+    dirs.sort();
+    dirs.dedup();
+    scan.empty_dirs = dirs
+        .into_iter()
+        .filter(|dir| {
+            !scan
+                .files
+                .iter()
+                .any(|(f, _)| f.rel_path.starts_with(&format!("{dir}/")))
+        })
+        .collect();
     Ok(scan)
 }
 
-fn walk_dir(job: &BackupJob, dir: &Path, prefix: &str, scan: &mut ScanResult) -> Result<()> {
+fn walk_dir(
+    job: &BackupJob,
+    dir: &Path,
+    prefix: &str,
+    scan: &mut ScanResult,
+    dirs: &mut Vec<String>,
+) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -708,7 +778,10 @@ fn walk_dir(job: &BackupJob, dir: &Path, prefix: &str, scan: &mut ScanResult) ->
         if ft.is_symlink() {
             scan.skipped_symlinks += 1;
         } else if ft.is_dir() {
-            walk_dir(job, &path, &format!("{prefix}/{name}"), scan)?;
+            let rel = format!("{prefix}/{name}");
+            check_rel_path(&rel)?;
+            dirs.push(rel.clone());
+            walk_dir(job, &path, &rel, scan, dirs)?;
         } else if ft.is_file() {
             if job.excluded(&name) {
                 scan.skipped_excluded += 1;
@@ -744,20 +817,40 @@ pub struct Diff {
     pub changed: Vec<String>,
     pub deleted: Vec<String>,
     pub unchanged: Vec<String>,
+    /// Empty directories present now that the previous snapshot
+    /// did not record (a directory that lost its last file counts
+    /// here, as does a newly created empty directory).
+    pub added_empty_dirs: Vec<String>,
+    /// Empty directories the previous snapshot recorded that are
+    /// gone now — including one that gained files, which stops
+    /// being empty and is implied by its file paths instead.
+    pub deleted_empty_dirs: Vec<String>,
 }
 
 impl Diff {
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.changed.is_empty() && self.deleted.is_empty()
+        self.added.is_empty()
+            && self.changed.is_empty()
+            && self.deleted.is_empty()
+            && self.added_empty_dirs.is_empty()
+            && self.deleted_empty_dirs.is_empty()
     }
     pub fn summary(&self) -> String {
-        format!(
+        let mut s = format!(
             "{} added, {} changed, {} deleted, {} unchanged",
             self.added.len(),
             self.changed.len(),
             self.deleted.len(),
             self.unchanged.len()
-        )
+        );
+        if !self.added_empty_dirs.is_empty() || !self.deleted_empty_dirs.is_empty() {
+            s += &format!(
+                "; empty dirs +{} -{}",
+                self.added_empty_dirs.len(),
+                self.deleted_empty_dirs.len()
+            );
+        }
+        s
     }
 }
 
@@ -765,6 +858,20 @@ impl Diff {
 /// (`None` = first run, everything is "added"). Content identity is
 /// the SHA-256; a touched-but-identical file is unchanged.
 pub fn diff_against(previous: Option<&SnapshotManifest>, current: &[FileEntry]) -> Diff {
+    // File-only view for older callers: empty directories are
+    // assumed unchanged, so no directory diff is invented from
+    // data the caller did not supply.
+    let current_empty: Vec<String> = previous.map(|m| m.empty_dirs.clone()).unwrap_or_default();
+    diff_against_with_empty_dirs(previous, current, &current_empty)
+}
+
+/// [`diff_against`] plus the empty-directory diff between the
+/// previous manifest and the current scan/manifest.
+pub fn diff_against_with_empty_dirs(
+    previous: Option<&SnapshotManifest>,
+    current: &[FileEntry],
+    current_empty_dirs: &[String],
+) -> Diff {
     let prev: BTreeMap<&str, &FileEntry> = previous
         .map(|m| m.files.iter().map(|f| (f.rel_path.as_str(), f)).collect())
         .unwrap_or_default();
@@ -785,6 +892,21 @@ pub fn diff_against(previous: Option<&SnapshotManifest>, current: &[FileEntry]) 
             diff.deleted.push((*rel).to_string());
         }
     }
+    let prev_empty: Vec<&str> = previous
+        .map(|m| m.empty_dirs.iter().map(|s| s.as_str()).collect())
+        .unwrap_or_default();
+    for dir in current_empty_dirs {
+        if !prev_empty.contains(&dir.as_str()) {
+            diff.added_empty_dirs.push(dir.clone());
+        }
+    }
+    for dir in prev_empty {
+        if !current_empty_dirs.iter().any(|d| d == dir) {
+            diff.deleted_empty_dirs.push(dir.to_string());
+        }
+    }
+    diff.added_empty_dirs.sort();
+    diff.deleted_empty_dirs.sort();
     diff
 }
 
@@ -952,6 +1074,9 @@ pub struct RunReport {
     pub copied_files: usize,
     pub copied_bytes: u64,
     pub hardlinked_files: usize,
+    /// Empty directories recorded in the manifest (and created
+    /// under `files/`), nested ones included.
+    pub empty_dirs: usize,
     pub skipped_symlinks: usize,
     pub skipped_excluded: usize,
 }
@@ -967,7 +1092,11 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     let scan = scan_sources(job)?;
     let previous = list_snapshots(job).into_iter().last();
     let current: Vec<FileEntry> = scan.files.iter().map(|(f, _)| f.clone()).collect();
-    let diff = diff_against(previous.as_ref().map(|p| &p.manifest), &current);
+    let diff = diff_against_with_empty_dirs(
+        previous.as_ref().map(|p| &p.manifest),
+        &current,
+        &scan.empty_dirs,
+    );
 
     // Unique snapshot id even for two runs in the same second.
     let base_id = snapshot_id_for(now_unix);
@@ -995,6 +1124,9 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
                  copied_bytes: &mut u64,
                  hardlinked_files: &mut usize|
      -> Result<()> {
+        for dir in &scan.empty_dirs {
+            fs::create_dir_all(files_root.join(dir))?;
+        }
         for (entry, src) in &scan.files {
             let dest = files_root.join(&entry.rel_path);
             if let Some(parent) = dest.parent() {
@@ -1051,6 +1183,7 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
             .iter()
             .map(|s| s.display().to_string())
             .collect(),
+        empty_dirs: scan.empty_dirs.clone(),
         files: current,
     };
     fs::write(partial.join(MANIFEST_NAME), manifest.to_text())?;
@@ -1078,6 +1211,7 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
         copied_files,
         copied_bytes,
         hardlinked_files,
+        empty_dirs: scan.empty_dirs.len(),
         skipped_symlinks: scan.skipped_symlinks,
         skipped_excluded: scan.skipped_excluded,
     })
@@ -1098,22 +1232,46 @@ pub struct VerifyReport {
     /// half-finished manual edit, or disk-level confusion — never
     /// silently ignored, and never auto-deleted by verification.
     pub extra: Vec<String>,
+    /// Manifest `empty-dir` records checked / found present as
+    /// real directories under `files/`.
+    pub empty_dirs_checked: usize,
+    pub empty_dirs_ok: usize,
+    /// Recorded empty directories absent from `files/`.
+    pub missing_empty_dirs: Vec<String>,
+    /// Directories under `files/` that are neither recorded
+    /// empty directories nor ancestors of a recorded file or
+    /// empty directory. Same tamper signal as `extra` files;
+    /// never auto-deleted by verification.
+    pub extra_empty_dirs: Vec<String>,
 }
 
 impl VerifyReport {
     pub fn is_healthy(&self) -> bool {
-        self.missing.is_empty() && self.corrupt.is_empty() && self.extra.is_empty()
+        self.missing.is_empty()
+            && self.corrupt.is_empty()
+            && self.extra.is_empty()
+            && self.missing_empty_dirs.is_empty()
+            && self.extra_empty_dirs.is_empty()
     }
     pub fn summary(&self) -> String {
         if self.is_healthy() {
-            format!("{} files verified OK", self.ok)
+            if self.empty_dirs_checked > 0 {
+                format!(
+                    "{} files verified OK, {} empty directories OK",
+                    self.ok, self.empty_dirs_ok
+                )
+            } else {
+                format!("{} files verified OK", self.ok)
+            }
         } else {
             format!(
-                "{} ok, {} missing, {} corrupt, {} unlisted",
+                "{} ok, {} missing, {} corrupt, {} unlisted, {} empty dirs missing, {} empty dirs unlisted",
                 self.ok,
                 self.missing.len(),
                 self.corrupt.len(),
-                self.extra.len()
+                self.extra.len(),
+                self.missing_empty_dirs.len(),
+                self.extra_empty_dirs.len()
             )
         }
     }
@@ -1149,14 +1307,57 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
             Err(_) => report.corrupt.push(f.rel_path.clone()),
         }
     }
+    for dir in &manifest.empty_dirs {
+        report.empty_dirs_checked += 1;
+        let path = snapshot_dir.join("files").join(dir);
+        match fs::symlink_metadata(&path) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => report.empty_dirs_ok += 1,
+            // Present but a file/symlink where a directory belongs:
+            // corrupt, like a symlinked file record.
+            Ok(_) => report.corrupt.push(dir.clone()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                report.missing_empty_dirs.push(dir.clone())
+            }
+            Err(_) => report.corrupt.push(dir.clone()),
+        }
+    }
     let listed: std::collections::BTreeSet<&str> =
         manifest.files.iter().map(|f| f.rel_path.as_str()).collect();
     let mut on_disk = Vec::new();
-    collect_snapshot_files(&snapshot_dir.join("files"), "", &mut on_disk, &mut report);
+    let mut dirs_on_disk = Vec::new();
+    collect_snapshot_files(
+        &snapshot_dir.join("files"),
+        "",
+        &mut on_disk,
+        &mut dirs_on_disk,
+        &mut report,
+    );
     on_disk.sort();
     report.extra = on_disk
         .into_iter()
         .filter(|rel| !listed.contains(rel.as_str()))
+        .collect();
+    // A directory on disk is expected when it is a recorded empty
+    // directory or an ancestor of a recorded file / empty dir.
+    // Anything else (an unrecorded empty folder, or the husk of a
+    // deleted file's folder) is unlisted content. For a legacy
+    // manifest with no empty-dir records this reduces to exactly
+    // the file ancestors an old snapshot would contain.
+    let expected_dir = |dir: &str| {
+        manifest.empty_dirs.iter().any(|d| d == dir)
+            || manifest
+                .files
+                .iter()
+                .any(|f| f.rel_path.starts_with(&format!("{dir}/")))
+            || manifest
+                .empty_dirs
+                .iter()
+                .any(|d| d.starts_with(&format!("{dir}/")))
+    };
+    dirs_on_disk.sort();
+    report.extra_empty_dirs = dirs_on_disk
+        .into_iter()
+        .filter(|dir| !expected_dir(dir))
         .collect();
     Ok(report)
 }
@@ -1169,6 +1370,7 @@ fn collect_snapshot_files(
     dir: &Path,
     prefix: &str,
     out: &mut Vec<String>,
+    dirs_out: &mut Vec<String>,
     report: &mut VerifyReport,
 ) {
     let entries = match fs::read_dir(dir) {
@@ -1192,7 +1394,8 @@ fn collect_snapshot_files(
         };
         match fs::symlink_metadata(entry.path()) {
             Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
-                collect_snapshot_files(&entry.path(), &rel, out, report)
+                dirs_out.push(rel.clone());
+                collect_snapshot_files(&entry.path(), &rel, out, dirs_out, report)
             }
             Ok(_) => out.push(rel),
             Err(_) => report.corrupt.push(rel),
@@ -1244,12 +1447,37 @@ pub struct RestoreAction {
     pub size: u64,
 }
 
+/// What restore does about one recorded empty directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreDirActionKind {
+    /// Nothing there yet: create the directory.
+    Create,
+    /// A real directory already sits there: nothing to do (its
+    /// contents, if any, are left alone; restore never deletes).
+    Skip,
+    /// A file or symlink blocks the path (or an ancestor is a
+    /// file/symlink). Creating the directory would mean deleting
+    /// or following that, which restore never does, so this is a
+    /// hard conflict under every policy, Overwrite included.
+    Fail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreDirAction {
+    pub rel_path: String,
+    pub destination: PathBuf,
+    pub kind: RestoreDirActionKind,
+}
+
 #[derive(Clone, Debug)]
 pub struct RestorePlan {
     pub snapshot_id: String,
     pub target_root: PathBuf,
     pub policy: ConflictPolicy,
     pub actions: Vec<RestoreAction>,
+    /// Recorded empty directories, parents before children.
+    /// Empty for legacy snapshots without `empty-dir` records.
+    pub empty_dirs: Vec<RestoreDirAction>,
 }
 
 impl RestorePlan {
@@ -1258,6 +1486,11 @@ impl RestorePlan {
             .iter()
             .filter(|a| a.kind != RestoreActionKind::Copy)
             .count()
+            + self
+                .empty_dirs
+                .iter()
+                .filter(|d| d.kind == RestoreDirActionKind::Fail)
+                .count()
     }
     pub fn writable_bytes(&self) -> u64 {
         self.actions
@@ -1275,14 +1508,25 @@ impl RestorePlan {
     }
     pub fn summary(&self) -> String {
         let count = |k: RestoreActionKind| self.actions.iter().filter(|a| a.kind == k).count();
-        format!(
+        let mut s = format!(
             "{} to copy, {} to overwrite, {} renamed, {} skipped, {} conflicts",
             count(RestoreActionKind::Copy),
             count(RestoreActionKind::Overwrite),
             count(RestoreActionKind::Rename),
             count(RestoreActionKind::Skip),
             count(RestoreActionKind::Fail)
-        )
+        );
+        if !self.empty_dirs.is_empty() {
+            let dirs =
+                |k: RestoreDirActionKind| self.empty_dirs.iter().filter(|d| d.kind == k).count();
+            s += &format!(
+                "; empty directories: {} to create, {} already present, {} blocked",
+                dirs(RestoreDirActionKind::Create),
+                dirs(RestoreDirActionKind::Skip),
+                dirs(RestoreDirActionKind::Fail)
+            );
+        }
+        s
     }
 }
 
@@ -1335,12 +1579,58 @@ pub fn plan_restore(
             size: f.size,
         });
     }
+    // Empty directories: create what is missing, skip a directory
+    // that is already there, and fail (every policy) when a file
+    // or symlink blocks the path or an ancestor — restore never
+    // deletes and never follows a symlink to make room.
+    let mut empty_dirs = Vec::new();
+    for dir in &manifest.empty_dirs {
+        check_rel_path(dir)?;
+        let destination = target_root.join(dir);
+        let kind = if restore_path_has_symlink(target_root, &destination)
+            || restore_ancestor_is_file(target_root, &destination)
+        {
+            RestoreDirActionKind::Fail
+        } else {
+            match fs::symlink_metadata(&destination) {
+                Err(_) => RestoreDirActionKind::Create,
+                Ok(md) if md.is_dir() => RestoreDirActionKind::Skip,
+                Ok(_) => RestoreDirActionKind::Fail,
+            }
+        };
+        empty_dirs.push(RestoreDirAction {
+            rel_path: dir.clone(),
+            destination,
+            kind,
+        });
+    }
     Ok(RestorePlan {
         snapshot_id: manifest.snapshot_id,
         target_root: target_root.to_path_buf(),
         policy,
         actions,
+        empty_dirs,
     })
+}
+
+/// True if an existing ancestor of `destination` below
+/// `target_root` (not the final component) is a regular file, so
+/// nothing can be created under it without deleting that file.
+fn restore_ancestor_is_file(target_root: &Path, destination: &Path) -> bool {
+    let Ok(rel) = destination.strip_prefix(target_root) else {
+        return true;
+    };
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = target_root.to_path_buf();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(md) if !md.is_dir() => return true,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    false
 }
 
 fn keep_both_name(path: &Path) -> PathBuf {
@@ -1369,6 +1659,9 @@ pub struct RestoreReport {
     pub renamed: usize,
     pub skipped: usize,
     pub bytes: u64,
+    /// Recorded empty directories created / already present.
+    pub empty_dirs_created: usize,
+    pub empty_dirs_skipped: usize,
 }
 
 /// True if any existing component of `destination` below
@@ -1395,7 +1688,7 @@ fn restore_path_has_symlink(target_root: &Path, destination: &Path) -> bool {
 }
 
 /// Execute a plan. Refuses (writing nothing) if the plan contains a
-/// `Fail` action, if any action's destination is not the one
+/// `Fail` file or empty-directory action, if any action's destination is not the one
 /// `plan_restore` would have produced under `plan.target_root`
 /// (plans are plain data and must not become an arbitrary
 /// copy-anywhere primitive), if a destination chain contains a
@@ -1405,17 +1698,22 @@ fn restore_path_has_symlink(target_root: &Path, destination: &Path) -> bool {
 /// that vanished). All checks run before the first write.
 /// Never deletes; overwriting is a plain file copy.
 pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
-    if plan
+    let failed_files = plan
         .actions
         .iter()
-        .any(|a| a.kind == RestoreActionKind::Fail)
-    {
+        .filter(|a| a.kind == RestoreActionKind::Fail)
+        .count();
+    let failed_dirs = plan
+        .empty_dirs
+        .iter()
+        .filter(|d| d.kind == RestoreDirActionKind::Fail)
+        .count();
+    if failed_files + failed_dirs > 0 {
         return invalid(format!(
-            "restore refused: {} file(s) would conflict under {:?}",
-            plan.actions
-                .iter()
-                .filter(|a| a.kind == RestoreActionKind::Fail)
-                .count(),
+            "restore refused: {} file(s) and {} empty director{} would conflict under {:?}",
+            failed_files,
+            failed_dirs,
+            if failed_dirs == 1 { "y" } else { "ies" },
             plan.policy
         ));
     }
@@ -1488,7 +1786,66 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             _ => {}
         }
     }
+    // Preflight empty directories the same way: destinations must
+    // be exactly target_root/<rel>, no symlink/file may block the
+    // path, and the target must not have changed since planning.
+    for (i, d) in plan.empty_dirs.iter().enumerate() {
+        check_rel_path(&d.rel_path)?;
+        if d.destination != plan.target_root.join(&d.rel_path) {
+            return invalid(format!(
+                "restore refused: empty-directory destination {} is not under target {} for {:?}",
+                d.destination.display(),
+                plan.target_root.display(),
+                d.rel_path
+            ));
+        }
+        if plan.empty_dirs[..i]
+            .iter()
+            .any(|o| o.rel_path == d.rel_path)
+            || plan.actions.iter().any(|a| a.rel_path == d.rel_path)
+        {
+            return invalid(format!(
+                "restore refused: duplicate or file-conflicting empty directory {:?}",
+                d.rel_path
+            ));
+        }
+        if restore_path_has_symlink(&plan.target_root, &d.destination)
+            || restore_ancestor_is_file(&plan.target_root, &d.destination)
+        {
+            return invalid(format!(
+                "restore refused: {} is or passes through a symlink or file",
+                d.destination.display()
+            ));
+        }
+        match (d.kind, fs::symlink_metadata(&d.destination)) {
+            (RestoreDirActionKind::Create, Ok(_)) => {
+                return invalid(format!(
+                    "restore refused: {} appeared since planning; re-plan",
+                    d.destination.display()
+                ))
+            }
+            (RestoreDirActionKind::Skip, Ok(md)) if md.is_dir() => {}
+            (RestoreDirActionKind::Skip, _) => {
+                return invalid(format!(
+                    "restore refused: {} changed since planning; re-plan",
+                    d.destination.display()
+                ))
+            }
+            _ => {}
+        }
+    }
     let mut report = RestoreReport::default();
+    // Directories first (parents sort before children), then files.
+    for d in &plan.empty_dirs {
+        match d.kind {
+            RestoreDirActionKind::Create => {
+                fs::create_dir_all(&d.destination)?;
+                report.empty_dirs_created += 1;
+            }
+            RestoreDirActionKind::Skip => report.empty_dirs_skipped += 1,
+            RestoreDirActionKind::Fail => unreachable!("checked above"),
+        }
+    }
     for a in &plan.actions {
         match a.kind {
             RestoreActionKind::Skip => report.skipped += 1,
@@ -1670,6 +2027,7 @@ pub fn demo_jobs() -> Vec<DemoJob> {
                 changed: vec!["c".into(); 5],
                 deleted: vec!["d".into(); 2],
                 unchanged: vec!["u".into(); 1_265],
+                ..Default::default()
             },
         },
         DemoJob {
@@ -1684,6 +2042,7 @@ pub fn demo_jobs() -> Vec<DemoJob> {
                 changed: vec!["c".into(); 3],
                 deleted: vec![],
                 unchanged: vec!["u".into(); 8_332],
+                ..Default::default()
             },
         },
         DemoJob {
@@ -1698,6 +2057,7 @@ pub fn demo_jobs() -> Vec<DemoJob> {
                 changed: vec!["c".into(); 118],
                 deleted: vec!["d".into(); 9],
                 unchanged: vec!["u".into(); 3_734],
+                ..Default::default()
             },
         },
     ]
@@ -2071,6 +2431,7 @@ mod tests {
             parent_id: Some("20261214-020000".into()),
             parent_manifest_sha256: None,
             sources: vec!["/home/x/Documents".into()],
+            empty_dirs: vec!["0-documents/empty".into()],
             files: vec![FileEntry {
                 rel_path: "0-documents/a b.txt".into(),
                 size: 5,
@@ -2284,6 +2645,7 @@ mod tests {
             parent_id: None,
             parent_manifest_sha256: None,
             sources: vec![],
+            empty_dirs: vec![],
             files: vec![entry("a", "1"), entry("b", "2"), entry("c", "3")],
         };
         let cur = vec![entry("a", "1"), entry("b", "changed"), entry("d", "4")];
@@ -2376,6 +2738,7 @@ mod agent_audit_tests {
                 kind: RestoreActionKind::Copy,
                 size: 5,
             }],
+            empty_dirs: vec![],
         };
         assert!(execute_restore(&evil).is_err());
         assert!(!root.join("escaped.txt").exists());
@@ -2391,5 +2754,388 @@ mod agent_audit_tests {
         assert!(execute_restore(&plan).is_err());
         assert_eq!(fs::read(target.join("0-src/a.txt")).unwrap(), b"newer");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod empty_dir_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-backup-empty-test-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    /// Source with nested empties, an excluded-only directory and
+    /// a second, entirely empty source root.
+    fn fixture() -> (TempDir, BackupJob) {
+        let tmp = TempDir::new("fixture");
+        let src = tmp.path().join("documents");
+        write(&src.join("a.txt"), "alpha");
+        write(&src.join("sub/b.txt"), "bravo");
+        fs::create_dir_all(src.join("empty/nested/deep")).unwrap();
+        write(&src.join("only-tmp/x.tmp"), "excluded");
+        let empty_root = tmp.path().join("emptyroot");
+        fs::create_dir_all(&empty_root).unwrap();
+        let job = BackupJob::new(
+            "Documents",
+            vec![src, empty_root],
+            tmp.path().join("backups"),
+        );
+        (tmp, job)
+    }
+
+    #[test]
+    fn empty_dirs_recorded_created_verified_and_restored() {
+        let (tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        assert_eq!(
+            report.manifest.empty_dirs,
+            vec![
+                "0-documents/empty",
+                "0-documents/empty/nested",
+                "0-documents/empty/nested/deep",
+                "0-documents/only-tmp",
+                "1-emptyroot",
+            ]
+        );
+        assert_eq!(report.empty_dirs, 5);
+        assert_eq!(report.diff.added_empty_dirs.len(), 5);
+        for dir in &report.manifest.empty_dirs {
+            assert!(
+                report.snapshot_dir.join("files").join(dir).is_dir(),
+                "{dir} created in snapshot"
+            );
+        }
+        // Manifest text carries the records and round-trips.
+        let text = fs::read_to_string(report.snapshot_dir.join(MANIFEST_NAME)).unwrap();
+        assert!(text.contains("empty-dir\t0-documents/empty/nested/deep\n"));
+        assert_eq!(SnapshotManifest::from_text(&text).unwrap(), report.manifest);
+
+        let verify = verify_snapshot(&report.snapshot_dir).unwrap();
+        assert!(verify.is_healthy(), "{}", verify.summary());
+        assert_eq!((verify.empty_dirs_checked, verify.empty_dirs_ok), (5, 5));
+        assert!(verify.summary().contains("5 empty directories OK"));
+
+        let target = tmp.path().join("restore-here");
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        assert_eq!(plan.empty_dirs.len(), 5);
+        assert!(plan
+            .empty_dirs
+            .iter()
+            .all(|d| d.kind == RestoreDirActionKind::Create));
+        assert!(plan.summary().contains("5 to create"));
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!((done.copied, done.empty_dirs_created), (2, 5));
+        assert!(target.join("0-documents/empty/nested/deep").is_dir());
+        assert!(target.join("1-emptyroot").is_dir());
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/a.txt")).unwrap(),
+            "alpha"
+        );
+        // Restoring again: directories already present skip, files
+        // identical skip, nothing is refused.
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        assert!(plan
+            .empty_dirs
+            .iter()
+            .all(|d| d.kind == RestoreDirActionKind::Skip));
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!((done.empty_dirs_created, done.empty_dirs_skipped), (0, 5));
+    }
+
+    #[test]
+    fn dir_that_gains_then_loses_files_moves_in_and_out_of_empty_set() {
+        let tmp = TempDir::new("gains");
+        let src = tmp.path().join("docs");
+        write(&src.join("a.txt"), "alpha");
+        fs::create_dir_all(src.join("later")).unwrap();
+        let job = BackupJob::new("Docs", vec![src.clone()], tmp.path().join("backups"));
+
+        let first = run_backup(&job, 1_765_000_000).unwrap();
+        assert_eq!(first.manifest.empty_dirs, vec!["0-docs/later"]);
+
+        write(&src.join("later/new.txt"), "now with content");
+        let second = run_backup(&job, 1_765_086_400).unwrap();
+        assert!(second.manifest.empty_dirs.is_empty());
+        assert_eq!(second.diff.deleted_empty_dirs, vec!["0-docs/later"]);
+        assert_eq!(second.diff.added, vec!["0-docs/later/new.txt"]);
+        assert!(verify_snapshot(&second.snapshot_dir).unwrap().is_healthy());
+        // The first snapshot still restores the empty directory.
+        let target = tmp.path().join("restore-first");
+        let plan =
+            plan_restore(&first.snapshot_dir, &target, ConflictPolicy::FailOnConflict).unwrap();
+        execute_restore(&plan).unwrap();
+        assert!(target.join("0-docs/later").is_dir());
+
+        fs::remove_file(src.join("later/new.txt")).unwrap();
+        let third = run_backup(&job, 1_765_172_800).unwrap();
+        assert_eq!(third.manifest.empty_dirs, vec!["0-docs/later"]);
+        assert_eq!(third.diff.added_empty_dirs, vec!["0-docs/later"]);
+        assert_eq!(third.diff.deleted, vec!["0-docs/later/new.txt"]);
+        assert!(verify_snapshot(&third.snapshot_dir).unwrap().is_healthy());
+
+        // Compare agrees with the run diffs.
+        let cmp = compare_manifests(&first.manifest, &second.manifest);
+        assert_eq!(cmp.deleted_empty_dirs, vec!["0-docs/later"]);
+        assert!(!cmp.is_identical());
+        assert!(compare_manifests(&first.manifest, &first.manifest).is_identical());
+    }
+
+    #[test]
+    fn old_manifest_without_empty_dir_records_still_works() {
+        let tmp = TempDir::new("legacy");
+        let src = tmp.path().join("docs");
+        write(&src.join("a.txt"), "alpha");
+        fs::create_dir_all(src.join("empty")).unwrap();
+        let job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
+
+        // Hand-build a pre-empty-dir snapshot exactly as the old
+        // writer did: no empty-dir lines, no empty folder on disk.
+        let (size, hash) = hash_file(&job.sources[0].join("a.txt")).unwrap();
+        let legacy_id = snapshot_id_for(1_700_000_000);
+        let legacy_dir = job.snapshots_dir().join(&legacy_id);
+        write(&legacy_dir.join("files/0-docs/a.txt"), "alpha");
+        let legacy_text = format!(
+            "crabby-backup-manifest\t1\nsnapshot\t{legacy_id}\njob\tdocs\tDocs\ncreated\t1700000000\nparent\t-\nsource\t{}\nfile\t0-docs/a.txt\t{size}\t0\t{hash}\n",
+            job.sources[0].display()
+        );
+        fs::write(legacy_dir.join(MANIFEST_NAME), &legacy_text).unwrap();
+        let parsed = SnapshotManifest::from_text(&legacy_text).unwrap();
+        assert!(parsed.empty_dirs.is_empty());
+        // Canonical text is byte-identical, so the parent-digest
+        // chain over legacy manifests is undisturbed.
+        assert_eq!(parsed.to_text(), legacy_text);
+
+        let verify = verify_snapshot(&legacy_dir).unwrap();
+        assert!(verify.is_healthy(), "{}", verify.summary());
+        assert_eq!(verify.empty_dirs_checked, 0);
+        let target = tmp.path().join("restore-legacy");
+        let plan = plan_restore(&legacy_dir, &target, ConflictPolicy::FailOnConflict).unwrap();
+        assert!(plan.empty_dirs.is_empty());
+        assert_eq!(execute_restore(&plan).unwrap().copied, 1);
+
+        // The next backup chains onto the legacy snapshot and now
+        // records the empty directory the old writer dropped.
+        let next = run_backup(&job, 1_700_086_400).unwrap();
+        assert_eq!(next.manifest.parent_id.as_deref(), Some(legacy_id.as_str()));
+        assert_eq!(
+            next.manifest.parent_manifest_sha256.as_deref(),
+            Some(parsed.digest().as_str())
+        );
+        assert_eq!(next.manifest.empty_dirs, vec!["0-docs/empty"]);
+        assert_eq!(next.diff.added_empty_dirs, vec!["0-docs/empty"]);
+        assert!(integrity::verify_chain(&job).is_sound());
+    }
+
+    #[test]
+    fn manifest_rejects_bad_empty_dir_records() {
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJ\ncreated\t1\nparent\t-\n";
+        for bad in [
+            format!("{base}empty-dir\t../escape\n"),
+            format!("{base}empty-dir\t/abs\n"),
+            format!("{base}empty-dir\ta//b\n"),
+            format!("{base}empty-dir\ta\nempty-dir\ta\n"),
+            format!("{base}empty-dir\ta\textra\n"),
+            // Contradicts a file under the claimed-empty directory.
+            format!(
+                "{base}empty-dir\ta\nfile\ta/b.txt\t1\t0\t{}\n",
+                "ab".repeat(32)
+            ),
+            // Same path as a file.
+            format!(
+                "{base}empty-dir\ta.txt\nfile\ta.txt\t1\t0\t{}\n",
+                "ab".repeat(32)
+            ),
+        ] {
+            assert!(SnapshotManifest::from_text(&bad).is_err(), "{bad:?}");
+        }
+        // Nested empty dirs are fine.
+        let ok = format!("{base}empty-dir\ta\nempty-dir\ta/b\n");
+        assert_eq!(
+            SnapshotManifest::from_text(&ok).unwrap().empty_dirs,
+            vec!["a", "a/b"]
+        );
+    }
+
+    #[test]
+    fn verify_flags_missing_and_unlisted_empty_dirs() {
+        let (_tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        fs::remove_dir(
+            report
+                .snapshot_dir
+                .join("files/0-documents/empty/nested/deep"),
+        )
+        .unwrap();
+        fs::create_dir_all(report.snapshot_dir.join("files/0-documents/surprise")).unwrap();
+        let verify = verify_snapshot(&report.snapshot_dir).unwrap();
+        assert!(!verify.is_healthy());
+        assert_eq!(
+            verify.missing_empty_dirs,
+            vec!["0-documents/empty/nested/deep"]
+        );
+        assert_eq!(verify.extra_empty_dirs, vec!["0-documents/surprise"]);
+        // Repair planning: missing empty dirs need no donor.
+        let plan = integrity::plan_repair(&job, &report.snapshot_id).unwrap();
+        assert_eq!(
+            plan.empty_dirs_to_recreate,
+            vec!["0-documents/empty/nested/deep"]
+        );
+        assert_eq!(plan.extra_empty_dirs, vec!["0-documents/surprise"]);
+    }
+
+    #[test]
+    fn restore_refuses_when_file_blocks_empty_dir_under_every_policy() {
+        let (tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("blocked");
+        // A regular file sits where the empty directory belongs.
+        write(&target.join("0-documents/empty"), "i am a file");
+        for policy in [
+            ConflictPolicy::Overwrite,
+            ConflictPolicy::SkipExisting,
+            ConflictPolicy::KeepBoth,
+            ConflictPolicy::FailOnConflict,
+        ] {
+            let plan = plan_restore(&report.snapshot_dir, &target, policy).unwrap();
+            let blocked = plan
+                .empty_dirs
+                .iter()
+                .find(|d| d.rel_path == "0-documents/empty")
+                .unwrap();
+            assert_eq!(blocked.kind, RestoreDirActionKind::Fail, "{policy:?}");
+            assert!(execute_restore(&plan).is_err(), "{policy:?}");
+            // Refusal is whole-plan: no file was copied either.
+            assert!(!target.join("0-documents/a.txt").exists(), "{policy:?}");
+            assert_eq!(
+                fs::read_to_string(target.join("0-documents/empty")).unwrap(),
+                "i am a file"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_symlink_blocking_empty_dir() {
+        let (tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let target = tmp.path().join("linked");
+        fs::create_dir_all(target.join("0-documents")).unwrap();
+        std::os::unix::fs::symlink(&outside, target.join("0-documents/empty")).unwrap();
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert!(plan
+            .empty_dirs
+            .iter()
+            .filter(|d| d.rel_path.starts_with("0-documents/empty"))
+            .all(|d| d.kind == RestoreDirActionKind::Fail));
+        assert!(execute_restore(&plan).is_err());
+        assert!(!outside.join("nested").exists(), "never followed");
+    }
+
+    #[test]
+    fn execute_restore_refuses_fabricated_or_stale_empty_dir_plan() {
+        let (tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("target");
+        let mut plan =
+            plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        plan.empty_dirs[0].destination = tmp.path().join("escaped");
+        assert!(execute_restore(&plan).is_err());
+        assert!(!tmp.path().join("escaped").exists());
+
+        // Stale: a Create destination appeared after planning.
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        fs::create_dir_all(target.join("0-documents/empty")).unwrap();
+        assert!(execute_restore(&plan).is_err());
+        assert!(
+            !target.join("0-documents/a.txt").exists(),
+            "nothing written"
+        );
+    }
+
+    #[test]
+    fn selective_restore_can_pick_empty_dirs_alone() {
+        let (tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("selective");
+        let selection = RestoreSelection {
+            paths: vec!["0-documents/empty/nested".into()],
+            prefixes: vec!["1-emptyroot".into()],
+        };
+        let (plan, estimate) = plan_selective_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+            &selection,
+        )
+        .unwrap();
+        assert!(estimate.unmatched.is_empty(), "{:?}", estimate.unmatched);
+        assert_eq!(estimate.files_to_write, 0);
+        assert_eq!(estimate.empty_dirs_to_create, 2);
+        assert!(estimate.summary().contains("empty directories to create"));
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!((done.copied, done.empty_dirs_created), (0, 2));
+        assert!(target.join("0-documents/empty/nested").is_dir());
+        assert!(target.join("1-emptyroot").is_dir());
+        assert!(!target.join("0-documents/a.txt").exists());
+    }
+
+    #[test]
+    fn retention_prune_removes_snapshots_with_empty_dirs() {
+        let (_tmp, mut job) = fixture();
+        job.retention = Retention {
+            keep_last: 1,
+            keep_days: None,
+        };
+        let mut dirs = Vec::new();
+        for i in 0..3u64 {
+            let r = run_backup(&job, 1_765_000_000 + i * 86_400).unwrap();
+            assert_eq!(r.empty_dirs, 5);
+            dirs.push(r.snapshot_dir);
+        }
+        let removed = apply_retention(&job, 1_765_000_000 + 10 * 86_400).unwrap();
+        assert_eq!(removed.len(), 2);
+        assert!(!dirs[0].exists() && !dirs[1].exists());
+        assert!(dirs[2].join("files/0-documents/empty/nested/deep").is_dir());
+        assert!(verify_snapshot(&dirs[2]).unwrap().is_healthy());
+        assert_eq!(list_snapshots(&job).len(), 1);
     }
 }

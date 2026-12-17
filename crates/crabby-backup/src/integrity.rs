@@ -328,6 +328,11 @@ pub struct RepairPlan {
     /// Unlisted files found in the snapshot. Reported only; a repair
     /// plan never deletes anything.
     pub extra: Vec<String>,
+    /// Recorded empty directories missing from `files/`. No donor
+    /// bytes are needed: recreating the directory is the repair.
+    pub empty_dirs_to_recreate: Vec<String>,
+    /// Unlisted directories found in the snapshot. Reported only.
+    pub extra_empty_dirs: Vec<String>,
 }
 
 impl RepairPlan {
@@ -336,11 +341,15 @@ impl RepairPlan {
     }
     pub fn summary(&self) -> String {
         format!(
-            "{}: {} file(s) repairable from sibling snapshots, {} unrecoverable, {} unlisted",
+            "{}: {} file(s) repairable from sibling snapshots, {} unrecoverable, {} unlisted, {} empty director{} to recreate, {} unlisted empty director{}",
             self.snapshot_id,
             self.actions.len(),
             self.unrecoverable.len(),
-            self.extra.len()
+            self.extra.len(),
+            self.empty_dirs_to_recreate.len(),
+            if self.empty_dirs_to_recreate.len() == 1 { "y" } else { "ies" },
+            self.extra_empty_dirs.len(),
+            if self.extra_empty_dirs.len() == 1 { "y" } else { "ies" }
         )
     }
 }
@@ -372,6 +381,8 @@ pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
     let mut plan = RepairPlan {
         snapshot_id: snapshot_id.to_string(),
         extra: verify.extra.clone(),
+        empty_dirs_to_recreate: verify.missing_empty_dirs.clone(),
+        extra_empty_dirs: verify.extra_empty_dirs.clone(),
         ..Default::default()
     };
     for rel in damaged {
@@ -468,6 +479,7 @@ mod tests {
                 parent_id: parent.map(str::to_string),
                 parent_manifest_sha256: None,
                 sources: vec!["/src".into()],
+                empty_dirs: vec![],
                 files,
             },
         }
