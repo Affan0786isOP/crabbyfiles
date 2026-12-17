@@ -61,7 +61,11 @@ entries and retention with a prune-now action.
 
 - `model` — entries, classification, sensitive detection,
   history with dedupe/pin/cap/search, relative times, demo
-  seed (fake token, labelled, shows masking).
+  seed (fake token, labelled, shows masking). Unpinned
+  entries are bounded by count (200) *and* by total text
+  bytes (16 MiB default byte budget, oldest unpinned
+  dropped first; pinned exempt from both, sensitive
+  entries count toward the budget while in memory).
 - `persist` — line-oriented store v2 (v1 still loads;
   source now preserved), durable atomic save (unique temp,
   fsync, rename, directory fsync), per-line corruption
@@ -81,7 +85,11 @@ entries and retention with a prune-now action.
   recovery) / Unreadable (something exists, neither copy
   readable, saving off) so no host can start empty with
   saving on over a store it never read — including a
-  corrupt backup whose primary is gone.
+  corrupt backup whose primary is gone. A save whose
+  serialised form would exceed the 64 MiB load bound
+  (possible only via many large pinned entries, which are
+  cap-exempt) is refused before either file is touched, so
+  the previous loadable store and backup survive.
 - `transform` — pure text transforms applied as new entries
   (original kept); sensitive entries are refused outright,
   so a transformed secret is never produced or persisted.
