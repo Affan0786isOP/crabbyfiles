@@ -30,12 +30,15 @@
 
 pub mod agent;
 pub mod anim;
+pub mod color;
 pub mod edit;
 pub mod exif;
 pub mod filters;
+pub mod formats;
 pub mod gallery;
 pub mod jpeg_encode;
 pub mod library;
+pub mod recents;
 pub mod slideshow;
 pub mod tiff;
 pub mod view;
@@ -45,6 +48,7 @@ pub use agent::{
     EditOutcome, ExifReport, ImageSummary, ViewState,
 };
 pub use anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
+pub use color::{apply_color_profile, color_info, ColorInfo, Conversion};
 pub use edit::{
     auto_enhance, encode_bmp, encode_ppm, write_export_new, Adjustments, AspectPreset, CropRect,
     EditHistory, EditStack, ExportFormat, Histogram,
@@ -57,11 +61,13 @@ pub use filters::{
     apply_filter, convolve3, fit_dims, gaussian_blur, render_export, render_export_with_quality,
     resize_image, Filter, Resample,
 };
+pub use formats::{decode_qoi, decode_tga, encode_qoi, is_qoi, is_tga};
 pub use gallery::{is_image_path, scan_gallery, Gallery};
 pub use jpeg_encode::{
     encode_jpeg, encode_jpeg_with_options, JpegOptions, JpegSubsampling, DEFAULT_JPEG_QUALITY,
 };
 pub use library::{Album, AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
+pub use recents::{default_recents_path, Recents, MAX_RECENTS};
 pub use tiff::{decode_tiff, decode_tiff_page, is_tiff, tiff_info, tiff_page_info, TiffInfo};
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
 
@@ -78,10 +84,33 @@ pub fn decode_still(data: &[u8]) -> Result<Image, String> {
 /// carries pages; asking another format for page 1+ is a named
 /// error rather than silently re-showing page 0.
 pub fn decode_still_page(data: &[u8], page: usize) -> Result<Image, String> {
-    if tiff::is_tiff(data) {
+    // Display pixels are sRGB: embedded ICC matrix/TRC profiles
+    // (and QOI-linear) convert here so canvas, thumbnails and
+    // exports all agree; sRGB/no-profile files pass through.
+    decode_still_page_raw(data, page).map(|img| color::apply_color_profile(data, img).0)
+}
+
+fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
+    if formats::is_qoi(data) {
+        if page == 0 {
+            formats::decode_qoi(data)
+        } else {
+            Err(format!("QOI has no page {}", page + 1))
+        }
+    } else if tiff::is_tiff(data) {
         tiff::decode_tiff_page(data, page)
     } else if page == 0 {
-        render::decode_image(data).map_err(|e| e.to_string())
+        // TGA has no magic: only claim it after every magic
+        // format has declined, so nothing else is misread.
+        render::decode_image(data)
+            .map_err(|e| e.to_string())
+            .or_else(|e| {
+                if formats::is_tga(data) {
+                    formats::decode_tga(data)
+                } else {
+                    Err(e)
+                }
+            })
     } else {
         Err(format!(
             "{} has no page {} (only TIFF is multi-page)",

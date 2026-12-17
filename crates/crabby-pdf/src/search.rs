@@ -1,9 +1,11 @@
 //! Text search over extracted page text: find all, next/prev
 //! with wrap-around, case and whole-word options, snippets for
-//! the results list. Positions are char offsets within the
-//! extracted page text (the render crate does not expose glyph
-//! positions, so on-page match rectangles are honestly out of
-//! scope for P1; navigation jumps to the match's page).
+//! the results list, and on-page match rectangles derived
+//! from the positioned extraction runs (`match_rects`).
+//! Rectangles are proportional within a run (run width is an
+//! estimate, so x/width are approximate to a glyph or two);
+//! a match split across two runs gets no rectangle, though
+//! it still counts as a hit and navigation jumps to its page.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -132,6 +134,73 @@ pub fn find_all(page_texts: &[String], query: &str, options: SearchOptions) -> V
     hits
 }
 
+/// On-page rectangle for one search match, in page points
+/// with a top-left origin (the annotation-rect convention).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MatchRect {
+    pub page: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Match rectangles for `query` over positioned extraction
+/// runs. `page_heights[i]` flips run baselines (PDF
+/// bottom-left origin) to top-left page coordinates; pages
+/// without a height are skipped. Matching mirrors
+/// `find_all` (trimmed query, case/whole-word options) but
+/// is per-run: a phrase split across runs is a hit in
+/// `find_all` yet has no rectangle here.
+pub fn match_rects(
+    page_runs: &[Vec<crate::extract::TextRun>],
+    page_heights: &[f32],
+    query: &str,
+    options: SearchOptions,
+) -> Vec<MatchRect> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let needle: Vec<char> = normalize(query, options).chars().collect();
+    let mut out = Vec::new();
+    for (page, runs) in page_runs.iter().enumerate() {
+        let Some(&page_h) = page_heights.get(page) else {
+            continue;
+        };
+        for run in runs {
+            let hay: Vec<char> = normalize(&run.text, options).chars().collect();
+            if needle.len() > hay.len() || hay.is_empty() {
+                continue;
+            }
+            let run_w = if run.width > 0.0 {
+                run.width
+            } else {
+                run.font_size * 0.5 * hay.len() as f32
+            };
+            let char_w = run_w / hay.len() as f32;
+            let mut i = 0;
+            while i + needle.len() <= hay.len() {
+                if hay[i..i + needle.len()] == needle[..]
+                    && (!options.whole_word || is_whole_word(&hay, i, needle.len()))
+                {
+                    out.push(MatchRect {
+                        page,
+                        x: run.x + char_w * i as f32,
+                        y: page_h - run.y - run.font_size * 0.85,
+                        w: char_w * needle.len() as f32,
+                        h: run.font_size * 1.15,
+                    });
+                    i += needle.len().max(1);
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 fn normalize(s: &str, options: SearchOptions) -> String {
     // Collapse whitespace runs to one space so phrases match
     // across extracted line breaks; keep length changes in mind:
@@ -230,6 +299,53 @@ mod tests {
         s.run(&pages(), "zebra", SearchOptions::default());
         assert_eq!(s.status_label(), "No results");
         assert!(s.next().is_none());
+    }
+
+    #[test]
+    fn match_rects_from_runs() {
+        use crate::extract::TextRun;
+        let runs = vec![vec![
+            TextRun {
+                text: "Crabby PDF crabby".into(),
+                x: 72.0,
+                y: 700.0,
+                font_size: 12.0,
+                width: 170.0,
+            },
+            TextRun {
+                text: "nothing here".into(),
+                x: 72.0,
+                y: 680.0,
+                font_size: 12.0,
+                width: 120.0,
+            },
+        ]];
+        let rects = match_rects(&runs, &[792.0], "crabby", SearchOptions::default());
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].page, 0);
+        assert!((rects[0].x - 72.0).abs() < 0.01);
+        assert!((rects[0].y - (792.0 - 700.0 - 10.2)).abs() < 0.01);
+        assert!(rects[1].x > rects[0].x + rects[0].w);
+        // Whole-word drops the crabbyfiles-style partial.
+        let runs2 = vec![vec![TextRun {
+            text: "crabbyfiles".into(),
+            x: 0.0,
+            y: 700.0,
+            font_size: 10.0,
+            width: 110.0,
+        }]];
+        assert!(match_rects(
+            &runs2,
+            &[792.0],
+            "crabby",
+            SearchOptions {
+                case_sensitive: false,
+                whole_word: true
+            }
+        )
+        .is_empty());
+        // No page height: skipped, never guessed.
+        assert!(match_rects(&runs, &[], "crabby", SearchOptions::default()).is_empty());
     }
 
     #[test]

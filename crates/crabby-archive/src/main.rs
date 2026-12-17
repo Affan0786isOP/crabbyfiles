@@ -79,9 +79,10 @@ use crabby_archive::password_prompt::{
     password_required, scrub_password, wrong_password, PasswordPrompt,
 };
 use crabby_archive::{
-    analyze_listing, format_label, format_size, looks_like_archive, sample_archive, ArchiveDoc,
-    CreateFormat, CreateSpec, DropQueue, EntryPreview, EntryStatus, EntryView, Overwrite,
-    QueueState, Result as ArchiveResult, SortKey,
+    analyze_listing, format_label, format_size, load_archive_prefs, looks_like_archive,
+    sample_archive, sample_split_archive, sample_zip64_archive, save_archive_prefs, ArchiveDoc,
+    ArchivePrefs, CreateFormat, CreateSpec, DropQueue, EntryPreview, EntryStatus, EntryView,
+    Overwrite, QueueState, Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
@@ -239,6 +240,7 @@ struct App {
     drag_over: bool,
     queue: DropQueue,
     spec: CreateSpec,
+    prefs: ArchivePrefs,
     status: String,
     inspect: bool,
     filter: String,
@@ -271,6 +273,16 @@ impl App {
         // Accessibility settings (high contrast, reduced
         // transparency) resolve through SuiteA11y, not beside it.
         let theme = a11y.theme(theme.kind);
+        // Persisted prefs (format/level/sort/overwrite/recent);
+        // demo/screenshot runs stay deterministic on defaults.
+        let prefs = if std::env::var_os("CRABBY_ARCHIVE_DEMO").is_some()
+            || std::env::var_os("CRABBY_ARCHIVE_RENDER").is_some()
+        {
+            ArchivePrefs::default()
+        } else {
+            load_archive_prefs()
+        };
+        let (spec, sort, overwrite) = (prefs.spec, prefs.sort, prefs.overwrite);
         Self {
             theme,
             doc: sample_archive(),
@@ -280,13 +292,14 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             drag_over: false,
             queue: DropQueue::new(),
-            spec: CreateSpec::default(),
+            spec,
+            prefs,
             status: "Sample archive shown. Drop a real archive to open it, or drop files to queue a new one.".into(),
             inspect: false,
             filter: String::new(),
             filter_focused: false,
-            sort: SortKey::ArchiveOrder,
-            overwrite: Overwrite::Skip,
+            sort,
+            overwrite,
             preview: None,
             prompt: None,
             hits: Hits::default(),
@@ -294,6 +307,16 @@ impl App {
             a11y_shared: ui::A11yShared::new(),
             return_focus: None,
             pending_focus: None,
+        }
+    }
+    fn persist_prefs(&mut self) {
+        self.prefs.spec = self.spec;
+        self.prefs.sort = self.sort;
+        self.prefs.overwrite = self.overwrite;
+        if std::env::var_os("CRABBY_ARCHIVE_DEMO").is_none()
+            && std::env::var_os("CRABBY_ARCHIVE_RENDER").is_none()
+        {
+            save_archive_prefs(&self.prefs);
         }
     }
     fn open(&mut self, path: PathBuf) {
@@ -321,6 +344,8 @@ impl App {
         self.status = format!("Opened {} — {}", doc.display_name, doc.listing_summary());
         self.doc = doc;
         self.is_sample = false;
+        self.prefs.note_opened(path);
+        self.persist_prefs();
         self.selected.clear();
         self.scroll = 0;
         self.preview = None;
@@ -597,6 +622,7 @@ impl App {
         };
         self.scroll = 0;
         self.status = format!("Sorted by {}.", self.sort_label());
+        self.persist_prefs();
     }
 
     fn overwrite_label(&self) -> &'static str {
@@ -614,6 +640,7 @@ impl App {
             Overwrite::Fail => Overwrite::Skip,
         };
         self.status = format!("Extract will: {}.", self.overwrite_label());
+        self.persist_prefs();
     }
 
     /// Bounded preview of the (first) selected entry. Text is
@@ -693,6 +720,15 @@ impl App {
             ),
             format!("Entries: {}", self.doc.entries.len()),
         ];
+        if self.doc.volume_count > 1 {
+            lines.push(format!(
+                "Split archive: {} volumes joined",
+                self.doc.volume_count
+            ));
+        }
+        for recent in self.prefs.recent.iter().take(5) {
+            lines.push(format!("Recent: {}", recent.display()));
+        }
         let probe = &self.doc.probe;
         if let Some(z) = &probe.zip {
             lines.push(format!(
@@ -833,10 +869,12 @@ impl App {
             "inspect" => self.open_inspect(),
             "format" => {
                 self.spec.format = self.spec.format.next();
+                self.persist_prefs();
                 self.status = format!("New archives will be {}.", self.spec.format.label());
             }
             "level" => {
                 self.spec.level = self.spec.level.next();
+                self.persist_prefs();
                 self.status = format!("Compression level: {}.", self.spec.level.label());
             }
             "create" => self.create(),
@@ -2684,6 +2722,29 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
                 }
                 Err(_) => false,
             }
+        }
+        Some("zip64-inspect") => {
+            app.doc = sample_zip64_archive();
+            app.is_sample = false;
+            app.inspect = true;
+            app.status = format!(
+                "Opened {} — {}",
+                app.doc.display_name,
+                app.doc.listing_summary()
+            );
+            true
+        }
+        Some("split-inspect") => {
+            app.doc = sample_split_archive();
+            app.is_sample = false;
+            app.inspect = true;
+            app.status = format!(
+                "Opened {} ({} volumes joined) — {}",
+                app.doc.display_name,
+                app.doc.volume_count,
+                app.doc.listing_summary()
+            );
+            true
         }
         Some("drag-over") => {
             // Screenshot QA: the drop-target state the window

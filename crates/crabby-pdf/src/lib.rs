@@ -114,8 +114,8 @@ pub use outline_nav::{
 pub use password_prompt::{password_rejected, password_required, scrub_password, PasswordPrompt};
 pub use print::{booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide};
 pub use recent::{RecentEntry, RecentFiles};
-pub use scan::OutlineItem;
-pub use search::{SearchHit, SearchOptions, SearchSession};
+pub use scan::{EmbeddedFile, OutlineItem};
+pub use search::{match_rects, MatchRect, SearchHit, SearchOptions, SearchSession};
 pub use sign::{sign_pdf, verify_pdf_signatures, SignError, SignRequest, SignatureReport};
 pub use view::{ViewState, ZoomMode};
 

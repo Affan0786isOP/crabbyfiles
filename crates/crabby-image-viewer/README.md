@@ -2,7 +2,9 @@
 
 Standalone photo viewer on the Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks,
-no webview). Gallery/filmstrip, zoom/pan/rotate, animated GIF/WebP
+no webview). Gallery/filmstrip, recent-photos reopening from the empty state
+(persisted, pruned when files vanish; `--recent` lists them),
+zoom/pan/rotate, animated GIF/WebP
 playback (authored delays and loop counts honoured, `P`
 pauses/replays, canvas chip + Info rows), EXIF info
 panel, slideshow, an Albums surface (folder/month/favorites/
@@ -27,7 +29,16 @@ both byte orders, strips or tiles, chunky or planar,
 uncompressed/LZW/PackBits/Deflate (predictor honoured),
 grayscale (incl. WhiteIsZero, 1-bit, 16-bit, signed and float
 samples), RGB, palette and CMYK, alpha from extra samples.
-Multi-page files page through every IFD with `[` / `]`
+QOI and TGA photos open too (own decoders, `src/formats.rs`:
+QOI full op stream; TGA colormapped/truecolor/grayscale + RLE,
+all origins; SVG joins the gallery scan since the engine
+decodes it), and QOI joins PNG/JPEG/PPM/BMP as a lossless
+export format. Embedded ICC profiles (PNG iCCP, JPEG APP2,
+WebP ICCP, TIFF 34675) are colour-managed: matrix/TRC profiles
+convert to sRGB for display (canvas, thumbnails, animation
+frames and exports agree), sRGB passes through, LUT/non-RGB
+profiles are named in Info and left unconverted; QOI-linear
+converts too. Multi-page files page through every IFD with `[` / `]`
 (clamped, canvas chip + Pages row in Info, `--info` lists
 every page); thumbnails and edit sidecars stay on page 0, and
 EXIF orientation is honoured on page 0 only. BigTIFF,
