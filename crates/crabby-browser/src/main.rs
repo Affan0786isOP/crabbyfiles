@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -546,6 +546,7 @@ enum Action {
     PickerConfirm,
     PickerCancel,
     ScriptDialogOk,
+    LanguageCycle,
 }
 
 struct App {
@@ -620,6 +621,14 @@ struct App {
     file_choices: HashMap<String, (String, Vec<u8>)>,
     profile_dir: Option<std::path::PathBuf>,
     last_profile_save: Option<std::time::Instant>,
+    /// Keyboard focus / semantics / high contrast over the
+    /// same hit registry the pointer uses.
+    a11y: crabby_suite_ui::SuiteA11y,
+    /// Actions parallel to the a11y hit ids ("a{index}").
+    a11y_actions: Vec<Option<Action>>,
+    a11y_control_start: usize,
+    a11y_focus_pending: bool,
+    locale: foundation::i18n::Locale,
 }
 
 /// An in-progress scrollbar thumb drag: which box/axis, and
@@ -773,7 +782,41 @@ impl App {
             file_choices: HashMap::new(),
             profile_dir: None,
             last_profile_save: None,
+            a11y: crabby_suite_ui::SuiteA11y::load(),
+            a11y_actions: Vec::new(),
+            a11y_control_start: 0,
+            a11y_focus_pending: false,
+            locale: crabby_browser::i18n::detect_locale(None),
         }
+    }
+
+    fn tr(&self, key: &str) -> String {
+        crabby_browser::i18n::tr(&self.locale, key)
+    }
+
+    /// Activate the a11y-focused control (Enter/Space).
+    fn a11y_activate(&mut self, id: &str) {
+        let Some(index) = id
+            .strip_prefix('a')
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            return;
+        };
+        if let Some(Some(action)) = self.a11y_actions.get(index).cloned() {
+            self.apply(action);
+        } else if index >= self.a11y_control_start {
+            let control_index = index - self.a11y_control_start;
+            if let Some((rect, control)) =
+                self.control_rects.get(control_index).cloned()
+            {
+                self.apply_control(&control, 0.5, rect);
+            }
+        }
+    }
+
+    fn set_language(&mut self, tag: &str) {
+        self.locale = foundation::i18n::Locale::parse(tag);
+        self.a11y.set_rtl(self.locale.is_rtl());
     }
 
     /// Deterministic sample data for screenshot QA only (--render /
@@ -1887,6 +1930,7 @@ impl App {
                 }
                 .to_string(),
             ),
+            language: Some(self.locale.tag()),
             skipped_lines: 0,
         };
         if let Err(e) = profile.save_to(&dir) {
@@ -1925,6 +1969,9 @@ impl App {
                 self.site_zoom = profile.site_zoom;
                 if let Some(session) = profile.session {
                     self.session = session;
+                }
+                if let Some(language) = &profile.language {
+                    self.set_language(language);
                 }
                 if let Some(theme) = &profile.theme {
                     if let Some(kind) = parse_theme(theme) {
@@ -2488,6 +2535,16 @@ impl App {
             Action::ScriptDialogOk => {
                 self.script_dialogs.pop_front();
             }
+            Action::LanguageCycle => {
+                let next = crabby_browser::i18n::next_language(&self.locale.language);
+                self.set_language(next);
+                self.status = format!(
+                    "{}: {}",
+                    self.tr("language"),
+                    crabby_browser::i18n::language_name(next)
+                );
+                self.save_profile();
+            }
             Action::ZoomStep(delta) => self.apply_zoom_step(delta),
             Action::ZoomReset => self.apply_zoom_step(0),
             Action::HistoryRemove(url) => {
@@ -2654,7 +2711,144 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if !app.script_dialogs.is_empty() {
         draw_script_dialog(app, text, &mut p, w, h);
     }
+    sync_a11y(app, &mut p);
 }
+
+/// Accessible name + role for one chrome action. Labels come
+/// from the i18n catalog where the chrome string exists.
+fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
+    use ui::Role;
+    match action {
+        Action::Tab(i) => {
+            let title = app
+                .session
+                .tabs()
+                .get(*i)
+                .map(|t| t.title().to_string())
+                .unwrap_or_default();
+            (title, Role::Tab)
+        }
+        Action::CloseTab(_) => ("Close tab".into(), Role::Button),
+        Action::NewTab => (app.tr("new_tab"), Role::Button),
+        Action::Back => (app.tr("back"), Role::Button),
+        Action::Forward => (app.tr("forward"), Role::Button),
+        Action::Reload => (app.tr("reload"), Role::Button),
+        Action::Home => (app.tr("home"), Role::Button),
+        Action::AddressFocus => (app.tr("address_placeholder"), Role::TextField),
+        Action::Star => ("Bookmark this page".into(), Role::ToggleButton),
+        Action::FindToggle => (app.tr("find"), Role::Button),
+        Action::DownloadsPage => (app.tr("downloads"), Role::Button),
+        Action::MenuToggle => (app.tr("menu"), Role::Button),
+        Action::Theme(kind) => (format!("Theme {kind:?}"), Role::RadioButton),
+        Action::Bookmark(url) | Action::Tile(url) | Action::HistoryOpen(url) => {
+            (url.clone(), Role::Link)
+        }
+        Action::MenuItem(name) => (name.replace('-', " "), Role::MenuItem),
+        Action::Toggle(name) => (name.replace('-', " "), Role::CheckBox),
+        Action::Tracking(level) => (format!("Tracking protection {level:?}"), Role::RadioButton),
+        Action::Engine(engine) => (format!("Search engine {}", engine.name()), Role::RadioButton),
+        Action::ClearOpen => (app.tr("clear_data"), Role::Button),
+        Action::ClearToggle(name) => (format!("Clear {name}"), Role::CheckBox),
+        Action::ClearConfirm => (app.tr("clear_now"), Role::Button),
+        Action::ClearCancel | Action::PickerCancel | Action::PrintClose => {
+            (app.tr("cancel"), Role::Button)
+        }
+        Action::FindNext => ("Next match".into(), Role::Button),
+        Action::FindPrev => ("Previous match".into(), Role::Button),
+        Action::FindClose => ("Close find".into(), Role::Button),
+        Action::ReaderOpen => ("Reader mode".into(), Role::Button),
+        Action::ReaderClose => ("Close reader".into(), Role::Button),
+        Action::AutofillClose => ("Close autofill".into(), Role::Button),
+        Action::HistoryRemove(_) => ("Remove from history".into(), Role::Button),
+        Action::BookmarkRemove(_) => ("Remove bookmark".into(), Role::Button),
+        Action::DownloadPauseResume(_) => ("Pause or resume download".into(), Role::Button),
+        Action::DownloadCancel(_) => ("Cancel download".into(), Role::Button),
+        Action::ClearFinishedDownloads => ("Clear finished downloads".into(), Role::Button),
+        Action::SettingsPage => (app.tr("settings"), Role::Button),
+        Action::Link { url, .. } => (url.clone(), Role::Link),
+        Action::PrintOpen => ("Print".into(), Role::Button),
+        Action::PrintSavePdf => ("Save as PDF".into(), Role::Button),
+        Action::PrintCycle(name) => (name.replace('-', " "), Role::Button),
+        Action::PrintScale(_) => ("Print scale".into(), Role::Button),
+        Action::FindCase => ("Match case".into(), Role::CheckBox),
+        Action::FindWord => ("Whole word".into(), Role::CheckBox),
+        Action::ReaderAdjust(name) => (name.replace('-', " "), Role::Button),
+        Action::ManagerFocus => ("Search".into(), Role::TextField),
+        Action::ZoomStep(_) | Action::ZoomReset => ("Zoom".into(), Role::Button),
+        Action::PickerOption(_) => ("Option".into(), Role::ListItem),
+        Action::PickerColor(color) => (format!("Color {color}"), Role::Button),
+        Action::PickerFileRow(_) => ("File".into(), Role::ListItem),
+        Action::PickerUp => ("Up one folder".into(), Role::Button),
+        Action::PickerConfirm => ("Choose".into(), Role::Button),
+        Action::ScriptDialogOk => (app.tr("ok"), Role::Button),
+        Action::LanguageCycle => (app.tr("language"), Role::Button),
+    }
+}
+
+/// Sync this frame's hit registry (chrome actions + page form
+/// controls) into SuiteA11y and paint the focus ring. One
+/// registry for pointer, keyboard and AT.
+fn sync_a11y(app: &mut App, p: &mut Painter) {
+    use crabby_suite_ui::chrome::{HitMeta, Hits};
+    let mut hits = Hits::default();
+    let mut actions: Vec<Option<Action>> = Vec::new();
+    for (rect, action) in app.hits.clone() {
+        let (label, role) = action_a11y(app, &action);
+        let id = format!("a{}", actions.len());
+        hits.push_semantic(rect, id, HitMeta::button(label).role(role));
+        actions.push(Some(action));
+    }
+    for (rect, control) in app.control_rects.clone() {
+        let (label, role) = match &control.kind {
+            ControlKind::Checkbox => (control.name.clone(), ui::Role::CheckBox),
+            ControlKind::Radio => (control.name.clone(), ui::Role::RadioButton),
+            ControlKind::Text { .. } | ControlKind::TextArea { .. } => {
+                (control.name.clone(), ui::Role::TextField)
+            }
+            ControlKind::Select { .. } => (control.name.clone(), ui::Role::List),
+            ControlKind::Progress { .. } | ControlKind::Meter { .. } => {
+                (control.name.clone(), ui::Role::ProgressBar)
+            }
+            _ => (
+                if control.value.is_empty() {
+                    control.name.clone()
+                } else {
+                    control.value.clone()
+                },
+                ui::Role::Button,
+            ),
+        };
+        let label = if label.is_empty() {
+            "Form control".to_string()
+        } else {
+            label
+        };
+        let id = format!("a{}", actions.len());
+        hits.push_semantic(
+            rect,
+            id,
+            HitMeta::button(label)
+                .role(role)
+                .checked(control.checked)
+                .disabled(control.disabled),
+        );
+        actions.push(None);
+    }
+    app.a11y_control_start = app.hits.len();
+    app.a11y_actions = actions;
+    app.a11y.set_rtl(app.locale.is_rtl());
+    app.a11y.sync_hits(&hits);
+    if app.a11y_focus_pending {
+        app.a11y_focus_pending = false;
+        for _ in 0..4 {
+            app.a11y.handle_key(crabby_suite_ui::A11yKey::Tab);
+        }
+        app.a11y.sync_hits(&hits);
+    }
+    let pal = app.a11y.palette(app.theme.kind);
+    app.a11y.draw_focus_ring(p, &pal);
+}
+
 
 /// Modal `alert()` dialog from a page script. Opaque dialog
 /// surface in every theme, Glass included.
@@ -2680,7 +2874,7 @@ fn draw_script_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f3
     p.border(rect, 16.0, 1.0, t.border);
     text.draw(
         p,
-        "Page dialog",
+        &app.tr("page_dialog"),
         rect.x() + 28.0,
         rect.y() + 40.0,
         17.0,
@@ -2742,7 +2936,7 @@ fn draw_script_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f3
         );
     }
     let ok = Rect::new(rect.right() - 140.0, rect.bottom() - 60.0, 112.0, 38.0);
-    button(app, text, p, ok, "OK", true, Action::ScriptDialogOk);
+    button(app, text, p, ok, &app.tr("ok"), true, Action::ScriptDialogOk);
 }
 
 /// Print preview: sheet preview left, settings right (Edge-like).
@@ -3031,9 +3225,8 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     // Window caption hint (familiar Windows layout; the OS draws
     // the real caption buttons above this strip in a framed window).
     let label = format!(
-        "Crabby Browser  ·  {} tab{}",
-        count,
-        if count == 1 { "" } else { "s" }
+        "Crabby Browser  ·  {}",
+        crabby_browser::i18n::tabs_label(&app.locale, count)
     );
     text.draw_right(
         p,
@@ -3116,7 +3309,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         icon_globe(p, Point::new(addr.x() + 20.0, cy), 8.0, t.text_muted);
     }
     let (shown, color) = if app.address.is_empty() && !app.address_focused {
-        ("Search or enter web address".to_string(), t.text_faint)
+        (app.tr("address_placeholder"), t.text_faint)
     } else {
         (app.address.clone(), t.text)
     };
@@ -4015,12 +4208,13 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     app.sync_stores();
     let t = app.theme;
     let col = column(content, 920.0);
+    let settings_title = app.tr("settings");
     let mut y = page_title(
         app,
         text,
         p,
         col,
-        "Settings",
+        &settings_title,
         "Third-party cookie blocking is enforced by the engine. No telemetry.",
     );
     // Tracking protection card.
@@ -4111,7 +4305,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     y += card2.height() + 16.0;
 
     // Search engine + clear data row.
-    let card3 = Rect::new(col.x(), y, col.width(), 92.0);
+    let card3 = Rect::new(col.x(), y, col.width(), 164.0);
     card(p, app, card3);
     text.draw(
         p,
@@ -4143,14 +4337,43 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         app.privacy.search_engine,
         Action::Engine,
     );
-    y += 108.0;
+    // Language row: cycles en/es/fr/de/ar, persisted.
+    text.draw(
+        p,
+        &app.tr("language"),
+        card3.x() + 24.0,
+        card3.y() + 104.0,
+        15.5,
+        t.text,
+    );
+    let language_note = app.tr("language_note");
+    let language_note = text.fit(&language_note, 13.0, card3.width() - 400.0);
+    text.draw(
+        p,
+        &language_note,
+        card3.x() + 24.0,
+        card3.y() + 125.0,
+        13.0,
+        t.text_muted,
+    );
+    let lang_btn = Rect::new(card3.right() - 356.0, card3.y() + 100.0, 332.0, 36.0);
+    button(
+        app,
+        text,
+        p,
+        lang_btn,
+        crabby_browser::i18n::language_name(&app.locale.language),
+        false,
+        Action::LanguageCycle,
+    );
+    y += 180.0;
     let clear_btn = Rect::new(col.x(), y, 220.0, 38.0);
     button(
         app,
         text,
         p,
         clear_btn,
-        "Clear browsing data",
+        &app.tr("clear_data"),
         true,
         Action::ClearOpen,
     );
@@ -6240,7 +6463,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     icon_shield(p, Point::new(rect.x() + 34.0, rect.y() + 38.0), 12.0, CRAB);
     text.draw(
         p,
-        "Clear browsing data",
+        &app.tr("clear_data"),
         rect.x() + 56.0,
         rect.y() + 44.0,
         19.0,
@@ -6329,14 +6552,14 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         hit(app, row, Action::ClearToggle(name));
     }
     let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
-    button(app, text, p, cancel, "Cancel", false, Action::ClearCancel);
+    button(app, text, p, cancel, &app.tr("cancel"), false, Action::ClearCancel);
     let confirm = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
     button(
         app,
         text,
         p,
         confirm,
-        "Clear now",
+        &app.tr("clear_now"),
         true,
         Action::ClearConfirm,
     );
@@ -6345,6 +6568,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
 // ---------- entry ----------
 struct Args {
     theme: Option<ThemeKind>,
+    lang: Option<String>,
     render: Option<String>,
     page: Option<String>,
     demo: bool,
@@ -6355,7 +6579,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -6373,6 +6597,7 @@ fn parse_theme(s: &str) -> Option<ThemeKind> {
 fn parse_args() -> Args {
     let mut args = Args {
         theme: None,
+        lang: None,
         render: None,
         page: None,
         demo: false,
@@ -6384,6 +6609,7 @@ fn parse_args() -> Args {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--help" | "-h" => args.help = true,
+            "--lang" => args.lang = it.next(),
             "--once" => args.once = true,
             "--demo" => args.demo = true,
             "--theme" => args.theme = it.next().and_then(|v| parse_theme(&v)),
@@ -6427,6 +6653,16 @@ fn apply_page(app: &mut App, page: &str) {
         "mapset" => app.load_map_set_demo_page(),
         "mediaqueries" => app.load_media_queries_demo_page(),
         "cssgen" => app.load_css_generated_demo_page(),
+        "a11y-focus" => {
+            app.navigate_input(InternalPage::Start.url());
+            app.a11y_focus_pending = true;
+            app.status =
+                "Keyboard focus: Tab / Shift+Tab moves, Enter or Space activates".into();
+        }
+        "i18n" => {
+            app.set_language("es");
+            app.navigate_input(InternalPage::Settings.url());
+        }
         "cssvars" => app.load_css_variables_demo_page(),
         "csscalc" => app.load_css_calc_demo_page(),
         "csscolors" => app.load_css_colors_demo_page(),
@@ -6635,6 +6871,9 @@ fn main() {
         })
         .unwrap_or(ThemeKind::Light);
     let mut app = App::new(theme_for(kind));
+    if let Some(lang) = &args.lang {
+        app.set_language(lang);
+    }
     let render_path = args
         .render
         .clone()
@@ -6892,6 +7131,38 @@ fn main() {
                     app.script_dialogs.pop_front();
                 } else if app.picker_key(key) {
                     // consumed by the open picker
+                } else if key == Key::Tab
+                    && !primary
+                    && !app.address_focused
+                    && !app.find_open
+                    && !app.manager_focused
+                {
+                    use crabby_suite_ui::{A11yKey, A11yKeyOutcome};
+                    let outcome = app.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    if let A11yKeyOutcome::Focused(_) = outcome {
+                        app.status =
+                            "Keyboard focus moved (Enter or Space activates)".into();
+                    }
+                } else if matches!(key, Key::Enter | Key::Space)
+                    && !app.address_focused
+                    && !app.find_open
+                    && !app.manager_focused
+                    && app.focused_control().is_none()
+                    && app.a11y.focused_id().is_some()
+                {
+                    use crabby_suite_ui::{A11yKey, A11yKeyOutcome};
+                    let outcome = app.a11y.handle_key(if key == Key::Enter {
+                        A11yKey::Enter
+                    } else {
+                        A11yKey::Space
+                    });
+                    if let A11yKeyOutcome::Activate(id) = outcome {
+                        app.a11y_activate(&id);
+                    }
                 } else if !primary
                     && !app.address_focused
                     && app.focused_control().is_some_and(|control| {

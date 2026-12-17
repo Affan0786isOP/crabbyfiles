@@ -57,6 +57,7 @@ pub mod autofill;
 pub mod engine;
 pub mod forms;
 pub mod gzip;
+pub mod i18n;
 pub mod js;
 pub mod library;
 pub mod netstate;
