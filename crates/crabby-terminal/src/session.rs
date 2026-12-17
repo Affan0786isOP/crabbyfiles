@@ -8,8 +8,39 @@ use crate::core::TermGrid;
 use crate::profiles::{ProfileKind, ResolvedProfile};
 use crate::shell_integration::ShellIntegration;
 use platform::{Key, Modifiers};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// Geometry caps: the renderer is trusted, but a hand-built or
+/// agent-driven size must not turn into a cols*rows allocation
+/// (or overflow) in the grid. 1024x512 cells is far past any
+/// real pane (an 8K-wide window at minimum font is ~800 cols).
+pub const MAX_COLS: usize = 1024;
+pub const MAX_ROWS: usize = 512;
+/// PTY output drained per `poll`: a `yes`-style flood must not
+/// monopolise one frame; the rest stays queued for the next
+/// poll (the main loop polls every 50 ms). The reader channel
+/// is likewise bounded, so a tab nobody polls applies
+/// backpressure to the child instead of queueing without limit.
+pub const MAX_POLL_BYTES: usize = 1024 * 1024;
+const PTY_CHANNEL_CHUNKS: usize = 128;
+/// Input waiting for a child that is not reading. Past this,
+/// excess input is dropped rather than blocking the UI on a
+/// full PTY buffer or growing without bound.
+pub const MAX_WRITE_QUEUE: usize = 4 * 1024 * 1024;
+/// Clipboard paste accepted in one go (truncated on a char
+/// boundary past this; see README).
+pub const MAX_PASTE_BYTES: usize = 1024 * 1024;
+/// Largest OSC payload scanned for shell integration. OSC 7
+/// percent-encoding can triple a 4 KiB cwd, so this is well
+/// past the old 4 KiB scan cap that silently dropped long
+/// directory reports.
+const MAX_OSC_PAYLOAD: usize = 16 * 1024;
+
+fn clamp_geometry(cols: usize, rows: usize) -> (usize, usize) {
+    (cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS))
+}
 
 /// An image placement (sixel or kitty) intersecting the
 /// visible window. `row` is the window row of the image top
@@ -56,6 +87,19 @@ pub struct TabSession {
     pub shell: ShellIntegration,
     /// Partial OSC sequence carried across PTY read chunks.
     osc_carry: Vec<u8>,
+    /// Inside an over-cap OSC string that has not terminated
+    /// yet: bytes are string content, not ground text, until
+    /// BEL / ST / an aborting ESC.
+    osc_overflow: bool,
+    /// Input not yet accepted by the PTY (child not reading).
+    /// Drained on `poll` and on every new write attempt; on
+    /// Unix the master is non-blocking so this never stalls
+    /// the UI thread.
+    write_queue: VecDeque<u8>,
+    /// Child process exit observed via waitpid/WaitForSingleObject
+    /// (output may still be draining; `exited` is only set once
+    /// the drain runs dry or EOF arrives).
+    child_exited: bool,
     started: Instant,
 }
 
@@ -70,6 +114,18 @@ impl TabSession {
         cols: usize,
         rows: usize,
     ) -> Self {
+        let (cols, rows) = clamp_geometry(cols, rows);
+        // A restored cwd may have been deleted since the session
+        // file was written. Spawn in the nearest existing
+        // ancestor and report that, instead of the child
+        // silently landing in the app's cwd while the status
+        // bar claims the vanished directory.
+        let cwd_buf = cwd
+            .ancestors()
+            .find(|p| p.is_dir())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| cwd.to_path_buf());
+        let cwd = cwd_buf.as_path();
         let mut grid = TermGrid::new(cols, rows);
         let (pty, status, exited) = match resolved {
             Some(profile) => match pty::PtySession::spawn(&profile, cwd, cols, rows) {
@@ -117,6 +173,9 @@ impl TabSession {
             last_size: (0, 0),
             shell: ShellIntegration::new(),
             osc_carry: Vec::new(),
+            osc_overflow: false,
+            write_queue: VecDeque::new(),
+            child_exited: false,
             started: Instant::now(),
         }
     }
@@ -177,6 +236,10 @@ impl TabSession {
     /// Visible row as owned cell views (the grid type itself is
     /// `pub(crate)` in the included module).
     pub fn visible_line(&self, offset: usize, row: usize) -> Option<Vec<CellView>> {
+        // A stale offset (scrollback trimmed since it was set)
+        // clamps to the oldest retained line instead of
+        // rendering blank padding.
+        let offset = offset.min(self.grid.scrollback_len());
         self.grid.visible_line(offset, row).map(|line| {
             line.iter()
                 .map(|c| CellView {
@@ -191,6 +254,7 @@ impl TabSession {
     /// Image placements (sixel + kitty, z-sorted) visible at
     /// scroll `offset`.
     pub fn visible_images(&self, offset: usize) -> Vec<ImageView> {
+        let offset = offset.min(self.grid.scrollback_len());
         self.grid
             .visible_images(offset)
             .into_iter()
@@ -212,133 +276,183 @@ impl TabSession {
         self.grid.image_count()
     }
     pub fn title(&self) -> String {
-        if self.grid.title.is_empty() {
+        // OSC titles are untrusted program output: strip control
+        // characters (they would otherwise reach tab labels,
+        // a11y names and logs verbatim) and cap the length.
+        let cleaned: String = self
+            .grid
+            .title
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(256)
+            .collect();
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
             self.kind.label().to_string()
         } else {
-            self.grid.title.clone()
+            cleaned.to_string()
         }
     }
 
     /// Drain PTY output; sync grid+PTY size. True when changed.
+    /// At most `MAX_POLL_BYTES` is fed per call; a flooding
+    /// child leaves the rest queued (bounded channel) for the
+    /// next poll instead of freezing the frame or growing
+    /// memory without limit.
     pub fn poll(&mut self, cols: usize, rows: usize) -> bool {
         let mut dirty = false;
-        if (cols, rows) != self.last_size && cols > 0 && rows > 0 {
-            self.last_size = (cols, rows);
-            self.grid.resize(cols, rows);
-            if let Some(pty) = &self.pty {
-                let (cw, ch) = self.grid.cell_pixel_size();
-                pty.resize(cols, rows, cols * cw, rows * ch);
+        if cols > 0 && rows > 0 {
+            let (cols, rows) = clamp_geometry(cols, rows);
+            if (cols, rows) != self.last_size {
+                self.last_size = (cols, rows);
+                self.grid.resize(cols, rows);
+                self.scroll_offset = self.scroll_offset.min(self.grid.scrollback_len());
+                if let Some(pty) = &self.pty {
+                    let (cw, ch) = self.grid.cell_pixel_size();
+                    pty.resize(cols, rows, cols * cw, rows * ch);
+                }
+                dirty = true;
             }
-            dirty = true;
         }
         // Drain first (borrow rules), then feed.
         let mut chunks: Vec<Vec<u8>> = Vec::new();
         let mut eof = false;
-        let mut exited_poll = false;
         if let Some(pty) = &mut self.pty {
-            loop {
-                match pty.rx.try_recv() {
-                    Ok(bytes) if bytes.is_empty() => {
-                        eof = true;
-                        break;
-                    }
-                    Ok(bytes) => chunks.push(bytes),
-                    Err(_) => break,
-                }
+            let (taken, hit_eof) = take_poll_chunks(&pty.rx);
+            chunks = taken;
+            eof = hit_eof;
+            if pty.poll_exited() && !self.child_exited {
+                self.child_exited = true;
+                dirty = true;
             }
-            exited_poll = pty.poll_exited();
         }
+        let drained = !chunks.is_empty();
         for bytes in &chunks {
             self.feed_output(bytes);
             dirty = true;
         }
-        if eof && !self.exited {
+        // Child exit with nothing left to drain is final even
+        // without EOF (a grandchild can hold the PTY open
+        // forever; waiting for EOF would leave the tab claiming
+        // a live shell and dirtying every poll).
+        if (eof || (self.child_exited && !drained)) && !self.exited {
             self.exited = true;
             self.status = format!("{} exited", self.kind.label());
             dirty = true;
         }
-        if exited_poll && !self.exited {
-            // Output may still be draining; EOF marks status.
+        if self.flush_write_queue() {
             dirty = true;
         }
         dirty
     }
 
-    /// Feed raw PTY output: scan for OSC 133/7/8 first (shell
-    /// integration marks + cwd), then hand the bytes to the grid.
-    /// Mark lines are absolute (scrollback + cursor row) at the
-    /// start of the chunk, advanced by newlines preceding each
-    /// sequence inside the chunk — exact for the common case of a
-    /// prompt emitted at a line start, approximate mid-chunk when
-    /// output scrolls (documented in shell_integration.rs).
+    /// Queue input for the PTY, dropping whatever exceeds
+    /// `MAX_WRITE_QUEUE` (a child that stopped reading must not
+    /// turn pasted/typed input into unbounded memory).
+    fn queue_write(&mut self, bytes: &[u8]) {
+        let room = MAX_WRITE_QUEUE.saturating_sub(self.write_queue.len());
+        self.write_queue.extend(bytes.iter().take(room).copied());
+    }
+
+    /// Push queued input at the PTY. True when bytes moved.
+    /// With no PTY (missing profile / failed spawn) the queue
+    /// is discarded: there is nowhere for it to go.
+    fn flush_write_queue(&mut self) -> bool {
+        if self.write_queue.is_empty() {
+            return false;
+        }
+        let Some(pty) = &self.pty else {
+            self.write_queue.clear();
+            return false;
+        };
+        // Write from a contiguous slice; rotate once up front
+        // rather than copying per partial write.
+        let buf = self.write_queue.make_contiguous();
+        let len = buf.len();
+        let written = pty.write(buf);
+        self.write_queue.drain(..written.min(len));
+        written > 0
+    }
+
+    /// Feed raw PTY output: scan for OSC shell-integration
+    /// sequences first (marks + cwd), then hand the bytes to
+    /// the grid. Mark lines are absolute (scrollback + cursor
+    /// row) at the start of the chunk, advanced by newlines
+    /// preceding each sequence inside the chunk — exact for the
+    /// common case of a prompt emitted at a line start,
+    /// approximate mid-chunk when output scrolls (documented
+    /// in shell_integration.rs). After the grid consumes the
+    /// chunk, shell marks and a scrolled-up viewport are
+    /// re-anchored by however many lines scrollback dropped.
     pub fn feed_output(&mut self, bytes: &[u8]) {
         let mut buf = std::mem::take(&mut self.osc_carry);
         buf.extend_from_slice(bytes);
         let base_line = self.grid.scrollback_len() + self.grid.cursor_y;
         let now_ms = self.started.elapsed().as_millis() as u64;
-        let mut i = 0usize;
-        let mut newlines = 0usize;
-        let mut carry_from: Option<usize> = None;
-        while i < buf.len() {
-            if buf[i] == b'\n' {
-                newlines += 1;
-                i += 1;
-                continue;
-            }
-            if buf[i] == 0x1b && buf.get(i + 1) == Some(&b']') {
-                // Find terminator: BEL or ESC \\
-                let mut j = i + 2;
-                let mut term: Option<usize> = None;
-                while j < buf.len() {
-                    if buf[j] == 0x07 {
-                        term = Some(j);
-                        break;
-                    }
-                    if buf[j] == 0x1b && buf.get(j + 1) == Some(&b'\\') {
-                        term = Some(j);
-                        break;
-                    }
-                    if j - i > 4096 {
-                        break;
-                    }
-                    j += 1;
-                }
-                match term {
-                    Some(end) => {
-                        let payload = String::from_utf8_lossy(&buf[i + 2..end]).into_owned();
-                        self.shell.on_osc(&payload, base_line + newlines, now_ms);
-                        // Skip past terminator.
-                        i = if buf[end] == 0x07 { end + 1 } else { end + 2 };
-                        continue;
-                    }
-                    None => {
-                        if buf.len() - i <= 4096 {
-                            carry_from = Some(i);
-                        }
-                        break;
-                    }
-                }
-            }
-            i += 1;
-        }
-        if let Some(from) = carry_from {
-            self.osc_carry = buf[from..].to_vec();
-        }
+        scan_osc(
+            &buf,
+            base_line,
+            now_ms,
+            &mut self.shell,
+            &mut self.osc_carry,
+            &mut self.osc_overflow,
+        );
+
+        let retained_before = self.grid.scrollback_len();
+        let dropped_before = self.grid.dropped_scrollback_lines();
+        let total_before = retained_before + dropped_before;
         self.grid.feed(bytes);
+        let retained_after = self.grid.scrollback_len();
+        let dropped_delta = self
+            .grid
+            .dropped_scrollback_lines()
+            .saturating_sub(dropped_before);
+        if dropped_delta > 0 {
+            // Prompt marks are absolute lines; without this they
+            // drift by every evicted/cleared line and gutter
+            // dots / jump-to-prompt land on the wrong text.
+            self.shell.on_scrollback_trim(dropped_delta);
+        }
+        if self.scroll_offset > 0 {
+            let total_after = retained_after + self.grid.dropped_scrollback_lines();
+            if dropped_delta > total_after.saturating_sub(total_before) {
+                // More dropped than pushed: ED 3 cleared the
+                // scrollback the user was reading. Snap to the
+                // live screen instead of pointing the offset at
+                // unrelated new lines.
+                self.scroll_offset = 0;
+            } else {
+                // Keep the same lines in view as new output
+                // pushes scrollback up (eviction at the cap is
+                // absorbed by the clamp to retained lines).
+                let pushed = total_after.saturating_sub(total_before);
+                self.scroll_offset = self
+                    .scroll_offset
+                    .saturating_add(pushed)
+                    .min(retained_after);
+            }
+        }
         // Kitty graphics replies / DA / DSR / XTWINOPS answers
-        // go back to the program that asked.
+        // go back to the program that asked, in stream order
+        // behind any input already queued.
         let responses = self.grid.take_responses();
         if !responses.is_empty() {
-            if let Some(pty) = &self.pty {
-                pty.write(&responses);
-            }
+            self.queue_write(&responses);
+            self.flush_write_queue();
         }
-        if let Some(cwd) = &self.shell.cwd {
-            let cwd = PathBuf::from(cwd);
-            if cwd != self.cwd {
-                self.cwd = cwd;
-                if !self.exited {
-                    self.status = format!("{} \u{b7} {}", self.kind.label(), self.cwd.display());
+        if let Some(cwd) = self.shell.cwd.clone() {
+            // OSC 7 is program output: only adopt an absolute,
+            // control-free, bounded path. A relative or crafted
+            // report must not redirect session restore / new
+            // tabs or inject into the status bar.
+            if adoptable_cwd(&cwd) {
+                let cwd = PathBuf::from(&cwd);
+                if cwd != self.cwd {
+                    self.cwd = cwd;
+                    if !self.exited {
+                        self.status =
+                            format!("{} \u{b7} {}", self.kind.label(), self.cwd.display());
+                    }
                 }
             }
         }
@@ -355,9 +469,15 @@ impl TabSession {
     /// otherwise the safe sanitized plain paste (newlines act as
     /// Enter). Returns `Some(bracketed)` when something was
     /// sent, `None` for a paste that sanitized to nothing.
+    /// Input past `MAX_PASTE_BYTES` is truncated on a char
+    /// boundary rather than queued without bound.
     pub fn paste_text(&mut self, text: &str) -> Option<bool> {
         let bracketed = self.grid.bracketed_paste;
-        let prepared = crate::selection::prepare_paste(text, bracketed);
+        let mut end = text.len().min(MAX_PASTE_BYTES);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let prepared = crate::selection::prepare_paste(&text[..end], bracketed);
         if prepared.is_empty() {
             return None;
         }
@@ -367,87 +487,40 @@ impl TabSession {
 
     pub fn send_text(&mut self, text: &str) {
         self.scroll_offset = 0;
-        if let Some(pty) = &self.pty {
-            pty.write(text.as_bytes());
-        }
+        self.queue_write(text.as_bytes());
+        self.flush_write_queue();
     }
 
     /// Key event to PTY bytes (printable text arrives via
     /// `send_text`). Shift+PageUp/Down scrolls scrollback.
+    /// Modifiers are encoded xterm-style (`CSI 1;5C` for
+    /// Ctrl+Right, `CSI 3;2~` for Shift+Delete, ESC prefix
+    /// for Alt) instead of being silently dropped; Meta
+    /// (Cmd/Win) combos are the app's, never the child's.
     pub fn send_key(&mut self, key: Key, mods: Modifiers) -> bool {
-        let bytes: &[u8] = match key {
-            Key::Enter => b"\r",
-            Key::Backspace => b"\x7f",
-            Key::Tab => {
-                if mods.shift {
-                    b"\x1b[Z"
-                } else {
-                    b"\t"
-                }
-            }
-            Key::Escape => b"\x1b",
-            Key::Up => b"\x1b[A",
-            Key::Down => b"\x1b[B",
-            Key::Right => b"\x1b[C",
-            Key::Left => b"\x1b[D",
-            Key::Home => b"\x1b[H",
-            Key::End => b"\x1b[F",
-            Key::Delete => b"\x1b[3~",
-            Key::PageUp => {
-                if mods.shift {
+        if mods.meta {
+            return false;
+        }
+        if mods.shift && !mods.ctrl && !mods.alt {
+            match key {
+                Key::PageUp => {
                     self.scroll_offset =
                         (self.scroll_offset + self.grid.rows).min(self.grid.scrollback_len());
                     return true;
                 }
-                b"\x1b[5~"
-            }
-            Key::PageDown => {
-                if mods.shift {
+                Key::PageDown => {
                     self.scroll_offset = self.scroll_offset.saturating_sub(self.grid.rows);
                     return true;
                 }
-                b"\x1b[6~"
+                _ => {}
             }
-            Key::F(n) => match n {
-                1 => b"\x1bOP",
-                2 => b"\x1bOQ",
-                3 => b"\x1bOR",
-                4 => b"\x1bOS",
-                5 => b"\x1b[15~",
-                6 => b"\x1b[17~",
-                7 => b"\x1b[18~",
-                8 => b"\x1b[19~",
-                9 => b"\x1b[20~",
-                10 => b"\x1b[21~",
-                11 => b"\x1b[23~",
-                12 => b"\x1b[24~",
-                _ => return false,
-            },
-            Key::Char(c) if mods.ctrl => {
-                let lower = c.to_ascii_lowercase();
-                let byte = match lower {
-                    'a'..='z' => lower as u8 - b'a' + 1,
-                    '[' => 0x1b,
-                    '\\' => 0x1c,
-                    ']' => 0x1d,
-                    '^' => 0x1e,
-                    '_' => 0x1f,
-                    ' ' => 0,
-                    _ => return false,
-                };
-                self.scroll_offset = 0;
-                if let Some(pty) = &self.pty {
-                    pty.write(&[byte]);
-                }
-                return true;
-            }
-            Key::Char(_) | Key::Space => return false,
-            _ => return false,
+        }
+        let Some(bytes) = encode_key(key, mods) else {
+            return false;
         };
         self.scroll_offset = 0;
-        if let Some(pty) = &self.pty {
-            pty.write(bytes);
-        }
+        self.queue_write(&bytes);
+        self.flush_write_queue();
         true
     }
 
@@ -484,7 +557,7 @@ impl TabSession {
     /// in scrollback; live-screen lines snap back to the bottom.
     pub fn reveal_line(&mut self, idx: usize) {
         let total = self.grid.scrollback_len() + self.grid.rows;
-        if idx + self.grid.rows >= total {
+        if idx >= total.saturating_sub(self.grid.rows) {
             self.scroll_offset = 0;
             return;
         }
@@ -497,13 +570,271 @@ impl TabSession {
     /// Absolute line index of the top visible row, for mapping
     /// find matches onto painted rows.
     pub fn top_line(&self) -> usize {
-        (self.grid.scrollback_len() + self.grid.rows)
-            .saturating_sub(self.grid.rows + self.scroll_offset)
+        let offset = self.scroll_offset.min(self.grid.scrollback_len());
+        self.grid.scrollback_len() - offset
     }
 
     pub fn scroll_by(&mut self, lines: isize) {
         let max = self.grid.scrollback_len() as isize;
-        self.scroll_offset = (self.scroll_offset as isize + lines).clamp(0, max) as usize;
+        self.scroll_offset = (self.scroll_offset as isize)
+            .saturating_add(lines)
+            .clamp(0, max) as usize;
+    }
+}
+
+/// xterm key encoding. `None` for keys the text path owns
+/// (plain/shifted characters and space) and unknown keys.
+fn encode_key(key: Key, mods: Modifiers) -> Option<Vec<u8>> {
+    // xterm modifier parameter: 1 + shift(1) + alt(2) + ctrl(4).
+    let modifier = 1 + mods.shift as u8 + 2 * mods.alt as u8 + 4 * mods.ctrl as u8;
+    let modified = modifier > 1;
+    let csi_final = |final_byte: u8| -> Vec<u8> {
+        if modified {
+            format!("\x1b[1;{}{}", modifier, final_byte as char).into_bytes()
+        } else {
+            vec![0x1b, b'[', final_byte]
+        }
+    };
+    let csi_tilde = |n: u8| -> Vec<u8> {
+        if modified {
+            format!("\x1b[{n};{modifier}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        }
+    };
+    let alt_prefix = |mut bytes: Vec<u8>| -> Vec<u8> {
+        if mods.alt {
+            bytes.insert(0, 0x1b);
+        }
+        bytes
+    };
+    Some(match key {
+        Key::Enter => alt_prefix(vec![b'\r']),
+        Key::Backspace if mods.ctrl => alt_prefix(vec![0x08]),
+        Key::Backspace => alt_prefix(vec![0x7f]),
+        Key::Tab if mods.shift => b"\x1b[Z".to_vec(),
+        Key::Tab => alt_prefix(vec![b'\t']),
+        Key::Escape => alt_prefix(vec![0x1b]),
+        Key::Up => csi_final(b'A'),
+        Key::Down => csi_final(b'B'),
+        Key::Right => csi_final(b'C'),
+        Key::Left => csi_final(b'D'),
+        Key::Home => csi_final(b'H'),
+        Key::End => csi_final(b'F'),
+        Key::Delete => csi_tilde(3),
+        Key::PageUp => csi_tilde(5),
+        Key::PageDown => csi_tilde(6),
+        Key::F(n @ 1..=4) if modified => csi_final(b'P' + n - 1),
+        Key::F(1) => b"\x1bOP".to_vec(),
+        Key::F(2) => b"\x1bOQ".to_vec(),
+        Key::F(3) => b"\x1bOR".to_vec(),
+        Key::F(4) => b"\x1bOS".to_vec(),
+        Key::F(n @ 5..=12) => csi_tilde([15, 17, 18, 19, 20, 21, 23, 24][(n - 5) as usize]),
+        Key::Char(c) if mods.ctrl => {
+            let lower = c.to_ascii_lowercase();
+            let byte = match lower {
+                'a'..='z' => lower as u8 - b'a' + 1,
+                '[' => 0x1b,
+                '\\' => 0x1c,
+                ']' => 0x1d,
+                '^' => 0x1e,
+                '_' | '-' => 0x1f,
+                '@' | ' ' => 0,
+                '?' => 0x7f,
+                _ => return None,
+            };
+            alt_prefix(vec![byte])
+        }
+        Key::Char(c) if mods.alt => {
+            let mut bytes = vec![0x1b];
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            bytes
+        }
+        Key::Space if mods.ctrl => alt_prefix(vec![0]),
+        Key::Space if mods.alt => vec![0x1b, b' '],
+        _ => return None,
+    })
+}
+
+/// Take queued PTY chunks up to the per-poll byte budget.
+/// An empty chunk is the reader's EOF marker. At least one
+/// chunk is always taken so an oversized single chunk cannot
+/// wedge the drain.
+fn take_poll_chunks(rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> (Vec<Vec<u8>>, bool) {
+    let mut chunks = Vec::new();
+    let mut total = 0usize;
+    loop {
+        if total >= MAX_POLL_BYTES {
+            return (chunks, false);
+        }
+        match rx.try_recv() {
+            Ok(bytes) if bytes.is_empty() => return (chunks, true),
+            Ok(bytes) => {
+                total += bytes.len();
+                chunks.push(bytes);
+            }
+            Err(_) => return (chunks, false),
+        }
+    }
+}
+
+/// Whether an OSC 7 report may become the tab's cwd: absolute
+/// (POSIX, UNC, or Windows drive), bounded, control-free.
+fn adoptable_cwd(cwd: &str) -> bool {
+    if cwd.is_empty() || cwd.len() > 4096 || cwd.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let b = cwd.as_bytes();
+    cwd.starts_with('/')
+        || cwd.starts_with("\\\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'/' || b[2] == b'\\'))
+}
+
+/// Scan one output chunk (carry prepended) for OSC shell
+/// sequences, mirroring the grid's string semantics: BEL or
+/// ST terminates, an ESC not followed by `\` aborts the string
+/// and starts a new escape, and an over-cap payload is
+/// consumed to its terminator (across chunks, via `overflow`)
+/// without being dispatched — a valid sequence later in the
+/// same chunk is still found. Only shell-relevant prefixes
+/// are decoded, and only as strict UTF-8 (a lossy decode
+/// would invent a cwd the shell never reported). Runs in
+/// linear time: terminator/abort positions are indexed once,
+/// so repeated unterminated `ESC ]` cannot force rescans.
+fn scan_osc(
+    buf: &[u8],
+    base_line: usize,
+    now_ms: u64,
+    shell: &mut ShellIntegration,
+    carry: &mut Vec<u8>,
+    overflow: &mut bool,
+) {
+    // Positions of BEL / ESC: the only bytes that can end or
+    // abort an OSC string.
+    let stops: Vec<usize> = buf
+        .iter()
+        .enumerate()
+        .filter(|(_, &b)| b == 0x07 || b == 0x1b)
+        .map(|(i, _)| i)
+        .collect();
+    let next_stop = |from: usize| -> Option<usize> {
+        let idx = stops.partition_point(|&p| p < from);
+        stops.get(idx).copied()
+    };
+    let mut i = 0usize;
+    let mut newlines = 0usize;
+    if *overflow {
+        // Consume the tail of an over-cap string.
+        match next_stop(0) {
+            None => return,
+            Some(p) if buf[p] == 0x07 => {
+                *overflow = false;
+                i = p + 1;
+            }
+            Some(p) if p + 1 >= buf.len() => {
+                // Trailing ESC: might be ST split across chunks
+                // or an abort; carry it and stay in overflow
+                // until the next byte decides. The carry is
+                // prepended next chunk, where this branch sees
+                // ESC + next byte at position 0.
+                *carry = buf[p..].to_vec();
+                return;
+            }
+            Some(p) if buf[p + 1] == b'\\' => {
+                *overflow = false;
+                i = p + 2;
+            }
+            Some(p) => {
+                *overflow = false;
+                i = p;
+            }
+        }
+    }
+    while i < buf.len() {
+        // Skip ground text to the next newline or escape.
+        let Some(rel) = buf[i..].iter().position(|&b| b == b'\n' || b == 0x1b) else {
+            return;
+        };
+        i += rel;
+        if buf[i] == b'\n' {
+            newlines += 1;
+            i += 1;
+            continue;
+        }
+        // ESC: a trailing one may be half of `ESC ]` (or of a
+        // terminator) split across chunks — carry it.
+        if i + 1 >= buf.len() {
+            *carry = buf[i..].to_vec();
+            return;
+        }
+        if buf[i + 1] != b']' {
+            i += 1;
+            continue;
+        }
+        let payload_start = i + 2;
+        match next_stop(payload_start) {
+            None => {
+                if buf.len() - payload_start <= MAX_OSC_PAYLOAD {
+                    *carry = buf[i..].to_vec();
+                } else {
+                    *overflow = true;
+                }
+                return;
+            }
+            Some(end) if buf[end] == 0x07 => {
+                if end - payload_start <= MAX_OSC_PAYLOAD {
+                    dispatch_osc(
+                        &buf[payload_start..end],
+                        base_line + newlines,
+                        now_ms,
+                        shell,
+                    );
+                }
+                i = end + 1;
+            }
+            Some(end) if end + 1 >= buf.len() => {
+                // ESC at chunk end inside a string: carry the
+                // whole sequence if it still fits, else just
+                // the ESC in overflow mode.
+                if buf.len() - payload_start <= MAX_OSC_PAYLOAD {
+                    *carry = buf[i..].to_vec();
+                } else {
+                    *overflow = true;
+                    *carry = buf[end..].to_vec();
+                }
+                return;
+            }
+            Some(end) if buf[end + 1] == b'\\' => {
+                if end - payload_start <= MAX_OSC_PAYLOAD {
+                    dispatch_osc(
+                        &buf[payload_start..end],
+                        base_line + newlines,
+                        now_ms,
+                        shell,
+                    );
+                }
+                i = end + 2;
+            }
+            Some(end) => {
+                // Aborting ESC: the string is discarded and the
+                // escape is reprocessed (it may open a new OSC).
+                i = end;
+            }
+        }
+    }
+}
+
+fn dispatch_osc(payload: &[u8], line: usize, now_ms: u64, shell: &mut ShellIntegration) {
+    const PREFIXES: &[&[u8]] = &[b"133;", b"7;", b"633;", b"9;9;", b"1337;"];
+    if !PREFIXES.iter().any(|p| payload.starts_with(p)) {
+        return;
+    }
+    if let Ok(text) = std::str::from_utf8(payload) {
+        shell.on_osc(text, line, now_ms);
     }
 }
 
@@ -514,7 +845,9 @@ mod pty {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
-    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{sync_channel, Receiver};
+    use std::sync::Arc;
 
     #[repr(C)]
     struct Winsize {
@@ -536,12 +869,28 @@ mod pty {
         fn kill(pid: i32, sig: i32) -> i32;
         fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
         fn close(fd: i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
     }
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    const POLLIN: i16 = 0x1;
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
     #[cfg(target_os = "linux")]
     const TIOCSWINSZ: u64 = 0x5414;
     #[cfg(target_os = "macos")]
     const TIOCSWINSZ: u64 = 0x8008_7467;
     const SIGHUP: i32 = 1;
+    const SIGKILL: i32 = 9;
     const WNOHANG: i32 = 1;
 
     pub struct PtySession {
@@ -549,6 +898,8 @@ mod pty {
         child: i32,
         pub rx: Receiver<Vec<u8>>,
         exited: bool,
+        shutdown: Arc<AtomicBool>,
+        reader: Option<std::thread::JoinHandle<()>>,
     }
 
     impl PtySession {
@@ -573,6 +924,13 @@ mod pty {
             argv.push(std::ptr::null());
             let cwd_c = CString::new(cwd.as_os_str().as_bytes())
                 .unwrap_or_else(|_| CString::new("/").unwrap());
+            // TERM/COLORTERM for the child only: set before the
+            // fork, restore in the parent right after, so the
+            // app's own environment is not permanently rewritten
+            // (other subprocesses would inherit a terminal type
+            // that is not theirs).
+            let saved_term = std::env::var_os("TERM");
+            let saved_colorterm = std::env::var_os("COLORTERM");
             std::env::set_var("TERM", "xterm-256color");
             std::env::set_var("COLORTERM", "truecolor");
             let winsize = Winsize {
@@ -593,6 +951,18 @@ mod pty {
                     &winsize,
                 )
             };
+            // Parent (and fork failure): restore our environment.
+            // The child branch below never returns here.
+            if pid != 0 {
+                match &saved_term {
+                    Some(v) => std::env::set_var("TERM", v),
+                    None => std::env::remove_var("TERM"),
+                }
+                match &saved_colorterm {
+                    Some(v) => std::env::set_var("COLORTERM", v),
+                    None => std::env::remove_var("COLORTERM"),
+                }
+            }
             if pid < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -604,17 +974,67 @@ mod pty {
                     _exit(127);
                 }
             }
-            let (tx, rx) = channel::<Vec<u8>>();
-            std::thread::spawn(move || loop {
+            // Non-blocking master: UI writes must never stall
+            // on a child that stopped reading (the session
+            // queues and retries on poll). The reader thread
+            // therefore waits with poll() and checks the
+            // shutdown flag, instead of blocking in read() on
+            // an fd Drop is about to close (and the OS may
+            // recycle).
+            // SAFETY: fcntl flag read/modify on our master fd.
+            unsafe {
+                let flags = fcntl(master, F_GETFL);
+                if flags >= 0 {
+                    fcntl(master, F_SETFL, flags | O_NONBLOCK);
+                }
+            }
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let reader_shutdown = Arc::clone(&shutdown);
+            let (tx, rx) = sync_channel::<Vec<u8>>(super::PTY_CHANNEL_CHUNKS);
+            let reader = std::thread::spawn(move || loop {
+                if reader_shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut pfd = PollFd {
+                    fd: master,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one live PollFd for our master.
+                let ready = unsafe { poll(&mut pfd, 1, 100) };
+                if ready < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    let _ = tx.send(Vec::new());
+                    break;
+                }
+                if ready == 0 {
+                    continue;
+                }
                 let mut buf = vec![0u8; 8192];
                 // SAFETY: read into a live buffer on our master fd.
                 let n =
                     unsafe { read(master, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len()) };
-                if n <= 0 {
+                if n == 0 {
+                    let _ = tx.send(Vec::new());
+                    break;
+                }
+                if n < 0 {
+                    let kind = std::io::Error::last_os_error().kind();
+                    if kind == std::io::ErrorKind::WouldBlock
+                        || kind == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
                     let _ = tx.send(Vec::new());
                     break;
                 }
                 buf.truncate(n as usize);
+                // Bounded channel: blocks here when the UI is
+                // behind, applying backpressure to the child
+                // instead of queueing output without limit. A
+                // dropped receiver (tab closed) ends the thread.
                 if tx.send(buf).is_err() {
                     break;
                 }
@@ -624,9 +1044,14 @@ mod pty {
                 child: pid,
                 rx,
                 exited: false,
+                shutdown,
+                reader: Some(reader),
             })
         }
-        pub fn write(&self, bytes: &[u8]) {
+        /// Write as much as the PTY accepts right now; returns
+        /// bytes consumed (0 = would block / error). Never
+        /// blocks: the master is non-blocking.
+        pub fn write(&self, bytes: &[u8]) -> usize {
             let mut off = 0;
             while off < bytes.len() {
                 // SAFETY: write from a live slice to our master fd.
@@ -637,11 +1062,18 @@ mod pty {
                         bytes.len() - off,
                     )
                 };
-                if n <= 0 {
-                    break;
+                if n > 0 {
+                    off += n as usize;
+                    continue;
                 }
-                off += n as usize;
+                if n < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                break;
             }
+            off
         }
         pub fn resize(&self, cols: usize, rows: usize, xpixel: usize, ypixel: usize) {
             let winsize = Winsize {
@@ -667,12 +1099,46 @@ mod pty {
     }
     impl Drop for PtySession {
         fn drop(&mut self) {
-            // SAFETY: SIGHUP to our shell, close master, reap.
+            self.shutdown.store(true, Ordering::Relaxed);
+            // SAFETY: SIGHUP to our shell.
+            unsafe { kill(self.child, SIGHUP) };
+            // Join the reader before closing the master, so it
+            // can never poll/read a recycled fd number. Drain
+            // the channel while waiting: a reader blocked
+            // sending to a full bounded channel needs the room
+            // to notice shutdown. Bounded wait — a wedged
+            // reader must not hang tab close forever.
+            if let Some(reader) = self.reader.take() {
+                for _ in 0..2000 {
+                    if reader.is_finished() {
+                        break;
+                    }
+                    while self.rx.try_recv().is_ok() {}
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if reader.is_finished() {
+                    let _ = reader.join();
+                }
+            }
+            // SAFETY: close master, reap our child. A shell
+            // that traps/ignores SIGHUP must not hang tab close:
+            // grace period, then SIGKILL, then blocking reap
+            // (SIGKILL cannot be ignored).
             unsafe {
-                kill(self.child, SIGHUP);
                 close(self.master);
-                let mut status = 0i32;
-                waitpid(self.child, &mut status, WNOHANG);
+                let mut status = 0;
+                let mut reaped = false;
+                for _ in 0..50 {
+                    if waitpid(self.child, &mut status, 1) == self.child {
+                        reaped = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if !reaped {
+                    kill(self.child, SIGKILL);
+                    waitpid(self.child, &mut status, 0);
+                }
             }
         }
     }
@@ -684,7 +1150,7 @@ mod pty {
     use crate::profiles::{command_line_wide, ResolvedProfile};
     use std::ffi::c_void;
     use std::path::Path;
-    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::mpsc::{sync_channel, Receiver};
     use std::sync::OnceLock;
 
     #[repr(C)]
@@ -982,7 +1448,7 @@ mod pty {
                 return Err(err);
             }
             unsafe { CloseHandle(info.thread) };
-            let (tx, rx) = channel::<Vec<u8>>();
+            let (tx, rx) = sync_channel::<Vec<u8>>(super::PTY_CHANNEL_CHUNKS);
             std::thread::spawn(move || {
                 loop {
                     let mut buf = vec![0u8; 8192];
@@ -1017,7 +1483,12 @@ mod pty {
                 exited: false,
             })
         }
-        pub fn write(&self, bytes: &[u8]) {
+        /// Blocking pipe write (ConPTY input); returns bytes
+        /// consumed. Unlike Unix this can still stall on a
+        /// child that stopped reading — the session queue caps
+        /// how much is offered, but a non-blocking overlapped
+        /// writer is future work (noted in README).
+        pub fn write(&self, bytes: &[u8]) -> usize {
             let mut off = 0;
             while off < bytes.len() {
                 let mut written: u32 = 0;
@@ -1036,6 +1507,7 @@ mod pty {
                 }
                 off += written as usize;
             }
+            off
         }
         pub fn resize(&self, cols: usize, rows: usize, _xpixel: usize, _ypixel: usize) {
             // ConPTY COORD carries cells only; pixel size is
@@ -1094,7 +1566,9 @@ mod pty {
                 crate::i18n::t("term.needs_pty"),
             ))
         }
-        pub fn write(&self, _bytes: &[u8]) {}
+        pub fn write(&self, bytes: &[u8]) -> usize {
+            bytes.len()
+        }
         pub fn resize(&self, _cols: usize, _rows: usize, _xpixel: usize, _ypixel: usize) {}
         pub fn poll_exited(&mut self) -> bool {
             true
@@ -1150,6 +1624,216 @@ mod tests {
         assert!(!tab.bracketed_paste());
         // Empty-after-sanitize paste sends nothing.
         assert_eq!(tab.paste_text("\x1b\x07"), None);
+    }
+
+    fn cleared_tab(cols: usize, rows: usize) -> TabSession {
+        let mut tab = TabSession::spawn(ProfileKind::Bash, None, Path::new("/"), cols, rows);
+        tab.feed_output(b"\x1b[3J\x1b[2J\x1b[H");
+        tab
+    }
+
+    fn feed_lines(tab: &mut TabSession, start: usize, count: usize) {
+        for i in start..start + count {
+            tab.feed_output(format!("line-{i}\r\n").as_bytes());
+        }
+    }
+
+    fn row_text(tab: &TabSession, offset: usize, row: usize) -> String {
+        tab.visible_line(offset, row)
+            .map(|cells| cells.iter().map(|c| c.ch).collect::<String>())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn geometry_is_clamped() {
+        let mut tab = TabSession::spawn(
+            ProfileKind::Bash,
+            None,
+            Path::new("/"),
+            usize::MAX,
+            usize::MAX,
+        );
+        assert_eq!(tab.cols(), MAX_COLS);
+        assert_eq!(tab.rows(), MAX_ROWS);
+        tab.poll(usize::MAX, usize::MAX);
+        assert_eq!(tab.last_size, (MAX_COLS, MAX_ROWS));
+        // Zero dimensions are ignored, not a 0-cell grid.
+        tab.poll(0, 0);
+        assert_eq!(tab.last_size, (MAX_COLS, MAX_ROWS));
+    }
+
+    #[test]
+    fn missing_cwd_falls_back_to_existing_ancestor() {
+        let tab = TabSession::spawn(
+            ProfileKind::Bash,
+            None,
+            Path::new("/crabby-no-such-dir-xyz/deeper"),
+            80,
+            24,
+        );
+        assert_eq!(tab.cwd, Path::new("/"));
+    }
+
+    #[test]
+    fn scrolled_viewport_stays_anchored_as_output_arrives() {
+        let mut tab = cleared_tab(20, 4);
+        feed_lines(&mut tab, 0, 12);
+        tab.scroll_offset = 3;
+        let top_before = row_text(&tab, tab.scroll_offset, 0);
+        feed_lines(&mut tab, 12, 3);
+        assert_eq!(tab.scroll_offset, 6);
+        assert_eq!(row_text(&tab, tab.scroll_offset, 0), top_before);
+        // Clearing scrollback snaps back to the live screen.
+        tab.feed_output(b"\x1b[3J");
+        assert_eq!(tab.scroll_offset, 0);
+        assert_eq!(tab.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn stale_offsets_and_extreme_scrolls_are_safe() {
+        let mut tab = cleared_tab(20, 4);
+        feed_lines(&mut tab, 0, 12);
+        // Stale offset past retained scrollback clamps.
+        assert_eq!(
+            row_text(&tab, usize::MAX, 0),
+            row_text(&tab, tab.scrollback_len(), 0)
+        );
+        tab.scroll_offset = usize::MAX;
+        assert_eq!(tab.top_line(), 0);
+        tab.scroll_by(isize::MAX);
+        assert_eq!(tab.scroll_offset, tab.scrollback_len());
+        tab.scroll_by(isize::MIN);
+        assert_eq!(tab.scroll_offset, 0);
+        tab.reveal_line(usize::MAX);
+        assert_eq!(tab.scroll_offset, 0);
+    }
+
+    #[test]
+    fn shell_marks_reanchor_when_scrollback_trims() {
+        let mut tab = cleared_tab(20, 4);
+        tab.feed_output(b"\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+        assert_eq!(tab.shell.blocks().len(), 1);
+        // Push well past the 2,000-line scrollback cap: the
+        // prompt line is evicted, so its block must go too
+        // instead of pointing at unrelated retained text.
+        let flood = "x\r\n".repeat(2200);
+        tab.feed_output(flood.as_bytes());
+        assert!(tab.shell.blocks().is_empty(), "{:?}", tab.shell.blocks());
+    }
+
+    #[test]
+    fn osc_scan_handles_splits_overlong_and_hostile_repeats() {
+        let mut tab = cleared_tab(20, 4);
+        // ESC split from the rest of the introducer.
+        tab.feed_output(b"prompt\x1b");
+        tab.feed_output(b"]133;A\x07");
+        assert_eq!(tab.shell.blocks().len(), 1);
+        // Terminator split across chunks.
+        tab.feed_output(b"\x1b]133;C\x1b");
+        tab.feed_output(b"\\");
+        assert!(tab.shell.blocks()[0].output_line.is_some());
+        // Over-cap OSC in the same chunk does not hide a later
+        // valid mark.
+        let overlong = format!("\x1b]0;{}\x07\x1b]133;A\x07", "a".repeat(20_000));
+        tab.feed_output(overlong.as_bytes());
+        assert_eq!(tab.shell.blocks().len(), 2);
+        // Repeated aborted introducers stay linear and the
+        // trailing valid mark still lands.
+        let hostile = format!("{}\x1b]133;A\x07", "\x1b]x".repeat(5000));
+        tab.feed_output(hostile.as_bytes());
+        assert_eq!(tab.shell.blocks().len(), 3);
+    }
+
+    #[test]
+    fn osc_cwd_adoption_is_guarded() {
+        let mut tab = cleared_tab(20, 4);
+        // Invalid UTF-8 payload: skipped, not lossy-decoded.
+        tab.feed_output(b"\x1b]7;file://host/\xff\xfe\x07");
+        assert_eq!(tab.cwd, Path::new("/"));
+        // Control character smuggled through percent-decoding.
+        tab.feed_output(b"\x1b]7;file:///tmp/%01evil\x07");
+        assert_eq!(tab.cwd, Path::new("/"));
+        // Absolute POSIX and Windows-drive reports adopt.
+        tab.feed_output(b"\x1b]7;file:///tmp\x07");
+        assert_eq!(tab.cwd, Path::new("/tmp"));
+        tab.feed_output(b"\x1b]7;file:///C:/Users/crabby\x07");
+        assert_eq!(tab.cwd, Path::new("C:/Users/crabby"));
+    }
+
+    #[test]
+    fn title_is_sanitized() {
+        let mut tab = cleared_tab(20, 4);
+        tab.feed_output(b"\x1b]0;hello\x01world\x07");
+        let title = tab.title();
+        assert!(!title.chars().any(|c| c.is_control()), "{title:?}");
+        assert!(title.contains("hello"), "{title:?}");
+    }
+
+    #[test]
+    fn poll_drain_respects_byte_budget() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        for _ in 0..3 {
+            tx.send(vec![b'x'; 600_000]).unwrap();
+        }
+        tx.send(Vec::new()).unwrap();
+        let (chunks, eof) = take_poll_chunks(&rx);
+        assert_eq!(chunks.len(), 2);
+        assert!(!eof);
+        let (chunks, eof) = take_poll_chunks(&rx);
+        assert_eq!(chunks.len(), 1);
+        assert!(eof);
+    }
+
+    #[test]
+    fn write_queue_is_capped_and_dropped_without_pty() {
+        let mut tab = cleared_tab(20, 4);
+        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE + 10]);
+        assert_eq!(tab.write_queue.len(), MAX_WRITE_QUEUE);
+        assert!(!tab.flush_write_queue());
+        assert!(tab.write_queue.is_empty());
+    }
+
+    #[test]
+    fn key_encoding_carries_modifiers() {
+        let none = Modifiers::default();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(encode_key(Key::Right, none).unwrap(), b"\x1b[C");
+        assert_eq!(encode_key(Key::Right, ctrl).unwrap(), b"\x1b[1;5C");
+        assert_eq!(encode_key(Key::Left, shift).unwrap(), b"\x1b[1;2D");
+        assert_eq!(encode_key(Key::Delete, alt).unwrap(), b"\x1b[3;3~");
+        assert_eq!(encode_key(Key::F(1), none).unwrap(), b"\x1bOP");
+        assert_eq!(encode_key(Key::F(1), shift).unwrap(), b"\x1b[1;2P");
+        assert_eq!(encode_key(Key::F(5), ctrl).unwrap(), b"\x1b[15;5~");
+        assert_eq!(encode_key(Key::Char('x'), alt).unwrap(), b"\x1bx");
+        assert_eq!(encode_key(Key::Enter, alt).unwrap(), b"\x1b\r");
+        assert_eq!(encode_key(Key::Char('@'), ctrl).unwrap(), vec![0]);
+        assert_eq!(encode_key(Key::Char('?'), ctrl).unwrap(), vec![0x7f]);
+        assert_eq!(encode_key(Key::Tab, shift).unwrap(), b"\x1b[Z");
+        assert!(encode_key(Key::Char('x'), none).is_none());
+        // Meta combos belong to the app, not the child.
+        let mut tab = cleared_tab(20, 4);
+        let meta = Modifiers {
+            meta: true,
+            ..Default::default()
+        };
+        assert!(!tab.send_key(Key::Right, meta));
+        // Shift+PageUp still scrolls instead of sending bytes.
+        feed_lines(&mut tab, 0, 12);
+        assert!(tab.send_key(Key::PageUp, shift));
+        assert!(tab.scroll_offset > 0);
     }
 
     /// Real PTY round-trip on Unix CI: bash echoes a marker.
