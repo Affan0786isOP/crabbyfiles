@@ -2036,7 +2036,8 @@ mod paint_tests {
                     false,
                     1,
                 )
-                .unwrap_err();
+                .err()
+                .expect("call must fail");
             assert_eq!(err.code(), "invalid_input", "({x},{y})");
         }
         // 2^32 would wrap to colour 0 under `as u32`.
@@ -2047,7 +2048,8 @@ mod paint_tests {
                 true,
                 2,
             )
-            .unwrap_err();
+            .err()
+            .expect("call must fail");
         assert_eq!(err.code(), "invalid_input");
         // Oversized filter name / export path refused up front.
         let long = "x".repeat(65);
@@ -2058,7 +2060,8 @@ mod paint_tests {
                 true,
                 3,
             )
-            .unwrap_err();
+            .err()
+            .expect("call must fail");
         assert_eq!(err.code(), "invalid_input");
         let long_path = format!("{}.png", "a".repeat(4096));
         let err = app
@@ -2068,7 +2071,8 @@ mod paint_tests {
                 true,
                 4,
             )
-            .unwrap_err();
+            .err()
+            .expect("call must fail");
         assert_eq!(err.code(), "invalid_input");
         let err = app
             .call(
@@ -2077,7 +2081,8 @@ mod paint_tests {
                 true,
                 5,
             )
-            .unwrap_err();
+            .err()
+            .expect("call must fail");
         assert_eq!(err.code(), "invalid_input");
         // Nothing mutated by any of the above.
         let out = app.call("health", &Json::obj(vec![]), false, 6).unwrap();
@@ -2096,11 +2101,11 @@ mod paint_tests {
             )
             .unwrap()
         };
-        let out = clear(&mut app, 0xffff_ffff as f64, 1);
+        let out = clear(&mut app, 0xffff_ffffu32 as f64, 1);
         assert!(out.undo.is_some());
         // Already white: no token, so bus undo cannot revert
         // the first clear through this call.
-        let out = clear(&mut app, 0xffff_ffff as f64, 2);
+        let out = clear(&mut app, 0xffff_ffffu32 as f64, 2);
         assert!(out.undo.is_none());
         assert!(out.note.is_some());
     }

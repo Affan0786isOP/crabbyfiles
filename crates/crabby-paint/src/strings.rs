@@ -592,15 +592,16 @@ mod tests {
         );
         // Each env source beats the ones after it.
         let chain = [
-            ("CRABBY_PAINT_LOCALE", "fr"),
-            ("CRABBY_LOCALE", "de"),
-            ("CRABBY_LANG", "es"),
-            ("LC_ALL", "en_US.UTF-8"),
-            ("LANG", "fr_FR.UTF-8"),
+            ("CRABBY_PAINT_LOCALE", "fr", "fr"),
+            ("CRABBY_LOCALE", "de", "de"),
+            ("CRABBY_LANG", "es", "es"),
+            ("LC_ALL", "en_US.UTF-8", "en"),
+            ("LANG", "fr_FR.UTF-8", "fr"),
         ];
-        for (i, (var, want)) in chain.iter().enumerate() {
+        for (i, (var, _, want)) in chain.iter().enumerate() {
+            let pairs: Vec<(&str, &str)> = chain[i..].iter().map(|(k, v, _)| (*k, *v)).collect();
             assert_eq!(
-                resolve_language(None, env(&chain[i..])).unwrap(),
+                resolve_language(None, env(&pairs)).unwrap(),
                 *want,
                 "{var} should win over later sources"
             );
