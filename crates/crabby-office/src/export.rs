@@ -1,5 +1,6 @@
-//! Interchange writing: Writer documents as `.docx` and
-//! Sheets workbooks as `.xlsx` (OOXML) or `.ods` (ODF), built
+//! Interchange writing: Writer documents as `.docx`, Sheets
+//! workbooks as `.xlsx` (OOXML) or `.ods` (ODF) and Slides
+//! decks as `.pptx` (OOXML), built
 //! from the same models [`crate::import`] reads into. Packages
 //! are real zip files (OPC content types / relationships for
 //! OOXML; stored-first `mimetype`, manifest, content / styles /
@@ -9,9 +10,12 @@
 //! Honest limits (no fidelity claim): only what the Crabby
 //! models hold is written. There are no images, headers /
 //! footers, footnotes, comments, hyperlinks, charts,
-//! conditional formatting, defined names or themes; Slides has
-//! no `.pptx` writer yet (outline export only) and Writer has
-//! no `.odt` writer yet. Merged cells and column widths are
+//! conditional formatting or defined names; Writer has no
+//! `.odt` writer yet. The `.pptx` writer emits one master,
+//! the five Crabby layouts and a minimal theme; bar charts
+//! become labelled shapes, not an editable chart part, and
+//! there are no transitions, animations or image shapes to
+//! write (the model has none). Merged cells and column widths are
 //! written to `.ods` (the `.xlsx` writer does not emit merges
 //! yet). XLSX formula text is written as typed in Sheets, so
 //! Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
@@ -1626,6 +1630,1192 @@ pub fn export_ods(sheets: &[Sheet], active: usize) -> Vec<u8> {
     zip.finish()
 }
 
+// ---------------- PPTX ----------------
+//
+// Real OPC package: presentation + one slide master with the
+// five Crabby layouts + theme + notes master (when any slide
+// has speaker notes) + one slide part per slide. Shapes are
+// written in model (z) order with explicit geometry, fill,
+// stroke and text; the first title/body text boxes also carry
+// placeholder types matching the slide's layout so PowerPoint
+// and LibreOffice see a normal deck, not a pile of text boxes.
+// Bar charts are expanded into ordinary shapes (background,
+// gridlines, bars, value and category labels as text): the
+// data stays visible and labelled, but there is no editable
+// chart part — stated in GAPS.md, not faked.
+
+use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign};
+
+const P_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+/// EMU per canvas unit: 12192000 / 1280 = 6858000 / 720.
+const EMU_PER_UNIT: f64 = 9525.0;
+const SLIDE_CX: i64 = 12_192_000;
+const SLIDE_CY: i64 = 6_858_000;
+
+fn emu(v: f32) -> i64 {
+    if v.is_finite() {
+        (v as f64 * EMU_PER_UNIT).round() as i64
+    } else {
+        0
+    }
+}
+
+fn emu_extent(v: f32) -> i64 {
+    emu(v).max(EMU_PER_UNIT as i64)
+}
+
+fn srgb(color: u32) -> String {
+    format!("<a:srgbClr val=\"{:06X}\"/>", color & 0xFF_FFFF)
+}
+
+fn solid_fill(color: u32) -> String {
+    format!("<a:solidFill>{}</a:solidFill>", srgb(color))
+}
+
+/// Readable ink on a filled shape when the model has no
+/// explicit text colour (mirrors the Slides UI's `ink_on`).
+fn contrast_ink(fill: u32) -> u32 {
+    let (r, g, b) = ((fill >> 16) & 0xFF, (fill >> 8) & 0xFF, fill & 0xFF);
+    // Perceived luminance, 0..=255.
+    let lum = (299 * r + 587 * g + 114 * b) / 1000;
+    if lum > 150 {
+        0x1B2430
+    } else {
+        0xFFFFFF
+    }
+}
+
+fn rels_xml(rels: &[(&str, &str, &str)]) -> String {
+    let mut out = format!("{XML_DECL}<Relationships xmlns=\"{REL_NS}\">");
+    for (id, rel_type, target) in rels {
+        out.push_str(&format!(
+            "<Relationship Id=\"{id}\" Type=\"{OFFICE_REL}/{rel_type}\" Target=\"{}\"/>",
+            esc_attr(target)
+        ));
+    }
+    out.push_str("</Relationships>");
+    out
+}
+
+fn content_types_owned(overrides: &[(String, &str)]) -> String {
+    let refs: Vec<(&str, &str)> = overrides
+        .iter()
+        .map(|(part, ct)| (part.as_str(), *ct))
+        .collect();
+    content_types(&refs)
+}
+
+/// DrawingML text body: one `a:p` per model line, explicit
+/// alignment/size/bold/ink on every run so layout and master
+/// defaults cannot silently restyle the shape.
+#[allow(clippy::too_many_arguments)]
+fn pptx_text_body(
+    text: &str,
+    font_pt: f32,
+    bold: bool,
+    align: TextAlign,
+    ink: Option<u32>,
+    anchor: &str,
+    w: f32,
+    h: f32,
+) -> String {
+    let algn = match align {
+        TextAlign::Left => "l",
+        TextAlign::Center => "ctr",
+        TextAlign::Right => "r",
+    };
+    let sz = (font_pt.clamp(4.0, 200.0) * 100.0).round() as i64;
+    let b = if bold { 1 } else { 0 };
+    let ink_xml = ink.map(solid_fill).unwrap_or_default();
+    let l_ins = (emu(w) / 4).clamp(0, 91_440);
+    let t_ins = (emu(h) / 4).clamp(0, 45_720);
+    let mut out = format!(
+        "<p:txBody><a:bodyPr wrap=\"square\" anchor=\"{anchor}\" lIns=\"{l_ins}\" tIns=\"{t_ins}\" rIns=\"{l_ins}\" bIns=\"{t_ins}\"><a:normAutofit/></a:bodyPr><a:lstStyle/>"
+    );
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        out.push_str(&format!("<a:p><a:pPr algn=\"{algn}\"><a:buNone/></a:pPr>"));
+        if !line.is_empty() {
+            out.push_str(&format!(
+                "<a:r><a:rPr lang=\"en-US\" sz=\"{sz}\" b=\"{b}\" dirty=\"0\">{ink_xml}<a:latin typeface=\"Calibri\"/></a:rPr><a:t>{}</a:t></a:r>",
+                esc_text(line)
+            ));
+        }
+        out.push_str(&format!(
+            "<a:endParaRPr lang=\"en-US\" sz=\"{sz}\" b=\"{b}\" dirty=\"0\"/></a:p>"
+        ));
+    }
+    out.push_str("</p:txBody>");
+    out
+}
+
+struct ShapeSpec<'a> {
+    name: String,
+    descr: Option<&'a str>,
+    prst: &'a str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    flip_v: bool,
+    fill: Option<u32>,
+    stroke: Option<u32>,
+    stroke_w: f32,
+    text: &'a str,
+    font_pt: f32,
+    bold: bool,
+    align: TextAlign,
+    ink: Option<u32>,
+    tx_box: bool,
+    placeholder: Option<(&'a str, Option<u32>)>,
+}
+
+fn pptx_shape_xml(id: u32, spec: &ShapeSpec<'_>) -> String {
+    let descr = spec
+        .descr
+        .map(|d| format!(" descr=\"{}\"", esc_attr(d)))
+        .unwrap_or_default();
+    let tx_box = if spec.tx_box { " txBox=\"1\"" } else { "" };
+    let ph = match spec.placeholder {
+        Some((ph_type, Some(idx))) => format!("<p:ph type=\"{ph_type}\" idx=\"{idx}\"/>"),
+        Some((ph_type, None)) => format!("<p:ph type=\"{ph_type}\"/>"),
+        None => String::new(),
+    };
+    let flip = if spec.flip_v { " flipV=\"1\"" } else { "" };
+    let fill_xml = match spec.fill {
+        Some(color) => solid_fill(color),
+        None => "<a:noFill/>".to_string(),
+    };
+    let line_xml = match spec.stroke {
+        Some(color) => {
+            let w = (spec.stroke_w.clamp(0.25, 20.0) * 12_700.0).round() as i64;
+            format!("<a:ln w=\"{w}\" cap=\"flat\">{}</a:ln>", solid_fill(color))
+        }
+        None => "<a:ln><a:noFill/></a:ln>".to_string(),
+    };
+    // Rounded-rect corner adjustment, matching the UI radius
+    // roughly (adj is thousandths of the smaller side).
+    let av_lst = if spec.prst == "roundRect" {
+        "<a:avLst><a:gd name=\"adj\" fmla=\"val 12000\"/></a:avLst>"
+    } else if spec.prst == "rightArrow" {
+        "<a:avLst><a:gd name=\"adj1\" fmla=\"val 50000\"/><a:gd name=\"adj2\" fmla=\"val 68000\"/></a:avLst>"
+    } else {
+        "<a:avLst/>"
+    };
+    let anchor = if spec.tx_box { "t" } else { "ctr" };
+    format!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{}\"{descr}/><p:cNvSpPr{tx_box}/><p:nvPr>{ph}</p:nvPr></p:nvSpPr>\
+         <p:spPr><a:xfrm{flip}><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>\
+         <a:prstGeom prst=\"{}\">{av_lst}</a:prstGeom>{fill_xml}{line_xml}</p:spPr>{}</p:sp>",
+        esc_attr(&spec.name),
+        emu(spec.x),
+        emu(spec.y),
+        emu_extent(spec.w),
+        emu_extent(spec.h),
+        spec.prst,
+        pptx_text_body(
+            spec.text,
+            spec.font_pt,
+            spec.bold,
+            spec.align,
+            spec.ink,
+            anchor,
+            spec.w,
+            spec.h,
+        ),
+    )
+}
+
+fn grp_sp_pr() -> &'static str {
+    "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>\
+     <p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/>\
+     <a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
+}
+
+/// Placeholder type for a shape, from the slide layout: the
+/// largest non-empty text box is the title, following text
+/// boxes fill the layout's body/subtitle slots in order.
+fn placeholder_for(slide: &Slide, shape_idx: usize) -> Option<(&'static str, Option<u32>)> {
+    if slide.layout == Layout::Blank {
+        return None;
+    }
+    let mut title_idx: Option<usize> = None;
+    for (i, sh) in slide.shapes.iter().enumerate() {
+        if sh.kind == ShapeKind::TextBox && !sh.text.trim().is_empty() {
+            let better = match title_idx {
+                None => true,
+                Some(t) => sh.font_pt >= slide.shapes[t].font_pt,
+            };
+            if better {
+                title_idx = Some(i);
+            }
+        }
+    }
+    if Some(shape_idx) == title_idx {
+        return Some((
+            if slide.layout == Layout::Title {
+                "ctrTitle"
+            } else {
+                "title"
+            },
+            None,
+        ));
+    }
+    let shape = &slide.shapes[shape_idx];
+    if shape.kind != ShapeKind::TextBox {
+        return None;
+    }
+    // Rank among non-title text boxes, in z order.
+    let rank = slide
+        .shapes
+        .iter()
+        .enumerate()
+        .filter(|(i, sh)| sh.kind == ShapeKind::TextBox && Some(*i) != title_idx)
+        .position(|(i, _)| i == shape_idx)?;
+    match (slide.layout, rank) {
+        (Layout::Title, 0) => Some(("subTitle", Some(1))),
+        (Layout::TitleContent, 0) => Some(("body", Some(1))),
+        (Layout::TwoColumn, 0) => Some(("body", Some(1))),
+        (Layout::TwoColumn, 1) => Some(("body", Some(2))),
+        _ => None,
+    }
+}
+
+fn chart_value_text(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
+    if v == v.trunc() && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        let s = format!("{v:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Expand a bar chart into ordinary shapes at its z position:
+/// background, gridlines, axis, bars, value labels and
+/// category labels (text). Negative values hang below the
+/// baseline; an empty chart becomes a labelled fallback.
+fn pptx_chart_shapes(shape: &Shape, next_id: &mut u32, out: &mut String) {
+    let bg = shape.fill.unwrap_or(0xFFFFFF);
+    let ink = shape.ink.unwrap_or_else(|| contrast_ink(bg));
+    let mut push = |spec: ShapeSpec<'_>, out: &mut String| {
+        out.push_str(&pptx_shape_xml(*next_id, &spec));
+        *next_id += 1;
+    };
+    push(
+        ShapeSpec {
+            name: "Bar chart background".to_string(),
+            descr: Some("Bar chart exported as shapes; category and value labels are text, there is no editable chart part"),
+            prst: "roundRect",
+            x: shape.x,
+            y: shape.y,
+            w: shape.w,
+            h: shape.h,
+            flip_v: false,
+            fill: Some(bg),
+            stroke: shape.stroke.or(Some(0xD8DEE8)),
+            stroke_w: shape.stroke_w,
+            text: "",
+            font_pt: 12.0,
+            bold: false,
+            align: TextAlign::Center,
+            ink: Some(ink),
+            tx_box: false,
+            placeholder: None,
+        },
+        out,
+    );
+    if shape.chart.is_empty() {
+        push(
+            ShapeSpec {
+                name: "Bar chart (no data)".to_string(),
+                descr: None,
+                prst: "rect",
+                x: shape.x,
+                y: shape.y + shape.h / 2.0 - 20.0,
+                w: shape.w,
+                h: 40.0,
+                flip_v: false,
+                fill: None,
+                stroke: None,
+                stroke_w: 1.0,
+                text: "[Bar chart: no data]",
+                font_pt: 14.0,
+                bold: false,
+                align: TextAlign::Center,
+                ink: Some(ink),
+                tx_box: true,
+                placeholder: None,
+            },
+            out,
+        );
+        return;
+    }
+    let has_title = !shape.text.trim().is_empty();
+    if has_title {
+        push(
+            ShapeSpec {
+                name: "Bar chart title".to_string(),
+                descr: None,
+                prst: "rect",
+                x: shape.x + 16.0,
+                y: shape.y + 8.0,
+                w: (shape.w - 32.0).max(40.0),
+                h: 32.0,
+                flip_v: false,
+                fill: None,
+                stroke: None,
+                stroke_w: 1.0,
+                text: &shape.text,
+                font_pt: shape.font_pt.clamp(10.0, 28.0),
+                bold: true,
+                align: TextAlign::Center,
+                ink: Some(ink),
+                tx_box: true,
+                placeholder: None,
+            },
+            out,
+        );
+    }
+    let pad_x = (shape.w * 0.06).clamp(10.0, 40.0);
+    let top = shape.y + if has_title { 48.0 } else { 34.0 };
+    let label_h = if shape.h > 110.0 { 30.0 } else { 0.0 };
+    let plot_bottom = shape.y + shape.h - label_h - 6.0;
+    let plot_h = (plot_bottom - top).max(20.0);
+    let values: Vec<f64> = shape
+        .chart
+        .iter()
+        .map(|(_, v)| if v.is_finite() { *v } else { 0.0 })
+        .collect();
+    let max_v = values.iter().copied().fold(0.0f64, f64::max);
+    let min_v = values.iter().copied().fold(0.0f64, f64::min);
+    let span = (max_v - min_v).max(f64::EPSILON);
+    let baseline = top + (max_v / span) as f32 * plot_h;
+    // Gridlines across the plot area.
+    for i in 1..4 {
+        let gy = top + plot_h * i as f32 / 4.0;
+        push(
+            ShapeSpec {
+                name: "Bar chart gridline".to_string(),
+                descr: None,
+                prst: "line",
+                x: shape.x + pad_x,
+                y: gy,
+                w: (shape.w - pad_x * 2.0).max(10.0),
+                h: 1.0,
+                flip_v: false,
+                fill: None,
+                stroke: Some(0xD8DEE8),
+                stroke_w: 0.75,
+                text: "",
+                font_pt: 10.0,
+                bold: false,
+                align: TextAlign::Center,
+                ink: Some(ink),
+                tx_box: false,
+                placeholder: None,
+            },
+            out,
+        );
+    }
+    let colors = [
+        0xF06423u32,
+        0x0E7C86,
+        0x122A47,
+        0xE8A33D,
+        0x4CC38A,
+        0x7A5AF8,
+    ];
+    let slot = (shape.w - pad_x * 2.0).max(10.0) / shape.chart.len() as f32;
+    for (i, ((label, _), v)) in shape.chart.iter().zip(&values).enumerate() {
+        let bar_w = (slot * 0.68).max(2.0);
+        let bx = shape.x + pad_x + i as f32 * slot + (slot - bar_w) / 2.0;
+        let bar_h = ((v.abs() / span) as f32 * plot_h).max(2.0);
+        let by = if *v >= 0.0 {
+            baseline - bar_h
+        } else {
+            baseline
+        };
+        push(
+            ShapeSpec {
+                name: format!(
+                    "Bar chart bar {}",
+                    label.chars().take(48).collect::<String>()
+                ),
+                descr: None,
+                prst: "roundRect",
+                x: bx,
+                y: by,
+                w: bar_w,
+                h: bar_h,
+                flip_v: false,
+                fill: Some(colors[i % colors.len()]),
+                stroke: None,
+                stroke_w: 1.0,
+                text: "",
+                font_pt: 10.0,
+                bold: false,
+                align: TextAlign::Center,
+                ink: Some(ink),
+                tx_box: false,
+                placeholder: None,
+            },
+            out,
+        );
+        // Value label above positive bars, below negative ones.
+        let value = chart_value_text(*v);
+        push(
+            ShapeSpec {
+                name: "Bar chart value".to_string(),
+                descr: None,
+                prst: "rect",
+                x: shape.x + pad_x + i as f32 * slot,
+                y: if *v >= 0.0 {
+                    (by - 24.0).max(shape.y + 2.0)
+                } else {
+                    (by + bar_h + 2.0).min(plot_bottom - 4.0)
+                },
+                w: slot,
+                h: 22.0,
+                flip_v: false,
+                fill: None,
+                stroke: None,
+                stroke_w: 1.0,
+                text: &value,
+                font_pt: 11.0,
+                bold: true,
+                align: TextAlign::Center,
+                ink: Some(ink),
+                tx_box: true,
+                placeholder: None,
+            },
+            out,
+        );
+        if label_h > 0.0 {
+            push(
+                ShapeSpec {
+                    name: "Bar chart category".to_string(),
+                    descr: None,
+                    prst: "rect",
+                    x: shape.x + pad_x + i as f32 * slot,
+                    y: plot_bottom + 4.0,
+                    w: slot,
+                    h: 24.0,
+                    flip_v: false,
+                    fill: None,
+                    stroke: None,
+                    stroke_w: 1.0,
+                    text: label,
+                    font_pt: 11.0,
+                    bold: false,
+                    align: TextAlign::Center,
+                    ink: Some(ink),
+                    tx_box: true,
+                    placeholder: None,
+                },
+                out,
+            );
+        }
+    }
+    // Baseline axis on top of the bars' feet.
+    push(
+        ShapeSpec {
+            name: "Bar chart axis".to_string(),
+            descr: None,
+            prst: "line",
+            x: shape.x + pad_x,
+            y: baseline,
+            w: (shape.w - pad_x * 2.0).max(10.0),
+            h: 1.0,
+            flip_v: false,
+            fill: None,
+            stroke: Some(0x9AA7B8),
+            stroke_w: 1.0,
+            text: "",
+            font_pt: 10.0,
+            bold: false,
+            align: TextAlign::Center,
+            ink: Some(ink),
+            tx_box: false,
+            placeholder: None,
+        },
+        out,
+    );
+}
+
+fn pptx_slide_xml(slide: &Slide) -> String {
+    let mut shapes = String::new();
+    let mut next_id: u32 = 2;
+    for (idx, shape) in slide.shapes.iter().enumerate() {
+        if shape.kind == ShapeKind::BarChart {
+            pptx_chart_shapes(shape, &mut next_id, &mut shapes);
+            continue;
+        }
+        let (prst, fill, stroke) = match shape.kind {
+            ShapeKind::TextBox => ("rect", shape.fill, shape.stroke),
+            ShapeKind::Rect => ("rect", shape.fill, shape.stroke),
+            ShapeKind::RoundedRect => ("roundRect", shape.fill, shape.stroke),
+            ShapeKind::Ellipse => ("ellipse", shape.fill, shape.stroke),
+            ShapeKind::Triangle => ("triangle", shape.fill, shape.stroke),
+            // The UI draws a line from bottom-left to top-right,
+            // which is a `line` preset with flipV.
+            ShapeKind::Line => (
+                "line",
+                None,
+                Some(shape.stroke.or(shape.fill).unwrap_or(0x1B2430)),
+            ),
+            ShapeKind::Arrow => ("rightArrow", shape.fill, shape.stroke),
+            ShapeKind::BarChart => unreachable!("handled above"),
+        };
+        let ink = shape.ink.or_else(|| match (shape.kind, shape.fill) {
+            (ShapeKind::TextBox, _) => None,
+            (_, Some(fill)) => Some(contrast_ink(fill)),
+            _ => None,
+        });
+        shapes.push_str(&pptx_shape_xml(
+            next_id,
+            &ShapeSpec {
+                name: format!("{} {}", shape.kind.name(), next_id),
+                descr: None,
+                prst,
+                x: shape.x,
+                y: shape.y,
+                w: shape.w,
+                h: shape.h,
+                flip_v: shape.kind == ShapeKind::Line,
+                fill,
+                stroke,
+                stroke_w: shape.stroke_w,
+                text: &shape.text,
+                font_pt: shape.font_pt,
+                bold: shape.bold,
+                align: shape.align,
+                ink,
+                tx_box: shape.kind == ShapeKind::TextBox,
+                placeholder: placeholder_for(slide, idx),
+            },
+        ));
+        next_id += 1;
+    }
+    let bg = slide
+        .background
+        .map(|c| {
+            format!(
+                "<p:bg><p:bgPr>{}<a:effectLst/></p:bgPr></p:bg>",
+                solid_fill(c)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "{XML_DECL}<p:sld xmlns:a=\"{A_NS}\" xmlns:r=\"{OFFICE_REL}\" xmlns:p=\"{P_NS}\">\
+         <p:cSld name=\"{}\">{bg}<p:spTree>{}{shapes}</p:spTree></p:cSld>\
+         <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>",
+        esc_attr(&slide.title()),
+        grp_sp_pr(),
+    )
+}
+
+fn pptx_notes_xml(notes: &str, slide_number: usize) -> String {
+    let body = pptx_shape_xml(
+        3,
+        &ShapeSpec {
+            name: "Notes Placeholder".to_string(),
+            descr: None,
+            prst: "rect",
+            x: 90.0,
+            y: 430.0,
+            w: 1100.0,
+            h: 240.0,
+            flip_v: false,
+            fill: None,
+            stroke: None,
+            stroke_w: 1.0,
+            text: notes,
+            font_pt: 18.0,
+            bold: false,
+            align: TextAlign::Left,
+            ink: None,
+            tx_box: false,
+            placeholder: Some(("body", Some(1))),
+        },
+    );
+    let number = format!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"Slide Number Placeholder\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"sldNum\" sz=\"quarter\" idx=\"2\"/></p:nvPr></p:nvSpPr>\
+         <p:spPr><a:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr>\
+         <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:fld id=\"{{00000000-0000-0000-0000-000000000001}}\" type=\"slidenum\"><a:rPr lang=\"en-US\"/><a:pPr/><a:t>{slide_number}</a:t></a:fld><a:endParaRPr lang=\"en-US\"/></a:p></p:txBody></p:sp>",
+        emu(1120.0),
+        emu(660.0),
+        emu(90.0),
+        emu(36.0),
+    );
+    format!(
+        "{XML_DECL}<p:notes xmlns:a=\"{A_NS}\" xmlns:r=\"{OFFICE_REL}\" xmlns:p=\"{P_NS}\">\
+         <p:cSld><p:spTree>{}{body}{number}</p:spTree></p:cSld>\
+         <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>",
+        grp_sp_pr(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn placeholder_shape(
+    id: u32,
+    ph_type: &str,
+    idx: Option<u32>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    text: &str,
+    font_pt: f32,
+    bold: bool,
+) -> String {
+    pptx_shape_xml(
+        id,
+        &ShapeSpec {
+            name: format!("{ph_type} placeholder"),
+            descr: None,
+            prst: "rect",
+            x,
+            y,
+            w,
+            h,
+            flip_v: false,
+            fill: None,
+            stroke: None,
+            stroke_w: 1.0,
+            text,
+            font_pt,
+            bold,
+            align: TextAlign::Left,
+            ink: None,
+            tx_box: false,
+            placeholder: Some((ph_type, idx)),
+        },
+    )
+}
+
+/// The five Crabby layouts as slideLayout parts (1-based in
+/// `Layout::ALL` order), with placeholder geometry matching
+/// `Deck::make_slide`.
+fn pptx_layout_xml(layout: Layout) -> String {
+    let (layout_type, name, shapes) = match layout {
+        Layout::Title => (
+            "title",
+            "Title Slide",
+            format!(
+                "{}{}",
+                placeholder_shape(
+                    2,
+                    "ctrTitle",
+                    None,
+                    90.0,
+                    250.0,
+                    1100.0,
+                    130.0,
+                    "Click to edit title",
+                    54.0,
+                    true
+                ),
+                placeholder_shape(
+                    3,
+                    "subTitle",
+                    Some(1),
+                    240.0,
+                    400.0,
+                    800.0,
+                    60.0,
+                    "Click to edit subtitle",
+                    24.0,
+                    false
+                ),
+            ),
+        ),
+        Layout::TitleContent => (
+            "obj",
+            "Title and Content",
+            format!(
+                "{}{}",
+                placeholder_shape(
+                    2,
+                    "title",
+                    None,
+                    70.0,
+                    48.0,
+                    1140.0,
+                    80.0,
+                    "Click to edit title",
+                    40.0,
+                    true
+                ),
+                placeholder_shape(
+                    3,
+                    "body",
+                    Some(1),
+                    70.0,
+                    175.0,
+                    1140.0,
+                    460.0,
+                    "Click to edit text",
+                    24.0,
+                    false
+                ),
+            ),
+        ),
+        Layout::TwoColumn => (
+            "twoColTx",
+            "Two Column",
+            format!(
+                "{}{}{}",
+                placeholder_shape(
+                    2,
+                    "title",
+                    None,
+                    70.0,
+                    48.0,
+                    1140.0,
+                    80.0,
+                    "Click to edit title",
+                    40.0,
+                    true
+                ),
+                placeholder_shape(
+                    3,
+                    "body",
+                    Some(1),
+                    70.0,
+                    175.0,
+                    540.0,
+                    460.0,
+                    "Click to edit text",
+                    23.0,
+                    false
+                ),
+                placeholder_shape(
+                    4,
+                    "body",
+                    Some(2),
+                    670.0,
+                    175.0,
+                    540.0,
+                    460.0,
+                    "Click to edit text",
+                    23.0,
+                    false
+                ),
+            ),
+        ),
+        Layout::Section => (
+            "secHead",
+            "Section Header",
+            format!(
+                "{}{}",
+                placeholder_shape(
+                    2,
+                    "title",
+                    None,
+                    90.0,
+                    300.0,
+                    1100.0,
+                    110.0,
+                    "Click to edit title",
+                    48.0,
+                    true
+                ),
+                placeholder_shape(
+                    3,
+                    "body",
+                    Some(1),
+                    240.0,
+                    430.0,
+                    800.0,
+                    60.0,
+                    "Click to edit text",
+                    24.0,
+                    false
+                ),
+            ),
+        ),
+        Layout::Blank => ("blank", "Blank", String::new()),
+    };
+    format!(
+        "{XML_DECL}<p:sldLayout xmlns:a=\"{A_NS}\" xmlns:r=\"{OFFICE_REL}\" xmlns:p=\"{P_NS}\" type=\"{layout_type}\" preserve=\"1\">\
+         <p:cSld name=\"{name}\"><p:spTree>{}{shapes}</p:spTree></p:cSld>\
+         <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>",
+        grp_sp_pr(),
+    )
+}
+
+fn clr_map_xml() -> &'static str {
+    "<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>"
+}
+
+fn pptx_master_xml() -> String {
+    let shapes = format!(
+        "{}{}",
+        placeholder_shape(
+            2,
+            "title",
+            None,
+            70.0,
+            48.0,
+            1140.0,
+            80.0,
+            "Click to edit title",
+            40.0,
+            true
+        ),
+        placeholder_shape(
+            3,
+            "body",
+            Some(1),
+            70.0,
+            175.0,
+            1140.0,
+            460.0,
+            "Click to edit text",
+            24.0,
+            false
+        ),
+    );
+    format!(
+        "{XML_DECL}<p:sldMaster xmlns:a=\"{A_NS}\" xmlns:r=\"{OFFICE_REL}\" xmlns:p=\"{P_NS}\">\
+         <p:cSld><p:bg><p:bgPr>{}<a:effectLst/></p:bgPr></p:bg><p:spTree>{}{shapes}</p:spTree></p:cSld>{}\
+         <p:sldLayoutIdLst>{}</p:sldLayoutIdLst>\
+         <p:txStyles>\
+         <p:titleStyle><a:lvl1pPr algn=\"l\"><a:defRPr sz=\"4400\" b=\"1\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mj-lt\"/></a:defRPr></a:lvl1pPr></p:titleStyle>\
+         <p:bodyStyle><a:lvl1pPr><a:defRPr sz=\"2400\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mn-lt\"/></a:defRPr></a:lvl1pPr><a:lvl2pPr><a:defRPr sz=\"2000\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mn-lt\"/></a:defRPr></a:lvl2pPr></p:bodyStyle>\
+         <p:otherStyle><a:lvl1pPr><a:defRPr sz=\"1800\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mn-lt\"/></a:defRPr></a:lvl1pPr></p:otherStyle>\
+         </p:txStyles></p:sldMaster>",
+        solid_fill(0xFFFFFF),
+        grp_sp_pr(),
+        clr_map_xml(),
+        (1..=5)
+            .map(|i| format!("<p:sldLayoutId id=\"{}\" r:id=\"rId{i}\"/>", 2_147_483_648u64 + i))
+            .collect::<String>(),
+    )
+}
+
+fn pptx_notes_master_xml() -> String {
+    let shapes = format!(
+        "{}{}{}",
+        placeholder_shape(2, "sldImg", None, 290.0, 40.0, 700.0, 394.0, "", 18.0, false),
+        placeholder_shape(
+            3,
+            "body",
+            Some(1),
+            90.0,
+            450.0,
+            1100.0,
+            220.0,
+            "Click to edit notes",
+            18.0,
+            false
+        ),
+        placeholder_shape(
+            4,
+            "sldNum",
+            Some(2),
+            1120.0,
+            660.0,
+            90.0,
+            36.0,
+            "",
+            12.0,
+            false
+        ),
+    );
+    format!(
+        "{XML_DECL}<p:notesMaster xmlns:a=\"{A_NS}\" xmlns:r=\"{OFFICE_REL}\" xmlns:p=\"{P_NS}\">\
+         <p:cSld><p:spTree>{}{shapes}</p:spTree></p:cSld>{}</p:notesMaster>",
+        grp_sp_pr(),
+        clr_map_xml(),
+    )
+}
+
+fn pptx_theme_xml() -> String {
+    format!(
+        "{XML_DECL}<a:theme xmlns:a=\"{A_NS}\" name=\"Crabby\"><a:themeElements>\
+         <a:clrScheme name=\"Crabby\">\
+         <a:dk1><a:sysClr val=\"windowText\" lastClr=\"1B2430\"/></a:dk1>\
+         <a:lt1><a:sysClr val=\"window\" lastClr=\"FFFFFF\"/></a:lt1>\
+         <a:dk2>{}</a:dk2><a:lt2>{}</a:lt2>\
+         <a:accent1>{}</a:accent1><a:accent2>{}</a:accent2><a:accent3>{}</a:accent3>\
+         <a:accent4>{}</a:accent4><a:accent5>{}</a:accent5><a:accent6>{}</a:accent6>\
+         <a:hlink>{}</a:hlink><a:folHlink>{}</a:folHlink></a:clrScheme>\
+         <a:fontScheme name=\"Crabby\">\
+         <a:majorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:majorFont>\
+         <a:minorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:minorFont>\
+         </a:fontScheme>\
+         <a:fmtScheme name=\"Crabby\">\
+         <a:fillStyleLst>\
+         <a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>\
+         <a:solidFill><a:schemeClr val=\"phClr\"><a:tint val=\"60000\"/></a:schemeClr></a:solidFill>\
+         <a:solidFill><a:schemeClr val=\"phClr\"><a:shade val=\"80000\"/></a:schemeClr></a:solidFill>\
+         </a:fillStyleLst>\
+         <a:lnStyleLst>\
+         <a:ln w=\"6350\" cap=\"flat\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln>\
+         <a:ln w=\"12700\" cap=\"flat\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln>\
+         <a:ln w=\"19050\" cap=\"flat\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln>\
+         </a:lnStyleLst>\
+         <a:effectStyleLst>\
+         <a:effectStyle><a:effectLst/></a:effectStyle>\
+         <a:effectStyle><a:effectLst/></a:effectStyle>\
+         <a:effectStyle><a:effectLst/></a:effectStyle>\
+         </a:effectStyleLst>\
+         <a:bgFillStyleLst>\
+         <a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>\
+         <a:solidFill><a:schemeClr val=\"phClr\"><a:tint val=\"95000\"/></a:schemeClr></a:solidFill>\
+         <a:solidFill><a:schemeClr val=\"phClr\"><a:shade val=\"90000\"/></a:schemeClr></a:solidFill>\
+         </a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>",
+        srgb(0x122A47),
+        srgb(0xF2F6FB),
+        srgb(0xF06423),
+        srgb(0x0E7C86),
+        srgb(0x2F6DB3),
+        srgb(0xE8A33D),
+        srgb(0x4CC38A),
+        srgb(0x7A5AF8),
+        srgb(0x0563C1),
+        srgb(0x954F72),
+    )
+}
+
+fn layout_index(layout: Layout) -> usize {
+    Layout::ALL.iter().position(|l| *l == layout).unwrap_or(4) + 1
+}
+
+/// Export a Slides deck as `.pptx` bytes (see the section
+/// comment above for exactly what is and is not written).
+pub fn export_pptx(deck: &Deck) -> Vec<u8> {
+    let fallback;
+    let slides: &[Slide] = if deck.slides.is_empty() {
+        fallback = [Slide::new(Layout::Blank)];
+        &fallback
+    } else {
+        &deck.slides
+    };
+    // Notes parts only for slides with speaker notes, numbered
+    // in slide order.
+    let mut notes_part: Vec<Option<usize>> = Vec::with_capacity(slides.len());
+    let mut notes_count = 0usize;
+    for slide in slides {
+        if slide.notes.trim().is_empty() {
+            notes_part.push(None);
+        } else {
+            notes_count += 1;
+            notes_part.push(Some(notes_count));
+        }
+    }
+    let has_notes = notes_count > 0;
+
+    // Presentation part + relationships. rId1 is the master,
+    // slides follow, the notes master (if any) is last.
+    let mut sld_ids = String::new();
+    let mut pres_rels: Vec<(String, String, String)> = vec![(
+        "rId1".to_string(),
+        "slideMaster".to_string(),
+        "slideMasters/slideMaster1.xml".to_string(),
+    )];
+    for i in 0..slides.len() {
+        let rid = format!("rId{}", i + 2);
+        sld_ids.push_str(&format!("<p:sldId id=\"{}\" r:id=\"{rid}\"/>", 256 + i));
+        pres_rels.push((
+            rid,
+            "slide".to_string(),
+            format!("slides/slide{}.xml", i + 1),
+        ));
+    }
+    let notes_master_lst = if has_notes {
+        let rid = format!("rId{}", slides.len() + 2);
+        pres_rels.push((
+            rid.clone(),
+            "notesMaster".to_string(),
+            "notesMasters/notesMaster1.xml".to_string(),
+        ));
+        format!("<p:notesMasterIdLst><p:notesMasterId r:id=\"{rid}\"/></p:notesMasterIdLst>")
+    } else {
+        String::new()
+    };
+    let presentation = format!(
+        "{XML_DECL}<p:presentation xmlns:a=\"{A_NS}\" xmlns:r=\"{OFFICE_REL}\" xmlns:p=\"{P_NS}\">\
+         <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>\
+         {notes_master_lst}<p:sldIdLst>{sld_ids}</p:sldIdLst>\
+         <p:sldSz cx=\"{SLIDE_CX}\" cy=\"{SLIDE_CY}\" type=\"screen16x9\"/>\
+         <p:notesSz cx=\"6858000\" cy=\"9144000\"/>\
+         <p:defaultTextStyle><a:lvl1pPr><a:defRPr sz=\"1800\"><a:latin typeface=\"+mn-lt\"/></a:defRPr></a:lvl1pPr></p:defaultTextStyle>\
+         </p:presentation>"
+    );
+    let pres_rels_refs: Vec<(&str, &str, &str)> = pres_rels
+        .iter()
+        .map(|(id, t, target)| (id.as_str(), t.as_str(), target.as_str()))
+        .collect();
+
+    let mut overrides: Vec<(String, &str)> = vec![
+        (
+            "/ppt/presentation.xml".to_string(),
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+        ),
+        (
+            "/ppt/slideMasters/slideMaster1.xml".to_string(),
+            "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml",
+        ),
+        (
+            "/ppt/theme/theme1.xml".to_string(),
+            "application/vnd.openxmlformats-officedocument.theme+xml",
+        ),
+        (
+            "/docProps/core.xml".to_string(),
+            "application/vnd.openxmlformats-package.core-properties+xml",
+        ),
+    ];
+    for i in 1..=5 {
+        overrides.push((
+            format!("/ppt/slideLayouts/slideLayout{i}.xml"),
+            "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml",
+        ));
+    }
+    if has_notes {
+        overrides.push((
+            "/ppt/notesMasters/notesMaster1.xml".to_string(),
+            "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml",
+        ));
+    }
+    for i in 0..slides.len() {
+        overrides.push((
+            format!("/ppt/slides/slide{}.xml", i + 1),
+            "application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
+        ));
+    }
+    for i in 1..=notes_count {
+        overrides.push((
+            format!("/ppt/notesSlides/notesSlide{i}.xml"),
+            "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml",
+        ));
+    }
+
+    let mut zip = ZipWriter::new();
+    zip.add_file(
+        "[Content_Types].xml",
+        content_types_owned(&overrides).as_bytes(),
+        true,
+    );
+    zip.add_file(
+        "_rels/.rels",
+        root_rels("ppt/presentation.xml", "officeDocument").as_bytes(),
+        true,
+    );
+    zip.add_file(
+        "docProps/core.xml",
+        core_props(&deck.title).as_bytes(),
+        true,
+    );
+    zip.add_file("ppt/presentation.xml", presentation.as_bytes(), true);
+    zip.add_file(
+        "ppt/_rels/presentation.xml.rels",
+        rels_xml(&pres_rels_refs).as_bytes(),
+        true,
+    );
+    zip.add_file("ppt/theme/theme1.xml", pptx_theme_xml().as_bytes(), true);
+    zip.add_file(
+        "ppt/slideMasters/slideMaster1.xml",
+        pptx_master_xml().as_bytes(),
+        true,
+    );
+    let mut master_rels: Vec<(String, String, String)> = (1..=5)
+        .map(|i| {
+            (
+                format!("rId{i}"),
+                "slideLayout".to_string(),
+                format!("../slideLayouts/slideLayout{i}.xml"),
+            )
+        })
+        .collect();
+    master_rels.push((
+        "rId6".to_string(),
+        "theme".to_string(),
+        "../theme/theme1.xml".to_string(),
+    ));
+    let master_rels_refs: Vec<(&str, &str, &str)> = master_rels
+        .iter()
+        .map(|(id, t, target)| (id.as_str(), t.as_str(), target.as_str()))
+        .collect();
+    zip.add_file(
+        "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+        rels_xml(&master_rels_refs).as_bytes(),
+        true,
+    );
+    for (i, layout) in Layout::ALL.iter().enumerate() {
+        zip.add_file(
+            &format!("ppt/slideLayouts/slideLayout{}.xml", i + 1),
+            pptx_layout_xml(*layout).as_bytes(),
+            true,
+        );
+        zip.add_file(
+            &format!("ppt/slideLayouts/_rels/slideLayout{}.xml.rels", i + 1),
+            rels_xml(&[("rId1", "slideMaster", "../slideMasters/slideMaster1.xml")]).as_bytes(),
+            true,
+        );
+    }
+    if has_notes {
+        zip.add_file(
+            "ppt/notesMasters/notesMaster1.xml",
+            pptx_notes_master_xml().as_bytes(),
+            true,
+        );
+        zip.add_file(
+            "ppt/notesMasters/_rels/notesMaster1.xml.rels",
+            rels_xml(&[("rId1", "theme", "../theme/theme1.xml")]).as_bytes(),
+            true,
+        );
+    }
+    for (i, slide) in slides.iter().enumerate() {
+        zip.add_file(
+            &format!("ppt/slides/slide{}.xml", i + 1),
+            pptx_slide_xml(slide).as_bytes(),
+            true,
+        );
+        let layout_target = format!(
+            "../slideLayouts/slideLayout{}.xml",
+            layout_index(slide.layout)
+        );
+        let mut slide_rels: Vec<(&str, &str, &str)> =
+            vec![("rId1", "slideLayout", layout_target.as_str())];
+        let notes_target;
+        if let Some(n) = notes_part[i] {
+            notes_target = format!("../notesSlides/notesSlide{n}.xml");
+            slide_rels.push(("rId2", "notesSlide", notes_target.as_str()));
+        }
+        zip.add_file(
+            &format!("ppt/slides/_rels/slide{}.xml.rels", i + 1),
+            rels_xml(&slide_rels).as_bytes(),
+            true,
+        );
+    }
+    for (i, slide) in slides.iter().enumerate() {
+        if let Some(n) = notes_part[i] {
+            zip.add_file(
+                &format!("ppt/notesSlides/notesSlide{n}.xml"),
+                pptx_notes_xml(&slide.notes, i + 1).as_bytes(),
+                true,
+            );
+            let slide_target = format!("../slides/slide{}.xml", i + 1);
+            zip.add_file(
+                &format!("ppt/notesSlides/_rels/notesSlide{n}.xml.rels"),
+                rels_xml(&[
+                    ("rId1", "notesMaster", "../notesMasters/notesMaster1.xml"),
+                    ("rId2", "slide", slide_target.as_str()),
+                ])
+                .as_bytes(),
+                true,
+            );
+        }
+    }
+    zip.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2333,6 +3523,298 @@ mod tests {
             "CONCAT(\"say \"\"hi\"\"\";[.A1])"
         );
     }
+    #[test]
+    fn pptx_round_trips_through_importer() {
+        use crate::import::import_pptx_bytes;
+        use crate::slides::{Layout, Shape, ShapeKind, Slide, TextAlign};
+
+        let mut deck = Deck::demo();
+        // One slide carrying every geometry kind in a known
+        // z-order, with explicit stroke/ink/alignment.
+        let mut shapes_slide = Slide::new(Layout::Blank);
+        shapes_slide.background = Some(0xEEF3F8);
+        let mut title =
+            Shape::text_box(101, 70.0, 40.0, 800.0, 70.0, "Shapes & <order>", 36.0, true);
+        title.align = TextAlign::Right;
+        title.ink = Some(0x122A47);
+        shapes_slide.shapes.push(title);
+        let mut rect = Shape::shape(102, ShapeKind::Rect, 80.0, 150.0, 180.0, 110.0, 0x2F6DB3);
+        rect.text = "Rect".to_string();
+        rect.stroke = Some(0x122A47);
+        rect.stroke_w = 2.5;
+        shapes_slide.shapes.push(rect);
+        shapes_slide.shapes.push(Shape::shape(
+            103,
+            ShapeKind::RoundedRect,
+            300.0,
+            150.0,
+            180.0,
+            110.0,
+            0xF06423,
+        ));
+        shapes_slide.shapes.push(Shape::shape(
+            104,
+            ShapeKind::Ellipse,
+            520.0,
+            150.0,
+            150.0,
+            110.0,
+            0x0E7C86,
+        ));
+        shapes_slide.shapes.push(Shape::shape(
+            105,
+            ShapeKind::Triangle,
+            710.0,
+            150.0,
+            150.0,
+            110.0,
+            0xE8A33D,
+        ));
+        let mut line = Shape::shape(106, ShapeKind::Line, 80.0, 330.0, 260.0, 90.0, 0x000000);
+        line.fill = None;
+        line.stroke = Some(0xC00000);
+        line.stroke_w = 3.0;
+        shapes_slide.shapes.push(line);
+        shapes_slide.shapes.push(Shape::shape(
+            107,
+            ShapeKind::Arrow,
+            420.0,
+            350.0,
+            300.0,
+            70.0,
+            0x4CC38A,
+        ));
+        shapes_slide.notes = "Geometry slide notes.\nSecond line.".to_string();
+        deck.slides.push(shapes_slide);
+
+        let bytes = export_pptx(&deck);
+        assert_eq!(detect_kind(&bytes).unwrap(), ImportKind::Pptx);
+        let names = part_names(&bytes);
+        for expected in [
+            "[Content_Types].xml",
+            "_rels/.rels",
+            "docProps/core.xml",
+            "ppt/presentation.xml",
+            "ppt/_rels/presentation.xml.rels",
+            "ppt/theme/theme1.xml",
+            "ppt/slideMasters/slideMaster1.xml",
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+            "ppt/slideLayouts/slideLayout1.xml",
+            "ppt/slideLayouts/slideLayout5.xml",
+            "ppt/notesMasters/notesMaster1.xml",
+            "ppt/slides/slide1.xml",
+            "ppt/slides/_rels/slide1.xml.rels",
+            "ppt/notesSlides/notesSlide1.xml",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing {expected}: {names:?}"
+            );
+        }
+        // Every XML/rels part is well-formed, and every content
+        // type override names a part that exists.
+        for name in &names {
+            if name.ends_with(".xml") || name.ends_with(".rels") {
+                assert_xml_well_formed(&part(&bytes, name), name);
+            }
+        }
+        let types = part(&bytes, "[Content_Types].xml");
+        for name in &names {
+            if name.ends_with(".xml") && name != "[Content_Types].xml" {
+                assert!(
+                    types.contains(&format!("PartName=\"/{name}\"")),
+                    "no content type for {name}"
+                );
+            }
+        }
+        assert!(types.contains("presentationml.presentation.main+xml"));
+        assert!(types.contains("presentationml.notesSlide+xml"));
+        // Layout wiring: demo slide 4 is Two Column (layout 3),
+        // the appended Blank slide is layout 5; slide 1 carries
+        // a ctrTitle placeholder, slide 2 a title placeholder.
+        assert!(part(&bytes, "ppt/slides/_rels/slide4.xml.rels").contains("slideLayout3.xml"));
+        assert!(part(&bytes, "ppt/slides/_rels/slide6.xml.rels").contains("slideLayout5.xml"));
+        assert!(part(&bytes, "ppt/slides/slide1.xml").contains("<p:ph type=\"ctrTitle\"/>"));
+        assert!(part(&bytes, "ppt/slides/slide2.xml").contains("<p:ph type=\"title\"/>"));
+        assert!(part(&bytes, "ppt/slides/slide4.xml").contains("type=\"body\" idx=\"2\""));
+        // Z-order is document order in the shape tree.
+        let shapes_xml = part(&bytes, "ppt/slides/slide6.xml");
+        let order: Vec<usize> = [
+            "Shapes &amp; &lt;order&gt;",
+            "prst=\"rect\"",
+            "prst=\"roundRect\"",
+            "prst=\"ellipse\"",
+            "prst=\"triangle\"",
+            "prst=\"line\"",
+            "prst=\"rightArrow\"",
+        ]
+        .iter()
+        .map(|needle| {
+            shapes_xml
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in slide6"))
+        })
+        .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "z-order {order:?}");
+        assert!(shapes_xml.contains("flipV=\"1\""), "line direction kept");
+
+        let (back, report) = import_pptx_bytes(&bytes).expect("reimport pptx");
+        assert_eq!(report.title.as_deref(), Some("Crabby Office Launch"));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back.slides.len(), deck.slides.len());
+        assert_eq!(back.slides[0].title(), "Crabby Office");
+        assert_eq!(back.slides[0].background, Some(0x122A47));
+        assert_eq!(
+            back.slides[0].notes,
+            "Open with the three surfaces. No webview, no telemetry."
+        );
+        assert_eq!(back.slides[1].title(), "Three real models");
+        assert!(back.slides[1]
+            .shapes
+            .iter()
+            .any(|s| s.text.contains("Writer: runs, styles, lists, tables, undo")));
+        // Chart slide: bars become shapes, category and value
+        // labels survive as text (no editable chart part).
+        let chart_slide = &back.slides[2];
+        for label in ["Design", "Formulas", "Slides", "QA", "Docs"] {
+            assert!(
+                chart_slide.shapes.iter().any(|s| s.text == label),
+                "chart label {label}"
+            );
+        }
+        for value in ["1140", "2200", "1680", "640", "420"] {
+            assert!(
+                chart_slide.shapes.iter().any(|s| s.text == value),
+                "chart value {value}"
+            );
+        }
+        assert!(chart_slide
+            .shapes
+            .iter()
+            .any(|s| s.kind == ShapeKind::RoundedRect && s.fill == Some(0xF06423)));
+        assert_eq!(back.slides[4].background, Some(0xF06423));
+        assert_eq!(back.slides[4].notes, "Questions welcome.");
+        // Geometry slide round-trips kind, order, fill, stroke.
+        let geo = &back.slides[5];
+        assert_eq!(geo.background, Some(0xEEF3F8));
+        assert_eq!(geo.notes, "Geometry slide notes.\nSecond line.");
+        let kinds: Vec<ShapeKind> = geo.shapes.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ShapeKind::TextBox,
+                ShapeKind::Rect,
+                ShapeKind::RoundedRect,
+                ShapeKind::Ellipse,
+                ShapeKind::Triangle,
+                ShapeKind::Line,
+                ShapeKind::Arrow,
+            ]
+        );
+        assert_eq!(geo.shapes[0].text, "Shapes & <order>");
+        assert_eq!(geo.shapes[0].align, TextAlign::Right);
+        assert_eq!(geo.shapes[0].ink, Some(0x122A47));
+        assert_eq!(geo.shapes[0].font_pt, 36.0);
+        assert!(geo.shapes[0].bold);
+        assert!((geo.shapes[1].x - 80.0).abs() < 0.5);
+        assert!((geo.shapes[1].w - 180.0).abs() < 0.5);
+        assert_eq!(geo.shapes[1].fill, Some(0x2F6DB3));
+        assert_eq!(geo.shapes[1].stroke, Some(0x122A47));
+        assert!((geo.shapes[1].stroke_w - 2.5).abs() < 0.1);
+        assert_eq!(geo.shapes[5].stroke, Some(0xC00000));
+        assert_eq!(geo.shapes[6].fill, Some(0x4CC38A));
+    }
+
+    #[test]
+    fn pptx_empty_deck_no_notes_and_escaping() {
+        use crate::import::import_pptx_bytes;
+        use crate::slides::{Layout, Shape, ShapeKind, Slide};
+
+        // No slides at all exports one blank slide, no notes
+        // master/slides parts.
+        let mut deck = Deck::new("Empty <deck> & co");
+        deck.slides.clear();
+        let bytes = export_pptx(&deck);
+        let names = part_names(&bytes);
+        assert!(names.iter().any(|n| n == "ppt/slides/slide1.xml"));
+        assert!(!names.iter().any(|n| n.contains("notes")), "{names:?}");
+        let (back, _) = import_pptx_bytes(&bytes).expect("reimport empty pptx");
+        assert_eq!(back.slides.len(), 1);
+        assert_eq!(back.title, "Empty <deck> & co");
+
+        // Empty/negative chart data and control characters.
+        let mut deck = Deck::new("Charts");
+        deck.slides.clear();
+        let mut slide = Slide::new(Layout::TitleContent);
+        let mut empty_chart =
+            Shape::shape(1, ShapeKind::BarChart, 70.0, 160.0, 500.0, 300.0, 0xFFFFFF);
+        empty_chart.chart = Vec::new();
+        slide.shapes.push(empty_chart);
+        let mut signed = Shape::shape(2, ShapeKind::BarChart, 620.0, 160.0, 560.0, 300.0, 0x122A47);
+        signed.chart = vec![("Up".to_string(), 12.5), ("Down".to_string(), -4.0)];
+        slide.shapes.push(signed);
+        slide.shapes.push(Shape::text_box(
+            3,
+            70.0,
+            40.0,
+            900.0,
+            70.0,
+            "Bell\u{1} & <title>",
+            36.0,
+            true,
+        ));
+        deck.slides.push(slide);
+        let bytes = export_pptx(&deck);
+        let slide_xml = part(&bytes, "ppt/slides/slide1.xml");
+        assert!(slide_xml.contains("[Bar chart: no data]"));
+        assert!(
+            slide_xml.contains("Bell &amp; &lt;title&gt;"),
+            "{slide_xml}"
+        );
+        assert!(!slide_xml.contains('\u{1}'), "control char stripped");
+        let (back, _) = import_pptx_bytes(&bytes).expect("reimport chart pptx");
+        let texts: Vec<&str> = back.slides[0]
+            .shapes
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(texts.contains(&"12.5"), "{texts:?}");
+        assert!(texts.contains(&"-4"), "{texts:?}");
+        assert!(
+            texts.contains(&"Up") && texts.contains(&"Down"),
+            "{texts:?}"
+        );
+    }
+
+    /// Writes a rich `.pptx` fixture for external validation
+    /// (e.g. LibreOffice headless conversion) when
+    /// `CRABBY_PPTX_FIXTURE` names a path; a no-op otherwise.
+    #[test]
+    fn pptx_fixture_for_external_validation() {
+        use crate::slides::{Shape, ShapeKind};
+        let Ok(path) = std::env::var("CRABBY_PPTX_FIXTURE") else {
+            return;
+        };
+        let mut deck = Deck::demo();
+        // Line + arrow on the content slide so the fixture
+        // exercises every preset geometry.
+        let mut line = Shape::shape(900, ShapeKind::Line, 90.0, 600.0, 360.0, 60.0, 0x000000);
+        line.fill = None;
+        line.stroke = Some(0xC00000);
+        line.stroke_w = 3.0;
+        deck.slides[1].shapes.push(line);
+        deck.slides[1].shapes.push(Shape::shape(
+            901,
+            ShapeKind::Arrow,
+            560.0,
+            600.0,
+            300.0,
+            56.0,
+            0x0E7C86,
+        ));
+        std::fs::write(path, export_pptx(&deck)).expect("write pptx fixture");
+    }
+
     /// Writes a rich `.ods` fixture for external validation
     /// (e.g. LibreOffice headless conversion) when
     /// `CRABBY_ODS_FIXTURE` names a path; a no-op otherwise.
