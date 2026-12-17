@@ -692,16 +692,87 @@ nothing here claims real-Windows/Mac proof.
   contents are not decoded or validated (placeholder hint
   tables warn), producer corpus still owed (see Remaining).
 
+## Closed 2026-12-16 (core-suite round 4)
+
+- Media: ALAC PCM synthesis — Rice/Golomb entropy decoding,
+  LPC prediction, stereo matrixing/unmatrixing; full decode
+  verified lossless (sample-exact) against ffmpeg-encoded
+  fixtures (mono 24-bit, stereo 16-bit, 5.1 16-bit, silence).
+  Closes the round-3 "indexed-only, synthesis missing" limit.
+  Edit-list/gapless trimming and fragmented-MP4 ALAC indexing
+  remain named limits.
+- Media: AAC synthesis filterbank (`aac_synth`) — inverse
+  quantization/dequantizer, IMDCT, sine/KBD windows, all four
+  window sequences, overlap-add, perfect-reconstruction
+  tested. Still indexed-only: Huffman spectral/scalefactor
+  decoding and the TNS/PNS/MS tools feeding the filterbank
+  are missing, so no AAC PCM is claimed yet.
+  Light/Dark/Glass `apps/media/media-aac-synth-*.png`.
+- Archive: extraction restores entry modification times to
+  disk (files and directories, applied after contents are
+  written); restore failures are reported as warnings rather
+  than failing the extraction or passing silently. Wired in
+  core, the Archive app/agent, and Explorer extract.
+  Light/Dark/Glass `apps/archive/archive-mtime-restore-*.png`.
+- PDF: linearized hint-stream decode/validation — page-offset
+  and shared-object hint tables are decoded and checked
+  against the document (bounds, counts, offsets), with honest
+  warnings that never block opening. Closes the round-3
+  "hint contents not decoded" limit; an Acrobat/qpdf
+  producer corpus is still owed (see Remaining).
+- Terminal: Kitty graphics protocol (APC `G`) on the sixel
+  placement model — transmit/display/delete, chunked
+  payloads, placements anchor/scroll/erase like sixel — plus
+  DA/DSR capability replies. iTerm2 OSC 1337 is still
+  consumed, not rendered. Light/Dark/Glass
+  `apps/terminal/terminal-kitty-*.png`.
+- Task Manager: Windows network/disk I/O counter source —
+  `platform::system_io` reads `GetIfTable2` interface
+  counters and `IOCTL_DISK_PERFORMANCE` disk counters behind
+  the same sampler surface as Linux; macOS remains honestly
+  unsupported. Resource shots recaptured in place.
+  Compile-checked for windows-gnu; no real-Windows proof yet.
+- Explorer: NTFS ACL special-permissions editor — arbitrary
+  access-mask editing beyond presets/custom display in
+  Properties (per-right toggles synced with the mask),
+  closing the earlier named limit. DACL only still (no
+  owner/group/SACL editing); no real-Windows proof yet.
+  Light/Dark/Glass
+  `file-explorer/properties/properties-ntfs-acl-special-*.png`
+  (properties-ntfs-acl recaptured in place).
+- Office: Slides `.pptx` export — real OOXML presentation
+  package (slides, layouts/masters, text, shapes) written
+  from the Slides model; verified by importer round-trip and
+  LibreOffice headless opening/rendering on the VM. No
+  .odt/.odp writing yet (see crates/crabby-office/GAPS.md).
+  Light/Dark/Glass `apps/office/office-slides-pptx-export-*.png`.
+- Calendar: absolute-reminder GUI editing — create/edit
+  `VALUE=DATE-TIME` reminders in the event form, including
+  repeat editing and converting between relative and
+  absolute triggers. Light/Dark/Glass
+  `apps/calendar/calendar-absolute-gui-edit-*.png`.
+- Backup: per-job inter-process lock — backup/GC take an
+  exclusive per-job lock so GC cannot run during a same-job
+  backup (or vice versa); stale locks are broken only
+  explicitly, never implicitly. Closes the round-3 named
+  limit; dedup remains per job.
+- Browser: CSS `:has()` relational pseudo-class in selector
+  matching (descendant/child/sibling relative selectors).
+  `apps/browser/browser-cssmedia-*.png` recaptured in place.
+- Mail: IMAP CONDSTORE — capability detection, `ENABLE
+  CONDSTORE`, and `UNCHANGEDSINCE` conditional flag stores
+  at the protocol layer. Local flag changes are not yet
+  pushed through it; that wiring is the next slice.
+
 ## Remaining, ranked
 
-1. Media decode depth: SILK/Hybrid Opus, AAC synthesis
-   (ADTS index + config parsing landed; Huffman/IMDCT/
-   filterbank still missing), ALAC synthesis (magic-cookie
-   parse + frame index landed, indexed-only; Rice/Golomb,
-   LPC, matrixing still missing), video frame decoding,
-   WASAPI/CoreAudio output backends. Largest honest-stub
-   surface in the suite. (CEA-708 decoding landed; see
-   Closed.)
+1. Media decode depth: SILK/Hybrid Opus, AAC Huffman
+   spectral/scalefactor decoding + TNS/PNS/MS tools (ADTS
+   index, config parsing, dequantizer and IMDCT/filterbank
+   landed round 4; still indexed-only until Huffman lands),
+   video frame decoding, WASAPI/CoreAudio output backends.
+   Largest honest-stub surface in the suite. (CEA-708
+   decoding and ALAC synthesis landed; see Closed.)
 2. Archive: compressed/encrypted RAR extraction, including
    compressed/encrypted split-volume entries (stored
    RAR4/RAR5 landed, split-volume stored landed round 3),
@@ -715,22 +786,25 @@ nothing here claims real-Windows/Mac proof.
    password prompt UI, hybrid /XRefStm precedence and
    linearized validation landed; Ghostscript encrypted
    fixtures are committed, but an Acrobat/qpdf producer
-   corpus — AES-256 R6, linearized, hybrid — hint-stream
-   decoding/validation, and third-party-reader checks of
-   Crabby-written updates are still owed).
+   corpus — AES-256 R6, linearized, hybrid — and
+   third-party-reader checks of Crabby-written updates are
+   still owed; hint-stream decoding/validation landed
+   round 4).
 4. Explorer: real-Windows proof of the OLE drag-out path
-   and the NTFS ACL read/apply path (both landed,
-   compile-checked for windows-gnu, model/UI unit-tested
-   and screenshot-verified on the Linux VM, never run on
+   and the NTFS ACL read/apply path incl. the round-4
+   special-permissions editor (all landed, compile-checked
+   for windows-gnu, model/UI unit-tested and
+   screenshot-verified on the Linux VM, never run on
    Windows).
 5. Task Manager: real-Windows proof of the NT process
-   sampler (landed, compile-checked windows-gnu, parser
-   unit-tested with synthetic buffers) and a non-Linux
-   network/disk I/O counter source (Linux counters +
-   honest unsupported states landed).
+   sampler and the round-4 Windows network/disk I/O
+   counter source (GetIfTable2 + IOCTL_DISK_PERFORMANCE;
+   both landed, compile-checked windows-gnu, parsers
+   unit-tested with synthetic buffers), and a macOS I/O
+   counter source (still honestly unsupported).
 6. Screenshot coverage: Notes/Clock/Clipboard 24 each,
-   Terminal 24, Task Manager 21, Paint 21, Text Editor 19
-   after this round; gallery 1048 PNGs, index counts
+   Terminal 27, Task Manager 21, Paint 21, Text Editor 19
+   after round 4; gallery 1066 PNGs, index counts
    verified against disk, sha256 audit finds no exact
    duplicates, all PNGs referenced in the index.
 7. Real-hardware verification debt across all apps: Windows

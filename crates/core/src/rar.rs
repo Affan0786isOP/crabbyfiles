@@ -45,11 +45,16 @@
 //! data is CRC-32-verified on read. Symlink/hardlink entries (RAR5
 //! redirection extra record, RAR4 Unix symlink mode) are listed
 //! but never created on disk, mirroring the TAR reader. There is
-//! no RAR writer (the format is proprietary).
+//! no RAR writer (the format is proprietary). Stored mtimes
+//! (RAR5 header/extra-record time, RAR4 DOS + extended time)
+//! restore to disk on extraction, directories deepest-first after
+//! children; entries with no stored time are left untouched and
+//! inexact stamps are reported via
+//! [`crate::archive::ExtractionReport`].
 
 use crate::archive::{
     crc32, create_contained_dir, dos_datetime_to_unix, prepare_dest, safe_join,
-    write_contained_file, ArchiveError, ExtractionBudget, Result,
+    write_contained_file, ArchiveError, ExtractionBudget, ExtractionReport, MtimeRestorer, Result,
 };
 use std::fs;
 use std::io::Read as _;
@@ -1199,7 +1204,7 @@ fn extract_entries(
     entries: &[RarEntry],
     dest: &Path,
     read: &dyn Fn(&RarEntry) -> Result<Vec<u8>>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<ExtractionReport> {
     let mut budget = ExtractionBudget::default();
     for entry in entries {
         if entry.link_target.is_some() {
@@ -1216,16 +1221,21 @@ fn extract_entries(
     }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
+    let mut mtimes = MtimeRestorer::new();
     for entry in entries {
         if entry.link_target.is_some() {
             continue;
         }
         if entry.is_dir {
-            create_contained_dir(&dest, &entry.name)?;
+            let path = create_contained_dir(&dest, &entry.name)?;
+            mtimes.dir(&path, entry.mtime_unix);
             continue;
         }
         let bytes = read(entry)?;
         let path = write_contained_file(&dest, &entry.name, &bytes)?;
+        // Stamp before applying the stored mode (read-only modes
+        // must not block it); chmod does not change mtime.
+        mtimes.file(&path, entry.mtime_unix);
         #[cfg(unix)]
         if let Some(mode) = entry.mode {
             use std::os::unix::fs::PermissionsExt;
@@ -1233,7 +1243,12 @@ fn extract_entries(
         }
         written.push(path);
     }
-    Ok(written)
+    let (mtimes_restored, mtime_warnings) = mtimes.finish();
+    Ok(ExtractionReport {
+        written,
+        mtimes_restored,
+        mtime_warnings,
+    })
 }
 
 /// Extract a single-volume RAR5 or RAR4 archive under `dest`
@@ -1242,6 +1257,11 @@ fn extract_entries(
 /// (compressed/encrypted/split); link entries are skipped, never
 /// created. Returns paths of files written.
 pub fn extract_rar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+    Ok(extract_rar_with_report(data, dest)?.written)
+}
+
+/// [`extract_rar`] keeping the modification-time report.
+pub fn extract_rar_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
     let entries = parse_entries(data)?;
     extract_entries(&entries, dest, &|entry| read_rar_entry(data, entry))
 }
@@ -1252,6 +1272,11 @@ pub fn extract_rar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
 /// bomb-budget pre-checks as [`extract_rar`] — nothing is
 /// written unless every entry checks out.
 pub fn extract_rar_volumes(volumes: &[&[u8]], dest: &Path) -> Result<Vec<PathBuf>> {
+    Ok(extract_rar_volumes_with_report(volumes, dest)?.written)
+}
+
+/// [`extract_rar_volumes`] keeping the modification-time report.
+pub fn extract_rar_volumes_with_report(volumes: &[&[u8]], dest: &Path) -> Result<ExtractionReport> {
     let entries = list_rar_volumes(volumes)?;
     extract_entries(&entries, dest, &|entry| {
         read_rar_entry_volumes(volumes, entry)
@@ -1475,6 +1500,12 @@ impl RarVolumeSet {
     /// Extract the whole set under `dest` with the same zip-slip
     /// and bomb-budget pre-checks as [`extract_rar`].
     pub fn extract(&self, dest: &Path) -> Result<Vec<PathBuf>> {
+        Ok(self.extract_with_report(dest)?.written)
+    }
+
+    /// [`RarVolumeSet::extract`] keeping the modification-time
+    /// report.
+    pub fn extract_with_report(&self, dest: &Path) -> Result<ExtractionReport> {
         let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
         extract_entries(&self.entries, dest, &|entry| {
             read_rar_entry_volumes(&volumes, entry)
@@ -2831,5 +2862,46 @@ mod tests {
         assert!(!set.is_multivolume());
         assert_eq!(set.read_entry(0).unwrap(), b"abc");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn mtime_of(path: &Path) -> i64 {
+        let modified = fs::metadata(path).unwrap().modified().unwrap();
+        match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        }
+    }
+
+    #[test]
+    fn extract_restores_mtimes_and_skips_link_stamp() {
+        // The fixture stamps every entry 1_700_000_000; the dir
+        // must keep it after its child is written, and the link
+        // entry is neither created nor stamped.
+        let dir_entry = FileSpec {
+            directory: true,
+            ..stored("docs", b"")
+        };
+        let mut payload = Vec::new();
+        vint(&mut payload, 1); // unix symlink
+        vint(&mut payload, 0); // flags
+        vint(&mut payload, 9);
+        payload.extend_from_slice(b"target.tx");
+        let mut link = stored("link.txt", b"");
+        link.extra = extra_record(EXTRA_REDIRECTION, &payload);
+        let data = archive(&[
+            file_block(&dir_entry),
+            file_block(&stored("docs/readme.txt", b"hello rar")),
+            file_block(&link),
+        ]);
+        let dest = std::env::temp_dir().join(format!("crabby-rar-mtime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let report = extract_rar_with_report(&data, &dest).unwrap();
+        assert_eq!(report.written.len(), 1);
+        assert_eq!(report.mtimes_restored, 2, "{:?}", report.mtime_warnings);
+        assert!(report.mtime_warnings.is_empty());
+        assert_eq!(mtime_of(&dest.join("docs")), 1_700_000_000);
+        assert_eq!(mtime_of(&dest.join("docs/readme.txt")), 1_700_000_000);
+        assert!(!dest.join("link.txt").exists());
+        let _ = fs::remove_dir_all(&dest);
     }
 }

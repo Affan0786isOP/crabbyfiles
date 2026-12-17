@@ -160,8 +160,36 @@ struct NewEventForm {
     /// `MAX_REMINDER_REPEAT_INTERVAL_SECONDS`.
     repeat_interval_amount: String,
     repeat_interval_unit: RepeatUnit,
+    /// Absolute (single-instant) reminder as typed wall time
+    /// `YYYY-MM-DD HH:MM` (optional `:SS` when an imported
+    /// trigger carries seconds, so editing never truncates it);
+    /// blank = no absolute reminder (clearing the text clears
+    /// the alarm on save). The instant is read in
+    /// `abs_timezone`, preserved exactly as imported (UTC /
+    /// `TZID=` / floating) — the form edits the wall time, never
+    /// silently re-zones it.
+    abs_at: String,
+    abs_timezone: TimeZone,
+    /// VALARM actions of the edited relative / absolute
+    /// reminders, preserved across edits and conversions.
+    rel_action: ReminderAction,
+    abs_action: ReminderAction,
+    /// Absolute reminder's VALARM `REPEAT`/`DURATION` buffers,
+    /// same blank/cap semantics as the relative pair above.
+    abs_repeat_count: String,
+    abs_repeat_interval_amount: String,
+    abs_repeat_interval_unit: RepeatUnit,
+    /// Event timezone (not form-editable): a relative ->
+    /// absolute conversion names the instant in this zone, and
+    /// absolute -> relative must relate the instant to it.
+    event_timezone: TimeZone,
+    /// Outcome of the last Convert-row click (success or why
+    /// conversion is not model-clean), shown in the hint line.
+    convert_note: String,
     /// Keyboard focus: 0 = title, 1 = repeat count,
-    /// 2 = repeat interval amount. Click a row (or Tab) to move.
+    /// 2 = repeat interval amount, 3 = absolute instant,
+    /// 4 = absolute repeat count, 5 = absolute interval amount.
+    /// Click a row (or Tab) to move.
     field: usize,
     /// `Some(id)` when editing an existing series/event.
     editing_id: Option<String>,
@@ -238,25 +266,21 @@ fn repeat_form_fields(repeat: Option<ReminderRepeat>) -> (String, String, Repeat
     )
 }
 
-/// Build the form's relative reminder (with its VALARM
-/// `REPEAT`/`DURATION` schedule) from the typed buffers.
-/// Blank count = single firing / cleared schedule; a count
-/// needs a reminder and a positive interval within the core
-/// caps, otherwise the error is shown in the dialog and the
-/// save is refused rather than guessing a schedule.
-fn form_reminder(
-    reminder_minutes: Option<i64>,
+/// Parse one VALARM `REPEAT`/`DURATION` buffer pair. Blank
+/// count = no repeat schedule; otherwise the count and a
+/// positive interval must sit within the core caps, or the
+/// error is shown in the dialog and the save is refused rather
+/// than guessing a schedule. Shared by the relative and
+/// absolute reminder rows so both enforce identical caps.
+fn parse_repeat_schedule(
     repeat_count: &str,
     repeat_interval_amount: &str,
     repeat_interval_unit: RepeatUnit,
-) -> Result<Option<Reminder>, String> {
+) -> Result<Option<ReminderRepeat>, String> {
     let count_text = repeat_count.trim();
     if count_text.is_empty() {
-        return Ok(reminder_minutes.map(Reminder::display));
+        return Ok(None);
     }
-    let Some(minutes) = reminder_minutes else {
-        return Err("Set a reminder before adding repeat firings.".into());
-    };
     let count: u32 = count_text
         .parse()
         .map_err(|_| "Repeat count must be a whole number.".to_string())?;
@@ -276,41 +300,303 @@ fn form_reminder(
         .checked_mul(repeat_interval_unit.seconds())
         .filter(|secs| *secs <= MAX_REMINDER_REPEAT_INTERVAL_SECONDS)
         .ok_or_else(|| "Repeat interval is at most 10 years.".to_string())?;
-    let repeat = ReminderRepeat::new(count, interval_seconds)
-        .ok_or_else(|| "That repeat schedule is out of range.".to_string())?;
+    ReminderRepeat::new(count, interval_seconds)
+        .map(Some)
+        .ok_or_else(|| "That repeat schedule is out of range.".to_string())
+}
+
+/// Build the form's relative reminder (with its VALARM
+/// `REPEAT`/`DURATION` schedule) from the typed buffers.
+/// Blank count = single firing / cleared schedule; a count
+/// needs a reminder to repeat.
+fn form_reminder(
+    reminder_minutes: Option<i64>,
+    repeat_count: &str,
+    repeat_interval_amount: &str,
+    repeat_interval_unit: RepeatUnit,
+) -> Result<Option<Reminder>, String> {
+    let repeat = parse_repeat_schedule(repeat_count, repeat_interval_amount, repeat_interval_unit)?;
+    let Some(minutes) = reminder_minutes else {
+        if repeat.is_some() {
+            return Err("Set a reminder before adding repeat firings.".into());
+        }
+        return Ok(None);
+    };
     let mut reminder = Reminder::display(minutes);
-    reminder.repeat = Some(repeat);
+    reminder.repeat = repeat;
     Ok(Some(reminder))
 }
 
-/// One-line summary / validation message under the form rows.
+/// Absolute-instant buffer text for a stored trigger: seconds
+/// are shown only when present, so an imported `:30` trigger
+/// round-trips through the form untruncated.
+fn format_absolute_at(at: DateTime) -> String {
+    if at.time.second == 0 {
+        at.iso()
+    } else {
+        format!("{}:{:02}", at.iso(), at.time.second)
+    }
+}
+
+/// Parse the absolute-instant buffer (`YYYY-MM-DD HH:MM`,
+/// optional `:SS`; `T` also accepted as the separator). Blank
+/// = no absolute reminder. Anything else malformed — bad
+/// month/day (including Feb 30), hour 24, missing time — is
+/// refused with the reason, never clamped or guessed.
+fn parse_absolute_at(text: &str) -> Result<Option<DateTime>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let bad = || "Absolute reminder must be YYYY-MM-DD HH:MM (blank for none).".to_string();
+    let (date_text, time_text) = text.split_once([' ', 'T']).ok_or_else(bad)?;
+    let mut d = date_text.split('-');
+    let (year, month, day) = (
+        d.next().and_then(|v| v.parse::<i32>().ok()),
+        d.next().and_then(|v| v.parse::<u32>().ok()),
+        d.next().and_then(|v| v.parse::<u32>().ok()),
+    );
+    if d.next().is_some() {
+        return Err(bad());
+    }
+    let date = Date::new(
+        year.ok_or_else(bad)?,
+        month.ok_or_else(bad)?,
+        day.ok_or_else(bad)?,
+    )
+    .ok_or_else(|| "Absolute reminder date does not exist.".to_string())?;
+    let mut t = time_text.trim().split(':');
+    let hour: u32 = t.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+    let minute: u32 = t.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+    let second: u32 = match t.next() {
+        Some(v) => v.parse().map_err(|_| bad())?,
+        None => 0,
+    };
+    if t.next().is_some() {
+        return Err(bad());
+    }
+    let time = TimeOfDay::new(hour, minute, second)
+        .ok_or_else(|| "Absolute reminder time must be 00:00-23:59.".to_string())?;
+    Ok(Some(DateTime::new(date, time)))
+}
+
+/// Build the form's absolute reminder from the typed instant
+/// (read in the preserved `timezone` form) plus its VALARM
+/// `REPEAT`/`DURATION` buffers, validated with exactly the
+/// relative rows' caps. Blank instant clears the alarm; a
+/// repeat schedule without an instant is refused.
+fn form_absolute_reminder(
+    abs_at: &str,
+    timezone: &TimeZone,
+    repeat_count: &str,
+    repeat_interval_amount: &str,
+    repeat_interval_unit: RepeatUnit,
+) -> Result<Option<Reminder>, String> {
+    let repeat = parse_repeat_schedule(repeat_count, repeat_interval_amount, repeat_interval_unit)?;
+    let Some(at) = parse_absolute_at(abs_at)? else {
+        if repeat.is_some() {
+            return Err("Set an absolute time before adding repeat firings.".into());
+        }
+        return Ok(None);
+    };
+    let mut reminder = Reminder::display_at(at, timezone.clone());
+    reminder.repeat = repeat;
+    Ok(Some(reminder))
+}
+
+/// Short zone suffix for the absolute row: the stored form
+/// (`UTC`, a `TZID` name, a fixed offset) or `local time` for
+/// floating, matching `Reminder::label`.
+fn absolute_zone_suffix(timezone: &TimeZone) -> String {
+    match timezone.kind {
+        TzKind::Floating => "local time".into(),
+        _ => timezone.id.clone(),
+    }
+}
+
+/// Convert the form's one reminder between relative and
+/// absolute, carrying its repeat schedule and action over.
+/// Only model-clean conversions happen; anything that would
+/// guess is refused with the reason (shown in the hint line):
+/// both reminders present (converting would overwrite one),
+/// an absolute instant that cannot be related to the event
+/// zone, or an offset that is not a whole number of minutes
+/// (the relative model stores whole minutes). Note the
+/// semantic change is the point of the action and is labelled
+/// on the row: relative fires before every occurrence,
+/// absolute fires once at the named instant.
+fn convert_form_reminder(form: &mut NewEventForm) -> Result<String, String> {
+    let start = DateTime::at(form.date, form.start_hour, form.start_minute);
+    let has_relative = form.reminder_minutes.is_some();
+    let has_absolute = !form.abs_at.trim().is_empty();
+    match (has_relative, has_absolute) {
+        (true, true) => Err("Both reminders are set - clear one before converting.".into()),
+        (false, false) => Err("Set a reminder before converting it.".into()),
+        (true, false) => {
+            // Validate the source schedule before moving it.
+            form_reminder(
+                form.reminder_minutes,
+                &form.repeat_count,
+                &form.repeat_interval_amount,
+                form.repeat_interval_unit,
+            )?;
+            let minutes = form.reminder_minutes.unwrap_or(0);
+            form.abs_at = format_absolute_at(start.add_minutes(-minutes));
+            form.abs_timezone = form.event_timezone.clone();
+            form.abs_action = form.rel_action;
+            form.abs_repeat_count = std::mem::take(&mut form.repeat_count);
+            form.abs_repeat_interval_amount = std::mem::take(&mut form.repeat_interval_amount);
+            form.abs_repeat_interval_unit = form.repeat_interval_unit;
+            form.reminder_minutes = None;
+            form.repeat_interval_amount = "5".into();
+            form.repeat_interval_unit = RepeatUnit::Minutes;
+            Ok(format!(
+                "Converted to an absolute reminder: fires once at {} {}.",
+                form.abs_at,
+                absolute_zone_suffix(&form.abs_timezone)
+            ))
+        }
+        (false, true) => {
+            let absolute = form_absolute_reminder(
+                &form.abs_at,
+                &form.abs_timezone,
+                &form.abs_repeat_count,
+                &form.abs_repeat_interval_amount,
+                form.abs_repeat_interval_unit,
+            )?
+            .ok_or_else(|| "Set a reminder before converting it.".to_string())?;
+            let wall = absolute
+                .trigger_for(start, &form.event_timezone)
+                .ok_or_else(|| {
+                    format!(
+                        "Cannot convert: {} cannot be related to the event timezone {}.",
+                        absolute_zone_suffix(&form.abs_timezone),
+                        absolute_zone_suffix(&form.event_timezone)
+                    )
+                })?;
+            let seconds_before = wall.seconds_until(start);
+            if seconds_before % 60 != 0 {
+                return Err(
+                    "Cannot convert: the absolute time is not a whole number of minutes from the start."
+                        .into(),
+                );
+            }
+            form.reminder_minutes = Some(seconds_before / 60);
+            form.rel_action = form.abs_action;
+            form.repeat_count = std::mem::take(&mut form.abs_repeat_count);
+            form.repeat_interval_amount = std::mem::take(&mut form.abs_repeat_interval_amount);
+            form.repeat_interval_unit = form.abs_repeat_interval_unit;
+            form.abs_at.clear();
+            form.abs_repeat_interval_amount = "5".into();
+            form.abs_repeat_interval_unit = RepeatUnit::Minutes;
+            Ok(format!(
+                "Converted to a relative reminder: {} (every occurrence).",
+                Reminder::display(seconds_before / 60).label()
+            ))
+        }
+    }
+}
+
+/// Splice the form's edited relative / absolute reminders into
+/// an event's reminder list: each replaces the first existing
+/// reminder of its kind in place (or is dropped when cleared,
+/// or appended when the event had none of that kind). Any
+/// further reminders — extra relative or absolute alarms the
+/// form does not edit — are preserved untouched.
+fn merge_form_reminders(
+    existing: &[Reminder],
+    edited_relative: Option<Reminder>,
+    edited_absolute: Option<Reminder>,
+) -> Vec<Reminder> {
+    let mut relative = edited_relative;
+    let mut absolute = edited_absolute;
+    let mut seen_relative = false;
+    let mut seen_absolute = false;
+    let mut out = Vec::with_capacity(existing.len() + 2);
+    for reminder in existing {
+        if reminder.is_absolute() {
+            if seen_absolute {
+                out.push(reminder.clone());
+            } else {
+                seen_absolute = true;
+                if let Some(edited) = absolute.take() {
+                    out.push(edited);
+                }
+            }
+        } else if seen_relative {
+            out.push(reminder.clone());
+        } else {
+            seen_relative = true;
+            if let Some(edited) = relative.take() {
+                out.push(edited);
+            }
+        }
+    }
+    if let Some(edited) = relative {
+        out.push(edited);
+    }
+    if let Some(edited) = absolute {
+        out.push(edited);
+    }
+    out
+}
+
+/// One-line summary / validation message under the form rows,
+/// covering both reminders (first error wins).
 fn repeat_hint(form: &NewEventForm) -> (String, bool) {
-    match form_reminder(
+    let relative = form_reminder(
         form.reminder_minutes,
         &form.repeat_count,
         &form.repeat_interval_amount,
         form.repeat_interval_unit,
-    ) {
-        Err(e) => (e, true),
-        Ok(Some(reminder)) => match reminder.repeat {
-            Some(r) if r.count > 0 => (
-                format!(
-                    "Reminder fires {} times in total, {} apart.",
-                    r.count + 1,
-                    format_interval_seconds(r.interval_seconds)
-                ),
-                false,
+    );
+    if let Err(e) = &relative {
+        return (e.clone(), true);
+    }
+    let absolute = form_absolute_reminder(
+        &form.abs_at,
+        &form.abs_timezone,
+        &form.abs_repeat_count,
+        &form.abs_repeat_interval_amount,
+        form.abs_repeat_interval_unit,
+    );
+    if let Err(e) = &absolute {
+        return (e.clone(), true);
+    }
+    if !form.convert_note.is_empty() {
+        return (form.convert_note.clone(), false);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(Some(reminder)) = &relative {
+        parts.push(match reminder.repeat {
+            Some(r) if r.count > 0 => format!(
+                "Relative fires {} times in total, {} apart.",
+                r.count + 1,
+                format_interval_seconds(r.interval_seconds)
             ),
-            Some(_) => (
-                "Repeat count 0: reminder fires once (kept for ICS round-trip).".into(),
-                false,
+            Some(_) => "Relative repeat count 0: fires once.".into(),
+            None => "Relative reminder fires before each occurrence.".into(),
+        });
+    }
+    if let Ok(Some(reminder)) = &absolute {
+        parts.push(match reminder.repeat {
+            Some(r) if r.count > 0 => format!(
+                "Absolute fires {} times from {} {}.",
+                r.count + 1,
+                form.abs_at.trim(),
+                absolute_zone_suffix(&form.abs_timezone)
             ),
-            None => (
-                "Leave the repeat count blank for a single reminder.".into(),
-                false,
+            _ => format!(
+                "Absolute fires once at {} {}.",
+                form.abs_at.trim(),
+                absolute_zone_suffix(&form.abs_timezone)
             ),
-        },
-        Ok(None) => ("No reminder set for this event.".into(), false),
+        });
+    }
+    if parts.is_empty() {
+        ("No reminder set for this event.".into(), false)
+    } else {
+        (parts.join(" "), false)
     }
 }
 
@@ -324,7 +610,7 @@ struct CalDavForm {
 }
 
 enum Dialog {
-    New(NewEventForm),
+    New(Box<NewEventForm>),
     Detail {
         event_id: String,
         occurrence_start: DateTime,
@@ -454,7 +740,7 @@ impl App {
     }
 
     fn open_new_event(&mut self) {
-        self.dialog = Some(Dialog::New(NewEventForm {
+        self.dialog = Some(Dialog::New(Box::new(NewEventForm {
             title: String::new(),
             date: self.focus,
             start_hour: 9,
@@ -465,9 +751,21 @@ impl App {
             repeat_count: String::new(),
             repeat_interval_amount: "5".into(),
             repeat_interval_unit: RepeatUnit::Minutes,
+            abs_at: String::new(),
+            // New events are created in this fixed zone (see
+            // save_new_event); an absolute reminder typed here
+            // names its instant in the same zone.
+            abs_timezone: TimeZone::fixed(-300),
+            rel_action: ReminderAction::Display,
+            abs_action: ReminderAction::Display,
+            abs_repeat_count: String::new(),
+            abs_repeat_interval_amount: "5".into(),
+            abs_repeat_interval_unit: RepeatUnit::Minutes,
+            event_timezone: TimeZone::fixed(-300),
+            convert_note: String::new(),
             field: 0,
             editing_id: None,
-        }));
+        })));
     }
 
     fn open_edit_event(&mut self, event_id: &str) {
@@ -480,31 +778,53 @@ impl App {
             .iter()
             .position(|c| c.id == event.calendar_id)
             .unwrap_or(0);
-        let (repeat_count, repeat_interval_amount, repeat_interval_unit) = repeat_form_fields(
-            event
-                .reminders
-                .iter()
-                .find(|r| !r.is_absolute())
-                .and_then(|r| r.repeat),
-        );
-        self.dialog = Some(Dialog::New(NewEventForm {
+        let relative = event.reminders.iter().find(|r| !r.is_absolute());
+        let (repeat_count, repeat_interval_amount, repeat_interval_unit) =
+            repeat_form_fields(relative.and_then(|r| r.repeat));
+        // The first absolute reminder is form-editable too
+        // (instant in its preserved zone form + its repeat
+        // schedule); any further reminders of either kind are
+        // preserved untouched on save.
+        let absolute = event.reminders.iter().find(|r| r.is_absolute());
+        let (abs_at, abs_timezone, abs_action) = match absolute {
+            Some(Reminder {
+                trigger: ReminderTrigger::Absolute { at, timezone },
+                action,
+                ..
+            }) => (format_absolute_at(*at), timezone.clone(), *action),
+            _ => (
+                String::new(),
+                event.timezone.clone(),
+                ReminderAction::Display,
+            ),
+        };
+        let (abs_repeat_count, abs_repeat_interval_amount, abs_repeat_interval_unit) =
+            repeat_form_fields(absolute.and_then(|r| r.repeat));
+        self.dialog = Some(Dialog::New(Box::new(NewEventForm {
             title: event.title.clone(),
             date: event.start.date,
             start_hour: event.start.time.hour,
             start_minute: event.start.time.minute,
             duration_minutes: (event.duration_seconds() / 60).max(15),
             calendar_idx,
-            // The form edits one relative reminder (including
-            // its VALARM REPEAT/DURATION schedule); absolute
-            // (single-instant) reminders are shown in the detail
-            // view and preserved untouched on save.
             reminder_minutes: event.reminders.iter().find_map(|r| r.minutes_before()),
             repeat_count,
             repeat_interval_amount,
             repeat_interval_unit,
+            abs_at,
+            abs_timezone,
+            rel_action: relative
+                .map(|r| r.action)
+                .unwrap_or(ReminderAction::Display),
+            abs_action,
+            abs_repeat_count,
+            abs_repeat_interval_amount,
+            abs_repeat_interval_unit,
+            event_timezone: event.timezone.clone(),
+            convert_note: String::new(),
             field: 0,
             editing_id: Some(event.id.clone()),
-        }));
+        })));
     }
 
     fn open_caldav(&mut self) {
@@ -815,7 +1135,26 @@ impl App {
             &form.repeat_interval_amount,
             form.repeat_interval_unit,
         ) {
-            Ok(reminder) => reminder,
+            Ok(reminder) => reminder.map(|mut r| {
+                r.action = form.rel_action;
+                r
+            }),
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let absolute_reminder = match form_absolute_reminder(
+            &form.abs_at,
+            &form.abs_timezone,
+            &form.abs_repeat_count,
+            &form.abs_repeat_interval_amount,
+            form.abs_repeat_interval_unit,
+        ) {
+            Ok(reminder) => reminder.map(|mut r| {
+                r.action = form.abs_action;
+                r
+            }),
             Err(e) => {
                 self.status = e;
                 return;
@@ -845,22 +1184,14 @@ impl App {
             event.calendar_id = calendar_id;
             event.start = start;
             event.end = start.add_minutes(duration);
-            // Replace the relative reminder (and its repeat
-            // schedule) from the form — blanking the repeat
-            // count clears the schedule — but keep absolute
-            // reminders: the form cannot represent them and
-            // silently dropping an imported one-shot alarm on
-            // any edit would lose it.
-            let mut reminders: Vec<Reminder> = event
-                .reminders
-                .iter()
-                .filter(|r| r.is_absolute())
-                .cloned()
-                .collect();
-            if let Some(edited) = reminder {
-                reminders.push(edited);
-            }
-            event.reminders = reminders;
+            // Replace the first relative and first absolute
+            // reminder from the form (blanking a repeat count
+            // clears its schedule; blanking the absolute
+            // instant clears that alarm). The absolute instant
+            // is a named point in time: it does not shift when
+            // the event start moves. Further reminders of
+            // either kind are preserved untouched.
+            event.reminders = merge_form_reminders(&event.reminders, reminder, absolute_reminder);
             self.store.add_event(event)
         } else {
             self.next_id += 1;
@@ -872,9 +1203,7 @@ impl App {
                 start.add_minutes(duration),
             );
             event.timezone = TimeZone::fixed(-300);
-            if let Some(reminder) = reminder {
-                event.reminders = vec![reminder];
-            }
+            event.reminders = merge_form_reminders(&[], reminder, absolute_reminder);
             self.store.add_event(event)
         };
         self.focus = date;
@@ -1053,7 +1382,7 @@ fn search_results_rect(l: &Layout, count: usize) -> Rect {
 
 fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
     let (dw, dh) = match app.dialog {
-        Some(Dialog::New(_)) => (500.0, 544.0),
+        Some(Dialog::New(_)) => (520.0, 696.0),
         Some(Dialog::CalDav(_)) => (560.0, 540.0),
         _ => (500.0, 440.0),
     };
@@ -2402,14 +2731,16 @@ fn draw_search_results(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
 // ---------- dialogs (opaque overlays, including in Glass) ----------
 fn dialog_field_rects(r: Rect) -> Vec<Rect> {
-    // Title input + 7 option rows (incl. repeat count/interval).
-    (0..8)
+    // Title input + 11 option rows (relative reminder + its
+    // repeat pair, absolute reminder + its repeat pair, and
+    // the convert row).
+    (0..12)
         .map(|i| {
             Rect::new(
                 r.x() + 24.0,
-                r.y() + 78.0 + i as f32 * 48.0,
+                r.y() + 78.0 + i as f32 * 44.0,
                 r.width() - 48.0,
-                38.0,
+                36.0,
             )
         })
         .collect()
@@ -2459,7 +2790,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 if form.editing_id.is_some() {
                     "Editing the series; recurrence and attendees are kept."
                 } else {
-                    "Click a row to change it. Type the title, repeat count, or interval."
+                    "Click a row to change it. Type title, repeats, or absolute time."
                 },
                 r.x() + 24.0,
                 r.y() + 62.0,
@@ -2524,10 +2855,56 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         format!("{amount} {}", form.repeat_interval_unit.label(n))
                     }
                 }),
+                (
+                    "At (absolute)".into(),
+                    if form.abs_at.trim().is_empty() {
+                        "None - type YYYY-MM-DD HH:MM".into()
+                    } else {
+                        format!(
+                            "{} {}",
+                            form.abs_at.trim(),
+                            absolute_zone_suffix(&form.abs_timezone)
+                        )
+                    },
+                ),
+                (
+                    "At repeat".into(),
+                    if form.abs_repeat_count.trim().is_empty() {
+                        "Off".into()
+                    } else {
+                        match form.abs_repeat_count.trim().parse::<u32>() {
+                            Ok(1) => "1 more time".into(),
+                            Ok(n) => format!("{n} more times"),
+                            Err(_) => form.abs_repeat_count.clone(),
+                        }
+                    },
+                ),
+                ("At repeat every".into(), {
+                    let amount = form.abs_repeat_interval_amount.trim();
+                    if amount.is_empty() {
+                        format!("— {}", form.abs_repeat_interval_unit.label(2))
+                    } else {
+                        let n: i64 = amount.parse().unwrap_or(2);
+                        format!("{amount} {}", form.abs_repeat_interval_unit.label(n))
+                    }
+                }),
+                (
+                    "Convert".into(),
+                    match (
+                        form.reminder_minutes.is_some(),
+                        !form.abs_at.trim().is_empty(),
+                    ) {
+                        (true, true) => "Clear one reminder first".into(),
+                        (true, false) => "Relative -> Absolute (fires once)".into(),
+                        (false, true) => "Absolute -> Relative (each occurrence)".into(),
+                        (false, false) => "Set a reminder first".into(),
+                    },
+                ),
             ];
-            // Keyboard focus: title row 0, repeat count row 6,
-            // repeat interval row 7.
-            let focused_row = [0usize, 6, 7][form.field.min(2)];
+            // Keyboard focus: title 0, repeat count 6, repeat
+            // interval 7, absolute instant 8, absolute repeat
+            // count 9, absolute interval 10.
+            let focused_row = [0usize, 6, 7, 8, 9, 10][form.field.min(5)];
             for (i, ((label, value), fr)) in rows.iter().zip(&fields).enumerate() {
                 p.rounded_rect(*fr, 9.0, t.dialog_card());
                 p.border(
@@ -2551,9 +2928,17 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 let dimmed = (i == 6 && form.reminder_minutes.is_none())
                     || (i == 7
                         && (form.reminder_minutes.is_none()
-                            || form.repeat_count.trim().is_empty()));
+                            || form.repeat_count.trim().is_empty()))
+                    || (i == 9 && form.abs_at.trim().is_empty())
+                    || (i == 10
+                        && (form.abs_at.trim().is_empty()
+                            || form.abs_repeat_count.trim().is_empty()))
+                    || (i == 11
+                        && form.reminder_minutes.is_some() == !form.abs_at.trim().is_empty());
                 let vcol = if (i == 0 && form.title.is_empty())
                     || (i == 6 && form.repeat_count.trim().is_empty())
+                    || (i == 8 && form.abs_at.trim().is_empty())
+                    || (i == 9 && form.abs_repeat_count.trim().is_empty())
                     || dimmed
                 {
                     t.text_faint
@@ -2568,13 +2953,14 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     14.0,
                     vcol,
                 );
-                if i == 1 || i == 6 {
-                    // Date / repeat count: step down / up.
+                if i == 1 || i == 6 || i == 9 {
+                    // Date / repeat counts: step down / up.
                     chevron(p, fr.right() - 42.0, fr.center().y, -1.0, t.text_faint);
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
-                } else if i > 0 {
+                } else if i > 0 && i != 8 {
                     // Others cycle; on Repeat every the chevron
                     // cycles the unit (minutes/hours/days/...).
+                    // Row 8 is typed text, no chevron.
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
                 }
             }
@@ -2583,7 +2969,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 p,
                 &text.fit(&hint, 12.5, r.width() - 48.0),
                 r.x() + 24.0,
-                r.y() + 476.0,
+                r.y() + 616.0,
                 12.5,
                 if hint_is_error {
                     t.danger
@@ -3224,6 +3610,38 @@ fn click_dialog(app: &mut App, pt: Point, w: f32, h: f32) {
                             form.repeat_interval_unit = form.repeat_interval_unit.next();
                         }
                     }
+                    8 => {
+                        // Absolute instant: typed wall time in
+                        // the preserved zone; blank clears it.
+                        form.field = 3;
+                    }
+                    9 => {
+                        form.field = 4;
+                        let current: Option<u32> = form.abs_repeat_count.trim().parse().ok();
+                        if pt.x > fr.right() - 30.0 {
+                            let next = current.unwrap_or(0).saturating_add(1);
+                            form.abs_repeat_count = next.min(MAX_REMINDER_REPEATS).to_string();
+                        } else if pt.x > fr.right() - 54.0 {
+                            form.abs_repeat_count = match current {
+                                None | Some(0) => String::new(),
+                                Some(n) => (n - 1).to_string(),
+                            };
+                        }
+                    }
+                    10 => {
+                        form.field = 5;
+                        if pt.x > fr.right() - 30.0 {
+                            form.abs_repeat_interval_unit = form.abs_repeat_interval_unit.next();
+                        }
+                    }
+                    11 => {
+                        // Convert relative <-> absolute; the
+                        // outcome (or why it is not model-clean)
+                        // lands in the hint line.
+                        form.convert_note = match convert_form_reminder(form) {
+                            Ok(note) | Err(note) => note,
+                        };
+                    }
                     _ => {}
                 }
                 return;
@@ -3658,6 +4076,34 @@ fn build_app(args: &Args) -> Result<App, String> {
                 }
             }
         }
+        Some("absolute") => {
+            // Screenshot QA: edit form for an event carrying an
+            // absolute (single-instant) reminder with a repeat
+            // schedule, in UTC form. The first timed demo event
+            // of the focus day (in a UTC-05:00 fixed zone) gains
+            // an alarm 30 minutes before its start in UTC,
+            // repeating twice more
+            // every 5 minutes; Upcoming Reminders shows the
+            // firings behind the dialog.
+            let from = DateTime::midnight(app.focus);
+            if let Some(occ) = app
+                .store
+                .occurrences_between(from, from.add_days(1))
+                .into_iter()
+                .find(|o| !o.all_day)
+            {
+                if let Some(event) = app.store.events.iter_mut().find(|e| e.id == occ.event_id) {
+                    let at = occ.start.add_minutes(5 * 60 - 30);
+                    event
+                        .reminders
+                        .push(Reminder::display_at(at, TimeZone::utc()).with_repeat(2, 300));
+                }
+                app.open_edit_event(&occ.event_id);
+                if let Some(Dialog::New(form)) = &mut app.dialog {
+                    form.field = 3;
+                }
+            }
+        }
         Some("detail") | Some("edit") => {
             let from = DateTime::midnight(app.focus);
             if let Some(occ) = app
@@ -3678,7 +4124,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         }
         Some(other) => {
             return Err(format!(
-                "unknown --dialog {other:?} (want new|detail|edit|repeat|caldav|reminder)"
+                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|caldav|reminder)"
             ))
         }
         None => {}
@@ -3858,6 +4304,33 @@ fn main() {
                             }
                         }
                     }
+                    3 => {
+                        // Absolute instant: digits and the
+                        // date/time separators only.
+                        for c in s
+                            .chars()
+                            .filter(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | ':'))
+                        {
+                            if form.abs_at.len() < 19 {
+                                form.abs_at.push(c);
+                            }
+                        }
+                        form.convert_note.clear();
+                    }
+                    4 => {
+                        for c in s.chars().filter(|c| c.is_ascii_digit()) {
+                            if form.abs_repeat_count.len() < 4 {
+                                form.abs_repeat_count.push(c);
+                            }
+                        }
+                    }
+                    5 => {
+                        for c in s.chars().filter(|c| c.is_ascii_digit()) {
+                            if form.abs_repeat_interval_amount.len() < 7 {
+                                form.abs_repeat_interval_amount.push(c);
+                            }
+                        }
+                    }
                     _ => form.title.push_str(&s),
                 },
                 Some(Dialog::Detail { .. }) => {}
@@ -3891,6 +4364,16 @@ fn main() {
                         2 => {
                             form.repeat_interval_amount.pop();
                         }
+                        3 => {
+                            form.abs_at.pop();
+                            form.convert_note.clear();
+                        }
+                        4 => {
+                            form.abs_repeat_count.pop();
+                        }
+                        5 => {
+                            form.abs_repeat_interval_amount.pop();
+                        }
                         _ => {
                             form.title.pop();
                         }
@@ -3913,7 +4396,7 @@ fn main() {
                 },
                 Key::Tab => match &mut app.dialog {
                     Some(Dialog::New(form)) => {
-                        form.field = (form.field + 1) % 3;
+                        form.field = (form.field + 1) % 6;
                     }
                     Some(Dialog::CalDav(form)) => {
                         form.field = (form.field + 1) % 3;
@@ -4095,6 +4578,352 @@ mod repeat_form_tests {
                 count: 2,
                 interval_seconds: 300
             })
+        );
+    }
+
+    fn test_form() -> NewEventForm {
+        NewEventForm {
+            title: "Design review".into(),
+            date: Date::new(2026, 12, 16).unwrap(),
+            start_hour: 10,
+            start_minute: 0,
+            duration_minutes: 60,
+            calendar_idx: 0,
+            reminder_minutes: None,
+            repeat_count: String::new(),
+            repeat_interval_amount: "5".into(),
+            repeat_interval_unit: RepeatUnit::Minutes,
+            abs_at: String::new(),
+            abs_timezone: TimeZone::utc(),
+            rel_action: ReminderAction::Display,
+            abs_action: ReminderAction::Display,
+            abs_repeat_count: String::new(),
+            abs_repeat_interval_amount: "5".into(),
+            abs_repeat_interval_unit: RepeatUnit::Minutes,
+            event_timezone: TimeZone::fixed(-300),
+            convert_note: String::new(),
+            field: 0,
+            editing_id: Some("evt@test".into()),
+        }
+    }
+
+    #[test]
+    fn absolute_edit_clear_and_zone_forms_preserved() {
+        // UTC form with a repeat schedule.
+        let r = form_absolute_reminder(
+            "2026-12-16 14:30",
+            &TimeZone::utc(),
+            "2",
+            "5",
+            RepeatUnit::Minutes,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(r.is_absolute());
+        assert_eq!(
+            r.label(),
+            "At Wed 16 Dec 2026 2:30 PM UTC, repeats 2 more times every 5 minutes"
+        );
+        assert_eq!(r.repeat_count(), 2);
+        // TZID form: zone carried verbatim, never re-zoned.
+        let named = TimeZone::named("America/New_York");
+        let r = form_absolute_reminder("2026-12-16 09:30", &named, "", "5", RepeatUnit::Minutes)
+            .unwrap()
+            .unwrap();
+        match &r.trigger {
+            ReminderTrigger::Absolute { at, timezone } => {
+                assert_eq!(at.iso(), "2026-12-16 09:30");
+                assert_eq!(timezone.id, "America/New_York");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Floating form.
+        let r = form_absolute_reminder(
+            "2026-12-16 09:30",
+            &TimeZone::floating(),
+            "",
+            "5",
+            RepeatUnit::Minutes,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.label(), "At Wed 16 Dec 2026 9:30 AM local time");
+        // Blank clears; blank + repeat schedule is refused.
+        assert_eq!(
+            form_absolute_reminder("  ", &TimeZone::utc(), "", "5", RepeatUnit::Minutes).unwrap(),
+            None
+        );
+        assert!(
+            form_absolute_reminder("", &TimeZone::utc(), "2", "5", RepeatUnit::Minutes).is_err()
+        );
+        // Seconds survive the buffer round-trip untruncated.
+        let at = parse_absolute_at("2026-12-16 14:30:45").unwrap().unwrap();
+        assert_eq!(format_absolute_at(at), "2026-12-16 14:30:45");
+        assert_eq!(
+            parse_absolute_at(&format_absolute_at(at)).unwrap(),
+            Some(at)
+        );
+    }
+
+    #[test]
+    fn absolute_invalid_and_caps_match_relative() {
+        for bad in [
+            "2026-02-30 09:00", // nonexistent day
+            "2026-13-01 09:00",
+            "2026-12-16 24:00",
+            "2026-12-16 09:60",
+            "2026-12-16", // no time of day
+            "16 Dec 2026 09:00",
+            "2026-12-16 09:00:99",
+        ] {
+            assert!(
+                form_absolute_reminder(bad, &TimeZone::utc(), "", "5", RepeatUnit::Minutes)
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        // Same REPEAT/DURATION caps as the relative rows.
+        assert!(form_absolute_reminder(
+            "2026-12-16 14:30",
+            &TimeZone::utc(),
+            "1000",
+            "5",
+            RepeatUnit::Minutes
+        )
+        .is_ok());
+        assert!(form_absolute_reminder(
+            "2026-12-16 14:30",
+            &TimeZone::utc(),
+            "1001",
+            "5",
+            RepeatUnit::Minutes
+        )
+        .is_err());
+        let over = (MAX_REMINDER_REPEAT_INTERVAL_SECONDS + 1).to_string();
+        assert!(form_absolute_reminder(
+            "2026-12-16 14:30",
+            &TimeZone::utc(),
+            "1",
+            &over,
+            RepeatUnit::Seconds
+        )
+        .is_err());
+        assert!(form_absolute_reminder(
+            "2026-12-16 14:30",
+            &TimeZone::utc(),
+            "1",
+            "0",
+            RepeatUnit::Minutes
+        )
+        .is_err());
+        // REPEAT:0 kept for ICS round-trip.
+        let r = form_absolute_reminder(
+            "2026-12-16 14:30",
+            &TimeZone::utc(),
+            "0",
+            "5",
+            RepeatUnit::Minutes,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.repeat.map(|x| x.count), Some(0));
+    }
+
+    #[test]
+    fn convert_relative_absolute_both_ways_and_refusals() {
+        // Relative (15 min before 10:00 UTC-05:00, repeats) ->
+        // absolute once at 09:45 in the event zone, schedule
+        // and action carried over.
+        let mut form = test_form();
+        form.reminder_minutes = Some(15);
+        form.repeat_count = "2".into();
+        form.rel_action = ReminderAction::Email;
+        let note = convert_form_reminder(&mut form).unwrap();
+        assert!(note.contains("fires once"), "{note}");
+        assert_eq!(form.reminder_minutes, None);
+        assert_eq!(form.abs_at, "2026-12-16 09:45");
+        assert_eq!(form.abs_timezone, TimeZone::fixed(-300));
+        assert_eq!(form.abs_repeat_count, "2");
+        assert_eq!(form.abs_action, ReminderAction::Email);
+        // And back: whole minutes from the start.
+        let note = convert_form_reminder(&mut form).unwrap();
+        assert!(note.contains("every occurrence"), "{note}");
+        assert_eq!(form.reminder_minutes, Some(15));
+        assert_eq!(form.abs_at, "");
+        assert_eq!(form.repeat_count, "2");
+        assert_eq!(form.rel_action, ReminderAction::Email);
+
+        // Absolute in another zone converts through UTC:
+        // 14:30 UTC = 09:30 at UTC-05:00 = 30 min before.
+        let mut form = test_form();
+        form.abs_at = "2026-12-16 14:30".into();
+        form.abs_timezone = TimeZone::utc();
+        convert_form_reminder(&mut form).unwrap();
+        assert_eq!(form.reminder_minutes, Some(30));
+
+        // Both set: refused, nothing changes.
+        let mut form = test_form();
+        form.reminder_minutes = Some(15);
+        form.abs_at = "2026-12-16 14:30".into();
+        assert!(convert_form_reminder(&mut form).is_err());
+        assert_eq!(form.reminder_minutes, Some(15));
+        assert_eq!(form.abs_at, "2026-12-16 14:30");
+        // Neither set: refused.
+        assert!(convert_form_reminder(&mut test_form()).is_err());
+        // Unrelatable: UTC instant against a floating event.
+        let mut form = test_form();
+        form.event_timezone = TimeZone::floating();
+        form.abs_at = "2026-12-16 14:30".into();
+        form.abs_timezone = TimeZone::utc();
+        let err = convert_form_reminder(&mut form).unwrap_err();
+        assert!(err.contains("cannot be related"), "{err}");
+        // Not a whole number of minutes: refused, not rounded.
+        let mut form = test_form();
+        form.abs_at = "2026-12-16 09:45:30".into();
+        form.abs_timezone = TimeZone::fixed(-300);
+        let err = convert_form_reminder(&mut form).unwrap_err();
+        assert!(err.contains("whole number of minutes"), "{err}");
+    }
+
+    #[test]
+    fn merge_replaces_first_of_each_kind_and_preserves_extras() {
+        let start = DateTime::at(Date::new(2026, 12, 16).unwrap(), 10, 0);
+        let extra_abs =
+            Reminder::display_at(start.add_days(1), TimeZone::utc()).with_repeat(1, 600);
+        let existing = vec![
+            Reminder::display(15),
+            Reminder::display_at(start.add_minutes(-30), TimeZone::utc()),
+            Reminder::display(60),
+            extra_abs.clone(),
+        ];
+        // Edit both firsts.
+        let edited_abs = form_absolute_reminder(
+            "2026-12-16 14:45",
+            &TimeZone::utc(),
+            "2",
+            "5",
+            RepeatUnit::Minutes,
+        )
+        .unwrap();
+        let merged = merge_form_reminders(&existing, Some(Reminder::display(10)), edited_abs);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].minutes_before(), Some(10));
+        assert_eq!(
+            merged[1].label(),
+            "At Wed 16 Dec 2026 2:45 PM UTC, repeats 2 more times every 5 minutes"
+        );
+        assert_eq!(merged[2].minutes_before(), Some(60), "extra relative kept");
+        assert_eq!(merged[3], extra_abs, "extra absolute kept untouched");
+        // Clear both firsts: extras remain.
+        let merged = merge_form_reminders(&existing, None, None);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].minutes_before(), Some(60));
+        assert_eq!(merged[1], extra_abs);
+        // New event: both appended.
+        let merged = merge_form_reminders(
+            &[],
+            Some(Reminder::display(15)),
+            form_absolute_reminder(
+                "2026-12-16 14:30",
+                &TimeZone::utc(),
+                "",
+                "5",
+                RepeatUnit::Minutes,
+            )
+            .unwrap(),
+        );
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn absolute_edit_round_trips_persistence_ics_and_upcoming() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#2563EB"));
+        let start = DateTime::at(Date::new(2026, 12, 16).unwrap(), 10, 0);
+        let mut event = Event::new(
+            "gui-absolute@test",
+            "work",
+            "Design review",
+            start,
+            start.add_minutes(60),
+        );
+        event.timezone = TimeZone::fixed(-300);
+        // GUI-edited absolute: 14:30 UTC (09:30 wall), repeats.
+        let edited = form_absolute_reminder(
+            "2026-12-16 14:30",
+            &TimeZone::utc(),
+            "2",
+            "5",
+            RepeatUnit::Minutes,
+        )
+        .unwrap();
+        event.reminders = merge_form_reminders(&event.reminders, None, edited);
+        store.add_event(event);
+
+        // Upcoming Reminders reflects the edit: 3 firings from
+        // 09:30 wall, all absolute.
+        let from = DateTime::midnight(start.date);
+        let due = store.reminders_between(from, from.add_days(7));
+        assert_eq!(due.len(), 3, "{due:?}");
+        assert!(due.iter().all(|r| r.absolute));
+        assert_eq!(due[0].trigger.iso(), "2026-12-16 09:30");
+        assert_eq!(due[2].trigger.iso(), "2026-12-16 09:40");
+
+        // Persistence round-trip keeps trigger + repeat exact.
+        let restored = deserialize_store(&serialize_store(&store)).unwrap();
+        assert_eq!(
+            restored.event("gui-absolute@test").unwrap().reminders,
+            store.event("gui-absolute@test").unwrap().reminders
+        );
+
+        // ICS export keeps the absolute form + pair; re-import
+        // is the same single-instant alarm.
+        let ics = write_ics(&store.calendars[0], &store.events, start);
+        assert!(
+            ics.contains("TRIGGER;VALUE=DATE-TIME:20261216T143000Z"),
+            "{ics}"
+        );
+        assert!(ics.contains("REPEAT:2"), "{ics}");
+        assert!(ics.contains("DURATION:PT5M"), "{ics}");
+        let imported = parse_ics(&ics, "work", "Work", "#2563EB").unwrap();
+        assert_eq!(
+            imported.events[0].reminders,
+            store.event("gui-absolute@test").unwrap().reminders
+        );
+
+        // TZID form exports as TZID and round-trips.
+        let mut store2 = CalendarStore::new();
+        store2.add_calendar(Calendar::new("work", "Work", "#2563EB"));
+        let mut event2 = Event::new(
+            "gui-absolute-tzid@test",
+            "work",
+            "Design review",
+            start,
+            start.add_minutes(60),
+        );
+        event2.timezone = TimeZone::named("America/New_York");
+        event2.reminders = vec![form_absolute_reminder(
+            "2026-12-16 09:30",
+            &TimeZone::named("America/New_York"),
+            "1",
+            "10",
+            RepeatUnit::Minutes,
+        )
+        .unwrap()
+        .unwrap()];
+        let expected = event2.reminders.clone();
+        store2.add_event(event2);
+        let ics = write_ics(&store2.calendars[0], &store2.events, start);
+        assert!(
+            ics.contains("TRIGGER;VALUE=DATE-TIME;TZID=America/New_York:20261216T093000"),
+            "{ics}"
+        );
+        let imported = parse_ics(&ics, "work", "Work", "#2563EB").unwrap();
+        assert_eq!(imported.events[0].reminders, expected);
+        let restored = deserialize_store(&serialize_store(&store2)).unwrap();
+        assert_eq!(
+            restored.event("gui-absolute-tzid@test").unwrap().reminders,
+            expected
         );
     }
 }

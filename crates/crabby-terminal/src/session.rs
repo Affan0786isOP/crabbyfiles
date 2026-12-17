@@ -11,11 +11,14 @@ use platform::{Key, Modifiers};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// A sixel image placement intersecting the visible window.
-/// `row` is the window row of the image top (may be negative
-/// or past the bottom when partly scrolled out; clip when
-/// drawing). Pixels are row-major, `None` transparent, shared
-/// by `Arc` so a frame does not copy them.
+/// An image placement (sixel or kitty) intersecting the
+/// visible window. `row` is the window row of the image top
+/// (may be negative or past the bottom when partly scrolled
+/// out; clip when drawing). Pixels are row-major, `None`
+/// transparent, shared by `Arc` so a frame does not copy
+/// them. Kitty placements carry a cell-box size (`disp_cols`/
+/// `disp_rows`; `None` = native pixels, the sixel case), an
+/// in-cell pixel offset and a z-index (negative = under text).
 #[derive(Clone)]
 pub struct ImageView {
     pub col: usize,
@@ -23,6 +26,11 @@ pub struct ImageView {
     pub width: usize,
     pub height: usize,
     pub pixels: std::sync::Arc<[Option<foundation::Color>]>,
+    pub disp_cols: Option<usize>,
+    pub disp_rows: Option<usize>,
+    pub offset_x: usize,
+    pub offset_y: usize,
+    pub z: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -143,17 +151,23 @@ impl TabSession {
                 .collect()
         })
     }
-    /// Sixel placements visible at scroll `offset`.
+    /// Image placements (sixel + kitty, z-sorted) visible at
+    /// scroll `offset`.
     pub fn visible_images(&self, offset: usize) -> Vec<ImageView> {
         self.grid
             .visible_images(offset)
             .into_iter()
-            .map(|(row, col, image)| ImageView {
-                col,
-                row,
-                width: image.width,
-                height: image.height,
-                pixels: std::sync::Arc::clone(&image.pixels),
+            .map(|v| ImageView {
+                col: v.col,
+                row: v.row,
+                width: v.image.width,
+                height: v.image.height,
+                pixels: std::sync::Arc::clone(&v.image.pixels),
+                disp_cols: v.disp_cols,
+                disp_rows: v.disp_rows,
+                offset_x: v.offset_x,
+                offset_y: v.offset_y,
+                z: v.z,
             })
             .collect()
     }
@@ -273,6 +287,14 @@ impl TabSession {
             self.osc_carry = buf[from..].to_vec();
         }
         self.grid.feed(bytes);
+        // Kitty graphics replies / DA / DSR answers go back to
+        // the program that asked.
+        let responses = self.grid.take_responses();
+        if !responses.is_empty() {
+            if let Some(pty) = &self.pty {
+                pty.write(&responses);
+            }
+        }
         if let Some(cwd) = &self.shell.cwd {
             let cwd = PathBuf::from(cwd);
             if cwd != self.cwd {

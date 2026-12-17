@@ -16,7 +16,9 @@
 //!   case-insensitive flag), structural pseudo-classes
 //!   (`:first/last/nth-child`, of-type variants, `:root`,
 //!   `:empty`, `:checked`/`:disabled`/`:enabled`, `:not`/`:is`/
-//!   `:where`); `@media` (width/height/orientation/color-scheme/
+//!   `:where`, and `:has` with relative selectors -- descendant,
+//!   child `>`, adjacent `+` and general-sibling `~` anchors);
+//!   `@media` (width/height/orientation/color-scheme/
 //!   reduced-motion, range syntax, `not`/`only`, comma lists)
 //!   evaluated against [`Document::media_env`], `@supports`
 //!   against the applied property set, `@layer` flattened, and
@@ -1451,7 +1453,22 @@ pub enum PseudoClass {
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
+    /// `:has(<relative-selector-list>)` (Selectors 4): matches
+    /// when any relative selector, anchored at this element,
+    /// matches some element. Nested `:has` and pseudo-elements
+    /// inside the argument are invalid and drop the selector;
+    /// `:scope` inside is not modeled and also drops it.
+    Has(Vec<RelativeSelector>),
     Never,
+}
+
+/// One `:has()` argument: a complex selector plus the combinator
+/// anchoring its first compound to the `:has` element itself
+/// (descendant when no combinator is written).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelativeSelector {
+    pub combinator: Combinator,
+    pub selector: Selector,
 }
 
 fn nth_matches(a: i32, b: i32, pos: i32) -> bool {
@@ -1582,6 +1599,7 @@ impl SimpleSelector {
             PseudoClass::Is(inner) | PseudoClass::Where(inner) => {
                 inner.iter().any(|s| s.matches(path))
             }
+            PseudoClass::Has(inner) => inner.iter().any(|rel| rel.matches_from_scope(path)),
         })
     }
 }
@@ -1616,15 +1634,30 @@ impl Selector {
         if path.is_empty() || self.parts.is_empty() {
             return false;
         }
-        self.matches_from(self.parts.len() - 1, path)
+        self.matches_from(self.parts.len() - 1, path, None)
     }
 
-    fn matches_from(&self, part: usize, path: &[&Element]) -> bool {
+    /// `anchor` is set only for `:has()` relative selectors: when
+    /// the walk reaches the first compound, the element it matched
+    /// (the tail of `path` at that point, whose prefix is its true
+    /// ancestor chain) must bear the anchor combinator's relation
+    /// to the `:has` element. This is what stops
+    /// `div:has(div span)` from matching via the scope `div`
+    /// itself: the first compound must match a *descendant* div.
+    fn matches_from(
+        &self,
+        part: usize,
+        path: &[&Element],
+        anchor: Option<(&[&Element], Combinator)>,
+    ) -> bool {
         if !self.parts[part].matches_in_path(path) {
             return false;
         }
         if part == 0 {
-            return true;
+            return match anchor {
+                None => true,
+                Some((scope, combinator)) => anchored_to(path, scope, combinator),
+            };
         }
         let combinator = self
             .combinators
@@ -1633,11 +1666,11 @@ impl Selector {
             .unwrap_or(Combinator::Descendant);
         match combinator {
             Combinator::Child => {
-                path.len() >= 2 && self.matches_from(part - 1, &path[..path.len() - 1])
+                path.len() >= 2 && self.matches_from(part - 1, &path[..path.len() - 1], anchor)
             }
             Combinator::Descendant => (1..path.len())
                 .rev()
-                .any(|end| self.matches_from(part - 1, &path[..end])),
+                .any(|end| self.matches_from(part - 1, &path[..end], anchor)),
             Combinator::AdjacentSibling | Combinator::GeneralSibling => {
                 let ctx = sibling_ctx(path);
                 if ctx.index == 0 {
@@ -1651,9 +1684,112 @@ impl Selector {
                 candidates.into_iter().any(|i| {
                     let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
                     sibling_path.push(ctx.siblings[i]);
-                    self.matches_from(part - 1, &sibling_path)
+                    self.matches_from(part - 1, &sibling_path, anchor)
                 })
             }
+        }
+    }
+}
+
+/// Does the element at the tail of `path` stand in `combinator`
+/// relation to the element at the tail of `scope`? Both paths are
+/// true ancestor chains (root first), so identity is pointer
+/// equality on the shared prefix.
+fn anchored_to(path: &[&Element], scope: &[&Element], combinator: Combinator) -> bool {
+    let same_prefix = |a: &[&Element], b: &[&Element]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| std::ptr::eq(*x, *y))
+    };
+    match combinator {
+        // Strict descendant: scope is a proper prefix of path.
+        Combinator::Descendant => {
+            path.len() > scope.len() && same_prefix(&path[..scope.len()], scope)
+        }
+        Combinator::Child => {
+            path.len() == scope.len() + 1 && same_prefix(&path[..scope.len()], scope)
+        }
+        Combinator::AdjacentSibling | Combinator::GeneralSibling => {
+            if scope.len() < 2 || path.len() != scope.len() {
+                return false;
+            }
+            if !same_prefix(&path[..path.len() - 1], &scope[..scope.len() - 1]) {
+                return false;
+            }
+            let ctx = sibling_ctx(scope);
+            let Some(index) = ctx
+                .siblings
+                .iter()
+                .position(|e| std::ptr::eq(*e, path[path.len() - 1]))
+            else {
+                return false;
+            };
+            if combinator == Combinator::AdjacentSibling {
+                index == ctx.index + 1
+            } else {
+                index > ctx.index
+            }
+        }
+    }
+}
+
+/// Candidate cap for one `:has()` evaluation, so a pathological
+/// page cannot make style matching unbounded. Past the cap the
+/// search stops and may under-match (never over-match).
+const MAX_HAS_CANDIDATES: usize = 20_000;
+
+impl RelativeSelector {
+    fn matches_from_scope(&self, scope: &[&Element]) -> bool {
+        // Candidate targets: for descendant/child anchors the
+        // matched element always lies in the scope subtree (later
+        // sibling combinators stay inside it); for sibling anchors
+        // it lies in a following sibling's subtree. The anchored
+        // walk then verifies the first compound's exact relation.
+        let mut stack: Vec<Vec<&Element>> = Vec::new();
+        match self.combinator {
+            Combinator::Descendant | Combinator::Child => {
+                push_element_children(scope, &mut stack);
+            }
+            Combinator::AdjacentSibling | Combinator::GeneralSibling => {
+                if scope.len() < 2 {
+                    return false;
+                }
+                // Seed every following sibling: the first compound
+                // is one of them (the very next for `+`), and later
+                // combinators (`+ a ~ b`) can reach further ones.
+                let ctx = sibling_ctx(scope);
+                for sibling in &ctx.siblings[(ctx.index + 1).min(ctx.siblings.len())..] {
+                    let mut path: Vec<&Element> = scope[..scope.len() - 1].to_vec();
+                    path.push(sibling);
+                    stack.push(path);
+                }
+            }
+        }
+        let mut visited = 0usize;
+        while let Some(path) = stack.pop() {
+            visited += 1;
+            if visited > MAX_HAS_CANDIDATES {
+                return false;
+            }
+            let selector = &self.selector;
+            if selector.matches_from(
+                selector.parts.len() - 1,
+                &path,
+                Some((scope, self.combinator)),
+            ) {
+                return true;
+            }
+            push_element_children(&path, &mut stack);
+        }
+        false
+    }
+}
+
+fn push_element_children<'a>(path: &[&'a Element], stack: &mut Vec<Vec<&'a Element>>) {
+    let el = path[path.len() - 1];
+    for child in el.children.iter().rev() {
+        if let Node::Element(child_el) = child {
+            let mut child_path = path.to_vec();
+            child_path.push(child_el);
+            stack.push(child_path);
         }
     }
 }
@@ -2334,7 +2470,21 @@ fn supports_condition(cond: &str) -> bool {
     KNOWN.contains(&property.as_str())
 }
 
+/// Functional pseudo-class nesting cap (`:not(:is(:has(...)))`),
+/// so hostile stylesheets cannot overflow the parser/matcher
+/// stack. Past the cap the selector is dropped, never guessed.
+const MAX_SELECTOR_DEPTH: usize = 32;
+
 pub(crate) fn parse_selector(text: &str) -> Option<Selector> {
+    parse_selector_inner(text, false, 0)
+}
+
+/// `in_has`: inside a `:has()` argument, where nested `:has` and
+/// pseudo-elements are invalid (Selectors 4).
+fn parse_selector_inner(text: &str, in_has: bool, depth: usize) -> Option<Selector> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return None;
+    }
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -2426,7 +2576,7 @@ pub(crate) fn parse_selector(text: &str) -> Option<Selector> {
                 if !expect_compound {
                     return None;
                 }
-                let (simple, spec) = parse_compound(&text)?;
+                let (simple, spec) = parse_compound(&text, in_has, depth)?;
                 specificity.0 += spec.0;
                 specificity.1 += spec.1;
                 specificity.2 += spec.2;
@@ -2481,7 +2631,11 @@ fn read_css_ident(text: &str) -> Option<(String, &str)> {
     }
 }
 
-fn parse_compound(text: &str) -> Option<(SimpleSelector, (u32, u32, u32))> {
+fn parse_compound(
+    text: &str,
+    in_has: bool,
+    depth: usize,
+) -> Option<(SimpleSelector, (u32, u32, u32))> {
     let mut simple = SimpleSelector {
         tag: None,
         classes: Vec::new(),
@@ -2532,6 +2686,10 @@ fn parse_compound(text: &str) -> Option<(SimpleSelector, (u32, u32, u32))> {
                 } else {
                     (None, after)
                 };
+                if pseudo_element && in_has {
+                    // Pseudo-elements are invalid inside :has().
+                    return None;
+                }
                 if pseudo_element {
                     // ::before/::after/first-line etc. generate
                     // boxes this engine does not create; the rule
@@ -2539,7 +2697,7 @@ fn parse_compound(text: &str) -> Option<(SimpleSelector, (u32, u32, u32))> {
                     spec.2 += 1;
                     simple.pseudos.push(PseudoClass::Never);
                 } else {
-                    let (pseudo, pseudo_spec) = parse_pseudo(&name, arg)?;
+                    let (pseudo, pseudo_spec) = parse_pseudo(&name, arg, in_has, depth)?;
                     spec.0 += pseudo_spec.0;
                     spec.1 += pseudo_spec.1;
                     spec.2 += pseudo_spec.2;
@@ -2677,7 +2835,12 @@ fn parse_nth(arg: &str) -> Option<(i32, i32)> {
     Some((a, b))
 }
 
-fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(PseudoClass, (u32, u32, u32))> {
+fn parse_pseudo(
+    name: &str,
+    arg: Option<&str>,
+    in_has: bool,
+    depth: usize,
+) -> Option<(PseudoClass, (u32, u32, u32))> {
     let class_spec = (0, 1, 0);
     let simple = |p: PseudoClass| Some((p, class_spec));
     match name {
@@ -2722,7 +2885,7 @@ fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(PseudoClass, (u32, u32
             let arg = arg?;
             let mut inner = Vec::new();
             for one in split_top_level(arg, ',') {
-                inner.push(parse_selector(one.trim())?);
+                inner.push(parse_selector_inner(one.trim(), in_has, depth + 1)?);
             }
             if inner.is_empty() {
                 return None;
@@ -2737,6 +2900,50 @@ fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(PseudoClass, (u32, u32
                 "where" => Some((PseudoClass::Where(inner), (0, 0, 0))),
                 _ => Some((PseudoClass::Is(inner), max_spec)),
             }
+        }
+        "has" => {
+            // :has() cannot nest inside itself (Selectors 4).
+            if in_has {
+                return None;
+            }
+            let arg = arg?;
+            let mut inner = Vec::new();
+            for one in split_top_level(arg, ',') {
+                let one = one.trim();
+                if one.is_empty() {
+                    return None;
+                }
+                // Relative selector: an optional leading combinator
+                // anchors the complex selector to the :has element;
+                // no combinator means descendant. A doubled or
+                // trailing combinator fails in parse_selector_inner.
+                // Unlike :is(), an invalid argument invalidates the
+                // whole :has() (not a forgiving list).
+                let (combinator, rest) = match one.chars().next() {
+                    Some('>') => (Combinator::Child, one[1..].trim()),
+                    Some('+') => (Combinator::AdjacentSibling, one[1..].trim()),
+                    Some('~') => (Combinator::GeneralSibling, one[1..].trim()),
+                    _ => (Combinator::Descendant, one),
+                };
+                if rest.is_empty() {
+                    return None;
+                }
+                inner.push(RelativeSelector {
+                    combinator,
+                    selector: parse_selector_inner(rest, true, depth + 1)?,
+                });
+            }
+            if inner.is_empty() {
+                return None;
+            }
+            // Specificity is the most specific argument selector;
+            // :has itself and the anchor combinator add nothing.
+            let max_spec = inner
+                .iter()
+                .map(|r| r.selector.specificity)
+                .max()
+                .unwrap_or((0, 0, 0));
+            Some((PseudoClass::Has(inner), max_spec))
         }
         // Unknown pseudo-class: drop the selector honestly.
         _ => None,
@@ -13494,6 +13701,133 @@ mod tests {
             "nth-child(2n) background missing"
         );
         assert_eq!(text_color(&layout, "HeadTwo"), CssColor::rgb(13, 0, 0));
+    }
+
+    #[test]
+    fn has_relative_selector_matching_and_cascade() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .card:has(> img) { color: rgb(1,0,0) }
+            .card:has(.badge) { background: rgb(2,0,0) }
+            h2:has(+ p) { color: rgb(3,0,0) }
+            h3:has(~ .later) { color: rgb(4,0,0) }
+            section:has(> ul li.hot) { color: rgb(5,0,0) }
+            div:has(.alpha, .beta) { border-color: rgb(6,0,0) }
+            article:not(:has(img)) { color: rgb(7,0,0) }
+            </style></head><body>
+            <div class="card"><img alt="x"><p>ImgCard</p></div>
+            <div class="card"><span><span class="badge">B</span></span><p>BadgeCard</p></div>
+            <div class="card"><p>PlainCard</p></div>
+            <h2>HeadAdj</h2><p>AfterHead</p>
+            <h2>HeadNoAdj</h2><span>NotPara</span>
+            <h3>HeadLater</h3><span>x</span><span class="later">LaterSpan</span>
+            <span class="later">EarlyLater</span><h3>HeadTooLate</h3>
+            <section><ul><li>cold</li><li class="hot">HotItem</li></ul></section>
+            <section><div><ul><li class="hot">NestedHot</li></ul></div></section>
+            <article><p>TextArticle</p></article>
+            <article><img alt="y"><p>ImgArticle</p></article>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        // Child anchor: only the card whose direct child is img.
+        assert_eq!(text_color(&layout, "ImgCard"), CssColor::rgb(1, 0, 0));
+        assert_ne!(text_color(&layout, "BadgeCard"), CssColor::rgb(1, 0, 0));
+        assert_ne!(text_color(&layout, "PlainCard"), CssColor::rgb(1, 0, 0));
+        // Descendant anchor reaches the nested badge (background).
+        assert!(layout.items.iter().any(|p| matches!(
+            p,
+            Paint::Fill { color, .. } if *color == CssColor::rgb(2, 0, 0)
+        )));
+        // Adjacent-sibling anchor, and its absence.
+        assert_eq!(text_color(&layout, "HeadAdj"), CssColor::rgb(3, 0, 0));
+        assert_ne!(text_color(&layout, "HeadNoAdj"), CssColor::rgb(3, 0, 0));
+        // General-sibling anchor looks forward only.
+        assert_eq!(text_color(&layout, "HeadLater"), CssColor::rgb(4, 0, 0));
+        assert_ne!(text_color(&layout, "HeadTooLate"), CssColor::rgb(4, 0, 0));
+        // Complex relative selector: child ul, descendant li.hot.
+        // The second section's ul is a grandchild, so no match and
+        // NestedHot keeps the default color.
+        assert_eq!(text_color(&layout, "HotItem"), CssColor::rgb(5, 0, 0));
+        assert_ne!(text_color(&layout, "NestedHot"), CssColor::rgb(5, 0, 0));
+        // :not(:has(...)) composes.
+        assert_eq!(text_color(&layout, "TextArticle"), CssColor::rgb(7, 0, 0));
+        assert_ne!(text_color(&layout, "ImgArticle"), CssColor::rgb(7, 0, 0));
+    }
+
+    #[test]
+    fn has_anchor_is_strict_and_specificity_is_max_argument() {
+        // div:has(div span): the outer div must not match through
+        // itself; only a div with a descendant div wrapping a span.
+        let html = r#"<html><head><style>
+            body{margin:0}
+            div:has(div span) { color: rgb(1,0,0) }
+            </style></head><body>
+            <div><span>DirectSpan</span></div>
+            <div><div><span>NestedSpan</span></div></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_ne!(text_color(&layout, "DirectSpan"), CssColor::rgb(1, 0, 0));
+        assert_eq!(text_color(&layout, "NestedSpan"), CssColor::rgb(1, 0, 0));
+
+        // Specificity: max argument, anchor adds nothing; :where
+        // still zeroes everything inside it.
+        assert_eq!(
+            parse_selector("div:has(> #hero)").unwrap().specificity,
+            (1, 0, 1)
+        );
+        assert_eq!(
+            parse_selector(":has(.a, #b, span)").unwrap().specificity,
+            (1, 0, 0)
+        );
+        assert_eq!(
+            parse_selector(":where(:has(#hero))").unwrap().specificity,
+            (0, 0, 0)
+        );
+        assert_eq!(
+            parse_selector("a:has(+ img.thumb)").unwrap().specificity,
+            (0, 1, 2)
+        );
+        // Case-insensitive name, whitespace around the combinator.
+        assert!(parse_selector("div:HAS( > img )").is_some());
+        assert!(parse_selector("div:has(> :not(span))").is_some());
+        assert!(parse_selector("div:not(:has(img))").is_some());
+    }
+
+    #[test]
+    fn has_invalid_arguments_drop_the_selector() {
+        for bad in [
+            "div:has",    // missing argument
+            "div:has()",  // empty
+            "div:has(>)", // combinator with no selector
+            "div:has(> )",
+            "div:has(>> img)", // doubled combinator
+            "div:has(+ ~ img)",
+            "div:has(img,)", // empty list item
+            "div:has(, img)",
+            "div:has(img,, span)",
+            "div:has(:has(img))",        // nested :has is invalid
+            "div:has(> :is(:has(img)))", // nested through :is too
+            "div:has(::before)",         // pseudo-element inside
+            "div:has(> img::after)",
+            "div:has(:bogus-pseudo)", // unknown pseudo inside
+            "div:has([href)",         // unbalanced attribute
+            "div:has(img",            // unbalanced paren
+        ] {
+            assert!(parse_selector(bad).is_none(), "{bad} must be invalid");
+        }
+        // An invalid :has rule does not poison sibling rules, and a
+        // deeply nested functional pseudo drops instead of
+        // overflowing the stack.
+        let deep = format!("div{}img{}", ":not(".repeat(200), ")".repeat(200));
+        assert!(parse_selector(&deep).is_none());
+        let html = r#"<html><head><style>
+            body{margin:0}
+            div:has(>> img) { color: rgb(1,0,0) }
+            div:has(> img) { color: rgb(2,0,0) }
+            </style></head><body>
+            <div><img alt="x"><p>Survivor</p></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(text_color(&layout, "Survivor"), CssColor::rgb(2, 0, 0));
     }
 
     #[test]

@@ -6,8 +6,12 @@
 //!
 //! Linux reads `/proc` directly; Windows enumerates via
 //! `NtQuerySystemInformation` in the platform layer
-//! (`platform::process_sampler`); other platforms get an empty,
-//! labelled-unsupported snapshot (see `sample_system`/`SamplerKind`).
+//! (`platform::process_sampler`) and reads network/disk I/O
+//! counters via IP Helper `GetIfTable2` +
+//! `IOCTL_DISK_PERFORMANCE` (`platform::system_io`, mapped in
+//! `resource::windows_resource_snapshot`); other platforms get
+//! an empty, labelled-unsupported snapshot (see
+//! `sample_system`/`SamplerKind`).
 //! Kill uses
 //! `taskkill` on Windows and `kill(1)` on Unix. Suspend/resume and
 //! set-priority work on both: SIGSTOP/SIGCONT + `renice` on Unix,
@@ -35,6 +39,7 @@ pub use resource::{
     sample_resources,
     sort_disk_rates,
     sort_net_rates,
+    windows_resource_snapshot,
     CounterSource,
     DiskRate,
     DiskStat,

@@ -92,10 +92,12 @@ pub use agent::{
 };
 pub use archive::{
     contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,
-    extract_zip, inflate, inflate_capped, inflate_consumed, inflate_consumed_capped, list_archive,
-    list_zip, open_contained_file, prepare_dest, read_archive_entry, read_zip_entry, safe_join,
+    extract_archive_with_report, extract_zip, extract_zip_with_report, inflate, inflate_capped,
+    inflate_consumed, inflate_consumed_capped, list_archive, list_zip, mtime_warning_summary,
+    open_contained_file, prepare_dest, read_archive_entry, read_zip_entry, safe_join,
     write_contained_file, write_zip_file, ArchiveEntry, ArchiveError, ArchiveFormat,
-    ExtractionBudget, ExtractionLimits, ZipEntry, ZipWriter,
+    ExtractionBudget, ExtractionLimits, ExtractionReport, MtimeRestorer, MtimeWarning, ZipEntry,
+    ZipWriter,
 };
 pub use bzip2::{decode_bzip2, is_bzip2};
 pub use duplicates::{find_duplicates, DuplicateGroup};
@@ -125,8 +127,9 @@ pub use nearby::{
     PIN_MAX_ATTEMPTS, PIN_TTL_SECS, PROTOCOL_VERSION, SERVICE_TYPE,
 };
 pub use ntfs_acl::{
-    acl_supported, apply_dacl, expand_generic, read_dacl, resolve_principal, write_set, AceEntry,
-    AceKind, AclError, AclIssue, AclResult, Dacl, IssueSeverity, RightsPreset, Sid,
+    acl_supported, apply_dacl, expand_generic, generic_mapping, read_dacl, resolve_principal,
+    toggle_specific_right, write_set, AceEntry, AceKind, AclError, AclIssue, AclResult, Dacl,
+    GenericMapping, IssueSeverity, RightsPreset, Sid, SpecificRight, SPECIFIC_RIGHTS,
 };
 pub use opqueue::{
     default_copy_workers, ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent,
@@ -143,10 +146,11 @@ pub use permissions::{
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rar::{
-    extract_rar, extract_rar_volumes, is_rar4, is_rar5, list_rar, list_rar_volumes,
-    load_rar_volume_set, load_rar_volume_set_with_limit, next_rar_volume_name,
-    rar_first_volume_name, rar_volume_name_for, read_rar_entry, read_rar_entry_volumes, RarEntry,
-    RarVolumeSet, MAX_RAR_VOLUMES, MAX_RAR_VOLUME_SET_BYTES,
+    extract_rar, extract_rar_volumes, extract_rar_volumes_with_report, extract_rar_with_report,
+    is_rar4, is_rar5, list_rar, list_rar_volumes, load_rar_volume_set,
+    load_rar_volume_set_with_limit, next_rar_volume_name, rar_first_volume_name,
+    rar_volume_name_for, read_rar_entry, read_rar_entry_volumes, RarEntry, RarVolumeSet,
+    MAX_RAR_VOLUMES, MAX_RAR_VOLUME_SET_BYTES,
 };
 pub use rename::{
     analyze_batch_rename, batch_rename, plan_batch_rename, validate_new_name, RenameCase,
@@ -157,7 +161,8 @@ pub use search::{
     SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES,
 };
 pub use sevenzip::{
-    extract_7z, extract_7z_with_password, is_7z, list_7z, list_7z_with_password, read_7z_entry,
+    extract_7z, extract_7z_with_password, extract_7z_with_password_with_report,
+    extract_7z_with_report, is_7z, list_7z, list_7z_with_password, read_7z_entry,
     read_7z_entry_index_with_password, read_7z_entry_with_password, SevenZipCoder, SevenZipEntry,
     SevenZipWriter,
 };
@@ -167,9 +172,9 @@ pub use speedtest::{
     run_speed_test, SpeedConfig, SpeedProgress, SpeedReport,
 };
 pub use tar::{
-    extract_tar, extract_tar_gz, gunzip, gzip, gzip_filename, gzip_mtime, is_gzip, list_tar,
-    list_tar_gz, looks_like_tar, read_tar_entry, write_tar_file, write_tar_gz_file, TarEntry,
-    TarKind, TarWriter,
+    extract_tar, extract_tar_gz, extract_tar_gz_with_report, extract_tar_with_report, gunzip, gzip,
+    gzip_filename, gzip_mtime, is_gzip, list_tar, list_tar_gz, looks_like_tar, read_tar_entry,
+    write_tar_file, write_tar_gz_file, TarEntry, TarKind, TarWriter,
 };
 pub use xz::{decode_xz, is_xz};
 pub use zstd::{decode_zstd, is_zstd};

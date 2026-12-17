@@ -2405,7 +2405,13 @@ fn pptx_shapes(
                     .and_then(|n| n.child("ph"))
                     .and_then(|ph| ph.attr("type"))
                     .unwrap_or("");
-                let is_placeholder = !ph_type.is_empty();
+                // A `txBox="1"` shape is a text box even without
+                // a placeholder (its preset geometry is `rect`).
+                let is_text_box = nv
+                    .and_then(|n| n.child("cNvSpPr"))
+                    .map(|n| matches!(n.attr("txBox"), Some("1") | Some("true")))
+                    .unwrap_or(false);
+                let is_placeholder = !ph_type.is_empty() || is_text_box;
                 let sp_pr = child.child("spPr");
                 let (x, y, sw, sh) = pptx_geometry(sp_pr, scale_x, scale_y);
                 let kind = if child.local() == "cxnSp" {

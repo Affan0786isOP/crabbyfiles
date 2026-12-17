@@ -9,7 +9,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
-use crate::export::{export_docx, export_ods, export_xlsx};
+use crate::export::{export_docx, export_ods, export_pptx, export_xlsx};
 use crate::import::{import_path, ImportedOffice};
 use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
@@ -349,7 +349,8 @@ impl OfficeApp {
     /// Interchange export payload: Writer `.docx`, Sheets
     /// `.xlsx` (every worksheet tab, active tab preserved;
     /// `export_to_disk` also writes the same workbook as
-    /// `.ods`), Slides outline text (no `.pptx` writer yet).
+    /// `.ods`), Slides `.pptx` (`export_to_disk` also writes
+    /// the outline text next to it).
     pub fn export_payload(&self) -> (String, Vec<u8>) {
         let (name, _) = self.save_payload();
         let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
@@ -366,19 +367,17 @@ impl OfficeApp {
                 let sheets: Vec<Sheet> = ordered.into_iter().map(|(_, sh)| sh).collect();
                 (format!("{stem}.xlsx"), export_xlsx(&sheets, active))
             }
-            AppMode::Slides => (
-                format!("{stem}-outline.txt"),
-                self.deck.outline().into_bytes(),
-            ),
+            AppMode::Slides => (format!("{stem}.pptx"), export_pptx(&self.deck)),
         }
     }
 
     pub fn export_to_disk(&mut self) {
         let (name, payload) = self.export_payload();
         // Sheets export also writes the workbook as .ods next
-        // to the .xlsx, so both interchange formats are one
-        // click away (merged cells / column widths included).
-        let ods = if self.mode == AppMode::Sheets {
+        // to the .xlsx, and Slides export also writes the
+        // outline text next to the .pptx, so both interchange
+        // forms are one click away.
+        let secondary = if self.mode == AppMode::Sheets {
             let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
             let mut ordered: Vec<(usize, Sheet)> = self.extra_sheets.clone();
             ordered.push((self.sheet_index, self.sheet.clone()));
@@ -389,15 +388,25 @@ impl OfficeApp {
                 .unwrap_or(0);
             let sheets: Vec<Sheet> = ordered.into_iter().map(|(_, sh)| sh).collect();
             Some((format!("{stem}.ods"), export_ods(&sheets, active)))
+        } else if self.mode == AppMode::Slides {
+            let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+            Some((
+                format!("{stem}-outline.txt"),
+                self.deck.outline().into_bytes(),
+            ))
         } else {
             None
         };
         self.status = match std::fs::write(&name, payload) {
-            Ok(()) => match ods {
-                Some((ods_name, ods_payload)) => match std::fs::write(&ods_name, ods_payload) {
-                    Ok(()) => format!("Exported {name} and {ods_name} in the working directory."),
-                    Err(e) => format!("Exported {name}; .ods export failed: {e}"),
-                },
+            Ok(()) => match secondary {
+                Some((other_name, other_payload)) => {
+                    match std::fs::write(&other_name, other_payload) {
+                        Ok(()) => {
+                            format!("Exported {name} and {other_name} in the working directory.")
+                        }
+                        Err(e) => format!("Exported {name}; {other_name} export failed: {e}"),
+                    }
+                }
                 None => format!("Exported {name} in the working directory."),
             },
             Err(e) => format!("Export failed: {e}"),
@@ -1350,7 +1359,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
     // Tab 0 File, 1 Home, 2 Insert, 3 Layout/Formulas, 4 Review/View.
     // Every button maps to a real action in `OfficeApp::action`
     // (File > Open is the in-window path prompt; Save writes
-    // the Crabby format and Export writes .docx/.xlsx+.ods/outline
+    // the Crabby format and Export writes .docx/.xlsx+.ods/.pptx+outline
     // to the working directory; no native file dialog yet.)
     match (mode, tab) {
         (_, 0) => vec![RibbonGroup {
@@ -3603,6 +3612,7 @@ fn draw_slides(
             format!("Layout: {}", slide.layout.name()),
             format!("{} shapes", slide.shapes.len()),
             "16:9".to_string(),
+            "Export .pptx + outline".to_string(),
         ] {
             let w = chrome::chip(text, p, &label, cx, chip_y, pal);
             cx += w + 8.0;
@@ -4242,9 +4252,14 @@ mod gui_wiring_tests {
         let (doc, _) = crate::import::import_docx_bytes(&docx).expect("exported docx reimports");
         assert_eq!(doc.title, app.doc.title);
         app.mode = AppMode::Slides;
-        let (name, outline) = app.export_payload();
-        assert!(name.ends_with("-outline.txt"), "{name}");
-        assert!(!outline.is_empty());
+        let (name, pptx) = app.export_payload();
+        assert!(name.ends_with(".pptx"), "{name}");
+        let (deck, _) = crate::import::import_pptx_bytes(&pptx).expect("exported pptx reimports");
+        assert_eq!(deck.slides.len(), app.deck.slides.len());
+        assert_eq!(deck.title, app.deck.title);
+        // The outline text is still written next to the .pptx
+        // by export_to_disk.
+        assert!(app.deck.outline().contains("Crabby Office Launch"));
     }
 
     #[test]

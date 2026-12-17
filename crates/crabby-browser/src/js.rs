@@ -7818,14 +7818,18 @@ mod tests {
                 document.querySelectorAll("li[data-x]").length,
                 document.querySelectorAll("li:first-child, li:last-child").length,
                 document.querySelectorAll("p:not(.a)").length,
-                document.querySelector("ul > li:nth-of-type(3)").textContent
+                document.querySelector("ul > li:nth-of-type(3)").textContent,
+                document.querySelectorAll("div:has(> section)").length,
+                document.querySelectorAll("ul:has(> li[data-x])").length,
+                document.querySelectorAll("li:has(+ li)").length,
+                document.querySelectorAll("div:has(> p.b)").length
               ];
               document.getElementById("h").textContent = counts.join("|");
             </script></body></html>"#;
         let (doc, report) = run(html);
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         let text = doc.plain_text();
-        assert!(text.contains("1|2|1|1|2|0|i3"), "{text}");
+        assert!(text.contains("1|2|1|1|2|0|i3|1|1|2|0"), "{text}");
     }
 
     #[test]

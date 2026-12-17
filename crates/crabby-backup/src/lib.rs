@@ -36,6 +36,14 @@
 //! - A destination inside a source (or a source inside the
 //!   destination) is rejected, so a job cannot back itself up.
 //! - Symlinks in sources are skipped and counted, never followed.
+//! - Mutating operations on one job (backup, chunk-GC execute,
+//!   restore execute, retention) serialize on a per-job
+//!   inter-process lock ([`lock`]): atomic `create_new`, owner
+//!   pid/host/start recorded, contention refused with the owner
+//!   named, and a crash-leftover lock is never stolen by age or
+//!   pid — only broken explicitly via the plan/confirm flow
+//!   (`--lock-break-plan` / `--lock-break-execute`). Read-only
+//!   planning/verify take no lock; executes re-validate under it.
 //! - Retention pruning only removes snapshot directories that live
 //!   directly under this job's `snapshots/` folder and contain a
 //!   parseable manifest; it is never run implicitly by a backup.
@@ -95,6 +103,11 @@ pub use daemon::{
     serialize_jobs_file, JobOutcome, JobTickReport,
 };
 pub mod integrity;
+pub mod lock;
+pub use lock::{
+    execute_lock_break, plan_lock_break, JobLock, LockBreakEntry, LockBreakPlan, LockOwner,
+    JOB_LOCK_NAME, LEGACY_DAEMON_LOCK_NAME,
+};
 pub mod planning;
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
@@ -112,6 +125,9 @@ pub enum BackupError {
     Io(io::Error),
     Invalid(String),
     NotFound(String),
+    /// Another operation holds the job's inter-process lock
+    /// (see [`lock`]); the message names the recorded owner.
+    Locked(String),
 }
 
 impl fmt::Display for BackupError {
@@ -120,6 +136,7 @@ impl fmt::Display for BackupError {
             BackupError::Io(e) => write!(f, "{e}"),
             BackupError::Invalid(m) => write!(f, "invalid: {m}"),
             BackupError::NotFound(m) => write!(f, "not found: {m}"),
+            BackupError::Locked(m) => write!(f, "locked: {m}"),
         }
     }
 }
@@ -1213,6 +1230,11 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     if !job.enabled {
         return invalid(format!("job {:?} is disabled", job.name));
     }
+    // Held across scan, ingest, manifest landing and history:
+    // GC/retention/restore/a second backup of this job refuse
+    // with the owner named instead of racing the chunk store.
+    // Released on every return path by drop.
+    let _job_lock = JobLock::acquire_for_job(job, "backup")?;
     let scan = scan_sources(job)?;
     let previous = list_snapshots(job).into_iter().last();
     let current: Vec<FileEntry> = scan.files.iter().map(|(f, _)| f.clone()).collect();
@@ -1995,6 +2017,21 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
     landed.map_err(BackupError::from)
 }
 
+/// Job directory owning a restore plan's snapshot, when the
+/// snapshot sits in the standard `<job>/snapshots/<id>` layout
+/// (or the plan reads chunks, whose store lives in that job
+/// directory by construction).
+fn restore_job_dir(plan: &RestorePlan) -> Option<PathBuf> {
+    let snapshots_dir = plan.snapshot_dir.parent()?;
+    let in_job_layout = snapshots_dir.file_name().map(|n| n == "snapshots").unwrap_or(false);
+    let chunked = plan.actions.iter().any(|a| !a.chunks.is_empty());
+    if in_job_layout || chunked {
+        snapshots_dir.parent().map(|p| p.to_path_buf())
+    } else {
+        None
+    }
+}
+
 /// Execute a plan. Refuses (writing nothing) if the plan contains a
 /// `Fail` file or empty-directory action, if any action's destination is not the one
 /// `plan_restore` would have produced under `plan.target_root`
@@ -2012,6 +2049,17 @@ fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
 /// before landing, so a corrupt chunk never leaves partial or
 /// wrong bytes at the destination.
 pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
+    // Serialize against backup/GC/retention of the same job for
+    // the whole preflight+write, so chunks/snapshot files cannot
+    // be pruned or collected mid-restore. The job directory is
+    // derived from the standard `<job>/snapshots/<id>` layout
+    // (chunked plans always live there: their store is checked
+    // against it below). A standalone plain snapshot copy outside
+    // that layout has no job store to protect and takes no lock.
+    let _job_lock = match restore_job_dir(plan) {
+        Some(job_dir) => Some(JobLock::acquire(&job_dir, "restore")?),
+        None => None,
+    };
     let failed_files = plan
         .actions
         .iter()
@@ -2237,6 +2285,9 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
 /// GC ([`dedup::plan_gc`] / [`dedup::execute_gc`]).
 /// Returns the removed snapshot ids.
 pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
+    // Held across listing, pruning and history so a concurrent
+    // backup/GC/restore cannot interleave snapshot removal.
+    let _job_lock = JobLock::acquire_for_job(job, "retention")?;
     let snapshots = list_snapshots(job);
     let pairs: Vec<(String, u64)> = snapshots
         .iter()
@@ -2492,6 +2543,12 @@ pub struct Args {
     /// `--gc-execute <id>`: print the chunk GC plan for a job,
     /// then execute exactly that plan and exit.
     pub gc_execute: Option<String>,
+    /// `--lock-break-plan <id>`: print the job's leftover lock
+    /// owner(s) and confirmation token; deletes nothing.
+    pub lock_break_plan: Option<String>,
+    /// `--lock-break-execute <id>:<token>`: break exactly the
+    /// lock contents the plan's token was computed over.
+    pub lock_break_execute: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -2545,6 +2602,17 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     Some(it.next().ok_or_else(|| {
                         BackupError::Invalid("--gc-execute needs a job id".into())
                     })?);
+            }
+            "--lock-break-plan" => {
+                a.lock_break_plan = Some(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--lock-break-plan needs a job id".into()))?,
+                );
+            }
+            "--lock-break-execute" => {
+                a.lock_break_execute = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--lock-break-execute needs <id>:<token>".into())
+                })?);
             }
             "--destination" => {
                 a.destination =
@@ -2620,6 +2688,14 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    Print that plan, then execute exactly it
                    (chunks referenced again since planning are
                    kept; unrecognized store entries never deleted)
+  --lock-break-plan <id>
+                   Print the job's leftover lock owner (pid/host/
+                   start) and a confirmation token; deletes
+                   nothing. Locks are never stolen automatically:
+                   only break one whose owner process is dead
+  --lock-break-execute <id>:<token>
+                   Break exactly the lock the plan token covers
+                   (refused if the lock changed since planning)
   --help           This text
 
 With a jobs file present the window shows your real jobs and
@@ -3651,5 +3727,104 @@ mod empty_dir_tests {
         assert!(dirs[2].join("files/0-documents/empty/nested/deep").is_dir());
         assert!(verify_snapshot(&dirs[2]).unwrap().is_healthy());
         assert_eq!(list_snapshots(&job).len(), 1);
+    }
+
+    #[test]
+    fn job_lock_serializes_mutating_operations() {
+        let (tmp, mut job) = fixture();
+        job.retention = Retention {
+            keep_last: 1,
+            keep_days: None,
+        };
+        let first = run_backup(&job, 1_765_000_000).unwrap();
+        let _second = run_backup(&job, 1_765_086_400).unwrap();
+        // An orphan chunk GC would collect, and a restore plan.
+        let orphan_data = b"orphan bytes";
+        let orphan_hash = hex(&foundation::crypto::sha256(orphan_data));
+        let orphan_path = dedup::chunk_path(&job.chunk_store_dir(), &orphan_hash).unwrap();
+        fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        fs::write(&orphan_path, orphan_data).unwrap();
+        let gc_plan = dedup::plan_gc(&job).unwrap();
+        assert_eq!(gc_plan.unreferenced.len(), 1);
+        let target = tmp.path().join("restore-target");
+        let restore_plan =
+            plan_restore(&first.snapshot_dir, &target, ConflictPolicy::FailOnConflict).unwrap();
+
+        // Another process holds the job (simulated by holding
+        // the guard here): every mutating operation refuses with
+        // Locked and changes nothing; read-only planning works.
+        let held = JobLock::acquire_for_job(&job, "backup").unwrap();
+        for err in [
+            run_backup(&job, 1_765_172_800).unwrap_err(),
+            dedup::execute_gc(&job, &gc_plan).unwrap_err(),
+            apply_retention(&job, 1_765_172_800).unwrap_err(),
+            execute_restore(&restore_plan).unwrap_err(),
+        ] {
+            assert!(matches!(err, BackupError::Locked(_)), "{err}");
+            assert!(err.to_string().contains("backup by pid"), "{err}");
+        }
+        assert!(orphan_path.exists(), "GC deleted nothing while locked");
+        assert_eq!(list_snapshots(&job).len(), 2, "retention pruned nothing");
+        assert!(!target.exists(), "restore wrote nothing while locked");
+        assert!(dedup::plan_gc(&job).is_ok(), "GC planning is read-only");
+        assert!(
+            plan_restore(&first.snapshot_dir, &target, ConflictPolicy::FailOnConflict).is_ok(),
+            "restore planning is read-only"
+        );
+        drop(held);
+        assert!(!job.job_dir().join(JOB_LOCK_NAME).exists());
+
+        // Released: the same operations now proceed.
+        assert_eq!(dedup::execute_gc(&job, &gc_plan).unwrap().deleted_chunks, 1);
+        assert!(!orphan_path.exists());
+        execute_restore(&restore_plan).unwrap();
+        assert!(target.join("0-documents/a.txt").exists());
+        assert_eq!(apply_retention(&job, 1_765_172_800).unwrap().len(), 1);
+        assert_eq!(list_snapshots(&job).len(), 1);
+    }
+
+    #[test]
+    fn job_lock_released_on_error_paths() {
+        let (tmp, job) = fixture();
+        // Backup error after lock acquisition (source vanished):
+        // the lock must not leak.
+        fs::remove_dir_all(&job.sources[0]).unwrap();
+        assert!(run_backup(&job, 1_765_000_000).is_err());
+        assert!(!job.job_dir().join(JOB_LOCK_NAME).exists());
+        assert!(!job.job_dir().join(LEGACY_DAEMON_LOCK_NAME).exists());
+        write(&job.sources[0].join("a.txt"), "alpha");
+        run_backup(&job, 1_765_000_000).unwrap();
+        assert!(!job.job_dir().join(JOB_LOCK_NAME).exists());
+
+        // GC execute error under the lock (partial snapshot makes
+        // the fresh plan fail closed): released, then retry works.
+        let plan = dedup::plan_gc(&job).unwrap();
+        let partial = job.snapshots_dir().join(".partial-20990101-000000");
+        fs::create_dir_all(&partial).unwrap();
+        assert!(dedup::execute_gc(&job, &plan).is_err());
+        assert!(!job.job_dir().join(JOB_LOCK_NAME).exists());
+        fs::remove_dir_all(&partial).unwrap();
+        dedup::execute_gc(&job, &plan).unwrap();
+        let _ = tmp;
+    }
+
+    #[test]
+    fn lock_break_args_parse() {
+        let a = parse_args(
+            ["--lock-break-plan", "docs"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.lock_break_plan.as_deref(), Some("docs"));
+        let a = parse_args(
+            ["--lock-break-execute", "docs:abc123"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.lock_break_execute.as_deref(), Some("docs:abc123"));
+        assert!(parse_args(["--lock-break-plan"].into_iter().map(String::from)).is_err());
+        assert!(HELP.contains("--lock-break-execute"));
     }
 }

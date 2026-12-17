@@ -50,6 +50,58 @@ pub(crate) fn is_image_ext(ext: &str) -> bool {
     )
 }
 
+/// Draw one terminal image placement (sixel native pixels or
+/// a kitty cell box) with nearest-neighbour sampling,
+/// run-length merged per destination row and clipped to the
+/// pane, so sampling work is bounded by the visible area
+/// however large the declared display box is.
+#[allow(clippy::too_many_arguments)]
+fn draw_term_image(
+    p: &mut Painter,
+    ix: f32,
+    iy: f32,
+    dest_w: f32,
+    dest_h: f32,
+    width: usize,
+    height: usize,
+    pixels: &[Option<Color>],
+    clip: Rect,
+) {
+    if width == 0 || height == 0 || dest_w <= 0.0 || dest_h <= 0.0 {
+        return;
+    }
+    let x0 = ix.floor().max(clip.left().floor()) as i32;
+    let x1 = (ix + dest_w).ceil().min(clip.right().ceil()) as i32;
+    let y0 = iy.floor().max(clip.top().floor()) as i32;
+    let y1 = (iy + dest_h).ceil().min(clip.bottom().ceil()) as i32;
+    let src = |dx: i32, dy: i32| -> Option<Color> {
+        let sx = (((dx as f32 - ix) / dest_w) * width as f32)
+            .floor()
+            .clamp(0.0, (width - 1) as f32) as usize;
+        let sy = (((dy as f32 - iy) / dest_h) * height as f32)
+            .floor()
+            .clamp(0.0, (height - 1) as f32) as usize;
+        pixels.get(sy * width + sx).copied().flatten()
+    };
+    for dy in y0..y1 {
+        let mut dx = x0;
+        while dx < x1 {
+            let Some(color) = src(dx, dy) else {
+                dx += 1;
+                continue;
+            };
+            let start = dx;
+            while dx < x1 && src(dx, dy) == Some(color) {
+                dx += 1;
+            }
+            p.fill_rect(
+                Rect::new(start as f32, dy as f32, (dx - start) as f32, 1.0),
+                color,
+            );
+        }
+    }
+}
+
 /// Thumbnail area inside a grid cell: wide enough to read as a
 /// picture (not an icon), short enough that name + marks still fit
 /// at compact density. Pure so the layout is unit-testable.
@@ -1087,12 +1139,36 @@ impl App {
         let cell_w = text.mono_cell_w(FONT_SIZE).max(4.0);
         let origin_x = rect.left() + 12.0;
         let origin_y = rect.top() + TERM_HEADER_H + 6.0;
-        p.push_clip(Rect::new(
+        let clip = Rect::new(
             rect.left(),
             rect.top() + TERM_HEADER_H,
             rect.width(),
             rect.height() - TERM_HEADER_H,
-        ));
+        );
+        p.push_clip(clip);
+        // Images (sixel + kitty, z-sorted): negative z goes
+        // under the text, the rest over it.
+        let images = grid.visible_images(self.terminal.scroll_offset);
+        let draw_images = |p: &mut Painter, under: bool| {
+            for v in images.iter().filter(|v| (v.z < 0) == under) {
+                draw_term_image(
+                    p,
+                    origin_x + v.col as f32 * cell_w + v.offset_x as f32,
+                    origin_y + v.row as f32 * CELL_H + v.offset_y as f32,
+                    v.disp_cols
+                        .map(|c| c as f32 * cell_w)
+                        .unwrap_or(v.image.width as f32),
+                    v.disp_rows
+                        .map(|r| r as f32 * CELL_H)
+                        .unwrap_or(v.image.height as f32),
+                    v.image.width,
+                    v.image.height,
+                    &v.image.pixels,
+                    clip,
+                );
+            }
+        };
+        draw_images(p, true);
         for row in 0..grid.rows {
             let Some(line) = grid.visible_line(self.terminal.scroll_offset, row) else {
                 continue;
@@ -1116,29 +1192,7 @@ impl App {
                 }
             }
         }
-        // Sixel images over the cells (1:1 pixels, run-length
-        // merged per row; the pane clip bounds them).
-        for (row, col, image) in grid.visible_images(self.terminal.scroll_offset) {
-            let ix = origin_x + col as f32 * cell_w;
-            let iy = origin_y + row as f32 * CELL_H;
-            for py in 0..image.height {
-                let mut px = 0;
-                while px < image.width {
-                    let Some(color) = image.pixel(px, py) else {
-                        px += 1;
-                        continue;
-                    };
-                    let start = px;
-                    while px < image.width && image.pixel(px, py) == Some(color) {
-                        px += 1;
-                    }
-                    p.fill_rect(
-                        Rect::new(ix + start as f32, iy + py as f32, (px - start) as f32, 1.0),
-                        color,
-                    );
-                }
-            }
-        }
+        draw_images(p, false);
         // Cursor
         if self.terminal.focused && self.terminal.scroll_offset == 0 && grid.cursor_visible {
             let x = origin_x + grid.cursor_x as f32 * cell_w;

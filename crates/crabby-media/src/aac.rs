@@ -25,13 +25,16 @@
 //! Matroska `CodecPrivate`, and LATM, so this is the shared
 //! configuration layer for a future synthesis stage.
 //!
-//! What is not: PCM synthesis. Huffman spectral decoding,
-//! scalefactors, TNS/PNS/MS tools, IMDCT and the window/
-//! overlap-add filterbank are not implemented, and nothing here
-//! pretends otherwise — [`AacDecoder`] is indexed-only
-//! (`decodable()` is false, `read_frames` returns an honest
-//! `Unsupported` naming the missing stage), exactly like Ogg
-//! Opus. ALAC synthesis is likewise still absent; its
+//! What is not: PCM synthesis from a bitstream. The IMDCT +
+//! window/overlap-add filterbank and inverse quantization
+//! now exist in [`crate::aac_synth`] (known-vector and
+//! perfect-reconstruction tested), but Huffman spectral/
+//! scalefactor decoding and the TNS/PNS/MS/intensity tools
+//! that would feed it a spectrum are not implemented, and
+//! nothing here pretends otherwise — [`AacDecoder`] is
+//! indexed-only (`decodable()` is false, `read_frames`
+//! returns an honest `Unsupported` naming the missing
+//! stage), exactly like Ogg Opus. ALAC synthesis is likewise still absent; its
 //! magic cookie and MP4 frame index live in [`crate::alac`]. ADTS CRC-16 values are
 //! located (header length accounts for them) but not verified,
 //! and LATM/LOAS framing is not parsed.
@@ -742,8 +745,9 @@ impl AacDecoder {
     fn synthesis_gap(&self) -> String {
         format!(
             "{} PCM synthesis is not implemented yet (ADTS frames are indexed \
-             for duration/seek; Huffman spectral decode, IMDCT and the \
-             filterbank are the missing stage)",
+             for duration/seek; Huffman spectral/scalefactor decode and the \
+             TNS/PNS/MS tools feeding the IMDCT filterbank are the missing \
+             stage)",
             self.index.first_header().profile.label()
         )
     }

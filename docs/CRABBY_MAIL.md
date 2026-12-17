@@ -29,13 +29,21 @@ tokens live in the OS keychain; access tokens stay in memory.
   `HEADER Message-ID` and UID ranges), header/body FETCH
   (`BODY.PEEK`, so sync never marks mail read), UID STORE flags,
   EXPUNGE / UID EXPUNGE, CREATE, APPEND with UIDPLUS
-  `APPENDUID`, IDLE (RFC 2177), CONDSTORE (RFC 4551).
+  `APPENDUID`, IDLE (RFC 2177), CONDSTORE (RFC 7162:
+  `ENABLE CONDSTORE` with refusal fallback to
+  `SELECT (CONDSTORE)`, HIGHESTMODSEQ/`[NOMODSEQ]`,
+  `CHANGEDSINCE` flag fetch, conditional
+  `UID STORE (UNCHANGEDSINCE m)` with `[MODIFIED uid-set]`
+  conflict reporting), QRESYNC (RFC 7162: `ENABLE QRESYNC`,
+  `SELECT (QRESYNC (...))` VANISHED (EARLIER) +
+  changed-flag FETCH, `CHANGEDSINCE ... VANISHED`).
 - **Incremental live sync** (`src/wiring.rs` cycle): multi-folder
   sync de-duplicated by UIDVALIDITY+UID label and Message-ID,
   with per-folder persisted state (UIDVALIDITY, HIGHESTMODSEQ,
-  last UID). Flag changes come via CONDSTORE `CHANGEDSINCE`
-  when available, else one batched header FETCH per 50 known
-  UIDs. Messages another client expunged/moved are removed
+  last UID). Flag changes come via QRESYNC or CONDSTORE
+  `CHANGEDSINCE` when available, else one batched header
+  FETCH per 50 known UIDs; a `[NOMODSEQ]` folder clears its
+  stored modseq and uses the batched fallback. Messages another client expunged/moved are removed
   locally (labelled UIDs only; locally filed copies are never
   touched). A UIDVALIDITY change strips stale labels and
   re-matches by Message-ID instead of duplicating or deleting.
@@ -82,9 +90,13 @@ tokens live in the OS keychain; access tokens stay in memory.
   it expires mid-watch, reconnects fail with backoff until the
   next sync cycle refreshes and respawns the watcher.
 - One configured account is shown; account switching is future
-  work. No QRESYNC (VANISHED is parsed/applied if sent, never
-  requested), no LITERAL+ (APPEND always synchronizes), no IMAP
+  work. No LITERAL+ (APPEND always synchronizes), no IMAP
   MOVE/COPY, no Sieve (rules run locally), no PGP/S/MIME.
+  QRESYNC seq-match-data is never sent (known-UIDs form only).
+  Conditional STORE is implemented at the protocol layer but
+  local flag edits are not yet pushed to the server (no
+  per-message modseq is persisted), so `UNCHANGEDSINCE` has
+  no production caller yet.
 - TLS is the foundation TLS 1.3-only client; servers requiring
   TLS 1.2 fail the handshake. All protocol tests run against
   in-process loopback mock servers; no real-server interop has

@@ -589,11 +589,16 @@ impl AgentApi {
                     now,
                     action,
                     format!(
-                        "{} files ({} bytes) to {}, {} skipped",
+                        "{} files ({} bytes) to {}, {} skipped, {} modification times restored{}",
                         report.written.len(),
                         report.bytes_written,
                         dest.display(),
-                        report.skipped.len()
+                        report.skipped.len(),
+                        report.mtimes_restored,
+                        report
+                            .mtime_warning_summary()
+                            .map(|w| format!("; {w}"))
+                            .unwrap_or_default()
                     ),
                     true,
                     "delete the extracted files to undo; replaced files cannot be restored",

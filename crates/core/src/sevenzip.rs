@@ -49,7 +49,12 @@
 //! non-linear coder graphs such as BCJ2.
 //!
 //! Extraction is zip-slip safe via [`crate::archive::safe_join`]; anti
-//! items (deletion markers) are skipped.
+//! items (deletion markers) are skipped. Stored MTime values are
+//! restored to disk (directories deepest-first after children;
+//! entries with no MTime are left untouched), with inexact stamps
+//! reported via [`crate::archive::ExtractionReport`]. An entry
+//! whose attributes mark a Unix symlink is extracted as a regular
+//! file holding the target text, never as a symlink.
 
 use std::collections::HashSet;
 #[cfg(any(unix, test))]
@@ -58,7 +63,7 @@ use std::path::{Path, PathBuf};
 
 use crate::archive::{
     crc32, create_contained_dir, deflate, inflate_capped, prepare_dest, safe_join,
-    write_contained_file, ArchiveError, ExtractionBudget, Result,
+    write_contained_file, ArchiveError, ExtractionBudget, ExtractionReport, MtimeRestorer, Result,
 };
 use crate::lzma::{decode_lzma, decode_lzma2, encode_lzma, LzmaProps};
 
@@ -1265,9 +1270,16 @@ pub fn read_7z_entry_index_with_password(
 }
 
 /// Extract files and directories under `dest`; anti items are skipped.
-/// Returns the paths of files written.
+/// Returns the paths of files written. Modification-time warnings
+/// are discarded; prefer [`extract_7z_with_report`] where a
+/// status/result is shown.
 pub fn extract_7z(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
     extract_7z_with_password(data, dest, None)
+}
+
+/// [`extract_7z`] keeping the modification-time report.
+pub fn extract_7z_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
+    extract_7z_with_password_with_report(data, dest, None)
 }
 
 /// [`extract_7z`] with an optional password (UTF-8 bytes) for
@@ -1278,6 +1290,17 @@ pub fn extract_7z_with_password(
     dest: &Path,
     password: Option<&[u8]>,
 ) -> Result<Vec<PathBuf>> {
+    Ok(extract_7z_with_password_with_report(data, dest, password)?.written)
+}
+
+/// [`extract_7z_with_password`] keeping the modification-time
+/// report: stored MTime values restore to disk, entries without
+/// one are left untouched.
+pub fn extract_7z_with_password_with_report(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+) -> Result<ExtractionReport> {
     let parsed = parse_archive(data, password)?;
     if password.is_none()
         && parsed
@@ -1303,6 +1326,7 @@ pub fn extract_7z_with_password(
     budget.check_archive_ratio(budget.total_bytes(), data.len() as u64)?;
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
+    let mut mtimes = MtimeRestorer::new();
     // Decode each folder once, on first use.
     let mut folder_cache: Vec<Option<Vec<u8>>> = match &parsed.streams {
         Some(info) => vec![None; info.folders.len()],
@@ -1313,7 +1337,8 @@ pub fn extract_7z_with_password(
             continue;
         }
         if entry.is_dir {
-            create_contained_dir(&dest, &entry.name)?;
+            let path = create_contained_dir(&dest, &entry.name)?;
+            mtimes.dir(&path, entry.mtime_unix);
             continue;
         }
         let bytes = if entry.has_stream {
@@ -1350,6 +1375,9 @@ pub fn extract_7z_with_password(
             }
         }
         let path = write_contained_file(&dest, &entry.name, &bytes)?;
+        // Stamp before applying the stored mode (read-only modes
+        // must not block it); chmod does not change mtime.
+        mtimes.file(&path, entry.mtime_unix);
         #[cfg(unix)]
         if let Some(attrib) = entry.attrib {
             use std::os::unix::fs::PermissionsExt;
@@ -1360,7 +1388,12 @@ pub fn extract_7z_with_password(
         }
         written.push(path);
     }
-    Ok(written)
+    let (mtimes_restored, mtime_warnings) = mtimes.finish();
+    Ok(ExtractionReport {
+        written,
+        mtimes_restored,
+        mtime_warnings,
+    })
 }
 
 // ---------- writer ----------
@@ -2423,6 +2456,37 @@ mod tests {
             fs::read(dir.join("secret.txt")).unwrap(),
             b"header-encrypted secret file contents\n".repeat(4)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn mtime_of(path: &Path) -> i64 {
+        let modified = fs::metadata(path).unwrap().modified().unwrap();
+        match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        }
+    }
+
+    #[test]
+    fn extract_restores_mtimes() {
+        // Nested dirs, odd second, 1960, and an entry with no
+        // MTime (left at extraction time, not stamped epoch).
+        let mut w = SevenZipWriter::new();
+        w.add_dir_with_mtime("a", Some(1_600_000_000));
+        w.add_dir_with_mtime("a/b", Some(1_650_000_001));
+        w.add_file_with_mtime("a/b/odd.txt", b"odd", Some(1_709_251_199));
+        w.add_file_with_mtime("a/old.txt", b"old", Some(-301_233_599)); // 1960
+        w.add_file("unknown.txt", b"no time");
+        let dir = tempdir("mtime");
+        let report = extract_7z_with_report(&w.finish(true), &dir).unwrap();
+        assert_eq!(report.written.len(), 3);
+        assert_eq!(report.mtimes_restored, 4, "{:?}", report.mtime_warnings);
+        assert!(report.mtime_warnings.is_empty());
+        assert_eq!(mtime_of(&dir.join("a")), 1_600_000_000);
+        assert_eq!(mtime_of(&dir.join("a/b")), 1_650_000_001);
+        assert_eq!(mtime_of(&dir.join("a/b/odd.txt")), 1_709_251_199);
+        assert_eq!(mtime_of(&dir.join("a/old.txt")), -301_233_599);
+        assert!(mtime_of(&dir.join("unknown.txt")) > 1_700_000_000);
         let _ = fs::remove_dir_all(&dir);
     }
 }
