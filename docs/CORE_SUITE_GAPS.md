@@ -281,11 +281,40 @@ nothing here claims real-Windows/Mac proof.
   extraction is fuzz-tested no-panic. Cross-checked against
   an ffmpeg-generated mov_text MP4 pinned as a fixture
   (exact cue times/text vs ffprobe + SRT round-trip).
-  Limits: fragmented MP4 (`moof`) subtitle samples and
-  `clcp` CEA-608/708 captions are named skips, generic
+  Limits: `c708` CEA-708 captions are a named skip, generic
   `sbtl`/`subt` entries are not guessed, tx3g/TTML styling
   is stripped not rendered, TTML ancestor timing is not
   applied, and legacy MacRoman QuickTime text is dropped.
+- Media: fragmented-MP4 subtitle samples and CEA-608
+  closed captions. `moof`/`traf` samples extract for every
+  supported subtitle entry (`tfhd` defaults/base-data-offset
+  incl. default-base-is-moof and the implicit first-traf/
+  previous-traf rule, `tfdt` decode clock with continuation
+  when absent, `trun` runs incl. continue-after-previous-run
+  and version-1 composition offsets, `mvex`/`trex`
+  defaults; hybrid table+fragment samples merge, edit list
+  applies, an init segment alone yields zero cues not a
+  skip). QuickTime caption tracks (handler `clcp`, entry
+  `c608`, also entry `clcp`) decode CEA-608 from `cdat`
+  (CC1; `cdt2`/CC3 when no `cdat`) in pop-on, roll-up and
+  paint-on modes on the 15x32 grid (PAC row/indent, mid-row
+  spacing, tab offsets, BS/DER, doubled-control suppression,
+  basic/special/extended character sets) into the same cue
+  sheet/overlay surface; cue boundaries follow EOC/EDM/CR
+  as displayed, attributes are dropped to plain text.
+  Corrupt fragments in an extracted track are refused by
+  box name, in other tracks warned + skipped; truncated
+  trailing `moof` is flagged with earlier cues kept.
+  Synthetic spec-built fixtures only (no encoder on the VM
+  writes fragmented subtitles or `c608` tracks), plus
+  truncation/mutation no-panic sweeps over both shapes.
+  Limits: CEA-708 (`c708`/`ccdp`) is not decoded, CEA-608
+  second channel/XDS/text mode are skipped with a warning,
+  a first `trun` without `data-offset` cannot be located
+  and is refused by name, and fragment samples with no
+  declared duration get an unknown cue end. No UI surface
+  changed (existing subtitle menu/overlay), so no new
+  screenshots.
 
 - Archive: create-model timestamps end to end. `CreateItem`
   carries `modified_unix` (whole Unix seconds, pre-1970 kept
@@ -315,8 +344,8 @@ nothing here claims real-Windows/Mac proof.
 
 1. Media decode depth: SILK/Hybrid Opus, AAC/ALAC (MP4/M4A),
    video frame decoding, WASAPI/CoreAudio output backends;
-   plus fragmented-MP4 subtitle samples and CEA-608/708
-   (`clcp`) caption decoding. Largest honest-stub surface
+   plus CEA-708 (`c708`) caption decoding. Largest
+   honest-stub surface
    in the suite.
 2. Archive: compressed RAR extraction, an LZMA encoder
    so 7z output can use the format's native coder, third-party
