@@ -12,9 +12,11 @@
 //!   crabby-task-manager --render out.png   (headless screenshot)
 //!   crabby-task-manager --once             (text table, then exit)
 //! Env equivalents: CRABBY_TM_THEME, CRABBY_TM_RENDER.
-//! CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm renders
-//! the armed (first-click) confirmation state; it arms only and
-//! never signals or renices the selected process.
+//! CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm|end-confirm
+//! renders the armed (first-click) confirmation state; it arms only
+//! and never signals or renices the selected process.
+//! CRABBY_TM_RENDER_STATE=search renders the process table filtered
+//! by a query matching this app's own process row.
 //! CRABBY_TM_RENDER_STATE=io-unsupported|io-unreadable|io-sampling
 //! renders the Resource Monitor's honest no-counters (macOS),
 //! counters-unreadable-with-reason, and first-sample states
@@ -2052,7 +2054,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             app.resources = ResourceTracker::new();
             app.resources.update(&app.res_snap, 1.0);
         }
-        Ok(state @ ("suspend-confirm" | "priority-confirm")) => {
+        Ok(state @ ("suspend-confirm" | "priority-confirm" | "end-confirm")) => {
             let eligible = app
                 .visible()
                 .iter()
@@ -2061,11 +2063,29 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
                 .map(|(pid, _)| pid);
             if let Some(pid) = eligible {
                 app.select(pid);
-                if state == "suspend-confirm" {
-                    app.request_suspend_toggle();
-                } else {
-                    app.request_priority_step(true);
+                match state {
+                    "suspend-confirm" => app.request_suspend_toggle(),
+                    "priority-confirm" => app.request_priority_step(true),
+                    // Arms only; render never clicks again, so no
+                    // signal is sent.
+                    _ => app.request_kill(KillSignal::Term),
                 }
+            }
+        }
+        Ok("search") => {
+            // Filter to this app's own row through the real query
+            // path (same field typing writes to).
+            if let Some(row) = app
+                .rows
+                .iter()
+                .find(|r| r.proc.pid == std::process::id())
+                .or_else(|| app.rows.first())
+            {
+                let name = row.proc.name.clone();
+                let pid = row.proc.pid;
+                app.query = name.chars().take(6).collect();
+                app.scroll = 0;
+                app.select(pid);
             }
         }
         _ => {}
