@@ -1,0 +1,523 @@
+//! Offline systemd unit-file enumeration: when `systemctl` cannot
+//! talk to a running systemd (container, rescue shell, offline root),
+//! services are still discoverable from the unit files on disk.
+//! State is honestly `Unknown` from files alone; the only runtime
+//! evidence used is a unique `/proc` cmdline match against the
+//! unit's `ExecStart` binary, labelled `proc-match` so nobody
+//! mistakes it for systemd-reported state.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::bundle::sanitize_text;
+use crate::{Backend, Service, ServiceDetail, ServiceState, Startup};
+
+pub(crate) const MAX_UNIT_FILE_BYTES: u64 = 256 * 1024;
+const MAX_UNITS: usize = 4096;
+const MAX_DEPS: usize = 256;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnitFile {
+    pub id: String,
+    pub path: String,
+    pub description: String,
+    pub exec_start: String,
+    pub user: String,
+    pub service_type: String,
+    pub restart: String,
+    pub wanted_by: Vec<String>,
+    pub requires: Vec<String>,
+    pub wants: Vec<String>,
+    pub after: Vec<String>,
+    pub before: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub masked: bool,
+    pub has_install: bool,
+    pub enabled_link: bool,
+}
+
+impl UnitFile {
+    pub fn startup(&self) -> Startup {
+        if self.masked {
+            Startup::Masked
+        } else if self.enabled_link {
+            Startup::Enabled
+        } else if self.has_install {
+            Startup::Disabled
+        } else {
+            Startup::Static
+        }
+    }
+    pub fn to_service(&self) -> Service {
+        let mut s = Service::new(&self.id, Backend::Systemd);
+        s.description = self.description.clone();
+        s.state = if self.masked {
+            ServiceState::Stopped
+        } else {
+            ServiceState::Unknown
+        };
+        s.startup = self.startup();
+        s.load_state = if self.masked { "masked" } else { "unit-file" }.into();
+        s.active_state = "unknown".into();
+        s.sub_state = "offline".into();
+        s
+    }
+    pub fn to_detail(&self) -> ServiceDetail {
+        ServiceDetail {
+            id: self.id.clone(),
+            description: self.description.clone(),
+            load_state: if self.masked { "masked" } else { "unit-file" }.into(),
+            active_state: "unknown".into(),
+            sub_state: "offline".into(),
+            unit_file_state: self.startup().label().to_ascii_lowercase(),
+            exec_start: self.exec_start.clone(),
+            fragment_path: self.path.clone(),
+            user: self.user.clone(),
+            requires: self.requires.clone(),
+            wants: self.wants.clone(),
+            after: self.after.clone(),
+            before: self.before.clone(),
+            conflicts: self.conflicts.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+fn split_list(v: &str) -> Vec<String> {
+    v.split_whitespace()
+        .filter(|s| {
+            s.len() <= 255
+                && s.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | ':' | '\\' | '-')
+                })
+        })
+        .take(MAX_DEPS)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Redact credential-looking ExecStart arguments before display:
+/// unit files routinely carry `--password=...` / `--token ...`.
+/// Environment= lines are never parsed at all.
+pub(crate) fn redact_exec(exec: &str) -> String {
+    const KEYS: [&str; 8] = [
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "api-key",
+        "apikey",
+        "auth",
+        "credential",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for arg in exec.split_whitespace() {
+        if redact_next {
+            out.push("[redacted]".into());
+            redact_next = false;
+            continue;
+        }
+        let lower = arg.to_ascii_lowercase();
+        let key = lower.trim_start_matches('-');
+        if let Some((k, _)) = key.split_once('=') {
+            if KEYS.iter().any(|s| k.contains(s)) {
+                out.push(format!(
+                    "{}=[redacted]",
+                    &arg[..arg.len() - arg.split_once('=').unwrap().1.len() - 1]
+                ));
+                continue;
+            }
+        } else if KEYS
+            .iter()
+            .any(|s| key == *s || key.ends_with(&format!("-{s}")))
+        {
+            redact_next = true;
+        }
+        out.push(arg.to_string());
+    }
+    sanitize_text(&out.join(" "), 512)
+}
+
+/// Parse one `.service` unit file. Repeated list keys accumulate
+/// (systemd semantics); an empty assignment resets the list;
+/// `ExecStart=` empty resets, otherwise the last wins for display.
+/// Continuation lines (`\` at EOL) and comments are handled.
+pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
+    let mut u = UnitFile {
+        id: id.into(),
+        path: path.into(),
+        ..Default::default()
+    };
+    let mut end = text.len().min(MAX_UNIT_FILE_BYTES as usize);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &text[..end];
+    let joined = text.replace("\\\n", " ");
+    let mut section = String::new();
+    for raw in joined.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_string();
+            if section == "Install" {
+                u.has_install = true;
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        let list_slot = match (section.as_str(), key) {
+            ("Unit", "Requires") => Some(&mut u.requires),
+            ("Unit", "Wants") => Some(&mut u.wants),
+            ("Unit", "After") => Some(&mut u.after),
+            ("Unit", "Before") => Some(&mut u.before),
+            ("Unit", "Conflicts") => Some(&mut u.conflicts),
+            ("Install", "WantedBy") => Some(&mut u.wanted_by),
+            _ => None,
+        };
+        if let Some(slot) = list_slot {
+            if value.is_empty() {
+                slot.clear();
+            } else {
+                let room = MAX_DEPS.saturating_sub(slot.len());
+                slot.extend(split_list(value).into_iter().take(room));
+            }
+            continue;
+        }
+        match (section.as_str(), key) {
+            ("Unit", "Description") => u.description = sanitize_text(value, 300),
+            ("Service", "ExecStart") => {
+                u.exec_start = redact_exec(value.trim_start_matches(['-', '+', '!', '@', ':']))
+            }
+            ("Service", "User") => u.user = sanitize_text(value, 64),
+            ("Service", "Type") => u.service_type = sanitize_text(value, 64),
+            ("Service", "Restart") => u.restart = sanitize_text(value, 64),
+            _ => {}
+        }
+    }
+    u
+}
+
+pub const UNIT_DIRS: [&str; 5] = [
+    "/etc/systemd/system",
+    "/run/systemd/system",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+];
+
+/// Enumerate `.service` files in `dirs` (earlier = higher precedence,
+/// first definition wins, matching systemd). Masked units (symlink
+/// to /dev/null) and enablement links (`*.wants/` symlinks) are
+/// recognised. Template units (`foo@.service`) are skipped: they are
+/// not runnable instances.
+pub fn enumerate_unit_files_in(dirs: &[PathBuf]) -> Vec<UnitFile> {
+    let mut enabled: HashSet<String> = HashSet::new();
+    for dir in dirs {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten().take(MAX_UNITS) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".wants") || name.ends_with(".requires") {
+                    if let Ok(inner) = std::fs::read_dir(e.path()) {
+                        for link in inner.flatten().take(MAX_UNITS) {
+                            if enabled.len() < MAX_UNITS {
+                                enabled.insert(link.file_name().to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut seen: HashMap<String, UnitFile> = HashMap::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().take(MAX_UNITS).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".service")
+                || name.contains('@')
+                || seen.contains_key(&name)
+                || seen.len() >= MAX_UNITS
+                || crate::validate_service_id(&name).is_err()
+            {
+                continue;
+            }
+            let path = e.path();
+            let masked = std::fs::read_link(&path)
+                .map(|t| t == Path::new("/dev/null"))
+                .unwrap_or(false);
+            let mut u = if masked {
+                UnitFile {
+                    id: name.clone(),
+                    path: path.display().to_string(),
+                    masked: true,
+                    ..Default::default()
+                }
+            } else {
+                // Bounded regular-file read only: a symlinked FIFO /
+                // device / huge file in a unit dir must not block or
+                // exhaust memory. Metadata first, then capped read.
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.is_file() && m.len() <= MAX_UNIT_FILE_BYTES => {
+                        match std::fs::read(&path) {
+                            Ok(bytes) if bytes.len() as u64 <= MAX_UNIT_FILE_BYTES => {
+                                parse_unit_file(
+                                    &name,
+                                    &path.display().to_string(),
+                                    &String::from_utf8_lossy(&bytes),
+                                )
+                            }
+                            _ => continue,
+                        }
+                    }
+                    _ => continue,
+                }
+            };
+            u.enabled_link = enabled.contains(&name);
+            seen.insert(name, u);
+        }
+    }
+    let mut out: Vec<UnitFile> = seen.into_values().collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+pub fn enumerate_unit_files() -> Vec<UnitFile> {
+    enumerate_unit_files_in(&UNIT_DIRS.iter().map(PathBuf::from).collect::<Vec<_>>())
+}
+
+/// argv from a `/proc/<pid>/cmdline` blob (NUL-separated).
+pub fn parse_proc_cmdline(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .take(64)
+        .map(|p| sanitize_text(&String::from_utf8_lossy(p), 512))
+        .collect()
+}
+
+fn basename(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+/// Apply /proc evidence: a service is marked Running with a main PID
+/// only when exactly one process's argv[0] basename equals the
+/// ExecStart binary basename and no other unit claims the same
+/// binary. Ambiguity leaves state Unknown — never a guess.
+pub fn apply_proc_evidence(
+    services: &mut [Service],
+    units: &[UnitFile],
+    procs: &[(u32, Vec<String>)],
+) -> usize {
+    let mut binary_owners: HashMap<String, usize> = HashMap::new();
+    for u in units {
+        if let Some(bin) = u.exec_start.split_whitespace().next() {
+            *binary_owners.entry(basename(bin).to_string()).or_default() += 1;
+        }
+    }
+    let mut matched = 0;
+    for svc in services.iter_mut() {
+        let Some(u) = units.iter().find(|u| u.id == svc.id) else {
+            continue;
+        };
+        let Some(bin) = u.exec_start.split_whitespace().next() else {
+            continue;
+        };
+        let base = basename(bin);
+        if binary_owners.get(base).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let hits: Vec<u32> = procs
+            .iter()
+            .filter(|(_, argv)| argv.first().map(|a| basename(a) == base).unwrap_or(false))
+            .map(|(pid, _)| *pid)
+            .collect();
+        if hits.len() == 1 {
+            svc.state = ServiceState::Running;
+            svc.main_pid = Some(hits[0]);
+            svc.active_state = "active".into();
+            svc.sub_state = "proc-match".into();
+            matched += 1;
+        }
+    }
+    matched
+}
+
+pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten().take(8192) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Ok(pid) = name.parse::<u32>() {
+                use std::io::Read;
+                let bytes = std::fs::File::open(e.path().join("cmdline")).and_then(|mut f| {
+                    let mut b = Vec::new();
+                    f.by_ref().take(64 * 1024).read_to_end(&mut b).map(|_| b)
+                });
+                if let Ok(bytes) = bytes {
+                    let argv = parse_proc_cmdline(&bytes);
+                    if !argv.is_empty() {
+                        out.push((pid, argv));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Offline discovery: unit files + /proc evidence. Returns services
+/// and a source note; empty when no unit files exist.
+pub fn discover_offline() -> (Vec<Service>, String) {
+    let units = enumerate_unit_files();
+    if units.is_empty() {
+        return (Vec::new(), String::new());
+    }
+    let mut services: Vec<Service> = units.iter().map(UnitFile::to_service).collect();
+    let matched = apply_proc_evidence(&mut services, &units, &read_proc_cmdlines());
+    crate::sort_services(&mut services);
+    let note = format!(
+        "systemctl unavailable; {} unit files on disk, state unknown except {matched} unique /proc process matches",
+        units.len()
+    );
+    (services, note)
+}
+
+pub fn unit_file_detail(id: &str) -> Option<ServiceDetail> {
+    enumerate_unit_files()
+        .iter()
+        .find(|u| u.id == id)
+        .map(UnitFile::to_detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SSHD: &str = "[Unit]\nDescription=OpenSSH server\nAfter=network.target auditd.service\nRequires=sshd-keygen.service\nWants=network-online.target\nConflicts=shutdown.target\n\n[Service]\nType=notify\nExecStart=/usr/sbin/sshd -D\nUser=root\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target\n";
+
+    #[test]
+    fn parses_unit_file_sections_and_deps() {
+        let u = parse_unit_file("sshd.service", "/usr/lib/systemd/system/sshd.service", SSHD);
+        assert_eq!(u.description, "OpenSSH server");
+        assert_eq!(u.exec_start, "/usr/sbin/sshd -D");
+        assert_eq!(u.after, vec!["network.target", "auditd.service"]);
+        assert_eq!(u.requires, vec!["sshd-keygen.service"]);
+        assert_eq!(u.conflicts, vec!["shutdown.target"]);
+        assert_eq!(u.wanted_by, vec!["multi-user.target"]);
+        assert_eq!(u.startup(), Startup::Disabled);
+        assert_eq!(u.to_service().state, ServiceState::Unknown);
+    }
+
+    #[test]
+    fn list_reset_and_continuation() {
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Unit]\nAfter=a.target \\\n b.target\nAfter=\nAfter=c.target\n[Service]\nExecStart=-/bin/true\n",
+        );
+        assert_eq!(u.after, vec!["c.target"]);
+        assert_eq!(u.exec_start, "/bin/true");
+        assert_eq!(u.startup(), Startup::Static);
+    }
+
+    #[test]
+    fn enumerate_precedence_masked_enabled() {
+        let base = std::env::temp_dir().join(format!("crabby-svc-test-{}", std::process::id()));
+        let etc = base.join("etc");
+        let lib = base.join("lib");
+        std::fs::create_dir_all(etc.join("multi-user.target.wants")).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(
+            etc.join("a.service"),
+            "[Unit]\nDescription=etc wins\n[Install]\nWantedBy=multi-user.target\n",
+        )
+        .unwrap();
+        std::fs::write(lib.join("a.service"), "[Unit]\nDescription=lib loses\n").unwrap();
+        std::fs::write(lib.join("b.service"), "[Unit]\nDescription=B\n").unwrap();
+        std::fs::write(lib.join("tpl@.service"), "[Unit]\nDescription=T\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/null", etc.join("masked.service")).unwrap();
+            std::os::unix::fs::symlink(
+                etc.join("a.service"),
+                etc.join("multi-user.target.wants/a.service"),
+            )
+            .unwrap();
+        }
+        let units = enumerate_unit_files_in(&[etc.clone(), lib.clone()]);
+        let a = units.iter().find(|u| u.id == "a.service").unwrap();
+        assert_eq!(a.description, "etc wins");
+        assert_eq!(a.startup(), Startup::Enabled);
+        assert!(units.iter().all(|u| !u.id.contains('@')));
+        #[cfg(unix)]
+        {
+            let m = units.iter().find(|u| u.id == "masked.service").unwrap();
+            assert_eq!(m.startup(), Startup::Masked);
+            assert_eq!(m.to_service().state, ServiceState::Stopped);
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn proc_evidence_unique_only() {
+        let units = vec![
+            parse_unit_file("sshd.service", "/x", SSHD),
+            parse_unit_file(
+                "other.service",
+                "/y",
+                "[Service]\nExecStart=/usr/sbin/sshd -D\n",
+            ),
+            parse_unit_file(
+                "cron.service",
+                "/z",
+                "[Service]\nExecStart=/usr/sbin/crond -n\n",
+            ),
+        ];
+        let mut svcs: Vec<Service> = units.iter().map(UnitFile::to_service).collect();
+        let procs = vec![
+            (100, vec!["/usr/sbin/sshd".into(), "-D".into()]),
+            (200, vec!["crond".into()]),
+            (201, vec!["crond".into()]),
+        ];
+        // sshd binary claimed by two units; crond has two processes.
+        assert_eq!(apply_proc_evidence(&mut svcs, &units, &procs), 0);
+        assert!(svcs.iter().all(|s| s.state == ServiceState::Unknown));
+        let units2 = vec![units[0].clone()];
+        let mut svcs2 = vec![units2[0].to_service()];
+        assert_eq!(apply_proc_evidence(&mut svcs2, &units2, &procs[..1]), 1);
+        assert_eq!(svcs2[0].state, ServiceState::Running);
+        assert_eq!(svcs2[0].main_pid, Some(100));
+        assert_eq!(svcs2[0].sub_state, "proc-match");
+    }
+
+    #[test]
+    fn hostile_unit_file_sanitised_and_redacted() {
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Unit]\nDescription=evil\u{202e}name\nAfter=ok.target bad;rm ../../etc\n[Service]\nExecStart=/bin/app --password=hunter2 --token abc123 --port 8080\nEnvironment=SECRET=leak\n",
+        );
+        assert!(!u.description.contains('\u{202e}'));
+        assert_eq!(u.after, vec!["ok.target"]);
+        assert!(!u.exec_start.contains("hunter2") && !u.exec_start.contains("abc123"));
+        assert!(u.exec_start.contains("--port 8080"));
+        assert!(!format!("{u:?}").contains("leak"));
+    }
+
+    #[test]
+    fn proc_cmdline_parse() {
+        assert_eq!(parse_proc_cmdline(b"/bin/x\0-a\0\0"), vec!["/bin/x", "-a"]);
+        assert!(parse_proc_cmdline(b"").is_empty());
+    }
+}

@@ -84,7 +84,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         ) | ("notifications", "list" | "search")
             | ("wm", "list_windows")
             | ("search", "search")
-            | ("eventviewer", "load" | "query" | "export")
+            | (
+                "eventviewer",
+                "load" | "query" | "export" | "describe" | "apply_view" | "list_views"
+            )
             | (
                 "settings",
                 "get" | "audit" | "list" | "history" | "export" | "search" | "plan_import"
@@ -3399,6 +3402,42 @@ impl SemanticApp for EventViewerApp {
             ),
             desc(
                 "eventviewer",
+                "list_views",
+                "List saved views (named filter presets)",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "eventviewer",
+                "save_view",
+                "Save current query as a named view (viewer state only)",
+                true,
+                true,
+                schema(&[
+                    ("name", "string", true),
+                    ("query", "string", false),
+                    ("source_id", "string", false),
+                ]),
+            ),
+            desc(
+                "eventviewer",
+                "apply_view",
+                "Apply a saved view, loading its source",
+                true,
+                true,
+                schema(&[("name", "string", true), ("limit", "integer", false)]),
+            ),
+            desc(
+                "eventviewer",
+                "describe",
+                "Accessibility description of the loaded view",
+                false,
+                false,
+                schema(&[("query", "string", false)]),
+            ),
+            desc(
+                "eventviewer",
                 "clear_view",
                 "Clear the in-memory view (never system logs)",
                 true,
@@ -3509,6 +3548,52 @@ impl SemanticApp for EventViewerApp {
                 let text = self.api.export(format, &filter).map_err(err)?;
                 read(Json::obj(vec![("export", Json::s(text))]))
             }
+            "list_views" => {
+                let views = self.api.list_views().map_err(err)?;
+                read(Json::obj(vec![(
+                    "views",
+                    Json::Arr(views.iter().map(|v| Json::s(v)).collect()),
+                )]))
+            }
+            "save_view" => {
+                let view = crabby_eventviewer::SavedView::new(
+                    arg_str(args, "name")?,
+                    opt_str(args, "source_id").map(|s| s.to_string()),
+                    filter.clone(),
+                    crabby_eventviewer::EventSort::Newest,
+                )
+                .map_err(err)?;
+                self.api.save_view(view).map_err(err)?;
+                mutated(
+                    Json::obj(vec![("saved", Json::Bool(true))]),
+                    "saved view can be overwritten or deleted",
+                )
+            }
+            "apply_view" => {
+                let (applied, sort) = self
+                    .api
+                    .apply_view(
+                        arg_str(args, "name")?,
+                        opt_u64(args, "limit").unwrap_or(1000) as usize,
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("query", Json::s(applied.query)),
+                    ("sort", Json::s(sort.label())),
+                ]))
+            }
+            "describe" => {
+                let current = self
+                    .loaded
+                    .as_ref()
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_default();
+                let nodes = self.api.describe(&filter, &current).map_err(err)?;
+                read(Json::obj(vec![(
+                    "nodes",
+                    Json::Arr(nodes.iter().map(|n| Json::s(n)).collect()),
+                )]))
+            }
             "clear_view" => {
                 let previous = self.loaded.clone();
                 let n = self.api.clear_view(confirmed).map_err(err)?;
@@ -3611,6 +3696,9 @@ impl SemanticApp for ServicesApp {
             desc("services", "list", "List discovered services", false, false, schema(&[("query", "string", false)])),
             desc("services", "get", "Get one service by id or name", false, false, schema(&[("id", "string", true)])),
             desc("services", "actions_for", "Per-action availability, command preview and undo note for a service", false, false, schema(&[("id", "string", true)])),
+            desc("services", "health", "Service health summary: counts, unknown/masked, verdict", false, false, schema(&[])),
+            desc("services", "dependencies", "Requires/Wants/After/Before/Conflicts for one service", false, false, schema(&[("id", "string", true)])),
+            desc("services", "export", "Export discovered services as CSV", false, false, schema(&[])),
             desc("services", "request_action", "Start/stop/restart/enable/disable a service (system services usually need privilege; the facade reports it)", true, true, schema(&[("id", "string", true), ("action", "string", true)])),
         ]
     }
@@ -3683,6 +3771,36 @@ impl SemanticApp for ServicesApp {
                     ),
                 )]))
             }
+            "health" => {
+                let h = self.api.health().map_err(err)?;
+                read(Json::obj(vec![
+                    ("total", Json::Num(h.counts.total as f64)),
+                    ("running", Json::Num(h.counts.running as f64)),
+                    ("stopped", Json::Num(h.counts.stopped as f64)),
+                    ("failed", Json::Num(h.counts.failed as f64)),
+                    ("unknown", Json::Num(h.unknown as f64)),
+                    ("masked", Json::Num(h.masked as f64)),
+                    ("verdict", Json::s(h.verdict)),
+                ]))
+            }
+            "dependencies" => {
+                let id = arg_str(args, "id")?;
+                let svc = self.api.get(id).map_err(err)?;
+                let det = crabby_services::service_detail(svc.backend, &svc.id).map_err(err)?;
+                let arr = |v: &[String]| Json::Arr(v.iter().map(|x| Json::s(x)).collect());
+                read(Json::obj(vec![
+                    ("id", Json::s(det.id)),
+                    ("requires", arr(&det.requires)),
+                    ("wants", arr(&det.wants)),
+                    ("after", arr(&det.after)),
+                    ("before", arr(&det.before)),
+                    ("conflicts", arr(&det.conflicts)),
+                ]))
+            }
+            "export" => read(Json::obj(vec![(
+                "csv",
+                Json::s(self.api.export_csv().map_err(err)?),
+            )])),
             "request_action" => {
                 let verb = arg_str(args, "action")?;
                 let act = crabby_services::Action::ALL

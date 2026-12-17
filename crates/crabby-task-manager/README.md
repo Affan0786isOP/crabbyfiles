@@ -5,6 +5,14 @@ Standalone CPU, memory and process manager for the Crabby suite
 platform/render/text/theme crates, pure Rust, no frameworks and no new
 dependencies. It does not depend on the file-explorer app crate.
 
+Crabby Tasks shows live CPU, memory, swap, network and disk
+activity with per-process search, sorting, tree view, details
+and CSV/JSON export. End, force-kill, suspend/resume and
+priority changes are confirmation-gated and refuse PID 1,
+itself and its ancestors. The Startup tab lists login
+autostart apps per platform and toggles only the user's own
+entries. Pure Rust on the Crabby UI engine, no frameworks.
+
 ![Glass theme](../../docs/screenshot-task-manager-glass.png)
 
 | Light | Dark |
@@ -58,10 +66,13 @@ dependencies. It does not depend on the file-explorer app crate.
   overwriting an earlier snapshot (`-2`, `-3`, … siblings);
   `--export-csv <path>` / `--export-json <path>` do the same
   headlessly and refuse an existing path.
-- **i18n**: tab/action labels in English, French, German and
-  Spanish from the POSIX locale (`LC_ALL`/`LANGUAGE`/
-  `LC_MESSAGES`/`LANG`; `CRABBY_TM_LOCALE` overrides). Status
-  sentences remain English — a documented limit, not faked.
+- **i18n**: tabs, actions, confirmations, column headers,
+  search prompts, startup enable/disable and short status
+  labels in English, French, German and Spanish from the
+  POSIX locale (`LC_ALL`/`LANGUAGE`/`LC_MESSAGES`/`LANG`;
+  `CRABBY_TM_LOCALE` overrides). Longer status sentences and
+  OS error text remain English — a documented limit, not
+  faked.
 
 ## Run
 
