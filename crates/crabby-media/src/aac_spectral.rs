@@ -25,6 +25,9 @@
 //! [`AacToolsState`] (the standard leaves the generator to
 //! the decoder; each band is scaled to exactly the coded
 //! energy `2^(noise_nrg/2)` in spec units).
+//! SBR extension payloads in fill elements are stage-1
+//! parsed (header/grid/dtdf, see [`crate::aac_sbr`]) and
+//! attached to the block, flagged unapplied.
 //!
 //! What is not: coupling channel elements, program config
 //! elements, AAC Main prediction, LTP data, SSR gain control
@@ -55,6 +58,10 @@ pub struct AacTools {
     pub pns: bool,
     /// Intensity-stereo bands present and reconstructed.
     pub intensity: bool,
+    /// SBR extension data present (HE-AAC; header/grid/dtdf
+    /// parsed, high-band reconstruction not applied, so the
+    /// core spectrum is half-rate bandwidth only).
+    pub sbr: bool,
 }
 
 /// Back-compat name from when these tools were parsed only.
@@ -98,7 +105,7 @@ impl AacToolsState {
 
 impl AacTools {
     pub fn any(&self) -> bool {
-        self.tns || self.pns || self.intensity
+        self.tns || self.pns || self.intensity || self.sbr
     }
     /// Human-readable list for status/error text.
     pub fn describe(&self) -> String {
@@ -112,12 +119,16 @@ impl AacTools {
         if self.intensity {
             names.push("intensity stereo");
         }
+        if self.sbr {
+            names.push("SBR high-band reconstruction");
+        }
         names.join(", ")
     }
     fn merge(&mut self, other: AacTools) {
         self.tns |= other.tns;
         self.pns |= other.pns;
         self.intensity |= other.intensity;
+        self.sbr |= other.sbr;
     }
 }
 
@@ -222,6 +233,9 @@ pub struct AacRawDataBlock {
     /// True when TNS filtering ran on at least one channel.
     pub tns_applied: bool,
     pub tools: AacTools,
+    /// Stage-1 parsed SBR extension payloads from fill
+    /// elements, in stream order (usually zero or one).
+    pub sbr: Vec<crate::aac_sbr::SbrExtension>,
     /// Bits consumed by elements (excluding final padding).
     pub bits_consumed: usize,
 }
@@ -812,6 +826,8 @@ pub fn decode_raw_data_block_with_state(
     let mut ms_applied = false;
     let mut tns_applied = false;
     let mut tools = AacTools::default();
+    let mut sbr = Vec::new();
+    let mut last_channel_element: Option<u8> = None;
 
     loop {
         if bits.remaining() < 3 {
@@ -820,6 +836,7 @@ pub fn decode_raw_data_block_with_state(
         let element_id = bits.get(3)?;
         match element_id {
             0 => {
+                last_channel_element = Some(0);
                 // single_channel_element
                 let _tag = bits.get(4)?;
                 let mut ch = parse_ics(&mut bits, profile, sampling_frequency_index, None)?;
@@ -830,6 +847,7 @@ pub fn decode_raw_data_block_with_state(
                 channels.push(ch);
             }
             1 => {
+                last_channel_element = Some(1);
                 // channel_pair_element
                 let _tag = bits.get(4)?;
                 let common_window = bits.flag()?;
@@ -914,16 +932,36 @@ pub fn decode_raw_data_block_with_state(
                 bits.get(count * 8)?;
             }
             6 => {
-                // fill_element
+                // fill_element: `count` bytes follow the count
+                // field, the first nibble being extension_type.
                 let mut count = bits.get(4)? as usize;
                 if count == 15 {
                     count += bits.get(8)? as usize - 1;
                 }
-                // count includes the extension-type byte.
                 if count == 0 {
                     return Err(DecodeError::Invalid("AAC fill element count 0".into()));
                 }
-                bits.get(count * 8)?;
+                let extension_type = bits.get(4)? as u8;
+                let payload_bits = count * 8 - 4;
+                if extension_type == crate::aac_sbr::EXT_SBR_DATA
+                    || extension_type == crate::aac_sbr::EXT_SBR_DATA_CRC
+                {
+                    let id_aac = last_channel_element.ok_or_else(|| {
+                        DecodeError::Invalid(
+                            "AAC SBR fill element before any channel element".into(),
+                        )
+                    })?;
+                    let parsed = crate::aac_sbr::parse_sbr_extension_data(
+                        payload,
+                        bits.pos,
+                        payload_bits,
+                        id_aac,
+                        extension_type == crate::aac_sbr::EXT_SBR_DATA_CRC,
+                    )?;
+                    tools.sbr = true;
+                    sbr.push(parsed);
+                }
+                bits.get(payload_bits)?;
             }
             7 => break, // end element; padding follows
             2 => {
@@ -950,6 +988,7 @@ pub fn decode_raw_data_block_with_state(
         ms_applied,
         tns_applied,
         tools,
+        sbr,
         bits_consumed: bits.pos,
     })
 }
@@ -2180,6 +2219,81 @@ mod tests {
         assert!((l.spectrum[2] - a * a * mid).abs() < 1e-9);
         assert!((r.spectrum[0] - (dq(2) - dq(1))).abs() < 1e-9);
         assert!(r.spectrum[1..4].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn fill_element_sbr_payload_is_parsed_and_flagged() {
+        // Synthetic mono block (as synthetic_mono) followed by
+        // a fill element carrying SBR data for the SCE, then
+        // END. Rebuild the mono prefix without its END by
+        // replaying the same writer steps via synthetic_mono
+        // is not possible (bit-packed), so construct directly:
+        // SCE with max_sfb=0 (no sections/spectral data).
+        let mut w = Writer::default();
+        w.put(0, 3); // SCE
+        w.put(0, 4); // tag
+        w.put(100, 8); // global_gain
+        w.flag(false);
+        w.put(0, 2); // only-long
+        w.flag(true); // KBD
+        w.put(0, 6); // max_sfb=0
+        w.flag(false); // predictor
+        w.flag(false); // pulse
+        w.flag(false); // tns
+        w.flag(false); // gain control
+                       // fill_element: count bytes = extension_type nibble +
+                       // SBR payload, padded to a whole byte count.
+                       // SBR payload: header_flag, header (no extras),
+                       // data_extra=0, FIXFIX num_env=2, freq_res, dtdf.
+        let mut sbr = Writer::default();
+        sbr.flag(true);
+        sbr.flag(true); // amp_res
+        sbr.put(4, 4); // start_freq
+        sbr.put(8, 4); // stop_freq
+        sbr.put(0, 3); // xover_band
+        sbr.put(0, 2); // reserved
+        sbr.flag(false);
+        sbr.flag(false);
+        sbr.flag(false); // data_extra
+        sbr.put(0, 2); // FIXFIX
+        sbr.put(1, 2); // num_env=2
+        sbr.flag(true); // freq_res
+        sbr.flag(true);
+        sbr.flag(false); // df_env
+        sbr.flag(false);
+        sbr.flag(true); // df_noise
+        let payload_bits = sbr.bits.len();
+        let count = (4 + payload_bits).div_ceil(8);
+        w.put(6, 3); // fill element id
+        w.put(count as u32, 4);
+        w.put(crate::aac_sbr::EXT_SBR_DATA as u32, 4);
+        for &bit in &sbr.bits {
+            w.flag(bit);
+        }
+        for _ in 0..(count * 8 - 4 - payload_bits) {
+            w.flag(false);
+        }
+        w.put(7, 3); // END
+        let block = decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4).unwrap();
+        assert_eq!(block.channels.len(), 1);
+        assert!(block.tools.sbr);
+        assert!(block.tools.any());
+        assert_eq!(block.sbr.len(), 1);
+        let ext = &block.sbr[0];
+        assert_eq!(ext.header.unwrap().start_freq, 4);
+        assert_eq!(ext.channels[0].num_env, 2);
+        assert_eq!(ext.channels[0].df_env, vec![true, false]);
+        assert!(ext.unparsed_bits < 8);
+
+        // SBR fill before any channel element is an error,
+        // and a plain fill element still skips cleanly.
+        let mut w = Writer::default();
+        w.put(6, 3);
+        w.put(1, 4);
+        w.put(crate::aac_sbr::EXT_SBR_DATA as u32, 4);
+        w.put(0, 4);
+        w.put(7, 3);
+        assert!(decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4).is_err());
     }
 
     #[test]

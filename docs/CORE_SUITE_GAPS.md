@@ -860,6 +860,21 @@ nothing here claims real-Windows/Mac proof.
   `AacDecoder` stays indexed-only until those tools and
   playback wiring land, so AAC audio still does not play.
   Light/Dark/Glass `apps/media/media-aac-huffman-*.png`.
+- Media: HE-AAC SBR stage-1 parsing (`aac_sbr`):
+  `sbr_extension_data` in fill elements (EXT_SBR_DATA /
+  EXT_SBR_DATA_CRC, CRC located not verified), header with
+  extra-1/extra-2 spec defaults, SCE/CPE data-extra and
+  coupling, full `sbr_grid` for FIXFIX/FIXVAR/VARFIX/VARVAR
+  (borders, transient pointer, per-envelope freq_res) and
+  `sbr_dtdf`, attached to `AacRawDataBlock` and flagged in
+  `unapplied_tools.sbr`. Synthetic spec-syntax tests only:
+  no HE-AAC encoder on the VM (ffmpeg native AAC is
+  LC-only, no libfdk/faac), so a real encoder fixture is
+  still owed. Limits: inverse filtering, envelope/noise
+  Huffman data, sinusoidals, PS extension container,
+  master band tables and QMF reconstruction not parsed or
+  applied; no HE-AAC PCM claimed, AAC stays indexed-only.
+  No UI surface changed, so no new screenshots.
 - Mail: SMTP PIPELINING (RFC 2920), CHUNKING/BDAT
   (RFC 3030), SIZE (RFC 1870) and 8BITMIME (RFC 6152) at the
   protocol layer: pipelined MAIL+RCPT envelope with reply
@@ -1134,7 +1149,10 @@ nothing here claims real-Windows/Mac proof.
    stereo weights/frame type/gains/LSF stage-1+2
    residuals/interpolation/pitch/LTP/LCG seed on libopus
    NB/MB/WB/Hybrid fixtures; LSF reconstruction,
-   excitation, LPC synthesis still missing), video frame decoding (H.264
+   excitation, LPC synthesis still missing), HE-AAC SBR envelope/noise Huffman decoding, master
+   band-table derivation, QMF HF reconstruction and PS
+   (stage-1 header/grid/dtdf parsing landed PR #48; no
+   HE-AAC encoder fixture yet), video frame decoding (H.264
    stage-1 structure parsing landed PR #38: Annex B/AVCC
    NAL splitting, avcC, SPS/PPS and slice headers verified
    against libx264 High/Baseline fixtures; macroblock
