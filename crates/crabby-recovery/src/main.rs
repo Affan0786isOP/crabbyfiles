@@ -795,20 +795,59 @@ fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
     let l = layout(w, h);
     let mut hits = Hits::default();
     let mut rects = Vec::new();
-    let push = |hits: &mut Hits, rects: &mut Vec<(String, Rect)>, r: Rect, id: &str, label: &str, selected: bool| {
+    let push = |hits: &mut Hits,
+                rects: &mut Vec<(String, Rect)>,
+                r: Rect,
+                id: &str,
+                label: &str,
+                selected: bool| {
         hits.push_semantic(r, id, HitMeta::button(label.to_string()).selected(selected));
         rects.push((id.to_string(), r));
     };
     for (i, section) in Section::ALL.iter().enumerate() {
-        push(&mut hits, &mut rects, l.nav[i], &format!("nav:{i}"),
-             tr(app.locale, section_key(*section)), app.section == *section);
+        push(
+            &mut hits,
+            &mut rects,
+            l.nav[i],
+            &format!("nav:{i}"),
+            tr(app.locale, section_key(*section)),
+            app.section == *section,
+        );
     }
     for (i, name) in ["Light", "Dark", "Glass"].iter().enumerate() {
-        push(&mut hits, &mut rects, l.theme_btns[i], &format!("theme:{i}"), name, false);
+        push(
+            &mut hits,
+            &mut rects,
+            l.theme_btns[i],
+            &format!("theme:{i}"),
+            name,
+            false,
+        );
     }
-    push(&mut hits, &mut rects, l.refresh_btn, "refresh", tr(app.locale, I18nKey::Refresh), false);
-    push(&mut hits, &mut rects, l.primary_btn, "primary", tr(app.locale, I18nKey::CreatePoint), false);
-    push(&mut hits, &mut rects, l.secondary_btn, "secondary", tr(app.locale, I18nKey::RestoreSelected), false);
+    push(
+        &mut hits,
+        &mut rects,
+        l.refresh_btn,
+        "refresh",
+        tr(app.locale, I18nKey::Refresh),
+        false,
+    );
+    push(
+        &mut hits,
+        &mut rects,
+        l.primary_btn,
+        "primary",
+        tr(app.locale, I18nKey::CreatePoint),
+        false,
+    );
+    push(
+        &mut hits,
+        &mut rects,
+        l.secondary_btn,
+        "secondary",
+        tr(app.locale, I18nKey::RestoreSelected),
+        false,
+    );
     (hits, rects)
 }
 
@@ -2707,9 +2746,7 @@ fn main() {
                     if matches!(app.dialog, Some(Dialog::Create)) {
                         app.review_create_plan();
                     } else if app.dialog.is_none() {
-                        if let A11yKeyOutcome::Activate(id) =
-                            app.a11y.handle_key(A11yKey::Enter)
-                        {
+                        if let A11yKeyOutcome::Activate(id) = app.a11y.handle_key(A11yKey::Enter) {
                             let (_, rects) = build_hits(&app, w as f32, h as f32);
                             if let Some((_, r)) = rects.iter().find(|(i, _)| *i == id) {
                                 let c = r.center();

@@ -100,13 +100,39 @@ pub fn wrap_line(line: &str, width: usize) -> Vec<(usize, usize)> {
 /// start of the next row — except at end of line, where it
 /// stays on the last row.
 pub fn segment_for_col(segments: &[(usize, usize)], col: usize) -> usize {
+    segment_for_col_affinity(segments, col, false)
+}
+
+/// [`segment_for_col`] with caret affinity: with `upstream`
+/// affinity a caret exactly at a break point renders at the
+/// *end* of the row it breaks after, so the visual end of a
+/// wrapped row is a representable caret position (End key,
+/// Up/Down landing clamped by a short row, click past a short
+/// row's text). Without it those positions were unreachable:
+/// the caret always showed at the next row's start and the
+/// next Up/Down skipped the short row's interior.
+pub fn segment_for_col_affinity(segments: &[(usize, usize)], col: usize, upstream: bool) -> usize {
     for (i, &(start, end)) in segments.iter().enumerate() {
-        if col < end || (col == end && i + 1 == segments.len()) {
+        if col < end || (col == end && (upstream || i + 1 == segments.len())) {
             let _ = start;
             return i;
         }
     }
     segments.len().saturating_sub(1)
+}
+
+/// Char column inside segment `(start, end)` of `line` whose
+/// visual offset from the segment start is the largest value
+/// `<= goal_vcol` (tabs count by their expansion). Landing
+/// column for Up/Down with a preserved visual goal column.
+pub fn col_at_goal(line: &str, segment: (usize, usize), goal_vcol: usize) -> usize {
+    let (start, end) = segment;
+    let base = visual_width(line, start);
+    let mut col = start;
+    while col < end && visual_width(line, col + 1) - base <= goal_vcol {
+        col += 1;
+    }
+    col
 }
 
 #[cfg(test)]
@@ -153,5 +179,26 @@ mod tests {
         assert_eq!(segment_for_col(&segs, 4), 0);
         assert_eq!(segment_for_col(&segs, 5), 1, "break point: next row");
         assert_eq!(segment_for_col(&segs, 14), 2, "end of line: last row");
+    }
+
+    #[test]
+    fn upstream_affinity_and_goal_column() {
+        let segs = vec![(0, 10), (10, 13), (13, 23)];
+        // Break point: downstream = next row start, upstream =
+        // end of the row it breaks after.
+        assert_eq!(segment_for_col_affinity(&segs, 10, false), 1);
+        assert_eq!(segment_for_col_affinity(&segs, 10, true), 0);
+        assert_eq!(segment_for_col_affinity(&segs, 13, true), 1);
+        assert_eq!(segment_for_col_affinity(&segs, 23, true), 2);
+        assert_eq!(segment_for_col_affinity(&segs, 11, true), 1);
+        // Goal column clamps into a short segment and returns.
+        let line = "0123456789abc0123456789";
+        assert_eq!(col_at_goal(line, (10, 13), 9), 13);
+        assert_eq!(col_at_goal(line, (13, 23), 9), 22);
+        assert_eq!(col_at_goal(line, (10, 13), 1), 11);
+        assert_eq!(col_at_goal(line, (0, 10), 0), 0);
+        // Tabs: goal counts visual columns, not chars.
+        assert_eq!(col_at_goal("\tabcdef", (0, 7), 4), 1);
+        assert_eq!(col_at_goal("\tabcdef", (0, 7), 5), 2);
     }
 }

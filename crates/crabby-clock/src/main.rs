@@ -41,9 +41,9 @@ use crabby_clock::time::{
     format_time, OffsetSource,
 };
 use crabby_clock::{
-    backup_path, deserialize_store, effective_offset, encode_png_argb, format_sun_minute,
-    load_store, missed_alarms, relative_day_label, save_store_full, serialize_store_full,
-    sun_times, ClockPrefs, DayPart, Store, SunTimes,
+    backup_path, deserialize_store_at, effective_offset, encode_png_argb, format_sun_minute,
+    load_store, load_store_at, missed_alarms, relative_day_label, save_store_full,
+    serialize_store_full, sun_times, ClockPrefs, DayPart, Store, SunTimes,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -184,6 +184,14 @@ struct App {
     /// UI locale (chrome strings + long date). Chosen by
     /// --lang / CRABBY_CLOCK_LANG / persisted pref / LANG.
     locale: Locale,
+    /// Locale from the persisted prefs, if one was chosen;
+    /// feeds Locale::resolve at startup.
+    locale_persisted: Option<Locale>,
+    /// Whether hour12 came from a persisted prefs record.
+    /// When false, hour12 defaults from the resolved locale;
+    /// when true, --lang/env locale changes must not clobber
+    /// the user's hour-format choice.
+    hour12_persisted: bool,
     /// Selected world-clock city (index into WORLD_CITIES).
     selected_city: usize,
     /// World list sorted west-to-east by effective offset.
@@ -315,6 +323,8 @@ impl App {
             offset_source,
             hour12: true,
             locale: Locale::En,
+            locale_persisted: None,
+            hour12_persisted: false,
             selected_city: WORLD_CITIES
                 .iter()
                 .position(|c| c.name == "London")
@@ -355,7 +365,7 @@ impl App {
             app.seed_demo(now_ms);
             app.status = "Demo data: frozen clock, seeded stopwatch, timers and alarms.".into();
         } else if let Some(path) = &app.store_path {
-            match load_store(path, now_ms) {
+            match load_store_at(path, now_ms, app.offset_min) {
                 Ok(mut store) => {
                     // Hostile/legacy stores can carry duplicate,
                     // zero or u64::MAX ids: actions find by id,
@@ -435,6 +445,8 @@ impl App {
                         app.focus = focus;
                     }
                     app.hour12 = store.prefs.hour12;
+                    app.hour12_persisted = store.prefs_present;
+                    app.locale_persisted = Locale::parse(&store.prefs.locale);
                     app.sort_by_offset = store.prefs.sort_by_offset;
                     app.show_seconds = store.prefs.show_seconds;
                     if let Some(locale) = Locale::parse(&store.prefs.locale) {
@@ -676,6 +688,7 @@ impl App {
                 },
                 pinned_cities: self.pinned_cities.clone(),
                 stopwatch: Some(self.stopwatch.clone()),
+                prefs_present: true,
                 focus_finished_while_closed: None,
                 recovered_from_backup: false,
                 primary_error: None,
@@ -1651,15 +1664,15 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
         (
             "Alarm — snooze:".to_string(),
             label,
-            ("Snooze 10 min", "alarm-snooze"),
-            ("Dismiss", "alarm-dismiss"),
+            (format!("{} 10 min", app.strings().snooze), "alarm-snooze"),
+            (app.strings().dismiss.to_string(), "alarm-dismiss"),
         )
     } else if let Some(phase) = app.focus_finished {
         (
             format!("{} finished", phase.label()),
             format!("{} is ready", app.focus.phase.label()),
-            ("Start next", "focus-toggle"),
-            ("Dismiss", "focus-dismiss"),
+            (app.strings().start_next.to_string(), "focus-toggle"),
+            (app.strings().dismiss.to_string(), "focus-dismiss"),
         )
     } else if let Some(tid) = app.finished_timer {
         let label = app
@@ -1671,8 +1684,8 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
         (
             "Timer finished".to_string(),
             label,
-            ("Dismiss", "timer-dismiss"),
-            ("", ""),
+            (app.strings().dismiss.to_string(), "timer-dismiss"),
+            (String::new(), ""),
         )
     } else {
         return;
@@ -1712,9 +1725,9 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
             ("30 min", "alarm-snooze:30"),
         ]
     } else {
-        vec![primary]
+        vec![(primary.0.as_str(), primary.1)]
     };
-    let mut buttons: Vec<(&str, &str)> = vec![secondary];
+    let mut buttons: Vec<(&str, &str)> = vec![(secondary.0.as_str(), secondary.1)];
     buttons.extend(snooze_choices);
     for (label, id) in buttons.into_iter().rev() {
         if label.is_empty() {
@@ -2472,11 +2485,11 @@ fn draw_stopwatch_tab(
         p,
         start_r,
         if app.stopwatch.is_running() {
-            "Pause"
+            app.strings().pause
         } else if elapsed > 0 {
-            "Resume"
+            app.strings().resume
         } else {
-            "Start"
+            app.strings().start
         },
         Btn::Accent,
         pal,
@@ -2500,7 +2513,7 @@ fn draw_stopwatch_tab(
         text,
         p,
         lap_r,
-        "Lap",
+        app.strings().lap,
         if elapsed > 0 {
             Btn::Normal
         } else {
@@ -2519,7 +2532,7 @@ fn draw_stopwatch_tab(
         text,
         p,
         reset_r,
-        "Reset",
+        app.strings().reset,
         Btn::Ghost,
         pal,
         reset_r.contains(app.hover),
@@ -2591,7 +2604,7 @@ fn draw_stopwatch_tab(
     }
     let fastest = app.stopwatch.fastest_lap().map(|l| l.index);
     let slowest = app.stopwatch.slowest_lap().map(|l| l.index);
-    text.draw(p, "Lap", lx + 20.0, y + 56.0, 12.0, pal.faint);
+    text.draw(p, app.strings().lap, lx + 20.0, y + 56.0, 12.0, pal.faint);
     text.draw_right(p, "Split", lx + lw * 0.50, y + 56.0, 12.0, pal.faint, false);
     text.draw_right(
         p,
@@ -2948,15 +2961,15 @@ fn draw_timer_tab(
         let bw = (cw - 32.0 - 24.0) / 4.0;
         let by = r.y() + chh - 48.0;
         let toggle_label = match timer.state {
-            TimerState::Running => "Pause",
-            TimerState::Paused => "Resume",
-            TimerState::Finished => "Restart",
-            TimerState::Idle => "Start",
+            TimerState::Running => app.strings().pause,
+            TimerState::Paused => app.strings().resume,
+            TimerState::Finished => app.strings().restart,
+            TimerState::Idle => app.strings().start,
         };
         for (j, (label, action, style)) in [
             (toggle_label, "toggle", Btn::Accent),
             ("+1 min", "extend", Btn::Normal),
-            ("Reset", "reset", Btn::Normal),
+            (app.strings().reset, "reset", Btn::Normal),
             ("Delete", "delete", Btn::Danger),
         ]
         .iter()
@@ -3077,15 +3090,15 @@ fn draw_focus_tab(
     // Controls.
     let by = y + h - 68.0;
     let toggle_label = match app.focus.state {
-        TimerState::Running => "Pause",
-        TimerState::Paused => "Resume",
-        _ => "Start",
+        TimerState::Running => app.strings().pause,
+        TimerState::Paused => app.strings().resume,
+        _ => app.strings().start,
     };
     let mut bx = center.x - 212.0;
     for (label, id, style, bw) in [
         (toggle_label, "focus-toggle", Btn::Accent, 150.0),
-        ("Skip phase", "focus-skip", Btn::Normal, 132.0),
-        ("Reset set", "focus-reset", Btn::Normal, 132.0),
+        (app.strings().skip_phase, "focus-skip", Btn::Normal, 132.0),
+        (app.strings().reset_set, "focus-reset", Btn::Normal, 132.0),
     ] {
         let r = Rect::new(bx, by, bw, 42.0);
         chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 14.5);
@@ -3815,7 +3828,7 @@ fn apply_render_state(app: &mut App, state: &str) {
                 },
                 now_ms,
             );
-            if let Ok(store) = deserialize_store(&text, now_ms + 20 * 60_000) {
+            if let Ok(store) = deserialize_store_at(&text, now_ms + 20 * 60_000, app.offset_min) {
                 if let Some(focus) = store.focus {
                     app.focus = focus;
                 }
@@ -3980,23 +3993,19 @@ fn main() {
             .or_else(|| std::env::var_os("CRABBY_CLOCK_STORE").map(PathBuf::from))
     };
     let mut app = App::new(kind, demo, offset_min, offset_source, store, args.now);
-    // Locale: --lang wins, then env detection; a persisted
-    // preference (store v5) applies inside App::new load and
-    // is overridden here only when explicitly chosen.
-    if let Some(lang) = args.lang {
-        app.locale = lang;
-        app.hour12 = lang.default_hour12();
-    } else if std::env::var_os("CRABBY_CLOCK_LANG").is_some()
-        || std::env::var_os("LC_ALL").is_some()
-        || std::env::var_os("LANG").is_some()
-    {
-        let detected = Locale::detect();
-        if app.locale == Locale::En {
-            app.locale = detected;
-            if demo {
-                app.hour12 = detected.default_hour12();
-            }
-        }
+    // Locale priority: --lang, CRABBY_CLOCK_LANG, persisted
+    // preference, LC_ALL/LANG, English. The hour format is
+    // decoupled: it defaults from the resolved locale only
+    // when no prefs record persisted a choice, so --lang
+    // never clobbers a saved 12/24-hour preference.
+    app.locale = Locale::resolve(
+        args.lang,
+        std::env::var("CRABBY_CLOCK_LANG").ok().as_deref(),
+        app.locale_persisted,
+        &[std::env::var("LC_ALL").ok(), std::env::var("LANG").ok()],
+    );
+    if !app.hour12_persisted {
+        app.hour12 = app.locale.default_hour12();
     }
     if let Some(tab) = args.tab {
         app.tab = tab;

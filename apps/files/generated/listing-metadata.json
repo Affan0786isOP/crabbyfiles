@@ -11,7 +11,10 @@
   "keywords": [
     "file manager",
     "file explorer",
-    "rust"
+    "rust",
+    "tabs",
+    "nearby sharing",
+    "no telemetry"
   ],
   "category": "file-manager",
   "license": "MIT",
@@ -27,7 +30,8 @@
     "status": "proposed-owner-confirm",
     "extensions": [],
     "mime_types": [
-      "inode/directory"
+      "inode/directory",
+      "x-scheme-handler/file"
     ],
     "default_for": []
   },
@@ -35,10 +39,16 @@
   "honest_limits": [
     "Unsigned pre-releases; Windows SmartScreen will warn until a signing route is approved.",
     "Real-Windows/Mac/LAN verification still owed on owner hardware (see docs/TESTING_BACKLOG.md).",
-    "Package id crabby-files is the target; the crate is still named crabbyfiles (crates/app, on crates/core)."
+    "Package id crabby-files is the target; the crate is still named crabbyfiles (crates/app, on crates/core).",
+    "FTP/SMB are mock-tested only; no real-server interop proof yet.",
+    "Five of twelve UI languages are partial catalogs with English fallback in deeper dialogs.",
+    "Not registered as the OS default file manager; associations are proposed, owner-confirm."
   ],
   "owner_todo": [
     "Confirm package-id rename crabbyfiles -> crabby-files (breaks existing winget/Store identity if already registered).",
-    "Confirm accent color (proposal)."
+    "Confirm accent color (proposal); icon master background #e8a33d does not yet match accent #E4572E.",
+    "Write the tier-1 long listing description (long_description_status is owner-fill-in).",
+    "Decide default file-manager handler claims per platform (default_for is empty).",
+    "Approve signing route before any store listing submission."
   ]
 }
