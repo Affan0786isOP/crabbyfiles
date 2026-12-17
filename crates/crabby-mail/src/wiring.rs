@@ -1024,6 +1024,16 @@ impl CycleOutcome {
             if sync.flags_refreshed > 0 {
                 parts.push(format!("{} flag update(s)", sync.flags_refreshed));
             }
+            if sync.moves_pushed > 0 {
+                parts.push(format!("moved {} on the server", sync.moves_pushed));
+            }
+            if !sync.move_errors.is_empty() {
+                parts.push(format!(
+                    "{} move(s) not pushed yet: {}",
+                    sync.move_errors.len(),
+                    sync.move_errors.join("; ")
+                ));
+            }
             if !sync.folder_errors.is_empty() {
                 parts.push(format!(
                     "{} folder(s) skipped: {}",
