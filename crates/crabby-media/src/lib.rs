@@ -39,9 +39,10 @@
 //!   spectral/scalefactor decoding, section/grouping data,
 //!   element parsing, pulse data and mid/side stereo
 //!   ([`aac_spectral`] + normative [`aac_tables`], ffmpeg
-//!   AAC-LC fixtures matching reference PCM), but TNS/PNS/
-//!   intensity tools are parsed-not-applied and playback is
-//!   not wired, so AAC stays indexed-only like Opus. ALAC-in-MP4/M4A
+//!   AAC-LC fixtures matching reference PCM; TNS filtering
+//!   applied after mid/side stereo), but PNS/intensity
+//!   tools are parsed-not-applied and playback is not
+//!   wired, so AAC stays indexed-only like Opus. ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
 //!   tables (exact coded samples/seek cues) and
@@ -115,8 +116,9 @@ pub use aac::{
     AdtsFrameEntry, AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
 };
 pub use aac_spectral::{
-    decode_raw_data_block, decode_spectral_tuple, AacChannel, AacIcsInfo, AacRawDataBlock,
-    AacTnsFilter, AacUnappliedTools,
+    aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
+    aac_tns_reflection_coefficients, decode_raw_data_block, decode_spectral_tuple, AacChannel,
+    AacIcsInfo, AacRawDataBlock, AacTnsFilter, AacUnappliedTools,
 };
 pub use aac_synth::{
     aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,

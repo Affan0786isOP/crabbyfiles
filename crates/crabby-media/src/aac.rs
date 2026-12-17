@@ -29,13 +29,14 @@
 //! window/overlap-add filterbank and inverse quantization
 //! exist in [`crate::aac_synth`], and Huffman spectral/
 //! scalefactor decoding, section/grouping data, element
-//! parsing, pulse data and mid/side stereo now exist in
-//! [`crate::aac_spectral`] (ffmpeg AAC-LC fixtures decode
-//! through both stages to reference-matching PCM). What
-//! remains before playback is honest: TNS filtering, PNS
-//! noise generation and intensity-stereo reconstruction are
-//! parsed and flagged but not applied, and the decoder is
-//! not yet wired to synthesize — so [`AacDecoder`] stays
+//! parsing, pulse data, mid/side stereo and TNS filtering
+//! now exist in [`crate::aac_spectral`] (ffmpeg AAC-LC
+//! fixtures decode through both stages to
+//! reference-matching PCM). What remains before playback
+//! is honest: PNS noise generation and intensity-stereo
+//! reconstruction are parsed and flagged but not applied,
+//! and the decoder is not yet wired to synthesize — so
+//! [`AacDecoder`] stays
 //! indexed-only (`decodable()` is false, `read_frames`
 //! returns an honest `Unsupported` naming the missing
 //! stage), exactly like Ogg Opus. ADTS CRC-16 values are
@@ -749,7 +750,7 @@ impl AacDecoder {
         format!(
             "{} playback is not implemented yet (ADTS frames are indexed \
              for duration/seek; Huffman spectral/scalefactor decoding and \
-             the IMDCT filterbank exist, but TNS/PNS/intensity tools are \
+             the IMDCT filterbank exist, but PNS/intensity tools are \
              parsed-not-applied and synthesis is not wired to playback)",
             self.index.first_header().profile.label()
         )
@@ -1154,7 +1155,7 @@ mod tests {
         assert!(!dec.decodable());
         let reason = dec.unsupported_reason().unwrap();
         assert!(reason.contains("AAC LC"), "{reason}");
-        assert!(reason.contains("TNS/PNS/intensity"), "{reason}");
+        assert!(reason.contains("PNS/intensity"), "{reason}");
         let mut out = Vec::new();
         match dec.read_frames(&mut out, 1024) {
             Err(DecodeError::Unsupported(m)) => assert!(m.contains("not implemented"), "{m}"),
