@@ -27,6 +27,9 @@
 //! the no-selection guard prompt.
 //! CRABBY_TM_RENDER_STATE=tree renders the Processes tab in
 //! parent/child tree mode (see below).
+//! CRABBY_TM_RENDER_STATE=end-tree-confirm renders tree mode
+//! with the End tree confirmation armed (descendants listed;
+//! arms only, never signals).
 //! CRABBY_TM_RENDER_STATE=a11y-focus renders keyboard focus on
 //! End task for screenshot QA. =startup renders the Startup tab
 //! with sample XDG entries and =startup-macos with sample
@@ -47,6 +50,11 @@
 //! parent / first child). The sort key orders siblings; while
 //! searching, collapse is ignored so a match is never hidden
 //! and a match whose parent did not match shows as a root.
+//! End tree (Shift+Delete, Alt+E) ends the selected process
+//! and all its descendants children-first after a confirmation
+//! listing the descendant count and names; PID 1, this app and
+//! its ancestors are refused, and partial failures are
+//! reported per pid instead of as a clean end.
 //!
 //! Keyboard / assistive tech (issue #9): Tab/Shift+Tab move
 //! through theme, tabs, search, sort headers, visible process
@@ -183,6 +191,10 @@ impl Text {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmAction {
     Kill(KillSignal),
+    /// End the selected process and all descendants
+    /// (children first, SIGTERM). The plan is rebuilt at
+    /// execute time from the then-current snapshot.
+    EndTree,
     /// Suspend if `stopped` is false, resume if true; the state
     /// is captured at arm time so a process that changed state
     /// in between is re-armed, not toggled blindly.
@@ -506,6 +518,71 @@ impl App {
         }
     }
 
+    /// Two-step end-tree: first call arms with a confirmation
+    /// listing descendant count/names, second executes
+    /// children-first through `kill` (the real guarded path
+    /// in the app, a mock in tests). Returns true when it
+    /// executed. Safety refusals (PID 1, self, ancestors of
+    /// self) come from `end_tree_plan` and never arm.
+    fn request_end_tree_with(
+        &mut self,
+        kill: &mut dyn FnMut(u32, KillSignal) -> Result<String, String>,
+    ) -> bool {
+        let Some(pid) = self.selected else {
+            self.status = "Select a process first".into();
+            return false;
+        };
+        let plan = match end_tree_plan(&self.rows, pid, std::process::id()) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.status = e;
+                self.confirm = None;
+                return false;
+            }
+        };
+        if self.confirm == Some((pid, ConfirmAction::EndTree)) {
+            self.confirm = None;
+            self.status = match end_process_tree_with(
+                &self.rows,
+                pid,
+                std::process::id(),
+                KillSignal::Term,
+                kill,
+            ) {
+                Ok(report) => report.summary(),
+                Err(e) => e,
+            };
+            true
+        } else {
+            self.confirm = Some((pid, ConfirmAction::EndTree));
+            let n = plan.descendant_count();
+            self.status = if n == 0 {
+                format!(
+                    "End tree: {} (pid {pid}), no descendants, with SIGTERM? Click End tree again to confirm.",
+                    plan.root_name
+                )
+            } else {
+                format!(
+                    "End tree: {} (pid {pid}) + {n} descendant{} ({}) with SIGTERM, children first? Click End tree again to confirm.",
+                    plan.root_name,
+                    if n == 1 { "" } else { "s" },
+                    plan.descendant_names(6)
+                )
+            };
+            false
+        }
+    }
+
+    fn request_end_tree(&mut self) {
+        if self.request_end_tree_with(&mut kill_process) {
+            // Give the tree a moment, then show the result honestly.
+            std::thread::sleep(Duration::from_millis(150));
+            let status = self.status.clone();
+            self.refresh();
+            self.status = status;
+        }
+    }
+
     /// Suspend or resume the selection, depending on its
     /// current state (SIGSTOP/SIGCONT on Unix,
     /// NtSuspendProcess/NtResumeProcess on Windows).
@@ -648,6 +725,7 @@ impl App {
             "prio-down" if self.tab == TabChoice::Processes => self.request_priority_step(false),
             "prio-up" if self.tab == TabChoice::Processes => self.request_priority_step(true),
             "end-task" if self.tab == TabChoice::Processes => self.request_kill(KillSignal::Term),
+            "end-tree" if self.tab == TabChoice::Processes => self.request_end_tree(),
             "force-kill" if self.tab == TabChoice::Processes => self.request_kill(KillSignal::Kill),
             "startup-toggle" if self.tab == TabChoice::Startup => self.toggle_selected_startup(),
             _ => {}
@@ -821,6 +899,10 @@ impl App {
                 }
                 true
             }
+            Key::Delete if modifiers.shift && self.tab == TabChoice::Processes => {
+                self.request_end_tree();
+                true
+            }
             Key::Delete if self.search_focus && self.tab == TabChoice::Processes => {
                 self.request_kill(KillSignal::Term);
                 true
@@ -931,6 +1013,7 @@ struct Layout {
     prio_down_btn: Rect,
     prio_up_btn: Rect,
     end_btn: Rect,
+    end_tree_btn: Rect,
     force_btn: Rect,
     footer: Rect,
 }
@@ -975,8 +1058,14 @@ fn layout(w: f32, h: f32) -> Layout {
     );
     let footer = Rect::new(pad, h - footer_h - 8.0, w - pad * 2.0, footer_h);
     let force_btn = Rect::new(footer.right() - 118.0, footer.bottom() - 42.0, 118.0, 38.0);
+    let end_tree_btn = Rect::new(
+        force_btn.x() - 12.0 - 118.0,
+        footer.bottom() - 42.0,
+        118.0,
+        38.0,
+    );
     let end_btn = Rect::new(
-        force_btn.x() - 12.0 - 150.0,
+        end_tree_btn.x() - 12.0 - 150.0,
         footer.bottom() - 42.0,
         150.0,
         38.0,
@@ -1013,6 +1102,7 @@ fn layout(w: f32, h: f32) -> Layout {
         prio_down_btn,
         prio_up_btn,
         end_btn,
+        end_tree_btn,
         force_btn,
         footer,
     }
@@ -1386,20 +1476,38 @@ fn register_hits(
         .unwrap_or(false);
     let priority_known = app.selected.and_then(process_priority_label).is_some();
     let armed = |a: ConfirmAction| app.confirm.map(|(_, c)| c) == Some(a);
-    let buttons = [
+    // End tree's label names the descendant count so assistive
+    // tech hears the blast radius before arming.
+    let end_tree_label = match app.selected {
+        Some(pid) if has_sel => match end_tree_plan(&app.rows, pid, std::process::id()) {
+            Ok(plan) if armed(ConfirmAction::EndTree) => format!(
+                "Confirm end tree, {} plus {} descendants",
+                plan.root_name,
+                plan.descendant_count()
+            ),
+            Ok(plan) => format!(
+                "End tree, {} plus {} descendants",
+                plan.root_name,
+                plan.descendant_count()
+            ),
+            Err(_) => "End tree, refused for this process".to_string(),
+        },
+        _ => "End tree".to_string(),
+    };
+    let buttons: [(Rect, &str, String, bool); 6] = [
         (
             l.suspend_btn,
             "suspend",
             if armed(ConfirmAction::SuspendToggle { stopped }) {
                 if stopped {
-                    "Confirm resume"
+                    "Confirm resume".to_string()
                 } else {
-                    "Confirm suspend"
+                    "Confirm suspend".to_string()
                 }
             } else if stopped {
-                "Resume"
+                "Resume".to_string()
             } else {
-                "Suspend"
+                "Suspend".to_string()
             },
             has_sel,
         ),
@@ -1407,9 +1515,9 @@ fn register_hits(
             l.prio_down_btn,
             "prio-down",
             if armed(ConfirmAction::PriorityStep { raise: false }) {
-                "Confirm priority down"
+                "Confirm priority down".to_string()
             } else {
-                "Priority down"
+                "Priority down".to_string()
             },
             has_sel && priority_known,
         ),
@@ -1417,9 +1525,9 @@ fn register_hits(
             l.prio_up_btn,
             "prio-up",
             if armed(ConfirmAction::PriorityStep { raise: true }) {
-                "Confirm priority up"
+                "Confirm priority up".to_string()
             } else {
-                "Priority up"
+                "Priority up".to_string()
             },
             has_sel && priority_known,
         ),
@@ -1427,26 +1535,31 @@ fn register_hits(
             l.end_btn,
             "end-task",
             if armed(ConfirmAction::Kill(KillSignal::Term)) {
-                "Confirm end task"
+                "Confirm end task".to_string()
             } else {
-                "End task"
+                "End task".to_string()
             },
             has_sel,
         ),
+        (l.end_tree_btn, "end-tree", end_tree_label, has_sel),
         (
             l.force_btn,
             "force-kill",
             if armed(ConfirmAction::Kill(KillSignal::Kill)) {
-                "Confirm force kill"
+                "Confirm force kill".to_string()
             } else {
-                "Force kill"
+                "Force kill".to_string()
             },
             has_sel,
         ),
     ];
     if app.tab != TabChoice::Startup {
         for (rect, id, label, enabled) in buttons {
-            hits.push_semantic(rect, id, HitMeta::button(label).disabled(!enabled));
+            let mut meta = HitMeta::button(label).disabled(!enabled);
+            if id == "end-tree" {
+                meta = meta.access_key('e').shortcut("Shift+Delete");
+            }
+            hits.push_semantic(rect, id, meta);
         }
     }
     hits.push_semantic(
@@ -2969,16 +3082,31 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         None => "Select a process to see its command line. CPU % is per-core: 100% is one fully busy core.".into(),
     };
+    // An armed End tree confirmation lists descendants; it
+    // needs the full footer width, so it takes the detail
+    // line while armed (the hint line keeps the short prompt).
+    let end_tree_armed = matches!(app.confirm, Some((_, ConfirmAction::EndTree)));
+    let detail = if end_tree_armed {
+        app.status.clone()
+    } else {
+        detail
+    };
     text.draw(
         p,
         &text.fit(&detail, 13.0, f.width()),
         f.x(),
         f.y() + 18.0,
         13.0,
-        t.text_muted,
+        if end_tree_armed {
+            t.danger
+        } else {
+            t.text_muted
+        },
     );
     // Status / hint line (left of the buttons).
-    let hint = if app.status.is_empty() {
+    let hint = if end_tree_armed {
+        "Click End tree again to confirm \u{b7} Escape disarms".to_string()
+    } else if app.status.is_empty() {
         if app.tree_mode && app.tab == TabChoice::Processes {
             "Tree view · Left/Right collapse/expand · Alt+T flat · type to search".to_string()
         } else {
@@ -3095,6 +3223,43 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         eb.center().y + 5.0,
         14.0,
         Color::WHITE,
+    );
+    // End tree (outlined danger, like Force kill: wider blast
+    // radius than End task, same SIGTERM).
+    let etb = l.end_tree_btn;
+    let end_tree_armed = matches!(app.confirm, Some((_, ConfirmAction::EndTree)));
+    p.rounded_rect(
+        etb,
+        10.0,
+        if end_tree_armed {
+            Color::rgb(0xdc, 0x26, 0x26).with_alpha(if has_sel { 255 } else { 90 })
+        } else if etb.contains(app.hover) && has_sel {
+            t.danger.with_alpha(36)
+        } else {
+            t.control
+        },
+    );
+    p.border(
+        etb,
+        10.0,
+        1.0,
+        t.danger.with_alpha(if has_sel { 255 } else { 90 }),
+    );
+    text.draw_center(
+        p,
+        if end_tree_armed {
+            "Confirm tree?"
+        } else {
+            "End tree"
+        },
+        etb.center().x,
+        etb.center().y + 5.0,
+        14.0,
+        if end_tree_armed {
+            Color::WHITE
+        } else {
+            t.danger.with_alpha(if has_sel { 255 } else { 120 })
+        },
     );
     // Force kill (outlined danger).
     let fb2 = l.force_btn;
@@ -3308,6 +3473,41 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             }
             app.status =
                 "Tree view: children under their parent · Left/Right collapse/expand".into();
+        }
+        Some("end-tree-confirm") => {
+            // Tree mode + armed End tree confirmation listing
+            // descendants. Arms only: the mock kill proves no
+            // signal is sent while rendering.
+            app.tab = TabChoice::Processes;
+            app.query.clear();
+            app.tree_mode = true;
+            app.sort = SortKey::Name;
+            app.descending = false;
+            sort_rows(&mut app.rows, app.sort, app.descending);
+            let best = app
+                .rows
+                .iter()
+                .filter_map(|r| {
+                    end_tree_plan(&app.rows, r.proc.pid, std::process::id())
+                        .ok()
+                        .filter(|p| p.descendant_count() > 0)
+                        .map(|p| (p.descendant_count(), r.proc.pid))
+                })
+                .max();
+            if let Some((_, pid)) = best {
+                app.select(pid);
+                if let Some(pos) = app
+                    .visible_entries()
+                    .iter()
+                    .position(|e| e.row.proc.pid == pid)
+                {
+                    app.scroll = pos;
+                }
+                let executed = app.request_end_tree_with(&mut |_, _| {
+                    Err("render state must never signal".into())
+                });
+                debug_assert!(!executed);
+            }
         }
         Some("a11y-focus") => {
             app.tab = TabChoice::Processes;
@@ -4033,6 +4233,115 @@ mod tests {
         assert_eq!(app2.sort, SortKey::Name);
         apply_render_state(&mut app2, Some("nope"));
         assert!(app2.tree_mode);
+    }
+
+    #[test]
+    fn end_tree_arm_execute_mock_partial_and_safety() {
+        let mut app = synthetic_app(0);
+        let mk = |pid: u32, ppid: u32, name: &str| ProcRow {
+            proc: ProcInfo {
+                pid,
+                ppid,
+                name: name.into(),
+                state: 'S',
+                threads: 1,
+                ..Default::default()
+            },
+            cpu_pct: 0.0,
+        };
+        let self_pid = std::process::id();
+        app.rows = vec![
+            mk(1, 0, "init"),
+            mk(10, 1, "shell"),
+            mk(11, 10, "editor"),
+            mk(13, 11, "lsp"),
+            mk(12, 10, "compiler"),
+            mk(20, 1, "daemon"),
+            mk(self_pid, 20, "crabby-task-manager"),
+        ];
+        // Arm: confirmation lists count + names, nothing killed.
+        app.select(10);
+        let mut calls: Vec<u32> = Vec::new();
+        assert!(!app.request_end_tree_with(&mut |pid, _| {
+            calls.push(pid);
+            Ok(String::new())
+        }));
+        assert!(calls.is_empty());
+        assert_eq!(app.confirm, Some((10, ConfirmAction::EndTree)));
+        assert!(
+            app.status
+                .contains("+ 3 descendants (lsp, editor, compiler)"),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains("children first"), "{}", app.status);
+        // Execute with a mock: children-first, editor fails,
+        // walk continues, status reports the partial end.
+        assert!(app.request_end_tree_with(&mut |pid, sig| {
+            calls.push(pid);
+            assert_eq!(sig, KillSignal::Term);
+            if pid == 11 {
+                Err("permission denied".into())
+            } else {
+                Ok(format!("ok {pid}"))
+            }
+        }));
+        assert_eq!(calls, vec![13, 11, 12, 10]);
+        assert!(app.confirm.is_none());
+        assert!(app.status.contains("partial: 3/4"), "{}", app.status);
+        assert!(app.status.contains("editor (pid 11)"), "{}", app.status);
+        // Safety: PID 1, self and ancestor-of-self never arm.
+        for pid in [1, self_pid, 20] {
+            app.select(pid);
+            assert!(!app.request_end_tree_with(&mut |_, _| Ok(String::new())));
+            assert!(app.confirm.is_none(), "pid {pid} armed");
+            assert!(app.status.contains("Refusing"), "pid {pid}: {}", app.status);
+        }
+        // Keyboard: Shift+Delete arms (only arms here; execution
+        // above went through the mock, never a real signal).
+        app.select(10);
+        app.search_focus = true;
+        assert!(app.handle_key(
+            Key::Delete,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            10
+        ));
+        assert_eq!(app.confirm, Some((10, ConfirmAction::EndTree)));
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE, 10));
+        assert!(app.confirm.is_none());
+        // Semantics: button registered with descendant count;
+        // Alt+E focuses it.
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1180, 760);
+        draw(&mut app, &text, &mut fb, 1180.0, 760.0, 1.0);
+        let meta = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "end-tree")
+            .map(|(_, _, m)| m.label.clone())
+            .expect("end-tree button registered");
+        assert_eq!(meta, "End tree, shell plus 3 descendants");
+        assert!(app.handle_key(
+            Key::Char('e'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+            10
+        ));
+        assert_eq!(app.a11y.focused_id(), Some("end-tree"));
+        // Render state arms in tree mode; unknown stays inert.
+        let mut app2 = synthetic_app(0);
+        app2.rows = app.rows.clone();
+        apply_render_state(&mut app2, Some("end-tree-confirm"));
+        assert!(app2.tree_mode);
+        assert_eq!(app2.confirm, Some((10, ConfirmAction::EndTree)));
+        assert!(app2.status.contains("descendants"), "{}", app2.status);
+        apply_render_state(&mut app2, Some("nope"));
+        assert_eq!(app2.confirm, Some((10, ConfirmAction::EndTree)));
     }
 
     #[test]

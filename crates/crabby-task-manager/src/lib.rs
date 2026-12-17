@@ -1163,6 +1163,201 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
     }
 }
 
+/// Ancestors of `pid` in this snapshot (parent, grandparent,
+/// ...), nearest first. Cycle-safe; stops at a missing parent.
+pub fn ancestors_of(rows: &[ProcRow], pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<u32> = [pid].into_iter().collect();
+    let mut cur = pid;
+    while let Some(row) = rows.iter().find(|r| r.proc.pid == cur) {
+        let ppid = row.proc.ppid;
+        if ppid == 0 || !seen.insert(ppid) {
+            break;
+        }
+        out.push(ppid);
+        cur = ppid;
+    }
+    out
+}
+
+/// A validated end-process-tree plan: every target in
+/// children-first (post-order) sequence, root last, so a
+/// parent is never signalled before its descendants (which
+/// would orphan them to init and lose track of them).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndTreePlan {
+    pub root_pid: u32,
+    pub root_name: String,
+    /// (pid, name) in signalling order; root is last.
+    pub targets: Vec<(u32, String)>,
+}
+
+impl EndTreePlan {
+    pub fn descendant_count(&self) -> usize {
+        self.targets.len().saturating_sub(1)
+    }
+
+    /// Descendant names for the confirmation prompt, capped
+    /// with a "+N more" tail so the status line stays readable.
+    pub fn descendant_names(&self, cap: usize) -> String {
+        let names: Vec<&str> = self.targets[..self.targets.len() - 1]
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .collect();
+        if names.len() <= cap {
+            names.join(", ")
+        } else {
+            format!("{}, +{} more", names[..cap].join(", "), names.len() - cap)
+        }
+    }
+}
+
+/// Build (and safety-check) an end-tree plan for `root_pid`.
+///
+/// Refuses: pid 0/1, ourselves, any ancestor of ourselves
+/// (ending it would end us mid-operation), a root absent
+/// from the snapshot, and — defensively, for corrupt/cyclic
+/// snapshots — any plan whose targets would include pid 0/1
+/// or ourselves. Cycle-safe; each pid appears at most once.
+pub fn end_tree_plan(
+    rows: &[ProcRow],
+    root_pid: u32,
+    self_pid: u32,
+) -> Result<EndTreePlan, String> {
+    kill_guard(root_pid, self_pid)?;
+    let root = rows
+        .iter()
+        .find(|r| r.proc.pid == root_pid)
+        .ok_or_else(|| format!("pid {root_pid} is no longer in the process list"))?;
+    if ancestors_of(rows, self_pid).contains(&root_pid) {
+        return Err(format!(
+            "Refusing to end the tree of {} (pid {root_pid}): it is an ancestor of Crabby Task Manager",
+            root.proc.name
+        ));
+    }
+    // Iterative post-order DFS; children in snapshot order.
+    let mut targets: Vec<(u32, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut stack: Vec<(&ProcRow, bool)> = vec![(root, false)];
+    while let Some((row, expanded)) = stack.pop() {
+        if expanded {
+            targets.push((row.proc.pid, row.proc.name.clone()));
+            continue;
+        }
+        if !seen.insert(row.proc.pid) {
+            continue;
+        }
+        stack.push((row, true));
+        for kid in children_of(rows, row.proc.pid).into_iter().rev() {
+            stack.push((kid, false));
+        }
+    }
+    if let Some((pid, _)) = targets
+        .iter()
+        .find(|(pid, _)| *pid <= 1 || *pid == self_pid)
+    {
+        return Err(format!(
+            "Refusing to end tree of pid {root_pid}: it contains protected pid {pid}"
+        ));
+    }
+    Ok(EndTreePlan {
+        root_pid,
+        root_name: root.proc.name.clone(),
+        targets,
+    })
+}
+
+/// Outcome of an end-tree execution. Failures do not stop the
+/// walk: every target is attempted (children first) and the
+/// report names exactly which pids failed and why, so a
+/// partial end is never reported as a clean one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndTreeReport {
+    pub root_pid: u32,
+    pub root_name: String,
+    pub signal: KillSignal,
+    /// Pids signalled successfully, in signalling order.
+    pub ended: Vec<u32>,
+    /// (pid, name, error) for each failure, in signalling order.
+    pub failed: Vec<(u32, String, String)>,
+}
+
+impl EndTreeReport {
+    pub fn summary(&self) -> String {
+        let total = self.ended.len() + self.failed.len();
+        if self.failed.is_empty() {
+            format!(
+                "Ended tree of {} (pid {}): {} process{} with {}.",
+                self.root_name,
+                self.root_pid,
+                total,
+                if total == 1 { "" } else { "es" },
+                self.signal.platform_label()
+            )
+        } else {
+            let fails: Vec<String> = self
+                .failed
+                .iter()
+                .map(|(pid, name, err)| format!("{name} (pid {pid}): {err}"))
+                .collect();
+            format!(
+                "End tree of {} (pid {}) partial: {}/{} ended with {}; failed: {}.",
+                self.root_name,
+                self.root_pid,
+                self.ended.len(),
+                total,
+                self.signal.platform_label(),
+                fails.join("; ")
+            )
+        }
+    }
+}
+
+/// Execute an end-tree plan through `kill` (the real
+/// [`kill_process`] in the app, a mock in tests — tests must
+/// never signal real processes). The plan is rebuilt from
+/// `rows` so the safety checks always run on the same
+/// snapshot the targets come from.
+pub fn end_process_tree_with(
+    rows: &[ProcRow],
+    root_pid: u32,
+    self_pid: u32,
+    signal: KillSignal,
+    kill: &mut dyn FnMut(u32, KillSignal) -> Result<String, String>,
+) -> Result<EndTreeReport, String> {
+    let plan = end_tree_plan(rows, root_pid, self_pid)?;
+    let mut report = EndTreeReport {
+        root_pid: plan.root_pid,
+        root_name: plan.root_name.clone(),
+        signal,
+        ended: Vec::new(),
+        failed: Vec::new(),
+    };
+    for (pid, name) in &plan.targets {
+        match kill(*pid, signal) {
+            Ok(_) => report.ended.push(*pid),
+            Err(e) => report.failed.push((*pid, name.clone(), e)),
+        }
+    }
+    Ok(report)
+}
+
+/// End `root_pid` and all its descendants, children first,
+/// through the existing guarded kill path.
+pub fn end_process_tree(
+    rows: &[ProcRow],
+    root_pid: u32,
+    signal: KillSignal,
+) -> Result<EndTreeReport, String> {
+    end_process_tree_with(
+        rows,
+        root_pid,
+        std::process::id(),
+        signal,
+        &mut kill_process,
+    )
+}
+
 /// Current nice value of `pid`. Linux: `/proc/<pid>/stat` field
 /// 19. Windows: the representative nice of the process's
 /// priority class (see [`PriorityClass::representative_nice`]) —
@@ -1537,7 +1732,7 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_TM_RENDER works too;
                    CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm|
-                   end-confirm|force-kill-confirm renders the armed
+                   end-confirm|force-kill-confirm|end-tree-confirm renders the armed
                    confirmation state, arming only; =search renders the
                    filtered process table; =sort-memory|no-selection
                    render those process-table states;
@@ -1552,8 +1747,10 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
 In the window: Tab/Shift+Tab move through controls, arrows move
 within tab/sort/process groups, Enter/Space activates; type to
 search while search is focused, click a column to sort, Up/Down
-selects from search, Delete ends the selected task, F5 refreshes. Suspend/Resume,
-Priority +/- and End/Force kill all ask first: click once to arm,
+selects from search, Delete ends the selected task, Shift+Delete
+ends its whole process tree (children first; PID 1, this app and
+its ancestors are refused), F5 refreshes. Suspend/Resume,
+Priority +/-, End/Force kill and End tree all ask first: click once to arm,
 again on the same button to confirm (Escape disarms).
 CPU % is per-core: 100% is one fully busy core.
 ";
@@ -2047,6 +2244,97 @@ mod tests {
             let status = child.wait().expect("wait");
             assert!(!status.success());
         }
+    }
+
+    #[test]
+    fn end_tree_plan_order_safety_and_partial_failure() {
+        let row = |pid: u32, ppid: u32, name: &str| ProcRow {
+            proc: ProcInfo {
+                pid,
+                ppid,
+                name: name.into(),
+                ..Default::default()
+            },
+            cpu_pct: 0.0,
+        };
+        // 1 -> 10 -> {11 -> 13, 12}; 20 sibling; self=99 under 20.
+        let rows = vec![
+            row(1, 0, "init"),
+            row(10, 1, "shell"),
+            row(11, 10, "editor"),
+            row(13, 11, "lsp"),
+            row(12, 10, "compiler"),
+            row(20, 1, "daemon"),
+            row(99, 20, "crabby-task-manager"),
+        ];
+        assert_eq!(ancestors_of(&rows, 99), vec![20, 1]);
+        // Children-first post-order, root last.
+        let plan = end_tree_plan(&rows, 10, 99).unwrap();
+        assert_eq!(
+            plan.targets.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            vec![13, 11, 12, 10]
+        );
+        assert_eq!(plan.descendant_count(), 3);
+        assert_eq!(plan.descendant_names(6), "lsp, editor, compiler");
+        assert_eq!(plan.descendant_names(2), "lsp, editor, +1 more");
+        // Safety refusals: PID 1, self, ancestor of self, absent.
+        assert!(end_tree_plan(&rows, 1, 99).is_err());
+        assert!(end_tree_plan(&rows, 0, 99).is_err());
+        assert!(end_tree_plan(&rows, 99, 99).is_err());
+        let err = end_tree_plan(&rows, 20, 99).unwrap_err();
+        assert!(err.contains("ancestor"), "{err}");
+        assert!(end_tree_plan(&rows, 777, 99).is_err());
+        // Corrupt cycle containing self is refused, never hangs.
+        let cyclic = vec![row(30, 31, "a"), row(31, 30, "b"), row(99, 30, "self")];
+        assert!(end_tree_plan(&cyclic, 30, 99).is_err());
+        let cyclic = vec![row(30, 31, "a"), row(31, 30, "b")];
+        let plan = end_tree_plan(&cyclic, 30, 99).unwrap();
+        assert_eq!(plan.targets.len(), 2);
+        // Mocked kill: order recorded, one failure does not stop
+        // the walk, report is honestly partial. No real process
+        // is signalled.
+        let mut calls: Vec<(u32, KillSignal)> = Vec::new();
+        let report = end_process_tree_with(&rows, 10, 99, KillSignal::Term, &mut |pid, sig| {
+            calls.push((pid, sig));
+            if pid == 11 {
+                Err("permission denied".into())
+            } else {
+                Ok(format!("Sent SIGTERM to pid {pid}"))
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                (13, KillSignal::Term),
+                (11, KillSignal::Term),
+                (12, KillSignal::Term),
+                (10, KillSignal::Term)
+            ]
+        );
+        assert_eq!(report.ended, vec![13, 12, 10]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, 11);
+        let summary = report.summary();
+        assert!(summary.contains("partial: 3/4"), "{summary}");
+        assert!(summary.contains("editor (pid 11)"), "{summary}");
+        // All-success summary; leaf root is a 1-process tree.
+        let report = end_process_tree_with(&rows, 13, 99, KillSignal::Term, &mut |pid, _| {
+            Ok(format!("ok {pid}"))
+        })
+        .unwrap();
+        assert_eq!(report.ended, vec![13]);
+        assert!(report.summary().contains("1 process with SIGTERM"));
+        // Refused plan never calls kill.
+        let mut called = false;
+        assert!(
+            end_process_tree_with(&rows, 20, 99, KillSignal::Term, &mut |_, _| {
+                called = true;
+                Ok(String::new())
+            })
+            .is_err()
+        );
+        assert!(!called);
     }
 
     #[test]
