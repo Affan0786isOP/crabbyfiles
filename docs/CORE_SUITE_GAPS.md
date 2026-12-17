@@ -979,8 +979,12 @@ nothing here claims real-Windows/Mac proof.
    sampler and the round-4 Windows network/disk I/O
    counter source (GetIfTable2 + IOCTL_DISK_PERFORMANCE;
    both landed, compile-checked windows-gnu, parsers
-   unit-tested with synthetic buffers), and a macOS I/O
-   counter source (still honestly unsupported).
+   unit-tested with synthetic buffers), and real-Mac proof
+   of the macOS I/O counter source (NET_RT_IFLIST2 network
+   + IOKit IOBlockStorageDriver disk statistics landed on
+   agent/macos-io-counters, compile-checked apple-darwin,
+   parsers unit-tested with synthetic buffers, never run
+   on a Mac; macOS process sampler still unsupported).
 6. Screenshot coverage: Notes 36 (incl. issue #11 display-
    scale set), Clock 27, Clipboard 33 (pinned/watch/revealed
    states, agent/clipboard-screenshots), Terminal 27, Task
