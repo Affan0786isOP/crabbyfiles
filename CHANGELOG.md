@@ -7,6 +7,18 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Agent verb wiring (chief, 2026-12-17)
+- **Agent bus**: owed Calculator/Clock/Paint facade verbs
+  wired into `crabby-agent` adapters (Calculator typed
+  convert/stats/graph/date/programmer reads; Clock world
+  clock, focus, stopwatch, full timer/alarm control; Paint
+  undo/redo/draw/fill/resize with facade `host_undo` undo
+  tokens), the Office facade registered for the first time
+  (11 verbs, sensitive reads, confirmation-gated writes),
+  and `files.redo` exposed: 339 to 386 registry actions.
+  Calculator/Clock/Paint/Clipboard descriptors are derived
+  from facade catalogs so they cannot drift silently again.
+
 ### Store whole-app run (chief, 2026-12-17)
 - **Store**: local catalog completed to all 19 core suite apps
   plus Shell/Widgets (no stale Planned labels), scrolling

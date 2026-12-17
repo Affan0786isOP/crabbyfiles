@@ -22,7 +22,7 @@ Legend: ● agent-exposed · ◐ partial · — none · n/a engine crate.
 | Crates with a semantic agent facade | **34** (27 with `src/agent.rs` incl. `core` + 7 lib-embedded: devmgr, diskmgr, eventviewer, firewall, recovery, security, services) |
 | …with explicit permissions + audit | 34 / 34 (deny-by-default or read-only default; audit incl. refusals) |
 | …on shared `crabby-agent-types` | **4** (`core`, calculator, notes, devmgr) — rest still local redefinitions, migration recipe in the security model |
-| Agent bus | ● `crabby-agent`: registry (339 actions; see overnight2-6 update below), deny-by-default grants, host-owned sessions + single-use confirmation tokens, plans, persistent hash-chained audit, undo ids |
+| Agent bus | ● `crabby-agent`: registry (386 actions; see overnight2-6 update below), deny-by-default grants, host-owned sessions + single-use confirmation tokens, plans, persistent hash-chained audit, undo ids |
 | MCP | ● stdio JSON-RPC (`crabby-agent-mcp`) + authenticated local IPC; no network listener |
 | Apps registered on the bus | **33 adapters** (files/core, calculator, clock, clipboard, paint, terminal, task-manager, text-editor, image-viewer, browser, mail, calendar, notes, media, pdf, archive, backup, store, shell, settings, devmgr, diskmgr, eventviewer, services, firewall, security, recovery, notifications, search, quicksettings, launcher, widgets, wm) — lock/login deliberately NOT registered (no unlock/login verb) |
 | Real agent undo verb | `core` undo+redo, devmgr `undo_last`, bus `bus.undo` for registered mutations |
@@ -36,7 +36,7 @@ Legend: ● agent-exposed · ◐ partial · — none · n/a engine crate.
 | --- | --- | --- | --- | --- |
 | `app` (CrabbyFiles GUI) | ◐ via `core`; GUI has no agent host wiring | — | ◐ GUI ops | 86 |
 | `core` (file engine) | ● typed `AgentRequest` ×11 + `plan()`; roots incl. `Deny` carve-outs, sensitive-name denial, Windows-unsafe name rejection, quota/expiry | ● | ● undo+redo | 244 |
-| `crabby-agent` (bus) | ● registry + MCP stdio + IPC, 339 actions, host-token gate on both transports | — | ● undo ids | bus/host/ttev/p1/shell suites |
+| `crabby-agent` (bus) | ● registry + MCP stdio + IPC, 386 actions, host-token gate on both transports | — | ● undo ids | bus/host/ttev/p1/shell suites |
 | `crabby-agent-types` | n/a shared vocabulary crate (zero deps) | ● | n/a | 5 |
 | `crabby-archive` | ● `src/agent.rs` | — | ◐ note | 15 |
 | `crabby-backup` | ● `src/agent.rs` | — | ◐ note | 15 |
@@ -226,3 +226,23 @@ Seven notes revision-history verbs joined the bus
 **339 actions**. Body-bearing reads are sensitive-
 classified and facade-gated/audited; pin and
 restore-as-new carry bus undo tokens.
+
+## Update: agent-verb wiring (2026-12-17)
+
+Owed facade verbs wired into the adapters: Calculator +6
+read verbs (`convert_typed`, `stats`, `graph_roots`,
+`graph_integrate`, `date_diff`, `programmer`), Clock +23
+(world clock/search/city detail, focus and stopwatch state
+and control, timer start/pause/reset/delete/extend/cycles,
+alarm update/snooze), Paint +6 (`undo`, `redo`, `draw_rect`,
+`draw_line`, `flood_fill`, `resize`; bus undo via facade
+`host_undo`), Office +11 (the whole `OfficeAction` facade,
+previously unregistered; sensitive reads, confirmation-gated
+writes), `files.redo` +1: **386 actions**. Calculator,
+Clock, Paint and Clipboard descriptors are now derived from
+their facade `actions()` catalogs with a panic-on-drift
+schema table, like the P1/TTEV adapters, and completeness
+tests pin every catalog verb to a registered descriptor.
+Clock timer/focus/stopwatch and Office models are adapter
+session state in the live host (alarms persist; hosts can
+assign persisted focus/stopwatch or real Office models).

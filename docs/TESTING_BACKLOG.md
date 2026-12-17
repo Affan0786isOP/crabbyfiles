@@ -156,7 +156,10 @@ app, the testing still owed before the app can be called done.
       over the new SuiteA11y semantics/focus/AT commands;
       presenter view on real hardware/second display;
       .crabworkbook reopen after real multi-tab import;
-      agent facade host integration (capability grant UX);
+      agent facade host integration (capability grant UX —
+      bus adapter landed 2026-12-17 over session models;
+      hosting inside the running Office GUI with real models
+      and a grant UX still owed);
       es/de/fr chrome review by native speakers
 - [ ] DOCX/XLSX/ODT/ODP round-trip against LibreOffice and
       Microsoft-produced files (open Crabby-written files in
@@ -165,6 +168,12 @@ app, the testing still owed before the app can be called done.
       wildcards) against LibreOffice results
 - [ ] Large-document performance and fidelity (styles, tables,
       images, tracked changes if claimed)
+- [ ] Agent-verb wiring (2026-12-17): Office bus adapter over
+      real GUI models + persistence; clock timer/focus/
+      stopwatch live-store persistence (adapter session state
+      today, alarms only persist); calculator/clock/paint
+      verbs driven against the running GUI state instead of
+      adapter-owned instances
 
 ### Store (chief)
 
