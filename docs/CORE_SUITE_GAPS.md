@@ -903,6 +903,32 @@ nothing here claims real-Windows/Mac proof.
   palette honoured. Not verified with a real screen reader.
   Light/Dark/Glass `apps/notes/notes-a11y-focus-*.png`.
 
+## Closed 2026-12-17 (Store a11y, issue #9)
+
+- Store: keyboard + AT-SPI accessibility wiring on the
+  Clock/Notes/Backup pattern (SuiteA11y): semantic hit
+  registry in Tab order (search text field, nav views with
+  pending-update count, visible app cards/rows with category/
+  version/availability/install-state facts, per-app action
+  buttons naming their app, detail Back/action/Uninstall
+  with summary/About/facts labels, Check for updates with
+  honest disabled-while-checking, update-channel button,
+  status bar), Tab/Shift+Tab traversal with visible ring,
+  roving-group arrows with selection following focus (Enter
+  opens the focused app), Alt+F/B/C/U mnemonics, Ctrl+F
+  search focus, modal update-channel dialog with rollback
+  consent checkboxes, focus-on-open and return-on-close,
+  Enter/Space plus AT Action/Focus/Selection/EditableText
+  (search) commands through the same activate path as
+  pointer clicks, tree published to the AT-SPI bridge on
+  Unix, suite palette honours high contrast / reduced
+  transparency. The legacy invisible detail-Uninstall click
+  target is removed. Not verified with a real screen reader;
+  only visible cards/rows are in the tree, detail text is
+  summary labels, search has no caret/selection interface.
+  Light/Dark/Glass `apps/store/store-a11y-focus-*.png`
+  (Store 18 to 21, gallery 1090 to 1093 on this branch).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
@@ -951,7 +977,7 @@ nothing here claims real-Windows/Mac proof.
    fixed Notes markdown spacing/card/button clipping at
    scale), Clock 27, Clipboard 24, Terminal 27, Task
    Manager 21, Paint 21, Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y; gallery 1090 PNGs, index
+   Clock a11y + Notes scales/a11y; gallery 1093 PNGs on the Store-a11y branch (1090 on main), index
    counts verified against disk, all PNGs referenced in
    the index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to media-aac-synth.
