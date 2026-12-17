@@ -7,6 +7,16 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Terminal screenshot states, issue #11, 2026-12-17)
+- **Terminal**: `CRABBY_TERMINAL_RENDER_STATE=find-no-matches|
+  shell-exited|truecolor` seeds headless screenshot states
+  through the real find/exited/SGR paths (unknown names
+  inert); Light/Dark/Glass shots in
+  `screenshots/apps/terminal/terminal-{find-no-matches,
+  shell-exited,truecolor}-*.png`, visually inspected.
+  Terminal 27 to 36 shots, gallery 1090 to 1099. Demo data
+  only; no behaviour change outside headless rendering.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
