@@ -16,8 +16,10 @@
 //! `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole set
 //! from beside it (a missing volume is reported by name), and
 //! split stored entries reassemble across volumes;
-//! compressed/encrypted RAR entries report an honest unsupported
-//! error (the RAR algorithm is unpublished). Extraction restores
+//! compressed RAR entries report an honest unsupported error
+//! (the RAR algorithm is unpublished), and encrypted entries
+//! need the Archive app's password prompt (RAR4 AES-128 stored
+//! and header decryption live there). Extraction restores
 //! stored modification times (files as written, explicit
 //! directories deepest-first after children; entries with no
 //! stored time untouched); stamps the platform/filesystem cannot
