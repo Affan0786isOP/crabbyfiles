@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Validate Crabby standalone-app manifests and generate per-app data.
+
+Stdlib only (tomllib). Schema: docs/APP_MANIFEST.md
+
+Usage (from repo root):
+    python3 tools/app-manifest/app_manifest.py check
+    python3 tools/app-manifest/app_manifest.py generate files
+    python3 tools/app-manifest/app_manifest.py summary
+
+`check` validates every apps/<slug>/app.toml and exits non-zero on any
+error; it also verifies that any committed generated JSON still matches
+what the generator would write (generated output is never hand-edited).
+`generate <slug>` writes apps/<slug>/generated/website-page.json and
+listing-metadata.json. `summary` prints a one-line-per-app table.
+
+Schema v1 is closed: unknown sections/keys, wrong types, paths escaping
+the repo, and free-form status/URL values are errors, not warnings.
+Manifest fields feed installer/listing/website generators later, so a
+value that is merely plausible must not validate.
+"""
+import json
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+APPS_DIR = ROOT / "apps"
+
+CATEGORIES = {
+    "file-manager", "web-browser", "email", "document-viewer", "archiver",
+    "terminal", "graphics", "notes", "media-player", "office-suite",
+    "calendar", "image-viewer", "text-editor", "system-monitor", "backup",
+    "app-store", "calculator", "clock", "clipboard",
+}
+PLATFORMS = {"windows", "linux", "macos"}
+# Status vocabularies: a manifest must not be able to claim a release,
+# registration, or page state the project has not actually reached.
+ASSOCIATION_STATUSES = {"proposed-owner-confirm", "registered"}
+PLATFORM_STATUSES = {
+    "not-yet-standalone-released",
+    "released-prerelease-unsigned",
+    "released-signed",
+}
+PAGE_STATUSES = {"planned", "live", "live-as-homepage"}
+LONG_DESCRIPTION_STATUSES = {"owner-fill-in", "hand-written"}
+
+SLUG_RE = re.compile(r"^[a-z]([a-z0-9-]*[a-z0-9])?$")
+NAME_RE = re.compile(r"^Crabby [A-Za-z][A-Za-z ]*$")
+ACCENT_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+EXTENSION_RE = re.compile(r"^[a-z0-9][a-z0-9+_-]*$")
+MIME_RE = re.compile(
+    r"^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$")
+
+# section -> required keys (the complete key set for schema v1)
+REQUIRED = {
+    "app": ["name", "slug", "tier", "pitch", "category", "accent", "icon_master"],
+    "binary": ["package_id", "crate_path", "crate_name", "binary_name"],
+    "associations": ["status", "extensions", "mime_types", "default_for"],
+    "platforms": ["targets", "status"],
+    "listing": ["short_description", "long_description_status", "keywords",
+                "license", "homepage", "page_url", "support_url"],
+    "website": ["path", "screenshots_dir", "page_status"],
+    "release": ["version_source", "current_version", "update_channel", "tag_prefix"],
+    "limits": ["honest_limits"],
+    "owner": ["todo"],
+}
+TOP_LEVEL_KEYS = {"schema_version"} | set(REQUIRED)
+
+
+def load_manifests():
+    """Return (manifests, errors). Parse failures are errors, not crashes."""
+    manifests, errors = {}, []
+    for path in sorted(APPS_DIR.glob("*/app.toml")):
+        try:
+            with open(path, "rb") as fh:
+                manifests[path.parent.name] = (path, tomllib.load(fh))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            errors.append(f"apps/{path.parent.name}/app.toml: cannot parse: {exc}")
+    return manifests, errors
+
+
+def crate_field(crate_path, field):
+    """Read name/version from a crate's [package] table (simple, no deps)."""
+    cargo = ROOT / crate_path / "Cargo.toml"
+    if not cargo.is_file():
+        return None
+    try:
+        with open(cargo, "rb") as fh:
+            return tomllib.load(fh).get("package", {}).get(field)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+
+
+def contained_path(value):
+    """Resolve a manifest path; return it only if repo-relative and inside ROOT."""
+    if not isinstance(value, str) or not value:
+        return None
+    candidate = Path(value)
+    if candidate.is_absolute():
+        return None
+    resolved = (ROOT / candidate).resolve()
+    if resolved != ROOT and ROOT not in resolved.parents:
+        return None
+    return resolved
+
+
+def validate(manifests):
+    errors, warnings = [], []
+    seen_slugs, seen_names, seen_crates, seen_defaults = {}, {}, {}, {}
+    for dirname, (path, m) in manifests.items():
+        tag = f"apps/{dirname}/app.toml"
+
+        def err(msg):
+            errors.append(f"{tag}: {msg}")
+
+        if type(m.get("schema_version")) is not int or m.get("schema_version") != 1:
+            err(f"schema_version must be 1, got {m.get('schema_version')!r}")
+        for key in sorted(set(m) - TOP_LEVEL_KEYS):
+            err(f"unknown top-level key/section {key!r} (schema v1 is closed)")
+        sections = {}
+        for section, keys in REQUIRED.items():
+            value = m.get(section)
+            if value is None:
+                err(f"missing [{section}]")
+                sections[section] = {}
+                continue
+            if not isinstance(value, dict):
+                err(f"[{section}] must be a table, got {type(value).__name__}")
+                sections[section] = {}
+                continue
+            sections[section] = value
+            for key in keys:
+                if key not in value:
+                    err(f"missing {section}.{key}")
+            for key in sorted(set(value) - set(keys)):
+                err(f"unknown key {section}.{key} (schema v1 is closed)")
+
+        def text(section, key):
+            value = sections[section].get(key)
+            if value is not None and not isinstance(value, str):
+                err(f"{section}.{key} must be a string, got {type(value).__name__}")
+                return ""
+            return value or ""
+
+        def text_list(section, key, allow_empty=True):
+            value = sections[section].get(key)
+            if value is None:
+                return []
+            if not isinstance(value, list) or not all(
+                    isinstance(v, str) for v in value):
+                err(f"{section}.{key} must be a list of strings")
+                return []
+            if not allow_empty and not value:
+                err(f"{section}.{key} must be non-empty")
+            if len(set(value)) != len(value):
+                err(f"{section}.{key} has duplicate entries")
+            return value
+
+        app = sections["app"]
+        slug = text("app", "slug")
+        if not SLUG_RE.match(slug):
+            err(f"slug {slug!r} must match {SLUG_RE.pattern}")
+        if slug != dirname:
+            err(f"slug {slug!r} != directory {dirname!r}")
+        if slug in seen_slugs:
+            err(f"duplicate slug {slug!r} (also {seen_slugs[slug]})")
+        seen_slugs[slug] = tag
+        tier = app.get("tier")
+        if type(tier) is not int or tier not in (1, 2, 3):
+            err(f"tier must be 1, 2 or 3, got {tier!r}")
+        name = text("app", "name")
+        if not NAME_RE.match(name):
+            err(f"name must follow 'Crabby X', got {name!r}")
+        if name in seen_names:
+            err(f"duplicate app name {name!r} (also {seen_names[name]})")
+        seen_names[name] = tag
+        pitch = text("app", "pitch")
+        if not (20 <= len(pitch) <= 160):
+            err(f"pitch length {len(pitch)} outside 20..160")
+        if text("app", "category") not in CATEGORIES:
+            err(f"unknown category {app.get('category')!r}")
+        accent = text("app", "accent")
+        if not ACCENT_RE.match(accent):
+            err(f"accent must be #RRGGBB, got {accent!r}")
+        icon = text("app", "icon_master")
+        icon_path = contained_path(icon)
+        if icon_path is None:
+            err(f"icon_master must be a repo-relative path inside the repo: {icon!r}")
+        elif icon_path.suffix != ".svg" or not icon_path.is_file():
+            err(f"icon_master must be an existing SVG master: {icon}")
+
+        binary = sections["binary"]
+        if text("binary", "package_id") != f"crabby-{slug}":
+            err(f"package_id must be crabby-{slug}, got {binary.get('package_id')!r}")
+        if text("binary", "binary_name") != text("binary", "package_id"):
+            err("binary_name must equal package_id")
+        crate_path = text("binary", "crate_path")
+        crate_dir = contained_path(crate_path)
+        if crate_dir is None or not crate_dir.is_dir():
+            err(f"crate_path must be an existing repo-relative directory: {crate_path!r}")
+        else:
+            if crate_path in seen_crates:
+                err(f"crate_path {crate_path!r} already claimed by {seen_crates[crate_path]}")
+            seen_crates[crate_path] = tag
+            actual_name = crate_field(crate_path, "name")
+            if actual_name != text("binary", "crate_name"):
+                err(f"crate_name {binary.get('crate_name')!r} "
+                    f"!= {crate_path}/Cargo.toml name {actual_name!r}")
+            actual_version = crate_field(crate_path, "version")
+            declared = text("release", "current_version")
+            if actual_version != declared:
+                err(f"release.current_version {declared!r} "
+                    f"!= crate version {actual_version!r}")
+
+        assoc_status = text("associations", "status")
+        if assoc_status not in ASSOCIATION_STATUSES:
+            err(f"associations.status must be one of {sorted(ASSOCIATION_STATUSES)}, "
+                f"got {assoc_status!r}")
+        extensions = text_list("associations", "extensions")
+        for ext in extensions:
+            if not EXTENSION_RE.match(ext):
+                err(f"extension {ext!r} must be lowercase, no dot, "
+                    f"matching {EXTENSION_RE.pattern}")
+        for mime in text_list("associations", "mime_types"):
+            if not MIME_RE.match(mime):
+                err(f"mime_type {mime!r} is not a well-formed type/subtype")
+        for ext in text_list("associations", "default_for"):
+            if ext not in extensions:
+                err(f"default_for {ext!r} is not in associations.extensions")
+            if ext in seen_defaults:
+                err(f"default_for {ext!r} already claimed by {seen_defaults[ext]}")
+            seen_defaults[ext] = tag
+
+        targets = text_list("platforms", "targets", allow_empty=False)
+        if not set(targets) <= PLATFORMS:
+            err(f"platforms.targets must be a subset of {sorted(PLATFORMS)}")
+        platform_status = text("platforms", "status")
+        if platform_status not in PLATFORM_STATUSES:
+            err(f"platforms.status must be one of {sorted(PLATFORM_STATUSES)}, "
+                f"got {platform_status!r}")
+
+        short = text("listing", "short_description")
+        if not (1 <= len(short) <= 160):
+            err(f"listing.short_description length {len(short)} outside 1..160")
+        long_status = text("listing", "long_description_status")
+        if long_status not in LONG_DESCRIPTION_STATUSES:
+            err(f"listing.long_description_status must be one of "
+                f"{sorted(LONG_DESCRIPTION_STATUSES)}, got {long_status!r}")
+        text_list("listing", "keywords", allow_empty=False)
+        if text("listing", "license") != "MIT":
+            err(f"listing.license must be MIT (repo license), "
+                f"got {sections['listing'].get('license')!r}")
+        if text("listing", "homepage") != "https://crabbyfiles.com":
+            err("listing.homepage must be https://crabbyfiles.com (suite hub)")
+        if text("listing", "page_url") != f"https://crabbyfiles.com/apps/{slug}":
+            err(f"listing.page_url must be https://crabbyfiles.com/apps/{slug}")
+        if text("listing", "support_url") != \
+                "https://github.com/crabbyfiles/crabbyfiles/issues":
+            err("listing.support_url must be the one repo issue tracker")
+
+        if text("website", "path") != f"/apps/{slug}":
+            err(f"website.path must be /apps/{slug}")
+        shots = text("website", "screenshots_dir")
+        shots_path = contained_path(shots)
+        if shots_path is None:
+            err(f"screenshots_dir must be a repo-relative path inside the repo: {shots!r}")
+        elif not shots_path.is_dir():
+            warnings.append(f"{tag}: screenshots_dir not found yet: {shots}")
+        page_status = text("website", "page_status")
+        if page_status not in PAGE_STATUSES:
+            err(f"website.page_status must be one of {sorted(PAGE_STATUSES)}, "
+                f"got {page_status!r}")
+
+        if text("release", "version_source") != "crate Cargo.toml":
+            err("release.version_source must be 'crate Cargo.toml'")
+        version = text("release", "current_version")
+        if not SEMVER_RE.match(version):
+            err(f"current_version must be semver X.Y.Z, got {version!r}")
+        if text("release", "tag_prefix") != f"{slug}-v":
+            err(f"tag_prefix must be {slug}-v")
+        if text("release", "update_channel") != f"{slug}-stable":
+            err(f"update_channel must be {slug}-stable")
+
+        limits = text_list("limits", "honest_limits", allow_empty=False)
+        if any(not entry.strip() for entry in limits):
+            err("limits.honest_limits entries must be non-empty "
+                "(every app states its limits)")
+        text_list("owner", "todo")
+    return errors, warnings
+
+
+def website_page_data(m):
+    app, binary = m["app"], m["binary"]
+    return {
+        "generated_from": f"apps/{app['slug']}/app.toml",
+        "name": app["name"],
+        "slug": app["slug"],
+        "tier": app["tier"],
+        "pitch": app["pitch"],
+        "category": app["category"],
+        "accent": app["accent"],
+        "icon_master": app["icon_master"],
+        "path": m["website"]["path"],
+        "page_status": m["website"]["page_status"],
+        "screenshots_dir": m["website"]["screenshots_dir"],
+        "platforms": m["platforms"]["targets"],
+        "platform_status": m["platforms"]["status"],
+        "version": m["release"]["current_version"],
+        "package_id": binary["package_id"],
+        "honest_limits": m["limits"]["honest_limits"],
+        "long_description_status": m["listing"]["long_description_status"],
+    }
+
+
+def listing_metadata(m):
+    app, binary = m["app"], m["binary"]
+    return {
+        "generated_from": f"apps/{app['slug']}/app.toml",
+        "name": app["name"],
+        "package_id": binary["package_id"],
+        "crate_name": binary["crate_name"],
+        "version": m["release"]["current_version"],
+        "tag_prefix": m["release"]["tag_prefix"],
+        "update_channel": m["release"]["update_channel"],
+        "short_description": m["listing"]["short_description"],
+        "long_description_status": m["listing"]["long_description_status"],
+        "keywords": m["listing"]["keywords"],
+        "category": app["category"],
+        "license": m["listing"]["license"],
+        "homepage": m["listing"]["homepage"],
+        "page_url": m["listing"]["page_url"],
+        "support_url": m["listing"]["support_url"],
+        "platforms": m["platforms"]["targets"],
+        "file_associations": {
+            "status": m["associations"]["status"],
+            "extensions": m["associations"]["extensions"],
+            "mime_types": m["associations"]["mime_types"],
+            "default_for": m["associations"]["default_for"],
+        },
+        "icon_master": app["icon_master"],
+        "honest_limits": m["limits"]["honest_limits"],
+        "owner_todo": m["owner"]["todo"],
+    }
+
+
+def generated_files(m):
+    return {
+        "website-page.json": json.dumps(website_page_data(m), indent=2) + "\n",
+        "listing-metadata.json": json.dumps(listing_metadata(m), indent=2) + "\n",
+    }
+
+
+def check_generated(manifests):
+    """Committed generated JSON must match the generator byte for byte."""
+    errors = []
+    for slug, (_, m) in manifests.items():
+        out = APPS_DIR / slug / "generated"
+        if not out.is_dir():
+            continue
+        for filename, expected in generated_files(m).items():
+            committed = out / filename
+            if not committed.is_file():
+                errors.append(f"apps/{slug}/generated/{filename}: missing "
+                              "(generated pair must be committed together)")
+            elif committed.read_text() != expected:
+                errors.append(f"apps/{slug}/generated/{filename}: drifted from "
+                              f"apps/{slug}/app.toml; regenerate, never hand-edit")
+    return errors
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "check"
+    manifests, errors = load_manifests()
+    if not manifests and not errors:
+        print("no manifests found under apps/*/app.toml", file=sys.stderr)
+        return 1
+    validation_errors, warnings = validate(manifests)
+    errors += validation_errors
+    for w in warnings:
+        print(f"WARN  {w}")
+    if cmd == "check":
+        if not errors:
+            errors += check_generated(manifests)
+        for e in errors:
+            print(f"ERROR {e}")
+        tiers = {t: sum(1 for _, m in manifests.values()
+                        if isinstance(m.get("app"), dict)
+                        and m["app"].get("tier") == t)
+                 for t in (1, 2, 3)}
+        print(f"checked {len(manifests)} manifests "
+              f"(tier1={tiers[1]} tier2={tiers[2]} tier3={tiers[3]}): "
+              f"{len(errors)} errors, {len(warnings)} warnings")
+        return 1 if errors else 0
+    if errors:
+        for e in errors:
+            print(f"ERROR {e}")
+        print("refusing to generate from invalid manifests", file=sys.stderr)
+        return 1
+    if cmd == "summary":
+        for slug, (_, m) in sorted(manifests.items(),
+                                   key=lambda kv: (kv[1][1]["app"]["tier"], kv[0])):
+            app = m["app"]
+            print(f"tier{app['tier']}  {slug:<12} {app['name']:<18} "
+                  f"{m['binary']['package_id']:<18} crate={m['binary']['crate_path']}")
+        return 0
+    if cmd == "generate":
+        if len(argv) < 3 or argv[2] not in manifests:
+            print(f"usage: generate <slug>  (known: {', '.join(sorted(manifests))})",
+                  file=sys.stderr)
+            return 2
+        slug = argv[2]
+        out = APPS_DIR / slug / "generated"
+        out.mkdir(exist_ok=True)
+        for filename, content in generated_files(manifests[slug][1]).items():
+            (out / filename).write_text(content)
+            print(f"wrote apps/{slug}/generated/{filename}")
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

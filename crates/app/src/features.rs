@@ -1002,7 +1002,10 @@ impl App {
             t.text_muted,
         );
         // Item count + Active pill on the header's trailing edge.
-        let count = format!("{} items", state.visible.len());
+        let count = i18n::tf(
+            "common.items",
+            &[("count", &i18n::fmt_int(state.visible.len() as i64))],
+        );
         let cw = text.width(&count, 11.5);
         text.draw(
             p,
@@ -1015,11 +1018,11 @@ impl App {
         if active {
             let pill = Rect::new(rect.right() - 74.0, rect.top() - HEADER_H + 8.0, 62.0, 22.0);
             p.rounded_rect(pill, 11.0, t.accent);
-            let label = "Active";
-            let lw = text.width(label, 11.5);
+            let label = i18n::t("pane.active");
+            let lw = text.width(&label, 11.5);
             text.draw(
                 p,
-                label,
+                &label,
                 pill.center().x - lw / 2.0,
                 pill.center().y + 4.0,
                 11.5,
@@ -1029,6 +1032,9 @@ impl App {
                 Rect::new(rect.left(), rect.top() - 3.0, rect.width(), 3.0),
                 t.accent,
             );
+        }
+        if let Some(empty) = self.content_state(state, active) {
+            self.draw_content_state(p, text, rect, &empty);
         }
         p.push_clip(rect);
         let first = (state.scroll / self.row_h()).floor().max(0.0) as usize;
@@ -3773,6 +3779,9 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
+        if self.crumb_overflow_key(key) {
+            return Some(false);
+        }
         if self.archive_prompt_key(key) {
             return Some(false);
         }

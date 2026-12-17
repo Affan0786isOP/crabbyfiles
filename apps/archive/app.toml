@@ -1,0 +1,55 @@
+# Crabby Archive — standalone app manifest. Schema: docs/APP_MANIFEST.md
+# Generated identity/packaging/listing/website data derives from this file;
+# do not hand-edit generated output. Validate: python3 tools/app-manifest/app_manifest.py check
+schema_version = 1
+
+[app]
+name = "Crabby Archive"
+slug = "archive"
+tier = 1  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
+pitch = "Open and create ZIP, TAR, 7z and more from one small pure-Rust archive manager."
+category = "archiver"
+accent = "#B7791F"  # proposal, pending owner/brand confirmation
+icon_master = "assets/icons/suite/crabby-archive.svg"
+
+[binary]
+package_id = "crabby-archive"
+crate_path = "crates/crabby-archive"
+crate_name = "crabby-archive"
+binary_name = "crabby-archive"
+
+[associations]
+status = "proposed-owner-confirm"  # not yet registered with any OS
+extensions = ["zip", "tar", "gz", "xz", "bz2", "zst", "7z", "rar"]
+mime_types = ["application/zip", "application/x-tar", "application/x-7z-compressed"]
+default_for = []  # owner decision per platform; empty = claim nothing
+
+[platforms]
+targets = ["windows", "linux", "macos"]
+status = "not-yet-standalone-released"
+
+[listing]
+short_description = "Open and create ZIP, TAR, 7z and more from one small pure-Rust archive manager."
+long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+keywords = ["archiver", "zip", "7z", "unzip"]
+license = "MIT"
+homepage = "https://crabbyfiles.com"
+page_url = "https://crabbyfiles.com/apps/archive"
+support_url = "https://github.com/crabbyfiles/crabbyfiles/issues"
+
+[website]
+path = "/apps/archive"
+screenshots_dir = "screenshots/apps/archive"
+page_status = "planned"
+
+[release]
+version_source = "crate Cargo.toml"
+current_version = "0.2.0"
+update_channel = "archive-stable"
+tag_prefix = "archive-v"
+
+[limits]
+honest_limits = ["Format support rides on crabby-core; exotic/encrypted variants may lag dedicated tools.", "Not yet released as a standalone download."]
+
+[owner]
+todo = ["Confirm accent color (proposal).", "Confirm RAR write claims before listing copy uses them (extraction vs creation)."]

@@ -74,12 +74,35 @@ pub(crate) struct CrumbOverflow {
     pub items: Vec<PathBuf>,
     /// Ellipsis rect the dropdown hangs from.
     pub anchor: Rect,
+    /// Keyboard-selected row (Up/Down/Home/End, Enter opens).
+    pub selected: usize,
 }
 
+/// Rows shown at once in the overflow dropdown; deeper paths
+/// scroll the window instead of growing off-screen.
+pub(crate) const CRUMB_MAX_ROWS: usize = 8;
+
 impl CrumbOverflow {
+    pub(crate) fn new(items: Vec<PathBuf>, anchor: Rect) -> Self {
+        CrumbOverflow {
+            items,
+            anchor,
+            selected: 0,
+        }
+    }
+    /// First visible row: keeps the selection in view.
+    pub(crate) fn window_start(&self) -> usize {
+        if self.items.len() <= CRUMB_MAX_ROWS {
+            return 0;
+        }
+        self.selected
+            .saturating_sub(CRUMB_MAX_ROWS - 1)
+            .min(self.items.len() - CRUMB_MAX_ROWS)
+    }
     pub(crate) fn rect(&self, w: f32) -> Rect {
         let bw = 420.0f32.min(w - 24.0);
-        let bh = 44.0 + self.items.len() as f32 * 40.0 + 10.0;
+        let rows = self.items.len().min(CRUMB_MAX_ROWS);
+        let bh = 44.0 + rows as f32 * 40.0 + 10.0;
         let x = self.anchor.left().min((w - bw - 12.0).max(12.0)).max(12.0);
         Rect::new(x, self.anchor.bottom() + 8.0, bw, bh)
     }
@@ -88,8 +111,15 @@ impl CrumbOverflow {
         if !r.contains(p) || p.y < r.top() + 44.0 {
             return None;
         }
-        let idx = ((p.y - r.top() - 44.0) / 40.0).floor() as usize;
+        let idx = self.window_start() + ((p.y - r.top() - 44.0) / 40.0).floor() as usize;
         (idx < self.items.len()).then_some(idx)
+    }
+    pub(crate) fn move_selection(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let next = (self.selected as isize + delta).clamp(0, self.items.len() as isize - 1);
+        self.selected = next as usize;
     }
 }
 
@@ -106,7 +136,7 @@ pub enum FilterAction {
 #[derive(Debug, Clone)]
 pub struct FilterChip {
     pub rect: Rect,
-    pub label: &'static str,
+    pub label: String,
     pub action: FilterAction,
     pub active: bool,
 }
@@ -118,24 +148,34 @@ pub struct FilterChip {
 pub fn filter_bar_layout(
     r: Rect,
     filters: &SearchFilters,
-) -> (Vec<FilterChip>, Vec<(&'static str, f32, f32)>) {
+) -> (Vec<FilterChip>, Vec<(String, f32, f32)>) {
+    // Labels are localized; chip/group widths grow with the
+    // translated text (estimated from character count, since
+    // layout must agree between draw and hit-test without a
+    // text measurer) so longer languages never overlap.
+    fn est_w(label: &str, min: f32) -> f32 {
+        (label.chars().count() as f32 * 6.4 + 20.0).max(min)
+    }
     let mut chips = Vec::new();
     let mut labels = Vec::new();
     let row = |chips: &mut Vec<FilterChip>,
-               labels: &mut Vec<(&'static str, f32, f32)>,
+               labels: &mut Vec<(String, f32, f32)>,
                y: f32,
-               groups: &[(
-        &'static str,
-        f32,
-        &[(&'static str, f32, FilterAction, bool)],
-    )]| {
+               groups: &[(&str, &[(&str, f32, FilterAction, bool)])]| {
         let mut x = r.left() + 20.0;
-        for (group, group_w, items) in groups {
-            labels.push((*group, x, y + 20.0));
-            x += group_w;
-            for (label, w, action, active) in *items {
+        for (group_key, items) in groups {
+            let group = crate::i18n::t(group_key);
+            labels.push((group.clone(), x, y + 20.0));
+            x += (group.chars().count() as f32 * 6.4 + 12.0).max(38.0);
+            for (label_key, min_w, action, active) in *items {
+                let label = if label_key.starts_with("filter.") {
+                    crate::i18n::t(label_key)
+                } else {
+                    label_key.to_string()
+                };
+                let w = est_w(&label, *min_w);
                 chips.push(FilterChip {
-                    rect: Rect::new(x, y, *w, 30.0),
+                    rect: Rect::new(x, y, w, 30.0),
                     label,
                     action: *action,
                     active: *active,
@@ -152,23 +192,22 @@ pub fn filter_bar_layout(
         r.top() + 104.0,
         &[
             (
-                "Kind",
-                40.0,
+                "filter.kind",
                 &[
                     (
-                        "All",
+                        "filter.all",
                         48.0,
                         FilterAction::Kind(KindFilter::Any),
                         f.kind == KindFilter::Any,
                     ),
                     (
-                        "Files",
+                        "filter.files",
                         58.0,
                         FilterAction::Kind(KindFilter::Files),
                         f.kind == KindFilter::Files,
                     ),
                     (
-                        "Folders",
+                        "filter.folders",
                         72.0,
                         FilterAction::Kind(KindFilter::Folders),
                         f.kind == KindFilter::Folders,
@@ -176,41 +215,40 @@ pub fn filter_bar_layout(
                 ],
             ),
             (
-                "Type",
-                40.0,
+                "filter.type",
                 &[
                     (
-                        "Any",
+                        "filter.any",
                         48.0,
                         FilterAction::Type(TypeFilter::Any),
                         f.file_type == TypeFilter::Any,
                     ),
                     (
-                        "Documents",
+                        "filter.documents",
                         92.0,
                         FilterAction::Type(TypeFilter::Documents),
                         f.file_type == TypeFilter::Documents,
                     ),
                     (
-                        "Images",
+                        "filter.images",
                         68.0,
                         FilterAction::Type(TypeFilter::Images),
                         f.file_type == TypeFilter::Images,
                     ),
                     (
-                        "Media",
+                        "filter.media",
                         60.0,
                         FilterAction::Type(TypeFilter::Media),
                         f.file_type == TypeFilter::Media,
                     ),
                     (
-                        "Code",
+                        "filter.code",
                         54.0,
                         FilterAction::Type(TypeFilter::Code),
                         f.file_type == TypeFilter::Code,
                     ),
                     (
-                        "Archives",
+                        "filter.archives",
                         80.0,
                         FilterAction::Type(TypeFilter::Archives),
                         f.file_type == TypeFilter::Archives,
@@ -225,11 +263,10 @@ pub fn filter_bar_layout(
         r.top() + 140.0,
         &[
             (
-                "Size",
-                40.0,
+                "filter.size",
                 &[
                     (
-                        "Any",
+                        "filter.any",
                         48.0,
                         FilterAction::Size(SizeBucket::Any),
                         f.size == SizeBucket::Any,
@@ -241,50 +278,49 @@ pub fn filter_bar_layout(
                         f.size == SizeBucket::Small,
                     ),
                     (
-                        "1–100 MB",
-                        84.0,
+                        "1\u{2013}100 MB",
+                        76.0,
                         FilterAction::Size(SizeBucket::Medium),
                         f.size == SizeBucket::Medium,
                     ),
                     (
                         "> 100 MB",
-                        80.0,
+                        72.0,
                         FilterAction::Size(SizeBucket::Large),
                         f.size == SizeBucket::Large,
                     ),
                 ],
             ),
             (
-                "Modified",
-                66.0,
+                "filter.modified",
                 &[
                     (
-                        "Any",
+                        "filter.any",
                         48.0,
                         FilterAction::Modified(ModifiedBucket::Any),
                         f.modified == ModifiedBucket::Any,
                     ),
                     (
-                        "Today",
-                        62.0,
+                        "filter.today",
+                        56.0,
                         FilterAction::Modified(ModifiedBucket::Today),
                         f.modified == ModifiedBucket::Today,
                     ),
                     (
-                        "7 days",
-                        66.0,
+                        "filter.week",
+                        60.0,
                         FilterAction::Modified(ModifiedBucket::Week),
                         f.modified == ModifiedBucket::Week,
                     ),
                     (
-                        "30 days",
-                        72.0,
+                        "filter.month",
+                        66.0,
                         FilterAction::Modified(ModifiedBucket::Month),
                         f.modified == ModifiedBucket::Month,
                     ),
                     (
-                        "Year",
-                        54.0,
+                        "filter.year",
+                        50.0,
                         FilterAction::Modified(ModifiedBucket::Year),
                         f.modified == ModifiedBucket::Year,
                     ),
@@ -293,9 +329,11 @@ pub fn filter_bar_layout(
         ],
     );
     if filters.is_active() {
+        let label = crate::i18n::t("filter.clear_all");
+        let w = est_w(&label, 76.0);
         chips.push(FilterChip {
-            rect: Rect::new(r.right() - 96.0, r.top() + 140.0, 76.0, 30.0),
-            label: "Clear all",
+            rect: Rect::new(r.right() - 20.0 - w, r.top() + 140.0, w, 30.0),
+            label,
             action: FilterAction::Clear,
             active: false,
         });
@@ -347,6 +385,49 @@ pub fn dual_split_from_x(x: f32, left: f32, right: f32) -> f32 {
     ((x - left) / (right - left)).clamp(0.25, 0.75)
 }
 
+/// Blank-content explanation (see `App::content_state`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ContentState {
+    Loading,
+    Error(String),
+    Empty,
+    NoMatch(String),
+    HiddenOnly(usize),
+    TagOnly,
+}
+
+impl ContentState {
+    pub(crate) fn title_hint(&self) -> (String, String) {
+        match self {
+            ContentState::Loading => (crate::i18n::t("empty.loading"), String::new()),
+            ContentState::Error(error) => (crate::i18n::t("empty.error_title"), error.clone()),
+            ContentState::Empty => (
+                crate::i18n::t("common.empty_folder"),
+                crate::i18n::t("empty.hint"),
+            ),
+            ContentState::NoMatch(query) if query.is_empty() => (
+                crate::i18n::t("search.no_matches"),
+                crate::i18n::t("empty.no_match_hint"),
+            ),
+            ContentState::NoMatch(query) => (
+                crate::i18n::tf("empty.no_match_title", &[("query", query)]),
+                crate::i18n::t("empty.no_match_hint"),
+            ),
+            ContentState::HiddenOnly(count) => (
+                crate::i18n::t("empty.hidden_title"),
+                crate::i18n::tf(
+                    "empty.hidden_hint",
+                    &[("count", &crate::i18n::fmt_int(*count as i64))],
+                ),
+            ),
+            ContentState::TagOnly => (
+                crate::i18n::t("empty.tag_title"),
+                crate::i18n::t("empty.tag_hint"),
+            ),
+        }
+    }
+}
+
 impl App {
     /// Draw one padded filter chip (shared by search bar and the
     /// batch-rename case selector).
@@ -383,17 +464,17 @@ impl App {
         let Some(global) = &self.global else { return };
         let filters = SearchFilters::from_query(global.field.text());
         let (chips, labels) = filter_bar_layout(r, &filters);
-        for (label, x, baseline) in labels {
-            text.draw(p, label, x, baseline, 11.5, self.theme.text_muted);
+        for (label, x, baseline) in &labels {
+            text.draw(p, label, *x, *baseline, 11.5, self.theme.text_muted);
         }
-        for chip in chips {
+        for chip in &chips {
             self.draw_chip(
                 p,
                 text,
                 chip.rect,
-                chip.label,
+                &chip.label,
                 chip.active,
-                format!("filter:{}", chip.label),
+                format!("filter:{:?}", chip.action),
             );
         }
     }
@@ -444,17 +525,17 @@ impl App {
         );
         text.draw(
             p,
-            "Parent folders",
+            &crate::i18n::t("crumb.parent_folders"),
             r.left() + 42.0,
             r.top() + 27.0,
             13.5,
             t.text,
         );
-        let hint = "Click to jump";
-        let hw = text.width(hint, 11.5);
+        let hint = crate::i18n::t("crumb.hint");
+        let hw = text.width(&hint, 11.5);
         text.draw(
             p,
-            hint,
+            &hint,
             r.right() - 16.0 - hw,
             r.top() + 27.0,
             11.5,
@@ -464,20 +545,33 @@ impl App {
             Rect::new(r.left() + 14.0, r.top() + 42.0, r.width() - 28.0, 1.0),
             t.border,
         );
-        for (i, path) in overflow.items.iter().enumerate() {
+        let start = overflow.window_start();
+        for (vi, (i, path)) in overflow
+            .items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(CRUMB_MAX_ROWS)
+            .enumerate()
+        {
             let row = Rect::new(
                 r.left() + 8.0,
-                r.top() + 46.0 + i as f32 * 40.0,
+                r.top() + 46.0 + vi as f32 * 40.0,
                 r.width() - 16.0,
                 38.0,
             );
-            self.draw_hover(
-                p,
-                row,
-                9.0,
-                format!("crumb-overflow:{i}"),
-                row.contains(self.hover),
-            );
+            if i == overflow.selected {
+                p.rounded_rect(row, 9.0, t.surface_selected);
+                p.border(row, 9.0, 1.0, t.accent);
+            } else {
+                self.draw_hover(
+                    p,
+                    row,
+                    9.0,
+                    format!("crumb-overflow:{i}"),
+                    row.contains(self.hover),
+                );
+            }
             crate::icons::entry(
                 p,
                 Rect::new(row.left() + 10.0, row.top() + 6.0, 26.0, 26.0),
@@ -528,11 +622,166 @@ impl App {
         true
     }
 
+    /// Keyboard for the breadcrumb-overflow dropdown. Returns
+    /// true when the key was consumed (dropdown open).
+    pub(crate) fn crumb_overflow_key(&mut self, key: Key) -> bool {
+        if self.crumb_overflow.is_none() {
+            return false;
+        }
+        match key {
+            Key::Escape => {
+                self.crumb_overflow = None;
+            }
+            Key::Up => {
+                if let Some(o) = &mut self.crumb_overflow {
+                    o.move_selection(-1);
+                }
+            }
+            Key::Down | Key::Tab => {
+                if let Some(o) = &mut self.crumb_overflow {
+                    o.move_selection(1);
+                }
+            }
+            Key::Home => {
+                if let Some(o) = &mut self.crumb_overflow {
+                    o.selected = 0;
+                }
+            }
+            Key::End => {
+                if let Some(o) = &mut self.crumb_overflow {
+                    o.selected = o.items.len().saturating_sub(1);
+                }
+            }
+            Key::Enter | Key::Space => {
+                let target = self
+                    .crumb_overflow
+                    .as_ref()
+                    .and_then(|o| o.items.get(o.selected).cloned());
+                self.crumb_overflow = None;
+                if let Some(path) = target {
+                    self.navigate(path);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Why the content area is blank, when it is. `None` means
+    /// rows are showing. Distinguishes loading, a load error, a
+    /// truly empty folder, a search/tag filter with no matches,
+    /// and a folder whose items are all hidden, so the pane
+    /// never reads as a broken blank.
+    pub(crate) fn content_state(&self, state: &TabState, active: bool) -> Option<ContentState> {
+        if !state.visible.is_empty() {
+            return None;
+        }
+        if let Some(error) = &state.load_error {
+            return Some(ContentState::Error(error.clone()));
+        }
+        if active && !self.load_done && state.entries.is_empty() {
+            return Some(ContentState::Loading);
+        }
+        if state.entries.is_empty() {
+            return Some(ContentState::Empty);
+        }
+        if active {
+            let query = self.search.text().trim().to_string();
+            if !query.is_empty() {
+                return Some(ContentState::NoMatch(query));
+            }
+            if self.tag_filter.is_some() {
+                return Some(ContentState::TagOnly);
+            }
+        }
+        if !self.show_hidden && state.entries.iter().all(|e| e.is_hidden) {
+            return Some(ContentState::HiddenOnly(state.entries.len()));
+        }
+        Some(ContentState::NoMatch(String::new()))
+    }
+
+    /// Centered empty/error/loading card for a blank content
+    /// rect: icon, title, hint. Shared by list, grid, dual
+    /// panes, and gallery so every view explains itself.
+    pub(crate) fn draw_content_state(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        rect: Rect,
+        state: &ContentState,
+    ) {
+        let t = &self.theme;
+        let (title, hint) = state.title_hint();
+        let card_w = 460.0f32.min(rect.width() - 48.0).max(240.0);
+        let card = Rect::new(
+            rect.center().x - card_w / 2.0,
+            rect.center().y - 92.0,
+            card_w,
+            184.0,
+        );
+        p.rounded_rect(card, 16.0, t.dialog_surface());
+        p.border(card, 16.0, 1.0, t.border);
+        crate::icons::entry(
+            p,
+            Rect::new(card.center().x - 28.0, card.top() + 22.0, 56.0, 56.0),
+            crabby_core::Kind::Folder,
+            true,
+            t,
+        );
+        let title_fit = text.fit(&title, 16.0, card.width() - 48.0);
+        let tw = text.width(&title_fit, 16.0);
+        text.draw(
+            p,
+            &title_fit,
+            card.center().x - tw / 2.0,
+            card.top() + 108.0,
+            16.0,
+            t.text,
+        );
+        // Hint wraps by words into at most three centered lines.
+        let mut lines: Vec<String> = Vec::new();
+        let mut line = String::new();
+        for word in hint.split_whitespace() {
+            let cand = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if text.width(&cand, 12.5) > card.width() - 56.0 && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line = word.to_string();
+            } else {
+                line = cand;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        // Overflow beyond three lines folds into the last line,
+        // which the fit below truncates with an ellipsis.
+        if lines.len() > 3 {
+            let rest = lines.split_off(2).join(" ");
+            lines.push(rest);
+        }
+        for (i, l) in lines.iter().enumerate() {
+            let fitted = text.fit(l, 12.5, card.width() - 48.0);
+            let lw = text.width(&fitted, 12.5);
+            text.draw(
+                p,
+                &fitted,
+                card.center().x - lw / 2.0,
+                card.top() + 134.0 + i as f32 * 19.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+    }
+
     /// Reopen the most recently closed tab (Ctrl+Shift+T),
     /// restoring its folder, history, pin, and title.
     pub(crate) fn reopen_closed_tab(&mut self) {
         let Some(mut closed) = self.closed_tabs.pop() else {
-            self.tab().status = "No closed tabs to reopen".into();
+            self.tab().status = crate::i18n::t("tab.no_closed");
             return;
         };
         closed.normalize();
@@ -550,7 +799,10 @@ impl App {
         self.reload();
         self.sync_address();
         self.focus = Focus::None;
-        self.tab().status = format!("Reopened {}", closed.path.display());
+        self.tab().status = crate::i18n::tf(
+            "tab.reopened",
+            &[("path", &closed.path.display().to_string())],
+        );
     }
 }
 
@@ -764,6 +1016,16 @@ mod tests {
             assert!(chip.rect.right() <= r.right() - 16.0, "{chip:?}");
             assert!(chip.rect.height() >= 28.0);
         }
+        // No two chips overlap (Clear-all included).
+        for (i, a) in chips.iter().enumerate() {
+            for b in &chips[i + 1..] {
+                let overlap = a.rect.left() < b.rect.right()
+                    && b.rect.left() < a.rect.right()
+                    && a.rect.top() < b.rect.bottom()
+                    && b.rect.top() < a.rect.bottom();
+                assert!(!overlap, "{a:?} vs {b:?}");
+            }
+        }
         assert!(chips.iter().any(|c| c.action == FilterAction::Clear));
         // Clicking the active facet toggles it off; Clear resets.
         apply_filter_action(&mut filters, FilterAction::Kind(KindFilter::Files));
@@ -797,6 +1059,43 @@ mod tests {
         assert_eq!(dual_split_from_x(0.0, 0.0, 1000.0), 0.25);
         assert_eq!(dual_split_from_x(1000.0, 0.0, 1000.0), 0.75);
         assert_eq!(dual_split_from_x(10.0, 100.0, 100.0), 0.5);
+    }
+    #[test]
+    fn crumb_overflow_window_and_keyboard_selection() {
+        let items: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("/p{i}"))).collect();
+        let mut o = CrumbOverflow::new(items, Rect::new(100.0, 50.0, 40.0, 30.0));
+        assert_eq!(o.window_start(), 0);
+        o.move_selection(19);
+        assert_eq!(o.selected, 19);
+        assert_eq!(o.window_start(), 20 - CRUMB_MAX_ROWS);
+        o.move_selection(5);
+        assert_eq!(o.selected, 19, "clamped at end");
+        o.move_selection(-100);
+        assert_eq!(o.selected, 0);
+        // Rect height is capped at CRUMB_MAX_ROWS rows.
+        assert!(o.rect(1280.0).height() <= 44.0 + CRUMB_MAX_ROWS as f32 * 40.0 + 10.0);
+        assert_eq!(
+            o.row_at(Point::new(150.0, o.rect(1280.0).top() + 50.0), 1280.0),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn content_state_titles_are_localized_keys() {
+        for state in [
+            ContentState::Loading,
+            ContentState::Empty,
+            ContentState::NoMatch("report".into()),
+            ContentState::HiddenOnly(3),
+            ContentState::TagOnly,
+            ContentState::Error("denied".into()),
+        ] {
+            let (title, _) = state.title_hint();
+            assert!(
+                !title.is_empty() && !title.contains('.'),
+                "{state:?} -> {title}"
+            );
+        }
     }
 }
 
@@ -931,7 +1230,7 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 .into_iter()
                 .find(|(_, _, label)| label == "…")
             {
-                app.crumb_overflow = Some(CrumbOverflow { items, anchor });
+                app.crumb_overflow = Some(CrumbOverflow::new(items, anchor));
             }
         }
         "dual-pane" => {
@@ -1154,6 +1453,33 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 app.archive_prompt_text("wrong-password");
                 app.submit_archive_prompt();
             }
+        }
+        "empty-folder" => {
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-empty-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.tab().status.clear();
+        }
+        "search-no-match" => {
+            app.search.set_text("zzzz-no-such-item");
+            app.refilter();
+            app.tab().status.clear();
+        }
+        "folder-error" => {
+            app.tab().entries.clear();
+            app.tab().visible.clear();
+            app.tab().load_error = Some(crate::i18n::tf(
+                "common.cannot_open",
+                &[
+                    ("name", &root.join("Locked").display().to_string()),
+                    ("error", "Permission denied (os error 13)"),
+                ],
+            ));
+            app.load_done = true;
+            app.tab().status = app.tab().load_error.clone().unwrap_or_default();
         }
         "network-ftp" => {
             // Live FTP listing over a loopback mock server: the

@@ -31,7 +31,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::entry::{format_date_utc, now_unix, SortKey};
@@ -225,15 +225,174 @@ pub fn parse_sections(text: &str) -> Vec<Section> {
     sections
 }
 
+static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomic replace: unique sibling temp file (two Explorer
+/// windows saving at once must not share one temp name), bytes
+/// flushed to disk before the rename, temp removed on failure,
+/// and the parent directory synced on Unix so the rename itself
+/// survives a crash. A crash can leave the old file or the new
+/// file, never a truncated one.
 fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp = path.with_extension("tmp-crabby");
-    fs::write(&tmp, contents)?;
-    fs::rename(&tmp, path)
+    // Exclusive create with retry: a pre-planted file/symlink
+    // at a guessed temp name must never be written through,
+    // and owner-only on Unix (sidecars can hold paths/tokens).
+    let mut tmp = PathBuf::new();
+    let mut created = None;
+    for _ in 0..16 {
+        let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        tmp = path.with_extension(format!("tmp-crabby-{}-{seq}-{nanos}", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => {
+                created = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut file = match created {
+        Some(file) => file,
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create a unique temp file",
+            ))
+        }
+    };
+    let result = (|| -> io::Result<()> {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Largest sidecar/session file read back. Beyond this the file
+/// is treated as corrupt (a hand-edited or runaway file must not
+/// be loaded whole into memory at startup).
+pub const MAX_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Preserve an unreadable/oversized sidecar beside the original
+/// before defaults are used and a later save overwrites it.
+/// Copies (never moves) to `<name>.corrupt-backup`, or a unique
+/// sibling when that already exists. Best-effort.
+pub fn preserve_unreadable(path: &Path) {
+    if fs::symlink_metadata(path).is_err() {
+        return;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sidecar".into());
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let first = parent.join(format!("{name}.corrupt-backup"));
+    let dest = if fs::symlink_metadata(&first).is_err() {
+        first
+    } else {
+        let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        parent.join(format!(
+            "{name}.corrupt-backup-{}-{seq}",
+            std::process::id()
+        ))
+    };
+    // Bounded, exclusive copy: preserving must not duplicate a
+    // runaway multi-GB file, nor write through a planted link.
+    let Ok(mut input) = fs::File::open(path) else {
+        return;
+    };
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut output) = opts.open(&dest) {
+        use std::io::Read;
+        let _ = io::copy(
+            &mut std::io::Read::by_ref(&mut input).take(MAX_SIDECAR_BYTES * 4),
+            &mut output,
+        );
+    }
+}
+
+/// Read a sidecar with the size cap; on any non-NotFound failure
+/// the original is preserved first (see [`preserve_unreadable`]).
+fn read_sidecar(path: &Path) -> io::Result<String> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.len() > MAX_SIDECAR_BYTES => {
+            preserve_unreadable(path);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "sidecar {} is {} bytes (cap {MAX_SIDECAR_BYTES}); preserved as .corrupt-backup",
+                    path.display(),
+                    meta.len()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+        Err(e) => {
+            preserve_unreadable(path);
+            return Err(e);
+        }
+    }
+    // Bounded read: the length check above is not a guarantee
+    // against a file growing (or a special file reporting 0).
+    let read = (|| -> io::Result<String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(MAX_SIDECAR_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sidecar {} exceeds cap {MAX_SIDECAR_BYTES}", path.display()),
+            ));
+        }
+        String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    })();
+    match read {
+        Ok(text) => Ok(text),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                preserve_unreadable(path);
+            }
+            Err(e)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -647,7 +806,7 @@ impl LibraryStore {
 
     /// Load from `path`; a missing file yields an empty store.
     pub fn load(path: &Path) -> io::Result<LibraryStore> {
-        match fs::read_to_string(path) {
+        match read_sidecar(path) {
             Ok(text) => Ok(LibraryStore::parse(&text)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(LibraryStore::new()),
             Err(e) => Err(e),
@@ -809,6 +968,30 @@ impl Default for Session {
 impl Session {
     /// Clamp active indices into range (after restore or tab close).
     pub fn normalize(&mut self) {
+        // Caps for hand-edited/corrupt sessions: restoring
+        // thousands of tabs or a 100000px window is a hang, not a
+        // session. Keep the active tab when trimming.
+        const MAX_TABS: usize = 64;
+        if self.tabs.len() > MAX_TABS {
+            let active = self.active_tab.min(self.tabs.len() - 1);
+            let keep_from = active
+                .saturating_sub(MAX_TABS / 2)
+                .min(self.tabs.len() - MAX_TABS);
+            self.tabs.drain(..keep_from);
+            self.tabs.truncate(MAX_TABS);
+            self.active_tab = active - keep_from;
+        }
+        self.panes.truncate(2);
+        self.closed_tabs.truncate(64);
+        if let Some((w, h)) = self.window_size {
+            self.window_size = Some((w.clamp(320, 16384), h.clamp(240, 16384)));
+        }
+        self.theme = self.theme.chars().take(32).collect();
+        for tab in self.tabs.iter_mut().chain(self.closed_tabs.iter_mut()) {
+            if let Some(title) = &mut tab.title {
+                *title = title.chars().take(200).collect();
+            }
+        }
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
         self.active_pane = self.active_pane.min(self.panes.len().saturating_sub(1));
         for tab in self.tabs.iter_mut().chain(self.closed_tabs.iter_mut()) {
@@ -960,7 +1143,7 @@ impl Session {
     }
 
     pub fn load(path: &Path) -> io::Result<Session> {
-        match fs::read_to_string(path) {
+        match read_sidecar(path) {
             Ok(text) => Ok(Session::parse(&text)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Session::default()),
             Err(e) => Err(e),
@@ -1932,5 +2115,57 @@ mod tests {
         assert_eq!(plan.moves.len(), 1);
         plan.execute().unwrap();
         assert!(root.join("Archive/old-backup (1).zip").exists());
+    }
+
+    #[test]
+    fn session_normalize_caps_corrupt_values() {
+        let mut session = Session::default();
+        for i in 0..200 {
+            session
+                .tabs
+                .push(TabState::new(PathBuf::from(format!("/tmp/t{i}"))));
+        }
+        session.active_tab = 150;
+        session.panes = (0..5)
+            .map(|_| PaneState::new(PathBuf::from("/tmp")))
+            .collect();
+        session.window_size = Some((999_999, 1));
+        session.normalize();
+        assert_eq!(session.tabs.len(), 64);
+        assert!(session.tabs[session.active_tab].path.ends_with("t150"));
+        assert_eq!(session.panes.len(), 2);
+        assert_eq!(session.window_size, Some((16384, 240)));
+    }
+
+    #[test]
+    fn oversized_sidecar_preserved_not_loaded() {
+        let dir = crate::entry::testutil::TempDir::new("sidecarbig");
+        let path = dir.path().join("library.toml");
+        // Sparse-ish oversized file without writing 16 MiB of data
+        // through the test helper: set_len extends with zeros,
+        // which is also invalid UTF-8-free but over the cap.
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_SIDECAR_BYTES + 1).unwrap();
+        drop(file);
+        assert!(LibraryStore::load(&path).is_err());
+        assert!(dir.path().join("library.toml.corrupt-backup").exists());
+        assert!(path.exists(), "original kept in place");
+    }
+
+    #[test]
+    fn write_atomic_leaves_no_temp() {
+        let dir = crate::entry::testutil::TempDir::new("atomicwrite");
+        let path = dir.path().join("session.toml");
+        let mut session = Session::default();
+        session.tabs.push(TabState::new(dir.path().to_path_buf()));
+        session.save(&path).unwrap();
+        session.save(&path).unwrap();
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["session.toml"]);
+        assert_eq!(Session::load(&path).unwrap().tabs.len(), 1);
     }
 }

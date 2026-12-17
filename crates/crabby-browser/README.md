@@ -27,8 +27,13 @@ Real today:
   `data:text/plain` are allowed, page links to `data:` are not.
 - History (dedupe, visit counts, search, prune, top sites),
   bookmarks (folders, rename/move, star toggle, Netscape HTML
-  import/export), downloads list state machine
-  (pause/resume/cancel/progress/ETA, safe filenames). All three
+  import/export), downloads: real transfers end to end
+  (`Content-Disposition` incl. RFC 5987 `filename*`, the
+  `download` attribute, and unrenderable types save atomically
+  to the Downloads folder with collision-safe names, saved-path
+  persistence, executable-type warnings and honest failed
+  states; top-level images render as an image page; HTTP error
+  bodies render with the status labeled). All three
   managers have a live search field; history groups by day
   (Today/Yesterday/Earlier, UTC).
 - Find-in-page over the loaded page text (match-case and
@@ -93,7 +98,20 @@ Real today:
   `textContent`/`innerHTML`, `classList`, `style`,
   `createElement`/`appendChild`), `DOMContentLoaded`/`load`,
   timers and a minimal `Promise` drained after load, synchronous
-  `fetch()`. Second slice: **classes** (extends/super/statics/
+  `fetch()`. The shell retains the JS runtime after load and
+  dispatches real input into the page: click/keydown/input/
+  change/submit/reset with capture/bubble, inline `on*` and
+  property handlers, `once`/`capture`, `removeEventListener`,
+  `dispatchEvent`, `preventDefault` (link navigation, form
+  submission and control defaults all honour it).
+  `location.href = ...` is followed with loop protection
+  (5 hops, no repeats); `alert()` queues a real modal dialog.
+  `confirm()`/`prompt()` cannot block the synchronous
+  interpreter, so they return the cancel answer and are
+  counted in the banner (labeled). `localStorage` persists
+  per origin under the profile (5 MiB quota, clear-data
+  integration, counts-only in settings/agent);
+  `sessionStorage` is separate and per page load. Second slice: **classes** (extends/super/statics/
   fields/accessors), **ES modules** (`type=module`, import/
   export, dynamic `import()`, top-level await), a real **regex**
   engine (`src/regex.rs`; literals, `RegExp`, named groups
@@ -204,7 +222,19 @@ Real today:
 - Privacy settings (tracking protection levels, third-party
   cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
   search engine) with config-string roundtrip, and clear-data
-  with a counted report that empties the real jar/cache.
+  with a counted report that empties the real jar/cache and
+  site storage.
+- **Accessibility**: the hit registry syncs into `SuiteA11y`
+  each frame with localized names/roles for chrome actions and
+  page form controls; Tab/Shift+Tab focus with a visible ring,
+  Enter/Space activation, high-contrast palette honoured. No
+  real screen-reader verification yet.
+- **Localization** (`src/i18n.rs`, `foundation::i18n`): main
+  chrome catalogs for en/es/fr/de/ar with English fallback for
+  deeper strings (labeled partial), pluralized tab counts,
+  Arabic RTL feeding a11y Tab order (mirrored chrome layout
+  not done), settings language picker persisted in the
+  profile, `--lang` / `CRABBY_LANG` / `LANG` detection.
 - Internal pages: start, history, bookmarks, downloads,
   settings, about; menu, find bar, clear-data dialog, reader.
 
@@ -222,7 +252,12 @@ sizing -- shrink-to-fit is estimated); floats/positioning are subsets
 offset, fixed boxes scroll with the document, percentage
 relative top/bottom against container width, no transforms;
 dynamic pseudo-classes like `:hover` never match a static
-render and pseudo-elements generate no boxes); `#fragment`
+render; `::before`/`::after` generate string/`attr()` content
+in block and inline flow, counters/`url()` content is not
+modeled; `opacity` accumulates onto text/background/border
+alpha, images and form controls are not faded;
+`text-transform` uppercase/lowercase/capitalize applies);
+`#fragment`
 links scroll to their anchor; the file picker chooses one
 file per pick and hides dotfiles; form
 controls are interactive widgets and GET/POST (urlencoded)
@@ -235,8 +270,9 @@ partially -- use Reader view. This is a growing slice, not a
 general-purpose browser engine yet.
 
 **Profile persistence** (`src/profile.rs`): real runs load/save
-history, bookmarks, downloads (active restores as paused),
-privacy settings, session tabs and theme in `profile.txt` under
+history, bookmarks, downloads (active restores as paused,
+saved paths kept), privacy settings, session tabs, theme and
+language in `profile.txt` under
 the per-user data dir (`CRABBY_BROWSER_PROFILE` overrides;
 `%APPDATA%\CrabbyBrowser`, `~/Library/Application
 Support/CrabbyBrowser`, `$XDG_DATA_HOME/crabby-browser`).
@@ -254,7 +290,7 @@ cargo run -p crabby-browser -- --once
 # --page web/engine/reader render the bundled fixture offline,
 # labeled as a demo -- real navigation fetches the typed URL):
 cargo run -p crabby-browser -- --render out.png --theme glass --page engine
-# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|about|menu|find|clear|reader|print|historysearch
+# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n
 # (--page posfloat renders the floats/positioning/webfont fixture)
 # (--page layout renders the flex/grid/images/widgets fixture;
 #  CRABBY_BROWSER_SCROLL=520 renders it scrolled)
@@ -267,6 +303,7 @@ cargo run -p crabby-browser -- --render out.png --theme glass --page engine
 Keys: Ctrl+T/W/L/F/D/H/J/P, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
 restore closed, Alt+Left/Right, Ctrl +/-/0 zoom (per-site
 memory; click the menu percentage to reset), F5 reload,
+Tab/Shift+Tab keyboard focus (Enter/Space activates),
 wheel / PageUp / PageDown / Home / End scroll the page.
 
 ## Layout
@@ -285,6 +322,10 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/gzip.rs` -- own DEFLATE inflate, multi-member gzip and
   zlib (incl. preset-dictionary) wrappers.
 - `src/agent.rs` -- semantic agent facade (see Agent API below).
+- `src/downloads.rs` -- render-vs-download decision, filename
+  sanitization, atomic save.
+- `src/storage.rs` -- per-origin `localStorage` persistence.
+- `src/i18n.rs` -- chrome message catalogs.
 - `src/url.rs` -- address parsing/normalization, internal pages.
 - `src/session.rs` -- tabs and session restore format.
 - `src/library.rs` -- history, bookmarks, downloads.
@@ -305,8 +346,9 @@ for control actions, and an audit entry for every control attempt
 and sensitive read. Browsing history needs its own
 `can_read_history` grant (default off, always audited); erasing
 history or browsing data always requires explicit confirmation;
-privacy settings are read-only (never agent-writable). Opening a tab goes through the same minimal engine
-as the GUI (simple pages only; see honest limits above), and
-there is no start-download verb. Library facade only, not a network service
+privacy settings are read-only (never agent-writable). Opening a tab records the address in the
+session (the GUI renders it; the facade does not fetch pages).
+`start_download` is real: confirmed, engine fetch (32 MiB
+cap), atomic save to the Downloads folder, audited. Library facade only, not a network service
 or MCP endpoint, the suite agent bus (`crabby-agent`) is the
 transport layer.
