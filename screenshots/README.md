@@ -39,7 +39,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/notes](#appsnotes) — 84 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 15 shots. Crabby Notifications center
 - [apps/office](#appsoffice) — 57 shots. Apps Office screenshots (Light/Dark/Glass where captured)
-- [apps/paint](#appspaint) — 66 shots. Crabby Paint
+- [apps/paint](#appspaint) — 75 shots. Crabby Paint
 - [apps/pdf](#appspdf) — 69 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 12 shots. Crabby Quick Settings
 - [apps/recovery](#appsrecovery) — 9 shots. Crabby Recovery
@@ -2748,6 +2748,24 @@ Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with
 
 ### paint-gradient-light.png
 <img src="apps/paint/paint-gradient-light.png" width="720" alt="paint-gradient-light.png">
+### paint-i18n-es-dark.png
+<img src="apps/paint/paint-i18n-es-dark.png" width="720" alt="paint-i18n-es-dark.png">
+
+### paint-i18n-es-glass.png
+<img src="apps/paint/paint-i18n-es-glass.png" width="720" alt="paint-i18n-es-glass.png">
+
+### paint-i18n-es-light.png
+<img src="apps/paint/paint-i18n-es-light.png" width="720" alt="paint-i18n-es-light.png">
+
+### paint-image-dark.png
+<img src="apps/paint/paint-image-dark.png" width="720" alt="paint-image-dark.png">
+
+### paint-image-glass.png
+<img src="apps/paint/paint-image-glass.png" width="720" alt="paint-image-glass.png">
+
+### paint-image-light.png
+<img src="apps/paint/paint-image-light.png" width="720" alt="paint-image-light.png">
+
 ### paint-layers-dark.png
 <img src="apps/paint/paint-layers-dark.png" width="720" alt="paint-layers-dark.png">
 
@@ -2813,6 +2831,15 @@ Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with
 
 ### paint-shapes-light.png
 <img src="apps/paint/paint-shapes-light.png" width="720" alt="paint-shapes-light.png">
+
+### paint-skew-dark.png
+<img src="apps/paint/paint-skew-dark.png" width="720" alt="paint-skew-dark.png">
+
+### paint-skew-glass.png
+<img src="apps/paint/paint-skew-glass.png" width="720" alt="paint-skew-glass.png">
+
+### paint-skew-light.png
+<img src="apps/paint/paint-skew-light.png" width="720" alt="paint-skew-light.png">
 
 ### paint-text-edit-dark.png
 <img src="apps/paint/paint-text-edit-dark.png" width="720" alt="paint-text-edit-dark.png">
