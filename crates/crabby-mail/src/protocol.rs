@@ -58,7 +58,14 @@
 //! mail), and sync pushes pending local moves/trash to the
 //! server before importing, so a message filed or trashed
 //! locally does not resurrect in its old folder on the next
-//! cycle. SASL
+//! cycle. SPECIAL-USE (RFC 6154): folder listing asks for
+//! `\Sent`/`\Trash`/`\Drafts`/`\Junk`/`\Archive` attributes
+//! (`LIST ... RETURN (SPECIAL-USE)` with LIST-EXTENDED, else a
+//! plain LIST merged with the SPECIAL-USE selection list, which
+//! alone would omit custom folders), so localized folder names
+//! map to system kinds by attribute instead of English-name
+//! guessing; a server refusing the extension form falls back
+//! to the plain listing. SASL
 //! XOAUTH2 is implemented for IMAP and SMTP and driven by the
 //! OAuth2 flow in `crate::oauth` (docs/CRABBY_MAIL_OAUTH.md),
 //! which completes with a configured client id until Crabby
@@ -1257,6 +1264,15 @@ impl<T: Transport> ImapClient<T> {
     pub fn supports_enable(&self) -> bool {
         self.has_cap("ENABLE")
     }
+    /// RFC 6154 `SPECIAL-USE`: server can label Sent/Trash/
+    /// Drafts/Junk/Archive folders with attributes.
+    pub fn supports_special_use(&self) -> bool {
+        self.has_cap("SPECIAL-USE")
+    }
+    /// RFC 5258 `LIST-EXTENDED`: enables `LIST ... RETURN (...)`.
+    pub fn supports_list_extended(&self) -> bool {
+        self.has_cap("LIST-EXTENDED")
+    }
     /// RFC 7888 `LITERAL+`: non-synchronizing APPEND literals
     /// of any size.
     pub fn supports_literal_plus(&self) -> bool {
@@ -1378,8 +1394,42 @@ impl<T: Transport> ImapClient<T> {
         }
     }
 
+    /// List every folder, asking for SPECIAL-USE attributes
+    /// (RFC 6154) when the server advertises them so localized
+    /// system folders (e.g. `Papierkorb` with `\Trash`) map by
+    /// attribute, not by English leaf name. With LIST-EXTENDED
+    /// (RFC 5258) one `LIST "" "*" RETURN (SPECIAL-USE)` returns
+    /// all folders with attributes; without it the SPECIAL-USE
+    /// selection form returns *only* special folders, so it is
+    /// merged into a plain listing instead of replacing it
+    /// (custom folders must not vanish). A tagged NO/BAD for
+    /// either extension form (server advertised more than it
+    /// implements) falls back to the plain listing; transport
+    /// errors still propagate.
     pub fn list_folders(&mut self) -> MailResult<Vec<RemoteFolder>> {
-        let lines = self.command("LIST \"\" \"*\"", None)?;
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if self.supports_special_use() && self.supports_list_extended() {
+            match self.list_folders_cmd("LIST \"\" \"*\" RETURN (SPECIAL-USE)") {
+                Ok(folders) => return Ok(folders),
+                Err(MailError::Server(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut folders = self.list_folders_cmd("LIST \"\" \"*\"")?;
+        if self.supports_special_use() {
+            match self.list_folders_cmd("LIST (SPECIAL-USE) \"\" \"*\"") {
+                Ok(special) => merge_special_use(&mut folders, special),
+                Err(MailError::Server(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(folders)
+    }
+
+    fn list_folders_cmd(&mut self, cmd: &str) -> MailResult<Vec<RemoteFolder>> {
+        let lines = self.command(cmd, None)?;
         let mut out = Vec::new();
         for line in &lines {
             if let Some(folder) = parse_list_line(&line.text) {
@@ -2679,6 +2729,30 @@ fn folder_kind(name: &str, attributes: &[String]) -> FolderKind {
         "spam" | "junk" | "junk e-mail" => FolderKind::Spam,
         "archive" | "all mail" => FolderKind::Archive,
         _ => FolderKind::Custom,
+    }
+}
+
+/// Merge a SPECIAL-USE selection listing into a plain listing:
+/// attributes are unioned (case-insensitively) onto the folder
+/// of the same exact name and its kind recomputed; a special
+/// folder the plain listing omitted is appended.
+fn merge_special_use(folders: &mut Vec<RemoteFolder>, special: Vec<RemoteFolder>) {
+    for sp in special {
+        match folders.iter_mut().find(|f| f.name == sp.name) {
+            Some(existing) => {
+                for attr in sp.attributes {
+                    if !existing
+                        .attributes
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&attr))
+                    {
+                        existing.attributes.push(attr);
+                    }
+                }
+                existing.kind = folder_kind(&existing.name, &existing.attributes);
+            }
+            None => folders.push(sp),
+        }
     }
 }
 
@@ -10232,5 +10306,160 @@ mod tests {
         server.join().unwrap();
         let st = state.lock().unwrap();
         assert_eq!(st.folders["Trash"], vec![(542, 42)]);
+    }
+
+    /// Mock whose plain LIST carries no special-use attributes
+    /// and whose system folders have localized names, so kinds
+    /// can only come from RFC 6154 attributes. `reject_return`
+    /// makes the RETURN form fail BAD despite being advertised.
+    fn special_use_handler(
+        caps: &'static str,
+        reject_return: bool,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(w, "* OK mock ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains("RETURN (SPECIAL-USE)") {
+                    if reject_return {
+                        send(w, &format!("{tag} BAD return not supported\r\n"));
+                    } else {
+                        send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                        send(
+                            w,
+                            "* LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Gesendet\"\r\n",
+                        );
+                        send(
+                            w,
+                            "* LIST (\\HasNoChildren \\Trash) \"/\" \"Papierkorb\"\r\n",
+                        );
+                        send(w, "* LIST (\\HasChildren) \"/\" \"Projekte\"\r\n");
+                        send(w, &format!("{tag} OK list done\r\n"));
+                    }
+                } else if upper.contains("LIST (SPECIAL-USE)") {
+                    // Selection form: only special folders.
+                    send(
+                        w,
+                        "* LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Gesendet\"\r\n",
+                    );
+                    send(
+                        w,
+                        "* LIST (\\HasNoChildren \\Trash) \"/\" \"Papierkorb\"\r\n",
+                    );
+                    send(
+                        w,
+                        "* LIST (\\HasNoChildren \\Drafts) \"/\" \"Nur Spezial\"\r\n",
+                    );
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" LIST") {
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"[Gmail]/Gesendet\"\r\n");
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"Papierkorb\"\r\n");
+                    send(w, "* LIST (\\HasChildren) \"/\" \"Projekte\"\r\n");
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    fn special_use_folders(caps: &'static str, reject_return: bool) -> (Vec<RemoteFolder>, String) {
+        let (port, transcript, server) = mock_server(special_use_handler(caps, reject_return));
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        let folders = client.list_folders().unwrap();
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        (folders, sent)
+    }
+
+    #[test]
+    fn list_folders_return_special_use_maps_localized_names() {
+        let (folders, sent) = special_use_folders("IMAP4rev1 SPECIAL-USE LIST-EXTENDED", false);
+        assert!(
+            sent.contains("LIST \"\" \"*\" RETURN (SPECIAL-USE)"),
+            "{sent}"
+        );
+        // One listing only: no plain/selection second round-trip.
+        assert_eq!(sent.matches(" LIST").count(), 1, "{sent}");
+        let kinds: Vec<FolderKind> = folders.iter().map(|f| f.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FolderKind::Inbox,
+                FolderKind::Sent,
+                FolderKind::Trash,
+                FolderKind::Custom,
+            ]
+        );
+    }
+
+    #[test]
+    fn list_folders_special_use_selection_merges_into_plain() {
+        // No LIST-EXTENDED: selection form alone would drop
+        // INBOX/Projekte, so it must merge into the plain list.
+        let (folders, sent) = special_use_folders("IMAP4rev1 SPECIAL-USE", false);
+        assert!(sent.contains("LIST (SPECIAL-USE) \"\" \"*\""), "{sent}");
+        assert!(!sent.contains("RETURN"), "{sent}");
+        let kinds: Vec<(&str, FolderKind)> =
+            folders.iter().map(|f| (f.name.as_str(), f.kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("INBOX", FolderKind::Inbox),
+                ("[Gmail]/Gesendet", FolderKind::Sent),
+                ("Papierkorb", FolderKind::Trash),
+                ("Projekte", FolderKind::Custom),
+                // Present only in the selection listing: appended.
+                ("Nur Spezial", FolderKind::Drafts),
+            ]
+        );
+        // Attributes unioned, not duplicated.
+        let sent_folder = &folders[1];
+        assert_eq!(
+            sent_folder
+                .attributes
+                .iter()
+                .filter(|a| a.eq_ignore_ascii_case("\\HasNoChildren"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn list_folders_falls_back_when_special_use_refused() {
+        // Advertised but BAD on RETURN and (here) selection
+        // still works via merge; with no SPECIAL-USE cap at
+        // all, only the plain form is ever sent.
+        let (folders, sent) = special_use_folders("IMAP4rev1 SPECIAL-USE LIST-EXTENDED", true);
+        assert!(sent.contains("RETURN (SPECIAL-USE)"), "{sent}");
+        assert!(sent.contains("LIST (SPECIAL-USE)"), "{sent}");
+        assert_eq!(folders[1].kind, FolderKind::Sent);
+        assert_eq!(folders[2].kind, FolderKind::Trash);
+
+        let (folders, sent) = special_use_folders("IMAP4rev1", false);
+        assert!(!sent.contains("SPECIAL-USE"), "{sent}");
+        assert_eq!(sent.matches(" LIST").count(), 1, "{sent}");
+        // Honest limit without the extension: localized names
+        // stay Custom rather than being guessed.
+        assert_eq!(folders[1].kind, FolderKind::Custom);
+        assert_eq!(folders[2].kind, FolderKind::Custom);
     }
 }
