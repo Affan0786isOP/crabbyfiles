@@ -23,7 +23,11 @@
 //! than trusted from disk.
 //!
 //! Recovery: a bad header is the only fatal parse error for
-//! a single file. Every save also writes the same serialised
+//! a single file, with one deliberate exception: a header
+//! naming a format version newer than this build understands
+//! is never treated as corruption. Such a primary is newer
+//! data, not a torn file, so it does not fall back to the
+//! older backup and a session refuses to save over it. Every save also writes the same serialised
 //! history to a last-good backup (`<store>.bak`, same atomic
 //! owner-only write, sensitive entries withheld from both),
 //! and a load whose primary file is missing, oversized or
@@ -33,19 +37,23 @@
 //! Individual corrupt lines (bad fields, bad escapes,
 //! invalid UTF-8, unknown source, empty/oversized text)
 //! are skipped and counted in [`LoadReport`] instead of
-//! losing the whole history, and duplicate ids/texts are
-//! merged by the model. The next save rewrites the store
+//! losing the whole history, duplicate ids/texts are
+//! merged by the model, and unpinned entries evicted by
+//! the history cap on load are counted too, so no drop is
+//! silent before the next save makes it permanent. The next save rewrites the store
 //! without the skipped lines, so callers should surface
 //! the report (the GUI does, in its status line). Loads
 //! are bounded ([`MAX_STORE_BYTES`], [`MAX_STORE_ENTRIES`])
 //! so a hostile or runaway file cannot exhaust memory;
 //! pinned entries still bypass the history cap, as before.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::model::{classify, looks_sensitive, Entry, History, Source, MAX_ENTRY_BYTES};
+use crate::model::{
+    classify, looks_sensitive, Entry, History, Source, DEFAULT_CAP, MAX_ENTRY_BYTES,
+};
 
 /// Header written by current versions.
 pub const HEADER: &str = "crabby-clipboard-history 2";
@@ -74,7 +82,10 @@ fn escape(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+            // is_control covers C0, DEL and the C1 range
+            // (U+0080..=U+009F, e.g. NEL, which some
+            // editors treat as a line break).
+            c if c.is_control() => {
                 out.push_str(&format!("\\x{:02x}", c as u32));
             }
             _ => out.push(c),
@@ -103,7 +114,7 @@ fn unescape(text: &str) -> Result<String, String> {
                 // Only control characters are written this
                 // way; anything else is a corrupt/hand-made
                 // line, not text we should invent.
-                if byte >= 0x20 && byte != 0x7f {
+                if byte >= 0x20 && !(0x7f..=0x9f).contains(&byte) {
                     return Err(format!("bad escape \\x{hex}"));
                 }
                 out.push(byte as char);
@@ -157,6 +168,12 @@ pub struct LoadReport {
     /// Entries dropped because their id or exact text was
     /// already present (pin/copy-count merged).
     pub duplicates_dropped: usize,
+    /// Valid unpinned entries evicted by the history cap
+    /// while loading (the store held more than the cap,
+    /// e.g. hand-edited or written under a larger cap).
+    /// Counted so the next save cannot silently make the
+    /// eviction permanent.
+    pub cap_dropped: usize,
     /// The primary store could not be read at all and this
     /// history came from its last-good backup instead. The
     /// corrupt primary was left untouched; the next save
@@ -171,7 +188,10 @@ pub struct LoadReport {
 impl LoadReport {
     /// Anything at all was dropped while loading.
     pub fn dropped_anything(&self) -> bool {
-        self.skipped_total > 0 || self.sensitive_dropped > 0 || self.duplicates_dropped > 0
+        self.skipped_total > 0
+            || self.sensitive_dropped > 0
+            || self.duplicates_dropped > 0
+            || self.cap_dropped > 0
     }
 }
 
@@ -182,7 +202,9 @@ fn parse_entry(line: &str, version: u32) -> Option<Entry> {
         return None;
     }
     let id: u64 = parts.next()?.parse().ok()?;
-    if id == 0 {
+    // u64::MAX leaves no successor id for the next entry;
+    // the model would saturate and hand out a duplicate.
+    if id == 0 || id == u64::MAX {
         return None;
     }
     let created_unix: i64 = parts.next()?.parse().ok()?;
@@ -213,18 +235,61 @@ fn parse_entry(line: &str, version: u32) -> Option<Entry> {
     })
 }
 
+/// Why one store file could not be loaded. The future-
+/// version case is kept distinct all the way up: it must
+/// not trigger backup fallback (see the module docs).
+enum LoadError {
+    Message(String),
+    FutureVersion(String),
+}
+
+impl LoadError {
+    fn into_message(self) -> String {
+        match self {
+            LoadError::Message(m) | LoadError::FutureVersion(m) => m,
+        }
+    }
+}
+
+/// A header naming a numeric format version above the
+/// newest this build writes, e.g. `...-history 3`. Such a
+/// file was written by a newer build and may hold entries
+/// this build cannot represent; it is not corruption.
+fn future_version(header: &str) -> Option<&str> {
+    let rest = header.strip_prefix("crabby-clipboard-history ")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let significant = rest.trim_start_matches('0');
+    if significant.len() > 1 || significant.bytes().next().is_some_and(|b| b > b'2') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 /// Shared recovering parser. Lines arrive as `Option<&str>`:
 /// `None` marks a line that was not valid UTF-8 (only
 /// possible on the byte-oriented file path).
-fn parse_lines<'a, I>(mut lines: I) -> Result<LoadReport, String>
+fn parse_lines<'a, I>(mut lines: I) -> Result<LoadReport, LoadError>
 where
     I: Iterator<Item = Option<&'a str>>,
 {
     let header = lines.next().flatten().unwrap_or("");
-    let version = match header.trim().trim_start_matches('\u{feff}').trim() {
+    let header = header.trim().trim_start_matches('\u{feff}').trim();
+    let version = match header {
         h if h == HEADER => 2,
         h if h == HEADER_V1 => 1,
-        _ => return Err("not a crabby-clipboard history file (bad header)".into()),
+        h => {
+            return Err(match future_version(h) {
+                Some(v) => LoadError::FutureVersion(format!(
+                    "history store format version {v} is newer than this build                      supports (2); refusing to fall back to the older backup                      or overwrite it"
+                )),
+                None => LoadError::Message(
+                    "not a crabby-clipboard history file (bad header)".into(),
+                ),
+            })
+        }
     };
     let mut report = LoadReport {
         history: History::default(),
@@ -233,6 +298,7 @@ where
         skipped_lines: Vec::new(),
         sensitive_dropped: 0,
         duplicates_dropped: 0,
+        cap_dropped: 0,
         recovered_from_backup: false,
         primary_error: None,
     };
@@ -266,7 +332,13 @@ where
             None => skip(&mut report),
         }
     }
+    let accepted = entries.len();
     report.duplicates_dropped = report.history.load_entries(entries);
+    // Whatever valid entries neither survived nor merged
+    // as duplicates were evicted by the history cap.
+    report.cap_dropped = accepted
+        .saturating_sub(report.duplicates_dropped)
+        .saturating_sub(report.history.entries.len());
     Ok(report)
 }
 
@@ -285,7 +357,7 @@ pub fn deserialize_history_with_report(text: &str) -> Result<LoadReport, String>
             text.len()
         ));
     }
-    parse_lines(text.lines().map(Some))
+    parse_lines(text.lines().map(Some)).map_err(LoadError::into_message)
 }
 
 /// The last-good backup kept beside a store: the store's
@@ -300,6 +372,57 @@ pub fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Refuse to write a history the loader would not read
+/// back whole. The model's own entry points already keep
+/// histories storable, but `History::entries` is public:
+/// a hand-built or mutated history can carry a zero or
+/// successor-less id, empty/oversized text, duplicate
+/// ids/texts the loader would merge, more entries than a
+/// load considers, or more unpinned entries than the
+/// history cap keeps. Writing any of those would silently
+/// lose entries on the next load, so the save is refused
+/// before either file is touched. Sensitive entries are
+/// withheld, not validated: they never reach the file.
+/// Error text names the problem class only, never entry
+/// contents.
+fn validate_writable(history: &History) -> Result<(), String> {
+    let refuse = |reason: &str| {
+        Err(format!(
+            "refusing to save clipboard history: {reason}; \
+             the existing store and backup were left untouched"
+        ))
+    };
+    let mut ids = std::collections::HashSet::new();
+    let mut texts = std::collections::HashSet::new();
+    let mut written = 0usize;
+    let mut unpinned = 0usize;
+    for e in &history.entries {
+        if e.sensitive || looks_sensitive(&e.text) {
+            continue;
+        }
+        if e.id == 0 || e.id == u64::MAX {
+            return refuse("an entry id cannot be stored");
+        }
+        if e.text.trim().is_empty() || e.text.len() > MAX_ENTRY_BYTES {
+            return refuse("an entry is empty or oversized");
+        }
+        if !ids.insert(e.id) || !texts.insert(e.text.as_str()) {
+            return refuse("duplicate entry ids or texts would merge on reload");
+        }
+        written += 1;
+        if !e.pinned {
+            unpinned += 1;
+        }
+    }
+    if written > MAX_STORE_ENTRIES {
+        return refuse("more entries than a load will consider");
+    }
+    if unpinned > DEFAULT_CAP {
+        return refuse("more unpinned entries than the history cap keeps on reload");
+    }
+    Ok(())
+}
+
 /// Durably save: unique temp file in the same directory
 /// (owner-only from creation on Unix), write + fsync,
 /// rename over the store, fsync the directory, then the
@@ -312,6 +435,7 @@ pub fn backup_path(path: &Path) -> PathBuf {
 /// files intact. Returns how many sensitive entries were
 /// withheld from both files.
 pub fn save_history(history: &History, path: &Path) -> Result<usize, String> {
+    validate_writable(history)?;
     let (text, withheld) = serialize_history(history);
     // Never write a store our own loader would refuse:
     // pinned entries are exempt from the model's caps, so
@@ -337,42 +461,120 @@ pub fn save_history(history: &History, path: &Path) -> Result<usize, String> {
     Ok(withheld)
 }
 
+/// Create the store's parent directory if needed.
+/// Directories this call creates are owner-only (`0700`)
+/// on Unix, so a fresh store tree is private even under a
+/// permissive umask; a directory that already exists
+/// (including a symlink to one) is left exactly as found.
+fn ensure_parent_dir(parent: &Path) -> Result<(), String> {
+    if parent.as_os_str().is_empty() || parent == Path::new(".") {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(parent).is_ok() {
+        return match std::fs::metadata(parent) {
+            Ok(m) if m.is_dir() => Ok(()),
+            _ => Err(format!(
+                "cannot create {}: not a directory",
+                parent.display()
+            )),
+        };
+    }
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cursor = Some(parent);
+    while let Some(dir) = cursor {
+        if dir.as_os_str().is_empty() || std::fs::symlink_metadata(dir).is_ok() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        cursor = dir.parent();
+    }
+    for dir in missing.iter().rev() {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(dir) {
+            Ok(()) => {}
+            // Another process created it first; accept a
+            // real directory, reject anything else.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match std::fs::metadata(dir) {
+                    Ok(m) if m.is_dir() => {}
+                    _ => return Err(format!("cannot create {}: not a directory", dir.display())),
+                }
+            }
+            Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+        }
+    }
+    Ok(())
+}
+
 /// One durable atomic file write; see [`save_history`].
 fn write_store_file(path: &Path, text: &str) -> Result<(), String> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => Path::new(".").to_path_buf(),
     };
-    std::fs::create_dir_all(&parent)
-        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    ensure_parent_dir(&parent)?;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "clipboard".into());
-    let tmp = parent.join(format!(
-        ".{file_name}.tmp-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let write_tmp = |tmp: &Path| -> Result<(), String> {
+    // Unique temp, owner-only from the first byte. A name
+    // collision (a leftover from a crashed save with a
+    // recycled pid, or a planted file/symlink) retries
+    // with the next counter instead of failing the save;
+    // `create_new` means a planted symlink is never
+    // followed, and only a temp this call created is ever
+    // removed on failure.
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..100 {
+        let tmp = parent.join(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        // The store is plain text: owner-only from the first
-        // byte, not chmodded after the content lands.
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options
-            .open(tmp)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        match options.open(&tmp) {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot write {}: {e}", tmp.display())),
+        }
+    }
+    let Some((tmp, mut file)) = created else {
+        return Err(format!(
+            "cannot write {}: no free temporary file name",
+            path.display()
+        ));
+    };
+    let write_result = (|| -> Result<(), String> {
+        // Exact owner-only permissions even under a umask
+        // that would strip bits from the creation mode,
+        // set before any content lands.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        }
         file.write_all(text.as_bytes())
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
-    };
-    if let Err(e) = write_tmp(&tmp) {
+    })();
+    drop(file);
+    if let Err(e) = write_result {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -408,13 +610,23 @@ pub fn load_history(path: &Path) -> Result<History, String> {
 pub fn load_history_with_report(path: &Path) -> Result<LoadReport, String> {
     match load_one_store(path) {
         Ok(report) => Ok(report),
+        // A newer-format primary is not corruption: the
+        // backup is older data, and loading it with saving
+        // on would overwrite the newer store at the next
+        // save. Refuse, leaving both files untouched.
+        Err(e @ LoadError::FutureVersion(_)) => Err(e.into_message()),
         Err(primary_error) => match load_one_store(&backup_path(path)) {
             Ok(mut report) => {
                 report.recovered_from_backup = true;
-                report.primary_error = Some(primary_error);
+                report.primary_error = Some(primary_error.into_message());
                 Ok(report)
             }
-            Err(_) => Err(primary_error),
+            Err(backup_error) => Err(format!(
+                "{}; backup {} also unreadable: {}",
+                primary_error.into_message(),
+                backup_path(path).display(),
+                backup_error.into_message()
+            )),
         },
     }
 }
@@ -479,22 +691,66 @@ pub fn load_history_for_session(path: &Path) -> SessionLoad {
     }
 }
 
-fn load_one_store(path: &Path) -> Result<LoadReport, String> {
-    let metadata =
-        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+fn load_one_store(path: &Path) -> Result<LoadReport, LoadError> {
+    let fail = |m: String| LoadError::Message(m);
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| fail(format!("cannot read {}: {e}", path.display())))?;
+    // Only a regular file can be a store. Rejecting a
+    // directory, FIFO, device or socket up front means a
+    // swapped-in FIFO cannot block the load forever.
+    if !metadata.is_file() {
+        return Err(fail(format!(
+            "cannot read {}: not a regular file",
+            path.display()
+        )));
+    }
     if metadata.len() > MAX_STORE_BYTES {
-        return Err(format!(
+        return Err(fail(format!(
             "history store {} is {} bytes; the limit is {MAX_STORE_BYTES}",
             path.display(),
             metadata.len()
-        ));
+        )));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Non-blocking open on Unix so even a path swapped to
+    // a FIFO between the metadata check and the open
+    // cannot hang; the fstat below then rejects it. A
+    // regular file reads normally either way.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        options.custom_flags(nonblock);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| fail(format!("cannot read {}: {e}", path.display())))?;
+    match file.metadata() {
+        Ok(m) if m.is_file() => {}
+        _ => {
+            return Err(fail(format!(
+                "cannot read {}: not a regular file",
+                path.display()
+            )))
+        }
+    }
+    // Bounded read: never allocate past the limit, even if
+    // the file grows (or is swapped) after the metadata
+    // check above.
+    let mut bytes = Vec::new();
+    (&file)
+        .take(MAX_STORE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| fail(format!("cannot read {}: {e}", path.display())))?;
     if bytes.len() as u64 > MAX_STORE_BYTES {
-        return Err(format!(
+        return Err(fail(format!(
             "history store {} grew past the {MAX_STORE_BYTES}-byte limit while reading",
             path.display()
-        ));
+        )));
     }
     // Split on \n, tolerating \r\n; a trailing line without
     // a newline (torn final write) still gets its chance.
@@ -664,7 +920,7 @@ mod tests {
     fn control_characters_escape_and_roundtrip() {
         let mut h = History::default();
         h.add(
-            "bell\u{7} esc\u{1b}[31m nul\u{0} del\u{7f}",
+            "bell\u{7} esc\u{1b}[31m nul\u{0} del\u{7f} nel\u{85} csi\u{9b}",
             Source::Manual,
             100,
         );
@@ -672,6 +928,9 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "no raw ESC in store: {text:?}");
         assert!(!text.contains('\u{0}'));
         assert!(text.contains("\\x1b") && text.contains("\\x00"));
+        // C1 controls are escaped too, not written raw.
+        assert!(!text.contains('\u{85}') && !text.contains('\u{9b}'));
+        assert!(text.contains("\\x85") && text.contains("\\x9b"));
         let back = deserialize_history(&text).unwrap();
         assert_eq!(back.entries[0].text, h.entries[0].text);
         // \x escapes for printable characters are not ours.
@@ -1019,5 +1278,203 @@ mod tests {
             SessionLoad::Unreadable(_)
         ));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+    fn rogue_entry(id: u64, text: &str) -> Entry {
+        Entry {
+            id,
+            text: text.to_string(),
+            kind: crate::model::EntryKind::Text,
+            pinned: false,
+            created_unix: 100,
+            source: Source::Manual,
+            sensitive: false,
+            copy_count: 0,
+        }
+    }
+
+    #[test]
+    fn future_version_primary_never_falls_back_or_saves_over_it() {
+        let path = temp_store("future-version");
+        let mut h = History::default();
+        h.add("older backup note", Source::Manual, 100);
+        save_history(&h, &path).unwrap();
+        let backup_before = std::fs::read_to_string(backup_path(&path)).unwrap();
+
+        // A newer build wrote the primary. It is not
+        // corruption: no backup fallback, saving off, and
+        // neither file is touched, so the newer entries
+        // cannot be overwritten by the older backup.
+        let future = "crabby-clipboard-history 3\nentry 9 900 0 0 manual newer note\n";
+        std::fs::write(&path, future).unwrap();
+        let err = load_history_with_report(&path).unwrap_err();
+        assert!(err.contains("newer than this build"), "{err}");
+        let load = load_history_for_session(&path);
+        assert!(matches!(load, SessionLoad::Unreadable(_)), "{load:?}");
+        assert!(!load.saving_enabled());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).unwrap(),
+            backup_before
+        );
+        // The text API reports the same distinction.
+        assert!(deserialize_history(future)
+            .unwrap_err()
+            .contains("newer than this build"));
+
+        // A version this build never wrote (0) is plain
+        // corruption and still recovers from the backup.
+        std::fs::write(&path, "crabby-clipboard-history 0\n").unwrap();
+        let report = load_history_with_report(&path).unwrap();
+        assert!(report.recovered_from_backup);
+        assert_eq!(report.history.entries.len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn cap_evicted_entries_are_counted_not_silent() {
+        let mut text = String::from(HEADER);
+        text.push('\n');
+        for i in 0..(DEFAULT_CAP + 5) {
+            text.push_str(&format!("entry {} {} 0 0 manual note {i}\n", i + 1, i));
+        }
+        let report = deserialize_history_with_report(&text).unwrap();
+        assert_eq!(report.history.entries.len(), DEFAULT_CAP);
+        assert_eq!(report.cap_dropped, 5);
+        assert_eq!(report.skipped_total, 0);
+        assert!(report.dropped_anything());
+
+        // Pinned entries are cap-exempt, as before.
+        let mut pinned = String::from(HEADER);
+        pinned.push('\n');
+        for i in 0..(DEFAULT_CAP + 5) {
+            pinned.push_str(&format!("entry {} {} 1 0 manual pinned {i}\n", i + 1, i));
+        }
+        let report = deserialize_history_with_report(&pinned).unwrap();
+        assert_eq!(report.history.entries.len(), DEFAULT_CAP + 5);
+        assert_eq!(report.cap_dropped, 0);
+        assert!(!report.dropped_anything());
+    }
+
+    #[test]
+    fn save_refuses_unloadable_history_without_touching_either_file() {
+        let path = temp_store("save-refusal");
+        let mut good = History::default();
+        good.add("kept note", Source::Manual, 100);
+        save_history(&good, &path).unwrap();
+        let primary_before = std::fs::read(&path).unwrap();
+        let backup_before = std::fs::read(backup_path(&path)).unwrap();
+
+        // `entries` is public, so a mutated history can
+        // hold entries the loader would drop or merge.
+        // Every such save is refused before either file
+        // is touched, instead of losing entries silently
+        // on the next load.
+        let oversized = "x".repeat(MAX_ENTRY_BYTES + 1);
+        let cases: Vec<Vec<Entry>> = vec![
+            vec![rogue_entry(0, "zero id")],
+            vec![rogue_entry(u64::MAX, "successor-less id")],
+            vec![rogue_entry(1, "   ")],
+            vec![rogue_entry(1, &oversized)],
+            vec![rogue_entry(1, "first"), rogue_entry(1, "second")],
+            vec![rogue_entry(1, "same"), rogue_entry(2, "same")],
+            (0..=DEFAULT_CAP as u64)
+                .map(|i| rogue_entry(i + 1, &format!("unpinned {i}")))
+                .collect(),
+        ];
+        for entries in cases {
+            let mut rogue = History::default();
+            rogue.entries = entries;
+            let err = save_history(&rogue, &path).unwrap_err();
+            assert!(err.contains("refusing to save"), "{err}");
+            assert_eq!(std::fs::read(&path).unwrap(), primary_before);
+            assert_eq!(std::fs::read(backup_path(&path)).unwrap(), backup_before);
+        }
+
+        // A sensitive entry is withheld, not a refusal,
+        // even when it would otherwise be unloadable.
+        let mut mixed = History::default();
+        mixed.add("ordinary note", Source::Manual, 100);
+        let mut secret_entry = rogue_entry(0, &secret());
+        secret_entry.sensitive = true;
+        mixed.entries.push(secret_entry);
+        assert_eq!(save_history(&mixed, &path).unwrap(), 1);
+        assert_eq!(load_history(&path).unwrap().entries.len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn non_regular_primary_recovers_from_backup_and_new_dirs_are_private() {
+        let path = temp_store("non-regular");
+        let mut h = History::default();
+        h.add("kept note", Source::Manual, 100);
+        save_history(&h, &path).unwrap();
+
+        // A directory where the store belongs is rejected
+        // as not-a-regular-file, not read as garbage.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let report = load_history_with_report(&path).unwrap();
+        assert!(report.recovered_from_backup);
+        assert!(
+            report
+                .primary_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("not a regular file"),
+            "{:?}",
+            report.primary_error
+        );
+        std::fs::remove_dir(&path).unwrap();
+
+        // A FIFO must not block the load either.
+        #[cfg(unix)]
+        {
+            let made = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false);
+            if made {
+                let report = load_history_with_report(&path).unwrap();
+                assert!(report.recovered_from_backup);
+                assert_eq!(report.history.entries.len(), 1);
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+
+        // Directories created for a fresh store are
+        // owner-only on Unix; the files already were.
+        let nested = path
+            .parent()
+            .unwrap()
+            .join("fresh")
+            .join("deeper")
+            .join("history.crabby");
+        save_history(&h, &nested).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [
+                nested.parent().unwrap(),
+                nested.parent().unwrap().parent().unwrap(),
+            ] {
+                let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{} is owner-only", dir.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn successor_less_id_line_is_skipped() {
+        let text = format!(
+            "{HEADER}\nentry {} 100 0 0 manual no successor\n\
+             entry 2 200 0 0 manual ordinary\n",
+            u64::MAX
+        );
+        let report = deserialize_history_with_report(&text).unwrap();
+        assert_eq!(report.skipped_total, 1);
+        assert_eq!(report.history.entries.len(), 1);
+        assert_eq!(report.history.entries[0].text, "ordinary");
     }
 }
