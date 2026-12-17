@@ -12,7 +12,8 @@ new dependencies). Container/codec work is reused read-only from
 - Open/list: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd (single-file or
   tar-wrapping), 7z (copy/LZMA/LZMA2/deflate/bzip2/delta,
   AES-256-encrypted folders and headers via the password APIs), RAR5
-  stored entries (compressed RAR entries list only). Contents
+  stored/compressed and RAR4 stored/LZSS-compressed entries (solid,
+  PPMd and VM-filter RAR entries list only). Contents
   table with size, packed size, ratio, method, protection state.
   ZIP entries carry their central-directory DOS timestamp as
   `modified_unix` (UTC-naive, like other tools display) and the
