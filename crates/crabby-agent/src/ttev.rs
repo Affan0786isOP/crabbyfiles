@@ -1072,9 +1072,7 @@ impl SemanticApp for TextEditorApp {
                 ("tab", "integer", true),
                 ("descending", "boolean", false),
             ]))),
-            "trim_trailing_whitespace" => {
-                Some(control(schema(&[("tab", "integer", true)])))
-            }
+            "trim_trailing_whitespace" => Some(control(schema(&[("tab", "integer", true)]))),
             "document_stats" => Some(sensitive_read(schema(&[("tab", "integer", true)]))),
             "rename_file" => Some(destructive(schema(&[
                 ("tab", "integer", true),

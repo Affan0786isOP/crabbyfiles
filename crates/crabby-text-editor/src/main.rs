@@ -1185,21 +1185,21 @@ impl App {
             Some(PathMode::Open) => {
                 self.pending_overwrite = None;
                 match self.editor.open_path(path.clone()) {
-                Ok(_) => {
-                    self.stamp_file(&path);
-                    self.note_recent(path);
-                    let doc = self.editor.doc();
-                    self.status = if doc.decode_had_errors {
-                        format!(
-                            "Opened {} as {} (some bytes were repaired)",
-                            doc.title(),
-                            doc.encoding.label()
-                        )
-                    } else {
-                        format!("Opened {}", doc.title())
-                    };
-                    self.apply_remembered_folds();
-                }
+                    Ok(_) => {
+                        self.stamp_file(&path);
+                        self.note_recent(path);
+                        let doc = self.editor.doc();
+                        self.status = if doc.decode_had_errors {
+                            format!(
+                                "Opened {} as {} (some bytes were repaired)",
+                                doc.title(),
+                                doc.encoding.label()
+                            )
+                        } else {
+                            format!("Opened {}", doc.title())
+                        };
+                        self.apply_remembered_folds();
+                    }
                     Err(e) => self.status = e,
                 }
             }
@@ -1221,13 +1221,11 @@ impl App {
                     .is_some_and(|p| normalize_path(p) == norm);
                 let other_open = self.editor.tabs.iter().enumerate().any(|(i, t)| {
                     i != self.editor.active
-                        && t.path
-                            .as_ref()
-                            .is_some_and(|p| normalize_path(p) == norm)
+                        && t.path.as_ref().is_some_and(|p| normalize_path(p) == norm)
                 });
                 let exists = std::fs::symlink_metadata(&path).is_ok();
-                let armed = self.pending_overwrite.as_ref()
-                    == Some(&(self.editor.active, norm.clone()));
+                let armed =
+                    self.pending_overwrite.as_ref() == Some(&(self.editor.active, norm.clone()));
                 if (other_open || (exists && !own)) && !armed {
                     self.pending_overwrite = Some((self.editor.active, norm));
                     self.path_mode = Some(PathMode::SaveAs);
@@ -3391,8 +3389,7 @@ fn draw(
                 break;
             };
             if app.wrap {
-                let segs =
-                    crabby_text_editor::wrap::wrap_line(doc.line_text(line_idx), wrap_cols);
+                let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line_idx), wrap_cols);
                 let skip = if idx == first_idx {
                     doc.scroll_seg.min(segs.len().saturating_sub(1))
                 } else {
@@ -4875,11 +4872,8 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
             }
             // Advance the window by one display row.
             let first_line = vis[first_idx];
-            let first_count = crabby_text_editor::wrap::wrap_line(
-                doc.line_text(first_line),
-                app.wrap_cols,
-            )
-            .len();
+            let first_count =
+                crabby_text_editor::wrap::wrap_line(doc.line_text(first_line), app.wrap_cols).len();
             if doc.scroll_seg + 1 < first_count {
                 doc.scroll_seg += 1;
             } else if first_idx < cur_idx {
@@ -4917,14 +4911,7 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
 /// wrap affinity (true when the click lands at a wrapped
 /// row's end, so the caret renders there rather than at the
 /// next row's start).
-fn offset_at(
-    app: &App,
-    mono: &Text,
-    w: f32,
-    h: f32,
-    x: f32,
-    y: f32,
-) -> Option<(usize, bool)> {
+fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<(usize, bool)> {
     let area = editor_rect(app, w, h);
     if !area.contains(Point::new(x, y)) {
         return None;
@@ -4960,12 +4947,8 @@ fn offset_at(
                 let (seg_start, seg_end) = segs[skip + remaining];
                 seg_bounds = Some((seg_start, seg_end));
                 let text = doc.line_text(l);
-                let seg_vwidth =
-                    visual_col(text, seg_end) - visual_col(text, seg_start);
-                found = Some((
-                    l,
-                    visual_col(text, seg_start) + mouse_vcol.min(seg_vwidth),
-                ));
+                let seg_vwidth = visual_col(text, seg_end) - visual_col(text, seg_start);
+                found = Some((l, visual_col(text, seg_start) + mouse_vcol.min(seg_vwidth)));
                 break;
             }
             remaining -= segs.len() - skip;
@@ -5001,9 +4984,8 @@ fn offset_at(
         v += adv;
         col = i + 1;
     }
-    let upstream = seg_bounds.is_some_and(|(_, seg_end)| {
-        col == seg_end && seg_end < text.chars().count()
-    });
+    let upstream =
+        seg_bounds.is_some_and(|(_, seg_end)| col == seg_end && seg_end < text.chars().count());
     Some((doc.offset_of(line, col), upstream))
 }
 
@@ -6031,12 +6013,11 @@ fn move_display_row_step(app: &mut App, delta: isize, extend: bool) {
     let target_col = w::col_at_goal(&target_text, target, goal);
     let off = app.editor.doc().offset_of(target_line, target_col);
     app.editor.doc_mut().move_to(off, extend);
-    app.wrap_upstream =
-        if target_col == target.1 && target.1 < target_text.chars().count() {
-            Some(off)
-        } else {
-            None
-        };
+    app.wrap_upstream = if target_col == target.1 && target.1 < target_text.chars().count() {
+        Some(off)
+    } else {
+        None
+    };
     app.wrap_goal = Some((off, goal));
 }
 
@@ -6761,7 +6742,14 @@ mod a11y_tests {
             .map(|(rect, _, _)| rect)
             .expect("palette row registered");
         let was_wrap = app.wrap;
-        handle_click(&mut app, &mono, 1280.0, 800.0, row.center(), Modifiers::NONE);
+        handle_click(
+            &mut app,
+            &mono,
+            1280.0,
+            800.0,
+            row.center(),
+            Modifiers::NONE,
+        );
         assert_eq!(app.wrap, !was_wrap);
         assert!(matches!(app.focus, Focus::Editor));
     }
@@ -7102,7 +7090,10 @@ mod save_tests {
     use super::*;
 
     fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("crabby-editor-gui-save-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "crabby-editor-gui-save-{tag}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -7163,10 +7154,7 @@ mod save_tests {
         let target = d.join("open.txt");
         std::fs::write(&target, "old").unwrap();
         let mut app = App::new(ThemeKind::Dark);
-        app.editor.tabs = vec![
-            tab(Some(target.clone()), "old"),
-            tab(None, "clobber\n"),
-        ];
+        app.editor.tabs = vec![tab(Some(target.clone()), "old"), tab(None, "clobber\n")];
         app.editor.tabs[0].dirty = false;
         app.editor.active = 1;
         save_as(&mut app, &target);
@@ -7199,11 +7187,7 @@ mod save_tests {
         assert!(app.editor.tabs[1].dirty);
         assert_eq!(std::fs::read_to_string(&solo).unwrap(), "solo new\n");
         assert!(!app.editor.tabs[2].dirty);
-        assert!(
-            app.status.contains("multiple dirty tabs"),
-            "{}",
-            app.status
-        );
+        assert!(app.status.contains("multiple dirty tabs"), "{}", app.status);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
