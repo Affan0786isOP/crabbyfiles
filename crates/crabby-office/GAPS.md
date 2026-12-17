@@ -20,9 +20,10 @@ external dependencies, no telemetry):
   LARGE/SMALL; cycle detection (`#CYCLE!`), spreadsheet
   error codes (incl. `#REF!` literals after deletes), number
   formats (General/0.00/Percent/Currency/thousands),
-  merged cells (model + own format + .ods span/covered-cell
-  round-trip; no merge/unmerge GUI yet, .xlsx export does not
-  emit merges yet), insert/delete row and column with
+  merged cells (model + own format + .xlsx `<mergeCells>` and
+  .ods span/covered-cell round-trip, Shift+click/Shift+arrow
+  range selection with Merge/Unmerge ribbon actions and
+  merged-span grid rendering), insert/delete row and column with
   formula-ref shifting (merges shift/shrink with them),
   row sort by evaluated values, undo/redo, CSV import/export,
   own format `CRABSHEET 1` (`.crabsheet`).
@@ -61,7 +62,10 @@ external dependencies, no telemetry):
   sheets (all of them, active tab honoured), shared/inline
   strings, numbers/booleans/errors, formulas incl. XLSX
   shared-formula translation and ODS `of:` conversion, cell
-  bold/italic/fill/ink/number formats, column widths, Excel
+  bold/italic/fill/ink/number formats, column widths, merged
+  ranges (.xlsx `<mergeCell>` and .ods spans; invalid/
+  overlapping ranges and covered-cell values are reported in
+  the warnings, not silently kept), Excel
   serial dates as ISO text; slide order, shape geometry/fills/
   strokes/text, backgrounds, speaker notes. Unsupported parts
   (images, charts, SmartArt, headers/footers, footnotes,
@@ -109,8 +113,14 @@ external dependencies, no telemetry):
   tab (active tab preserved, sheet names sanitised to Excel's
   rules), shared strings, deduplicated fonts/fills/number
   formats, column widths, typed cells (number/text/boolean/
-  error, apostrophe text preserved) and formulas with cached
-  values plus `fullCalcOnLoad`. Sheets Export also writes the
+  error, apostrophe text preserved), formulas with cached
+  values plus `fullCalcOnLoad`, and merged ranges as
+  `<mergeCells>` after `<sheetData>` (covered cells style-only,
+  dimension spans merges). LibreOffice headless opened a
+  Crabby-written merged workbook 2026-12-17, preserved the
+  3-column and 3-row spans into `.ods`, re-saved the same
+  `<mergeCell>` refs as `.xlsx`, and that file re-imported
+  with both merges and no warnings; not opened in real Excel. Sheets Export also writes the
   workbook as `.ods`: stored-first `mimetype`,
   `META-INF/manifest.xml`, `content.xml` (automatic cell/column
   styles, data styles for 0.00/thousands/percent/currency,
@@ -190,9 +200,7 @@ What does **not** exist — no compatibility is claimed:
   through paragraph-less wrapper items that LibreOffice
   shows as empty bullets; heading/title runs export at the
   paragraph style's size/boldness, as the Writer surface
-  renders them. Merged
-  cells are written to
-  `.ods` only — and XLSX formula text is written as typed, so
+  renders them. XLSX formula text is written as typed, so
   Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
   (ODS formulas are converted to OpenFormula instead); cells
   past the grid are dropped and XML-1.0-illegal characters
@@ -242,9 +250,11 @@ What does **not** exist — no compatibility is claimed:
   no pivot tables, conditional formatting, data validation,
   named ranges, array formulas, a date/time cell type
   (imported dates become ISO text), or XLOOKUP/HLOOKUP.
-  Formula range expansion is capped. There is no multi-cell
-  selection, copy/paste, fill handle, or column resize in the
-  window; Delete clears the selected cell.
+  Formula range expansion is capped. Range selection exists
+  (Shift+click / Shift+arrows, with sum/count/average in the
+  status line) but only drives Merge/Unmerge so far: no
+  copy/paste, fill handle, drag selection, or column resize in
+  the window; Delete clears the selected cell.
 - Slides has no transitions/animations, no presenter view,
   no image shapes, no rotation (shapes are axis-aligned), no
   freeform paths, no drag move/resize, and text editing appends
