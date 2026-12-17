@@ -22,6 +22,7 @@ pub mod convert;
 pub mod engine;
 pub mod graph;
 pub mod persist;
+pub mod strings;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
@@ -47,6 +48,7 @@ pub use persist::{
     MIN_GRAPH_RANGE,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use strings::Lang;
 
 /// Wall-clock Unix seconds for audit entries.
 pub fn now_unix() -> i64 {
