@@ -4,9 +4,9 @@
 //! engine; the Graphing tab is a thin view over these.
 //!
 //! Honest limits: everything here is numeric, not symbolic.
-//! Roots are sign changes refined by bisection, so a root that
-//! only touches zero (e.g. `x^2` at 0) is reported as an
-//! extremum, not a root. Intersections additionally report
+//! Roots are sign changes refined by bisection, plus
+//! tangential touches (same-sign local minima of |f| that
+//! refine to zero, like intersections). Intersections report
 //! tangential touches (local minima of the difference that
 //! refine to zero), so two curves that kiss without crossing
 //! are listed; a near-miss whose gap stays above the numeric
@@ -184,6 +184,32 @@ pub fn find_roots(expr: &str, lo: f64, hi: f64) -> Vec<f64> {
             }
         }
     }
+    // Tangential roots: same-sign local minima of |f| that
+    // refine to zero ((x-1.373)^2 off-grid). Same acceptance
+    // as intersection touches, against the axis.
+    for i in 1..GRID {
+        let (Some(a), Some(b), Some(c)) = (ys[i - 1], ys[i], ys[i + 1]) else {
+            continue;
+        };
+        if b == 0.0 || (a < 0.0) != (b < 0.0) || (c < 0.0) != (b < 0.0) {
+            continue;
+        }
+        let (am, a0, ap) = (a.abs(), b.abs(), c.abs());
+        if a0 > am || a0 > ap || (a0 == am && a0 == ap) {
+            continue;
+        }
+        if let Some(touch) = refine_tangent(
+            expr,
+            "0",
+            grid_x(lo, hi, i - 1, GRID),
+            grid_x(lo, hi, i + 1, GRID),
+            am.max(ap),
+            if b < 0.0 { -1.0 } else { 1.0 },
+        ) {
+            roots.push(touch);
+        }
+    }
+    roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     roots.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs())));
     roots
 }
@@ -277,7 +303,7 @@ pub fn find_extrema(expr: &str, lo: f64, hi: f64) -> Vec<Extremum> {
     if !valid_range(lo, hi) {
         return Vec::new();
     }
-    let step = (hi - lo) / GRID as f64;
+    let step = hi / GRID as f64 - lo / GRID as f64;
     let ys: Vec<Option<f64>> = (0..=GRID)
         .map(|i| f(expr, grid_x(lo, hi, i, GRID)))
         .collect();
@@ -365,7 +391,7 @@ pub fn derivative(expr: &str, x: f64) -> Option<f64> {
     }
     let fx = f(expr, x)?;
     let base = 1e-6 * x.abs().max(1.0);
-    let mut last: Option<(f64, f64)> = None; // (central, one-sided gap)
+    let mut last: Option<(f64, f64, f64)> = None; // (central, gap, slope scale)
     for shrink in [1.0, 0.1, 0.01, 0.001] {
         let h = base * shrink;
         let (a, b) = (f(expr, x - h)?, f(expr, x + h)?);
@@ -380,14 +406,16 @@ pub fn derivative(expr: &str, x: f64) -> Option<f64> {
         if gap <= 0.02 * scale + 1e-9 {
             return Some(central);
         }
-        last = Some((central, gap));
+        last = Some((central, gap, scale));
     }
     // One-sided slopes still disagree at the finest step. A
     // very curved smooth extremum's gap shrinks with h and is
     // by now negligible in absolute terms; a kink's or jump's
     // gap is not. Accept only the former.
+    // Relative, not absolute: a scaled kink (0.0001*abs(x) at
+    // 0, gap 2e-4) is still a kink however small its slopes.
     match last {
-        Some((central, gap)) if gap <= 1e-3 => Some(central),
+        Some((central, gap, scale)) if gap <= 1e-7 * (1.0 + scale) => Some(central),
         _ => None,
     }
 }
@@ -409,7 +437,15 @@ pub fn integrate(expr: &str, lo: f64, hi: f64) -> Option<f64> {
     if hi < lo {
         return integrate(expr, hi, lo).map(|v| -v);
     }
-    let (fa, fb, fm) = (f(expr, lo)?, f(expr, hi)?, f(expr, lerp(lo, hi, 0.5))?);
+    let (fa, fb, fm) = match (f(expr, lo), f(expr, hi), f(expr, lerp(lo, hi, 0.5))) {
+        (Some(a), Some(b), Some(m)) => (a, b, m),
+        // Endpoint singularity (1/sqrt(x), ln(x) at 0): try
+        // tanh-sinh, which never evaluates the endpoints.
+        // Interior undefined (midpoint) stays refused, so
+        // 1/x across 0 is never a principal-value fake.
+        (_, _, Some(_)) => return integrate_tanh_sinh(expr, lo, hi),
+        _ => return None,
+    };
     let whole = (hi - lo) / 6.0 * (fa + 4.0 * fm + fb);
     if !whole.is_finite() {
         return None;
@@ -423,6 +459,60 @@ pub fn integrate(expr: &str, lo: f64, hi: f64) -> Option<f64> {
     let eps = 1e-10 * scale.max(1.0);
     let mut budget = 100_000usize;
     adapt(expr, lo, hi, fa, fm, fb, whole, eps, 20, &mut budget)
+}
+
+/// Tanh-sinh (double-exponential) quadrature for convergent
+/// improper integrals with endpoint singularities. Nodes
+/// cluster at the endpoints without evaluating them; levels
+/// refine until successive estimates agree relatively, and a
+/// divergent integral (1/x on [0,1]) never agrees, so it is
+/// refused rather than reported. Any undefined interior node
+/// refuses the whole integral.
+fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<f64> {
+    let mid = lerp(lo, hi, 0.5);
+    let half = hi / 2.0 - lo / 2.0;
+    let mut prev: Option<f64> = None;
+    for level in 0..7 {
+        let h = 0.5 / (1u32 << level) as f64;
+        let mut sum = 0.0;
+        let mut k = 0i32;
+        loop {
+            // Symmetric nodes t = +/- k*h, |t| <= 3.5.
+            let t = k as f64 * h;
+            if t > 3.5 {
+                break;
+            }
+            for sign in if k == 0 { [1.0].as_slice() } else { [1.0, -1.0].as_slice() } {
+                let t = sign * t;
+                let sinh_t = t.sinh();
+                let u = (std::f64::consts::FRAC_PI_2 * sinh_t).tanh();
+                let x = mid + half * u;
+                if x <= lo || x >= hi {
+                    continue;
+                }
+                // dx/dt = half * (pi/2 cosh t) / cosh^2(pi/2 sinh t)
+                let cosh_term = (std::f64::consts::FRAC_PI_2 * sinh_t).cosh();
+                let dxdt = half * std::f64::consts::FRAC_PI_2 * t.cosh()
+                    / (cosh_term * cosh_term);
+                if dxdt == 0.0 {
+                    continue;
+                }
+                sum += f(expr, x)? * dxdt;
+            }
+            k += 1;
+        }
+        let est = sum * h;
+        if !est.is_finite() {
+            return None;
+        }
+        if let Some(p) = prev {
+            if (est - p).abs() <= 1e-10 * (1.0 + est.abs()) {
+                return Some(est);
+            }
+        }
+        prev = Some(est);
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -753,10 +843,28 @@ fn diff(a: &str, b: &str, x: f64) -> Option<f64> {
 /// asymptote it stays at (or grows beyond) that magnitude, so
 /// the candidate is rejected instead of reported as a root.
 fn collapsed(a: &str, b: &str, x: f64, initial_scale: f64) -> bool {
+    collapsed_in(a, b, x, initial_scale, None)
+}
+
+/// Like [`collapsed`], but at a range endpoint only the
+/// interior side must collapse: an exact intersection at a
+/// domain edge (sqrt(x) vs 0 at x=0 on [0,4]) is genuine even
+/// though the exterior probe is undefined.
+fn collapsed_in(
+    a: &str,
+    b: &str,
+    x: f64,
+    initial_scale: f64,
+    range: Option<(f64, f64)>,
+) -> bool {
     let h = 1e-6 * (1.0 + x.abs());
     let limit = (0.25 * initial_scale).max(1e-6);
-    match (diff(a, b, x - h), diff(a, b, x + h)) {
-        (Some(l), Some(r)) => l.abs() <= limit && r.abs() <= limit,
+    let left = diff(a, b, x - h).map(|v| v.abs() <= limit);
+    let right = diff(a, b, x + h).map(|v| v.abs() <= limit);
+    match (left, right, range) {
+        (Some(l), Some(r), _) => l && r,
+        (None, Some(r), Some((lo, _))) if x <= lo => r,
+        (Some(l), None, Some((_, hi))) if x >= hi => l,
         _ => false,
     }
 }
@@ -898,11 +1006,12 @@ fn refine_tangent(
 /// magnitude + continuity guards rather than reported.
 pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<Intersection> {
     const GRID: usize = 1000;
-    if !(hi > lo) {
+    if !valid_range(lo, hi) {
         return Vec::new();
     }
     let visible: Vec<usize> = functions
         .iter()
+        .take(MAX_GRAPH_FUNCTIONS)
         .enumerate()
         .filter(|(_, f)| f.visible && !f.expr.trim().is_empty())
         .map(|(i, _)| i)
@@ -912,7 +1021,7 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
         .iter()
         .map(|&i| {
             (0..=GRID)
-                .map(|k| f(&functions[i].expr, lo + (hi - lo) * k as f64 / GRID as f64))
+                .map(|k| f(&functions[i].expr, grid_x(lo, hi, k, GRID)))
                 .collect()
         })
         .collect();
@@ -953,7 +1062,7 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
                 }
             };
             for k in 0..=GRID {
-                let x = lo + (hi - lo) * k as f64 / GRID as f64;
+                let x = grid_x(lo, hi, k, GRID);
                 if ds[k] == Some(0.0) {
                     // Exact grid crossing/touch: require finite
                     // neighbours that have collapsed toward it,
@@ -965,7 +1074,7 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
                         .filter_map(|n| ds[n])
                         .map(f64::abs)
                         .fold(0.0, f64::max);
-                    if scale > 0.0 && collapsed(a, b, x, scale) {
+                    if scale > 0.0 && collapsed_in(a, b, x, scale, Some((lo, hi))) {
                         push(x, &mut out);
                     }
                 }
@@ -974,7 +1083,7 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
                 }
                 if let (Some(d0), Some(d1)) = (ds[k], ds[k + 1]) {
                     if d0 != 0.0 && d1 != 0.0 && (d0 < 0.0) != (d1 < 0.0) {
-                        let x1 = lo + (hi - lo) * (k + 1) as f64 / GRID as f64;
+                        let x1 = grid_x(lo, hi, k + 1, GRID);
                         if let Some(root) = bisect_diff(a, b, x, x1, d0, d1) {
                             push(root, &mut out);
                         }
@@ -1000,13 +1109,12 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
                 if a0 > am || a0 > ap || (a0 == am && a0 == ap) {
                     continue;
                 }
-                let step = (hi - lo) / GRID as f64;
-                let x = lo + step * k as f64;
+                let x = grid_x(lo, hi, k, GRID);
                 if let Some(touch) = refine_tangent(
                     a,
                     b,
-                    x - step,
-                    x + step,
+                    grid_x(lo, hi, k - 1, GRID),
+                    grid_x(lo, hi, k + 1, GRID),
                     am.max(ap),
                     if d0 < 0.0 { -1.0 } else { 1.0 },
                 ) {
@@ -1025,16 +1133,10 @@ pub fn intersection_summary(points: &[Intersection]) -> String {
     if points.is_empty() {
         return "No intersections of visible functions in range".into();
     }
-    let fmt = |v: f64| {
-        if v.abs() < 0.000_05 {
-            "0".to_string()
-        } else {
-            format!("{v:.4}")
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string()
-        }
-    };
+    // Same formatter as analysis_summary: small/huge values
+    // keep their scale in scientific notation instead of
+    // rounding to 0 or printing full decimal.
+    let fmt = fmt_summary;
     let shown: Vec<String> = points
         .iter()
         .take(4)
@@ -1437,5 +1539,53 @@ mod tests {
             sample_visible(&many, -1.0, 1.0, 4, 2.0).len(),
             MAX_GRAPH_FUNCTIONS
         );
+    }
+    #[test]
+    fn tangential_roots_and_endpoint_intersection() {
+        let roots = find_roots("(x-1.373)^2", -5.0, 5.0);
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        close(roots[0], 1.373, 1e-6);
+        // Near-miss is not a root.
+        assert!(find_roots("(x-1.373)^2+0.001", -5.0, 5.0).is_empty());
+        // Exact intersection at a domain edge.
+        let pts = find_intersections(
+            &[GraphFunction::new("sqrt(x)"), GraphFunction::new("0")],
+            0.0,
+            4.0,
+        );
+        assert_eq!(pts.len(), 1, "{pts:?}");
+        close(pts[0].x, 0.0, 1e-9);
+        // Over-cap function list is bounded like sample_visible.
+        let many: Vec<GraphFunction> = (0..20)
+            .map(|i| GraphFunction::new(format!("x+{i}")))
+            .collect();
+        let pts = find_intersections(&many, -1.0, 1.0);
+        assert!(pts.iter().all(|p| p.second < MAX_GRAPH_FUNCTIONS));
+        // Huge opposite-signed range does not degenerate.
+        let pts = find_intersections(
+            &[GraphFunction::new("x"), GraphFunction::new("0")],
+            -1e308,
+            1e308,
+        );
+        assert_eq!(pts.len(), 1, "{pts:?}");
+    }
+
+    #[test]
+    fn scaled_kink_and_improper_integrals() {
+        assert!(derivative("0.0001*abs(x)", 0.0).is_none());
+        close(integrate("1/sqrt(x)", 0.0, 1.0).unwrap(), 2.0, 1e-8);
+        close(integrate("ln(x)", 0.0, 1.0).unwrap(), -1.0, 1e-8);
+        // Divergent endpoint singularity refused.
+        assert!(integrate("1/x", 0.0, 1.0).is_none());
+        // Undefined on part of the interval still refused.
+        assert!(integrate("sqrt(x)", -1.0, 4.0).is_none());
+        // Small intersection keeps its scale in the summary.
+        let s = intersection_summary(&[Intersection {
+            x: 0.00004,
+            y: 1.0,
+            first: 0,
+            second: 1,
+        }]);
+        assert!(s.contains("4e-5"), "{s}");
     }
 }
