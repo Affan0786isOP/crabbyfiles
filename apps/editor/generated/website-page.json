@@ -1,0 +1,31 @@
+{
+  "generated_from": "apps/editor/app.toml",
+  "name": "Crabby Editor",
+  "slug": "editor",
+  "tier": 2,
+  "pitch": "A tabbed text editor with syntax highlighting and find/replace, on Crabby's own engine.",
+  "category": "text-editor",
+  "accent": "#5B8C5A",
+  "icon_master": "assets/icons/suite/crabby-text-editor.svg",
+  "path": "/apps/editor",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/text-editor",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-editor",
+  "honest_limits": [
+    "Crate/binary is crabby-text-editor today; crabby-editor is the target package id.",
+    "Not an IDE: no debugger; language-server support is an opt-in client for a user-configured external server, none bundled or spawned by default.",
+    "Outline and folding are lexical, not parser-based; CJK encodings are not guessed.",
+    "Chrome localized en/fr/de/es; document content and status messages are not translated.",
+    "File associations are proposed, not registered with any OS; no default-handler claim.",
+    "Unsigned and not yet released as a standalone download."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Editor is the Crabby suite text editor on the shared pure-Rust UI engine: tabbed editing with syntax highlighting for Rust, Python, JavaScript, TypeScript, JSON, TOML, Markdown, shell, C, C++, Go, HTML, CSS and YAML, plain and regex find/replace, multi-cursor editing, code folding, a lexical outline sidebar and minimap, VS Code-style snippets, a command palette and Light/Dark/Glass themes. Files keep their detected encoding and line endings on save (UTF-8/16/32 with or without BOM, Windows-1252 fallback), saves are atomic with symlink and overwrite-confirmation guards, and a per-user session file restores tabs and recovers unsaved buffers after a crash. An opt-in language-server client (nothing spawned by default, no server bundled) adds diagnostics, completion, hover, go-to-definition, references, rename and formatting when the user configures a server command. Chrome is localized en/fr/de/es. Honest limits: it is not an IDE, outline and folding are lexical rather than parser-based, CJK encodings are not guessed, and it is not yet released as a standalone download."
+}
