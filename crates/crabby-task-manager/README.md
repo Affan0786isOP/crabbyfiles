@@ -22,6 +22,13 @@ dependencies. It does not depend on the file-explorer app crate.
   (per-core: 100% is one fully busy core), RSS memory, thread count
   and total CPU time. CPU/memory cells get a heat tint. Updates every
   second; sorting is stable so rows don't jitter.
+- **Resource Monitor** — network down/up and disk read/write rates
+  with 60-sample history graphs, per-interface and per-disk rows
+  (rate, busy %, cumulative kernel totals, error/drop counts).
+  Totals exclude loopback and partitions/virtual layers. A rate
+  that has not been measured yet (first sample, a device that just
+  appeared, a counter reset) shows as `—`/“sampling…”, never as a
+  fake `0 B/s`; a genuinely idle device does show `0 B/s`.
 
 ## What it does
 
@@ -51,11 +58,17 @@ DEFLATE) is in the crate — no image dependencies.
 ## Platform status
 
 - **Linux**: full sampler reading `/proc` directly (stat, status,
-  cmdline, meminfo, loadavg, uptime; usernames from `/etc/passwd`).
+  cmdline, meminfo, loadavg, uptime; usernames from `/etc/passwd`;
+  network from `/proc/net/dev`, disk from `/proc/diskstats`, stall
+  pressure from `/proc/pressure/*` when present). Each counter
+  source is tracked separately: if one file is unreadable, only
+  that half of the Resource Monitor reports unavailable.
 - **Windows**: compiles; kill goes through `taskkill` (`/F` for force).
   The process/system sampler is not wired yet — the window says so
-  instead of inventing numbers.
-- **macOS**: compiles with the same honest empty sampler for now.
+  instead of inventing numbers. Network/disk I/O counters likewise
+  show an explicit “not available on this platform yet” state.
+- **macOS**: compiles with the same honest empty sampler for now,
+  including the same explicit I/O-counters-unavailable state.
 
 ## Layout
 
@@ -63,6 +76,10 @@ DEFLATE) is in the crate — no image dependencies.
   with history, sort/filter, guarded kill, formatting, CLI parsing,
   PNG encoder. Unit-tested, including a real SIGTERM of a child
   process and PNG round-trips through the engine's own decoder.
+- `src/resource.rs` — Resource Monitor model: strict
+  `/proc/net/dev` + `/proc/diskstats` parsers (malformed rows drop
+  whole), per-source availability, `Option` rates (unmeasured is
+  `None`, not zero), history ring buffers.
 - `src/main.rs` — the window: Light/Dark/Glass themes from the `ui`
   crate, KPI cards, process table, input.
 

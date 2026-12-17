@@ -19,6 +19,7 @@ pub use resource::{
     filter_net,
     group_by_name,
     human_rate,
+    is_whole_disk_name,
     parse_diskstats,
     parse_net_dev,
     parse_pressure,
@@ -27,9 +28,11 @@ pub use resource::{
     // from the system-tools round; the resource module's versions
     // (full counters / single PSI file) keep distinct names.
     parse_proc_io as parse_proc_io_counters,
+    rate_label,
     sample_resources,
     sort_disk_rates,
     sort_net_rates,
+    CounterSource,
     DiskRate,
     DiskStat,
     NetDev,
