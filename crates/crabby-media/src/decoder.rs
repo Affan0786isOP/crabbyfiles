@@ -5,7 +5,9 @@
 //! tags + seek map) but not synthesized yet — that limit is
 //! reported, never faked. MP4/M4A audio (AAC/ALAC) is
 //! likewise probed via [`crate::mp4`] and reported
-//! indexed-only with its real codec/rate/channels.
+//! indexed-only with its real codec/rate/channels, and raw
+//! ADTS AAC is frame-indexed via [`crate::aac`] (exact
+//! duration/seek cues) with synthesis named as missing.
 //!
 //! No external crates (ADR 0002): RIFF, FLAC (RFC 9639) and MPEG
 //! audio frame headers are parsed by hand. Decoders are streaming
@@ -147,6 +149,14 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         let mut bytes = Vec::new();
         file.seek(SeekFrom::Start(0))?;
         file.read_to_end(&mut bytes)?;
+        // ADTS AAC shares the 0xFFF sync prefix with MPEG
+        // audio; layer bits 00 separate it (reserved in MP3).
+        // Check after any ID3v2 tag so tagged .aac files route
+        // to the AAC index instead of failing MP3 parsing.
+        let start = crate::mp3::audio_start(&bytes);
+        if crate::aac::looks_like_adts(&bytes[start.min(bytes.len())..]) {
+            return Ok(Box::new(crate::aac::AacDecoder::new(bytes)?));
+        }
         return Ok(Box::new(Mp3Index::new(bytes)?));
     }
     if head.starts_with(b"OggS") {
@@ -183,7 +193,7 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         return Ok(Box::new(AiffDecoder::new(bytes)?));
     }
     Err(DecodeError::Unsupported(format!(
-        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis and MPEG Layers I/II/III decode; Ogg Opus and inter-frame video are indexed only)",
+        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis and MPEG Layers I/II/III decode; Ogg Opus, ADTS AAC and inter-frame video are indexed only)",
         path.display()
     )))
 }
@@ -1374,6 +1384,48 @@ mod tests {
             other => panic!("expected Unsupported, got {:?}", other.map(|_| ())),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adts_aac_probe_is_indexed_only_not_mp3() {
+        // Raw ADTS and ID3-tagged ADTS both route to the AAC
+        // index (layer bits 00), never the MP3 parser.
+        for tagged in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-decoder-aac-{}-{tagged}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("song.aac");
+            let mut bytes = Vec::new();
+            if tagged {
+                bytes.extend_from_slice(b"ID3\x04\x00\x00\x00\x00\x00\x00");
+            }
+            for _ in 0..43 {
+                bytes.extend(crate::aac::test_fixtures::lc_stereo(100));
+            }
+            std::fs::write(&path, &bytes).unwrap();
+
+            let info = probe_audio(&path).unwrap();
+            assert_eq!(info.codec, "AAC LC");
+            assert_eq!(info.format.sample_rate, 44_100);
+            assert_eq!(info.format.channels, 2);
+            assert_eq!(info.total_frames, Some(43 * 1024));
+            assert!((info.duration_secs.unwrap() - 43.0 * 1024.0 / 44_100.0).abs() < 1e-9);
+            assert!(!info.decodable);
+            let reason = info.unsupported_reason.as_deref().unwrap();
+            assert!(reason.contains("IMDCT"), "{reason}");
+
+            let mut dec = open_decoder(&path).unwrap();
+            assert_eq!(dec.codec_name(), "AAC LC");
+            assert!(!dec.decodable());
+            let mut out = Vec::new();
+            assert!(matches!(
+                dec.read_frames(&mut out, 16),
+                Err(DecodeError::Unsupported(_))
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     fn decode_all(bytes: Vec<u8>) -> (AudioFormat, Vec<f32>) {
