@@ -262,7 +262,13 @@ impl StoreState {
                 return Err(bad("unknown record"));
             }
         }
-        if state.history.values().map(|h| h.entries.len()).sum::<usize>() > 4096 {
+        if state
+            .history
+            .values()
+            .map(|h| h.entries.len())
+            .sum::<usize>()
+            > 4096
+        {
             return Err("store state: too much history".into());
         }
         if !seen_channel {
@@ -714,8 +720,7 @@ mod tests {
     fn decode_rejects_unsafe_ids_and_negative_epochs() {
         let bad_id = "crabby-store-state v1\nchannel: stable\ninstalled: ../evil|1.0.0\n";
         assert!(StoreState::decode(bad_id).is_err());
-        let bad_epoch =
-            "crabby-store-state v1\nchannel: stable\nlast-seen-manifest-epoch: -5\n";
+        let bad_epoch = "crabby-store-state v1\nchannel: stable\nlast-seen-manifest-epoch: -5\n";
         assert!(StoreState::decode(bad_epoch).is_err());
         let empty_channel = "crabby-store-state v1\nchannel: \n";
         assert!(StoreState::decode(empty_channel).is_err());

@@ -644,7 +644,8 @@ impl App {
         self.scroll_rows = if rows >= 0 {
             self.scroll_rows.saturating_add(rows as usize)
         } else {
-            self.scroll_rows.saturating_sub(rows.unsigned_abs() as usize)
+            self.scroll_rows
+                .saturating_sub(rows.unsigned_abs() as usize)
         };
     }
 
@@ -845,9 +846,7 @@ impl App {
                 None => ("category:all", "All apps".to_string()),
                 Some(Category::Files) => ("category:files", "Files".to_string()),
                 Some(Category::System) => ("category:system", "System".to_string()),
-                Some(Category::Developer) => {
-                    ("category:developer", "Developer tools".to_string())
-                }
+                Some(Category::Developer) => ("category:developer", "Developer tools".to_string()),
                 Some(Category::Productivity) => {
                     ("category:productivity", "Productivity".to_string())
                 }
@@ -1497,10 +1496,8 @@ impl App {
                                         now_unix(),
                                     );
                                     if !decision.is_offer() {
-                                        self.status = format!(
-                                            "Update held by policy: {}",
-                                            decision.label()
-                                        );
+                                        self.status =
+                                            format!("Update held by policy: {}", decision.label());
                                         return;
                                     }
                                 }
@@ -2802,7 +2799,11 @@ impl App {
     /// Advance simulated downloads / verify / install stages.
     /// Real downloads are driven by `poll_remote`, never simulated.
     fn tick(&mut self, dt: f64) {
-        let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
         self.poll_remote();
         let ids: Vec<String> = self.catalog.apps.iter().map(|a| a.id.clone()).collect();
         for id in ids {
@@ -2811,9 +2812,7 @@ impl App {
                     if !self.real_downloading.contains(&id) =>
                 {
                     *self.download_secs.entry(id.clone()).or_insert(0.0) += dt;
-                    let next = progress
-                        .downloaded
-                        .saturating_add((DEMO_RATE * dt) as u64);
+                    let next = progress.downloaded.saturating_add((DEMO_RATE * dt) as u64);
                     let _ = self
                         .store
                         .apply(&id, StoreEvent::DownloadProgressed { downloaded: next });
@@ -4315,8 +4314,7 @@ fn cli_channel_gate(args: &[String], manifest: &Manifest) -> Result<(), String> 
 
 fn read_bounded(path: &str, max: u64, what: &str) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {what} {path}: {e}"))?;
     let mut buf = Vec::new();
     file.take(max + 1)
         .read_to_end(&mut buf)
@@ -4331,10 +4329,7 @@ fn same_path(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    match (
-        std::fs::canonicalize(a),
-        std::fs::canonicalize(b),
-    ) {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }
@@ -4416,9 +4411,22 @@ fn run_cli(args: &[String]) -> Option<i32> {
         // instead of silently taking the first (--installed is
         // the documented repeatable exception).
         for flag in [
-            "--pubkey", "--stage-dir", "--install-dir", "--manifest-url", "--manifest-file",
-            "--base-dir", "--base-file", "--from-version", "--seed-file", "--out", "--home",
-            "--cache-dir", "--channel", "--version", "--delta-url", "--app-id",
+            "--pubkey",
+            "--stage-dir",
+            "--install-dir",
+            "--manifest-url",
+            "--manifest-file",
+            "--base-dir",
+            "--base-file",
+            "--from-version",
+            "--seed-file",
+            "--out",
+            "--home",
+            "--cache-dir",
+            "--channel",
+            "--version",
+            "--delta-url",
+            "--app-id",
         ] {
             if args.iter().filter(|a| *a == flag).count() > 1 {
                 return Err(format!("{flag} given more than once"));
@@ -4644,10 +4652,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .as_ref()
                 .map(|b| hex_encode(&foundation::crypto::sha256(b)));
             let installed_version = match arg_value(args, "--from-version") {
-                Some(raw) => Some(
-                    Version::parse(raw)
-                        .ok_or_else(|| format!("bad --from-version {raw:?}"))?,
-                ),
+                Some(raw) => {
+                    Some(Version::parse(raw).ok_or_else(|| format!("bad --from-version {raw:?}"))?)
+                }
                 None => None,
             };
             let plan = plan_download(&entry, installed_version.as_ref(), base_sha.as_deref());
@@ -5116,7 +5123,7 @@ fn main() {
             app.scroll_rows = 2;
             draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
             for _ in 0..64 {
-                if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.task-manager") {
+                if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.notes") {
                     break;
                 }
                 app.handle_key(Key::Tab, Modifiers::NONE);
@@ -5965,7 +5972,7 @@ mod gui_wiring_tests {
         // and non-selected group members are not Tab stops.
         let mut seen = Vec::new();
         for _ in 0..24 {
-            if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.task-manager") {
+            if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.notes") {
                 break;
             }
             assert!(app.handle_key(Key::Tab, Modifiers::NONE));
@@ -5976,7 +5983,7 @@ mod gui_wiring_tests {
         }
         assert_eq!(
             app.a11y.focused_id(),
-            Some("app-action:com.crabbyfiles.task-manager"),
+            Some("app-action:com.crabbyfiles.notes"),
             "{seen:?}"
         );
         assert!(seen.iter().any(|id| id == "search"), "{seen:?}");
@@ -5997,8 +6004,24 @@ mod gui_wiring_tests {
         ));
         assert_ne!(
             app.a11y.focused_id(),
-            Some("app-action:com.crabbyfiles.task-manager")
+            Some("app-action:com.crabbyfiles.notes")
         );
+        // The catalog overflows: the scroll control is a Tab
+        // stop and Enter on it reveals later apps.
+        assert!(app.a11y.focus("scroll-down"));
+        for _ in 0..3 {
+            assert!(app.handle_key(Key::Enter, Modifiers::NONE));
+            drawn(&mut app);
+            assert!(app.a11y.focus("scroll-down"));
+        }
+        assert!(app.scroll_rows > 0);
+        assert!(
+            app.hits
+                .entries()
+                .any(|(_, id, _)| id == "app-action:com.crabbyfiles.task-manager")
+        );
+        app.scroll_rows = 0;
+        drawn(&mut app);
         // Ctrl+F focuses search; Enter there lands on the first
         // app card; arrows select without opening; Enter opens.
         assert!(app.handle_key(
@@ -6013,7 +6036,7 @@ mod gui_wiring_tests {
         assert_eq!(app.a11y.focused_id(), Some("app:com.crabbyfiles.files"));
         assert!(app.handle_key(Key::Down, Modifiers::NONE));
         drawn(&mut app);
-        assert_eq!(app.selected, "com.crabbyfiles.task-manager");
+        assert_eq!(app.selected, "com.crabbyfiles.browser");
         assert!(app.view == View::Home, "arrow selects, does not open");
         assert!(app.handle_key(Key::Enter, Modifiers::NONE));
         assert!(app.view == View::Detail);
@@ -6025,7 +6048,7 @@ mod gui_wiring_tests {
         drawn(&mut app);
         assert_eq!(
             app.a11y.focused_id(),
-            Some("app:com.crabbyfiles.task-manager")
+            Some("app:com.crabbyfiles.browser")
         );
         // Nav arrows switch views (selection follows focus);
         // Alt+U opens the channel dialog modally on the current
@@ -6120,7 +6143,7 @@ mod gui_wiring_tests {
                     assert_eq!(role("nav:home"), Some("list item"));
                     assert_eq!(role("app:com.crabbyfiles.files"), Some("list item"));
                     assert_eq!(
-                        role("app-action:com.crabbyfiles.task-manager"),
+                        role("app-action:com.crabbyfiles.browser"),
                         Some("push button")
                     );
                     assert_eq!(role("status"), Some("status bar"));
@@ -6128,9 +6151,9 @@ mod gui_wiring_tests {
                     assert!(card.state.selected);
                     assert!(card.name.contains("CrabbyFiles"), "{}", card.name);
                     let action = node
-                        .find_by_action_id("app-action:com.crabbyfiles.task-manager")
+                        .find_by_action_id("app-action:com.crabbyfiles.browser")
                         .unwrap();
-                    assert_eq!(action.name, "Update Crabby Task Manager");
+                    assert_eq!(action.name, "Get Crabby Browser");
                 }
                 "detail" => {
                     assert_eq!(role("detail-back"), Some("push button"));
@@ -6209,7 +6232,7 @@ mod gui_wiring_tests {
             mode: ui::SelectMode::Replace,
         });
         assert!(app.poll_a11y_commands());
-        assert_eq!(app.selected, "com.crabbyfiles.task-manager");
+        assert_eq!(app.selected, "com.crabbyfiles.browser");
         assert!(app.view == View::Home);
         // Focus on a nav item switches to that view.
         app.a11y_shared.push_command(ui::A11yCommand::Focus {
