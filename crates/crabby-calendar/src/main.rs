@@ -715,6 +715,13 @@ impl App {
         self.sync_rx.is_some()
     }
 
+    /// True when the next CalDAV round will be an RFC 6578
+    /// incremental sync-collection (a token is stored and the
+    /// server has not refused the report).
+    fn incremental_sync(&self) -> bool {
+        self.caldav_session.sync_token.is_some() && !self.caldav_session.sync_unsupported
+    }
+
     fn sync_label(&self) -> String {
         if self.is_syncing() {
             return "CalDAV syncing...".into();
@@ -2106,7 +2113,11 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw(
             p,
-            "Click to configure CalDAV",
+            if app.incremental_sync() {
+                "Incremental \u{b7} click to configure"
+            } else {
+                "Click to configure CalDAV"
+            },
             card.x() + 14.0,
             card.y() + 56.0,
             11.0,
@@ -3156,6 +3167,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
             let state_line = if app.is_syncing() {
                 "Syncing...".to_string()
+            } else if app.incremental_sync() {
+                format!("{} \u{b7} incremental sync on", app.sync_label())
             } else {
                 app.sync_label()
             };
