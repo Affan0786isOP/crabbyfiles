@@ -11577,7 +11577,8 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected:?} in {text}");
         }
-    
+    }
+
     fn path_of_id(el: &Element, id: &str, path: &mut Vec<usize>) -> Option<Vec<usize>> {
         if el.attr("id") == Some(id) {
             return Some(path.clone());

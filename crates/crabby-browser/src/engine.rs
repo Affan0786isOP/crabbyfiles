@@ -1601,6 +1601,19 @@ pub struct Selector {
     pub specificity: (u32, u32, u32),
 }
 
+impl Selector {
+    /// `::before`/`::after` on the last compound, if any.
+    pub fn pseudo_element(&self) -> Option<PseudoClass> {
+        self.parts.last().and_then(|last| {
+            last.pseudos.iter().find_map(|p| match p {
+                PseudoClass::Before => Some(PseudoClass::Before),
+                PseudoClass::After => Some(PseudoClass::After),
+                _ => None,
+            })
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimpleSelector {
     pub tag: Option<String>,
@@ -1665,6 +1678,10 @@ pub enum PseudoClass {
     /// inside the argument are invalid and drop the selector;
     /// `:scope` inside is not modeled and also drops it.
     Has(Vec<RelativeSelector>),
+    /// `::before` generated content (last compound only).
+    Before,
+    /// `::after` generated content (last compound only).
+    After,
     Never,
 }
 
@@ -1771,6 +1788,10 @@ impl SimpleSelector {
         let type_count = ctx.siblings.iter().filter(|e| e.tag == el.tag).count() as i32;
         self.pseudos.iter().all(|pseudo| match pseudo {
             PseudoClass::Never => false,
+            // Pseudo-element rules match the originating
+            // element; computed_style routes them to the
+            // generated box instead of the element itself.
+            PseudoClass::Before | PseudoClass::After => true,
             PseudoClass::Root => path.len() == 1,
             PseudoClass::Empty => el.children.iter().all(|n| match n {
                 Node::Element(_) => false,
@@ -3594,12 +3615,18 @@ fn parse_compound(
                     // Pseudo-elements are invalid inside :has().
                     return None;
                 }
-                if pseudo_element {
-                    // ::before/::after/first-line etc. generate
-                    // boxes this engine does not create; the rule
-                    // does not apply to the element itself.
+                if pseudo_element || matches!(name.as_str(), "before" | "after") {
+                    // ::before/::after generate content boxes
+                    // (string/attr content). Other pseudo-
+                    // elements (first-line, selection, ...)
+                    // generate boxes this engine does not
+                    // create; the rule does not apply.
                     spec.2 += 1;
-                    simple.pseudos.push(PseudoClass::Never);
+                    simple.pseudos.push(match name.as_str() {
+                        "before" => PseudoClass::Before,
+                        "after" => PseudoClass::After,
+                        _ => PseudoClass::Never,
+                    });
                 } else {
                     let (pseudo, pseudo_spec) = parse_pseudo(&name, arg, in_has, depth)?;
                     spec.0 += pseudo_spec.0;
@@ -4471,9 +4498,45 @@ pub fn propagate_root_overflow(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+impl TextTransform {
+    pub fn apply(&self, word: &str) -> String {
+        match self {
+            TextTransform::None => word.to_string(),
+            TextTransform::Uppercase => word.to_uppercase(),
+            TextTransform::Lowercase => word.to_lowercase(),
+            TextTransform::Capitalize => {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => {
+                        first.to_uppercase().collect::<String>() + chars.as_str()
+                    }
+                    None => String::new(),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ComputedStyle {
     pub color: CssColor,
+    /// Accumulated group opacity (own `opacity` multiplied
+    /// into the inherited accumulation at computed time).
+    /// Applies to text/background/border alpha; images and
+    /// form controls are not faded (labeled limit).
+    pub opacity: f32,
+    pub text_transform: TextTransform,
+    /// Raw `content` value for ::before/::after.
+    pub content: Option<String>,
     pub background: Option<CssColor>,
     pub font_size: f32,
     /// `font-family` stack (inherited); empty = default UI font.
@@ -4634,6 +4697,9 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         ComputedStyle {
             color: CssColor::BLACK,
+            opacity: 1.0,
+            text_transform: TextTransform::None,
+            content: None,
             background: None,
             font_size: 16.0,
             font_family: Vec::new(),
@@ -4756,6 +4822,8 @@ const NONE_TAGS: [&str; 12] = [
 fn ua_style(el: &Element, parent: &ComputedStyle) -> ComputedStyle {
     let mut s = ComputedStyle {
         color: parent.color,
+        opacity: parent.opacity,
+        text_transform: parent.text_transform,
         font_size: parent.font_size,
         font_family: parent.font_family.clone(),
         bold: parent.bold,
@@ -5696,6 +5764,9 @@ fn resolve_custom_properties(props: &mut [(String, Option<String>)], declared: &
 fn restore_unset(style: &mut ComputedStyle, snapshot: &ComputedStyle, name: &str) {
     match name {
         "color" => style.color = snapshot.color,
+        "opacity" => style.opacity = snapshot.opacity,
+        "text-transform" => style.text_transform = snapshot.text_transform,
+        "content" => style.content = snapshot.content.clone(),
         "background" | "background-color" => style.background = snapshot.background,
         "font-size" => style.font_size = snapshot.font_size,
         "font-weight" => style.bold = snapshot.bold,
@@ -5966,6 +6037,30 @@ fn apply_declarations(
             }
             "text-decoration" | "text-decoration-line" => {
                 style.underline = v.contains("underline");
+            }
+            "opacity" => {
+                let t = v.trim();
+                let parsed = if let Some(pct) = t.strip_suffix('%') {
+                    pct.trim().parse::<f32>().ok().map(|n| n / 100.0)
+                } else {
+                    t.parse::<f32>().ok()
+                };
+                if let Some(own) = parsed {
+                    // Snapshot holds the inherited accumulation;
+                    // later declarations override, not multiply.
+                    style.opacity = snapshot.opacity * own.clamp(0.0, 1.0);
+                }
+            }
+            "text-transform" => {
+                style.text_transform = match v.trim().to_ascii_lowercase().as_str() {
+                    "uppercase" => TextTransform::Uppercase,
+                    "lowercase" => TextTransform::Lowercase,
+                    "capitalize" => TextTransform::Capitalize,
+                    _ => TextTransform::None,
+                };
+            }
+            "content" => {
+                style.content = Some(v.trim().to_string());
             }
             "display" => {
                 style.display = match v.trim().to_ascii_lowercase().as_str() {
@@ -6763,7 +6858,10 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
                 .media
                 .as_ref()
                 .is_none_or(|media| media.matches(&doc.media_env));
-            if media_ok && rule.selector.matches(path) {
+            if media_ok
+                && rule.selector.pseudo_element().is_none()
+                && rule.selector.matches(path)
+            {
                 matched.push((rule.selector.specificity, order, &rule.declarations));
             }
             order += 1;
@@ -6782,6 +6880,133 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
     }
     apply_declarations(&mut style, &decls, &parent.custom_properties);
     style
+}
+
+/// Computed style + resolved text for an element's
+/// `::before`/`::after` generated box, when a matching rule
+/// sets a usable `content` (quoted strings and `attr()`
+/// concatenated; `none`/`normal`/empty-with-no-string and
+/// `display: none` generate no box). Counters, `url()` and
+/// quote keywords are not modeled and contribute nothing.
+fn pseudo_content(
+    doc: &Document,
+    path: &[&Element],
+    element_style: &ComputedStyle,
+    which: &PseudoClass,
+) -> Option<(String, ComputedStyle)> {
+    let el = path.last().unwrap();
+    let mut style = ComputedStyle {
+        color: element_style.color,
+        opacity: element_style.opacity,
+        text_transform: element_style.text_transform,
+        font_size: element_style.font_size,
+        font_family: element_style.font_family.clone(),
+        bold: element_style.bold,
+        italic: element_style.italic,
+        align: element_style.align,
+        line_height: element_style.line_height,
+        monospace: element_style.monospace,
+        custom_properties: element_style.custom_properties.clone(),
+        ..ComputedStyle::default()
+    };
+    let mut matched: Vec<((u32, u32, u32), usize, &Vec<(String, String)>)> = Vec::new();
+    let mut order = 0usize;
+    for sheet in &doc.stylesheets {
+        for rule in &sheet.rules {
+            let media_ok = rule
+                .media
+                .as_ref()
+                .is_none_or(|media| media.matches(&doc.media_env));
+            if media_ok
+                && rule.selector.pseudo_element().as_ref() == Some(which)
+                && rule.selector.matches(path)
+            {
+                matched.push((rule.selector.specificity, order, &rule.declarations));
+            }
+            order += 1;
+        }
+    }
+    if matched.is_empty() {
+        return None;
+    }
+    matched.sort_by_key(|(spec, ord, _)| (*spec, *ord));
+    let mut decls: Vec<(String, String)> = Vec::new();
+    for (_, _, rule_decls) in matched {
+        decls.extend(rule_decls.iter().cloned());
+    }
+    apply_declarations(&mut style, &decls, &element_style.custom_properties);
+    if style.display == Display::None {
+        return None;
+    }
+    let raw = style.content.clone()?;
+    let text = resolve_content(&raw, el)?;
+    if text.is_empty() {
+        return None;
+    }
+    Some((text, style))
+}
+
+fn resolve_content(raw: &str, el: &Element) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = raw.trim();
+    if matches!(rest, "none" | "normal") {
+        return None;
+    }
+    let mut saw_string = false;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let after = &rest[quote.len_utf8()..];
+            let mut value = String::new();
+            let mut chars = after.char_indices();
+            let mut consumed = None;
+            while let Some((i, c)) = chars.next() {
+                if c == '\\' {
+                    if let Some((_, escaped)) = chars.next() {
+                        value.push(escaped);
+                    }
+                } else if c == quote {
+                    consumed = Some(i + quote.len_utf8());
+                    break;
+                } else {
+                    value.push(c);
+                }
+            }
+            let consumed = consumed?;
+            saw_string = true;
+            out.push_str(&value);
+            rest = &after[consumed..];
+        } else if let Some(after) = rest.strip_prefix("attr(") {
+            let close = after.find(')')?;
+            let name = after[..close].trim().to_ascii_lowercase();
+            if let Some(value) = el.attr(&name) {
+                out.push_str(value);
+            }
+            saw_string = true;
+            rest = &after[close + 1..];
+        } else {
+            // Unsupported token (counter(), url(), quotes...):
+            // skip one token, contribute nothing.
+            let end = rest
+                .find(|c: char| c.is_whitespace())
+                .unwrap_or(rest.len());
+            // A function token may contain spaces; skip to ')'.
+            let end = if rest[..end].contains('(') {
+                rest.find(')').map(|i| i + 1).unwrap_or(rest.len())
+            } else {
+                end
+            };
+            rest = &rest[end..];
+        }
+    }
+    if saw_string {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 // ------------------------------------------------------------------ layout
@@ -9045,7 +9270,10 @@ impl Ctx<'_> {
                     y: box_y * self.zoom,
                     w: box_w * self.zoom,
                     h: box_h * self.zoom,
-                    color: bg,
+                    color: CssColor {
+                        a: (bg.a as f32 * style.opacity.clamp(0.0, 1.0)) as u8,
+                        ..bg
+                    },
                     radii,
                     z: self.z_key(0),
                     clip: None,
@@ -9053,9 +9281,13 @@ impl Ctx<'_> {
             );
         }
         if style.border_width > 0.0 {
-            let color = style
+            let base_color = style
                 .border_color
                 .unwrap_or(CssColor::rgb(0x99, 0x99, 0x99));
+            let color = CssColor {
+                a: (base_color.a as f32 * style.opacity.clamp(0.0, 1.0)) as u8,
+                ..base_color
+            };
             let bw = style.border_width;
             if radii.is_zero() {
                 for (fx, fy, fw, fh) in [
@@ -9113,6 +9345,12 @@ impl Ctx<'_> {
     ) -> f32 {
         let mut cursor = y;
         let mut inline: Vec<InlineWord> = Vec::new();
+        // ::before generated content opens the inline flow.
+        if let Some((text, pseudo_style)) =
+            pseudo_content(self.doc, path, style, &PseudoClass::Before)
+        {
+            self.collect_inline_text(&text, &pseudo_style, None, &mut inline);
+        }
         let mut list_index = 0usize;
         // (slice start, slice end, desired dy, natural y, height)
         let mut sticky: Vec<(
@@ -9309,6 +9547,12 @@ impl Ctx<'_> {
                     }
                 }
             }
+        }
+        // ::after generated content closes the inline flow.
+        if let Some((text, pseudo_style)) =
+            pseudo_content(self.doc, path, style, &PseudoClass::After)
+        {
+            self.collect_inline_text(&text, &pseudo_style, None, &mut inline);
         }
         if !inline.is_empty() {
             cursor += self.layout_inline(&inline, style, x, cursor, w);
@@ -11293,7 +11537,7 @@ impl Ctx<'_> {
     ) {
         for word in text.split_whitespace() {
             out.push(InlineWord {
-                text: word.to_string(),
+                text: style.text_transform.apply(word),
                 style: style.clone(),
                 link: link.cloned(),
                 atomic: None,
@@ -11465,6 +11709,11 @@ impl Ctx<'_> {
                 } else {
                     link
                 };
+                if let Some((text, pseudo_style)) =
+                    pseudo_content(self.doc, path, &style, &PseudoClass::Before)
+                {
+                    self.collect_inline_text(&text, &pseudo_style, link, out);
+                }
                 for child in &el.children {
                     match child {
                         Node::Text(text) => self.collect_inline_text(text, &style, link, out),
@@ -11483,6 +11732,11 @@ impl Ctx<'_> {
                             );
                         }
                     }
+                }
+                if let Some((text, pseudo_style)) =
+                    pseudo_content(self.doc, path, &style, &PseudoClass::After)
+                {
+                    self.collect_inline_text(&text, &pseudo_style, link, out);
                 }
             }
         }
@@ -11685,7 +11939,10 @@ impl Ctx<'_> {
             y: baseline * self.zoom,
             text,
             size: style.font_size * self.zoom,
-            color: style.color,
+            color: CssColor {
+                a: (style.color.a as f32 * style.opacity.clamp(0.0, 1.0)) as u8,
+                ..style.color
+            },
             bold: style.bold,
             italic: style.italic,
             underline: style.underline,
@@ -17246,5 +17503,46 @@ mod tests {
             .expect("control rounded clip");
         let shape = control_clip.rounded_shapes().next().expect("shape");
         assert_eq!(shape.radii.corners, [(18.0, 18.0); 4]);
+    }
+    #[test]
+    fn generated_content_opacity_and_text_transform() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .note::before{content:"Note: ";color:rgb(9,9,9)}
+            .note::after{content:" (done)"}
+            .tag::before{content:"[" attr(data-kind) "] "}
+            .none::before{content:none}
+            .shout{text-transform:uppercase}
+            .faded{opacity:0.5;background:rgb(10,20,30)}
+            .nested{opacity:50%}
+            </style></head><body>
+            <p class="note">BodyText</p>
+            <p class="tag" data-kind="news">Tagged</p>
+            <p class="none">Plain</p>
+            <p class="shout">quiet words</p>
+            <div class="faded"><p>FadedText</p></div>
+            <div class="nested"><p class="nested">QuarterText</p></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let texts: Vec<&str> = layout
+            .items
+            .iter()
+            .filter_map(|p| match p {
+                Paint::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"Note:"), "{texts:?}");
+        assert!(texts.contains(&"(done)"), "{texts:?}");
+        assert!(texts.contains(&"[news]"), "{texts:?}");
+        assert!(texts.contains(&"QUIET") && texts.contains(&"WORDS"), "{texts:?}");
+        // Opacity fades text alpha and background alpha.
+        assert_eq!(text_color(&layout, "FadedText").a, 127);
+        assert!(layout.items.iter().any(|p| matches!(
+            p,
+            Paint::Fill { color, .. } if color.r == 10 && color.a == 127
+        )));
+        // Nested opacity accumulates (50% of 50%).
+        assert_eq!(text_color(&layout, "QuarterText").a, 63);
     }
 }
