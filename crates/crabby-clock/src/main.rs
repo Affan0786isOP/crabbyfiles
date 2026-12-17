@@ -1218,10 +1218,7 @@ impl App {
                                 let typed_label =
                                     sanitize_input(self.custom_label.trim(), MAX_LABEL_CHARS);
                                 if typed_label.trim().is_empty() {
-                                    format!(
-                                        "{} timer",
-                                        format_duration_ms(duration_ms, false)
-                                    )
+                                    format!("{} timer", format_duration_ms(duration_ms, false))
                                 } else {
                                     typed_label.trim().to_string()
                                 }
@@ -2033,7 +2030,11 @@ fn draw_clock_tab(
         text,
         p,
         toggle,
-        if app.hour12 { app.strings().hour12 } else { app.strings().hour24 },
+        if app.hour12 {
+            app.strings().hour12
+        } else {
+            app.strings().hour24
+        },
         Btn::Normal,
         pal,
         toggle.contains(app.hover),
@@ -2239,12 +2240,37 @@ fn draw_clock_tab(
                 WORLD_CITIES.len()
             )
         };
-        text.draw(p, &text.fit(&label, 12.5, ww - 190.0), wx + 4.0, fy + 22.0, 12.5, pal.muted);
+        text.draw(
+            p,
+            &text.fit(&label, 12.5, ww - 190.0),
+            wx + 4.0,
+            fy + 22.0,
+            12.5,
+            pal.muted,
+        );
         if pages > 1 {
             let prev_r = Rect::new(x + w - 176.0, fy, 84.0, 34.0);
             let next_r = Rect::new(x + w - 84.0, fy, 84.0, 34.0);
-            chrome::button(text, p, prev_r, app.strings().prev, Btn::Normal, pal, prev_r.contains(app.hover), 12.5);
-            chrome::button(text, p, next_r, app.strings().next, Btn::Normal, pal, next_r.contains(app.hover), 12.5);
+            chrome::button(
+                text,
+                p,
+                prev_r,
+                app.strings().prev,
+                Btn::Normal,
+                pal,
+                prev_r.contains(app.hover),
+                12.5,
+            );
+            chrome::button(
+                text,
+                p,
+                next_r,
+                app.strings().next,
+                Btn::Normal,
+                pal,
+                next_r.contains(app.hover),
+                12.5,
+            );
             app.hits.push_semantic(
                 prev_r,
                 "city-page-prev",
@@ -2550,12 +2576,7 @@ fn draw_stopwatch_tab(
     chrome::card(p, panel, pal, glass);
     chrome::heading(text, p, app.strings().laps, lx + 16.0, y + 28.0, pal);
     if app.stopwatch.laps.is_empty() {
-        let lines = text.wrap(
-            app.strings().no_laps,
-            13.0,
-            lw - 32.0,
-            4,
-        );
+        let lines = text.wrap(app.strings().no_laps, 13.0, lw - 32.0, 4);
         for (i, line) in lines.iter().enumerate() {
             text.draw(
                 p,
@@ -2838,12 +2859,7 @@ fn draw_timer_tab(
     // Timer cards grid.
     let gy = cy + 100.0;
     if app.timers.is_empty() {
-        let lines = text.wrap(
-            app.strings().no_timers,
-            14.0,
-            w - 32.0,
-            3,
-        );
+        let lines = text.wrap(app.strings().no_timers, 14.0, w - 32.0, 3);
         for (i, line) in lines.iter().enumerate() {
             text.draw(p, line, x, gy + 24.0 + i as f32 * 21.0, 14.0, pal.muted);
         }
@@ -3168,10 +3184,7 @@ fn draw_focus_tab(
             format_duration_ms(app.focus.focused_ms_total, false),
         ),
         ("Completed today", format!("{today_done}")),
-        (
-            "Focused today",
-            format_duration_ms(today_ms, false),
-        ),
+        ("Focused today", format_duration_ms(today_ms, false)),
     ] {
         text.draw(p, label, rx + 20.0, cy + 16.0, 13.5, pal.muted);
         text.draw_right(p, &value, rx + rw - 20.0, cy + 16.0, 15.0, pal.ink, true);
@@ -3221,12 +3234,7 @@ fn draw_alarms_tab(
         false,
     );
     if app.alarms.is_empty() {
-        let lines = text.wrap(
-            app.strings().no_alarms,
-            14.0,
-            list_w - 16.0,
-            3,
-        );
+        let lines = text.wrap(app.strings().no_alarms, 14.0, list_w - 16.0, 3);
         for (i, line) in lines.iter().enumerate() {
             text.draw(p, line, x, y + 56.0 + i as f32 * 21.0, 14.0, pal.muted);
         }
@@ -3704,7 +3712,7 @@ Usage: crabby-clock [--theme light|dark|glass] [--demo]
                    (demo state; env CRABBY_CLOCK_RENDER too)
   --help           This text
 
-World-clock DST uses current US/EU/AU/NZ/Egypt rule families, not a
+World-clock DST uses current US/EU/AU/NZ/Egypt/Israel/Chile/Cuba rule families, not a
 full timezone database. Alarms ring only while Crabby Clock
 is running. Search filters cities; the star pins a city to
 the top of the world list; stopwatch laps show the
@@ -4146,6 +4154,10 @@ fn main() {
 mod gui_wiring_tests {
     use super::*;
 
+    fn city_index(name: &str) -> usize {
+        WORLD_CITIES.iter().position(|c| c.name == name).unwrap()
+    }
+
     #[test]
     fn city_selection_and_sort_toggle() {
         let mut app = App::new(
@@ -4156,8 +4168,9 @@ mod gui_wiring_tests {
             None,
             None,
         );
-        app.activate("city:6");
-        assert_eq!(app.selected_city, 6);
+        let ny = city_index("New York");
+        app.activate(&format!("city:{ny}"));
+        assert_eq!(app.selected_city, ny);
         assert!(app.status.contains("New York"), "{}", app.status);
         app.activate("sort-offset");
         assert!(app.sort_by_offset);
@@ -4169,7 +4182,10 @@ mod gui_wiring_tests {
     fn help_lists_every_dst_family_including_egypt() {
         // dst.rs implements US/EU/Australia/NewZealand/Egypt;
         // the help text must not omit Egypt (Cairo) again.
-        assert!(HELP.contains("US/EU/AU/NZ/Egypt"), "{HELP}");
+        assert!(
+            HELP.contains("US/EU/AU/NZ/Egypt/Israel/Chile/Cuba"),
+            "{HELP}"
+        );
         let cairo = WORLD_CITIES
             .iter()
             .find(|c| c.name == "Cairo")
@@ -4251,12 +4267,14 @@ mod gui_wiring_tests {
             Some(DEMO_NOW_UNIX),
         );
         // Pin Tokyo then Mumbai: pin order wins over catalogue.
-        app.activate("pin:18");
-        app.activate("pin:15");
+        let tokyo = city_index("Tokyo");
+        let mumbai = city_index("Mumbai");
+        app.activate(&format!("pin:{tokyo}"));
+        app.activate(&format!("pin:{mumbai}"));
         let names: Vec<&str> = app.visible_cities().iter().map(|(_, c)| c.name).collect();
-        assert_eq!(&names[..3], &["Tokyo", "Mumbai", "Honolulu"]);
+        assert_eq!(&names[..3], &["Tokyo", "Mumbai", "Pago Pago"]);
         app.activate("hour12"); // -> 24-hour
-        app.activate("city:18"); // select Tokyo
+        app.activate(&format!("city:{tokyo}")); // select Tokyo
         app.activate("sw-toggle"); // stopwatch running
         app.activate("custom-step:10");
         // A fresh app over the same store restores everything.
@@ -4275,7 +4293,7 @@ mod gui_wiring_tests {
         assert_eq!(back.custom_minutes, 15);
         // Unpinning persists too.
         let mut back = back;
-        back.activate("pin:18");
+        back.activate(&format!("pin:{}", city_index("Tokyo")));
         let again = App::new(
             ThemeKind::Light,
             false,
@@ -4603,9 +4621,11 @@ mod gui_wiring_tests {
         assert!(role_name("theme:light").3, "active theme checked");
         assert_eq!(role_name("city-search").0, "entry");
         assert_eq!(role_name("hour12").0, "toggle button");
-        let city = role_name("city:6");
+        // First page shows the westernmost cities; Pago Pago
+        // leads the catalogue.
+        let city = role_name(&format!("city:{}", city_index("Pago Pago")));
         assert_eq!(city.0, "list item");
-        assert!(city.1.contains("New York"), "{}", city.1);
+        assert!(city.1.contains("Pago Pago"), "{}", city.1);
         // The bridge snapshot is the same tree.
         let (snapshot, _gen) = app.a11y_shared.snapshot();
         assert!(snapshot
@@ -4800,5 +4820,63 @@ mod gui_wiring_tests {
         app.next_id = u64::MAX;
         app.alarms.push(Alarm::new(u64::MAX, "max", 7, 0));
         assert!(app.alloc_id().is_none());
+    }
+    #[test]
+    fn whole_app_gui_states() {
+        let demo = || {
+            App::new(
+                ThemeKind::Light,
+                true,
+                -300,
+                OffsetSource::Explicit,
+                None,
+                None,
+            )
+        };
+        // Spanish render state localises chrome + 24-hour.
+        let mut app = demo();
+        apply_render_state(&mut app, "spanish");
+        assert_eq!(app.locale, Locale::Es);
+        assert!(!app.hour12);
+        assert_eq!(app.strings().tabs[0], "Reloj");
+        // World paging + accent search through real fields.
+        let mut app = demo();
+        apply_render_state(&mut app, "world-page2");
+        assert_eq!(app.city_page, 1);
+        app.activate("city-page-next");
+        assert_eq!(app.city_page, 2);
+        app.activate("city-page-prev");
+        assert_eq!(app.city_page, 1);
+        app.city_query = "sao paulo".into();
+        assert!(app
+            .visible_cities()
+            .iter()
+            .any(|(_, c)| c.name == "Sao Paulo"));
+        // Custom timer typed duration/label/cycles.
+        let mut app = demo();
+        apply_render_state(&mut app, "timer-custom");
+        let before = app.timers.len();
+        app.activate("custom-add");
+        assert_eq!(app.timers.len(), before + 1);
+        let t = app.timers.last().unwrap();
+        assert_eq!(t.label, "Deep work");
+        assert_eq!(t.duration_ms, 90 * 60_000);
+        assert_eq!(t.cycles_total, 3);
+        // Bad typed duration is refused with the reason.
+        app.custom_duration = "banana".into();
+        app.activate("custom-add");
+        assert_eq!(app.timers.len(), before + 1);
+        assert!(app.status.contains("not added"), "{}", app.status);
+        // Seconds toggle + render state.
+        let mut app = demo();
+        assert!(app.show_seconds);
+        apply_render_state(&mut app, "clock-no-seconds");
+        assert!(!app.show_seconds);
+        app.activate("seconds-toggle");
+        assert!(app.show_seconds);
+        // Demo focus today totals + repeating timer seeded.
+        let app = demo();
+        assert_eq!(app.focus.today_totals(app.local_day()), (2, 50 * 60_000));
+        assert!(app.timers.iter().any(|t| t.cycles_total == 4));
     }
 }

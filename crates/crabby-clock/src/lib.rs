@@ -29,9 +29,8 @@ pub use dst::{
 };
 pub use model::{
     day_part, fold_search_text, missed_alarms, parse_duration, pinned_first, relative_day_label,
-    search_cities,
-    Alarm, CountdownTimer, DayPart, FocusPhase, FocusSession, Lap, Stopwatch, TimerState,
-    WorldCity, TIMER_PRESETS, WORLD_CITIES,
+    search_cities, Alarm, CountdownTimer, DayPart, FocusPhase, FocusSession, Lap, Stopwatch,
+    TimerState, WorldCity, TIMER_PRESETS, WORLD_CITIES,
 };
 pub use persist::{
     backup_path, deserialize_alarms, deserialize_store, load_alarms, load_store, save_alarms,

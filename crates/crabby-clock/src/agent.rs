@@ -293,11 +293,7 @@ impl AgentApi {
     /// civil time fields, effective offset, DST flag, next
     /// DST transition (unix, to_dst) and approximate
     /// sunrise/sunset minutes after local midnight.
-    pub fn city_detail(
-        &self,
-        name: &str,
-        now_unix: i64,
-    ) -> Result<Option<CityDetail>, String> {
+    pub fn city_detail(&self, name: &str, now_unix: i64) -> Result<Option<CityDetail>, String> {
         self.read_gate()?;
         let Some(city) = WORLD_CITIES.iter().find(|c| c.name == name) else {
             return Ok(None);
@@ -393,10 +389,7 @@ impl AgentApi {
                 "extend_timer",
                 "Extend a timer by milliseconds (7-day duration cap)",
             ),
-            control(
-                "set_timer_cycles",
-                "Set a timer's repeat cycles (1..=999)",
-            ),
+            control("set_timer_cycles", "Set a timer's repeat cycles (1..=999)"),
             control("start_focus", "Start or resume the focus phase"),
             control("pause_focus", "Pause the running focus phase"),
             control("reset_focus", "Reset the focus set (lifetime totals kept)"),
@@ -895,17 +888,12 @@ impl AgentApi {
             return self.refuse(now, "set_timer_cycles", "cycles must be 1..=999".into());
         }
         match self.timers.iter().find(|t| t.id == id) {
-            None => {
-                return self.refuse(now, "set_timer_cycles", format!("no timer with id {id}"))
-            }
+            None => return self.refuse(now, "set_timer_cycles", format!("no timer with id {id}")),
             Some(t) if t.state != TimerState::Finished && cycles <= t.cycles_done => {
                 return self.refuse(
                     now,
                     "set_timer_cycles",
-                    format!(
-                        "timer {id} has already done {} cycles",
-                        t.cycles_done
-                    ),
+                    format!("timer {id} has already done {} cycles", t.cycles_done),
                 );
             }
             Some(_) => {}
@@ -973,8 +961,12 @@ impl AgentApi {
             self.focus.long_break_minutes,
             self.focus.cycles_before_long,
         );
-        self.focus
-            .configure(focus_minutes, short_break_minutes, long_break_minutes, cycles);
+        self.focus.configure(
+            focus_minutes,
+            short_break_minutes,
+            long_break_minutes,
+            cycles,
+        );
         self.log(
             now,
             "configure_focus",
@@ -990,10 +982,20 @@ impl AgentApi {
     pub fn start_stopwatch(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("start_stopwatch", confirmed, now)?;
         if self.stopwatch.is_running() {
-            return self.refuse(now, "start_stopwatch", "stopwatch is already running".into());
+            return self.refuse(
+                now,
+                "start_stopwatch",
+                "stopwatch is already running".into(),
+            );
         }
         self.stopwatch.start(now.saturating_mul(1000));
-        self.log(now, "start_stopwatch", "stopwatch started".into(), true, "pause_stopwatch to undo");
+        self.log(
+            now,
+            "start_stopwatch",
+            "stopwatch started".into(),
+            true,
+            "pause_stopwatch to undo",
+        );
         Ok(())
     }
 
@@ -1366,7 +1368,12 @@ mod tests {
         assert!(api.start_stopwatch(true, now).is_err());
         assert_eq!(api.lap_stopwatch(true, now + 30).unwrap(), 1);
         api.pause_stopwatch(true, now + 45).unwrap();
-        assert_eq!(api.stopwatch_state().unwrap().elapsed_ms((now + 999) * 1000), 45_000);
+        assert_eq!(
+            api.stopwatch_state()
+                .unwrap()
+                .elapsed_ms((now + 999) * 1000),
+            45_000
+        );
         api.reset_stopwatch(true, now).unwrap();
         assert!(api.stopwatch_state().unwrap().laps.is_empty());
         // Focus skip/configure.
@@ -1387,7 +1394,10 @@ mod tests {
         assert_eq!(remaining, 90_000);
         assert!(api.extend_timer(999, 30_000, true, now).is_err());
         let mut ro = demo_api(AgentPermissions::default());
-        assert!(ro.extend_timer(999, 30_000, true, now).unwrap_err().contains("read-only"));
+        assert!(ro
+            .extend_timer(999, 30_000, true, now)
+            .unwrap_err()
+            .contains("read-only"));
         assert!(ro.start_stopwatch(true, now).is_err());
     }
 

@@ -75,7 +75,8 @@ pub fn sun_times_at(
     let gamma = 2.0 * std::f64::consts::PI / 365.0 * (doy - 1.0 + 0.5);
     // Equation of time, minutes.
     let eqtime = 229.18
-        * (0.000075 + 0.001868 * gamma.cos() - 0.032077 * gamma.sin()
+        * (0.000075 + 0.001868 * gamma.cos()
+            - 0.032077 * gamma.sin()
             - 0.014615 * (2.0 * gamma).cos()
             - 0.040849 * (2.0 * gamma).sin());
     // Solar declination, radians.
@@ -86,8 +87,7 @@ pub fn sun_times_at(
         + 0.00148 * (3.0 * gamma).sin();
     let lat = lat_deg.to_radians();
     // Hour angle at sunrise/sunset (zenith 90.833 degrees).
-    let cos_ha = (90.833f64.to_radians().cos() / (lat.cos() * decl.cos()))
-        - lat.tan() * decl.tan();
+    let cos_ha = (90.833f64.to_radians().cos() / (lat.cos() * decl.cos())) - lat.tan() * decl.tan();
     if cos_ha < -1.0 {
         return SunTimes::PolarDay;
     }
@@ -165,7 +165,10 @@ mod tests {
                 close(sunrise_min, 7.0 * 60.0 + 2.0, 8.0, "singapore sunrise");
                 close(sunset_min, 19.0 * 60.0 + 9.0, 8.0, "singapore sunset");
                 let len = sunset_min - sunrise_min;
-                assert!((12.0 * 60.0..12.5 * 60.0).contains(&len), "day length {len}");
+                assert!(
+                    (12.0 * 60.0..12.5 * 60.0).contains(&len),
+                    "day length {len}"
+                );
             }
             other => panic!("expected RiseSet, got {other:?}"),
         }

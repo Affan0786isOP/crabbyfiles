@@ -1029,26 +1029,70 @@ mod tests {
             ("Brisbane", 600),
             ("Perth", 480),
         ] {
-            assert_eq!(effective_offset(city(name), utc(2026, 7, 15, 12)), (off, false), "{name} july");
-            assert_eq!(effective_offset(city(name), utc(2026, 1, 15, 12)), (off, false), "{name} jan");
+            assert_eq!(
+                effective_offset(city(name), utc(2026, 7, 15, 12)),
+                (off, false),
+                "{name} july"
+            );
+            assert_eq!(
+                effective_offset(city(name), utc(2026, 1, 15, 12)),
+                (off, false),
+                "{name} jan"
+            );
         }
         // Denver (same standard offset as Phoenix) does move.
-        assert_eq!(effective_offset(city("Denver"), utc(2026, 7, 15, 12)), (-360, true));
+        assert_eq!(
+            effective_offset(city("Denver"), utc(2026, 7, 15, 12)),
+            (-360, true)
+        );
         // Adelaide half-hour DST; Hobart like Sydney.
-        assert_eq!(effective_offset(city("Adelaide"), utc(2026, 1, 15, 12)), (630, true));
-        assert_eq!(effective_offset(city("Adelaide"), utc(2026, 6, 15, 12)), (570, false));
-        assert_eq!(effective_offset(city("Hobart"), utc(2026, 1, 15, 12)), (660, true));
+        assert_eq!(
+            effective_offset(city("Adelaide"), utc(2026, 1, 15, 12)),
+            (630, true)
+        );
+        assert_eq!(
+            effective_offset(city("Adelaide"), utc(2026, 6, 15, 12)),
+            (570, false)
+        );
+        assert_eq!(
+            effective_offset(city("Hobart"), utc(2026, 1, 15, 12)),
+            (660, true)
+        );
         // St. John's half-hour US/Canada rule.
-        assert_eq!(effective_offset(city("St. John's"), utc(2026, 1, 15, 12)), (-210, false));
-        assert_eq!(effective_offset(city("St. John's"), utc(2026, 7, 15, 12)), (-150, true));
+        assert_eq!(
+            effective_offset(city("St. John's"), utc(2026, 1, 15, 12)),
+            (-210, false)
+        );
+        assert_eq!(
+            effective_offset(city("St. John's"), utc(2026, 7, 15, 12)),
+            (-150, true)
+        );
         // EU family incl. Azores (-1/+0) and Athens (+2/+3).
-        assert_eq!(effective_offset(city("Azores"), utc(2026, 7, 15, 12)), (0, true));
-        assert_eq!(effective_offset(city("Athens"), utc(2026, 7, 15, 12)), (180, true));
-        assert_eq!(effective_offset(city("Dublin"), utc(2026, 1, 15, 12)), (0, false));
+        assert_eq!(
+            effective_offset(city("Azores"), utc(2026, 7, 15, 12)),
+            (0, true)
+        );
+        assert_eq!(
+            effective_offset(city("Athens"), utc(2026, 7, 15, 12)),
+            (180, true)
+        );
+        assert_eq!(
+            effective_offset(city("Dublin"), utc(2026, 1, 15, 12)),
+            (0, false)
+        );
         // Wellington follows Auckland.
-        assert_eq!(effective_offset(city("Wellington"), utc(2026, 1, 15, 12)), (780, true));
+        assert_eq!(
+            effective_offset(city("Wellington"), utc(2026, 1, 15, 12)),
+            (780, true)
+        );
         // Istanbul permanent +3, Moscow +3, Tehran +3:30 fixed.
-        assert_eq!(effective_offset(city("Istanbul"), utc(2026, 7, 15, 12)), (180, false));
-        assert_eq!(effective_offset(city("Tehran"), utc(2026, 7, 15, 12)), (210, false));
+        assert_eq!(
+            effective_offset(city("Istanbul"), utc(2026, 7, 15, 12)),
+            (180, false)
+        );
+        assert_eq!(
+            effective_offset(city("Tehran"), utc(2026, 7, 15, 12)),
+            (210, false)
+        );
     }
 }

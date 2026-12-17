@@ -883,9 +883,7 @@ fn parse_prefs(rest: &str, version: u8) -> Option<ClockPrefs> {
                     _ => return None,
                 })
             }
-            "seconds" if version >= 5 && seconds.is_none() => {
-                seconds = Some(parse_flag(value)?)
-            }
+            "seconds" if version >= 5 && seconds.is_none() => seconds = Some(parse_flag(value)?),
             _ => return None,
         }
     }
@@ -1589,13 +1587,13 @@ mod store_tests {
         save_store_full(&store, 100_000, &path).unwrap();
         let good_backup = std::fs::read_to_string(&backup).unwrap();
         // Newer primary + valid older backup: refuse outright,
-        // do not recover (the next save would clobber v5).
-        std::fs::write(&path, "crabby-clock-store 5\nseen 1\n").unwrap();
+        // do not recover (the next save would clobber v6).
+        std::fs::write(&path, "crabby-clock-store 6\nseen 1\n").unwrap();
         let err = load_store(&path, 100_000).unwrap_err();
         assert!(err.contains("newer crabby-clock"), "{err}");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "crabby-clock-store 5\nseen 1\n"
+            "crabby-clock-store 6\nseen 1\n"
         );
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), good_backup);
         // Corrupt primary + newer backup: name the future
@@ -1754,7 +1752,10 @@ mod store_tests {
         assert_eq!(back.timers[0].cycles_done, 1);
         assert_eq!(back.timers[0].remaining_ms(60_000), 60_000);
         let f = back.focus.unwrap();
-        assert_eq!((f.completed_today, f.focused_ms_today, f.today_stamp), (2, 50 * 60_000, 20_000));
+        assert_eq!(
+            (f.completed_today, f.focused_ms_today, f.today_stamp),
+            (2, 50 * 60_000, 20_000)
+        );
         assert_eq!(back.prefs.locale, "de");
         assert!(!back.prefs.show_seconds);
 

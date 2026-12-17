@@ -509,91 +509,686 @@ pub struct WorldCity {
 /// deliberately map to `DstRule::None` even when their
 /// neighbours observe DST.
 pub const WORLD_CITIES: &[WorldCity] = &[
-    WorldCity { name: "Pago Pago", country: "American Samoa", offset_min: -660, lat_deg: -14.28, lon_deg: -170.7, aliases: "" },
-    WorldCity { name: "Honolulu", country: "USA", offset_min: -600, lat_deg: 21.31, lon_deg: -157.86, aliases: "hawaii" },
-    WorldCity { name: "Anchorage", country: "USA", offset_min: -540, lat_deg: 61.22, lon_deg: -149.9, aliases: "alaska" },
-    WorldCity { name: "Los Angeles", country: "USA", offset_min: -480, lat_deg: 34.05, lon_deg: -118.24, aliases: "la california" },
-    WorldCity { name: "Vancouver", country: "Canada", offset_min: -480, lat_deg: 49.28, lon_deg: -123.12, aliases: "bc british columbia" },
-    WorldCity { name: "Denver", country: "USA", offset_min: -420, lat_deg: 39.74, lon_deg: -104.99, aliases: "colorado" },
-    WorldCity { name: "Edmonton", country: "Canada", offset_min: -420, lat_deg: 53.55, lon_deg: -113.49, aliases: "alberta" },
-    WorldCity { name: "Phoenix", country: "USA", offset_min: -420, lat_deg: 33.45, lon_deg: -112.07, aliases: "arizona" },
-    WorldCity { name: "Chicago", country: "USA", offset_min: -360, lat_deg: 41.88, lon_deg: -87.63, aliases: "illinois" },
-    WorldCity { name: "Guatemala City", country: "Guatemala", offset_min: -360, lat_deg: 14.63, lon_deg: -90.55, aliases: "" },
-    WorldCity { name: "Mexico City", country: "Mexico", offset_min: -360, lat_deg: 19.43, lon_deg: -99.13, aliases: "cdmx" },
-    WorldCity { name: "Regina", country: "Canada", offset_min: -360, lat_deg: 50.45, lon_deg: -104.62, aliases: "saskatchewan" },
-    WorldCity { name: "Winnipeg", country: "Canada", offset_min: -360, lat_deg: 49.9, lon_deg: -97.14, aliases: "manitoba" },
-    WorldCity { name: "Bogota", country: "Colombia", offset_min: -300, lat_deg: 4.71, lon_deg: -74.07, aliases: "bogotá" },
-    WorldCity { name: "Havana", country: "Cuba", offset_min: -300, lat_deg: 23.11, lon_deg: -82.37, aliases: "" },
-    WorldCity { name: "Lima", country: "Peru", offset_min: -300, lat_deg: -12.05, lon_deg: -77.04, aliases: "" },
-    WorldCity { name: "New York", country: "USA", offset_min: -300, lat_deg: 40.71, lon_deg: -74.01, aliases: "nyc" },
-    WorldCity { name: "Toronto", country: "Canada", offset_min: -300, lat_deg: 43.65, lon_deg: -79.38, aliases: "ontario" },
-    WorldCity { name: "Caracas", country: "Venezuela", offset_min: -240, lat_deg: 10.48, lon_deg: -66.9, aliases: "" },
-    WorldCity { name: "Halifax", country: "Canada", offset_min: -240, lat_deg: 44.65, lon_deg: -63.57, aliases: "nova scotia" },
-    WorldCity { name: "La Paz", country: "Bolivia", offset_min: -240, lat_deg: -16.49, lon_deg: -68.12, aliases: "" },
-    WorldCity { name: "Santiago", country: "Chile", offset_min: -240, lat_deg: -33.45, lon_deg: -70.67, aliases: "" },
-    WorldCity { name: "St. John's", country: "Canada", offset_min: -210, lat_deg: 47.56, lon_deg: -52.71, aliases: "newfoundland" },
-    WorldCity { name: "Buenos Aires", country: "Argentina", offset_min: -180, lat_deg: -34.6, lon_deg: -58.38, aliases: "" },
-    WorldCity { name: "Montevideo", country: "Uruguay", offset_min: -180, lat_deg: -34.9, lon_deg: -56.16, aliases: "" },
-    WorldCity { name: "Sao Paulo", country: "Brazil", offset_min: -180, lat_deg: -23.55, lon_deg: -46.63, aliases: "são paulo" },
-    WorldCity { name: "Azores", country: "Portugal", offset_min: -60, lat_deg: 37.74, lon_deg: -25.67, aliases: "ponta delgada" },
-    WorldCity { name: "Accra", country: "Ghana", offset_min: 0, lat_deg: 5.6, lon_deg: -0.19, aliases: "" },
-    WorldCity { name: "Dublin", country: "Ireland", offset_min: 0, lat_deg: 53.35, lon_deg: -6.26, aliases: "" },
-    WorldCity { name: "Lisbon", country: "Portugal", offset_min: 0, lat_deg: 38.72, lon_deg: -9.14, aliases: "lisboa" },
-    WorldCity { name: "London", country: "United Kingdom", offset_min: 0, lat_deg: 51.51, lon_deg: -0.13, aliases: "uk england" },
-    WorldCity { name: "Reykjavik", country: "Iceland", offset_min: 0, lat_deg: 64.15, lon_deg: -21.94, aliases: "reykjavík" },
-    WorldCity { name: "Amsterdam", country: "Netherlands", offset_min: 60, lat_deg: 52.37, lon_deg: 4.9, aliases: "holland" },
-    WorldCity { name: "Berlin", country: "Germany", offset_min: 60, lat_deg: 52.52, lon_deg: 13.4, aliases: "" },
-    WorldCity { name: "Lagos", country: "Nigeria", offset_min: 60, lat_deg: 6.52, lon_deg: 3.37, aliases: "" },
-    WorldCity { name: "Madrid", country: "Spain", offset_min: 60, lat_deg: 40.42, lon_deg: -3.7, aliases: "" },
-    WorldCity { name: "Paris", country: "France", offset_min: 60, lat_deg: 48.86, lon_deg: 2.35, aliases: "" },
-    WorldCity { name: "Rome", country: "Italy", offset_min: 60, lat_deg: 41.9, lon_deg: 12.5, aliases: "roma" },
-    WorldCity { name: "Stockholm", country: "Sweden", offset_min: 60, lat_deg: 59.33, lon_deg: 18.07, aliases: "" },
-    WorldCity { name: "Warsaw", country: "Poland", offset_min: 60, lat_deg: 52.23, lon_deg: 21.01, aliases: "warszawa" },
-    WorldCity { name: "Athens", country: "Greece", offset_min: 120, lat_deg: 37.98, lon_deg: 23.73, aliases: "" },
-    WorldCity { name: "Cairo", country: "Egypt", offset_min: 120, lat_deg: 30.04, lon_deg: 31.24, aliases: "" },
-    WorldCity { name: "Helsinki", country: "Finland", offset_min: 120, lat_deg: 60.17, lon_deg: 24.94, aliases: "" },
-    WorldCity { name: "Jerusalem", country: "Israel", offset_min: 120, lat_deg: 31.77, lon_deg: 35.21, aliases: "" },
-    WorldCity { name: "Johannesburg", country: "South Africa", offset_min: 120, lat_deg: -26.2, lon_deg: 28.05, aliases: "joburg" },
-    WorldCity { name: "Baghdad", country: "Iraq", offset_min: 180, lat_deg: 33.31, lon_deg: 44.36, aliases: "" },
-    WorldCity { name: "Istanbul", country: "Turkey", offset_min: 180, lat_deg: 41.01, lon_deg: 28.98, aliases: "türkiye" },
-    WorldCity { name: "Moscow", country: "Russia", offset_min: 180, lat_deg: 55.76, lon_deg: 37.62, aliases: "" },
-    WorldCity { name: "Nairobi", country: "Kenya", offset_min: 180, lat_deg: -1.29, lon_deg: 36.82, aliases: "" },
-    WorldCity { name: "Riyadh", country: "Saudi Arabia", offset_min: 180, lat_deg: 24.71, lon_deg: 46.68, aliases: "" },
-    WorldCity { name: "Tehran", country: "Iran", offset_min: 210, lat_deg: 35.69, lon_deg: 51.42, aliases: "" },
-    WorldCity { name: "Baku", country: "Azerbaijan", offset_min: 240, lat_deg: 40.41, lon_deg: 49.87, aliases: "" },
-    WorldCity { name: "Dubai", country: "UAE", offset_min: 240, lat_deg: 25.2, lon_deg: 55.27, aliases: "emirates" },
-    WorldCity { name: "Kabul", country: "Afghanistan", offset_min: 270, lat_deg: 34.53, lon_deg: 69.17, aliases: "" },
-    WorldCity { name: "Almaty", country: "Kazakhstan", offset_min: 300, lat_deg: 43.24, lon_deg: 76.89, aliases: "" },
-    WorldCity { name: "Karachi", country: "Pakistan", offset_min: 300, lat_deg: 24.86, lon_deg: 67.0, aliases: "" },
-    WorldCity { name: "Tashkent", country: "Uzbekistan", offset_min: 300, lat_deg: 41.31, lon_deg: 69.24, aliases: "" },
-    WorldCity { name: "Colombo", country: "Sri Lanka", offset_min: 330, lat_deg: 6.93, lon_deg: 79.86, aliases: "" },
-    WorldCity { name: "Mumbai", country: "India", offset_min: 330, lat_deg: 19.08, lon_deg: 72.88, aliases: "bombay" },
-    WorldCity { name: "Kathmandu", country: "Nepal", offset_min: 345, lat_deg: 27.71, lon_deg: 85.32, aliases: "" },
-    WorldCity { name: "Dhaka", country: "Bangladesh", offset_min: 360, lat_deg: 23.81, lon_deg: 90.41, aliases: "" },
-    WorldCity { name: "Yangon", country: "Myanmar", offset_min: 390, lat_deg: 16.84, lon_deg: 96.17, aliases: "rangoon burma" },
-    WorldCity { name: "Bangkok", country: "Thailand", offset_min: 420, lat_deg: 13.76, lon_deg: 100.5, aliases: "" },
-    WorldCity { name: "Hanoi", country: "Vietnam", offset_min: 420, lat_deg: 21.03, lon_deg: 105.85, aliases: "" },
-    WorldCity { name: "Jakarta", country: "Indonesia", offset_min: 420, lat_deg: -6.21, lon_deg: 106.85, aliases: "" },
-    WorldCity { name: "Hong Kong", country: "China", offset_min: 480, lat_deg: 22.32, lon_deg: 114.17, aliases: "hk" },
-    WorldCity { name: "Kuala Lumpur", country: "Malaysia", offset_min: 480, lat_deg: 3.14, lon_deg: 101.69, aliases: "kl" },
-    WorldCity { name: "Manila", country: "Philippines", offset_min: 480, lat_deg: 14.6, lon_deg: 120.98, aliases: "" },
-    WorldCity { name: "Perth", country: "Australia", offset_min: 480, lat_deg: -31.95, lon_deg: 115.86, aliases: "" },
-    WorldCity { name: "Shanghai", country: "China", offset_min: 480, lat_deg: 31.23, lon_deg: 121.47, aliases: "" },
-    WorldCity { name: "Singapore", country: "Singapore", offset_min: 480, lat_deg: 1.35, lon_deg: 103.82, aliases: "" },
-    WorldCity { name: "Taipei", country: "Taiwan", offset_min: 480, lat_deg: 25.03, lon_deg: 121.57, aliases: "" },
-    WorldCity { name: "Seoul", country: "South Korea", offset_min: 540, lat_deg: 37.57, lon_deg: 126.98, aliases: "korea" },
-    WorldCity { name: "Tokyo", country: "Japan", offset_min: 540, lat_deg: 35.68, lon_deg: 139.69, aliases: "" },
-    WorldCity { name: "Adelaide", country: "Australia", offset_min: 570, lat_deg: -34.93, lon_deg: 138.6, aliases: "" },
-    WorldCity { name: "Brisbane", country: "Australia", offset_min: 600, lat_deg: -27.47, lon_deg: 153.03, aliases: "" },
-    WorldCity { name: "Hobart", country: "Australia", offset_min: 600, lat_deg: -42.88, lon_deg: 147.33, aliases: "tasmania" },
-    WorldCity { name: "Port Moresby", country: "Papua New Guinea", offset_min: 600, lat_deg: -9.48, lon_deg: 147.15, aliases: "png" },
-    WorldCity { name: "Sydney", country: "Australia", offset_min: 600, lat_deg: -33.87, lon_deg: 151.21, aliases: "" },
-    WorldCity { name: "Noumea", country: "New Caledonia", offset_min: 660, lat_deg: -22.27, lon_deg: 166.45, aliases: "nouméa" },
-    WorldCity { name: "Auckland", country: "New Zealand", offset_min: 720, lat_deg: -36.85, lon_deg: 174.76, aliases: "nz" },
-    WorldCity { name: "Suva", country: "Fiji", offset_min: 720, lat_deg: -18.12, lon_deg: 178.45, aliases: "" },
-    WorldCity { name: "Wellington", country: "New Zealand", offset_min: 720, lat_deg: -41.29, lon_deg: 174.78, aliases: "nz" },
-    WorldCity { name: "Apia", country: "Samoa", offset_min: 780, lat_deg: -13.85, lon_deg: -171.75, aliases: "" },
-    WorldCity { name: "Kiritimati", country: "Kiribati", offset_min: 840, lat_deg: 1.87, lon_deg: -157.4, aliases: "christmas island" },
+    WorldCity {
+        name: "Pago Pago",
+        country: "American Samoa",
+        offset_min: -660,
+        lat_deg: -14.28,
+        lon_deg: -170.7,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Honolulu",
+        country: "USA",
+        offset_min: -600,
+        lat_deg: 21.31,
+        lon_deg: -157.86,
+        aliases: "hawaii",
+    },
+    WorldCity {
+        name: "Anchorage",
+        country: "USA",
+        offset_min: -540,
+        lat_deg: 61.22,
+        lon_deg: -149.9,
+        aliases: "alaska",
+    },
+    WorldCity {
+        name: "Los Angeles",
+        country: "USA",
+        offset_min: -480,
+        lat_deg: 34.05,
+        lon_deg: -118.24,
+        aliases: "la california",
+    },
+    WorldCity {
+        name: "Vancouver",
+        country: "Canada",
+        offset_min: -480,
+        lat_deg: 49.28,
+        lon_deg: -123.12,
+        aliases: "bc british columbia",
+    },
+    WorldCity {
+        name: "Denver",
+        country: "USA",
+        offset_min: -420,
+        lat_deg: 39.74,
+        lon_deg: -104.99,
+        aliases: "colorado",
+    },
+    WorldCity {
+        name: "Edmonton",
+        country: "Canada",
+        offset_min: -420,
+        lat_deg: 53.55,
+        lon_deg: -113.49,
+        aliases: "alberta",
+    },
+    WorldCity {
+        name: "Phoenix",
+        country: "USA",
+        offset_min: -420,
+        lat_deg: 33.45,
+        lon_deg: -112.07,
+        aliases: "arizona",
+    },
+    WorldCity {
+        name: "Chicago",
+        country: "USA",
+        offset_min: -360,
+        lat_deg: 41.88,
+        lon_deg: -87.63,
+        aliases: "illinois",
+    },
+    WorldCity {
+        name: "Guatemala City",
+        country: "Guatemala",
+        offset_min: -360,
+        lat_deg: 14.63,
+        lon_deg: -90.55,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Mexico City",
+        country: "Mexico",
+        offset_min: -360,
+        lat_deg: 19.43,
+        lon_deg: -99.13,
+        aliases: "cdmx",
+    },
+    WorldCity {
+        name: "Regina",
+        country: "Canada",
+        offset_min: -360,
+        lat_deg: 50.45,
+        lon_deg: -104.62,
+        aliases: "saskatchewan",
+    },
+    WorldCity {
+        name: "Winnipeg",
+        country: "Canada",
+        offset_min: -360,
+        lat_deg: 49.9,
+        lon_deg: -97.14,
+        aliases: "manitoba",
+    },
+    WorldCity {
+        name: "Bogota",
+        country: "Colombia",
+        offset_min: -300,
+        lat_deg: 4.71,
+        lon_deg: -74.07,
+        aliases: "bogotá",
+    },
+    WorldCity {
+        name: "Havana",
+        country: "Cuba",
+        offset_min: -300,
+        lat_deg: 23.11,
+        lon_deg: -82.37,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Lima",
+        country: "Peru",
+        offset_min: -300,
+        lat_deg: -12.05,
+        lon_deg: -77.04,
+        aliases: "",
+    },
+    WorldCity {
+        name: "New York",
+        country: "USA",
+        offset_min: -300,
+        lat_deg: 40.71,
+        lon_deg: -74.01,
+        aliases: "nyc",
+    },
+    WorldCity {
+        name: "Toronto",
+        country: "Canada",
+        offset_min: -300,
+        lat_deg: 43.65,
+        lon_deg: -79.38,
+        aliases: "ontario",
+    },
+    WorldCity {
+        name: "Caracas",
+        country: "Venezuela",
+        offset_min: -240,
+        lat_deg: 10.48,
+        lon_deg: -66.9,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Halifax",
+        country: "Canada",
+        offset_min: -240,
+        lat_deg: 44.65,
+        lon_deg: -63.57,
+        aliases: "nova scotia",
+    },
+    WorldCity {
+        name: "La Paz",
+        country: "Bolivia",
+        offset_min: -240,
+        lat_deg: -16.49,
+        lon_deg: -68.12,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Santiago",
+        country: "Chile",
+        offset_min: -240,
+        lat_deg: -33.45,
+        lon_deg: -70.67,
+        aliases: "",
+    },
+    WorldCity {
+        name: "St. John's",
+        country: "Canada",
+        offset_min: -210,
+        lat_deg: 47.56,
+        lon_deg: -52.71,
+        aliases: "newfoundland",
+    },
+    WorldCity {
+        name: "Buenos Aires",
+        country: "Argentina",
+        offset_min: -180,
+        lat_deg: -34.6,
+        lon_deg: -58.38,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Montevideo",
+        country: "Uruguay",
+        offset_min: -180,
+        lat_deg: -34.9,
+        lon_deg: -56.16,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Sao Paulo",
+        country: "Brazil",
+        offset_min: -180,
+        lat_deg: -23.55,
+        lon_deg: -46.63,
+        aliases: "são paulo",
+    },
+    WorldCity {
+        name: "Azores",
+        country: "Portugal",
+        offset_min: -60,
+        lat_deg: 37.74,
+        lon_deg: -25.67,
+        aliases: "ponta delgada",
+    },
+    WorldCity {
+        name: "Accra",
+        country: "Ghana",
+        offset_min: 0,
+        lat_deg: 5.6,
+        lon_deg: -0.19,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Dublin",
+        country: "Ireland",
+        offset_min: 0,
+        lat_deg: 53.35,
+        lon_deg: -6.26,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Lisbon",
+        country: "Portugal",
+        offset_min: 0,
+        lat_deg: 38.72,
+        lon_deg: -9.14,
+        aliases: "lisboa",
+    },
+    WorldCity {
+        name: "London",
+        country: "United Kingdom",
+        offset_min: 0,
+        lat_deg: 51.51,
+        lon_deg: -0.13,
+        aliases: "uk england",
+    },
+    WorldCity {
+        name: "Reykjavik",
+        country: "Iceland",
+        offset_min: 0,
+        lat_deg: 64.15,
+        lon_deg: -21.94,
+        aliases: "reykjavík",
+    },
+    WorldCity {
+        name: "Amsterdam",
+        country: "Netherlands",
+        offset_min: 60,
+        lat_deg: 52.37,
+        lon_deg: 4.9,
+        aliases: "holland",
+    },
+    WorldCity {
+        name: "Berlin",
+        country: "Germany",
+        offset_min: 60,
+        lat_deg: 52.52,
+        lon_deg: 13.4,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Lagos",
+        country: "Nigeria",
+        offset_min: 60,
+        lat_deg: 6.52,
+        lon_deg: 3.37,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Madrid",
+        country: "Spain",
+        offset_min: 60,
+        lat_deg: 40.42,
+        lon_deg: -3.7,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Paris",
+        country: "France",
+        offset_min: 60,
+        lat_deg: 48.86,
+        lon_deg: 2.35,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Rome",
+        country: "Italy",
+        offset_min: 60,
+        lat_deg: 41.9,
+        lon_deg: 12.5,
+        aliases: "roma",
+    },
+    WorldCity {
+        name: "Stockholm",
+        country: "Sweden",
+        offset_min: 60,
+        lat_deg: 59.33,
+        lon_deg: 18.07,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Warsaw",
+        country: "Poland",
+        offset_min: 60,
+        lat_deg: 52.23,
+        lon_deg: 21.01,
+        aliases: "warszawa",
+    },
+    WorldCity {
+        name: "Athens",
+        country: "Greece",
+        offset_min: 120,
+        lat_deg: 37.98,
+        lon_deg: 23.73,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Cairo",
+        country: "Egypt",
+        offset_min: 120,
+        lat_deg: 30.04,
+        lon_deg: 31.24,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Helsinki",
+        country: "Finland",
+        offset_min: 120,
+        lat_deg: 60.17,
+        lon_deg: 24.94,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Jerusalem",
+        country: "Israel",
+        offset_min: 120,
+        lat_deg: 31.77,
+        lon_deg: 35.21,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Johannesburg",
+        country: "South Africa",
+        offset_min: 120,
+        lat_deg: -26.2,
+        lon_deg: 28.05,
+        aliases: "joburg",
+    },
+    WorldCity {
+        name: "Baghdad",
+        country: "Iraq",
+        offset_min: 180,
+        lat_deg: 33.31,
+        lon_deg: 44.36,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Istanbul",
+        country: "Turkey",
+        offset_min: 180,
+        lat_deg: 41.01,
+        lon_deg: 28.98,
+        aliases: "türkiye",
+    },
+    WorldCity {
+        name: "Moscow",
+        country: "Russia",
+        offset_min: 180,
+        lat_deg: 55.76,
+        lon_deg: 37.62,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Nairobi",
+        country: "Kenya",
+        offset_min: 180,
+        lat_deg: -1.29,
+        lon_deg: 36.82,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Riyadh",
+        country: "Saudi Arabia",
+        offset_min: 180,
+        lat_deg: 24.71,
+        lon_deg: 46.68,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Tehran",
+        country: "Iran",
+        offset_min: 210,
+        lat_deg: 35.69,
+        lon_deg: 51.42,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Baku",
+        country: "Azerbaijan",
+        offset_min: 240,
+        lat_deg: 40.41,
+        lon_deg: 49.87,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Dubai",
+        country: "UAE",
+        offset_min: 240,
+        lat_deg: 25.2,
+        lon_deg: 55.27,
+        aliases: "emirates",
+    },
+    WorldCity {
+        name: "Kabul",
+        country: "Afghanistan",
+        offset_min: 270,
+        lat_deg: 34.53,
+        lon_deg: 69.17,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Almaty",
+        country: "Kazakhstan",
+        offset_min: 300,
+        lat_deg: 43.24,
+        lon_deg: 76.89,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Karachi",
+        country: "Pakistan",
+        offset_min: 300,
+        lat_deg: 24.86,
+        lon_deg: 67.0,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Tashkent",
+        country: "Uzbekistan",
+        offset_min: 300,
+        lat_deg: 41.31,
+        lon_deg: 69.24,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Colombo",
+        country: "Sri Lanka",
+        offset_min: 330,
+        lat_deg: 6.93,
+        lon_deg: 79.86,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Mumbai",
+        country: "India",
+        offset_min: 330,
+        lat_deg: 19.08,
+        lon_deg: 72.88,
+        aliases: "bombay",
+    },
+    WorldCity {
+        name: "Kathmandu",
+        country: "Nepal",
+        offset_min: 345,
+        lat_deg: 27.71,
+        lon_deg: 85.32,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Dhaka",
+        country: "Bangladesh",
+        offset_min: 360,
+        lat_deg: 23.81,
+        lon_deg: 90.41,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Yangon",
+        country: "Myanmar",
+        offset_min: 390,
+        lat_deg: 16.84,
+        lon_deg: 96.17,
+        aliases: "rangoon burma",
+    },
+    WorldCity {
+        name: "Bangkok",
+        country: "Thailand",
+        offset_min: 420,
+        lat_deg: 13.76,
+        lon_deg: 100.5,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Hanoi",
+        country: "Vietnam",
+        offset_min: 420,
+        lat_deg: 21.03,
+        lon_deg: 105.85,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Jakarta",
+        country: "Indonesia",
+        offset_min: 420,
+        lat_deg: -6.21,
+        lon_deg: 106.85,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Hong Kong",
+        country: "China",
+        offset_min: 480,
+        lat_deg: 22.32,
+        lon_deg: 114.17,
+        aliases: "hk",
+    },
+    WorldCity {
+        name: "Kuala Lumpur",
+        country: "Malaysia",
+        offset_min: 480,
+        lat_deg: 3.14,
+        lon_deg: 101.69,
+        aliases: "kl",
+    },
+    WorldCity {
+        name: "Manila",
+        country: "Philippines",
+        offset_min: 480,
+        lat_deg: 14.6,
+        lon_deg: 120.98,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Perth",
+        country: "Australia",
+        offset_min: 480,
+        lat_deg: -31.95,
+        lon_deg: 115.86,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Shanghai",
+        country: "China",
+        offset_min: 480,
+        lat_deg: 31.23,
+        lon_deg: 121.47,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Singapore",
+        country: "Singapore",
+        offset_min: 480,
+        lat_deg: 1.35,
+        lon_deg: 103.82,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Taipei",
+        country: "Taiwan",
+        offset_min: 480,
+        lat_deg: 25.03,
+        lon_deg: 121.57,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Seoul",
+        country: "South Korea",
+        offset_min: 540,
+        lat_deg: 37.57,
+        lon_deg: 126.98,
+        aliases: "korea",
+    },
+    WorldCity {
+        name: "Tokyo",
+        country: "Japan",
+        offset_min: 540,
+        lat_deg: 35.68,
+        lon_deg: 139.69,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Adelaide",
+        country: "Australia",
+        offset_min: 570,
+        lat_deg: -34.93,
+        lon_deg: 138.6,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Brisbane",
+        country: "Australia",
+        offset_min: 600,
+        lat_deg: -27.47,
+        lon_deg: 153.03,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Hobart",
+        country: "Australia",
+        offset_min: 600,
+        lat_deg: -42.88,
+        lon_deg: 147.33,
+        aliases: "tasmania",
+    },
+    WorldCity {
+        name: "Port Moresby",
+        country: "Papua New Guinea",
+        offset_min: 600,
+        lat_deg: -9.48,
+        lon_deg: 147.15,
+        aliases: "png",
+    },
+    WorldCity {
+        name: "Sydney",
+        country: "Australia",
+        offset_min: 600,
+        lat_deg: -33.87,
+        lon_deg: 151.21,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Noumea",
+        country: "New Caledonia",
+        offset_min: 660,
+        lat_deg: -22.27,
+        lon_deg: 166.45,
+        aliases: "nouméa",
+    },
+    WorldCity {
+        name: "Auckland",
+        country: "New Zealand",
+        offset_min: 720,
+        lat_deg: -36.85,
+        lon_deg: 174.76,
+        aliases: "nz",
+    },
+    WorldCity {
+        name: "Suva",
+        country: "Fiji",
+        offset_min: 720,
+        lat_deg: -18.12,
+        lon_deg: 178.45,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Wellington",
+        country: "New Zealand",
+        offset_min: 720,
+        lat_deg: -41.29,
+        lon_deg: 174.78,
+        aliases: "nz",
+    },
+    WorldCity {
+        name: "Apia",
+        country: "Samoa",
+        offset_min: 780,
+        lat_deg: -13.85,
+        lon_deg: -171.75,
+        aliases: "",
+    },
+    WorldCity {
+        name: "Kiritimati",
+        country: "Kiribati",
+        offset_min: 840,
+        lat_deg: 1.87,
+        lon_deg: -157.4,
+        aliases: "christmas island",
+    },
 ];
 
 /// Day/night bucket for a local hour, for the world list icon.
@@ -1369,7 +1964,7 @@ mod tests {
         assert_eq!(day_part(3), DayPart::Night);
         assert_eq!(day_part(9), DayPart::Morning);
         assert_eq!(day_part(19), DayPart::Evening);
-        assert_eq!(WORLD_CITIES.len(), 22);
+        assert_eq!(WORLD_CITIES.len(), 85);
     }
     #[test]
     fn focus_cycles_advance_and_count() {
@@ -1535,7 +2130,7 @@ mod tests {
         // then the rest in catalogue order.
         assert_eq!(ordered[0].name, "Tokyo");
         assert_eq!(ordered[1].name, "London");
-        assert_eq!(ordered[2].name, "Honolulu");
+        assert_eq!(ordered[2].name, "Pago Pago");
         assert_eq!(ordered.len(), all.len());
         assert_eq!(pinned_first(all.clone(), &[]), all);
         // Running stopwatch restores and keeps counting.
@@ -1606,22 +2201,31 @@ mod tests {
     }
     #[test]
     fn catalogue_is_sorted_unique_and_sane() {
-        assert!(WORLD_CITIES.len() >= 80, "catalogue shrank: {}", WORLD_CITIES.len());
+        assert!(
+            WORLD_CITIES.len() >= 80,
+            "catalogue shrank: {}",
+            WORLD_CITIES.len()
+        );
         let mut names: Vec<&str> = WORLD_CITIES.iter().map(|c| c.name).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), WORLD_CITIES.len(), "duplicate city names");
         let mut prev = i32::MIN;
         for c in WORLD_CITIES {
-            assert!(c.offset_min >= prev, "catalogue not west-to-east at {}", c.name);
+            assert!(
+                c.offset_min >= prev,
+                "catalogue not west-to-east at {}",
+                c.name
+            );
             prev = c.offset_min;
             assert!((-720..=840).contains(&c.offset_min), "offset {}", c.name);
             assert!((-90.0..=90.0).contains(&c.lat_deg), "lat {}", c.name);
             assert!((-180.0..=180.0).contains(&c.lon_deg), "lon {}", c.name);
             // Standard offset within ~2h of solar time for the
-            // longitude, catching transposed digits (Kiritimati
-            // at +14 for -157 is the known extreme exception).
-            if c.name != "Kiritimati" {
+            // longitude, catching transposed digits (the
+            // dateline pair Kiritimati +14 / Apia +13 at
+            // negative longitudes are the known exceptions).
+            if c.name != "Kiritimati" && c.name != "Apia" {
                 let solar_min = c.lon_deg * 4.0;
                 assert!(
                     (c.offset_min as f64 - solar_min).abs() <= 150.0,
@@ -1662,7 +2266,11 @@ mod tests {
         // Angeles (and cities containing "la"), not everything.
         let la = search_cities("la");
         assert!(la.iter().any(|c| c.name == "Los Angeles"));
-        assert!(la.len() < WORLD_CITIES.len() / 2, "la flooded: {}", la.len());
+        assert!(
+            la.len() < WORLD_CITIES.len() / 2,
+            "la flooded: {}",
+            la.len()
+        );
     }
     #[test]
     fn repeating_timer_cycles_without_drift() {
@@ -1705,10 +2313,7 @@ mod tests {
         // totals reset, lifetime totals keep growing.
         f.skip_on_day(20_000);
         f.start(30 * 60_000);
-        assert_eq!(
-            f.poll_on_day(55 * 60_000, 20_001),
-            Some(FocusPhase::Focus)
-        );
+        assert_eq!(f.poll_on_day(55 * 60_000, 20_001), Some(FocusPhase::Focus));
         assert_eq!(f.today_totals(20_001), (1, 25 * 60_000));
         assert_eq!(f.completed_total, 2);
         assert_eq!(f.focused_ms_total, 50 * 60_000);
@@ -1726,7 +2331,10 @@ mod tests {
         sw.start(0);
         sw.lap(12_340);
         sw.lap(22_340);
-        assert_eq!(sw.laps_csv(), "lap,lap_ms,total_ms\n1,12340,12340\n2,10000,22340\n");
+        assert_eq!(
+            sw.laps_csv(),
+            "lap,lap_ms,total_ms\n1,12340,12340\n2,10000,22340\n"
+        );
         let text = sw.laps_text();
         assert!(text.contains("Lap 1:"), "{text}");
         assert!(text.contains("(slowest)"), "{text}");

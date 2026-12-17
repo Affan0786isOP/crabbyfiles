@@ -224,7 +224,13 @@ static EN: Strings = Strings {
 
 static ES: Strings = Strings {
     subtitle: "Reloj mundial, cronómetro, temporizadores, alarmas y concentración",
-    tabs: ["Reloj", "Cronómetro", "Temporizador", "Alarmas", "Concentración"],
+    tabs: [
+        "Reloj",
+        "Cronómetro",
+        "Temporizador",
+        "Alarmas",
+        "Concentración",
+    ],
     world_clock: "Reloj mundial",
     dst_note: "Horario de verano aplicado; no es una base tz completa",
     search_placeholder: "Buscar ciudades o países…",
@@ -336,7 +342,13 @@ static DE: Strings = Strings {
 
 static FR: Strings = Strings {
     subtitle: "Horloge mondiale, chronomètre, minuteurs, alarmes et concentration",
-    tabs: ["Horloge", "Chronomètre", "Minuteur", "Alarmes", "Concentration"],
+    tabs: [
+        "Horloge",
+        "Chronomètre",
+        "Minuteur",
+        "Alarmes",
+        "Concentration",
+    ],
     world_clock: "Horloge mondiale",
     dst_note: "Heure d'été appliquée ; pas une base tz complète",
     search_placeholder: "Rechercher villes ou pays…",
@@ -366,13 +378,7 @@ static FR: Strings = Strings {
     no_enabled_alarms: "Aucune alarme activée.",
     demo_data: "DONNÉES DÉMO",
     weekdays: [
-        "dimanche",
-        "lundi",
-        "mardi",
-        "mercredi",
-        "jeudi",
-        "vendredi",
-        "samedi",
+        "dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
     ],
     months: [
         "janvier",
@@ -503,6 +509,9 @@ mod tests {
             Locale::De.format_date_long(&civil),
             "Dienstag, 15. Dezember 2026"
         );
-        assert_eq!(Locale::Fr.format_date_long(&civil), "mardi 15 décembre 2026");
+        assert_eq!(
+            Locale::Fr.format_date_long(&civil),
+            "mardi 15 décembre 2026"
+        );
     }
 }
