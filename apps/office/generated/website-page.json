@@ -1,0 +1,26 @@
+{
+  "generated_from": "apps/office/app.toml",
+  "name": "Crabby Office",
+  "slug": "office",
+  "tier": 1,
+  "pitch": "Writer, Sheets and Slides with real document, spreadsheet and presentation models \u2014 pure Rust, no webview.",
+  "category": "office-suite",
+  "accent": "#2563EB",
+  "icon_master": "assets/icons/suite/crabby-office.svg",
+  "path": "/apps/office",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/office",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-office",
+  "honest_limits": [
+    "Format fidelity vs Microsoft Office/LibreOffice is not yet proven on real-world files.",
+    "Not yet released as a standalone download."
+  ],
+  "long_description_status": "owner-fill-in"
+}
