@@ -15,14 +15,14 @@
 //! weakening tracking protection or HTTPS-only mode is a
 //! permission-changing act and is never delegable to an agent.
 //!
-//! Honest limits: there is no web engine yet, so opening or
-//! navigating a tab records the address and lands on the
-//! explanatory no-engine page exactly like the GUI; nothing is
-//! fetched or rendered. There is deliberately no
-//! start-download verb (that would fake a transfer), no
-//! bookmark import (bulk state replacement), and no way to
-//! read cookie/cache contents (counts only, from the real
-//! engine jar/cache; values are never exposed).
+//! Honest limits: opening or navigating a tab records the
+//! address in the session; rendering happens in the GUI (the
+//! facade does not fetch or render pages). `start_download`
+//! is real: it fetches through the engine (32 MiB cap) and
+//! saves atomically to the Downloads folder, always with
+//! explicit confirmation. There is no bookmark import (bulk
+//! state replacement), and no way to read cookie/cache/storage
+//! contents (counts only; values are never exposed).
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
 
@@ -76,8 +76,9 @@ pub struct ActionInfo {
 }
 
 /// What an agent sees of a tab. `load_state` is `"ready"`
-/// (internal page), `"no_engine"` (external URL recorded, not
-/// rendered) or `"blocked"` (address refused).
+/// (internal page or loaded), `"no_engine"` (external URL
+/// recorded in the session; the GUI renders it) or `"blocked"`
+/// (address refused).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabView {
     pub index: usize,
@@ -328,7 +329,7 @@ impl AgentApi {
             ),
             info(
                 "open_tab",
-                "Open a tab for an address or search (recorded, not rendered: no web engine yet)",
+                "Open a tab for an address or search (session record; GUI renders)",
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
@@ -377,17 +378,17 @@ impl AgentApi {
             ),
             info(
                 "clear_data",
-                "Clear history/downloads/cookies/cache selection",
+                "Clear history/downloads/cookies/cache/storage selection",
                 p.can_control,
                 true,
-                destructive_reason,
+                destructive_reason.clone(),
             ),
             info(
                 "start_download",
-                "Start a download",
-                false,
-                false,
-                "not available: no web engine or network fetch yet".into(),
+                "Download a URL to the Downloads folder (32 MiB cap, atomic save)",
+                p.can_control,
+                true,
+                destructive_reason.clone(),
             ),
             info(
                 "set_privacy_settings",
@@ -675,6 +676,138 @@ impl AgentApi {
         }
     }
 
+    /// Download `url` through the engine and save it
+    /// atomically (collision-safe name) into `dest_dir`, or
+    /// the user's Downloads folder when None. Always requires
+    /// explicit confirmation: it writes a file and uses the
+    /// network. The recorded download is returned complete or
+    /// failed with the honest reason; a refused scheme or
+    /// missing confirmation is an error and audited.
+    pub fn start_download(
+        &mut self,
+        url: &str,
+        confirmed: bool,
+        now: i64,
+        dest_dir: Option<&std::path::Path>,
+    ) -> Result<Download, String> {
+        self.gate_destructive("start_download", confirmed, now)?;
+        let scheme_ok =
+            url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://");
+        if !scheme_ok || crate::engine::is_blocked_link(url) {
+            self.log(
+                now,
+                "start_download",
+                format!("refused scheme for {url:?}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("download refused for non-http(s)/file URL: {url}"));
+        }
+        let fetched = match crate::engine::fetch(url) {
+            Ok(fetched) => fetched,
+            Err(e) => {
+                let id = self.downloads.start(url, None, now.max(0) as u64);
+                self.downloads.fail(id, format!("Download failed: {e}"));
+                self.log(
+                    now,
+                    "start_download",
+                    format!("failed {url}: {e}"),
+                    false,
+                    "failed entry can be cleared",
+                );
+                return Ok(self
+                    .downloads
+                    .items()
+                    .iter()
+                    .find(|d| d.id == id)
+                    .cloned()
+                    .unwrap());
+            }
+        };
+        let disposition = crate::downloads::decide(
+            &fetched.final_url,
+            &fetched.content_type,
+            &fetched.headers,
+            None,
+        );
+        let filename = match disposition {
+            crate::downloads::NavigationDisposition::Download { filename, .. } => filename,
+            crate::downloads::NavigationDisposition::Render => {
+                crate::library::filename_from_url(&fetched.final_url)
+            }
+        };
+        let total = fetched.bytes.len() as u64;
+        let id = self.downloads.start_named(
+            &fetched.final_url,
+            &filename,
+            Some(total),
+            now.max(0) as u64,
+        );
+        let fail = |api: &mut Self, message: String| -> Download {
+            api.downloads.fail(id, message.clone());
+            api.log(
+                now,
+                "start_download",
+                format!("failed {}: {message}", fetched.final_url),
+                false,
+                "failed entry can be cleared",
+            );
+            api.downloads
+                .items()
+                .iter()
+                .find(|d| d.id == id)
+                .cloned()
+                .unwrap()
+        };
+        if fetched.truncated {
+            return Ok(fail(
+                self,
+                "Download failed: larger than the 32 MiB download limit; nothing was saved".into(),
+            ));
+        }
+        if !(200..300).contains(&fetched.status) {
+            return Ok(fail(
+                self,
+                format!(
+                    "Download failed: server returned {} {}",
+                    fetched.status, fetched.status_text
+                ),
+            ));
+        }
+        let dir = dest_dir
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| crate::downloads::downloads_dir(None));
+        match crate::downloads::save_download(&dir, &filename, &fetched.bytes) {
+            Ok(path) => {
+                self.downloads.complete(id, total, &path.to_string_lossy());
+                let warning = if crate::downloads::is_executable_name(&filename) {
+                    " (executable file type - verify before opening)"
+                } else {
+                    ""
+                };
+                self.log(
+                    now,
+                    "start_download",
+                    format!(
+                        "downloaded {} to {}{warning}",
+                        fetched.final_url,
+                        path.display()
+                    ),
+                    true,
+                    "delete the saved file to undo",
+                );
+                Ok(self
+                    .downloads
+                    .items()
+                    .iter()
+                    .find(|d| d.id == id)
+                    .cloned()
+                    .unwrap())
+            }
+            Err(e) => Ok(fail(self, format!("Download failed: could not save: {e}"))),
+        }
+    }
+
     pub fn clear_data(
         &mut self,
         selection: ClearSelection,
@@ -684,15 +817,21 @@ impl AgentApi {
         self.gate_destructive("clear_data", confirmed, now)?;
         // Counts come from the real engine jar/cache, and the
         // clear empties them, not just the counters.
+        let (storage_origins, storage_entries) = crate::storage::storage_counts();
         self.stores = DataStores {
             cookie_count: crate::engine::cookie_count(),
             cache_bytes: crate::engine::cache_bytes(),
+            storage_origins,
+            storage_entries,
         };
         if selection.cookies {
             crate::engine::clear_cookies();
         }
         if selection.cache {
             crate::engine::clear_cache();
+        }
+        if selection.storage {
+            crate::storage::clear_web_storage();
         }
         let report = apply_clear(
             selection,
@@ -704,11 +843,12 @@ impl AgentApi {
             now,
             "clear_data",
             format!(
-                "cleared {} history, {} downloads, {} cookies, {} cache bytes",
+                "cleared {} history, {} downloads, {} cookies, {} cache bytes, {} storage entries",
                 report.history_removed,
                 report.downloads_removed,
                 report.cookies_removed,
-                report.cache_bytes_removed
+                report.cache_bytes_removed,
+                report.storage_entries_removed
             ),
             true,
             "clearing browsing data cannot be undone",
@@ -844,6 +984,38 @@ mod tests {
         assert!(!find("search_history").allowed);
         assert!(find("clear_data").requires_confirmation);
         assert!(!find("start_download").allowed);
+        assert!(find("start_download").requires_confirmation);
         assert!(!find("set_privacy_settings").allowed);
+    }
+
+    #[test]
+    fn start_download_requires_confirmation_and_saves_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-browser-agent-download-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("report.txt");
+        std::fs::write(&source, b"hello download").unwrap();
+        let url = format!("file://{}", source.display());
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_history: false,
+            can_control: true,
+            require_confirmation: false,
+        });
+        let now = 1_700_000_200;
+        // Confirmation always required, even with it disabled
+        // for ordinary control.
+        assert!(api.start_download(&url, false, now, Some(&dir)).is_err());
+        assert!(api
+            .start_download("javascript:alert(1)", true, now, Some(&dir))
+            .is_err());
+        let done = api.start_download(&url, true, now, Some(&dir)).unwrap();
+        assert_eq!(done.state, crate::library::DownloadState::Complete);
+        let saved = done.saved_path.expect("saved path");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"hello download");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

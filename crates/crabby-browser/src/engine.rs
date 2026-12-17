@@ -116,6 +116,9 @@ use std::time::Duration;
 use crate::url::parse_absolute;
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Cap for a downloaded navigation body held in memory before
+/// the shell writes it to disk (synchronous fetch; labeled).
+pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 5;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -415,6 +418,19 @@ fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> (f32, f32, f32) {
 pub enum Node {
     Element(Element),
     Text(String),
+}
+
+/// Element at a child-index DOM path (the addressing JS
+/// handles and layout hits share), if it exists.
+pub fn element_at_path<'a>(root: &'a Element, path: &[usize]) -> Option<&'a Element> {
+    let mut current = root;
+    for &index in path {
+        match current.children.get(index) {
+            Some(Node::Element(el)) => current = el,
+            _ => return None,
+        }
+    }
+    Some(current)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1585,6 +1601,19 @@ pub struct Selector {
     pub specificity: (u32, u32, u32),
 }
 
+impl Selector {
+    /// `::before`/`::after` on the last compound, if any.
+    pub fn pseudo_element(&self) -> Option<PseudoClass> {
+        self.parts.last().and_then(|last| {
+            last.pseudos.iter().find_map(|p| match p {
+                PseudoClass::Before => Some(PseudoClass::Before),
+                PseudoClass::After => Some(PseudoClass::After),
+                _ => None,
+            })
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimpleSelector {
     pub tag: Option<String>,
@@ -1649,6 +1678,10 @@ pub enum PseudoClass {
     /// inside the argument are invalid and drop the selector;
     /// `:scope` inside is not modeled and also drops it.
     Has(Vec<RelativeSelector>),
+    /// `::before` generated content (last compound only).
+    Before,
+    /// `::after` generated content (last compound only).
+    After,
     Never,
 }
 
@@ -1755,6 +1788,10 @@ impl SimpleSelector {
         let type_count = ctx.siblings.iter().filter(|e| e.tag == el.tag).count() as i32;
         self.pseudos.iter().all(|pseudo| match pseudo {
             PseudoClass::Never => false,
+            // Pseudo-element rules match the originating
+            // element; computed_style routes them to the
+            // generated box instead of the element itself.
+            PseudoClass::Before | PseudoClass::After => true,
             PseudoClass::Root => path.len() == 1,
             PseudoClass::Empty => el.children.iter().all(|n| match n {
                 Node::Element(_) => false,
@@ -3578,12 +3615,18 @@ fn parse_compound(
                     // Pseudo-elements are invalid inside :has().
                     return None;
                 }
-                if pseudo_element {
-                    // ::before/::after/first-line etc. generate
-                    // boxes this engine does not create; the rule
-                    // does not apply to the element itself.
+                if pseudo_element || matches!(name.as_str(), "before" | "after") {
+                    // ::before/::after generate content boxes
+                    // (string/attr content). Other pseudo-
+                    // elements (first-line, selection, ...)
+                    // generate boxes this engine does not
+                    // create; the rule does not apply.
                     spec.2 += 1;
-                    simple.pseudos.push(PseudoClass::Never);
+                    simple.pseudos.push(match name.as_str() {
+                        "before" => PseudoClass::Before,
+                        "after" => PseudoClass::After,
+                        _ => PseudoClass::Never,
+                    });
                 } else {
                     let (pseudo, pseudo_spec) = parse_pseudo(&name, arg, in_has, depth)?;
                     spec.0 += pseudo_spec.0;
@@ -4455,9 +4498,43 @@ pub fn propagate_root_overflow(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+impl TextTransform {
+    pub fn apply(&self, word: &str) -> String {
+        match self {
+            TextTransform::None => word.to_string(),
+            TextTransform::Uppercase => word.to_uppercase(),
+            TextTransform::Lowercase => word.to_lowercase(),
+            TextTransform::Capitalize => {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ComputedStyle {
     pub color: CssColor,
+    /// Accumulated group opacity (own `opacity` multiplied
+    /// into the inherited accumulation at computed time).
+    /// Applies to text/background/border alpha; images and
+    /// form controls are not faded (labeled limit).
+    pub opacity: f32,
+    pub text_transform: TextTransform,
+    /// Raw `content` value for ::before/::after.
+    pub content: Option<String>,
     pub background: Option<CssColor>,
     pub font_size: f32,
     /// `font-family` stack (inherited); empty = default UI font.
@@ -4618,6 +4695,9 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         ComputedStyle {
             color: CssColor::BLACK,
+            opacity: 1.0,
+            text_transform: TextTransform::None,
+            content: None,
             background: None,
             font_size: 16.0,
             font_family: Vec::new(),
@@ -4740,6 +4820,8 @@ const NONE_TAGS: [&str; 12] = [
 fn ua_style(el: &Element, parent: &ComputedStyle) -> ComputedStyle {
     let mut s = ComputedStyle {
         color: parent.color,
+        opacity: parent.opacity,
+        text_transform: parent.text_transform,
         font_size: parent.font_size,
         font_family: parent.font_family.clone(),
         bold: parent.bold,
@@ -5680,6 +5762,9 @@ fn resolve_custom_properties(props: &mut [(String, Option<String>)], declared: &
 fn restore_unset(style: &mut ComputedStyle, snapshot: &ComputedStyle, name: &str) {
     match name {
         "color" => style.color = snapshot.color,
+        "opacity" => style.opacity = snapshot.opacity,
+        "text-transform" => style.text_transform = snapshot.text_transform,
+        "content" => style.content = snapshot.content.clone(),
         "background" | "background-color" => style.background = snapshot.background,
         "font-size" => style.font_size = snapshot.font_size,
         "font-weight" => style.bold = snapshot.bold,
@@ -5950,6 +6035,30 @@ fn apply_declarations(
             }
             "text-decoration" | "text-decoration-line" => {
                 style.underline = v.contains("underline");
+            }
+            "opacity" => {
+                let t = v.trim();
+                let parsed = if let Some(pct) = t.strip_suffix('%') {
+                    pct.trim().parse::<f32>().ok().map(|n| n / 100.0)
+                } else {
+                    t.parse::<f32>().ok()
+                };
+                if let Some(own) = parsed.filter(|n| n.is_finite()) {
+                    // Snapshot holds the inherited accumulation;
+                    // later declarations override, not multiply.
+                    style.opacity = snapshot.opacity * own.clamp(0.0, 1.0);
+                }
+            }
+            "text-transform" => {
+                style.text_transform = match v.trim().to_ascii_lowercase().as_str() {
+                    "uppercase" => TextTransform::Uppercase,
+                    "lowercase" => TextTransform::Lowercase,
+                    "capitalize" => TextTransform::Capitalize,
+                    _ => TextTransform::None,
+                };
+            }
+            "content" => {
+                style.content = Some(v.trim().to_string());
             }
             "display" => {
                 style.display = match v.trim().to_ascii_lowercase().as_str() {
@@ -6747,7 +6856,7 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
                 .media
                 .as_ref()
                 .is_none_or(|media| media.matches(&doc.media_env));
-            if media_ok && rule.selector.matches(path) {
+            if media_ok && rule.selector.pseudo_element().is_none() && rule.selector.matches(path) {
                 matched.push((rule.selector.specificity, order, &rule.declarations));
             }
             order += 1;
@@ -6766,6 +6875,131 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
     }
     apply_declarations(&mut style, &decls, &parent.custom_properties);
     style
+}
+
+/// Computed style + resolved text for an element's
+/// `::before`/`::after` generated box, when a matching rule
+/// sets a usable `content` (quoted strings and `attr()`
+/// concatenated; `none`/`normal`/empty-with-no-string and
+/// `display: none` generate no box). Counters, `url()` and
+/// quote keywords are not modeled and contribute nothing.
+fn pseudo_content(
+    doc: &Document,
+    path: &[&Element],
+    element_style: &ComputedStyle,
+    which: &PseudoClass,
+) -> Option<(String, ComputedStyle)> {
+    let el = path.last().unwrap();
+    let mut style = ComputedStyle {
+        color: element_style.color,
+        opacity: element_style.opacity,
+        text_transform: element_style.text_transform,
+        font_size: element_style.font_size,
+        font_family: element_style.font_family.clone(),
+        bold: element_style.bold,
+        italic: element_style.italic,
+        align: element_style.align,
+        line_height: element_style.line_height,
+        monospace: element_style.monospace,
+        custom_properties: element_style.custom_properties.clone(),
+        ..ComputedStyle::default()
+    };
+    let mut matched: Vec<((u32, u32, u32), usize, &Vec<(String, String)>)> = Vec::new();
+    let mut order = 0usize;
+    for sheet in &doc.stylesheets {
+        for rule in &sheet.rules {
+            let media_ok = rule
+                .media
+                .as_ref()
+                .is_none_or(|media| media.matches(&doc.media_env));
+            if media_ok
+                && rule.selector.pseudo_element().as_ref() == Some(which)
+                && rule.selector.matches(path)
+            {
+                matched.push((rule.selector.specificity, order, &rule.declarations));
+            }
+            order += 1;
+        }
+    }
+    if matched.is_empty() {
+        return None;
+    }
+    matched.sort_by_key(|(spec, ord, _)| (*spec, *ord));
+    let mut decls: Vec<(String, String)> = Vec::new();
+    for (_, _, rule_decls) in matched {
+        decls.extend(rule_decls.iter().cloned());
+    }
+    apply_declarations(&mut style, &decls, &element_style.custom_properties);
+    if style.display == Display::None {
+        return None;
+    }
+    let raw = style.content.clone()?;
+    let text = resolve_content(&raw, el)?;
+    if text.is_empty() {
+        return None;
+    }
+    Some((text, style))
+}
+
+fn resolve_content(raw: &str, el: &Element) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = raw.trim();
+    if matches!(rest, "none" | "normal") {
+        return None;
+    }
+    let mut saw_string = false;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let after = &rest[quote.len_utf8()..];
+            let mut value = String::new();
+            let mut chars = after.char_indices();
+            let mut consumed = None;
+            while let Some((i, c)) = chars.next() {
+                if c == '\\' {
+                    if let Some((_, escaped)) = chars.next() {
+                        value.push(escaped);
+                    }
+                } else if c == quote {
+                    consumed = Some(i + quote.len_utf8());
+                    break;
+                } else {
+                    value.push(c);
+                }
+            }
+            let consumed = consumed?;
+            saw_string = true;
+            out.push_str(&value);
+            rest = &after[consumed..];
+        } else if let Some(after) = rest.strip_prefix("attr(") {
+            let close = after.find(')')?;
+            let name = after[..close].trim().to_ascii_lowercase();
+            if let Some(value) = el.attr(&name) {
+                out.push_str(value);
+            }
+            saw_string = true;
+            rest = &after[close + 1..];
+        } else {
+            // Unsupported token (counter(), url(), quotes...):
+            // skip one token, contribute nothing.
+            let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+            // A function token may contain spaces; skip to ')'.
+            let end = if rest[..end].contains('(') {
+                rest.find(')').map(|i| i + 1).unwrap_or(rest.len())
+            } else {
+                end
+            };
+            rest = &rest[end..];
+        }
+    }
+    if saw_string {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 // ------------------------------------------------------------------ layout
@@ -6865,6 +7099,9 @@ pub struct ControlHit {
     pub readonly: bool,
     pub maxlength: Option<usize>,
     pub form: Option<FormInfo>,
+    /// Child-index path of the control element in the DOM
+    /// (JS event dispatch target; empty for synthetic hits).
+    pub path: Vec<usize>,
     /// Stacking key (see Paint::z); hit tests run topmost first.
     pub z: i32,
 }
@@ -7456,7 +7693,21 @@ pub struct LinkHit {
     pub w: f32,
     pub h: f32,
     pub url: String,
+    /// `download` attribute value when present (empty string =
+    /// attribute present with no suggested name).
+    pub download: Option<String>,
+    /// Child-index path of the anchor element in the DOM
+    /// (JS event dispatch target).
+    pub path: Vec<usize>,
     pub z: i32,
+}
+
+/// Link context carried through inline collection.
+#[derive(Clone, Debug)]
+struct LinkInfo {
+    url: String,
+    download: Option<String>,
+    path: Vec<usize>,
 }
 
 impl LinkHit {
@@ -7634,7 +7885,7 @@ enum AtomicKind {
 struct InlineWord {
     text: String,
     style: ComputedStyle,
-    link: Option<String>,
+    link: Option<LinkInfo>,
     atomic: Option<Atomic>,
     /// `display: inline-block` box, pre-laid-out at the
     /// origin during collection (its size must be known for
@@ -7710,6 +7961,9 @@ struct Ctx<'a> {
     scroll_state: &'a ScrollState,
     /// Element pointer -> document-order index (stable control keys).
     element_index: HashMap<usize, usize>,
+    /// Element pointer -> child-index path from the root
+    /// (the JS interpreter's element addressing).
+    element_paths: HashMap<usize, Vec<usize>>,
     /// Document-order index -> element (deferred abspos lookup).
     elements: Vec<&'a Element>,
     /// Enclosing forms, innermost last.
@@ -7809,20 +8063,32 @@ pub fn layout_document_viewport_with_scroll(
     let zoom = zoom.clamp(0.25, 5.0);
     fn index_elements<'a>(
         el: &'a Element,
+        path: &mut Vec<usize>,
         map: &mut HashMap<usize, usize>,
+        paths: &mut HashMap<usize, Vec<usize>>,
         elements: &mut Vec<&'a Element>,
     ) {
         map.insert(el as *const Element as usize, elements.len());
+        paths.insert(el as *const Element as usize, path.clone());
         elements.push(el);
-        for child in &el.children {
+        for (i, child) in el.children.iter().enumerate() {
             if let Node::Element(e) = child {
-                index_elements(e, map, elements);
+                path.push(i);
+                index_elements(e, path, map, paths, elements);
+                path.pop();
             }
         }
     }
     let mut element_index = HashMap::new();
+    let mut element_paths = HashMap::new();
     let mut elements = Vec::new();
-    index_elements(&doc.root, &mut element_index, &mut elements);
+    index_elements(
+        &doc.root,
+        &mut Vec::new(),
+        &mut element_index,
+        &mut element_paths,
+        &mut elements,
+    );
     // Form owners + fieldset-disabled state, computed over the
     // whole document so `form=` controls outside their form and
     // fieldset[disabled] descendants behave as in browsers.
@@ -8029,6 +8295,7 @@ pub fn layout_document_viewport_with_scroll(
         form_state,
         scroll_state,
         element_index,
+        element_paths,
         elements,
         form_stack: Vec::new(),
         form_owners,
@@ -8996,7 +9263,10 @@ impl Ctx<'_> {
                     y: box_y * self.zoom,
                     w: box_w * self.zoom,
                     h: box_h * self.zoom,
-                    color: bg,
+                    color: CssColor {
+                        a: (bg.a as f32 * style.opacity.clamp(0.0, 1.0)) as u8,
+                        ..bg
+                    },
                     radii,
                     z: self.z_key(0),
                     clip: None,
@@ -9004,9 +9274,13 @@ impl Ctx<'_> {
             );
         }
         if style.border_width > 0.0 {
-            let color = style
+            let base_color = style
                 .border_color
                 .unwrap_or(CssColor::rgb(0x99, 0x99, 0x99));
+            let color = CssColor {
+                a: (base_color.a as f32 * style.opacity.clamp(0.0, 1.0)) as u8,
+                ..base_color
+            };
             let bw = style.border_width;
             if radii.is_zero() {
                 for (fx, fy, fw, fh) in [
@@ -9064,6 +9338,12 @@ impl Ctx<'_> {
     ) -> f32 {
         let mut cursor = y;
         let mut inline: Vec<InlineWord> = Vec::new();
+        // ::before generated content opens the inline flow.
+        if let Some((text, pseudo_style)) =
+            pseudo_content(self.doc, path, style, &PseudoClass::Before)
+        {
+            self.collect_inline_text(&text, &pseudo_style, None, &mut inline);
+        }
         let mut list_index = 0usize;
         // (slice start, slice end, desired dy, natural y, height)
         let mut sticky: Vec<(
@@ -9260,6 +9540,12 @@ impl Ctx<'_> {
                     }
                 }
             }
+        }
+        // ::after generated content closes the inline flow.
+        if let Some((text, pseudo_style)) =
+            pseudo_content(self.doc, path, style, &PseudoClass::After)
+        {
+            self.collect_inline_text(&text, &pseudo_style, None, &mut inline);
         }
         if !inline.is_empty() {
             cursor += self.layout_inline(&inline, style, x, cursor, w);
@@ -11103,6 +11389,11 @@ impl Ctx<'_> {
                         .get(&(el as *const Element as usize))
                         .cloned()
                         .or_else(|| self.form_stack.last().cloned()),
+                    path: self
+                        .element_paths
+                        .get(&(el as *const Element as usize))
+                        .cloned()
+                        .unwrap_or_default(),
                     z: 0,
                 },
                 label,
@@ -11234,14 +11525,14 @@ impl Ctx<'_> {
         &self,
         text: &str,
         style: &ComputedStyle,
-        link: Option<&str>,
+        link: Option<&LinkInfo>,
         out: &mut Vec<InlineWord>,
     ) {
         for word in text.split_whitespace() {
             out.push(InlineWord {
-                text: word.to_string(),
+                text: style.text_transform.apply(word),
                 style: style.clone(),
-                link: link.map(|l| l.to_string()),
+                link: link.cloned(),
                 atomic: None,
                 inline_block: None,
             });
@@ -11253,7 +11544,7 @@ impl Ctx<'_> {
         el: &Element,
         path: &[&Element],
         parent: &ComputedStyle,
-        link: Option<&str>,
+        link: Option<&LinkInfo>,
         static_pos: (f32, f32),
         out: &mut Vec<InlineWord>,
     ) {
@@ -11319,7 +11610,7 @@ impl Ctx<'_> {
             out.push(InlineWord {
                 text: String::new(),
                 style,
-                link: link.map(|l| l.to_string()),
+                link: link.cloned(),
                 atomic: None,
                 inline_block: Some(InlineBlockBox {
                     w,
@@ -11350,7 +11641,7 @@ impl Ctx<'_> {
                 out.push(InlineWord {
                     text: label,
                     style,
-                    link: link.map(|l| l.to_string()),
+                    link: link.cloned(),
                     atomic: Some(atomic),
                     inline_block: None,
                 });
@@ -11395,14 +11686,27 @@ impl Ctx<'_> {
                         .and_then(|h| resolve_url(&self.doc.base_url, h))
                     {
                         Some(url) => {
-                            own_link = url;
-                            Some(own_link.as_str())
+                            own_link = LinkInfo {
+                                url,
+                                download: el.attr("download").map(|v| v.to_string()),
+                                path: self
+                                    .element_paths
+                                    .get(&(el as *const Element as usize))
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            };
+                            Some(&own_link)
                         }
                         None => link,
                     }
                 } else {
                     link
                 };
+                if let Some((text, pseudo_style)) =
+                    pseudo_content(self.doc, path, &style, &PseudoClass::Before)
+                {
+                    self.collect_inline_text(&text, &pseudo_style, link, out);
+                }
                 for child in &el.children {
                     match child {
                         Node::Text(text) => self.collect_inline_text(text, &style, link, out),
@@ -11421,6 +11725,11 @@ impl Ctx<'_> {
                             );
                         }
                     }
+                }
+                if let Some((text, pseudo_style)) =
+                    pseudo_content(self.doc, path, &style, &PseudoClass::After)
+                {
+                    self.collect_inline_text(&text, &pseudo_style, link, out);
                 }
             }
         }
@@ -11569,16 +11878,18 @@ impl Ctx<'_> {
                         baseline,
                         word.text.clone(),
                         &word.style,
-                        word.link.clone(),
+                        word.link.as_ref().map(|l| l.url.clone()),
                     );
                 }
-                if let Some(url) = &word.link {
+                if let Some(link) = &word.link {
                     self.links.push(LinkHit {
                         x: wx * self.zoom,
                         y: cursor * self.zoom,
                         w: placed.width * self.zoom,
                         h: line_h * self.zoom,
-                        url: url.clone(),
+                        url: link.url.clone(),
+                        download: link.download.clone(),
+                        path: link.path.clone(),
                         z: self.z_key(2),
                     });
                 }
@@ -11621,7 +11932,10 @@ impl Ctx<'_> {
             y: baseline * self.zoom,
             text,
             size: style.font_size * self.zoom,
-            color: style.color,
+            color: CssColor {
+                a: (style.color.a as f32 * style.opacity.clamp(0.0, 1.0)) as u8,
+                ..style.color
+            },
             bold: style.bold,
             italic: style.italic,
             underline: style.underline,
@@ -11819,7 +12133,10 @@ impl fmt::Display for FetchError {
             FetchError::Http { status, reason } => {
                 write!(f, "server returned {status} {reason}")
             }
-            FetchError::TooLarge => write!(f, "page is larger than the 2 MiB engine limit"),
+            FetchError::TooLarge => write!(
+                f,
+                "response is larger than the engine limit (2 MiB page / 32 MiB download)"
+            ),
         }
     }
 }
@@ -12186,9 +12503,12 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         }
         other if kind == FetchKind::Binary && (is_binary_mime(other) || other.is_empty()) => false,
         _ if kind == FetchKind::FetchApi => false,
+        // Document navigations accept any type: the shell
+        // renders what it can and downloads the rest.
+        _ if kind == FetchKind::Document => false,
         other => {
             return Err(FetchError::Unsupported(format!(
-                "data:{other} cannot be rendered; only text/html and text/plain data URLs"
+                "data:{other} cannot be loaded as a subresource"
             )))
         }
     };
@@ -12198,10 +12518,10 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
     } else {
         percent_decode_bytes(data)
     };
-    let cap = if kind == FetchKind::Binary {
-        MAX_IMAGE_BYTES
-    } else {
-        MAX_BODY_BYTES
+    let cap = match kind {
+        FetchKind::Binary => MAX_IMAGE_BYTES,
+        FetchKind::Document => MAX_DOWNLOAD_BYTES,
+        _ => MAX_BODY_BYTES,
     };
     if bytes.len() > cap {
         return Err(FetchError::TooLarge);
@@ -12214,7 +12534,13 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         } else {
             mime.to_string()
         },
-        body: if kind == FetchKind::Binary {
+        body: if kind == FetchKind::Binary
+            || (kind == FetchKind::Document
+                && !matches!(
+                    mime,
+                    "" | "text/plain" | "text/html" | "application/xhtml+xml"
+                ))
+        {
             String::new()
         } else {
             decode_body(&bytes, charset_of(&meta_lower))
@@ -12292,61 +12618,89 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
             from_cache: false,
         });
     }
-    let bytes = std::fs::read(&path).map_err(io_err)?;
-    let cap = if kind == FetchKind::Binary {
-        MAX_IMAGE_BYTES
-    } else {
-        MAX_BODY_BYTES
+    let lower_path = path.to_ascii_lowercase();
+    let ext_mime = mime_for_path(&lower_path);
+    let cap = match kind {
+        FetchKind::Binary => MAX_IMAGE_BYTES,
+        FetchKind::Document => MAX_DOWNLOAD_BYTES,
+        _ => MAX_BODY_BYTES,
+    };
+    // Read at most cap+1 bytes so a huge local file cannot
+    // exhaust memory before the cap is applied.
+    let bytes = {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(&path).map_err(io_err)?;
+        let mut buf = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take((cap + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(io_err)?;
+        buf
     };
     let truncated = bytes.len() > cap;
     let bytes = &bytes[..bytes.len().min(cap)];
-    let lower_path = path.to_ascii_lowercase();
-    let is_html = lower_path.ends_with(".html")
-        || lower_path.ends_with(".htm")
-        || lower_path.ends_with(".xhtml")
-        || sniff_html(bytes);
+    let sniffed_html = sniff_html(bytes);
+    let is_html =
+        (matches!(ext_mime, Some("text/html")) || sniffed_html) && kind == FetchKind::Document;
     if kind == FetchKind::Subresource && bytes.contains(&0) {
         return Err(FetchError::Unsupported(format!(
             "{path} is not a text subresource"
         )));
     }
-    if kind == FetchKind::Document
-        && !is_html
-        && !lower_path.ends_with(".txt")
-        && !lower_path.ends_with(".md")
-        && bytes.contains(&0)
-    {
-        return Err(FetchError::Unsupported(format!(
-            "{path} does not look like HTML or text; the engine cannot render it yet"
-        )));
-    }
+    let content_type = if is_html {
+        "text/html".to_string()
+    } else if let Some(mime) = ext_mime {
+        mime.to_string()
+    } else if bytes.contains(&0) {
+        "application/octet-stream".to_string()
+    } else {
+        "text/plain".to_string()
+    };
+    let textual = matches!(
+        content_type.as_str(),
+        "text/html" | "text/plain" | "text/markdown" | "text/css" | "text/javascript"
+    );
     Ok(Fetched {
         final_url: parsed.display(),
         status: 200,
-        content_type: if is_html && kind == FetchKind::Document {
-            "text/html"
-        } else {
-            "text/plain"
-        }
-        .into(),
-        body: if kind == FetchKind::Binary {
+        content_type: content_type.clone(),
+        body: if kind == FetchKind::Binary || !textual {
             String::new()
         } else {
             decode_body(bytes, None)
         },
         bytes: bytes.to_vec(),
-        is_html: is_html && kind == FetchKind::Document,
-        headers: vec![(
-            "content-type".into(),
-            if is_html && kind == FetchKind::Document {
-                "text/html".into()
-            } else {
-                "text/plain".into()
-            },
-        )],
+        is_html,
+        headers: vec![("content-type".into(), content_type)],
         status_text: "OK".into(),
         truncated,
         from_cache: false,
+    })
+}
+
+fn mime_for_path(lower_path: &str) -> Option<&'static str> {
+    let ext = lower_path.rsplit('.').next()?;
+    Some(match ext {
+        "html" | "htm" | "xhtml" => "text/html",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "csv" => "text/csv",
+        _ => return None,
     })
 }
 
@@ -12632,16 +12986,23 @@ fn fetched_from_parts(
         }
         other if kind == FetchKind::Binary && (is_binary_mime(other) || other.is_empty()) => false,
         _ if kind == FetchKind::FetchApi => false,
+        // Document navigations accept any type: the shell
+        // renders what it can and downloads the rest.
+        _ if kind == FetchKind::Document => false,
         other => {
             return Err(FetchError::Unsupported(format!(
-                "content type {other} cannot be rendered by the engine slice yet"
+                "content type {other} cannot be loaded as a subresource"
             )))
         }
     };
-    let cap = if kind == FetchKind::Binary {
-        MAX_IMAGE_BYTES
-    } else {
-        MAX_BODY_BYTES
+    let textual = matches!(
+        mime,
+        "" | "text/html" | "application/xhtml+xml" | "text/plain" | "text/markdown"
+    ) || mime.starts_with("text/");
+    let cap = match kind {
+        FetchKind::Binary => MAX_IMAGE_BYTES,
+        FetchKind::Document if !textual => MAX_DOWNLOAD_BYTES,
+        _ => MAX_BODY_BYTES,
     };
     let truncated = body.len() > cap;
     let body_bytes = &body[..body.len().min(cap)];
@@ -12653,7 +13014,7 @@ fn fetched_from_parts(
         } else {
             mime.to_string()
         },
-        body: if kind == FetchKind::Binary {
+        body: if kind == FetchKind::Binary || (kind == FetchKind::Document && !textual) {
             String::new()
         } else {
             decode_body(body_bytes, charset_of(&content_type))
@@ -12958,9 +13319,16 @@ fn fetch_http_via_ctx(
             return fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx);
         }
     }
-    // Navigation/subresource loads fail on non-2xx; fetch()
-    // resolves with the response (ok=false), per spec.
-    if !(200..300).contains(&response.status) && kind != FetchKind::FetchApi {
+    // Subresource loads fail on non-2xx; fetch() resolves with
+    // the response (ok=false), per spec. Document navigations
+    // render the server's error page body (404/500 HTML is a
+    // real page in every browser); the shell labels the status.
+    // A bodyless error still becomes the shell's error card via
+    // the status it sees on the Fetched.
+    if !(200..300).contains(&response.status)
+        && kind != FetchKind::FetchApi
+        && kind != FetchKind::Document
+    {
         return Err(FetchError::Http {
             status: response.status,
             reason: response.reason.clone(),
@@ -12973,11 +13341,15 @@ fn fetch_http_via_ctx(
         let encodings: Vec<&str> = enc.split(',').map(|e| e.trim()).collect();
         for encoding in encodings.iter().rev() {
             response_body =
-                crate::gzip::decode_content_encoding(encoding, &response_body, 8 * 1024 * 1024)
+                crate::gzip::decode_content_encoding(encoding, &response_body, MAX_DOWNLOAD_BYTES)
                     .map_err(FetchError::Unsupported)?;
         }
     }
-    if request.is_get() && kind != FetchKind::FetchApi {
+    if request.is_get()
+        && kind != FetchKind::FetchApi
+        && (200..300).contains(&response.status)
+        && response_body.len() <= MAX_BODY_BYTES
+    {
         // Store the decoded body; netstate strips Set-Cookie and
         // Content-Encoding so a cache hit never replays either.
         lock_net().cache.store(
@@ -13005,10 +13377,10 @@ fn fetch_http_via_ctx(
 }
 
 fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<Vec<u8>> {
-    let cap = if kind == FetchKind::Binary {
-        MAX_IMAGE_BYTES
-    } else {
-        MAX_BODY_BYTES
+    let cap = match kind {
+        FetchKind::Binary => MAX_IMAGE_BYTES,
+        FetchKind::Document => MAX_DOWNLOAD_BYTES,
+        _ => MAX_BODY_BYTES,
     };
     let mut raw = Vec::new();
     let mut buf = [0u8; 16384];
@@ -13453,7 +13825,11 @@ mod tests {
         assert_eq!(plain.body, "hello world");
         let b64 = fetch("data:text/html;base64,PGgxPkJhc2U2NDwvaDE+").unwrap();
         assert_eq!(b64.body, "<h1>Base64</h1>");
-        assert!(fetch("data:image/png;base64,iVBORw==").is_err());
+        // Binary data: documents fetch as bytes; the shell
+        // renders top-level images and downloads the rest.
+        let png = fetch("data:image/png;base64,iVBORw==").unwrap();
+        assert_eq!(png.content_type, "image/png");
+        assert!(!png.bytes.is_empty());
         assert!(fetch("data:text/html").is_err());
     }
 
@@ -17130,5 +17506,49 @@ mod tests {
             .expect("control rounded clip");
         let shape = control_clip.rounded_shapes().next().expect("shape");
         assert_eq!(shape.radii.corners, [(18.0, 18.0); 4]);
+    }
+    #[test]
+    fn generated_content_opacity_and_text_transform() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .note::before{content:"Note: ";color:rgb(9,9,9)}
+            .note::after{content:" (done)"}
+            .tag::before{content:"[" attr(data-kind) "] "}
+            .none::before{content:none}
+            .shout{text-transform:uppercase}
+            .faded{opacity:0.5;background:rgb(10,20,30)}
+            .nested{opacity:50%}
+            </style></head><body>
+            <p class="note">BodyText</p>
+            <p class="tag" data-kind="news">Tagged</p>
+            <p class="none">Plain</p>
+            <p class="shout">quiet words</p>
+            <div class="faded"><p>FadedText</p></div>
+            <div class="nested"><p class="nested">QuarterText</p></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let texts: Vec<&str> = layout
+            .items
+            .iter()
+            .filter_map(|p| match p {
+                Paint::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"Note:"), "{texts:?}");
+        assert!(texts.contains(&"(done)"), "{texts:?}");
+        assert!(texts.contains(&"[news]"), "{texts:?}");
+        assert!(
+            texts.contains(&"QUIET") && texts.contains(&"WORDS"),
+            "{texts:?}"
+        );
+        // Opacity fades text alpha and background alpha.
+        assert_eq!(text_color(&layout, "FadedText").a, 127);
+        assert!(layout.items.iter().any(|p| matches!(
+            p,
+            Paint::Fill { color, .. } if color.r == 10 && color.a == 127
+        )));
+        // Nested opacity accumulates (50% of 50%).
+        assert_eq!(text_color(&layout, "QuarterText").a, 63);
     }
 }

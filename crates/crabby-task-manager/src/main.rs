@@ -260,6 +260,10 @@ struct App {
     /// Where tree preferences persist; `None` in tests and
     /// render mode, so neither touches the real config.
     prefs_path: Option<std::path::PathBuf>,
+    /// Unknown prefs lines from load, written back on save.
+    prefs_unknown_lines: Vec<String>,
+    locale: Locale,
+    details_open: bool,
 }
 
 impl App {
@@ -295,6 +299,14 @@ impl App {
             collapsed_names: HashSet::new(),
             collapsed_unseen: HashMap::new(),
             prefs_path: None,
+            prefs_unknown_lines: Vec::new(),
+            locale: match std::env::var("CRABBY_TM_LOCALE") {
+                Ok(v) if !v.trim().is_empty() => {
+                    locale_from_env(|k| (k == "LC_ALL").then(|| v.clone()))
+                }
+                _ => locale_from_env(|k| std::env::var(k).ok()),
+            },
+            details_open: false,
         };
         app.refresh();
         app
@@ -496,9 +508,10 @@ impl App {
     /// them to the current snapshot. Called only from the
     /// interactive entry point: tests and render mode keep
     /// `prefs_path: None` and never touch the real config.
-    fn load_tree_prefs(&mut self, path: std::path::PathBuf) {
+    fn load_tree_prefs(&mut self, path: std::path::PathBuf, apply_tab: bool) {
         let mut prefs = load_tree_prefs(&path);
         self.prefs_path = Some(path);
+        self.prefs_unknown_lines = std::mem::take(&mut prefs.unknown_lines);
         // One aging step per launch, against the first
         // sample: present names reset, absent names age,
         // names absent too long are pruned as stale. The
@@ -508,6 +521,18 @@ impl App {
             self.rows.iter().map(|r| r.proc.name.clone()).collect();
         let pruned = age_collapsed_names(&mut prefs, &present);
         self.tree_mode = prefs.tree_mode;
+        if let Some(sort) = prefs.sort {
+            self.sort = sort;
+        }
+        if let Some(d) = prefs.descending {
+            self.descending = d;
+        }
+        if apply_tab {
+            if let Some(tab) = prefs.tab {
+                self.tab = tab;
+            }
+        }
+        sort_rows(&mut self.rows, self.sort, self.descending);
         self.collapsed_names = prefs.collapsed_names.into_iter().collect();
         self.collapsed_unseen = prefs.collapsed_unseen.into_iter().collect();
         self.collapsed.clear();
@@ -555,6 +580,10 @@ impl App {
                 .filter(|(name, count)| **count > 0 && self.collapsed_names.contains(*name))
                 .map(|(name, count)| (name.clone(), *count))
                 .collect(),
+            sort: Some(self.sort),
+            descending: Some(self.descending),
+            tab: Some(self.tab),
+            unknown_lines: self.prefs_unknown_lines.clone(),
         };
         if let Err(e) = save_tree_prefs(&path, &prefs) {
             self.status = format!("{} (tree preferences not saved: {e})", self.status);
@@ -823,6 +852,56 @@ impl App {
         }
     }
 
+    fn export_snapshot(&mut self) {
+        let dir = std::env::var_os("CRABBY_TM_EXPORT_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let write_unique =
+            |stem: &str, ext: &str, body: &str| -> Result<std::path::PathBuf, String> {
+                for n in 1..=999u32 {
+                    let name = if n == 1 {
+                        format!("{stem}.{ext}")
+                    } else {
+                        format!("{stem}-{n}.{ext}")
+                    };
+                    let path = dir.join(name);
+                    match open_export_new(&path) {
+                        Ok(mut f) => {
+                            use std::io::Write;
+                            f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+                            return Ok(path);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Err("too many existing snapshots".into())
+            };
+        match (
+            write_unique(
+                "crabby-task-manager-snapshot",
+                "csv",
+                &export_csv(&self.rows),
+            ),
+            write_unique(
+                "crabby-task-manager-snapshot",
+                "json",
+                &export_json(&self.rows, &self.snap),
+            ),
+        ) {
+            (Ok(csv), Ok(json)) => {
+                self.status = format!(
+                    "Exported {} processes to {} and {}",
+                    self.rows.len(),
+                    csv.display(),
+                    json.display()
+                )
+            }
+            (Err(e), _) | (_, Err(e)) => self.status = format!("Export failed: {e}"),
+        }
+    }
+
     fn activate(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(kind) = suite::theme_from_str(name) {
@@ -841,6 +920,7 @@ impl App {
             if self.tab == TabChoice::Startup {
                 self.rescan_startup();
             }
+            self.save_tree_prefs();
             return;
         }
         if let Some(pid) = id.strip_prefix("proc:").and_then(|n| n.parse::<u32>().ok()) {
@@ -861,6 +941,10 @@ impl App {
         }
         match id {
             "tree-toggle" if self.tab == TabChoice::Processes => self.toggle_tree_mode(),
+            "details-toggle" if self.tab == TabChoice::Processes => {
+                self.details_open = !self.details_open;
+            }
+            "export-snapshot" => self.export_snapshot(),
             "refresh" => {
                 self.refresh();
                 self.status = "Refreshed".into();
@@ -1159,6 +1243,7 @@ impl App {
         }
         sort_rows(&mut self.rows, self.sort, self.descending);
         self.scroll = 0;
+        self.save_tree_prefs();
     }
 }
 
@@ -1170,6 +1255,8 @@ struct Layout {
     tabs: [Rect; 4],
     search: Rect,
     tree_btn: Rect,
+    details_btn: Rect,
+    export_btn: Rect,
     table: Rect,
     header: Rect,
     rows_area: Rect,
@@ -1211,6 +1298,8 @@ fn layout(w: f32, h: f32) -> Layout {
     ];
     let search = Rect::new(pad, tab_y + 50.0, 360.0, 38.0);
     let tree_btn = Rect::new(search.right() + 12.0, tab_y + 50.0, 104.0, 38.0);
+    let details_btn = Rect::new(tree_btn.right() + 8.0, tab_y + 50.0, 104.0, 38.0);
+    let export_btn = Rect::new(details_btn.right() + 8.0, tab_y + 50.0, 104.0, 38.0);
     let footer_h = 84.0;
     let table_y = search.bottom() + 14.0;
     let table = Rect::new(pad, table_y, w - pad * 2.0, h - table_y - footer_h - 16.0);
@@ -1269,6 +1358,8 @@ fn layout(w: f32, h: f32) -> Layout {
         tabs,
         search,
         tree_btn,
+        details_btn,
+        export_btn,
         table,
         header,
         rows_area,
@@ -1441,7 +1532,7 @@ fn register_hits(
         hits.push_semantic(
             l.tabs[i],
             format!("tab:{i}"),
-            HitMeta::button(tab.label())
+            HitMeta::button(tr(app.locale, tab.name()))
                 .role(ui::Role::Tab)
                 .group("Task Manager tabs")
                 .selected(app.tab == *tab)
@@ -1504,6 +1595,20 @@ fn register_hits(
                 .checked(app.tree_mode)
                 .selected(app.tree_mode)
                 .access_key('t'),
+        );
+        hits.push_semantic(
+            l.details_btn,
+            "details-toggle",
+            HitMeta::button(tr(app.locale, "details"))
+                .role(ui::Role::ToggleButton)
+                .checked(app.details_open)
+                .selected(app.details_open)
+                .access_key('d'),
+        );
+        hits.push_semantic(
+            l.export_btn,
+            "export-snapshot",
+            HitMeta::button(tr(app.locale, "export")).access_key('x'),
         );
         let cols = columns(l.table, l.header.y());
         for (key, zone) in cols.zones {
@@ -1949,11 +2054,41 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
     }
 
+    if app.tab == TabChoice::Processes {
+        for (b, label, on) in [
+            (l.details_btn, tr(app.locale, "details"), app.details_open),
+            (l.export_btn, tr(app.locale, "export"), false),
+        ] {
+            if on {
+                suite::button_surface(
+                    &mut p,
+                    b,
+                    suite::Btn::Accent,
+                    &suite::palette(t.kind),
+                    suite::BtnState::default(),
+                );
+            } else {
+                p.rounded_rect(b, 10.0, t.control);
+                p.border(b, 10.0, 1.0, t.border);
+            }
+            text.draw_center(
+                &mut p,
+                label,
+                b.center().x,
+                b.center().y + 5.0,
+                14.0,
+                if on { Color::WHITE } else { t.text_muted },
+            );
+        }
+    }
     match app.tab {
         TabChoice::Processes => draw_table(app, text, &mut p, &l, &entries),
         TabChoice::Performance => draw_performance(app, text, &mut p, &l),
         TabChoice::Resource => draw_resource(app, text, &mut p, &l),
         TabChoice::Startup => draw_startup(app, text, &mut p, &l),
+    }
+    if app.tab == TabChoice::Processes && app.details_open {
+        draw_details(app, text, &mut p, &l);
     }
     draw_footer(app, text, &mut p, &l);
     let page = visible_count(&l);
@@ -2205,7 +2340,7 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
         text.draw_center(
             p,
-            tab.label(),
+            tr(app.locale, tab.name()),
             r.center().x,
             r.center().y + 5.0,
             14.0,
@@ -3196,6 +3331,9 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 StartupKind::LaunchAgent => {
                     format!("{} (same label)", entry.source.label())
                 }
+                StartupKind::WindowsStartupFolder => {
+                    format!("{} (Startup folder)", entry.source.label())
+                }
             }
         } else {
             entry.source.label().to_string()
@@ -3243,6 +3381,80 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 }
 
+fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let w = 380.0f32.min(l.table.width() - 24.0);
+    let panel = Rect::new(l.table.right() - w - 12.0, l.table.y() + 12.0, w, 300.0);
+    // Opaque overlay surface: Glass chrome is translucent and
+    // the table behind must not bleed through the text.
+    p.rounded_rect(panel, 12.0, t.dialog_surface());
+    p.border(panel, 12.0, 1.0, t.border);
+    let row = app
+        .selected
+        .and_then(|pid| app.rows.iter().find(|r| r.proc.pid == pid));
+    let lines: Vec<String> = match row {
+        Some(r) => vec![
+            format!("{} — pid {}", r.proc.name, r.proc.pid),
+            format!(
+                "{}: {}   {}: {}",
+                tr(app.locale, "user"),
+                r.proc.user,
+                tr(app.locale, "state"),
+                r.proc.state_label()
+            ),
+            format!(
+                "ppid: {}   {}: {}",
+                r.proc.ppid,
+                tr(app.locale, "threads"),
+                r.proc.threads
+            ),
+            format!(
+                "{}: {}   {}: {}",
+                tr(app.locale, "cpu"),
+                if r.cpu_pct.is_finite() {
+                    format!("{:.1}%", r.cpu_pct)
+                } else {
+                    "unavailable".into()
+                },
+                tr(app.locale, "memory"),
+                human_kb(r.proc.rss_kb)
+            ),
+            format!(
+                "{}: {}",
+                tr(app.locale, "cpu_time"),
+                human_cpu_time(r.proc.cpu_time_secs())
+            ),
+            format!(
+                "I/O read: {}   write: {}",
+                r.proc
+                    .io_read_bytes
+                    .map(human_bytes)
+                    .unwrap_or_else(|| "unavailable".into()),
+                r.proc
+                    .io_write_bytes
+                    .map(human_bytes)
+                    .unwrap_or_else(|| "unavailable".into())
+            ),
+            format!("children: {}", descendant_count(&app.rows, r.proc.pid)),
+            r.proc.cmdline.clone(),
+        ],
+        None => vec![
+            tr(app.locale, "details").to_string(),
+            "Select a process".into(),
+        ],
+    };
+    for (i, line) in lines.iter().enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, if i == 0 { 16.0 } else { 13.5 }, w - 32.0),
+            panel.x() + 16.0,
+            panel.y() + 36.0 + i as f32 * 32.0,
+            if i == 0 { 16.0 } else { 13.5 },
+            if i == 0 { t.text } else { t.text_muted },
+        );
+    }
+}
+
 fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let f = l.footer;
@@ -3257,6 +3469,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     match e.kind {
                         StartupKind::XdgDesktop => " (shadows system entry)",
                         StartupKind::LaunchAgent => " (same label as a system agent)",
+                        StartupKind::WindowsStartupFolder => " (same name in both Startup folders)",
                     }
                 } else {
                     ""
@@ -3267,6 +3480,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             None => match app.startup.kind {
                 StartupKind::XdgDesktop => "Select a startup app to enable or disable it. Disabling a system app writes a user override; the system file is never edited.".to_string(),
                 StartupKind::LaunchAgent => "Select a LaunchAgent to enable or disable it. Only your own agents can change; system agents are read-only here.".to_string(),
+                StartupKind::WindowsStartupFolder => "Select a Startup-folder app to enable or disable it. Only your own folder toggles (moved to/from Disabled); common entries are read-only.".to_string(),
             },
         };
         text.draw(
@@ -3280,7 +3494,12 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let hint = if !app.status.is_empty() {
             app.status.clone()
         } else if app.selected_startup().is_some_and(|e| !e.can_toggle()) {
-            "System LaunchAgents are read-only here · F5 refreshes".to_string()
+            match app.startup.kind {
+                StartupKind::WindowsStartupFolder => {
+                    "Common Startup-folder entries are read-only here · F5 refreshes".to_string()
+                }
+                _ => "System LaunchAgents are read-only here · F5 refreshes".to_string(),
+            }
         } else {
             "Changes take effect at next login · F5 refreshes".to_string()
         };
@@ -3730,6 +3949,40 @@ fn print_once() {
 /// same fields/actions as the window. Confirmation states arm
 /// only and never signal or renice the selected process.
 /// Unknown/absent names are inert.
+fn sample_windows_startup() -> StartupScan {
+    let mk = |id: &str, name: &str, source: StartupSource, status: StartupStatus, path: &str| {
+        StartupEntry {
+            id: id.into(),
+            name: name.into(),
+            exec: path.into(),
+            comment: "Shortcut (.lnk) — target not resolved".into(),
+            icon: String::new(),
+            status,
+            source,
+            kind: StartupKind::WindowsStartupFolder,
+            path: path.into(),
+            overrides_system: false,
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+        }
+    };
+    StartupScan {
+        entries: vec![
+            mk("user:enabled:Sync Thing.lnk", "Sync Thing", StartupSource::User, StartupStatus::Enabled,
+               "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Sync Thing.lnk"),
+            mk("user:disabled:Old Updater.lnk", "Old Updater", StartupSource::User, StartupStatus::Disabled,
+               "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Disabled\\Old Updater.lnk"),
+            mk("common:enabled:Team Chat.lnk", "Team Chat", StartupSource::Common, StartupStatus::Enabled,
+               "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Team Chat.lnk"),
+        ],
+        kind: StartupKind::WindowsStartupFolder,
+        user_dir: "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup".into(),
+        system_dirs: vec!["C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup".into()],
+        supported: true,
+        note: None,
+    }
+}
+
 fn apply_render_state(app: &mut App, state: Option<&str>) {
     match state {
         // Honest no-counters / first-sample Resource Monitor states,
@@ -3941,7 +4194,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                     StartupSource::User => {
                         std::path::PathBuf::from("/home/user/.config/autostart").join(id)
                     }
-                    StartupSource::System => {
+                    StartupSource::System | StartupSource::Common => {
                         std::path::PathBuf::from("/etc/xdg/autostart").join(id)
                     }
                 },
@@ -4030,7 +4283,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                          same_label: bool| {
                 let dir = match source {
                     StartupSource::User => "/Users/user/Library/LaunchAgents",
-                    StartupSource::System => "/Library/LaunchAgents",
+                    StartupSource::System | StartupSource::Common => "/Library/LaunchAgents",
                 };
                 let path = std::path::PathBuf::from(dir).join(format!("{label}.plist"));
                 StartupEntry {
@@ -4128,6 +4381,31 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 "Sample empty startup scan (screenshot state) — the live tab scans your autostart folders."
                     .into();
         }
+        Some("details") => {
+            app.tab = TabChoice::Processes;
+            app.details_open = true;
+            if app.selected.is_none() {
+                app.selected = app.visible().first().map(|r| r.proc.pid);
+            }
+            app.status = "Process details (screenshot state)".into();
+        }
+        Some("locale-fr") => {
+            app.locale = Locale::Fr;
+            app.tab = TabChoice::Processes;
+            app.details_open = true;
+            if app.selected.is_none() {
+                app.selected = app.visible().first().map(|r| r.proc.pid);
+            }
+            app.status = "Locale fr (screenshot state)".into();
+        }
+        Some("startup-windows") => {
+            app.tab = TabChoice::Startup;
+            app.query.clear();
+            app.startup = sample_windows_startup();
+            app.startup_selected = app.startup.entries.first().map(|e| e.id.clone());
+            app.startup_scroll = 0;
+            app.status = "Sample Windows Startup-folder entries (screenshot state) — the live tab scans the real Startup folders on Windows.".into();
+        }
         Some("no-selection") => {
             // Guard prompt: an action with nothing selected
             // asks for a selection instead of acting.
@@ -4178,6 +4456,20 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     println!("rendered {path} ({w}x{h})");
 }
 
+/// Create a new export file, never overwriting. Exports
+/// carry full command lines, so on Unix the file is 0600
+/// regardless of umask.
+fn open_export_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn main() {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
@@ -4192,6 +4484,37 @@ fn main() {
     }
     if args.once {
         print_once();
+        return;
+    }
+    if args.export_csv.is_some() || args.export_json.is_some() {
+        let mut tracker = Tracker::new();
+        let snap = sample_system();
+        let _ = tracker.update(&snap, 1.0);
+        std::thread::sleep(Duration::from_millis(400));
+        let snap = sample_system();
+        let mut rows = tracker.update(&snap, 0.4);
+        sort_rows(&mut rows, SortKey::Cpu, true);
+        for (path, body) in [
+            (args.export_csv.as_deref(), export_csv(&rows)),
+            (args.export_json.as_deref(), export_json(&rows, &snap)),
+        ] {
+            if let Some(path) = path {
+                match open_export_new(std::path::Path::new(path)) {
+                    Ok(mut f) => {
+                        use std::io::Write;
+                        if let Err(e) = f.write_all(body.as_bytes()) {
+                            eprintln!("crabby-task-manager: export {path}: {e}");
+                            std::process::exit(1);
+                        }
+                        println!("exported {} processes to {path}", rows.len());
+                    }
+                    Err(e) => {
+                        eprintln!("crabby-task-manager: export {path}: {e} (never overwrites)");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
         return;
     }
     let choice = args
@@ -4216,7 +4539,7 @@ fn main() {
     // Interactive only: render/--once above never read or
     // write the user's tree preferences.
     if let Some(path) = tree_prefs_path_from_env(|k| std::env::var(k).ok()) {
-        app.load_tree_prefs(path);
+        app.load_tree_prefs(path, !std::env::args().any(|a| a == "--tab"));
     }
 
     let config = WindowConfig {
@@ -4989,7 +5312,7 @@ mod tests {
         ];
         let mut app = synthetic_app(0);
         app.rows = rows.clone();
-        app.load_tree_prefs(path.clone());
+        app.load_tree_prefs(path.clone(), true);
         assert!(!app.tree_mode, "missing file = defaults");
         app.toggle_tree_mode();
         app.toggle_collapsed(10);
@@ -5004,7 +5327,7 @@ mod tests {
             mk(111, 110, "editor"),
             mk(130, 1, "daemon"),
         ];
-        app2.load_tree_prefs(path.clone());
+        app2.load_tree_prefs(path.clone(), true);
         assert!(app2.tree_mode);
         assert!(app2.collapsed.contains(&110));
         assert!(!app2.collapsed.contains(&130));
@@ -5013,7 +5336,7 @@ mod tests {
         app2.toggle_collapsed(110);
         let mut app3 = synthetic_app(0);
         app3.rows = app2.rows.clone();
-        app3.load_tree_prefs(path.clone());
+        app3.load_tree_prefs(path.clone(), true);
         assert!(app3.tree_mode);
         assert!(app3.collapsed.is_empty());
         // Stale collapsed name (absent past the threshold)
@@ -5030,7 +5353,7 @@ mod tests {
         .unwrap();
         let mut app5 = synthetic_app(0);
         app5.rows = vec![mk(210, 1, "shell"), mk(211, 210, "editor")];
-        app5.load_tree_prefs(path.clone());
+        app5.load_tree_prefs(path.clone(), true);
         assert!(app5.collapsed.contains(&210));
         assert!(!app5.collapsed_names.contains("ancient"));
         assert!(app5.collapsed_names.contains("recent-absent"));
@@ -5051,7 +5374,7 @@ mod tests {
         std::fs::write(&path, "garbage\x00\ntree_mode=maybe\n").unwrap();
         let mut app4 = synthetic_app(0);
         app4.rows = rows;
-        app4.load_tree_prefs(path.clone());
+        app4.load_tree_prefs(path.clone(), true);
         assert!(!app4.tree_mode);
         // Load alone must not overwrite the malformed file:
         // write-back happens only when aging had collapsed
@@ -5104,5 +5427,45 @@ mod tests {
         assert!(over.contains("Hidden=true"));
         assert!(over.contains("Exec=sync --daemon"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn whole_app_details_export_locale_and_prefs() {
+        let mut app = synthetic_app(3);
+        apply_render_state(&mut app, Some("details"));
+        assert!(app.details_open);
+        apply_render_state(&mut app, Some("locale-fr"));
+        assert_eq!(app.locale, Locale::Fr);
+        assert_eq!(tr(app.locale, "processes"), "Processus");
+        apply_render_state(&mut app, Some("startup-windows"));
+        assert_eq!(app.startup.kind, StartupKind::WindowsStartupFolder);
+        assert_eq!(app.startup.entries.len(), 3);
+        assert!(app.startup.entries[0].can_toggle());
+        assert!(!app.startup.entries[2].can_toggle(), "common is read-only");
+        // Export never overwrites: two exports, four files.
+        let dir = std::env::temp_dir().join(format!("crabby-tm-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("CRABBY_TM_EXPORT_DIR", &dir);
+        app.export_snapshot();
+        app.export_snapshot();
+        std::env::remove_var("CRABBY_TM_EXPORT_DIR");
+        assert!(dir.join("crabby-task-manager-snapshot.csv").exists());
+        assert!(dir.join("crabby-task-manager-snapshot-2.json").exists());
+        assert!(app.status.contains("Exported"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Sort/tab prefs round-trip through the real file.
+        let dir = std::env::temp_dir().join(format!("crabby-tm-prefs2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("task-manager.conf");
+        app.prefs_path = Some(path.clone());
+        app.set_sort(SortKey::Memory);
+        app.activate("tab:1");
+        let mut app2 = synthetic_app(0);
+        app2.load_tree_prefs(path, true);
+        assert_eq!(app2.sort, SortKey::Memory);
+        assert_eq!(app2.tab, TabChoice::Performance);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -39,10 +39,29 @@ dependencies. It does not depend on the file-explorer app crate.
 - Click a column header to sort (Name, PID, CPU %, Memory, Threads,
   CPU time); click again to reverse.
 - Up/Down/PageUp/PageDown/Home/End to select, mouse wheel to scroll.
-- **End task** sends SIGTERM, **Force kill** sends SIGKILL. Both ask
-  for a confirming second click first, refuse PID 0/1 and the task
-  manager itself, and report permission failures honestly.
-  (Delete key = End task, F5 / Ctrl+R = refresh, Esc clears.)
+- **End task** sends SIGTERM, **Force kill** sends SIGKILL;
+  **End/Force tree** end a process and its descendants
+  children-first; **Suspend/Resume** and **Priority +/-** are
+  confirmation-gated too. All refuse PID 0/1, the task manager
+  itself and its ancestors, and report permission failures and
+  partial tree failures honestly. (Delete = End task,
+  Shift+Delete = End tree, F5 / Ctrl+R = refresh, Esc clears.)
+- **Tree view** groups processes by parent with collapse/expand;
+  tree mode, collapsed subtrees (stale names pruned after 30
+  absent launches), sort key/direction and the active tab
+  persist in `~/.config/crabby/task-manager.conf`
+  (`CRABBY_TM_PREFS` overrides; an explicit `--tab` wins).
+- **Details** panel for the selected process (ppid, user, state,
+  threads, CPU/memory/time, per-process I/O when the sampler
+  reports it — unavailable is shown as unavailable, never 0).
+- **Export** writes CSV + JSON process snapshots, never
+  overwriting an earlier snapshot (`-2`, `-3`, … siblings);
+  `--export-csv <path>` / `--export-json <path>` do the same
+  headlessly and refuse an existing path.
+- **i18n**: tab/action labels in English, French, German and
+  Spanish from the POSIX locale (`LC_ALL`/`LANGUAGE`/
+  `LC_MESSAGES`/`LANG`; `CRABBY_TM_LOCALE` overrides). Status
+  sentences remain English — a documented limit, not faked.
 
 ## Run
 
@@ -69,8 +88,13 @@ DEFLATE) is in the crate — no image dependencies.
   pressure from `/proc/pressure/*` when present). Each counter
   source is tracked separately: if one file is unreadable, only
   that half of the Resource Monitor reports unavailable.
-- **Windows**: no Startup backend yet (Run keys / Startup
-  folder); the tab says so instead of showing an empty list.
+- **Windows**: Startup reads the user and common Startup
+  folders; only the user's own entries toggle, by moving the
+  file into/out of a `Disabled` subfolder (this tab's
+  convention, never overwriting), common entries are
+  read-only. Registry Run keys and `StartupApproved` are not
+  read, so an app Windows itself suppressed may show enabled
+  here, and `.lnk` targets are not resolved.
   Process/system sampler via
   `NtQuerySystemInformation`; network counters via IP Helper
   `GetIfTable2` (64-bit per-interface octets, loopback listed but
@@ -143,5 +167,8 @@ separate `can_kill` grant plus explicit confirmation on
 every call and an exact pid+name match against the latest
 snapshot (re-sampled first on a live facade); PID 0/1,
 kernel threads and the task manager itself are refused.
-No kill-by-name/kill-all/suspend/priority/start verbs — see
-`actions()` for the full catalog.
+Suspend/resume and priority set/step are separate
+default-off grants (`can_suspend`/`can_priority`; `can_kill`
+implies both, never the converse), each confirmation-gated
+with exact pid+name and ancestor refusal. No
+kill-by-name/kill-all/start verbs — see `actions()`.

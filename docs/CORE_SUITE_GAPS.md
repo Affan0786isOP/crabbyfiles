@@ -8,6 +8,30 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-17 (Browser whole-app run)
+
+- Browser: real downloads end to end (Content-Disposition
+  incl. filename*, `download` attribute, unrenderable types,
+  atomic .part save to Downloads with collision naming,
+  saved-path persistence, executable warning, top-level image
+  pages, HTTP error bodies rendered); retained JS runtime with
+  shell click/key/change/submit dispatch (capture/bubble,
+  inline + property handlers, preventDefault), script
+  navigation followed with loop guard, alert() modal queue
+  (confirm/prompt labeled cancel answers); per-origin
+  persistent localStorage separate from sessionStorage with
+  quota + clear-data row; CSS ::before/::after generated
+  content (string/attr), opacity, text-transform; SuiteA11y
+  registry for chrome + page controls with Tab/Enter keyboard
+  path and focus ring; chrome i18n en/es/fr/de/ar with plural
+  rules and persisted language; agent `start_download` real
+  with always-required confirmation (catalog no longer claims
+  no-engine). End gate: fmt, crabby-browser 269 tests,
+  crabby-agent 89 tests, 18 new Light/Dark/Glass shots
+  (downloads/clear/dialog/cssgen/a11y-focus/i18n), gallery
+  1675 to 1693 refs == disk. Still open: real-site pass,
+  screen-reader proof, mirrored RTL chrome, service-worker
+  wiring, WOFF2 Brotli, real Windows/Mac proof.
 ## Closed 2026-12-17 (Store whole-app run, chief)
 
 - Store: catalog completed (19 core apps + Shell/Widgets,
@@ -1746,7 +1770,11 @@ nothing here claims real-Windows/Mac proof.
    screenshot-verified on the Linux VM, never run on
    Windows).
 5. Task Manager: real-Windows proof of the NT process
-   sampler and the round-4 Windows network/disk I/O
+   sampler, the Windows Startup-folder backend (landed
+   whole-app run: user/common Startup folders, user-only
+   toggle via `Disabled` subfolder; Run keys and
+   `StartupApproved` not read, `.lnk` targets unresolved)
+   and the round-4 Windows network/disk I/O
    counter source (GetIfTable2 + IOCTL_DISK_PERFORMANCE;
    both landed, compile-checked windows-gnu, parsers
    unit-tested with synthetic buffers), and real-Mac proof
