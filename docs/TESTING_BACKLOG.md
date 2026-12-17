@@ -325,8 +325,12 @@ app, the testing still owed before the app can be called done.
 - [x] Format corpus (synthetic): TIFF multi-page/Deflate,
       animated WebP/GIF loops, QOI/TGA, ICC matrix/TRC
       conversion — unit-tested whole-app run 2026-12-17
+- [x] Leap 1 finalization 2026-12-17: A2B0 LUT (mft1/mft2,
+      XYZ/Lab PCS) synthetic conversion + hostile refusal,
+      chrome i18n catalog, AVIF/HEIC named refusal — unit
+      tests + locale-fr Light/Dark/Glass trio
 - [ ] Format corpus (real files): camera JPEG/P3 HEIC-adjacent
-      exports, LUT ICC profiles, very large images
+      exports, real LUT ICC profiles, very large images
 - [ ] Real Windows/Mac run (high-DPI scaling, color management)
 
 ### Task Manager (Tejaswi)
