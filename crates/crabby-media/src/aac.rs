@@ -36,8 +36,10 @@
 //! see the spectral fixture test for tolerances). Other
 //! profiles (Main/SSR/LTP) and multichannel or
 //! program-config layouts stay indexed-only with the gap
-//! named; HE-AAC SBR/PS data is skipped, so implicit-SBR
-//! streams play their LC core without band replication.
+//! named. Implicit HE-AAC (SBR fill data over an LC
+//! core) decodes at twice the core rate, and mono-core
+//! HE-AAC v2 (Parametric Stereo in the SBR extension
+//! container) reconstructs stereo; see [`AacDecoder`].
 //! MP4/M4A AAC-LC mono/stereo plays through
 //! [`crate::mp4::Mp4AacDecoder`] over the same raw-data-
 //! block path. ADTS CRC-16
@@ -615,7 +617,7 @@ impl AudioSpecificConfig {
             return Some(ga.samples_per_frame());
         }
         match self.audio_object_type {
-            1..=7 | 17 | 19..=23 | 39 => Some(1024),
+            1..=7 | 17 | 19..=23 | 29 | 39 => Some(1024),
             _ => None,
         }
     }
@@ -1038,9 +1040,18 @@ impl AdtsIndex {
 /// SBR payload, or linear-interpolation upsampling when
 /// none exists yet; the failure is recorded in
 /// [`AacDecoder::sbr_error`], never hidden. Parametric
-/// Stereo (SBR extension id 2) is named unsupported
-/// instead of faking a second channel, and the SBR CRC
-/// (EXT_SBR_DATA_CRC) is located but not verified.
+/// Stereo (SBR extension id 2) over a mono core is
+/// HE-AAC v2: the decoder reports stereo at twice the
+/// ADTS rate and reconstructs the second channel with
+/// [`crate::aac_ps::PsSynthesizer`] over the SBR QMF
+/// slots; a malformed or missing PS element is
+/// concealed with the previous parameters (dual-mono
+/// before the first valid element) and recorded in
+/// `sbr_error`. PS over a stereo core, or appearing
+/// only after the probe window, is named unsupported
+/// instead of silently changing the reported format.
+/// The SBR CRC (EXT_SBR_DATA_CRC) is located but not
+/// verified.
 pub struct AacDecoder {
     data: Vec<u8>,
     index: AdtsIndex,
@@ -1059,8 +1070,16 @@ pub struct AacDecoder {
     /// first frames: output is at twice the ADTS rate.
     sbr_mode: bool,
     /// True when Parametric Stereo extension data was
-    /// seen; named unsupported (see `synthesis_gap`).
+    /// seen probing the first frames.
     ps_present: bool,
+    /// True for mono-core HE-AAC v2: stereo output
+    /// reconstructed from the mono SBR slots.
+    ps_mode: bool,
+    ps_synthesizer: crate::aac_ps::PsSynthesizer,
+    /// Last successfully decoded PS element, reused to
+    /// conceal a frame whose PS element is malformed
+    /// or missing.
+    last_ps: Option<crate::aac_ps::PsDecoded>,
     sbr_generators: Vec<crate::aac_sbr::SbrHfGenerator>,
     /// Last successfully decoded SBR payload, reused to
     /// conceal a frame whose payload is malformed.
@@ -1107,11 +1126,9 @@ impl AacDecoder {
                         Err(_) => break,
                     }
                 }
-                if sbr_mode {
-                    break;
-                }
             }
         }
+        let ps_mode = ps_present && sbr_mode && channels == 1;
         Ok(Self {
             data,
             index,
@@ -1125,6 +1142,9 @@ impl AacDecoder {
             tools_state: crate::aac_spectral::AacToolsState::new(),
             sbr_mode,
             ps_present,
+            ps_mode,
+            ps_synthesizer: crate::aac_ps::PsSynthesizer::new(),
+            last_ps: None,
             sbr_generators: (0..channels)
                 .map(|_| crate::aac_sbr::SbrHfGenerator::new())
                 .collect(),
@@ -1136,6 +1156,11 @@ impl AacDecoder {
     /// at twice the ADTS core rate (implicit HE-AAC).
     pub fn is_sbr(&self) -> bool {
         self.sbr_mode
+    }
+    /// True for mono-core HE-AAC v2: Parametric Stereo
+    /// reconstructs stereo at twice the ADTS core rate.
+    pub fn is_ps(&self) -> bool {
+        self.ps_mode
     }
     /// Most recent concealed SBR failure, when one
     /// occurred (malformed payload or unsupported grid).
@@ -1155,9 +1180,11 @@ impl AacDecoder {
     }
     /// Why this stream does not synthesize, when it doesn't.
     fn synthesis_gap(&self) -> Option<String> {
-        if self.ps_present {
+        if self.ps_present && !self.ps_mode {
             return Some(
-                "HE-AAC v2 Parametric Stereo playback is not implemented yet                  (SBR band replication is wired, PS stereo reconstruction is not)"
+                "HE-AAC Parametric Stereo over a stereo core is not a valid \
+                 HE-AAC v2 layout (PS reconstructs stereo from a mono core); \
+                 playback is not implemented for this stream"
                     .into(),
             );
         }
@@ -1246,56 +1273,137 @@ impl AacDecoder {
                 // HE-AAC: 2048 output-rate samples per
                 // channel from the SBR generator, or
                 // concealment when this block's payload is
-                // missing/malformed.
-                if block.sbr.iter().any(|d| d.extension_id == Some(2)) {
+                // missing/malformed. Mono-core PS
+                // (HE-AAC v2) reconstructs stereo from
+                // the mono generator's QMF slots.
+                let ps_seen = block.sbr.iter().any(|d| d.extension_id == Some(2));
+                if ps_seen && !self.ps_mode {
                     self.ps_present = true;
-                    return Err(DecodeError::Unsupported(
-                        "HE-AAC v2 Parametric Stereo playback is not implemented yet                          (SBR band replication is wired, PS stereo reconstruction is not)"
-                            .into(),
-                    ));
+                    return Err(DecodeError::Unsupported(if channels == 2 {
+                        "HE-AAC Parametric Stereo over a stereo core is not a valid \
+                         HE-AAC v2 layout (PS reconstructs stereo from a mono core); \
+                         playback is not implemented for this stream"
+                            .into()
+                    } else {
+                        "HE-AAC v2 Parametric Stereo appeared after the probe \
+                         window; the reported mono format cannot change \
+                         mid-stream"
+                            .into()
+                    }));
                 }
                 if let Some(err) = &block.sbr_error {
                     self.sbr_error = Some(err.clone());
+                }
+                for d in &block.sbr {
+                    if let Some(err) = &d.ps_error {
+                        self.sbr_error = Some(err.clone());
+                    }
+                    if let Some(ps) = &d.ps {
+                        self.last_ps = Some(ps.clone());
+                    }
                 }
                 let decoded = block.sbr.last().cloned().or_else(|| self.last_sbr.clone());
                 if let Some(d) = block.sbr.last() {
                     self.last_sbr = Some(d.clone());
                 }
-                let mut out_pcm: Vec<Vec<f32>> = Vec::with_capacity(channels);
-                for c in 0..channels {
+                // Concealment upsampling: linear
+                // interpolation keeps the output rate and
+                // duration exact for this frame.
+                let upsample = |core: &[f32; 1024]| {
+                    let mut up = Vec::with_capacity(2048);
+                    for i in 0..1024 {
+                        up.push(core[i]);
+                        let next = if i + 1 < 1024 { core[i + 1] } else { core[i] };
+                        up.push(0.5 * (core[i] + next));
+                    }
+                    up
+                };
+                if self.ps_mode {
                     let generated = decoded.as_ref().and_then(|d| {
-                        if d.channels.len() != channels {
+                        if d.channels.len() != 1 {
                             self.sbr_error = Some(format!(
-                                "AAC SBR payload has {} channels, core has {channels}",
+                                "AAC SBR payload has {} channels, PS core has 1",
                                 d.channels.len()
                             ));
                             return None;
                         }
-                        match self.sbr_generators[c].process_frame(&frame_pcm[c], d, c) {
-                            Ok(frame) => Some(frame.pcm),
+                        match self.sbr_generators[0].process_frame(&frame_pcm[0], d, 0) {
+                            Ok(frame) => Some(frame),
                             Err(e) => {
                                 self.sbr_error = Some(e.to_string());
                                 None
                             }
                         }
                     });
-                    out_pcm.push(generated.unwrap_or_else(|| {
-                        // Concealment: linear-interpolation
-                        // upsampling keeps the output rate
-                        // and duration exact for this frame.
-                        let core = &frame_pcm[c];
-                        let mut up = Vec::with_capacity(2048);
-                        for i in 0..1024 {
-                            up.push(core[i]);
-                            let next = if i + 1 < 1024 { core[i + 1] } else { core[i] };
-                            up.push(0.5 * (core[i] + next));
+                    let (left, right) = match generated {
+                        Some(frame) => {
+                            let ps = decoded
+                                .as_ref()
+                                .and_then(|d| d.ps.clone())
+                                .or_else(|| self.last_ps.clone());
+                            match ps {
+                                Some(ps) => {
+                                    match self.ps_synthesizer.process_frame(&frame.slots, &ps) {
+                                        Ok(stereo) => (stereo.left, stereo.right),
+                                        Err(e) => {
+                                            self.sbr_error = Some(e.to_string());
+                                            match self
+                                                .ps_synthesizer
+                                                .process_dual_mono(&frame.slots)
+                                            {
+                                                Ok(stereo) => (stereo.left, stereo.right),
+                                                Err(_) => (frame.pcm.clone(), frame.pcm),
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    if self.sbr_error.is_none() {
+                                        self.sbr_error = Some(
+                                            "AAC PS element missing; dual-mono concealment".into(),
+                                        );
+                                    }
+                                    match self.ps_synthesizer.process_dual_mono(&frame.slots) {
+                                        Ok(stereo) => (stereo.left, stereo.right),
+                                        Err(_) => (frame.pcm.clone(), frame.pcm),
+                                    }
+                                }
+                            }
                         }
-                        up
-                    }));
-                }
-                for i in 0..2048 {
+                        None => {
+                            let up = upsample(&frame_pcm[0]);
+                            (up.clone(), up)
+                        }
+                    };
+                    for i in 0..2048 {
+                        interleaved.push(left[i]);
+                        interleaved.push(right[i]);
+                    }
+                } else {
+                    let mut out_pcm: Vec<Vec<f32>> = Vec::with_capacity(channels);
                     for c in 0..channels {
-                        interleaved.push(out_pcm[c][i]);
+                        let generated = decoded.as_ref().and_then(|d| {
+                            if d.channels.len() != channels {
+                                self.sbr_error = Some(format!(
+                                    "AAC SBR payload has {} channels, core has {channels}",
+                                    d.channels.len()
+                                ));
+                                return None;
+                            }
+                            match self.sbr_generators[c].process_frame(&frame_pcm[c], d, c) {
+                                Ok(frame) => Some(frame.pcm),
+                                Err(e) => {
+                                    self.sbr_error = Some(e.to_string());
+                                    None
+                                }
+                            }
+                        });
+                        out_pcm.push(generated.unwrap_or_else(|| upsample(&frame_pcm[c])));
+                    }
+                    for i in 0..2048 {
+                        for c in 0..channels {
+                            interleaved.push(out_pcm[c][i]);
+                        }
                     }
                 }
             } else {
@@ -1316,7 +1424,9 @@ impl AacDecoder {
 
 impl Decoder for AacDecoder {
     fn codec_name(&self) -> &'static str {
-        if self.sbr_mode {
+        if self.ps_mode {
+            "HE-AAC v2"
+        } else if self.sbr_mode {
             "HE-AAC"
         } else {
             self.index.first_header().profile.label()
@@ -1325,6 +1435,9 @@ impl Decoder for AacDecoder {
     fn format(&self) -> AudioFormat {
         let mut format = self.index.format();
         format.sample_rate *= self.rate_factor() as u32;
+        if self.ps_mode {
+            format.channels = 2;
+        }
         format
     }
     fn total_frames(&self) -> Option<u64> {
@@ -1351,6 +1464,8 @@ impl Decoder for AacDecoder {
         for gen in &mut self.sbr_generators {
             gen.reset();
         }
+        self.ps_synthesizer.reset();
+        self.last_ps = None;
         self.last_sbr = None;
         self.tools_state.reset();
         self.pending.clear();
@@ -2210,9 +2325,11 @@ mod tests {
         }
         /// SBR payload bits (after the extension-type
         /// nibble). `stereo` selects the coupled-pair form;
-        /// `ps` appends a Parametric Stereo extension
-        /// container.
-        fn sbr_payload(&mut self, with_header: bool, stereo: bool, ps: bool) {
+        /// `ps`: 0 = no Parametric Stereo, 1 = real PS
+        /// element (IID +3 / ICC 5, 20 bands, header on
+        /// the header frame, headerless after), 2 =
+        /// malformed PS element (reserved iid_mode).
+        fn sbr_payload(&mut self, with_header: bool, stereo: bool, ps: u8) {
             self.flag(with_header);
             if with_header {
                 self.flag(false); // amp_res 1.5 dB
@@ -2302,16 +2419,57 @@ mod tests {
                     self.flag(false);
                 }
             }
-            if ps {
-                self.flag(true); // extended data
-                self.put(1, 4); // 1 byte
-                self.put(2, 2); // extension id 2 = PS
-                self.put(0, 6);
-            } else {
+            if ps == 0 {
                 self.flag(false); // no extended data
+            } else {
+                // Build the ps_data element separately to
+                // size the extension container.
+                let mut element = HeWriter::default();
+                if ps == 2 {
+                    element.flag(true); // PS header
+                    element.flag(true); // enable_iid
+                    element.put(6, 3); // reserved iid_mode
+                } else {
+                    element.flag(with_header);
+                    if with_header {
+                        element.flag(true); // enable_iid
+                        element.put(1, 3); // iid_mode 1: 20 bands
+                        element.flag(true); // enable_icc
+                        element.put(1, 3); // icc_mode 1: 20 bands
+                        element.flag(false); // enable_ext
+                    }
+                    element.flag(false); // frame_class 0
+                    element.put(1, 2); // 1 envelope
+                                       // IID frequency delta: +3 then flat
+                                       // (IID_DF_COARSE +3 = 5 bits `11100`,
+                                       // zero = 1 bit `0`).
+                    element.flag(false);
+                    element.put(0b11100, 5);
+                    for _ in 0..19 {
+                        element.put(0, 1);
+                    }
+                    // ICC frequency delta: index 5 then
+                    // flat (ICC_DF +5 = 9 bits, zero =
+                    // 1 bit `0`).
+                    element.flag(false);
+                    element.put(0x01fe, 9);
+                    for _ in 0..19 {
+                        element.put(0, 1);
+                    }
+                }
+                let count = (2 + element.bits.len()).div_ceil(8);
+                self.flag(true); // extended data
+                self.put(count as u32, 4);
+                self.put(2, 2); // extension id 2 = PS
+                for &bit in &element.bits {
+                    self.flag(bit);
+                }
+                for _ in 0..(count * 8 - 2 - element.bits.len()) {
+                    self.flag(false);
+                }
             }
         }
-        fn fill_sbr(&mut self, with_header: bool, stereo: bool, ps: bool) {
+        fn fill_sbr(&mut self, with_header: bool, stereo: bool, ps: u8) {
             let mut payload = HeWriter::default();
             payload.sbr_payload(with_header, stereo, ps);
             let count = (4 + payload.bits.len()).div_ceil(8);
@@ -2357,7 +2515,13 @@ mod tests {
         out
     }
 
-    fn he_stream(frames: usize, stereo: bool, ps: bool, corrupt_frame: Option<usize>) -> Vec<u8> {
+    fn he_stream(
+        frames: usize,
+        stereo: bool,
+        ps: u8,
+        corrupt_frame: Option<usize>,
+        corrupt_ps_frame: Option<usize>,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         for i in 0..frames {
             let mut w = HeWriter::default();
@@ -2374,7 +2538,8 @@ mod tests {
                 w.put(0xFF, 8);
                 w.put(0xF, 4);
             } else {
-                w.fill_sbr(i == 0, stereo, ps);
+                let frame_ps = if corrupt_ps_frame == Some(i) { 2 } else { ps };
+                w.fill_sbr(i == 0, stereo, frame_ps);
             }
             w.put(7, 3); // END
             out.extend(he_adts_frame(&w.bytes(), if stereo { 2 } else { 1 }));
@@ -2385,7 +2550,7 @@ mod tests {
     #[test]
     fn he_aac_sbr_wiring_doubles_rate_and_generates_hf() {
         // Mono implicit HE-AAC: 8 frames, silent LC core.
-        let data = he_stream(8, false, false, None);
+        let data = he_stream(8, false, 0, None, None);
         let mut dec = AacDecoder::new(data).unwrap();
         assert!(dec.is_sbr());
         assert_eq!(dec.codec_name(), "HE-AAC");
@@ -2436,7 +2601,7 @@ mod tests {
         assert!(pcm.iter().all(|s| *s == 0.0));
 
         // Coupled stereo HE-AAC: both channels generated.
-        let data = he_stream(6, true, false, None);
+        let data = he_stream(6, true, 0, None, None);
         let mut dec = AacDecoder::new(data).unwrap();
         assert!(dec.is_sbr());
         assert_eq!(dec.format().channels, 2);
@@ -2459,7 +2624,7 @@ mod tests {
 
         // One malformed SBR frame mid-stream: concealed,
         // exact total, failure recorded, no panic.
-        let data = he_stream(6, false, false, Some(3));
+        let data = he_stream(6, false, 0, Some(3), None);
         let mut dec = AacDecoder::new(data).unwrap();
         assert!(dec.is_sbr());
         let mut pcm = Vec::new();
@@ -2468,12 +2633,92 @@ mod tests {
         assert!(pcm.iter().all(|s| s.is_finite()));
         assert!(dec.sbr_error().is_some(), "concealment recorded");
 
-        // Parametric Stereo is named unsupported, not faked.
-        let data = he_stream(2, false, true, None);
+        // HE-AAC v2: mono core + SBR + Parametric
+        // Stereo (IID +3, ICC 5) reconstructs stereo at
+        // twice the core rate.
+        let data = he_stream(8, false, 1, None, None);
         let mut dec = AacDecoder::new(data).unwrap();
+        assert!(dec.is_sbr());
+        assert!(dec.is_ps());
+        assert_eq!(dec.codec_name(), "HE-AAC v2");
+        assert_eq!(dec.format().sample_rate, 44_100);
+        assert_eq!(dec.format().channels, 2);
+        assert_eq!(dec.total_frames(), Some(8 * 2048));
+        assert!(dec.decodable());
+        let mut pcm = Vec::new();
+        while dec.read_frames(&mut pcm, 3000).unwrap() > 0 {}
+        assert_eq!(pcm.len(), 8 * 2048 * 2);
+        assert_eq!(dec.position_frames(), 8 * 2048);
+        assert!(pcm.iter().all(|s| s.is_finite()));
+        assert!(dec.sbr_error().is_none(), "{:?}", dec.sbr_error());
+        let energy = |ch: usize| {
+            pcm.iter()
+                .skip(ch)
+                .step_by(2)
+                .map(|s| f64::from(*s).powi(2))
+                .sum::<f64>()
+        };
+        let (el, er) = (energy(0), energy(1));
+        // IID +3 is a left/right power ratio of about 5;
+        // QMF synthesis and the silent core soften it,
+        // but the direction and rough magnitude hold.
+        assert!(el > er * 2.0, "PS L/R energy {el} vs {er}");
+        assert!(er > 0.0, "right channel generated");
+        // ICC 5 is uncorrelated: channels must not be
+        // copies of each other.
+        let cross: f64 = pcm
+            .chunks_exact(2)
+            .map(|pair| f64::from(pair[0]) * f64::from(pair[1]))
+            .sum();
+        let corr = cross / (el * er).sqrt();
+        assert!(corr.abs() < 0.6, "PS correlation {corr}");
+        // Seek in output-rate frames, stereo intact.
+        dec.seek_frame(3 * 2048).unwrap();
+        assert_eq!(dec.position_frames(), 3 * 2048);
+        let mut tail = Vec::new();
+        assert_eq!(dec.read_frames(&mut tail, 2048).unwrap(), 2048);
+        assert_eq!(tail.len(), 2048 * 2);
+        assert!(tail.iter().any(|s| s.abs() > 0.01));
+
+        // One malformed PS element mid-stream: previous
+        // parameters conceal it, exact stereo total,
+        // failure recorded.
+        let data = he_stream(6, false, 1, None, Some(3));
+        let mut dec = AacDecoder::new(data).unwrap();
+        assert!(dec.is_ps());
+        let mut pcm = Vec::new();
+        while dec.read_frames(&mut pcm, 4096).unwrap() > 0 {}
+        assert_eq!(pcm.len(), 6 * 2048 * 2);
+        assert!(pcm.iter().all(|s| s.is_finite()));
+        assert!(
+            dec.sbr_error().is_some_and(|e| e.contains("iid_mode")),
+            "{:?}",
+            dec.sbr_error()
+        );
+
+        // Malformed PS from the first frame: dual-mono
+        // concealment, still exact stereo counts.
+        let data = he_stream(4, false, 2, None, None);
+        let mut dec = AacDecoder::new(data).unwrap();
+        assert!(dec.is_ps());
+        let mut pcm = Vec::new();
+        while dec.read_frames(&mut pcm, 4096).unwrap() > 0 {}
+        assert_eq!(pcm.len(), 4 * 2048 * 2);
+        assert!(dec.sbr_error().is_some());
+        assert!(
+            pcm.chunks_exact(2).all(|pair| pair[0] == pair[1]),
+            "dual-mono concealment"
+        );
+
+        // PS over a stereo core is not a valid HE-AAC v2
+        // layout: named unsupported, not faked.
+        let data = he_stream(2, true, 1, None, None);
+        let mut dec = AacDecoder::new(data).unwrap();
+        assert!(!dec.is_ps());
         assert!(!dec.decodable());
         let reason = dec.unsupported_reason().unwrap();
         assert!(reason.contains("Parametric Stereo"), "{reason}");
+        assert!(reason.contains("stereo core"), "{reason}");
         let mut out = Vec::new();
         assert!(matches!(
             dec.read_frames(&mut out, 16),

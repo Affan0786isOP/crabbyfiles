@@ -3323,9 +3323,14 @@ pub fn index_aac_frames(data: &[u8]) -> Result<AacFrameIndex> {
 /// unit through the same raw-data-block path as ADTS
 /// playback (Huffman spectral decoding, M/S + PNS +
 /// intensity + TNS tools, IMDCT filterbank with overlap
-/// state carried across frames). HE-AAC (SBR/PS),
-/// multichannel, program-config-defined and
-/// Main/SSR/LTP/ER tracks stay indexed-only: duration and
+/// state carried across frames). Explicit HE-AAC (SBR
+/// wrapper over an AAC-LC core at half the output rate)
+/// routes through core decode plus SBR synthesis
+/// (2048 output samples per access unit; absent or
+/// unusable SBR payloads conceal as low-band
+/// upsampling). HE-AAC v2 (PS), multichannel,
+/// program-config-defined and Main/SSR/LTP/ER tracks
+/// stay indexed-only: duration and
 /// seek are real and `read_frames` names the missing
 /// stage instead of emitting silence. Coded samples are
 /// reported as-is; edit-list/gapless priming trimming is
@@ -3343,6 +3348,10 @@ pub struct Mp4AacDecoder {
     position_sample: u64,
     filterbanks: Vec<crate::aac_synth::AacFilterbank>,
     tools_state: crate::aac_spectral::AacToolsState,
+    /// Per-channel SBR synthesizers (explicit-SBR route).
+    sbr_synths: Vec<crate::aac_sbr::SbrSynthesizer>,
+    sbr_header: Option<crate::aac_sbr::SbrHeader>,
+    sbr_prev: Vec<Option<crate::aac_sbr::SbrPrevChannel>>,
 }
 
 impl Mp4AacDecoder {
@@ -3364,6 +3373,11 @@ impl Mp4AacDecoder {
                 .map(|_| crate::aac_synth::AacFilterbank::new())
                 .collect(),
             tools_state: crate::aac_spectral::AacToolsState::new(),
+            sbr_synths: (0..channels)
+                .map(|c| crate::aac_sbr::SbrSynthesizer::new(0x5eed + c as u32))
+                .collect(),
+            sbr_header: None,
+            sbr_prev: vec![None; channels],
         })
     }
     pub fn index(&self) -> &AacFrameIndex {
@@ -3381,13 +3395,47 @@ impl Mp4AacDecoder {
             .map(|i| i as u8)
     }
     /// Why this track does not synthesize, when it doesn't.
+    /// True when this is explicit HE-AAC: SBR wrapper
+    /// (AOT 5) over an AAC-LC core at half the output
+    /// rate, mono/stereo. Those tracks route through
+    /// core decode + SBR synthesis at the extension rate.
+    fn explicit_sbr(&self) -> bool {
+        let config = self.index.config();
+        config.audio_object_type == 5
+            && config.core_audio_object_type == Some(2)
+            && matches!(config.channels, Some(1) | Some(2))
+            && config.extension_sampling_frequency
+                == Some(config.sampling_frequency.saturating_mul(2))
+    }
     fn synthesis_gap(&self) -> Option<String> {
         let config = self.index.config();
-        if config.audio_object_type != 2 {
+        if config.audio_object_type == 29 {
+            return Some(format!(
+                "MP4/M4A HE-AAC v2 playback is not implemented yet: \
+                 Parametric Stereo (PS) over a {} Hz mono core to {} Hz \
+                 stereo is not decoded (access units are indexed for \
+                 duration/seek; explicit SBR without PS is wired)",
+                config.sampling_frequency,
+                config.output_sampling_frequency()
+            ));
+        }
+        if config.audio_object_type == 5 && !self.explicit_sbr() {
+            return Some(format!(
+                "MP4/M4A HE-AAC playback is not implemented for this \
+                 configuration yet (core object type {:?}, {} -> {:?} Hz, \
+                 {:?} channels; explicit SBR over an AAC-LC core at half \
+                 the output rate, mono/stereo, is wired)",
+                config.core_audio_object_type,
+                config.sampling_frequency,
+                config.extension_sampling_frequency,
+                config.channels
+            ));
+        }
+        if config.audio_object_type != 2 && !self.explicit_sbr() {
             return Some(format!(
                 "MP4/M4A {} playback is not implemented yet (access units are \
-                 indexed for duration/seek; only AAC-LC synthesis is wired, \
-                 so HE-AAC SBR/PS and Main/SSR/LTP stay indexed-only)",
+                 indexed for duration/seek; AAC-LC and explicit HE-AAC \
+                 SBR synthesis are wired, other profiles stay indexed-only)",
                 config.codec_label()
             ));
         }
@@ -3483,8 +3531,62 @@ impl Mp4AacDecoder {
                 .ok_or_else(|| DecodeError::Invalid("AAC filterbank rejected spectrum".into()))?;
             frame_pcm.push(pcm);
         }
-        let mut interleaved: Vec<f32> = Vec::with_capacity(1024 * channels);
-        for i in 0..1024 {
+        let frame_pcm: Vec<Vec<f32>> = if self.explicit_sbr() {
+            // Explicit SBR: decode the extension payload
+            // (concealing as low-band upsampling when it is
+            // absent or unusable) and synthesize 2048
+            // output samples per channel.
+            let ext_rate = self.index.config().output_sampling_frequency();
+            let decoded = block.sbr_payloads.first().and_then(|span| {
+                crate::aac_sbr::decode_sbr_extension_data(
+                    payload,
+                    span.start_bit,
+                    span.bit_len,
+                    span.id_aac,
+                    span.crc,
+                    self.sbr_header,
+                    ext_rate,
+                    &self.sbr_prev,
+                )
+                .ok()
+            });
+            if let Some(decoded) = &decoded {
+                self.sbr_header = Some(decoded.header);
+                for (c, data) in decoded.channels.iter().enumerate() {
+                    if c < self.sbr_prev.len() {
+                        if let (Some(env), Some(noise)) = (data.envelopes.last(), data.noise.last())
+                        {
+                            self.sbr_prev[c] = Some(crate::aac_sbr::SbrPrevChannel {
+                                envelope: env.clone(),
+                                envelope_freq_res: decoded.extension.channels[c]
+                                    .freq_res
+                                    .last()
+                                    .copied()
+                                    .unwrap_or(true),
+                                noise: noise.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            frame_pcm
+                .iter()
+                .enumerate()
+                .map(|(c, core)| {
+                    let frame_data = decoded
+                        .as_ref()
+                        .and_then(|d| crate::aac_sbr::sbr_frame_data(d, c).ok());
+                    self.sbr_synths[c]
+                        .process(core, frame_data.as_ref())
+                        .to_vec()
+                })
+                .collect()
+        } else {
+            frame_pcm.iter().map(|pcm| pcm.to_vec()).collect()
+        };
+        let samples = frame_pcm.first().map(|p| p.len()).unwrap_or(0);
+        let mut interleaved: Vec<f32> = Vec::with_capacity(samples * channels);
+        for i in 0..samples {
             for c in 0..channels {
                 interleaved.push(frame_pcm[c][i]);
             }
@@ -3504,22 +3606,32 @@ impl crate::decoder::Decoder for Mp4AacDecoder {
         self.index.format()
     }
     fn total_frames(&self) -> Option<u64> {
-        Some(self.index.total_samples())
+        // Output samples: explicit SBR doubles the coded
+        // core count.
+        Some(self.index.total_samples() * if self.explicit_sbr() { 2 } else { 1 })
     }
     fn position_frames(&self) -> u64 {
         self.position_sample
     }
     fn seek_frame(&mut self, frame: u64) -> crate::decoder::DecodeResult<()> {
-        if frame >= self.index.total_samples() {
+        let scale = if self.explicit_sbr() { 2 } else { 1 };
+        if frame >= self.index.total_samples() * scale {
             self.next_frame = self.index.frames().len();
             self.pending.clear();
             self.pending_pos = 0;
-            self.position_sample = self.index.total_samples();
+            self.position_sample = self.index.total_samples() * scale;
             return Ok(());
         }
-        let cue = self.index.cue_for_sample(frame);
+        let cue = self.index.cue_for_sample(frame / scale);
         for fb in &mut self.filterbanks {
             fb.reset();
+        }
+        for synth in &mut self.sbr_synths {
+            synth.reset();
+        }
+        self.sbr_header = None;
+        for prev in &mut self.sbr_prev {
+            *prev = None;
         }
         self.tools_state.reset();
         self.pending.clear();
@@ -3531,13 +3643,19 @@ impl crate::decoder::Decoder for Mp4AacDecoder {
         // generator, reset here).
         self.next_frame = cue.frame_index.saturating_sub(1);
         if cue.frame_index > 0 && self.synthesis_gap().is_none() {
-            self.decode_next_frame()?;
+            // Priming is best-effort: a corrupt priming
+            // frame must not fail the seek itself; the
+            // landing frame still decodes (or errors) on
+            // read.
+            if self.decode_next_frame().is_err() {
+                self.next_frame = cue.frame_index;
+            }
             self.pending.clear();
             self.pending_pos = 0;
         } else {
             self.next_frame = cue.frame_index;
         }
-        self.position_sample = cue.sample;
+        self.position_sample = cue.sample * scale;
         Ok(())
     }
     fn read_frames(
@@ -7311,11 +7429,11 @@ mod tests {
     #[test]
     fn mp4_aac_non_lc_and_multichannel_stay_indexed_only() {
         use crate::decoder::Decoder as _;
-        // (ASC, codec label, reason fragment): HE-AAC SBR
-        // (AOT 5, core 22050 -> output 44100, stereo, core
-        // LC), AAC Main (AOT 1), AAC-LC 5.1 (config 6).
+        // (ASC, codec label, reason fragment): AAC Main
+        // (AOT 1), AAC-LC 5.1 (config 6). Explicit HE-AAC
+        // routes to synthesis (next test).
         for (asc, label, fragment) in [
-            (&[0x2B, 0x92, 0x08][..], "HE-AAC", "HE-AAC"),
+            (&[0xEB, 0x8A, 0x08][..], "HE-AAC v2", "Parametric Stereo"),
             (&[0x0A, 0x10][..], "AAC Main", "AAC Main"),
             (&[0x12, 0x30][..], "AAC LC", "6-channel"),
         ] {
@@ -7338,6 +7456,24 @@ mod tests {
             dec.seek_frame(1024 + 17).unwrap();
             assert_eq!(dec.position_frames(), 1024);
         }
+    }
+
+    #[test]
+    fn mp4_explicit_sbr_routes_to_synthesis() {
+        use crate::decoder::Decoder as _;
+        // HE-AAC SBR: AOT 5, core 22050 -> output 44100,
+        // stereo, core LC.
+        let mut dec = Mp4AacDecoder::new(m4a_aac_file(0x40, &[0x2B, 0x92, 0x08])).unwrap();
+        assert_eq!(dec.codec_name(), "HE-AAC");
+        assert!(dec.decodable(), "{:?}", dec.unsupported_reason());
+        assert_eq!(dec.format().sample_rate, 44_100);
+        assert_eq!(dec.format().channels, 2);
+        // Output samples double the coded core count.
+        assert_eq!(dec.total_frames(), Some(6144));
+        dec.seek_frame(2048 + 17).unwrap();
+        assert_eq!(dec.position_frames(), 2048);
+        dec.seek_frame(u64::MAX).unwrap();
+        assert_eq!(dec.position_frames(), 6144);
     }
 
     #[test]

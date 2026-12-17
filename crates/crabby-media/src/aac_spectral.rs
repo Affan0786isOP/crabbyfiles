@@ -94,6 +94,7 @@ pub struct AacToolsState {
     pns_seed: u32,
     sbr_header: Option<crate::aac_sbr::SbrHeader>,
     sbr_prev: Vec<Option<crate::aac_sbr::SbrPrevChannel>>,
+    ps_prev: Option<crate::aac_ps::PsPrevState>,
 }
 
 impl Default for AacToolsState {
@@ -108,17 +109,24 @@ impl AacToolsState {
             pns_seed: 0,
             sbr_header: None,
             sbr_prev: Vec::new(),
+            ps_prev: None,
         }
     }
     pub fn reset(&mut self) {
         self.pns_seed = 0;
         self.sbr_header = None;
         self.sbr_prev.clear();
+        self.ps_prev = None;
     }
     /// SBR header currently in force, when one has been
     /// seen in this stream.
     pub fn sbr_header(&self) -> Option<crate::aac_sbr::SbrHeader> {
         self.sbr_header
+    }
+    /// Parametric Stereo state currently in force, when
+    /// a PS element has been decoded in this stream.
+    pub fn ps_prev(&self) -> Option<&crate::aac_ps::PsPrevState> {
+        self.ps_prev.as_ref()
     }
     /// Next noise sample in [-1, 1): a Numerical-Recipes
     /// style LCG (constants are the classic 1664525 /
@@ -304,6 +312,12 @@ pub struct AacRawDataBlock {
     /// simply has no band replication. `None` when every
     /// SBR payload decoded (or none was present).
     pub sbr_error: Option<String>,
+    /// Bit spans of the SBR payloads in the raw block,
+    /// in stream order, so a decoder with its own
+    /// sample-rate/previous-frame state (MP4 explicit
+    /// SBR) can run stage-2 decoding itself
+    /// ([`crate::aac_sbr::decode_sbr_extension_data`]).
+    pub sbr_payloads: Vec<SbrPayloadSpan>,
     /// Bits consumed by elements (excluding final padding).
     pub bits_consumed: usize,
     /// Element spans in stream order (see [`AacElementSpan`]).
@@ -313,6 +327,18 @@ pub struct AacRawDataBlock {
     /// ADTS per-block CRC, when present, starts there).
     /// False when parsing stopped by running out of bits.
     pub terminated: bool,
+}
+
+/// Location of one SBR extension payload inside a raw
+/// data block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SbrPayloadSpan {
+    pub start_bit: usize,
+    pub bit_len: usize,
+    /// Channel element the payload belongs to (0 = SCE,
+    /// 1 = CPE), as `id_aac` for the SBR parser.
+    pub id_aac: u8,
+    pub crc: bool,
 }
 
 // ------------------------------------------------------------------
@@ -903,6 +929,7 @@ pub fn decode_raw_data_block_with_state(
     let mut tools = AacTools::default();
     let mut sbr = Vec::new();
     let mut sbr_error: Option<String> = None;
+    let mut sbr_payloads = Vec::new();
     let mut last_channel_element: Option<u8> = None;
     let mut elements: Vec<AacElementSpan> = Vec::new();
     let mut terminated = false;
@@ -1065,7 +1092,7 @@ pub fn decode_raw_data_block_with_state(
                     // band replication (the streaming
                     // decoder conceals at the output rate).
                     let core_rate = crate::aac::AAC_SAMPLE_RATES[sampling_frequency_index as usize];
-                    match crate::aac_sbr::decode_sbr_extension_data(
+                    match crate::aac_sbr::decode_sbr_extension_data_with_ps(
                         payload,
                         bits.pos,
                         payload_bits,
@@ -1074,6 +1101,7 @@ pub fn decode_raw_data_block_with_state(
                         state.sbr_header,
                         core_rate * 2,
                         &state.sbr_prev,
+                        state.ps_prev.as_ref(),
                     ) {
                         Ok(decoded) => {
                             state.sbr_header = Some(decoded.header);
@@ -1097,6 +1125,9 @@ pub fn decode_raw_data_block_with_state(
                                     })
                                 })
                                 .collect();
+                            if let Some(ps) = &decoded.ps {
+                                state.ps_prev = Some(ps.prev_state());
+                            }
                             sbr.push(decoded);
                         }
                         Err(e) => {
@@ -1105,6 +1136,12 @@ pub fn decode_raw_data_block_with_state(
                             }
                         }
                     }
+                    sbr_payloads.push(SbrPayloadSpan {
+                        start_bit: bits.pos,
+                        bit_len: payload_bits,
+                        id_aac,
+                        crc: extension_type == crate::aac_sbr::EXT_SBR_DATA_CRC,
+                    });
                 }
                 bits.get(payload_bits)?;
                 elements.push(AacElementSpan {
@@ -1144,6 +1181,7 @@ pub fn decode_raw_data_block_with_state(
         tools,
         sbr,
         sbr_error,
+        sbr_payloads,
         bits_consumed: bits.pos,
         elements,
         terminated,

@@ -134,6 +134,27 @@ pub fn scan(data: &[u8]) -> Scan {
 /// Overrides for unregistered/locked/intent-exempt groups
 /// are refused by the model and simply have no effect.
 pub fn scan_with_overrides(data: &[u8], overrides: &[(u32, bool)]) -> Scan {
+    scan_inner(data, None, overrides)
+}
+
+/// [`scan`] under an existing optional-content model (a
+/// selected alternate configuration plus session toggles),
+/// cloned in place of re-parsing the catalog. Carrying the
+/// live model matters for `/BaseState /Unchanged`
+/// configurations, whose states depend on the configuration
+/// in effect when they were applied.
+pub(crate) fn scan_with_model(
+    data: &[u8],
+    model: crate::optional_content::OptionalContent,
+) -> Scan {
+    scan_inner(data, Some(model), &[])
+}
+
+fn scan_inner(
+    data: &[u8],
+    model: Option<crate::optional_content::OptionalContent>,
+    overrides: &[(u32, bool)],
+) -> Scan {
     let mut parsed = parse_document(data);
     let objects = &parsed.objects;
     let mut out = Scan {
@@ -162,13 +183,19 @@ pub fn scan_with_overrides(data: &[u8], overrides: &[(u32, bool)]) -> Scan {
     let Some((_, catalog)) = catalog else {
         return out;
     };
-    out.optional_content =
-        crate::optional_content::OptionalContent::from_catalog(&catalog.dict, &|num| {
-            objects.get(&num).map(|o| o.dict.clone())
-        });
-    for (object, on) in overrides {
-        out.optional_content.set_override(*object, Some(*on));
-    }
+    out.optional_content = match model {
+        Some(model) => model,
+        None => {
+            let mut model =
+                crate::optional_content::OptionalContent::from_catalog(&catalog.dict, &|num| {
+                    objects.get(&num).map(|o| o.dict.clone())
+                });
+            for (object, on) in overrides {
+                model.set_override(*object, Some(*on));
+            }
+            model
+        }
+    };
     if out.title.is_none() {
         // Some producers put Title on the catalog-adjacent Info
         // only; nothing else sensible to fall back to here.

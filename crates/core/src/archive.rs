@@ -2040,8 +2040,8 @@ pub struct ArchiveEntry {
     /// password-required when no password is supplied.
     pub encrypted: bool,
     /// A password can actually decrypt this entry here
-    /// (false for ZIP strong encryption and solid or
-    /// otherwise unsupported RAR): callers prompt only
+    /// (false for ZIP strong encryption and unsupported
+    /// RAR): callers prompt only
     /// when this is true, never for a password that cannot help.
     pub decryptable: bool,
 }
@@ -2150,12 +2150,12 @@ pub fn read_archive_entry(data: &[u8], index: usize) -> Result<Vec<u8>> {
 /// [`read_archive_entry`] with an optional password (raw
 /// bytes; for a typed password its UTF-8 encoding).
 /// ZipCrypto/WinZip AES ZIP, AES-256 7z (entry or header),
-/// and RAR5 AES-256 / RAR4 AES-128 stored and non-solid
-/// compressed entries decrypt
+/// and RAR5 AES-256 / RAR4 AES-128 stored and compressed
+/// entries (solid included) decrypt
 /// with the correct password; without one they refuse as
 /// password-required, with a wrong one as
 /// wrong-password(-or-corrupt), and undecryptable kinds
-/// (ZIP strong, solid/unsupported RAR) refuse with their
+/// (ZIP strong, unsupported RAR) refuse with their
 /// reason either way. Unencrypted entries ignore the
 /// password, so one password can be offered for a mixed
 /// archive. The password is used for this call only and
