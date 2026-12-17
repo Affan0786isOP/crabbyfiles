@@ -3063,10 +3063,39 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
     if rows.is_empty() {
         rows.push(vec![String::new(); cols]);
     }
+    // Column weights from `table:table-column` widths (inches,
+    // as the DOCX importer stores grid widths); columns with
+    // no declared width keep the default weight.
+    let mut col_weights = vec![1.0f32; cols];
+    let mut col = 0usize;
+    for child in tbl.elements() {
+        if child.local() != "table-column" {
+            continue;
+        }
+        let repeated = attr_i64(child, "number-columns-repeated")
+            .unwrap_or(1)
+            .clamp(1, 256) as usize;
+        if let Some(pt) = styles
+            .prop(child.attr("style-name"), "column-width")
+            .and_then(length_pt)
+        {
+            if pt > 0.0 {
+                for k in 0..repeated {
+                    if col + k < cols {
+                        col_weights[col + k] = (pt / 72.0) as f32;
+                    }
+                }
+            }
+        }
+        col = col.saturating_add(repeated);
+        if col >= cols {
+            break;
+        }
+    }
     Ok(Table {
         cells: rows,
         header_row,
-        col_weights: vec![1.0; cols],
+        col_weights,
     })
 }
 

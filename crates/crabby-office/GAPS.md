@@ -73,7 +73,7 @@ external dependencies, no telemetry):
   imports into the matching surface. Package caps (parts,
   part/total expanded size, XML depth/nodes, blocks/cells/
   slides/shapes) refuse hostile files with honest errors.
-- **OOXML/ODF writing (.docx / .xlsx / .ods / .pptx / .odp)**: Export
+- **OOXML/ODF writing (.docx / .odt / .xlsx / .ods / .pptx / .odp)**: Export
   (File ribbon / Ctrl+E) writes a real OPC package from the
   Writer / Sheets / Slides models via `src/export.rs` and
   `crabby-core`'s
@@ -83,7 +83,29 @@ external dependencies, no telemetry):
   (paragraph styles, explicit run bold/italic/strike/
   underline/size/colour, alignment, spacing, bullet and
   restarting numbered lists, tables with header row and
-  column weights), and `xl/workbook.xml` with every worksheet
+  column weights). Writer Export also writes the same
+  document as `.odt`: stored-first `mimetype`,
+  `META-INF/manifest.xml`, `content.xml` (deduplicated
+  automatic paragraph/text/list/table styles, headings as
+  `text:h` with outline levels, explicit run
+  bold/italic/underline/strike/size/colour at the effective
+  paragraph-style size/boldness, alignment and space-after,
+  nested bullet/numbered lists with one list style per
+  contiguous group so numbering restarts where the model
+  restarts it, tables with column widths from the model
+  weights and the header row in `table:table-header-rows`),
+  `styles.xml` (Standard/Title/Heading 1-3/Quotations/Caption
+  named styles, Letter page layout, Default master page),
+  `meta.xml` (title) and `settings.xml`. The `.odt` importer
+  reads table column widths back as weights. Round-trip is
+  unit-tested (styles, runs, lists incl. level jumps and
+  mixed bullet/numbered levels, tables, whitespace), the
+  package passes the same independent zip/XML validation as
+  `.ods`/`.odp`, and LibreOffice headless conversion to PDF,
+  text and `.docx` was checked 2026-12-17 (demo document
+  rendered with title/headings, bullets, numbered steps,
+  shaded header table and caption intact); it has not been
+  opened in real Word. And `xl/workbook.xml` with every worksheet
   tab (active tab preserved, sheet names sanitised to Excel's
   rules), shared strings, deduplicated fonts/fills/number
   formats, column widths, typed cells (number/text/boolean/
@@ -147,9 +169,9 @@ external dependencies, no telemetry):
 
 What does **not** exist — no compatibility is claimed:
 
-- **No `.odt` writing, and no fidelity claim**: import
-  stays read-only (the imported file is never overwritten);
-  `.odt` cannot be written. `.docx` / `.xlsx` /
+- **No fidelity claim**: import stays read-only (the
+  imported file is never overwritten); Export writes new
+  files next to it. `.docx` / `.odt` / `.xlsx` /
   `.ods` / `.pptx` / `.odp` export writes only what the Crabby
   models hold — no images, headers/footers, footnotes,
   comments, hyperlinks, editable chart parts/objects,
@@ -161,7 +183,14 @@ What does **not** exist — no compatibility is claimed:
   and no grouped shapes — chart shapes come back from the
   importer as ordinary shapes with their labels as text, and
   the Crabby layout name itself is not recovered on import
-  (the importer infers a layout). Merged
+  (the importer infers a layout). In `.odt`, one list style
+  carries one bullet/numbered kind per level, so a kind
+  change at an already-used level starts a new list, and a
+  list starting above level 0 (or jumping levels) nests
+  through paragraph-less wrapper items that LibreOffice
+  shows as empty bullets; heading/title runs export at the
+  paragraph style's size/boldness, as the Writer surface
+  renders them. Merged
   cells are written to
   `.ods` only — and XLSX formula text is written as typed, so
   Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel

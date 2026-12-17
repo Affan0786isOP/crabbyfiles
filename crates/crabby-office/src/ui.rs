@@ -9,7 +9,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
-use crate::export::{export_docx, export_odp, export_ods, export_pptx, export_xlsx};
+use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::import::{import_path, ImportedOffice};
 use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
@@ -346,11 +346,13 @@ impl OfficeApp {
         };
     }
 
-    /// Interchange export payload: Writer `.docx`, Sheets
-    /// `.xlsx` (every worksheet tab, active tab preserved;
-    /// `export_to_disk` also writes the same workbook as
-    /// `.ods`), Slides `.pptx` (`export_to_disk` also writes
-    /// the same deck as `.odp` and the outline text next to it).
+    /// Interchange export payload: Writer `.docx`
+    /// (`export_to_disk` also writes the same document as
+    /// `.odt`), Sheets `.xlsx` (every worksheet tab, active
+    /// tab preserved; `export_to_disk` also writes the same
+    /// workbook as `.ods`), Slides `.pptx` (`export_to_disk`
+    /// also writes the same deck as `.odp` and the outline
+    /// text next to it).
     pub fn export_payload(&self) -> (String, Vec<u8>) {
         let (name, _) = self.save_payload();
         let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
@@ -373,12 +375,17 @@ impl OfficeApp {
 
     pub fn export_to_disk(&mut self) {
         let (name, payload) = self.export_payload();
-        // Sheets export also writes the workbook as .ods next
-        // to the .xlsx, and Slides export also writes the deck
-        // as .odp plus the outline text next to the .pptx, so
-        // both interchange forms are one click away.
+        // Writer export also writes the document as .odt next
+        // to the .docx, Sheets export also writes the workbook
+        // as .ods next to the .xlsx, and Slides export also
+        // writes the deck as .odp plus the outline text next
+        // to the .pptx, so both interchange forms are one
+        // click away.
         let mut secondaries: Vec<(String, Vec<u8>)> = Vec::new();
-        if self.mode == AppMode::Sheets {
+        if self.mode == AppMode::Writer {
+            let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+            secondaries.push((format!("{stem}.odt"), export_odt(&self.doc)));
+        } else if self.mode == AppMode::Sheets {
             let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
             let mut ordered: Vec<(usize, Sheet)> = self.extra_sheets.clone();
             ordered.push((self.sheet_index, self.sheet.clone()));
@@ -1367,7 +1374,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
     // Tab 0 File, 1 Home, 2 Insert, 3 Layout/Formulas, 4 Review/View.
     // Every button maps to a real action in `OfficeApp::action`
     // (File > Open is the in-window path prompt; Save writes
-    // the Crabby format and Export writes .docx/.xlsx+.ods/.pptx+.odp+outline
+    // the Crabby format and Export writes .docx+.odt/.xlsx+.ods/.pptx+.odp+outline
     // to the working directory; no native file dialog yet.)
     match (mode, tab) {
         (_, 0) => vec![RibbonGroup {
@@ -2743,7 +2750,7 @@ fn draw_writer(
     p.border(note, 10.0, 1.0, CRAB.with_alpha(110));
     for (i, line) in text
         .wrap(
-            "Export writes .docx (Ctrl+E). Import is read-only.",
+            "Export writes .docx + .odt (Ctrl+E). Import is read-only.",
             11.5,
             insp_w - 48.0,
             3,
@@ -4259,6 +4266,13 @@ mod gui_wiring_tests {
         assert!(name.ends_with(".docx"), "{name}");
         let (doc, _) = crate::import::import_docx_bytes(&docx).expect("exported docx reimports");
         assert_eq!(doc.title, app.doc.title);
+        // The same document also exports as .odt (written next
+        // to the .docx by export_to_disk).
+        let odt = crate::export::export_odt(&app.doc);
+        let (doc, _) = crate::import::import_odt_bytes(&odt).expect("exported odt reimports");
+        assert_eq!(doc.title, app.doc.title);
+        assert_eq!(doc.blocks.len(), app.doc.blocks.len());
+        assert_eq!(doc.plain_text(), app.doc.plain_text());
         app.mode = AppMode::Slides;
         let (name, pptx) = app.export_payload();
         assert!(name.ends_with(".pptx"), "{name}");

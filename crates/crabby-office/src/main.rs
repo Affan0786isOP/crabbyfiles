@@ -10,7 +10,8 @@
 //! Env equivalents: CRABBY_OFFICE_APP / _THEME / _RENDER / _OPEN.
 //! `--open` imports an Office file read-only (see
 //! `crabby_office::import`); saving writes Crabby formats and
-//! Export (Ctrl+E) writes .docx / .xlsx+.ods / .pptx+.odp+outline.
+//! Export (Ctrl+E) writes .docx+.odt / .xlsx+.ods /
+//! .pptx+.odp+outline.
 //!
 //! Keyboard: typing edits the current surface, Enter commits /
 //! new paragraph / next slide, arrows move selection,
@@ -148,11 +149,11 @@ Usage: crabby-office [--app writer|sheets|slides]
 Keyboard: typing edits, Enter commits, arrows move selection,
 Ctrl+O open, Ctrl+N new (unsaved edits ask first), Ctrl+F find
 (Writer), Ctrl+B/I/U formatting, Ctrl+Z/Y undo/redo, Ctrl+S
-saves the Crabby format file, Ctrl+E exports .docx (Writer) /
+saves the Crabby format file, Ctrl+E exports .docx+.odt (Writer) /
 .xlsx+.ods (Sheets, all tabs) / .pptx+.odp+outline (Slides), Delete
 clears/deletes, Home/End jump, Tab cycles the three apps.
 Honest limits: Office import is read-only and partial, and
-.docx/.xlsx/.ods/.pptx/.odp export covers only the Crabby models — see
+.docx/.odt/.xlsx/.ods/.pptx/.odp export covers only the Crabby models — see
 crates/crabby-office/GAPS.md.
 ";
 
