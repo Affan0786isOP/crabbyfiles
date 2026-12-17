@@ -62,11 +62,19 @@ entries and retention with a prune-now action.
   history with dedupe/pin/cap/search, relative times, demo
   seed (fake token, labelled, shows masking).
 - `persist` — line-oriented store v2 (v1 still loads;
-  source now preserved), durable atomic save (unique temp,
-  fsync, rename, directory fsync), per-line corruption
-  recovery with a `LoadReport` instead of losing the whole
-  history, bounded loads, sensitive entries withheld on
-  save and dropped on load. Each save also writes a
+  source now preserved), durable atomic save (unique temp
+  with collision retry, owner-only file and freshly
+  created directories, fsync, rename, directory fsync),
+  per-line corruption recovery with a `LoadReport`
+  (skipped, sensitive, duplicate and cap-evicted drops all
+  counted) instead of losing the whole history, bounded
+  regular-file loads, sensitive entries withheld on save
+  and dropped on load, and saves refused up front when a
+  mutated history holds entries the loader would drop or
+  merge. A store written by a newer format version is
+  never treated as corruption: it does not fall back to
+  the older backup and saving stays off rather than
+  overwriting newer data. Each save also writes a
   last-good backup (`<store>.bak`); a primary that is
   missing, oversized or fatally corrupt (bad header) loads
   from that backup with the recovery reported in the
