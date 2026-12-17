@@ -3181,6 +3181,8 @@ mod gui_wiring_tests {
                 "{issues:?}"
             );
         }
+    }
+
     #[test]
     fn render_states_drive_real_listing_fields() {
         let mut app = App::new(suite::theme_for(ThemeKind::Light));

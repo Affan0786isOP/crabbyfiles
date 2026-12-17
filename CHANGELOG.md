@@ -7,6 +7,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (worker PRs #49-58, chief integration, 2026-12-17)
+- **Chief integration**: PR #49 Calendar a11y, #50 Archive
+  a11y, #51 Backup a11y (issue #9), #52 H.264 stage-1+2
+  structure + CAVLC I-slice parsing, #53 Backup
+  screenshot states, #54 ADTS CRC-16 + AAC hardening,
+  #55 Calendar, #56 Archive, #57 Clipboard and #58 Paint
+  screenshot states (issue #11). Gallery 1195 to 1264
+  PNGs, index recounted against disk (21 previously
+  unindexed round-8 shots added). Integration fixes:
+  AAC element-span recording ported onto the newer
+  spectral decoder, duplicate media re-exports removed,
+  Backup render-state dispatch merged with the
+  links/health render paths.
+
 ### Integrated (worker PRs #41-48, round8-prep, 2026-12-17)
 - **Chief integration**: PR #41 qpdf corpus, #42 Terminal
   a11y, #43 Paint a11y, #44 Text Editor a11y, #45 Task

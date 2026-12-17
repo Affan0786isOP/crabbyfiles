@@ -868,7 +868,6 @@ pub fn decode_raw_data_block_with_state(
     let mut tools = AacTools::default();
     let mut sbr = Vec::new();
     let mut last_channel_element: Option<u8> = None;
-    let mut tools = AacUnappliedTools::default();
     let mut elements: Vec<AacElementSpan> = Vec::new();
     let mut terminated = false;
 
@@ -1031,7 +1030,6 @@ pub fn decode_raw_data_block_with_state(
                     sbr.push(parsed);
                 }
                 bits.get(payload_bits)?;
-                bits.get(count * 8)?;
                 elements.push(AacElementSpan {
                     kind: AacElementKind::Fill,
                     content_start_bit,

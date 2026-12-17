@@ -131,10 +131,8 @@ pub use aac_sbr::{
 pub use aac_spectral::{
     aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
     aac_tns_reflection_coefficients, decode_raw_data_block, decode_raw_data_block_with_state,
-    decode_spectral_tuple, AacChannel, AacIcsInfo, AacRawDataBlock, AacTnsFilter, AacTools,
-    AacToolsState, AacUnappliedTools,
-    decode_raw_data_block, decode_spectral_tuple, AacChannel, AacElementKind, AacElementSpan,
-    AacIcsInfo, AacRawDataBlock, AacTnsFilter, AacUnappliedTools,
+    decode_spectral_tuple, AacChannel, AacElementKind, AacElementSpan, AacIcsInfo,
+    AacRawDataBlock, AacTnsFilter, AacTools, AacToolsState, AacUnappliedTools,
 };
 pub use aac_synth::{
     aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,
@@ -153,9 +151,6 @@ pub use celt::{
 pub use celt_synth::CeltDecoder;
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use h264::{
-    parse_annex_b_access_units, parse_avcc, parse_nal_header, parse_pps, parse_slice_header,
-    parse_sps, split_annex_b, split_length_prefixed, AccessUnitInfo, AvccConfig, NalHeader,
-    NalType, Pps, SliceHeader, SliceType, Sps, VuiParams,
     parse_annex_b_access_units, parse_avcc, parse_cavlc_i_slice, parse_nal_header, parse_pps,
     parse_slice_header, parse_sps, split_annex_b, split_length_prefixed, AccessUnitInfo,
     AvccConfig, CavlcBlock, CavlcISlice, IntraMbKind, MacroblockInfo, NalHeader, NalType, Pps,

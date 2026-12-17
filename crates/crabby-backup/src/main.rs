@@ -2450,41 +2450,33 @@ fn main() {
         if a11y_focus {
             app.status =
                 "Keyboard focus on Back up now. Tab moves, Enter or Space activates.".into();
-        } else if app.real {
-            // Real-jobs screenshot: main view over the persisted
-            // jobs/snapshots/history exactly as loaded.
-            if std::env::var_os("CRABBY_BACKUP_RENDER_HEALTH").is_some() {
-                app.health_dialog = true;
-            }
         } else {
-            // Screenshot QA: two real demo snapshots (temp folder)
-            // so Health shows a real compare/chain/retention plan.
-            // An hour apart so the parent chain is sound (two
-            // runs in one second read as parent-not-older).
-            let last = list_snapshots(&App::demo_job())
-                .last()
-                .map(|s| s.manifest.created_unix)
-                .unwrap_or(0);
-            let base = now_unix().max(last + 3600);
-            app.run_demo_backup_at(base);
-            app.run_demo_backup_at(base + 3600);
-            // Screenshot QA: CRABBY_BACKUP_RENDER_LINKS shows the
-            // main view after the demo backup (status line with
-            // the preserved-symlink count) instead of Health.
-            app.health_dialog = std::env::var_os("CRABBY_BACKUP_RENDER_LINKS").is_none();
-        match std::env::var("CRABBY_BACKUP_RENDER_STATE")
-            .ok()
-            .and_then(|v| parse_render_state(&v))
-        {
-            Some(state) => apply_render_state(&mut app, state),
-            None if app.real => {
-                // Real-jobs screenshot: main view over the persisted
-                // jobs/snapshots/history exactly as loaded.
-                if std::env::var_os("CRABBY_BACKUP_RENDER_HEALTH").is_some() {
-                    app.health_dialog = true;
+            match std::env::var("CRABBY_BACKUP_RENDER_STATE")
+                .ok()
+                .and_then(|v| parse_render_state(&v))
+            {
+                Some(state) => apply_render_state(&mut app, state),
+                None if app.real => {
+                    // Real-jobs screenshot: main view over the persisted
+                    // jobs/snapshots/history exactly as loaded.
+                    if std::env::var_os("CRABBY_BACKUP_RENDER_HEALTH").is_some() {
+                        app.health_dialog = true;
+                    }
                 }
+                None if std::env::var_os("CRABBY_BACKUP_RENDER_LINKS").is_some() => {
+                    // CRABBY_BACKUP_RENDER_LINKS shows the main view
+                    // after two demo backups (status line with the
+                    // preserved-symlink count) instead of Health.
+                    let last = list_snapshots(&App::demo_job())
+                        .last()
+                        .map(|s| s.manifest.created_unix)
+                        .unwrap_or(0);
+                    let base = now_unix().max(last + 3600);
+                    app.run_demo_backup_at(base);
+                    app.run_demo_backup_at(base + 3600);
+                }
+                None => apply_render_state(&mut app, RenderState::Health),
             }
-            None => apply_render_state(&mut app, RenderState::Health),
         }
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);

@@ -2797,6 +2797,8 @@ mod gui_wiring_tests {
                 "insights={insights}: {issues:?}"
             );
         }
+    }
+
     #[test]
     fn render_states_drive_real_fields_and_unknown_is_inert() {
         let mut app = App::new(ThemeKind::Light, true, None);

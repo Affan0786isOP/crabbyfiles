@@ -39,22 +39,7 @@
 //! named; HE-AAC SBR/PS data is skipped, so implicit-SBR
 //! streams play their LC core without band replication.
 //! MP4/M4A AAC remains probe/indexed-only. ADTS CRC-16
-//! values are located (header length accounts for them) but
-//! not verified, and LATM/LOAS framing is not parsed.
-//! What is not: PCM playback from a bitstream. The IMDCT +
-//! window/overlap-add filterbank and inverse quantization
-//! exist in [`crate::aac_synth`], and Huffman spectral/
-//! scalefactor decoding, section/grouping data, element
-//! parsing, pulse data and mid/side stereo now exist in
-//! [`crate::aac_spectral`] (ffmpeg AAC-LC fixtures decode
-//! through both stages to reference-matching PCM). What
-//! remains before playback is honest: TNS filtering, PNS
-//! noise generation and intensity-stereo reconstruction are
-//! parsed and flagged but not applied, and the decoder is
-//! not yet wired to synthesize — so [`AacDecoder`] stays
-//! indexed-only (`decodable()` is false, `read_frames`
-//! returns an honest `Unsupported` naming the missing
-//! stage), exactly like Ogg Opus. ADTS CRC-16 values are
+//! values are
 //! verified by [`verify_adts_frame_crc`] over the spec's
 //! protected bits (header plus the first 192 bits of each
 //! SCE/CPE/LFE, the first 128 bits of a CPE's second ICS,
@@ -1709,6 +1694,9 @@ mod tests {
         assert_eq!(dec.position_frames(), 88 * 1024);
         let mut out = Vec::new();
         assert_eq!(dec.read_frames(&mut out, 16).unwrap(), 0);
+    }
+
+    #[test]
     fn crc16_reference_value_and_bit_feeding() {
         // MPEG CRC-16 (poly 0x8005, init 0xFFFF, MSB-first)
         // check value for the ASCII string "123456789",

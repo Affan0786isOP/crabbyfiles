@@ -6158,6 +6158,8 @@ mod gui_wiring_tests {
             issues.iter().all(|i| i.severity != ui::Severity::Error),
             "{issues:?}"
         );
+    }
+
     #[test]
     fn screenshot_views_drive_real_state() {
         let mut app = App::new(ThemeKind::Light, true);

@@ -1266,6 +1266,21 @@ nothing here claims real-Windows/Mac proof.
   parsing. Indexing counts CRC-protected frames but does
   not verify them. No UI change, no screenshots.
 
+## Closed 2026-12-17 (chief integration, worker PRs #49-58)
+
+- Integrated locally by chief: #49 Calendar a11y, #50
+  Archive a11y, #51 Backup a11y (all issue #9, SuiteA11y
+  pattern, sections above), #52 Media H.264 stage-1+2
+  (Annex B/AVCC, SPS/PPS/slice headers, CAVLC I-slice
+  macroblock parsing; no picture reconstruction, H.264
+  stays indexed-only), #54 Media ADTS CRC-16 verification
+  + AAC truncation/mutation hardening (section above),
+  and screenshot-state rounds #53 Backup, #55 Calendar,
+  #56 Archive, #57 Clipboard, #58 Paint (issue #11).
+  Gallery 1195 to 1264 PNGs; index recounted against
+  disk. Honest limits unchanged: no real screen-reader,
+  Windows or Mac verification; CI + Linux VM only.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1368,50 +1383,22 @@ nothing here claims real-Windows/Mac proof.
    agent/macos-io-counters, compile-checked apple-darwin,
    parsers unit-tested with synthetic buffers, never run
    on a Mac; macOS process sampler still unsupported).
-6. Screenshot coverage: Notes 45 (incl. issue #11 display-
-   scale set: 100%/125%/150% x Light/Dark/Glass via
-   tools/render-scale-screenshots.sh, visually inspected),
-   Clock 36, Clipboard 36 (pinned/watch/revealed +
-   a11y-focus states), Terminal 39, Task Manager 33,
-   Paint 36, Text Editor 34, Calculator 18, Image
-   Viewer 24, Store 21, Browser 77, Calendar 39,
-   Office 48, Media 40; gallery 1195 PNGs, index counts
-   verified against disk, all PNGs referenced in the
-   index; sha256 audit finds only the round-5
-   media-aac-huffman trio byte-identical to
-   media-aac-synth, no new exact duplicates. Scale
-   refresh of other surfaces still owed.
-   unit-tested with synthetic buffers), and a macOS I/O
-   counter source (still honestly unsupported).
-6. Screenshot coverage: Notes 36 (incl. issue #11 display-
-   scale set: 100%/125%/150% x Light/Dark/Glass via
-   tools/render-scale-screenshots.sh, visually inspected;
-   fixed Notes markdown spacing/card/button clipping at
-   scale), Clock 27, Clipboard 33, Terminal 27, Task
-   Manager 21, Paint 21, Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y; gallery 1093 PNGs on the Backup-a11y branch (1090 on main), index
-   Manager 21, Paint 21, Text Editor 19, Backup 27 (incl.
-   issue #11 restore-plan/restore-empty/verified states via
-   CRABBY_BACKUP_RENDER_STATE, visually inspected; fixed
-   restore-plan summary running under the dialog buttons)
-   after round 4 + Clock a11y + Notes scales/a11y; gallery
-   1099 PNGs, index
-   Clock a11y + Notes scales/a11y; Calendar 45 after the
-   day/agenda/search states round (issue #11, demo data,
-   Light/Dark/Glass, visually inspected); gallery 1099 PNGs, index
-   Clock a11y + Notes scales/a11y; Archive 37 after the
-   filtered/multi-select/no-matches listing-states round
-   (issue #11); gallery 1099 PNGs, index
-   Clock a11y + Notes scales/a11y; gallery 1099 PNGs, index
-   scale), Clock 27, Clipboard 24, Terminal 27, Task
-   Manager 21, Paint 30 (layers/selection/picker states,
-   issue #11), Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y; gallery 1099 PNGs on
-   this branch, index
-   counts verified against disk, all PNGs referenced in
-   the index; sha256 audit finds only the round-5
-   media-aac-huffman trio byte-identical to media-aac-synth.
-   Scale refresh of other surfaces still owed.
+6. Screenshot coverage: gallery 1264 PNGs after chief
+   integration of worker PRs #49-58 (2026-12-17), index
+   counts recounted against disk, all 1264 PNGs referenced
+   in screenshots/README.md (21 previously unindexed
+   round-8 shots added by the integrator). Per-app counts:
+   Notes 48, Clock 39, Clipboard 45, Terminal 39, Task
+   Manager 33, Paint 42, Text Editor 34, Calculator 18,
+   Image Viewer 24, Store 24, Browser 80, Calendar 51,
+   Archive 40, Backup 33, Office 51, Media 40. New
+   Light/Dark/Glass trios this round: Calendar/Archive/
+   Backup a11y-focus, Backup restore-plan/restore-empty/
+   verified, Calendar day/agenda/search, Archive
+   filtered/multi-select/no-matches, Clipboard
+   no-matches/manual-entry/color-detail, Paint
+   layers/selection/picker. Scale refresh of other
+   surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.

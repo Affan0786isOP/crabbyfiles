@@ -1,8 +1,3 @@
-//! H.264 / AVC stage-1 structure parsing, pure Rust.
-//!
-//! What is real here (ITU-T H.264 syntax, transcribed from the
-//! specification's syntax tables — no reference-implementation
-//! tables are copied; this layer needs none):
 //! H.264 / AVC stage-1+2 structure parsing, pure Rust.
 //!
 //! What is real here (ITU-T H.264 syntax, transcribed from the
@@ -31,15 +26,6 @@
 //!   controls: first macroblock, slice type, frame number, IDR
 //!   id, picture order count fields, reference-list
 //!   modification, prediction weight table, decoded-reference
-//!   marking (MMCO), and CABAC init id. The macroblock layer
-//!   itself (CAVLC/CABAC residual, intra/inter prediction,
-//!   motion compensation, loop filter) is *not* decoded.
-//!
-//! What is not: no picture is reconstructed. H.264 stays
-//! indexed-only in [`crate::video`] (`decodable` false, frames
-//! report `Unsupported` naming the codec); this module is the
-//! verified structural foundation a decoder would build on,
-//! the same stage-1 shape as the AAC/SILK work. Slice data
 //!   marking (MMCO), and CABAC init id.
 //! - Stage 2: the CAVLC macroblock layer of I slices
 //!   (`parse_cavlc_i_slice`): mb_type (I_NxN / I_16x16 /
