@@ -7,6 +7,19 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Task Manager screenshot states, 2026-12-16)
+- **Task Manager**: new headless QA render states
+  `CRABBY_TM_RENDER_STATE=end-confirm` (armed End-task
+  confirmation, arming only — never signals) and `=search`
+  (process table filtered through the real query path), plus
+  Light/Dark/Glass screenshots for those and the existing
+  `io-unreadable` Resource Monitor state (counters unreadable
+  with reasons, no invented rates). Task Manager coverage
+  21 to 30 shots, gallery 1066 to 1075 PNGs, index recounted
+  against disk, sha256 audit finds no exact duplicates. No
+  behaviour change, no new dependencies. Headless VM renders
+  only; no real-hardware claim.
+
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
   cross-validated, closing the linearized placeholder limit.
