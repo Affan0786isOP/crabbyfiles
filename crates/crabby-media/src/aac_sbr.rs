@@ -1,5 +1,6 @@
-//! HE-AAC Spectral Band Replication, stages 1–2: parsing
-//! and envelope decoding of the `sbr_extension_data`
+//! HE-AAC Spectral Band Replication, stages 1–3: parsing,
+//! envelope decoding and QMF/HF-adjustment groundwork
+//! for the `sbr_extension_data`
 //! payload carried in AAC `fill_element`s (extension types
 //! `EXT_SBR_DATA` = 13 and `EXT_SBR_DATA_CRC` = 14,
 //! ISO/IEC 14496-3 §4.6.18).
@@ -41,18 +42,36 @@
 //! from the caller and applies the spec's band-count
 //! remapping when frequency resolution changes.
 //!
-//! What is not: CRC verification, dequantization/stereo
-//! unmapping of the coupled pair, the limiter band table,
-//! Parametric Stereo inside the extension container, QMF
-//! analysis / HF generation / adjustment. No HE-AAC PCM
+//! Stage 3 (QMF + HF groundwork): the 32-band complex
+//! QMF analysis and 64-band synthesis filterbanks
+//! ([`SbrQmfAnalysis`] / [`SbrQmfSynthesis`], direct
+//! spec sums over the normative 640-tap prototype),
+//! the HF patch map ([`derive_sbr_patches`] /
+//! [`apply_sbr_patches`]), the limiter band table
+//! ([`derive_sbr_limiter_bands`]), envelope/noise
+//! dequantization including coupled-pair unmapping, and
+//! per-envelope adjustment gains with limiter cap and
+//! boost ([`compute_sbr_envelope_gains`]). Numerically
+//! proven on synthetic signals: a band-centre tone puts
+//! >99% of analysis energy in its band, and
+//! analysis→synthesis (HF half zeroed) reconstructs a
+//! low-band sine upsampled 2x with RMS error < 0.005.
+//!
+//! What is not: CRC verification, inverse filtering
+//! (whitening) of the patched HF, gain smoothing over
+//! previous envelopes, applying the added noise /
+//! sinusoids, Parametric Stereo inside the extension
+//! container, and wiring any of this into the decoder
+//! path. No HE-AAC PCM
 //! is claimed anywhere: callers see SBR presence via
 //! [`crate::aac_spectral::AacUnappliedTools::sbr`], and
 //! the raw-data-block parser still uses the stage-1 parse
 //! (it does not track the SBR sample rate or previous
 //! envelopes needed for stage 2).
 //!
-//! Table provenance: the envelope/noise Huffman codebooks
-//! and the start-frequency offsets below are the
+//! Table provenance: the envelope/noise Huffman codebooks,
+//! the QMF prototype window and the start-frequency
+//! offsets below are the
 //! normative ISO/IEC 14496-3 tables, required verbatim
 //! for interoperability (same situation as
 //! [`crate::aac_tables`]); they were transcribed from
@@ -1340,6 +1359,942 @@ pub fn decode_sbr_extension_data(
     })
 }
 
+/// One complex QMF subband sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SbrQmfSample {
+    pub re: f32,
+    pub im: f32,
+}
+
+impl SbrQmfSample {
+    pub fn energy(self) -> f32 {
+        self.re * self.re + self.im * self.im
+    }
+}
+
+/// First 321 taps of the normative 640-tap SBR QMF
+/// prototype window `c` (ISO/IEC 14496-3 §4.6.18.4 /
+/// §4.6.18.8, Annex 4.A table). The remaining taps are
+/// mirror images: `c[320 + i] = c[320 - i]` up to tap
+/// 383, then `c[n] = c[640 - n]` for `n > 384` with
+/// sign flips at taps 384 and 512 only, so the full
+/// window is generated in [`sbr_qmf_prototype`].
+/// Provenance: normative spec table, transcribed from
+/// published listings (same situation as the Huffman
+/// codebooks above); the tests validate the mirror
+/// structure, peak position and total energy.
+const QMF_PROTOTYPE_HEAD: [f32; 321] = [
+    // 0..16
+    0.0,
+    -0.00055252865047,
+    -0.00056176925738,
+    -0.00049475180896,
+    -0.00048752279712,
+    -0.00048937912498,
+    -0.00050407143497,
+    -0.00052265642972,
+    -0.00054665656337,
+    -0.00056778025613,
+    -0.00058709304852,
+    -0.00061327473938,
+    -0.00063124935319,
+    -0.00065403333621,
+    -0.00067776907764,
+    -0.00069416146273,
+    // 16..32
+    -0.00071577364744,
+    -0.00072550431222,
+    -0.00074409418541,
+    -0.00074905980532,
+    -0.00076813719270,
+    -0.00077248485949,
+    -0.00078343322877,
+    -0.00077798694927,
+    -0.00078036647100,
+    -0.00078014496257,
+    -0.00077579773310,
+    -0.00076307935757,
+    -0.00075300014201,
+    -0.00073193571525,
+    -0.00072153919876,
+    -0.00069179375372,
+    // 32..48
+    -0.00066504150893,
+    -0.00063415949025,
+    -0.00059461189330,
+    -0.00055645763906,
+    -0.00051455722108,
+    -0.00046063254803,
+    -0.00040951214522,
+    -0.00035011758756,
+    -0.00028969811748,
+    -0.00020983373440,
+    -0.00014463809349,
+    -0.00006173344072,
+    0.00001349497418,
+    0.00010943831274,
+    0.00020430170688,
+    0.00029495311041,
+    // 48..64
+    0.00040265402160,
+    0.00051073884952,
+    0.00062393761391,
+    0.00074580258865,
+    0.00086084433262,
+    0.00098859883015,
+    0.00112501551307,
+    0.00125778846475,
+    0.00139024948272,
+    0.00154432198471,
+    0.00168680832531,
+    0.00183482654224,
+    0.00198411407369,
+    0.00214615835557,
+    0.00230172547746,
+    0.00246256169126,
+    // 64..80
+    0.00262017586902,
+    0.00278704643465,
+    0.00294694477165,
+    0.00311254206525,
+    0.00327396134847,
+    0.00344188741828,
+    0.00360082681231,
+    0.00376039229104,
+    0.00392074323703,
+    0.00408197531935,
+    0.00422642692270,
+    0.00437307196781,
+    0.00452098527825,
+    0.00466064606118,
+    0.00479325608498,
+    0.00491376035745,
+    // 80..96
+    0.00503930226013,
+    0.00514073539032,
+    0.00524611661324,
+    0.00534716811982,
+    0.00541967759307,
+    0.00548760401507,
+    0.00554757145088,
+    0.00559380230045,
+    0.00562206432097,
+    0.00564551969164,
+    0.00563891995151,
+    0.00562661141932,
+    0.00559171286630,
+    0.00554043639400,
+    0.00547537830770,
+    0.00538389758970,
+    // 96..112
+    0.00527157587272,
+    0.00513822754514,
+    0.00498396877629,
+    0.00481094690600,
+    0.00460395301471,
+    0.00438018617447,
+    0.00412516423270,
+    0.00384564081246,
+    0.00354012465507,
+    0.00320918858098,
+    0.00284467578623,
+    0.00245085400321,
+    0.00202741761850,
+    0.00157846825768,
+    0.00109023290512,
+    0.00058322642480,
+    // 112..128
+    0.00002760451905,
+    -0.00054642808664,
+    -0.00115681355227,
+    -0.00180394725893,
+    -0.00248267236449,
+    -0.00319337783900,
+    -0.00394011240522,
+    -0.00472225962400,
+    -0.00553372111088,
+    -0.00637922932685,
+    -0.00726158168517,
+    -0.00817982333726,
+    -0.00913253296085,
+    -0.01011502154986,
+    -0.01113155480321,
+    -0.01218499959508,
+    // 128..144
+    0.01327182200351,
+    0.01439046660792,
+    0.01554055533423,
+    0.01673247129989,
+    0.01794333813443,
+    0.01918724313698,
+    0.02045317933555,
+    0.02174675502535,
+    0.02306801692862,
+    0.02441609920285,
+    0.02578758475467,
+    0.02718594296329,
+    0.02860721736385,
+    0.03005026574279,
+    0.03150176087389,
+    0.03297540810337,
+    // 144..160
+    0.03446209487686,
+    0.03596975605542,
+    0.03748128504252,
+    0.03900536794745,
+    0.04053491705584,
+    0.04206490946367,
+    0.04360975421304,
+    0.04514884056413,
+    0.04668430272642,
+    0.04821657200672,
+    0.04973857556014,
+    0.05125561555216,
+    0.05276307465207,
+    0.05424527683589,
+    0.05571736482138,
+    0.05716164501299,
+    // 160..176
+    0.05859156836260,
+    0.05998374801761,
+    0.06134551717207,
+    0.06268578081172,
+    0.06397158980681,
+    0.06522471064380,
+    0.06643675122104,
+    0.06760759851228,
+    0.06870438283512,
+    0.06976302447127,
+    0.07076287107266,
+    0.07170026731102,
+    0.07256825833083,
+    0.07336202550803,
+    0.07410036424342,
+    0.07474525581194,
+    // 176..192
+    0.07531373362019,
+    0.07580083586584,
+    0.07619924793396,
+    0.07649921704119,
+    0.07670934904245,
+    0.07681739756964,
+    0.07682300113923,
+    0.07672049241746,
+    0.07650507183194,
+    0.07617483218536,
+    0.07573057565061,
+    0.07515762552870,
+    0.07446643947564,
+    0.07364060057620,
+    0.07267746427299,
+    0.07158263647903,
+    // 192..208
+    0.07035330735093,
+    0.06896640131951,
+    0.06745250215166,
+    0.06576906686508,
+    0.06394448059633,
+    0.06196027790387,
+    0.05981665708090,
+    0.05751526919867,
+    0.05504600343009,
+    0.05240938217366,
+    0.04959786763445,
+    0.04663033051701,
+    0.04347687821958,
+    0.04014582784127,
+    0.03664181168133,
+    0.03295839306691,
+    // 208..224
+    0.02908240060125,
+    0.02503075618909,
+    0.02079970728622,
+    0.01637012582228,
+    0.01176238327857,
+    0.00696368621617,
+    0.00197656014503,
+    -0.00320868968304,
+    -0.00857117491366,
+    -0.01412888273558,
+    -0.01988341292573,
+    -0.02582272888064,
+    -0.03195312745332,
+    -0.03827765720822,
+    -0.04478068215856,
+    -0.05148041767934,
+    // 224..240
+    -0.05837053268336,
+    -0.06544098531359,
+    -0.07269433008129,
+    -0.08013729344279,
+    -0.08775475365593,
+    -0.09555333528914,
+    -0.10353295311463,
+    -0.11168269317730,
+    -0.12000779846800,
+    -0.12850028503878,
+    -0.13715517611934,
+    -0.14597664911870,
+    -0.15496070710605,
+    -0.16409588556669,
+    -0.17338081721706,
+    -0.18281725485142,
+    // 240..256
+    -0.19239667457267,
+    -0.20212501768103,
+    -0.21197358538056,
+    -0.22196526964149,
+    -0.23206908706791,
+    -0.24230168845974,
+    -0.25264803095722,
+    -0.26310532994603,
+    -0.27366340405625,
+    -0.28432141891085,
+    -0.29507167170646,
+    -0.30590985751916,
+    -0.31682789136456,
+    -0.32781137272105,
+    -0.33887226938665,
+    -0.34999141229310,
+    // 256..272
+    0.36115899031355,
+    0.37237955463061,
+    0.38363500139043,
+    0.39492117615675,
+    0.40623176767625,
+    0.41756968968409,
+    0.42891199207373,
+    0.44025537543665,
+    0.45159965356824,
+    0.46293080852757,
+    0.47424532146115,
+    0.48552530911099,
+    0.49677082545707,
+    0.50798175000434,
+    0.51912349702391,
+    0.53022408956855,
+    // 272..288
+    0.54125534487322,
+    0.55220512585061,
+    0.56307891401370,
+    0.57385241316923,
+    0.58454032354679,
+    0.59511230862496,
+    0.60557835389180,
+    0.61591099320291,
+    0.62612426956055,
+    0.63619801077286,
+    0.64612696959461,
+    0.65590163024671,
+    0.66551398801627,
+    0.67496631901712,
+    0.68423532934598,
+    0.69332823767032,
+    // 288..304
+    0.70223887193539,
+    0.71094104263095,
+    0.71944626349561,
+    0.72774489002994,
+    0.73582117582769,
+    0.74368278636488,
+    0.75131374561237,
+    0.75870807608242,
+    0.76586748650939,
+    0.77277808813327,
+    0.77942875190216,
+    0.78583531203920,
+    0.79197358416424,
+    0.79784664137700,
+    0.80344857518505,
+    0.80876950044491,
+    // 304..321
+    0.81381912706217,
+    0.81857760046468,
+    0.82304198905409,
+    0.82722753473360,
+    0.83110384571520,
+    0.83469373618402,
+    0.83797173378865,
+    0.84095413924722,
+    0.84362382812005,
+    0.84598184698206,
+    0.84803157770763,
+    0.84978051984268,
+    0.85119715249343,
+    0.85230470352147,
+    0.85310209497017,
+    0.85357205739107,
+    0.85373856005937,
+];
+
+/// The full 640-tap SBR QMF prototype window, generated
+/// from its first 321 taps by the mirror rules documented
+/// on `QMF_PROTOTYPE_HEAD`.
+pub fn sbr_qmf_prototype() -> [f32; 640] {
+    let mut c = [0.0f32; 640];
+    c[..321].copy_from_slice(&QMF_PROTOTYPE_HEAD);
+    for n in 321..640 {
+        let mirrored = c[640 - n];
+        c[n] = if n == 384 || n == 512 {
+            -mirrored
+        } else {
+            mirrored
+        };
+    }
+    c
+}
+
+/// 32-band complex QMF analysis filterbank
+/// (§4.6.18.4): one 32-sample core-rate slot in, 32
+/// complex subband samples out. Direct form of the spec
+/// sums (no FFT): with the delay line newest-first,
+/// `u(n) = sum_j x(n + 64j) * c(2(n + 64j))` for
+/// `n = 0..64`, then
+/// `X(k) = 2 * sum_n u(n) * exp(j*pi/64*(k+1/2)*(2n-1/2))`
+/// for `k = 0..32`. Band `k` is centred at
+/// `(k + 1/2) / 64` cycles per core sample, so the 32
+/// bands tile the core Nyquist range and line up with
+/// the lower half of the 64-band synthesis bank.
+#[derive(Clone, Debug)]
+pub struct SbrQmfAnalysis {
+    /// Delay line, newest sample first.
+    history: [f32; 320],
+}
+
+impl Default for SbrQmfAnalysis {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SbrQmfAnalysis {
+    pub fn new() -> Self {
+        Self {
+            history: [0.0; 320],
+        }
+    }
+
+    /// Analyse one 32-sample slot.
+    pub fn process(&mut self, input: &[f32; 32]) -> [SbrQmfSample; 32] {
+        self.history.copy_within(0..288, 32);
+        for (i, slot) in self.history[..32].iter_mut().enumerate() {
+            *slot = input[31 - i];
+        }
+        let c = sbr_qmf_prototype();
+        let mut u = [0.0f64; 64];
+        for (n, un) in u.iter_mut().enumerate() {
+            let mut acc = 0.0f64;
+            for j in 0..5 {
+                acc += self.history[n + 64 * j] as f64 * c[2 * (n + 64 * j)] as f64;
+            }
+            *un = acc;
+        }
+        let mut out = [SbrQmfSample::default(); 32];
+        for (k, sample) in out.iter_mut().enumerate() {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (n, &un) in u.iter().enumerate() {
+                let phase = std::f64::consts::PI / 64.0 * (k as f64 + 0.5) * (2.0 * n as f64 - 0.5);
+                re += un * phase.cos();
+                im += un * phase.sin();
+            }
+            *sample = SbrQmfSample {
+                re: (2.0 * re) as f32,
+                im: (2.0 * im) as f32,
+            };
+        }
+        out
+    }
+}
+
+/// 64-band complex QMF synthesis filterbank
+/// (§4.6.18.8): one slot of 64 complex subband samples
+/// in, 64 output-rate samples out. Direct form:
+/// `v(n) = (1/64) * sum_k Re{X(k) *
+/// exp(j*pi/64*(k+1/2)*(n-127.5))}` for `n = 0..128`,
+/// then the 64 outputs are the prototype-windowed sum
+/// over the ten most recent half-blocks,
+/// `out(m) = sum_i v_{2i}(m)*c(128i+m) +
+/// v_{2i+1}(64+m)*c(128i+64+m)` for `i = 0..5`, where
+/// `v_t` is the newest block.
+#[derive(Clone, Debug)]
+pub struct SbrQmfSynthesis {
+    /// Recent `v` blocks, newest first.
+    blocks: Vec<[f32; 128]>,
+}
+
+impl Default for SbrQmfSynthesis {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SbrQmfSynthesis {
+    pub fn new() -> Self {
+        Self { blocks: Vec::new() }
+    }
+
+    /// Synthesize one 64-sample slot.
+    pub fn process(&mut self, input: &[SbrQmfSample; 64]) -> [f32; 64] {
+        let mut v = [0.0f32; 128];
+        for (n, vn) in v.iter_mut().enumerate() {
+            let mut acc = 0.0f64;
+            for (k, sample) in input.iter().enumerate() {
+                let phase = std::f64::consts::PI / 64.0 * (k as f64 + 0.5) * (n as f64 - 127.5);
+                acc += sample.re as f64 * phase.cos() - sample.im as f64 * phase.sin();
+            }
+            *vn = (acc / 64.0) as f32;
+        }
+        self.blocks.insert(0, v);
+        self.blocks.truncate(10);
+        let c = sbr_qmf_prototype();
+        let mut out = [0.0f32; 64];
+        for (m, sample) in out.iter_mut().enumerate() {
+            let mut acc = 0.0f64;
+            for i in 0..5 {
+                if let Some(block) = self.blocks.get(2 * i) {
+                    acc += block[m] as f64 * c[128 * i + m] as f64;
+                }
+                if let Some(block) = self.blocks.get(2 * i + 1) {
+                    acc += block[64 + m] as f64 * c[128 * i + 64 + m] as f64;
+                }
+            }
+            *sample = acc as f32;
+        }
+        out
+    }
+}
+
+/// One HF patch: `num` consecutive QMF subbands copied
+/// from `source_start` in the low band to
+/// `target_start` in the SBR range (§4.6.18.6.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SbrPatch {
+    pub num: u8,
+    pub source_start: u8,
+    pub target_start: u8,
+}
+
+/// Derive the HF patch map for derived band tables
+/// (§4.6.18.6.3): patches tile `[kx, k2)` with copies
+/// of master-table-aligned low-band ranges, choosing
+/// the largest master border not exceeding the current
+/// patch reach (with the spec's odd/even adjustment and
+/// the 16 kHz goal subband), and dropping a trailing
+/// patch narrower than 3 subbands when more than one
+/// patch exists.
+pub fn derive_sbr_patches(tables: &SbrBandTables) -> DecodeResult<Vec<SbrPatch>> {
+    let (k0, kx, k2) = (tables.k0 as i32, tables.kx as i32, tables.k2 as i32);
+    let master: Vec<i32> = tables.master.iter().map(|&b| b as i32).collect();
+    let n_master = master.len().saturating_sub(1);
+    if tables.sample_rate == 0
+        || n_master == 0
+        || master[0] != k0
+        || *master.last().unwrap() != k2
+        || kx < k0
+        || kx > 32
+        || k2 > 64
+        || k2 <= kx
+        || master.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Err(DecodeError::Invalid(
+            "AAC SBR patch derivation needs valid band tables".into(),
+        ));
+    }
+    let m = k2 - kx;
+    // 16 kHz expressed in QMF subbands (band width is
+    // sample_rate / 128), rounded.
+    let goal_sb = (2_048_000 + tables.sample_rate as i32 / 2) / tables.sample_rate as i32;
+    let mut k = if goal_sb < kx + m {
+        master[..n_master]
+            .iter()
+            .position(|&b| b >= goal_sb)
+            .unwrap_or(n_master)
+    } else {
+        n_master
+    };
+    let (mut msb, mut usb) = (k0, kx);
+    let mut patches: Vec<SbrPatch> = Vec::new();
+    for _pass in 0..64 {
+        let mut j = k + 1;
+        let (sb, odd) = loop {
+            j -= 1;
+            let sb = master[j];
+            let odd = (sb - 2 + k0) & 1;
+            if !(sb > k0 - 1 + msb - odd && j > 0) {
+                break (sb, odd);
+            }
+        };
+        let num = (sb - usb).max(0);
+        if num > 0 {
+            let source_start = k0 - odd - num;
+            if source_start < 0 || source_start + num > 32 || patches.len() >= 16 {
+                return Err(DecodeError::Invalid(
+                    "AAC SBR patch source outside the low band".into(),
+                ));
+            }
+            patches.push(SbrPatch {
+                num: num as u8,
+                source_start: source_start as u8,
+                target_start: usb as u8,
+            });
+            usb = sb;
+            msb = sb;
+        } else {
+            msb = kx;
+        }
+        if master[k] - sb < 3 {
+            k = n_master;
+        }
+        if sb == kx + m {
+            if patches.len() > 1 && patches.last().unwrap().num < 3 {
+                patches.pop();
+            }
+            return if patches.is_empty() {
+                Err(DecodeError::Invalid("AAC SBR patch map is empty".into()))
+            } else {
+                Ok(patches)
+            };
+        }
+    }
+    Err(DecodeError::Invalid(
+        "AAC SBR patch derivation did not converge".into(),
+    ))
+}
+
+/// Assemble one synthesis slot: low bands below `kx`
+/// copied from the analysis slot, HF bands filled by
+/// the patch map, everything else zero. This is the
+/// transposition copy only — inverse filtering
+/// (whitening) of the patched signal is not applied.
+pub fn apply_sbr_patches(
+    tables: &SbrBandTables,
+    patches: &[SbrPatch],
+    low: &[SbrQmfSample; 32],
+) -> DecodeResult<[SbrQmfSample; 64]> {
+    let mut out = [SbrQmfSample::default(); 64];
+    for (k, sample) in out
+        .iter_mut()
+        .enumerate()
+        .take((tables.kx as usize).min(32))
+    {
+        *sample = low[k];
+    }
+    for patch in patches {
+        let (src, dst, num) = (
+            patch.source_start as usize,
+            patch.target_start as usize,
+            patch.num as usize,
+        );
+        if src + num > 32 || dst + num > 64 {
+            return Err(DecodeError::Invalid(
+                "AAC SBR patch outside the QMF range".into(),
+            ));
+        }
+        out[dst..dst + num].copy_from_slice(&low[src..src + num]);
+    }
+    Ok(out)
+}
+
+/// Derive the limiter band table (§4.6.18.7.5 setup):
+/// the low-resolution envelope borders merged with the
+/// patch borders, then borders closer than
+/// `0.49 / limiter_bands_width` octaves are dropped
+/// (patch borders are kept preferentially).
+/// `limiter_bands` is `bs_limiter_bands` (0 = one
+/// limiter band over the whole SBR range).
+pub fn derive_sbr_limiter_bands(
+    tables: &SbrBandTables,
+    patches: &[SbrPatch],
+    limiter_bands: u8,
+) -> DecodeResult<Vec<u8>> {
+    if tables.kx == 0 || tables.k2 <= tables.kx || tables.low.len() < 2 {
+        return Err(DecodeError::Invalid(
+            "AAC SBR limiter table needs valid band tables".into(),
+        ));
+    }
+    if limiter_bands == 0 {
+        return Ok(vec![tables.kx, tables.k2]);
+    }
+    let width = match limiter_bands {
+        1 => 1.2f64,
+        2 => 2.0,
+        3 => 3.0,
+        _ => {
+            return Err(DecodeError::Invalid(
+                "AAC SBR bs_limiter_bands out of range".into(),
+            ))
+        }
+    };
+    let mut borders = vec![tables.kx];
+    for patch in patches {
+        borders.push(borders.last().unwrap() + patch.num);
+    }
+    let mut lim: Vec<u8> = tables.low.clone();
+    lim.extend_from_slice(&borders);
+    lim.sort_unstable();
+    let mut k = 1;
+    while k < lim.len() {
+        let octaves = (lim[k] as f64 / lim[k - 1] as f64).log2();
+        if octaves * width < 0.49 {
+            let remove = if lim[k] == lim[k - 1] {
+                Some(k)
+            } else if !borders.contains(&lim[k]) {
+                Some(k)
+            } else if !borders.contains(&lim[k - 1]) {
+                Some(k - 1)
+            } else {
+                None
+            };
+            match remove {
+                Some(index) => {
+                    lim.remove(index);
+                }
+                None => k += 1,
+            }
+        } else {
+            k += 1;
+        }
+    }
+    if lim.len() < 2 {
+        return Err(DecodeError::Invalid(
+            "AAC SBR limiter table collapsed".into(),
+        ));
+    }
+    Ok(lim)
+}
+
+/// Dequantize envelope scalefactors (§4.6.18.7.1):
+/// `E = 64 * 2^(E_q/2)` at 1.5 dB steps
+/// (`amp_res` false) or `64 * 2^E_q` at 3 dB steps.
+pub fn dequantize_sbr_envelope(values: &[i16], amp_res: bool) -> Vec<f32> {
+    values
+        .iter()
+        .map(|&q| {
+            let exponent = if amp_res { q as f32 } else { q as f32 / 2.0 };
+            64.0 * exponent.exp2()
+        })
+        .collect()
+}
+
+/// Dequantize noise-floor levels: `Q = 2^(6 - Q_q)`.
+pub fn dequantize_sbr_noise(values: &[i16]) -> Vec<f32> {
+    values.iter().map(|&q| (6.0 - q as f32).exp2()).collect()
+}
+
+/// Dequantize a coupled pair's envelope level + balance
+/// into the two channels' energies: the level splits as
+/// `2E / (1 + b)` and `2E / (1 + 1/b)` with
+/// `b = 2^((pan - balance)/2)` (1.5 dB) or
+/// `2^(pan - balance)` (3 dB), pan 24 / 12.
+pub fn dequantize_sbr_coupled_envelope(
+    level: &[i16],
+    balance: &[i16],
+    amp_res: bool,
+) -> DecodeResult<(Vec<f32>, Vec<f32>)> {
+    if level.len() != balance.len() {
+        return Err(DecodeError::Invalid(
+            "AAC SBR coupled envelope length mismatch".into(),
+        ));
+    }
+    let pan = if amp_res { 12.0f32 } else { 24.0 };
+    let energies = dequantize_sbr_envelope(level, amp_res);
+    let mut left = Vec::with_capacity(level.len());
+    let mut right = Vec::with_capacity(level.len());
+    for (energy, &bal) in energies.iter().zip(balance) {
+        let exponent = if amp_res {
+            pan - bal as f32
+        } else {
+            (pan - bal as f32) / 2.0
+        };
+        let b = exponent.exp2();
+        left.push(2.0 * energy / (1.0 + b));
+        right.push(2.0 * energy / (1.0 + 1.0 / b));
+    }
+    Ok((left, right))
+}
+
+/// Dequantize a coupled pair's noise level + balance
+/// (pan 12, `b = 2^(12 - balance)`).
+pub fn dequantize_sbr_coupled_noise(
+    level: &[i16],
+    balance: &[i16],
+) -> DecodeResult<(Vec<f32>, Vec<f32>)> {
+    if level.len() != balance.len() {
+        return Err(DecodeError::Invalid(
+            "AAC SBR coupled noise length mismatch".into(),
+        ));
+    }
+    let levels = dequantize_sbr_noise(level);
+    let mut left = Vec::with_capacity(level.len());
+    let mut right = Vec::with_capacity(level.len());
+    for (q, &bal) in levels.iter().zip(balance) {
+        let b = (12.0 - bal as f32).exp2();
+        left.push(2.0 * q / (1.0 + b));
+        right.push(2.0 * q / (1.0 + 1.0 / b));
+    }
+    Ok((left, right))
+}
+
+/// Per-QMF-band envelope-adjustment values for one
+/// envelope (§4.6.18.7.4–7.5), indexed by
+/// `band - kx` over the SBR range.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SbrEnvelopeGains {
+    /// Gain applied to the patched HF samples.
+    pub gain: Vec<f32>,
+    /// Added-noise amplitude level per band.
+    pub noise_level: Vec<f32>,
+    /// Added-sinusoid amplitude level per band (zero
+    /// where no sinusoid is signalled).
+    pub sine_level: Vec<f32>,
+}
+
+/// Compute envelope-adjustment gains for one envelope:
+/// dequantized envelope/noise values mapped onto QMF
+/// bands, current HF energy estimated from the patched
+/// slots' per-band energies (per-band when
+/// `interpol_freq`, else averaged over each envelope
+/// band), the §4.6.18.7.5 gain / noise / sinusoid
+/// levels, then the limiter cap and boost per limiter
+/// band. `s_index` / `s_mapped` are the sinusoid flags
+/// per SBR-range band (empty = none); `transient`
+/// suppresses the noise term in the gain denominator
+/// for the transient envelope. Gain smoothing over
+/// previous envelopes and applying noise/sinusoids are
+/// not part of this stage.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sbr_envelope_gains(
+    tables: &SbrBandTables,
+    limiter_table: &[u8],
+    limiter_gains: u8,
+    interpol_freq: bool,
+    freq_res_high: bool,
+    e_orig_bands: &[f32],
+    q_bands: &[f32],
+    hf_slot_energies: &[[f32; 64]],
+    transient: bool,
+    s_index: &[bool],
+    s_mapped: &[bool],
+) -> DecodeResult<SbrEnvelopeGains> {
+    let kx = tables.kx as usize;
+    let m = tables.k2 as usize - kx;
+    let tab = if freq_res_high {
+        &tables.high
+    } else {
+        &tables.low
+    };
+    if m == 0
+        || e_orig_bands.len() != tab.len() - 1
+        || q_bands.len() != tables.num_noise_bands()
+        || hf_slot_energies.is_empty()
+        || limiter_table.len() < 2
+        || (!s_index.is_empty() && s_index.len() != m)
+        || (!s_mapped.is_empty() && s_mapped.len() != m)
+    {
+        return Err(DecodeError::Invalid(
+            "AAC SBR gain computation input mismatch".into(),
+        ));
+    }
+    let lim_gain = match limiter_gains {
+        0 => 0.70794578f32,
+        1 => 1.0,
+        2 => 1.41253754,
+        3 => 1e10,
+        _ => {
+            return Err(DecodeError::Invalid(
+                "AAC SBR bs_limiter_gains out of range".into(),
+            ))
+        }
+    };
+    let mut e_orig = vec![0.0f32; m];
+    for (i, &energy) in e_orig_bands.iter().enumerate() {
+        for band in tab[i] as usize..tab[i + 1] as usize {
+            e_orig[band - kx] = energy;
+        }
+    }
+    let mut q_map = vec![0.0f32; m];
+    for (i, &q) in q_bands.iter().enumerate() {
+        for band in tables.noise[i] as usize..tables.noise[i + 1] as usize {
+            q_map[band - kx] = q;
+        }
+    }
+    let slots = hf_slot_energies.len() as f32;
+    let mut e_curr = vec![0.0f32; m];
+    if interpol_freq {
+        for (band, energy) in e_curr.iter_mut().enumerate() {
+            *energy = hf_slot_energies
+                .iter()
+                .map(|slot| slot[kx + band])
+                .sum::<f32>()
+                / slots;
+        }
+    } else {
+        for i in 0..tab.len() - 1 {
+            let (lo, hi) = (tab[i] as usize, tab[i + 1] as usize);
+            let mean = hf_slot_energies
+                .iter()
+                .flat_map(|slot| slot[lo..hi].iter())
+                .sum::<f32>()
+                / (slots * (hi - lo) as f32);
+            for band in lo..hi {
+                e_curr[band - kx] = mean;
+            }
+        }
+    }
+    let sine_at = |band: usize| s_index.get(band).copied().unwrap_or(false);
+    let mapped_at = |band: usize| s_mapped.get(band).copied().unwrap_or(false);
+    let mut gain = vec![0.0f32; m];
+    let mut noise_level = vec![0.0f32; m];
+    let mut sine_level = vec![0.0f32; m];
+    for band in 0..m {
+        let (eo, q, ec) = (e_orig[band], q_map[band], e_curr[band]);
+        noise_level[band] = (eo * q / (1.0 + q)).sqrt();
+        if sine_at(band) {
+            sine_level[band] = (eo / (1.0 + q)).sqrt();
+        }
+        gain[band] = if mapped_at(band) {
+            (eo * q / ((1e-12 + ec) * (1.0 + q))).sqrt()
+        } else {
+            (eo / ((1e-12 + ec) * (1.0 + if transient { 0.0 } else { q }))).sqrt()
+        };
+    }
+    // Limiter cap + boost per limiter band.
+    for window in limiter_table.windows(2) {
+        let lo = (window[0] as usize).saturating_sub(kx).min(m);
+        let hi = (window[1] as usize).saturating_sub(kx).min(m);
+        if hi <= lo {
+            continue;
+        }
+        let sum_orig: f32 = 1e-12 + e_orig[lo..hi].iter().sum::<f32>();
+        let sum_curr: f32 = 1e-12 + e_curr[lo..hi].iter().sum::<f32>();
+        let g_max = ((sum_orig / sum_curr).sqrt() * lim_gain).min(1e5);
+        for band in lo..hi {
+            if gain[band] > g_max {
+                noise_level[band] *= g_max / gain[band];
+                gain[band] = g_max;
+            }
+        }
+        let mut den = 1e-12f32;
+        for band in lo..hi {
+            den += e_curr[band] * gain[band] * gain[band] + sine_level[band] * sine_level[band];
+            if !transient && sine_level[band] == 0.0 {
+                den += noise_level[band] * noise_level[band];
+            }
+        }
+        let boost = (sum_orig / den).sqrt().min(1.584893192);
+        for band in lo..hi {
+            gain[band] *= boost;
+            noise_level[band] *= boost;
+            sine_level[band] *= boost;
+        }
+    }
+    Ok(SbrEnvelopeGains {
+        gain,
+        noise_level,
+        sine_level,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2237,5 +3192,332 @@ mod tests {
         // Most of the header space is derivable; the rest is
         // refused above rather than silently tabled.
         assert!(ok > 4000, "only {ok} derivable headers");
+    }
+
+    #[test]
+    fn qmf_prototype_structure() {
+        let c = sbr_qmf_prototype();
+        assert_eq!(c[0], 0.0);
+        // Peak tap at index 320, mirror symmetry around it
+        // up to 383, then the 640-n mirror with sign flips
+        // only at 384 and 512.
+        let peak = c
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .unwrap();
+        assert_eq!(peak.0, 320);
+        assert!((c[320] - 0.85373856005937).abs() < 1e-9);
+        assert_eq!(c[321], c[319]);
+        assert_eq!(c[383], c[257]);
+        assert_eq!(c[384], -c[256]);
+        assert_eq!(c[385], c[255]);
+        assert_eq!(c[512], -c[128]);
+        assert_eq!(c[513], c[127]);
+        assert_eq!(c[639], c[1]);
+        let energy: f32 = c.iter().map(|v| v * v).sum();
+        // The prototype is normalised to unit energy
+        // per subband: sum c^2 = 64 exactly (to f32).
+        assert!((energy - 64.0).abs() < 0.01, "energy {energy}");
+    }
+
+    #[test]
+    fn qmf_analysis_tone_localization() {
+        // Sine at the centre of analysis band 10:
+        // (10.5)/64 cycles per core sample.
+        let mut analysis = SbrQmfAnalysis::new();
+        let mut slot = [SbrQmfSample::default(); 32];
+        for t in 0..256 {
+            let mut input = [0.0f32; 32];
+            for (i, sample) in input.iter_mut().enumerate() {
+                let n = t * 32 + i;
+                *sample = (2.0 * std::f32::consts::PI * 10.5 / 64.0 * n as f32).sin();
+            }
+            slot = analysis.process(&input);
+        }
+        let energies: Vec<f32> = slot.iter().map(|s| s.energy()).collect();
+        let total: f32 = energies.iter().sum();
+        let peak = energies
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(peak, 10, "energies {energies:?}");
+        assert!(
+            energies[10] / total > 0.99,
+            "band 10 share {}",
+            energies[10] / total
+        );
+        // Far bands are strongly suppressed.
+        assert!(energies[0] / total < 0.01);
+        assert!(energies[31] / total < 0.01);
+    }
+
+    #[test]
+    fn qmf_analysis_synthesis_round_trip() {
+        // Low-band sine (analysis band 8 centre) through
+        // 32-band analysis and 64-band synthesis with the
+        // HF half zeroed: the output is the 2x-upsampled
+        // sine (8.5/128 cycles per output sample) after
+        // the filterbank delay, with near-unity gain.
+        let mut analysis = SbrQmfAnalysis::new();
+        let mut synthesis = SbrQmfSynthesis::new();
+        let mut output = Vec::new();
+        for t in 0..512 {
+            let mut input = [0.0f32; 32];
+            for (i, sample) in input.iter_mut().enumerate() {
+                let n = t * 32 + i;
+                *sample = (2.0 * std::f32::consts::PI * 8.5 / 64.0 * n as f32).sin();
+            }
+            let low = analysis.process(&input);
+            let mut slot = [SbrQmfSample::default(); 64];
+            slot[..32].copy_from_slice(&low);
+            output.extend_from_slice(&synthesis.process(&slot));
+        }
+        // Fit delay/gain by correlation against the ideal
+        // upsampled sine over the steady-state tail.
+        let tail = &output[output.len() - 8192..];
+        let reference: Vec<f32> = (0..tail.len() + 4096)
+            .map(|n| {
+                (2.0 * std::f32::consts::PI * 8.5 / 128.0 * (output.len() - 8192 + n) as f32).sin()
+            })
+            .collect();
+        let (mut best_delay, mut best_err) = (0usize, f32::MAX);
+        for delay in 0..4096 {
+            let err: f32 = tail
+                .iter()
+                .zip(&reference[delay..delay + tail.len()])
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                / tail.len() as f32;
+            if err < best_err {
+                best_err = err;
+                best_delay = delay;
+            }
+        }
+        let rms = best_err.sqrt();
+        assert!(
+            rms < 0.005,
+            "round-trip RMS error {rms} at delay {best_delay}"
+        );
+    }
+
+    #[test]
+    fn qmf_synthesis_hf_tone() {
+        // A single rotating subband sample in band 40
+        // (phase advancing pi*(40.5) per slot) synthesizes
+        // a sine at 40.5/128 cycles per output sample.
+        let mut synthesis = SbrQmfSynthesis::new();
+        let mut output = Vec::new();
+        for t in 0..256 {
+            let mut slot = [SbrQmfSample::default(); 64];
+            let phase = std::f32::consts::PI * 40.5 * t as f32;
+            slot[40] = SbrQmfSample {
+                re: phase.cos(),
+                im: phase.sin(),
+            };
+            output.extend_from_slice(&synthesis.process(&slot));
+        }
+        let tail = &output[output.len() - 4096..];
+        // Fit amplitude/delay by correlation: the output
+        // must be a clean sine at the band frequency
+        // (residual after best-fit sine+cosine small).
+        let (mut ss, mut cc, mut sc, mut ys, mut yc, mut yy) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for (i, &y) in tail.iter().enumerate() {
+            let phase =
+                2.0 * std::f64::consts::PI * 40.5 / 128.0 * (output.len() - 4096 + i) as f64;
+            let (s, c) = (phase.sin(), phase.cos());
+            ss += s * s;
+            cc += c * c;
+            sc += s * c;
+            ys += y as f64 * s;
+            yc += y as f64 * c;
+            yy += y as f64 * y as f64;
+        }
+        let det = ss * cc - sc * sc;
+        let a = (ys * cc - yc * sc) / det;
+        let b = (yc * ss - ys * sc) / det;
+        let residual = (yy - a * ys - b * yc) / tail.len() as f64;
+        let amplitude = (a * a + b * b).sqrt();
+        assert!(amplitude > 0.01, "HF tone amplitude {amplitude}");
+        assert!(
+            residual.sqrt() < 0.01 * amplitude,
+            "HF tone residual {} vs amplitude {amplitude}",
+            residual.sqrt()
+        );
+    }
+
+    #[test]
+    fn patches_and_limiter_tables() {
+        // 44.1 kHz, defaults: k0 = 13, k2 = 43 (stage-2
+        // hand-derived example), xover 0 so kx = 13.
+        let header = header_struct(4, 8, 0, 2, true, 2);
+        let tables = derive_sbr_band_tables(&header, 44_100).unwrap();
+        assert_eq!((tables.k0, tables.kx, tables.k2), (13, 13, 43));
+        let patches = derive_sbr_patches(&tables).unwrap();
+        // Patches tile [kx, k2) contiguously (a dropped
+        // trailing patch narrower than 3 may leave a gap
+        // at the very top), sources inside the low band.
+        let mut target = tables.kx;
+        for patch in &patches {
+            assert_eq!(patch.target_start, target);
+            assert!(patch.num >= 1);
+            assert!(patch.source_start + patch.num <= 32);
+            target += patch.num;
+        }
+        assert!(target <= tables.k2 && tables.k2 - target < 3);
+        // Applying the map copies the named source bands.
+        let mut low = [SbrQmfSample::default(); 32];
+        for (k, sample) in low.iter_mut().enumerate() {
+            sample.re = k as f32;
+        }
+        let slot = apply_sbr_patches(&tables, &patches, &low).unwrap();
+        for k in 0..tables.kx as usize {
+            assert_eq!(slot[k].re, k as f32);
+        }
+        for patch in &patches {
+            for x in 0..patch.num as usize {
+                assert_eq!(
+                    slot[patch.target_start as usize + x].re,
+                    (patch.source_start as usize + x) as f32
+                );
+            }
+        }
+        // Limiter tables: 0 = single band; 1..=3 span
+        // [kx, k2] with strictly increasing borders.
+        assert_eq!(
+            derive_sbr_limiter_bands(&tables, &patches, 0).unwrap(),
+            vec![tables.kx, tables.k2]
+        );
+        for bands in 1..=3 {
+            let lim = derive_sbr_limiter_bands(&tables, &patches, bands).unwrap();
+            assert_eq!(*lim.first().unwrap(), tables.kx);
+            assert_eq!(*lim.last().unwrap(), tables.k2);
+            assert!(lim.windows(2).all(|w| w[1] > w[0]), "{lim:?}");
+        }
+        assert!(derive_sbr_limiter_bands(&tables, &patches, 4).is_err());
+    }
+
+    #[test]
+    fn dequantization_and_coupled_unmapping() {
+        // 1.5 dB: E = 64 * 2^(q/2); 3 dB: 64 * 2^q.
+        assert_eq!(
+            dequantize_sbr_envelope(&[0, 2, -2], false),
+            vec![64.0, 128.0, 32.0]
+        );
+        assert_eq!(
+            dequantize_sbr_envelope(&[0, 1, -1], true),
+            vec![64.0, 128.0, 32.0]
+        );
+        // Noise: Q = 2^(6-q).
+        assert_eq!(dequantize_sbr_noise(&[6, 0, 12]), vec![1.0, 64.0, 0.015625]);
+        // Coupled, centred balance (24 at 1.5 dB): equal
+        // split, sum = 2E... per spec E0 = E1 = E here
+        // because 2E/(1+1) = E.
+        let (l, r) = dequantize_sbr_coupled_envelope(&[2], &[24], false).unwrap();
+        assert_eq!((l[0], r[0]), (128.0, 128.0));
+        // Balance 26 (b = 2^-1): E0 = 2E/1.5, E1 = 2E/3.
+        let (l, r) = dequantize_sbr_coupled_envelope(&[2], &[26], false).unwrap();
+        assert!((l[0] - 256.0 / 1.5).abs() < 1e-3);
+        assert!((r[0] - 256.0 / 3.0).abs() < 1e-3);
+        assert!(dequantize_sbr_coupled_envelope(&[1, 2], &[24], false).is_err());
+        let (l, r) = dequantize_sbr_coupled_noise(&[6], &[12]).unwrap();
+        assert_eq!((l[0], r[0]), (1.0, 1.0));
+        assert!(dequantize_sbr_coupled_noise(&[6], &[12, 12]).is_err());
+    }
+
+    #[test]
+    fn envelope_gains_match_target_energy() {
+        let header = header_struct(4, 8, 0, 2, true, 2);
+        let tables = derive_sbr_band_tables(&header, 44_100).unwrap();
+        let patches = derive_sbr_patches(&tables).unwrap();
+        let limiter = derive_sbr_limiter_bands(&tables, &patches, 2).unwrap();
+        let m = (tables.k2 - tables.kx) as usize;
+        // Uniform target energy 64 per band, no noise
+        // (Q = 0 via a large noise scalefactor is not
+        // representable; use q = 2^-20 directly), current
+        // HF energy 16 per band: gain should be ~2
+        // (sqrt(64/16)) before limiter/boost, and the
+        // boost restores the limiter-band total, so the
+        // adjusted energy gain^2 * 16 ~= 64.
+        let e_bands = vec![64.0f32; tables.num_env_bands(true)];
+        let q_bands = vec![1e-6f32; tables.num_noise_bands()];
+        let mut slot_energy = [0.0f32; 64];
+        for band in tables.kx as usize..tables.k2 as usize {
+            slot_energy[band] = 16.0;
+        }
+        let gains = compute_sbr_envelope_gains(
+            &tables,
+            &limiter,
+            3, // limiter_gains: no cap
+            true,
+            true,
+            &e_bands,
+            &q_bands,
+            &[slot_energy; 4],
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(gains.gain.len(), m);
+        for &g in &gains.gain {
+            assert!((g - 2.0).abs() < 0.05, "gain {g}");
+        }
+        // With the -3 dB limiter (index 0) and a target
+        // far above current energy, gains are capped near
+        // sqrt(sum_orig/sum_curr) * 0.708 then boosted by
+        // at most 1.585.
+        let e_bands = vec![6400.0f32; tables.num_env_bands(true)];
+        let gains = compute_sbr_envelope_gains(
+            &tables,
+            &limiter,
+            0,
+            true,
+            true,
+            &e_bands,
+            &q_bands,
+            &[slot_energy; 4],
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let cap = (6400.0f32 / 16.0).sqrt() * 0.70794578 * 1.584893192;
+        for &g in &gains.gain {
+            assert!(g <= cap + 1e-3, "gain {g} over cap {cap}");
+            assert!(g > 1.0);
+        }
+        // Input mismatches are honest errors.
+        assert!(compute_sbr_envelope_gains(
+            &tables,
+            &limiter,
+            3,
+            true,
+            true,
+            &[64.0],
+            &q_bands,
+            &[slot_energy],
+            false,
+            &[],
+            &[],
+        )
+        .is_err());
+        assert!(compute_sbr_envelope_gains(
+            &tables,
+            &limiter,
+            4,
+            true,
+            true,
+            &e_bands,
+            &q_bands,
+            &[slot_energy],
+            false,
+            &[],
+            &[],
+        )
+        .is_err());
     }
 }
