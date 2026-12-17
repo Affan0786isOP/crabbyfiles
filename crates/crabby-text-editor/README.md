@@ -88,8 +88,15 @@ cargo run -p crabby-text-editor -- [FILE...]
   file:line + source preview per row, sorted/de-duplicated,
   Up/Down + Enter or click to jump, Esc closes), Shift+Alt+F
   format selection/document as one undo step. Only capabilities
-  the server actually offers are used; rename/code actions/
-  semantic tokens are not implemented and not advertised.
+  the server actually offers are used; code actions/semantic
+  tokens are not implemented and not advertised. Rename exists
+  at the library layer only (`prepare_rename`/`rename` in
+  `src/lsp.rs`, capability-gated, strict WorkspaceEdit parsing,
+  pure application restricted to caller-provided open documents
+  with version/overlap/resource-operation refusal): it is not
+  advertised to servers and has no UI yet — advertising
+  `textDocument.rename` + `workspace.applyEdit`, an F2 prompt,
+  and multi-tab application as one undo step are still needed.
 
 ## Agent API
 
