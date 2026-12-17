@@ -127,6 +127,33 @@ pub fn build_install_plan_with_space(
             .zip(target.as_ref())
             .is_some_and(|(i, t)| t > i);
 
+    // A yanked offered build blocks the plan outright, even
+    // when it is also the installed build (never report a
+    // revoked install as simply up to date). Only a verified
+    // manifest's revocation is trusted.
+    if manifest_verified {
+        if let Some(r) = manifest.and_then(|m| m.revocation(&m.version)) {
+            blockers.push(format!(
+                "v{} was revoked by the publisher ({}); it will not be offered, staged, or installed.",
+                r.version, r.reason
+            ));
+            steps.push(step(
+                "Revocation",
+                format!("Publisher yanked v{}: {}", r.version, r.reason),
+                PlanStepStatus::Blocked,
+            ));
+            return InstallPlan {
+                headline: format!("{} v{} was revoked by the publisher", entry.name, r.version),
+                can_proceed_real: false,
+                simulated_only: false,
+                download_bytes: None,
+                space: None,
+                steps,
+                blockers,
+            };
+        }
+    }
+
     if let (Some(inst), Some(tgt)) = (&installed, &target) {
         if inst == tgt && !state.is_busy() {
             steps.push(step(
@@ -335,6 +362,7 @@ mod tests {
             release_notes: String::new(),
             deltas: vec![],
             security_floor: None,
+            revoked: Vec::new(),
         }
     }
 
@@ -367,6 +395,30 @@ mod tests {
         assert!(plan.can_proceed_real);
         assert_eq!(plan.download_bytes, Some(8_388_608));
         assert!(plan.steps.iter().any(|s| s.detail.contains("8.0 MB")));
+    }
+
+    #[test]
+    fn revoked_offered_build_blocks_plan_even_when_installed() {
+        let mut m = manifest_entry();
+        m.revoked = vec![crate::RevokedVersion {
+            version: m.version.clone(),
+            reason: "compromised artifact".into(),
+        }];
+        // Fresh install of the yanked build: blocked, no size.
+        let plan = build_install_plan(&entry(), &InstallState::NotInstalled, Some(&m), true);
+        assert!(!plan.can_proceed_real);
+        assert_eq!(plan.download_bytes, None);
+        assert!(plan.headline.contains("revoked"), "{}", plan.headline);
+        assert!(plan.blockers[0].contains("compromised artifact"));
+        // Installed copy of the yanked build is not "up to date".
+        let installed = InstallState::Installed {
+            version: m.version.clone(),
+        };
+        let plan = build_install_plan(&entry(), &installed, Some(&m), true);
+        assert!(plan.headline.contains("revoked"), "{}", plan.headline);
+        // An unverified manifest's revocation is not trusted.
+        let plan = build_install_plan(&entry(), &InstallState::NotInstalled, Some(&m), false);
+        assert!(plan.blockers[0].contains("not verified"));
     }
 
     #[test]

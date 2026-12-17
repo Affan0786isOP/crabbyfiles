@@ -43,6 +43,14 @@
 //!   rollout wave would defer it (channel and signature gates
 //!   still apply; nothing installs without the user). Absent
 //!   line = no floor, byte-identical canonical bytes.
+//! - Revocation: signed per-app `revoked:` lines yank specific
+//!   versions (a bad/compromised build, including the offered
+//!   version itself) with a publisher reason. A revoked offered
+//!   version is never offered, staged, or installed; an
+//!   installed revoked build's update overrides deferral like
+//!   the floor, and [`revoked_installed`] names it even when no
+//!   replacement exists yet. Unlike the floor (a range), this
+//!   targets exact versions, so older good builds stay valid.
 //! - Download progress modeling ([`DownloadProgress`]: percent,
 //!   throughput, ETA), update checking against a local manifest
 //!   file ([`check_updates`], [`load_signed_manifest_file`]), and
@@ -1100,7 +1108,30 @@ pub struct ManifestEntry {
     /// [`channels::evaluate_offer`]). `None` (line absent, every
     /// manifest signed before this field existed) = no floor.
     pub security_floor: Option<Version>,
+    /// Signed yanked versions for this app (`revoked:` lines).
+    /// Empty (every manifest signed before this field existed)
+    /// = nothing revoked. See [`RevokedVersion`].
+    pub revoked: Vec<RevokedVersion>,
 }
+
+/// One signed revocation: an exact version the publisher has
+/// yanked (critical bug, compromised artifact, …) and why.
+/// Distinct from the security floor, which condemns a whole
+/// range below a version; revocation condemns only the named
+/// build, so rolling back to an older good build stays legal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokedVersion {
+    pub version: Version,
+    /// Publisher-stated reason, shown to the user verbatim.
+    /// Single line, no `|`, bounded by validation.
+    pub reason: String,
+}
+
+/// Bound on `revoked:` lines per app, so a manifest cannot
+/// grow an unbounded yank list inside the 1 MiB cap.
+pub const MAX_REVOKED_PER_APP: usize = 64;
+/// Bound on a revocation reason's length, in chars.
+pub const MAX_REVOKE_REASON_CHARS: usize = 200;
 
 /// One signed delta descriptor: patch `from_version`'s artifact
 /// (identified by hash, not just version) up to the parent entry.
@@ -1122,6 +1153,24 @@ impl ManifestEntry {
         self.security_floor
             .as_ref()
             .is_some_and(|floor| installed < floor)
+    }
+
+    /// The signed revocation of exactly `version`, if any.
+    pub fn revocation(&self, version: &Version) -> Option<&RevokedVersion> {
+        self.revoked.iter().find(|r| &r.version == version)
+    }
+
+    /// True when exactly `version` is yanked for this app.
+    pub fn is_revoked(&self, version: &Version) -> bool {
+        self.revocation(version).is_some()
+    }
+
+    /// True when the version this entry itself offers is
+    /// yanked: it must not be offered, staged, or installed,
+    /// however new it is. This is the emergency-yank case the
+    /// floor cannot express (the floor must be <= the offer).
+    pub fn offered_revoked(&self) -> bool {
+        self.is_revoked(&self.version)
     }
 
     /// Delta usable from exactly this installed version+hash, if
@@ -1319,6 +1368,37 @@ impl Manifest {
                     ));
                 }
             }
+            if e.revoked.len() > MAX_REVOKED_PER_APP {
+                return invalid(format!(
+                    "too many revoked versions for {} (max {MAX_REVOKED_PER_APP})",
+                    e.app_id
+                ));
+            }
+            let mut revoked_seen = std::collections::BTreeSet::new();
+            for r in &e.revoked {
+                if !revoked_seen.insert(r.version.raw.clone()) {
+                    return invalid(format!(
+                        "duplicate revoked version {} for {}",
+                        r.version, e.app_id
+                    ));
+                }
+                // Revoking a version newer than the offer is a
+                // publisher error (nothing to yank yet); revoking
+                // the offered version itself is the emergency
+                // yank and is explicitly allowed.
+                if r.version > e.version {
+                    return invalid(format!(
+                        "revoked version {} for {} is newer than the offered version",
+                        r.version, e.app_id
+                    ));
+                }
+                if !field_ok(&r.reason) || r.reason.chars().count() > MAX_REVOKE_REASON_CHARS {
+                    return invalid(format!(
+                        "revocation reason for {} v{} must be 1..={MAX_REVOKE_REASON_CHARS} chars, single-line, no '|'",
+                        e.app_id, r.version
+                    ));
+                }
+            }
             if e.release_notes.contains(['|', '\n', '\r']) {
                 return invalid(format!(
                     "release notes for {} must be single-line",
@@ -1359,6 +1439,19 @@ impl Manifest {
             // lowering the line after signing breaks the signature.
             if let Some(floor) = &e.security_floor {
                 out.push_str(&format!("floor: {}|{}\n", e.app_id, floor.raw));
+            }
+            // Emitted only when set (pre-revocation manifests
+            // keep byte-identical canonical bytes), sorted by
+            // version so signer and verifier agree regardless
+            // of authoring order; stripping a line after signing
+            // breaks the signature, so a server cannot un-yank.
+            let mut revoked: Vec<&RevokedVersion> = e.revoked.iter().collect();
+            revoked.sort_by(|a, b| a.version.cmp(&b.version));
+            for r in revoked {
+                out.push_str(&format!(
+                    "revoked: {}|{}|{}\n",
+                    e.app_id, r.version.raw, r.reason
+                ));
             }
             let mut deltas: Vec<&DeltaEntry> = e.deltas.iter().collect();
             deltas.sort_by(|a, b| a.from_version.cmp(&b.from_version));
@@ -1458,6 +1551,7 @@ impl SignedManifest {
         let mut entries: Vec<ManifestEntry> = Vec::new();
         let mut pending_deltas: Vec<(String, DeltaEntry)> = Vec::new();
         let mut pending_floors: Vec<(String, Version)> = Vec::new();
+        let mut pending_revoked: Vec<(String, RevokedVersion)> = Vec::new();
         let mut signature = None;
         for line in lines {
             if line.is_empty() {
@@ -1500,6 +1594,7 @@ impl SignedManifest {
                     release_notes: f[5].to_string(),
                     deltas: Vec::new(),
                     security_floor: None,
+                    revoked: Vec::new(),
                 });
             } else if let Some(v) = line.strip_prefix("floor: ") {
                 let f: Vec<&str> = v.split('|').collect();
@@ -1516,6 +1611,25 @@ impl SignedManifest {
                     return invalid(format!("security floor must be canonical: {line:?}"));
                 }
                 pending_floors.push((f[0].to_string(), floor));
+            } else if let Some(v) = line.strip_prefix("revoked: ") {
+                let f: Vec<&str> = v.split('|').collect();
+                if f.len() != 3 {
+                    return invalid(format!("revoked line needs 3 fields: {line:?}"));
+                }
+                let version = Version::parse(f[1]).ok_or_else(|| {
+                    ManifestError::Invalid(format!("bad revoked version {:?}", f[1]))
+                })?;
+                // Canonical form only, as with floor lines.
+                if version.raw != f[1] {
+                    return invalid(format!("revoked version must be canonical: {line:?}"));
+                }
+                pending_revoked.push((
+                    f[0].to_string(),
+                    RevokedVersion {
+                        version,
+                        reason: f[2].to_string(),
+                    },
+                ));
             } else if let Some(v) = line.strip_prefix("delta: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 6 {
@@ -1556,6 +1670,12 @@ impl SignedManifest {
                 return invalid(format!("duplicate security floor for {app_id}"));
             }
             entry.security_floor = Some(floor);
+        }
+        for (app_id, revoked) in pending_revoked {
+            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+                return invalid(format!("revoked version for unknown app {app_id}"));
+            };
+            entry.revoked.push(revoked);
         }
         for (app_id, delta) in pending_deltas {
             let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
@@ -1629,6 +1749,10 @@ pub struct UpdateOffer {
     /// Signed minimum supported version from the manifest
     /// entry, when the publisher set one.
     pub security_floor: Option<Version>,
+    /// Publisher reason when the *installed* build is yanked
+    /// by a signed `revoked:` line. Like below-floor, this
+    /// offer overrides deferral policy. `None` = not revoked.
+    pub installed_revocation: Option<String>,
 }
 
 impl UpdateOffer {
@@ -1644,6 +1768,12 @@ impl UpdateOffer {
             .as_ref()
             .is_some_and(|floor| &self.installed < floor)
     }
+    /// Installed build is yanked: this offer overrides
+    /// deferral policy (pin/skip/hold/rollout), never channel
+    /// or signature gates.
+    pub fn installed_revoked(&self) -> bool {
+        self.installed_revocation.is_some()
+    }
     pub fn savings_bytes(&self) -> u64 {
         self.size_bytes.saturating_sub(self.download_size_bytes())
     }
@@ -1657,7 +1787,9 @@ pub fn check_updates(installed: &[(String, Version)], manifest: &Manifest) -> Ve
     let mut offers = Vec::new();
     for (app_id, version) in installed {
         if let Some(entry) = manifest.entry(app_id) {
-            if entry.version > *version {
+            // A yanked offered version is never an update,
+            // however new: the publisher pulled that build.
+            if entry.version > *version && !entry.offered_revoked() {
                 offers.push(UpdateOffer {
                     app_id: app_id.clone(),
                     installed: version.clone(),
@@ -1672,12 +1804,50 @@ pub fn check_updates(installed: &[(String, Version)], manifest: &Manifest) -> Ve
                         .filter(|n| delta::is_worthwhile(*n, entry.size_bytes))
                         .min(),
                     security_floor: entry.security_floor.clone(),
+                    installed_revocation: entry.revocation(version).map(|r| r.reason.clone()),
                 });
             }
         }
     }
     offers.sort_by(|a, b| a.app_id.cmp(&b.app_id));
     offers
+}
+
+/// An installed build the signed manifest yanks, whether or
+/// not a replacement is offered. [`check_updates`] covers the
+/// replacement-exists case; this also names the emergency
+/// case where the yanked build is the newest there is (or the
+/// offered replacement is itself yanked), so the user is told
+/// to stop trusting it / roll back instead of hearing nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokedInstalled {
+    pub app_id: String,
+    pub installed: Version,
+    pub reason: String,
+    /// Newer non-revoked version the manifest offers, if any.
+    pub replacement: Option<Version>,
+}
+
+pub fn revoked_installed(
+    installed: &[(String, Version)],
+    manifest: &Manifest,
+) -> Vec<RevokedInstalled> {
+    let mut out = Vec::new();
+    for (app_id, version) in installed {
+        if let Some(entry) = manifest.entry(app_id) {
+            if let Some(r) = entry.revocation(version) {
+                out.push(RevokedInstalled {
+                    app_id: app_id.clone(),
+                    installed: version.clone(),
+                    reason: r.reason.clone(),
+                    replacement: (entry.version > *version && !entry.offered_revoked())
+                        .then(|| entry.version.clone()),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.app_id.cmp(&b.app_id));
+    out
 }
 
 /// Apply update-check results to the store registry: offers become
@@ -1719,6 +1889,11 @@ pub fn apply_update_offers(store: &mut Store, offers: &[UpdateOffer], known_ids:
 pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &str) -> Catalog {
     let mut apps = base.apps.clone();
     for entry in &manifest.entries {
+        // Never present a yanked build as the catalog version
+        // or flip a planned app to available on its strength.
+        if entry.offered_revoked() {
+            continue;
+        }
         let note = (!entry.release_notes.trim().is_empty()).then(|| ReleaseNote {
             version: entry.version.raw.clone(),
             date: manifest
@@ -2296,6 +2471,7 @@ mod tests {
                     release_notes: "Bug fixes".into(),
                     deltas: Vec::new(),
                     security_floor: None,
+                    revoked: Vec::new(),
                 },
                 ManifestEntry {
                     app_id: "com.crabbyfiles.terminal".into(),
@@ -2306,6 +2482,7 @@ mod tests {
                     release_notes: String::new(),
                     deltas: Vec::new(),
                     security_floor: None,
+                    revoked: Vec::new(),
                 },
             ],
         }
@@ -2451,6 +2628,137 @@ mod tests {
             assert_eq!(offers[0].security_floor, Some(v("0.1.3")));
             assert_eq!(offers[0].below_security_floor(), below, "{installed}");
         }
+    }
+
+    #[test]
+    fn revoked_versions_are_signed_and_yank_exact_builds() {
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        // Absent: no canonical line, old signatures still verify.
+        let signed = SignedManifest::sign(demo_manifest(), &TEST_SEED).unwrap();
+        assert!(!signed.to_text().contains("revoked:"));
+
+        // Present, authored out of order: canonical bytes sort
+        // by version and round-trip inside the signature.
+        let mut m = demo_manifest();
+        m.entries[0].revoked = vec![
+            RevokedVersion {
+                version: v("0.1.3"),
+                reason: "data loss on save".into(),
+            },
+            RevokedVersion {
+                version: v("0.1.1"),
+                reason: "compromised artifact".into(),
+            },
+        ];
+        let signed = SignedManifest::sign(m.clone(), &TEST_SEED).unwrap();
+        let text = signed.to_text();
+        let first = text
+            .find("revoked: com.crabbyfiles.files|0.1.1|compromised artifact\n")
+            .unwrap();
+        let second = text
+            .find("revoked: com.crabbyfiles.files|0.1.3|data loss on save\n")
+            .unwrap();
+        assert!(first < second, "canonical order is by version");
+        let parsed = SignedManifest::parse(&text).unwrap();
+        parsed.verify(&pubkey).unwrap();
+        assert!(parsed.manifest.entries[0].is_revoked(&v("0.1.3")));
+        assert!(!parsed.manifest.entries[0].is_revoked(&v("0.1.2")));
+        assert!(!parsed.manifest.entries[0].offered_revoked());
+
+        // Stripping a line or softening the reason after
+        // signing breaks the signature: a server cannot un-yank.
+        for tampered in [
+            text.replace(
+                "revoked: com.crabbyfiles.files|0.1.3|data loss on save\n",
+                "",
+            ),
+            text.replace("data loss on save", "minor issue"),
+        ] {
+            let parsed = SignedManifest::parse(&tampered).unwrap();
+            assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
+        }
+
+        // Strict parse: duplicate, unknown app, non-canonical,
+        // missing/empty reason, pipe in reason.
+        for bad in [
+            "revoked: com.crabbyfiles.files|0.1.3|again",
+            "revoked: com.example.unknown|0.1.3|nope",
+            "revoked: com.crabbyfiles.files|v0.1.3|nope",
+            "revoked: com.crabbyfiles.files|0.1.3",
+            "revoked: com.crabbyfiles.files|0.1.2|",
+            "revoked: com.crabbyfiles.files|0.1.2|a|b",
+        ] {
+            let t = format!("{bad}\n");
+            let tampered = if bad.contains("|0.1.3|again") {
+                text.replace("signature:", &format!("{t}signature:"))
+            } else {
+                text.replace(
+                    "revoked: com.crabbyfiles.files|0.1.3|data loss on save",
+                    bad,
+                )
+            };
+            assert!(SignedManifest::parse(&tampered).is_err(), "{bad}");
+        }
+
+        // Publisher errors refused at sign/validate time:
+        // revoking a future version, an over-long reason, and
+        // too many lines. Revoking the offered version itself
+        // (emergency yank) is legal.
+        let mut bad = demo_manifest();
+        bad.entries[0].revoked = vec![RevokedVersion {
+            version: v("0.1.5"),
+            reason: "future".into(),
+        }];
+        assert!(SignedManifest::sign(bad, &TEST_SEED).is_err());
+        let mut bad = demo_manifest();
+        bad.entries[0].revoked = vec![RevokedVersion {
+            version: v("0.1.3"),
+            reason: "x".repeat(MAX_REVOKE_REASON_CHARS + 1),
+        }];
+        assert!(SignedManifest::sign(bad, &TEST_SEED).is_err());
+        let mut yanked_offer = demo_manifest();
+        yanked_offer.entries[0].revoked = vec![RevokedVersion {
+            version: v("0.1.4"),
+            reason: "bad build".into(),
+        }];
+        assert!(SignedManifest::sign(yanked_offer.clone(), &TEST_SEED).is_ok());
+        assert!(yanked_offer.entries[0].offered_revoked());
+
+        // Installed yanked build: offer carries the reason.
+        let offers = check_updates(&[("com.crabbyfiles.files".into(), v("0.1.3"))], &m);
+        assert_eq!(offers.len(), 1);
+        assert!(offers[0].installed_revoked());
+        assert_eq!(
+            offers[0].installed_revocation.as_deref(),
+            Some("data loss on save")
+        );
+        // Installed good build between two yanks: plain offer.
+        let offers = check_updates(&[("com.crabbyfiles.files".into(), v("0.1.2"))], &m);
+        assert_eq!(offers.len(), 1);
+        assert!(!offers[0].installed_revoked());
+
+        // Yanked offered build is never an update, and the
+        // installed yank is still named with no replacement.
+        assert!(check_updates(
+            &[("com.crabbyfiles.files".into(), v("0.1.3"))],
+            &yanked_offer
+        )
+        .is_empty());
+        let named = revoked_installed(
+            &[("com.crabbyfiles.files".into(), v("0.1.4"))],
+            &yanked_offer,
+        );
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].reason, "bad build");
+        assert_eq!(named[0].replacement, None);
+        // With a good replacement, it is named too.
+        let named = revoked_installed(&[("com.crabbyfiles.files".into(), v("0.1.3"))], &m);
+        assert_eq!(named[0].replacement, Some(v("0.1.4")));
+
+        // A yanked build is not presented as the catalog version.
+        let merged = merge_remote_catalog(&builtin_catalog(), &yanked_offer, "test");
+        let files = merged.get("com.crabbyfiles.files").unwrap();
+        assert_ne!(files.version, Some(v("0.1.4")));
     }
 
     #[test]
@@ -2622,6 +2930,7 @@ mod tests {
             release_notes: "First signed release".into(),
             deltas: Vec::new(),
             security_floor: None,
+            revoked: Vec::new(),
         });
         // Planned local app listed in a signed manifest.
         m.entries.push(ManifestEntry {
@@ -2633,6 +2942,7 @@ mod tests {
             release_notes: String::new(),
             deltas: Vec::new(),
             security_floor: None,
+            revoked: Vec::new(),
         });
         let merged = merge_remote_catalog(&builtin_catalog(), &m, "Remote store manifest");
         let files = merged.get("com.crabbyfiles.files").unwrap();
