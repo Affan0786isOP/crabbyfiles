@@ -824,6 +824,9 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
     if result.is_null() {
         return Err("server returned no rename edit".into());
     }
+    if !matches!(result, Json::Object(_)) {
+        return Err("rename workspace edit is not an object".into());
+    }
     let mut by_uri: Vec<(String, Vec<TextEdit>)> = Vec::new();
     let mut total = 0usize;
     let mut add = |by_uri: &mut Vec<(String, Vec<TextEdit>)>,
@@ -854,6 +857,9 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
             return Err("rename changes is not an object".into());
         };
         for (uri, edits) in entries {
+            if uri.is_empty() {
+                return Err("rename changes has an empty URI".into());
+            }
             let items = edits
                 .as_array()
                 .ok_or_else(|| format!("rename edits for {uri} are not an array"))?;
@@ -874,6 +880,7 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
                 .get("textDocument")
                 .and_then(|doc| doc.get("uri"))
                 .and_then(Json::as_str)
+                .filter(|uri| !uri.is_empty())
                 .ok_or("rename document change has no textDocument uri")?;
             let edits = item
                 .get("edits")
@@ -905,6 +912,9 @@ pub fn parse_prepare_rename(result: &Json) -> Result<Option<PrepareRename>, Stri
         return Ok(None);
     }
     if let Some(range) = Range::from_json(result) {
+        if range.end < range.start {
+            return Err("prepareRename range ends before it starts".into());
+        }
         return Ok(Some(PrepareRename {
             range: Some(range),
             placeholder: None,
@@ -917,12 +927,17 @@ pub fn parse_prepare_rename(result: &Json) -> Result<Option<PrepareRename>, Stri
         }));
     }
     if let Some(range) = result.get("range").and_then(Range::from_json) {
+        if range.end < range.start {
+            return Err("prepareRename range ends before it starts".into());
+        }
+        let placeholder = match result.get("placeholder") {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(text)) => Some(text.clone()),
+            Some(_) => return Err("prepareRename placeholder is not a string".into()),
+        };
         return Ok(Some(PrepareRename {
             range: Some(range),
-            placeholder: result
-                .get("placeholder")
-                .and_then(Json::as_str)
-                .map(str::to_string),
+            placeholder,
         }));
     }
     Err("prepareRename result is not a range or placeholder object".into())
@@ -3367,6 +3382,16 @@ mod tests {
         assert!(parse_workspace_edit(&Json::parse("{}").unwrap())
             .unwrap()
             .is_empty());
+        // Non-object results and empty URIs are refused, not
+        // treated as an empty edit (ported from the #104 library
+        // layer's stricter parser).
+        assert!(parse_workspace_edit(&Json::parse("[]").unwrap()).is_err());
+        assert!(parse_workspace_edit(&Json::parse(r#"{"changes":{"":[]}}"#).unwrap()).is_err());
+        assert!(parse_workspace_edit(
+            &Json::parse(r#"{"documentChanges":[{"textDocument":{"uri":""},"edits":[]}]}"#)
+                .unwrap()
+        )
+        .is_err());
     }
 
     #[test]
@@ -3394,6 +3419,27 @@ mod tests {
             .unwrap();
         assert_eq!(default.range, None);
         assert!(parse_prepare_rename(&Json::parse(r#"{"nope":1}"#).unwrap()).is_err());
+        // Reversed ranges and non-string placeholders are refused
+        // (ported from the #104 library layer's stricter parser).
+        assert!(parse_prepare_rename(
+            &Json::parse(r#"{"start":{"line":1,"character":7},"end":{"line":1,"character":3}}"#)
+                .unwrap()
+        )
+        .is_err());
+        assert!(parse_prepare_rename(
+            &Json::parse(
+                r#"{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":0}},"placeholder":"open"}"#
+            )
+            .unwrap()
+        )
+        .is_err());
+        assert!(parse_prepare_rename(
+            &Json::parse(
+                r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}},"placeholder":7}"#
+            )
+            .unwrap()
+        )
+        .is_err());
     }
 
     #[test]

@@ -29,8 +29,13 @@ Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
 The detail pane previews the selected transform (case and
 line operations, extraction, JSON pretty-print/minify,
 Base64/hex/URL encode-decode, and more; or its refusal for
-sensitive entries) before Apply adds a new entry; Insights shows the kind breakdown, most-copied
-entries and retention with a prune-now action.
+sensitive entries) before Apply adds a new entry; Insights
+shows the kind breakdown, most-copied entries and retention
+with a prune-now action. Headless screenshot states:
+`CRABBY_CLIPBOARD_RENDER_STATE=empty|code-filter|url-detail`
+(plus the earlier insights/search/sensitive/pinned/watch/
+revealed/a11y-focus/no-matches/manual-entry/color-detail/
+transform-preview states).
 
 ## Privacy and honest limits
 
