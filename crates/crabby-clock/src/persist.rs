@@ -65,10 +65,9 @@ const MAX_LAPS: usize = 10_000;
 const MAX_LABEL_CHARS: usize = 256;
 const MAX_TIMER_MS: i64 = 30 * 86_400_000;
 const MAX_STOPWATCH_MS: i64 = 366 * 86_400_000;
-const MAX_STORE_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
-    if text.len() > MAX_STORE_BYTES {
+    if text.len() as u64 > MAX_STORE_BYTES {
         return Err("alarms file is too large".into());
     }
     let mut lines = text.lines();
@@ -363,7 +362,7 @@ pub fn serialize_store(
 /// closed. Unknown or malformed records are errors naming the
 /// line, never guesses.
 pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
-    if text.len() > MAX_STORE_BYTES {
+    if text.len() as u64 > MAX_STORE_BYTES {
         return Err("store file is too large".into());
     }
     let mut lines = text.lines();
@@ -1084,6 +1083,6 @@ mod store_tests {
         ] {
             assert!(deserialize_store(bad, 1_000_000).is_err(), "{bad:?}");
         }
-        assert!(deserialize_alarms(&"x".repeat(MAX_STORE_BYTES + 1)).is_err());
+        assert!(deserialize_alarms(&"x".repeat(MAX_STORE_BYTES as usize + 1)).is_err());
     }
 }
