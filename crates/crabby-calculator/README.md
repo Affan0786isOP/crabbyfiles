@@ -87,7 +87,13 @@ right; click an entry to reuse its result.
   pairs get numerically computed intersections (markers plus
   a list), including tangential touches where curves kiss
   without crossing; asymptotes break curves instead of
-  drawing through them. Graph functions, visibility, selection and range
+  drawing through them, steep continuous stretches are
+  adaptively subdivided rather than broken, and sampling /
+  table sizes are capped. Roots reject jump discontinuities
+  (a function zero across the range reports none), extrema
+  reject poles, the derivative readout refuses kinks and
+  jumps instead of inventing a slope, and integrals use a
+  magnitude-scaled tolerance with an evaluation budget. Graph functions, visibility, selection and range
   persist in the store file alongside history/memory.
 - Date & Stats: Gregorian date difference/breakdown, add-days,
   fixed-rate loan payment, and dataset statistics (mean,

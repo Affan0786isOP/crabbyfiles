@@ -15,6 +15,9 @@
 //! are rejected, but a very steep genuine root can look the
 //! same. Integrals are adaptive Simpson estimates and can be
 //! wrong for functions with spikes narrower than the sampling.
+//! Crossings narrower than a grid cell can be missed, and a
+//! function that is zero across most of the range reports no
+//! roots (it is coincident with the axis, not a list of points).
 
 use crate::engine::{evaluate_with_x, AngleMode};
 
@@ -22,6 +25,35 @@ fn f(expr: &str, x: f64) -> Option<f64> {
     evaluate_with_x(expr, AngleMode::Rad, x)
         .ok()
         .filter(|v| v.is_finite())
+}
+
+/// Maximum grid intervals [`sample_series`] will evaluate,
+/// however large `n` is: sampling is a view concern and an
+/// unbounded `n` must not become an unbounded allocation.
+pub const MAX_GRAPH_SAMPLES: usize = 8192;
+/// Maximum rows [`value_table`] will produce.
+pub const MAX_TABLE_ROWS: usize = 4096;
+/// Hard cap on points from adaptive sampling refinement.
+const MAX_ADAPTIVE_SAMPLES: usize = 32768;
+
+fn valid_range(lo: f64, hi: f64) -> bool {
+    lo.is_finite() && hi.is_finite() && hi > lo
+}
+
+/// Overflow-safe interpolation: `lo + (hi - lo) * t` overflows
+/// for opposite-signed huge bounds, this form does not.
+fn lerp(lo: f64, hi: f64, t: f64) -> f64 {
+    lo * (1.0 - t) + hi * t
+}
+
+fn grid_x(lo: f64, hi: f64, i: usize, n: usize) -> f64 {
+    if i == 0 {
+        lo
+    } else if i == n {
+        hi
+    } else {
+        lerp(lo, hi, i as f64 / n as f64)
+    }
 }
 
 /// One plotted point; `y: None` breaks the polyline there
@@ -32,95 +64,191 @@ pub struct Sample {
     pub y: Option<f64>,
 }
 
-/// Sample `expr` at `n + 1` evenly spaced points in `[lo, hi]`.
-/// A segment whose endpoints differ by more than `jump` times
-/// the visible y-span is treated as a discontinuity: the second
-/// point is kept but flagged as a break via a preceding `None`
-/// sample at the same x, so renderers lift the pen instead of
-/// drawing a near-vertical line across an asymptote.
+/// Sample `expr` at `n + 1` evenly spaced points in `[lo, hi]`
+/// (`n` capped at [`MAX_GRAPH_SAMPLES`]; non-finite or empty
+/// ranges sample nothing). Segments that jump by more than
+/// `jump` times the visible y-span, bend sharply, or cross a
+/// domain edge are adaptively subdivided (bounded by an
+/// internal point cap) so steep continuous curves gain points
+/// instead of breaking, while a segment that still jumps at
+/// the finest subdivision is flagged as a discontinuity: a
+/// preceding `None` sample at the same x tells renderers to
+/// lift the pen instead of drawing across an asymptote. A
+/// non-positive or non-finite `y_span` falls back to a span
+/// of 1 rather than disabling break detection.
 pub fn sample_series(expr: &str, lo: f64, hi: f64, n: usize, y_span: f64) -> Vec<Sample> {
-    if n == 0 || !(hi > lo) {
+    if n == 0 || !valid_range(lo, hi) {
         return Vec::new();
     }
-    let jump = if y_span == 0.0 {
-        4.0
+    let n = n.min(MAX_GRAPH_SAMPLES);
+    let jump = if y_span.is_finite() && y_span > 0.0 {
+        (y_span * 4.0).min(f64::MAX)
     } else {
-        y_span.abs() * 4.0
+        4.0
     };
     let mut out = Vec::with_capacity(n + 2);
-    let mut prev: Option<f64> = None;
-    for i in 0..=n {
-        let x = lo + (hi - lo) * i as f64 / n as f64;
+    let mut prev_x = lo;
+    let mut prev_y = f(expr, lo);
+    out.push(Sample { x: lo, y: prev_y });
+    for i in 1..=n {
+        let x = grid_x(lo, hi, i, n);
         let y = f(expr, x);
-        if let (Some(p), Some(v)) = (prev, y) {
-            if (v - p).abs() > jump {
-                out.push(Sample { x, y: None });
-            }
-        }
-        out.push(Sample { x, y });
-        prev = y;
+        refine_segment(expr, prev_x, prev_y, x, y, jump, 10, &mut out);
+        prev_x = x;
+        prev_y = y;
     }
     out
 }
 
+/// Append the interior and right endpoint of one segment,
+/// subdividing first when it jumps, bends, or crosses between
+/// defined and undefined. At the depth/point cap a still-
+/// jumping segment gets a break marker before its endpoint.
+#[allow(clippy::too_many_arguments)]
+fn refine_segment(
+    expr: &str,
+    x0: f64,
+    y0: Option<f64>,
+    x1: f64,
+    y1: Option<f64>,
+    jump: f64,
+    depth: u32,
+    out: &mut Vec<Sample>,
+) {
+    if depth > 0 && out.len() < MAX_ADAPTIVE_SAMPLES {
+        let xm = lerp(x0, x1, 0.5);
+        if xm > x0 && xm < x1 {
+            let ym = f(expr, xm);
+            let subdivide = match (y0, ym, y1) {
+                (Some(a), Some(m), Some(b)) => {
+                    (b - a).abs() > jump || (m - (a / 2.0 + b / 2.0)).abs() > jump * 0.25
+                }
+                // Defined/undefined mix: locate the domain
+                // edge (or hole) instead of guessing it.
+                (None, None, None) => false,
+                _ => true,
+            };
+            if subdivide {
+                refine_segment(expr, x0, y0, xm, ym, jump, depth - 1, out);
+                refine_segment(expr, xm, ym, x1, y1, jump, depth - 1, out);
+                return;
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (y0, y1) {
+        if (b - a).abs() > jump {
+            out.push(Sample { x: x1, y: None });
+        }
+    }
+    out.push(Sample { x: x1, y: y1 });
+}
+
 /// Roots in `[lo, hi]`: sign changes on a fine grid, refined by
-/// bisection. Exact grid zeros count. Asymptote sign changes
-/// are rejected when the refined midpoint is not near zero
-/// relative to the bracket's endpoint magnitudes.
+/// bisection. Exact grid zeros count (a run of them counts
+/// once, at its start); a function zero at most grid points is
+/// coincident with the axis and reports no roots. Asymptote
+/// and jump-discontinuity sign changes are rejected when the
+/// refined value does not collapse relative to the bracket's
+/// endpoint magnitudes, so a steep genuine root is kept while
+/// `floor(x) - 0.5` jumping over zero is not a root.
 pub fn find_roots(expr: &str, lo: f64, hi: f64) -> Vec<f64> {
     const GRID: usize = 2000;
-    if !(hi > lo) {
+    if !valid_range(lo, hi) {
         return Vec::new();
     }
-    let mut roots = Vec::new();
-    let mut prev_x = lo;
-    let mut prev_y = f(expr, lo);
-    if prev_y == Some(0.0) {
-        roots.push(lo);
+    let ys: Vec<Option<f64>> = (0..=GRID)
+        .map(|i| f(expr, grid_x(lo, hi, i, GRID)))
+        .collect();
+    let finite = ys.iter().filter(|y| y.is_some()).count();
+    let zeros = ys.iter().filter(|y| **y == Some(0.0)).count();
+    if finite > 0 && zeros * 2 > finite {
+        return Vec::new();
     }
-    for i in 1..=GRID {
-        let x = lo + (hi - lo) * i as f64 / GRID as f64;
-        let y = f(expr, x);
-        if y == Some(0.0) {
-            roots.push(x);
-        } else if let (Some(py), Some(cy)) = (prev_y, y) {
+    let mut roots: Vec<f64> = Vec::new();
+    for i in 0..=GRID {
+        let x = grid_x(lo, hi, i, GRID);
+        if ys[i] == Some(0.0) {
+            if i == 0 || ys[i - 1] != Some(0.0) {
+                roots.push(x);
+            }
+            continue;
+        }
+        if i == 0 {
+            continue;
+        }
+        if let (Some(py), Some(cy)) = (ys[i - 1], ys[i]) {
             if py != 0.0 && (py < 0.0) != (cy < 0.0) {
-                if let Some(root) = bisect(expr, prev_x, x, py) {
+                if let Some(root) = bisect(expr, grid_x(lo, hi, i - 1, GRID), x, py, cy) {
                     roots.push(root);
                 }
             }
         }
-        prev_x = x;
-        prev_y = y;
     }
-    roots.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+    roots.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs())));
     roots
 }
 
-fn bisect(expr: &str, mut a: f64, mut b: f64, fa: f64) -> Option<f64> {
+fn bisect(expr: &str, mut a: f64, mut b: f64, fa: f64, fb: f64) -> Option<f64> {
+    let scale = fa.abs().max(fb.abs());
     let mut fa = fa;
-    for _ in 0..80 {
-        let mid = 0.5 * (a + b);
-        let fm = f(expr, mid)?;
-        if fm == 0.0 || (b - a) < 1e-12 {
-            // Reject asymptotes: at a true root the value
-            // collapses toward zero as the bracket shrinks.
-            return if fm.abs() < 1e-6 || (b - a) < 1e-12 && fm.abs() < 0.01 {
-                Some(mid)
-            } else {
-                None
-            };
+    // Acceptance is relative: at a true root the refined value
+    // collapses far below the bracket's starting magnitudes,
+    // however steep the crossing; at a pole or jump it does
+    // not. The absolute floor keeps tiny-valued functions
+    // (scale ~1e-15) from being rejected on rounding alone.
+    let accept = |v: f64| v == 0.0 || v.abs() <= (1e-6 * scale).max(1e-12);
+    for _ in 0..100 {
+        let mid = lerp(a, b, 0.5);
+        if mid <= a || mid >= b {
+            break;
         }
-        if (fa < 0.0) == (fm < 0.0) {
-            a = mid;
-            fa = fm;
-        } else {
-            b = mid;
+        match f(expr, mid) {
+            Some(fm) => {
+                if accept(fm) && (b - a) <= 1e-9 * (1.0 + mid.abs()) {
+                    return Some(mid);
+                }
+                if fm == 0.0 {
+                    return Some(mid);
+                }
+                if (fa < 0.0) == (fm < 0.0) {
+                    a = mid;
+                    fa = fm;
+                } else {
+                    b = mid;
+                }
+            }
+            None => {
+                // Undefined at the midpoint (isolated hole or
+                // domain edge): probe the quarter points and
+                // keep whichever sub-bracket still brackets a
+                // sign change, instead of giving up on a root
+                // that may sit beside the hole.
+                let mut narrowed = false;
+                for t in [0.25, 0.75] {
+                    let q = lerp(a, b, t);
+                    if let Some(fq) = f(expr, q) {
+                        if fq == 0.0 {
+                            return Some(q);
+                        }
+                        if (fa < 0.0) == (fq < 0.0) {
+                            a = q;
+                            fa = fq;
+                        } else {
+                            b = q;
+                        }
+                        narrowed = true;
+                        break;
+                    }
+                }
+                if !narrowed {
+                    return None;
+                }
+            }
         }
     }
-    let mid = 0.5 * (a + b);
+    let mid = lerp(a, b, 0.5);
     match f(expr, mid) {
-        Some(v) if v.abs() < 0.01 => Some(mid),
+        Some(v) if accept(v) => Some(mid),
         _ => None,
     }
 }
@@ -138,17 +266,21 @@ pub struct Extremum {
     pub kind: ExtremumKind,
 }
 
-/// Local extrema in `(lo, hi)`: derivative sign changes on a
-/// grid, refined by ternary search on the function itself
-/// (robust where the derivative is noisy). Flat stretches and
-/// endpoints are not reported.
+/// Local extrema in `(lo, hi)`: grid points below/above both
+/// neighbours, refined by ternary search on the function
+/// itself (robust where the derivative is noisy). Flat
+/// stretches and endpoints are not reported, and a refined
+/// point whose neighbours are more extreme (a pole the
+/// ternary search climbed) is rejected, not reported.
 pub fn find_extrema(expr: &str, lo: f64, hi: f64) -> Vec<Extremum> {
     const GRID: usize = 1000;
-    if !(hi > lo) {
+    if !valid_range(lo, hi) {
         return Vec::new();
     }
     let step = (hi - lo) / GRID as f64;
-    let ys: Vec<Option<f64>> = (0..=GRID).map(|i| f(expr, lo + step * i as f64)).collect();
+    let ys: Vec<Option<f64>> = (0..=GRID)
+        .map(|i| f(expr, grid_x(lo, hi, i, GRID)))
+        .collect();
     let mut out = Vec::new();
     for i in 1..GRID {
         let (Some(a), Some(b), Some(c)) = (ys[i - 1], ys[i], ys[i + 1]) else {
@@ -161,14 +293,41 @@ pub fn find_extrema(expr: &str, lo: f64, hi: f64) -> Vec<Extremum> {
         } else {
             continue;
         };
-        let x0 = lo + step * (i - 1) as f64;
-        let x1 = lo + step * (i + 1) as f64;
+        let x0 = grid_x(lo, hi, i - 1, GRID);
+        let x1 = grid_x(lo, hi, i + 1, GRID);
         let x = ternary(expr, x0, x1, kind == ExtremumKind::Minimum);
         if let Some(y) = f(expr, x) {
-            if out
-                .last()
-                .map(|e: &Extremum| (e.x - x).abs() > step)
-                .unwrap_or(true)
+            // Pole guard: ternary search happily climbs a
+            // vertical asymptote (1/abs(x - c)) and would
+            // report a huge finite "maximum" beside it. At a
+            // genuine extremum neither neighbour is more
+            // extreme; beside a pole the neighbour toward it
+            // always is. Undefined neighbours also reject.
+            let h = step * 1e-3;
+            let tol = 1e-6 * (1.0 + y.abs());
+            // Ternary search can also land closer to the pole
+            // than the neighbour probe, making y astronomically
+            // more extreme than every sampled grid value; a
+            // genuine refined extremum stays within a generous
+            // multiple of the bracket's sampled variation.
+            let variation = 1.0 + b.abs() + (a - b).abs() + (c - b).abs();
+            let exploded = match kind {
+                ExtremumKind::Minimum => y < b - 100.0 * variation,
+                ExtremumKind::Maximum => y > b + 100.0 * variation,
+            };
+            let genuine = !exploded
+                && [x - h, x + h].iter().all(|&nx| match f(expr, nx) {
+                    Some(ny) => match kind {
+                        ExtremumKind::Minimum => ny >= y - tol,
+                        ExtremumKind::Maximum => ny <= y + tol,
+                    },
+                    None => false,
+                });
+            if genuine
+                && out
+                    .last()
+                    .map(|e: &Extremum| (e.x - x).abs() > step * 0.5)
+                    .unwrap_or(true)
             {
                 out.push(Extremum { x, y, kind });
             }
@@ -194,28 +353,79 @@ fn ternary(expr: &str, mut a: f64, mut b: f64, minimize: bool) -> f64 {
 }
 
 /// Numeric derivative at `x` (central difference, step scaled
-/// to `x`). `None` where the function is undefined nearby.
+/// to `x`, shrunk when the one-sided slopes disagree).
+/// `None` where the function is undefined at or near `x`, and
+/// at kinks/jumps (`abs(x)` at 0, `floor(x)` at an integer)
+/// where the one-sided slopes never agree: the central
+/// difference there is a plausible-looking lie (0 at a kink,
+/// ~1/(2h) at a jump), so it is refused instead.
 pub fn derivative(expr: &str, x: f64) -> Option<f64> {
-    let h = 1e-6 * x.abs().max(1.0);
-    let (a, b) = (f(expr, x - h)?, f(expr, x + h)?);
-    Some((b - a) / (2.0 * h))
+    if !x.is_finite() {
+        return None;
+    }
+    let fx = f(expr, x)?;
+    let base = 1e-6 * x.abs().max(1.0);
+    let mut last: Option<(f64, f64)> = None; // (central, one-sided gap)
+    for shrink in [1.0, 0.1, 0.01, 0.001] {
+        let h = base * shrink;
+        let (a, b) = (f(expr, x - h)?, f(expr, x + h)?);
+        let left = (fx - a) / h;
+        let right = (b - fx) / h;
+        if !left.is_finite() || !right.is_finite() {
+            return None;
+        }
+        let gap = (right - left).abs();
+        let scale = left.abs().max(right.abs());
+        let central = (b - a) / (2.0 * h);
+        if gap <= 0.02 * scale + 1e-9 {
+            return Some(central);
+        }
+        last = Some((central, gap));
+    }
+    // One-sided slopes still disagree at the finest step. A
+    // very curved smooth extremum's gap shrinks with h and is
+    // by now negligible in absolute terms; a kink's or jump's
+    // gap is not. Accept only the former.
+    match last {
+        Some((central, gap)) if gap <= 1e-3 => Some(central),
+        _ => None,
+    }
 }
 
 /// Definite integral over `[lo, hi]` by adaptive Simpson's
-/// rule. `None` if the function is undefined at a sample the
-/// rule needs (e.g. `1/x` across 0) rather than a fake number.
+/// rule, with the tolerance scaled to the integral's
+/// magnitude and a hard evaluation budget. `None` for
+/// non-finite bounds, if the function is undefined at a
+/// sample the rule needs (e.g. `1/x` across 0), on overflow,
+/// or when the budget runs out (wildly oscillatory
+/// integrands) rather than a fake number or a hang.
 pub fn integrate(expr: &str, lo: f64, hi: f64) -> Option<f64> {
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
     if lo == hi {
         return Some(0.0);
     }
     if hi < lo {
         return integrate(expr, hi, lo).map(|v| -v);
     }
-    let (fa, fb, fm) = (f(expr, lo)?, f(expr, hi)?, f(expr, 0.5 * (lo + hi))?);
+    let (fa, fb, fm) = (f(expr, lo)?, f(expr, hi)?, f(expr, lerp(lo, hi, 0.5))?);
     let whole = (hi - lo) / 6.0 * (fa + 4.0 * fm + fb);
-    adapt(expr, lo, hi, fa, fm, fb, whole, 1e-10, 20)
+    if !whole.is_finite() {
+        return None;
+    }
+    // Absolute 1e-10 would subdivide a large integral to the
+    // depth cap everywhere; scale with the integrand size so
+    // the accuracy asked for is relative.
+    let scale = whole
+        .abs()
+        .max((hi - lo) * fa.abs().max(fm.abs()).max(fb.abs()));
+    let eps = 1e-10 * scale.max(1.0);
+    let mut budget = 100_000usize;
+    adapt(expr, lo, hi, fa, fm, fb, whole, eps, 20, &mut budget)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn adapt(
     expr: &str,
     a: f64,
@@ -226,50 +436,80 @@ fn adapt(
     whole: f64,
     eps: f64,
     depth: u32,
+    budget: &mut usize,
 ) -> Option<f64> {
-    let m = 0.5 * (a + b);
-    let (lm, rm) = (0.5 * (a + m), 0.5 * (m + b));
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let m = lerp(a, b, 0.5);
+    let (lm, rm) = (lerp(a, m, 0.5), lerp(m, b, 0.5));
     let (flm, frm) = (f(expr, lm)?, f(expr, rm)?);
     let left = (m - a) / 6.0 * (fa + 4.0 * flm + fm);
     let right = (b - m) / 6.0 * (fm + 4.0 * frm + fb);
     let delta = left + right - whole;
+    if !delta.is_finite() {
+        return None;
+    }
     if depth == 0 || delta.abs() <= 15.0 * eps {
-        return Some(left + right + delta / 15.0);
+        let est = left + right + delta / 15.0;
+        return est.is_finite().then_some(est);
     }
     Some(
-        adapt(expr, a, m, fa, flm, fm, left, eps / 2.0, depth - 1)?
-            + adapt(expr, m, b, fm, frm, fb, right, eps / 2.0, depth - 1)?,
+        adapt(expr, a, m, fa, flm, fm, left, eps / 2.0, depth - 1, budget)?
+            + adapt(expr, m, b, fm, frm, fb, right, eps / 2.0, depth - 1, budget)?,
     )
 }
 
-/// Value table: `rows + 1` (x, y) pairs across `[lo, hi]`,
-/// y `None` where undefined. For the trace/table view.
+/// Value table: `rows + 1` (x, y) pairs across `[lo, hi]`
+/// (`rows` capped at [`MAX_TABLE_ROWS`]), y `None` where
+/// undefined. Empty for a non-finite or empty range. For the
+/// trace/table view.
 pub fn value_table(expr: &str, lo: f64, hi: f64, rows: usize) -> Vec<(f64, Option<f64>)> {
+    if !valid_range(lo, hi) {
+        return Vec::new();
+    }
     if rows == 0 {
         return vec![(lo, f(expr, lo))];
     }
+    let rows = rows.min(MAX_TABLE_ROWS);
     (0..=rows)
         .map(|i| {
-            let x = lo + (hi - lo) * i as f64 / rows as f64;
+            let x = grid_x(lo, hi, i, rows);
             (x, f(expr, x))
         })
         .collect()
 }
 
+/// Format a summary value without lying about scale: tiny
+/// non-zero values are not rounded to "0" and huge ones use
+/// scientific notation instead of hundreds of digits.
+fn fmt_summary(v: f64) -> String {
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    if v.abs() >= 1e7 || v.abs() < 1e-4 {
+        let s = format!("{v:.4e}");
+        let (mantissa, exp) = s.split_once('e').unwrap_or((s.as_str(), ""));
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{mantissa}e{exp}");
+    }
+    format!("{v:.4}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
 /// One-line analysis summary for the Graphing tab status area:
 /// roots, extrema and the integral over the visible range.
-/// Parts that cannot be computed are omitted, never invented.
+/// Parts that cannot be computed are omitted, never invented;
+/// a function with no finite values in range says so instead
+/// of claiming it merely has no roots.
 pub fn analysis_summary(expr: &str, lo: f64, hi: f64) -> String {
-    let fmt = |v: f64| {
-        if v.abs() < 0.000_05 {
-            "0".to_string()
-        } else {
-            format!("{v:.4}")
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string()
-        }
-    };
+    if !valid_range(lo, hi) {
+        return "No finite values in range".into();
+    }
+    let fmt = fmt_summary;
     let mut parts = Vec::new();
     let roots = find_roots(expr, lo, hi);
     if !roots.is_empty() {
@@ -295,13 +535,26 @@ pub fn analysis_summary(expr: &str, lo: f64, hi: f64) -> String {
                 )
             })
             .collect();
-        parts.push(shown.join(", "));
+        let more = if extrema.len() > 3 {
+            format!(", +{} more", extrema.len() - 3)
+        } else {
+            String::new()
+        };
+        parts.push(format!("{}{more}", shown.join(", ")));
     }
     if let Some(area) = integrate(expr, lo, hi) {
         parts.push(format!("integral {}..{} = {}", fmt(lo), fmt(hi), fmt(area)));
     }
     if parts.is_empty() {
-        "No roots or extrema in range".into()
+        // Distinguish "defined but unremarkable" from "no
+        // finite values here at all" (invalid expression or
+        // wholly outside the domain) with a coarse probe.
+        let any_finite = (0..=64).any(|i| f(expr, grid_x(lo, hi, i, 64)).is_some());
+        if any_finite {
+            "No roots or extrema in range".into()
+        } else {
+            "No finite values in range".into()
+        }
     } else {
         parts.join("  ·  ")
     }
@@ -386,8 +639,15 @@ impl GraphState {
     }
 
     pub fn selected_expr_mut(&mut self) -> &mut String {
-        let i = self.selected.min(self.functions.len().saturating_sub(1));
-        &mut self.functions[i].expr
+        // Hand-built/persisted state may have no slots or a
+        // selection past the end; repair instead of panicking
+        // on the index.
+        if self.functions.is_empty() {
+            self.functions.push(GraphFunction::new(""));
+            self.selected = 0;
+        }
+        self.selected = self.selected.min(self.functions.len() - 1);
+        &mut self.functions[self.selected].expr
     }
 
     pub fn set_selected_expr(&mut self, expr: impl Into<String>) {
@@ -424,6 +684,9 @@ impl GraphState {
         if self.functions.len() <= 1 {
             return false;
         }
+        // Normalise a hand-built out-of-bounds selection
+        // instead of panicking in `remove`.
+        self.selected = self.selected.min(self.functions.len() - 1);
         self.functions.remove(self.selected);
         self.selected = self.selected.min(self.functions.len() - 1);
         true
@@ -438,8 +701,10 @@ impl GraphState {
 }
 
 /// Sample every visible, non-empty function; hidden slots are
-/// omitted entirely. Returns `(slot index, samples)` pairs so
-/// the view can colour by slot.
+/// omitted entirely and slots past [`MAX_GRAPH_FUNCTIONS`]
+/// are ignored, so a hand-built over-cap list cannot turn
+/// into unbounded sampling work. Returns `(slot index,
+/// samples)` pairs so the view can colour by slot.
 pub fn sample_visible(
     functions: &[GraphFunction],
     lo: f64,
@@ -449,6 +714,7 @@ pub fn sample_visible(
 ) -> Vec<(usize, Vec<Sample>)> {
     functions
         .iter()
+        .take(MAX_GRAPH_FUNCTIONS)
         .enumerate()
         .filter(|(_, f)| f.visible && !f.expr.trim().is_empty())
         .map(|(i, f)| (i, sample_series(&f.expr, lo, hi, n, y_span)))
@@ -1004,5 +1270,125 @@ mod tests {
         assert_eq!(demo.functions.len(), 4);
         assert_eq!(demo.visible_count(), 3);
         assert!(!find_intersections(&demo.functions, -10.0, 10.0).is_empty());
+    }
+    #[test]
+    fn sampling_is_capped_adaptive_and_guarded() {
+        // Unbounded n is capped, not an unbounded allocation.
+        let s = sample_series("x", 0.0, 1.0, usize::MAX, 1.0);
+        assert_eq!(s.len(), MAX_GRAPH_SAMPLES + 1);
+        // Non-finite ranges sample nothing; a NaN y-span does
+        // not disable discontinuity breaks.
+        assert!(sample_series("x", f64::NEG_INFINITY, 1.0, 10, 1.0).is_empty());
+        assert!(sample_series("x", 0.0, f64::INFINITY, 10, 1.0).is_empty());
+        let s = sample_series("1/x", -1.0, 1.0, 100, f64::NAN);
+        assert!(s.iter().any(|p| p.y.is_none()));
+        // Adaptive refinement: a coarse grid over an asymptote
+        // gains points near the pole and still breaks; a steep
+        // continuous curve gains points instead of breaking.
+        let s = sample_series("1/x", -1.0, 1.0, 10, 2.0);
+        assert!(s.len() > 11, "{}", s.len());
+        assert!(s.iter().any(|p| p.y.is_none()));
+        let s = sample_series("exp(3x)", 0.0, 2.0, 4, 1.0);
+        assert!(s.len() > 5, "{}", s.len());
+        assert!(s.iter().all(|p| p.y.is_some()), "{s:?}");
+        // Domain edge is located, not guessed: sqrt samples
+        // approach 0 from the right on a coarse grid.
+        let s = sample_series("sqrt(x)", -1.0, 1.0, 4, 2.0);
+        let first_defined = s.iter().filter_map(|p| p.y.map(|_| p.x)).next().unwrap();
+        assert!(first_defined < 0.01, "{first_defined}");
+    }
+
+    #[test]
+    fn roots_reject_jumps_zero_function_and_keep_steep() {
+        // Coincident with the axis: not 2001 roots.
+        assert!(find_roots("0", -1.0, 1.0).is_empty());
+        assert!(find_roots("x - x", -1.0, 1.0).is_empty());
+        // Jump over zero is not a root.
+        assert!(find_roots("floor(x) - 0.5", -2.0, 3.0).is_empty());
+        // Steep genuine root survives the relative test.
+        let r = find_roots("1000000*(x - 0.1234567)", -1.0, 1.0);
+        assert_eq!(r.len(), 1, "{r:?}");
+        close(r[0], 0.1234567, 1e-9);
+        assert!(find_roots("x", f64::NAN, 1.0).is_empty());
+        assert!(find_extrema("x^2", 0.0, f64::INFINITY).is_empty());
+    }
+
+    #[test]
+    fn pole_is_not_an_extremum() {
+        assert!(find_extrema("1/abs(x - 0.0007)", -1.0, 1.0).is_empty());
+        assert!(find_extrema("-1/abs(x - 0.0007)", -1.0, 1.0).is_empty());
+        // Genuine sharp peak is still reported.
+        let e = find_extrema("exp(-100x^2)", -1.0, 1.0);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0].kind, ExtremumKind::Maximum);
+        close(e[0].y, 1.0, 1e-6);
+    }
+
+    #[test]
+    fn derivative_refuses_kinks_jumps_and_poles() {
+        assert!(derivative("abs(x)", 0.0).is_none());
+        assert!(derivative("floor(x)", 1.0).is_none());
+        assert!(derivative("1/x", 0.0).is_none());
+        assert!(derivative("x^2", f64::INFINITY).is_none());
+        close(derivative("x^2", 0.0).unwrap(), 0.0, 1e-9);
+        close(derivative("abs(x)", 2.0).unwrap(), 1.0, 1e-9);
+        close(derivative("1/x", 2.0).unwrap(), -0.25, 1e-6);
+    }
+
+    #[test]
+    fn integral_scales_and_guards() {
+        assert!(integrate("x", f64::INFINITY, f64::INFINITY).is_none());
+        assert!(integrate("x", 0.0, f64::INFINITY).is_none());
+        // Large integral: relative tolerance, not depth-cap
+        // subdivision everywhere. Integral of exp 0..700.
+        let v = integrate("exp(x)", 0.0, 700.0).unwrap();
+        let expect = 700f64.exp() - 1.0;
+        assert!((v / expect - 1.0).abs() < 1e-6, "{v} vs {expect}");
+        // Jump discontinuity still integrates honestly:
+        // floor(x) on 0..3 = 0 + 1 + 2.
+        close(integrate("floor(x)", 0.0, 3.0).unwrap(), 3.0, 1e-6);
+    }
+
+    #[test]
+    fn table_caps_and_summary_honesty() {
+        assert_eq!(
+            value_table("x", 0.0, 1.0, usize::MAX).len(),
+            MAX_TABLE_ROWS + 1
+        );
+        assert!(value_table("x", 0.0, f64::NAN, 4).is_empty());
+        assert_eq!(
+            analysis_summary("sqrt(x)", -5.0, -1.0),
+            "No finite values in range"
+        );
+        let s = analysis_summary("x - 12345678", 0.0, 20_000_000.0);
+        assert!(s.contains("1.2346e7"), "{s}");
+        let s = analysis_summary("sin(x)", 0.0, 30.0);
+        assert!(s.contains("more"), "{s}");
+    }
+
+    #[test]
+    fn hand_built_graph_state_does_not_panic() {
+        let mut st = GraphState {
+            functions: Vec::new(),
+            selected: 7,
+            range: 10.0,
+        };
+        st.set_selected_expr("x^2");
+        assert_eq!(st.functions.len(), 1);
+        assert_eq!(st.selected_expr(), "x^2");
+        let mut st = GraphState {
+            functions: funcs(&["x", "x^2", "cos(x)"]),
+            selected: 99,
+            range: 10.0,
+        };
+        assert!(st.remove_selected());
+        assert_eq!(st.functions.len(), 2);
+        assert!(st.selected < 2);
+        // Over-cap function lists sample only the first slots.
+        let many = funcs(&["x", "x", "x", "x", "x", "x"]);
+        assert_eq!(
+            sample_visible(&many, -1.0, 1.0, 4, 2.0).len(),
+            MAX_GRAPH_FUNCTIONS
+        );
     }
 }
