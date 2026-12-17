@@ -116,13 +116,30 @@ pub fn generate_device_id() -> String {
     id
 }
 
+/// App ids become directory names; same strict rule as the
+/// signed manifest (reverse-DNS-ish, no separators or "..").
+pub fn valid_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 /// `id|version` with the same app-id rule as `installed:`.
 fn parse_id_version(v: &str) -> Option<(String, Version)> {
     let (id, version) = v.split_once('|')?;
-    if id.is_empty() || id.contains(char::is_whitespace) {
+    if !valid_app_id(id) {
         return None;
     }
-    Some((id.to_string(), Version::parse(version)?))
+    let version = Version::parse(version)?;
+    if version.raw != v.split_once('|')?.1 {
+        return None;
+    }
+    Some((id.to_string(), version))
 }
 
 impl StoreState {
@@ -172,22 +189,29 @@ impl StoreState {
                 }
                 seen_channel = true;
                 state.channel = Channel::parse(v);
-                if state.channel.name() != v {
+                if v.is_empty() || v.len() > 64 || state.channel.name() != v {
                     return Err(bad("channel name is not canonical"));
                 }
             } else if let Some(v) = line.strip_prefix("last-seen-manifest-epoch: ") {
                 if state.last_seen_manifest_epoch.is_some() {
                     return Err(bad("duplicate last-seen-manifest-epoch"));
                 }
-                state.last_seen_manifest_epoch = Some(v.parse().map_err(|_| bad("bad epoch"))?);
+                let epoch: i64 = v.parse().map_err(|_| bad("bad epoch"))?;
+                if epoch < 0 || epoch.to_string() != v {
+                    return Err(bad("bad epoch"));
+                }
+                state.last_seen_manifest_epoch = Some(epoch);
             } else if let Some(v) = line.strip_prefix("installed: ") {
                 let (id, version) = v
                     .split_once('|')
                     .ok_or_else(|| bad("installed needs id|version"))?;
-                if id.is_empty() || id.contains(char::is_whitespace) {
+                if !valid_app_id(id) {
                     return Err(bad("bad app id"));
                 }
                 let version = Version::parse(version).ok_or_else(|| bad("bad version"))?;
+                if version.raw != v.split_once('|').map(|(_, raw)| raw).unwrap_or("") {
+                    return Err(bad("version is not canonical"));
+                }
                 if state.installed.insert(id.to_string(), version).is_some() {
                     return Err(bad("duplicate installed app"));
                 }
@@ -195,7 +219,7 @@ impl StoreState {
                 let (id, rest) = v
                     .split_once('|')
                     .ok_or_else(|| bad("history needs id|version|epoch|known-good"))?;
-                if id.is_empty() || id.contains(char::is_whitespace) {
+                if !valid_app_id(id) {
                     return Err(bad("bad app id"));
                 }
                 let parsed = VersionHistory::decode(&format!("{rest}\n")).map_err(|e| bad(&e))?;
@@ -221,7 +245,11 @@ impl StoreState {
                 if state.hold_until_unix.is_some() {
                     return Err(bad("duplicate hold-until-unix"));
                 }
-                state.hold_until_unix = Some(v.parse().map_err(|_| bad("bad hold epoch"))?);
+                let until: i64 = v.parse().map_err(|_| bad("bad hold epoch"))?;
+                if until < 0 || until.to_string() != v {
+                    return Err(bad("bad hold epoch"));
+                }
+                state.hold_until_unix = Some(until);
             } else if let Some(v) = line.strip_prefix("device-id: ") {
                 if state.device_id.is_some() {
                     return Err(bad("duplicate device-id"));
@@ -233,6 +261,15 @@ impl StoreState {
             } else {
                 return Err(bad("unknown record"));
             }
+        }
+        if state
+            .history
+            .values()
+            .map(|h| h.entries.len())
+            .sum::<usize>()
+            > 4096
+        {
+            return Err("store state: too much history".into());
         }
         if !seen_channel {
             return Err("store state: missing channel".into());
@@ -300,6 +337,13 @@ impl StoreState {
             .entry(app_id.to_string())
             .or_default()
             .record(version.clone(), now_unix, true);
+        if self
+            .skipped
+            .get(app_id)
+            .is_some_and(|skipped| *skipped <= version)
+        {
+            self.skipped.remove(app_id);
+        }
         self.installed.insert(app_id.to_string(), version);
     }
 
@@ -425,23 +469,58 @@ pub fn load_state(home: &Path) -> Result<Option<StoreState>, String> {
     if !path.is_file() {
         return Ok(None);
     }
-    let text =
-        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    // Bounded read: a state file is small; never slurp an
+    // unbounded file a tamperer planted in the store home.
+    let text = {
+        use std::io::Read as _;
+        let file =
+            fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut buf = Vec::new();
+        file.take(1024 * 1024 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if buf.len() > 1024 * 1024 {
+            return Err(format!("store state file {} is too large", path.display()));
+        }
+        String::from_utf8(buf)
+            .map_err(|_| format!("store state file {} is not UTF-8", path.display()))?
+    };
     StoreState::decode(&text).map(Some)
 }
 
 pub fn save_state(home: &Path, state: &StoreState) -> Result<PathBuf, String> {
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = state_path(home);
-    let tmp = home.join(format!(".store-state.tmp-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = home.join(format!(
+        ".store-state.tmp-{}-{}",
+        std::process::id(),
+        SAVE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     {
-        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
         f.write_all(state.encode().as_bytes())
             .map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
-        Ok(()) => Ok(path),
+        Ok(()) => {
+            // Durability: sync the directory so the rename itself
+            // survives a crash (interrupted-install recovery).
+            #[cfg(unix)]
+            if let Ok(dir) = fs::File::open(home) {
+                let _ = dir.sync_all();
+            }
+            Ok(path)
+        }
         Err(e) => {
             if path.exists() {
                 let _ = fs::remove_file(&path);
@@ -635,5 +714,17 @@ mod tests {
         fs::write(state_path(&dir), "garbage").unwrap();
         assert!(load_state(&dir).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_rejects_unsafe_ids_and_negative_epochs() {
+        let bad_id = "crabby-store-state v1\nchannel: stable\ninstalled: ../evil|1.0.0\n";
+        assert!(StoreState::decode(bad_id).is_err());
+        let bad_epoch = "crabby-store-state v1\nchannel: stable\nlast-seen-manifest-epoch: -5\n";
+        assert!(StoreState::decode(bad_epoch).is_err());
+        let empty_channel = "crabby-store-state v1\nchannel: \n";
+        assert!(StoreState::decode(empty_channel).is_err());
+        assert!(valid_app_id("com.crabbyfiles.files"));
+        assert!(!valid_app_id("com..files"));
     }
 }

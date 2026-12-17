@@ -340,6 +340,14 @@ impl VersionHistory {
             installed_at_unix,
             known_good,
         });
+        // Bounded history: keep the newest 64 records. Rollback
+        // targets are recent known-good builds; an unbounded
+        // history would grow the state file forever.
+        const MAX_HISTORY: usize = 64;
+        if self.entries.len() > MAX_HISTORY {
+            let excess = self.entries.len() - MAX_HISTORY;
+            self.entries.drain(..excess);
+        }
     }
 
     /// Most recent known-good version strictly older than `current`
@@ -367,6 +375,9 @@ impl VersionHistory {
     }
 
     pub fn decode(text: &str) -> Result<VersionHistory, String> {
+        if text.lines().count() > 256 {
+            return Err("history: too many records".into());
+        }
         let mut entries = Vec::new();
         for (i, line) in text.lines().enumerate() {
             if line.is_empty() {
@@ -381,6 +392,9 @@ impl VersionHistory {
             let installed_at_unix: i64 = parts[1]
                 .parse()
                 .map_err(|_| format!("history line {}: bad timestamp", i + 1))?;
+            if installed_at_unix < 0 || installed_at_unix.to_string() != parts[1] {
+                return Err(format!("history line {}: bad timestamp", i + 1));
+            }
             let known_good = match parts[2] {
                 "0" => false,
                 "1" => true,
