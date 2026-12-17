@@ -10,6 +10,20 @@ nothing here claims real-Windows/Mac proof.
 
 ## Closed 2026-12-16 (gap rounds)
 
+- Archive/Calendar: parser truncation/mutation no-panic sweeps
+  (issue #10). The format-neutral archive dispatch
+  (`list_archive`/`read_archive_entry`) now gets every truncation
+  prefix plus systematic single-byte mutations (flip/zero/0xFF) of
+  valid 7z (Copy, Deflate, LZMA2, AES header-encrypted), RAR5
+  stored, TAR, TAR.GZ, and xz/bzip2/zstd-wrapped tar seeds, and
+  the ICS parser gets every truncation prefix plus systematic
+  single-character mutations of a VTIMEZONE/RRULE/VALARM
+  document. The sweep found and fixed a real panic: `list_tar`
+  sliced past the end when the final entry's data padding was
+  truncated away. Limits: entry reads capped at 8 per input,
+  tar payload mutations strided past the first 1 KiB, no
+  password-path mutation (KDF cost), no UI change so no
+  screenshots.
 - Calendar: ICS absolute `TRIGGER;VALUE=DATE-TIME` reminders
   import (before/at/after start, TZID/floating forms, honest
   warn-and-skip for unrelatable zones); `RELATED=END` conversion
