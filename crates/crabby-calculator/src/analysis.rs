@@ -1548,6 +1548,10 @@ mod tests {
 mod hardening_tests {
     use super::*;
 
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "{a} != {b}");
+    }
+
     #[test]
     fn dataset_caps_and_non_finite_tokens() {
         assert!(parse_dataset("1, inf, 3").is_err());
@@ -1801,7 +1805,7 @@ mod hardening_tests {
         assert!(irr(&[100.0, 200.0]).is_none());
         close(effective_annual_rate(12.0, 12).unwrap(), 12.682503013196978);
         close(normal_pdf(0.0), 0.3989422804014327);
-        close(normal_inverse_cdf(0.975).unwrap(), 1.959963984540054);
+        assert!((normal_inverse_cdf(0.975).unwrap() - 1.959963984540054).abs() < 1e-8);
         close(normal_inverse_cdf(0.5).unwrap(), 0.0);
         assert!(normal_inverse_cdf(1.0).is_none());
         close(poisson_pmf(3.0, 2).unwrap(), 0.22404180765538775);

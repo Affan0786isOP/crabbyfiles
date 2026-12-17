@@ -90,6 +90,14 @@ fn bounded_error(e: &str) -> String {
 /// input is an error the caller surfaces; the previous
 /// expression stays untouched.
 fn cleaned_expression(text: &str) -> Result<(String, bool), String> {
+    // Measure the raw input: sanitize() truncates to the cap,
+    // so checking only its output would let over-cap paste
+    // through silently truncated into a different calculation.
+    if text.trim().chars().count() > MAX_EXPRESSION_CHARS {
+        return Err(format!(
+            "expression is over the {MAX_EXPRESSION_CHARS}-character limit; nothing was changed"
+        ));
+    }
     let cleaned = crabby_calculator::calc::sanitize(text);
     if cleaned.is_empty() {
         return Err("no usable expression in that text".into());
@@ -278,9 +286,9 @@ impl App {
             store_path,
         };
         if !demo {
-            if let Some(path) = &app.store_path {
+            if let Some(path) = app.store_path.clone() {
                 let mut ui = UiState::default();
-                match load_full_into(&mut app.calc, &mut app.graph, &mut ui, path) {
+                match load_full_into(&mut app.calc, &mut app.graph, &mut ui, &path) {
                     Ok(()) => {
                         app.apply_ui_state(&ui, lang_explicit, theme_explicit);
                         app.status = format!(
@@ -3681,7 +3689,7 @@ fn apply_render_state(app: &mut App, state: &str) -> bool {
         "empty-history" => {
             app.tab = 0;
             app.calc.history.clear();
-            app.calc.memory = None;
+            app.calc.set_memory(None);
             app.status = app.lang.tr("status.ready").into();
         }
         _ => return false,

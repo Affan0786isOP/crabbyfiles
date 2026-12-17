@@ -472,7 +472,8 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<f64> {
     let mid = lerp(lo, hi, 0.5);
     let half = hi / 2.0 - lo / 2.0;
     let mut prev: Option<f64> = None;
-    for level in 0..7 {
+    let mut prev_diff: Option<f64> = None;
+    for level in 0..11 {
         let h = 0.5 / (1u32 << level) as f64;
         let mut sum = 0.0;
         let mut k = 0i32;
@@ -509,9 +510,22 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<f64> {
             return None;
         }
         if let Some(p) = prev {
-            if (est - p).abs() <= 1e-10 * (1.0 + est.abs()) {
+            let diff = est - p;
+            if diff.abs() <= 1e-12 * (1.0 + est.abs()) {
                 return Some(est);
             }
+            // Geometric error decay: Richardson-extrapolate
+            // once successive diffs shrink by a stable ratio,
+            // instead of refining until rounding noise.
+            if let Some(pd) = prev_diff {
+                if pd != 0.0 {
+                    let ratio = diff / pd;
+                    if (0.0..0.9).contains(&ratio) && diff.abs() <= 1e-7 * (1.0 + est.abs()) {
+                        return Some(est + diff * ratio / (1.0 - ratio));
+                    }
+                }
+            }
+            prev_diff = Some(diff);
         }
         prev = Some(est);
     }

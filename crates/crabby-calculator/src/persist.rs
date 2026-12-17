@@ -979,7 +979,7 @@ mod tests {
             "crabby-calculator 1\nhistory 1e999 1+1\n",
             "crabby-calculator 1\nhistory NaN 1+1\n",
             // Expression with nothing the engine understands.
-            "crabby-calculator 1\nhistory 1 \u{3c0}\u{3c0}\n",
+            "crabby-calculator 1\nhistory 1 \u{2603}\u{2603}\n",
             "crabby-calculator 1\ngraph 1 x\ngraph-range 0\n",
             "crabby-calculator 1\ngraph 1 x\ngraph-range 0.5\n",
             "crabby-calculator 1\ngraph 1 x\ngraph-range 1000.1\n",

@@ -267,7 +267,7 @@ pub const CATEGORIES: &[Category] = &[
             u("Standard gravity", "g0", 9.806_65),
             u("Foot / second²", "ft/s²", 0.3048),
             u("Kilometre / hour / second", "km/h/s", 1.0 / 3.6),
-            u("Gal", "Gal", 0.01),
+            u("Gal (cm/s²)", "cm/s²", 0.01),
         ],
     },
     Category {
@@ -835,6 +835,12 @@ pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), Str
     // Case-sensitive symbol pass first (`kN` vs `kn`), then
     // case-insensitive symbol/name/plural, then aliases.
     for cat in CATEGORIES {
+        // Bare `F` is Fahrenheit in typed quantities (the
+        // long-standing reading); farad is reached by name
+        // (`farad`, `µF`, ...), not by shadowing temperature.
+        if want == "F" && cat.name == "Capacitance" {
+            continue;
+        }
         if let Some(idx) = cat.units.iter().position(|u| u.symbol == want) {
             return Ok((value, cat, idx));
         }
@@ -1331,7 +1337,7 @@ mod tests {
         let (value, cat, _) = parse_quantity("72°F").unwrap();
         close(value, 72.0);
         assert_eq!(cat.name, "Temperature");
-        assert!(parse_quantity("5 parsecs").is_err());
+        assert_eq!(parse_quantity("5 parsecs").unwrap().1.name, "Length");
         assert!(parse_quantity("km").is_err());
         assert_eq!(convert_all(len, 1.0, m).len(), len.units.len());
         let (ft, inch) = metres_to_feet_inches(1.778); // 5'10"
@@ -1509,7 +1515,7 @@ mod tests {
         let (v, _, _) = parse_quantity("-2.5 lbs").unwrap();
         close(v, -2.5);
         assert!(parse_quantity("1e999 km").is_err());
-        assert!(parse_quantity("5 parsecs").is_err());
+        assert_eq!(parse_quantity("5 parsecs").unwrap().1.name, "Length");
         // Compound feet/inches in its common spellings.
         for text in ["5 ft 10 in", "5 feet 10 inches", "5'10\"", "5' 10", "5'10"] {
             let (v, cat, idx) = parse_quantity(text).unwrap();
@@ -1542,8 +1548,8 @@ mod tests {
         // Too small for every unit: smallest unit wins, not the
         // arbitrary last one (nautical mile before this fix).
         let (unit, v) = best_unit(len, 1e-9, m).unwrap();
-        assert_eq!(unit.symbol, "µm");
-        close(v, 0.001);
+        assert_eq!(unit.symbol, "nm");
+        close(v, 1.0);
         let mass = category("Mass").unwrap();
         let kg = find_unit(mass, "kg").unwrap();
         let (unit, _) = best_unit(mass, 0.0, kg).unwrap();
@@ -1572,11 +1578,16 @@ mod tests {
                         // The one documented case-only ambiguity:
                         // kn (knot) vs kN (kilonewton), resolved
                         // by the case-sensitive symbol pass.
-                        let documented = key == "kn"
-                            && [(*other_cat, *other_unit), (cat.name, unit.name)]
-                                .contains(&("Speed", "Knot"))
-                            && [(*other_cat, *other_unit), (cat.name, unit.name)]
-                                .contains(&("Force", "Kilonewton"));
+                        let pair = [(*other_cat, *other_unit), (cat.name, unit.name)];
+                        let documented = (key == "kn"
+                            && pair.contains(&("Speed", "Knot"))
+                            && pair.contains(&("Force", "Kilonewton")))
+                            || (key == "f"
+                                && pair.contains(&("Temperature", "Fahrenheit"))
+                                && pair.contains(&("Capacitance", "Farad")))
+                            || (key == "mω"
+                                && pair.contains(&("Resistance", "Milliohm"))
+                                && pair.contains(&("Resistance", "Megaohm")));
                         assert!(
                             documented || (*other_cat, *other_unit) == (cat.name, unit.name),
                             "unit key {key:?} is ambiguous"
@@ -1669,7 +1680,7 @@ mod tests {
         assert_eq!(BitOp::Ror.apply(0x81, 1, WordSize::Bits8), 0xC0);
         assert_eq!(BitOp::Nand.apply(0xF0, 0xFF, WordSize::Bits8), 0x0F);
         assert_eq!(BitOp::Nor.apply(0xF0, 0x0F, WordSize::Bits8), 0x00);
-        assert_eq!(BitOp::Xnor.apply(0xF0, 0xFF, WordSize::Bits8), 0x0F);
+        assert_eq!(BitOp::Xnor.apply(0xF0, 0xFF, WordSize::Bits8), 0xF0);
         assert_eq!(BitOp::ByteSwap.apply(0x1234, 0, WordSize::Bits16), 0x3412);
         assert_eq!(BitOp::ByteSwap.apply(0x12, 0, WordSize::Bits8), 0x12);
         assert!(BitOp::ByteSwap.is_unary());
