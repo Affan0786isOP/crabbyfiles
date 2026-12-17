@@ -40,7 +40,7 @@
 //! record, the RAR4 salt), the reserved compression flags and
 //! the unknown-size flag, so fragments from different entries
 //! cannot silently merge. Entries a password cannot help with
-//! (solid, malformed/unknown encryption, pre-AES, ...) refuse
+//! (malformed/unknown encryption, pre-AES, ...) refuse
 //! by exact combination — generation, split/unsplit, stored/
 //! compressed — in [`RarEntry::unsupported_reason`], and
 //! header-encrypted volumes name their generation and, when a
@@ -52,8 +52,8 @@
 //! Single-volume [`list_rar`] still lists a lone volume's
 //! fragments, and reading a fragment through it is `Unsupported`.
 //!
-//! Compressed RAR5 entries (algorithm version 0, methods 1-5,
-//! non-solid) decode through the LZSS + Huffman stream the format
+//! Compressed RAR5 entries (algorithm version 0, methods 1-5)
+//! decode through the LZSS + Huffman stream the format
 //! carries: a chain of blocks (flags/checksum/size header; a block
 //! may carry fresh Huffman tables or reuse the previous block's),
 //! nibble-coded bit-length alphabet (20 symbols, 15 = escape) for
@@ -66,11 +66,24 @@
 //! unfiltered bytes). This follows the behaviour of libarchive's
 //! BSD-licensed RAR5 reader (Antoniak); the UnRAR source was not
 //! used. Split compressed entries decode once their fragments are
-//! merged from a complete volume set.
+//! merged from a complete volume set. Solid entries (per-file
+//! flag, or archive-level declaration marking every entry after
+//! the first data entry) decode in archive order through a
+//! dictionary chain: the window of earlier files' unpacked
+//! bytes (stored and decrypted entries feed it too), the Huffman
+//! tables a block may reuse from the previous file, the distance
+//! cache and the last match length all carry across entries
+//! until a non-solid entry resets the chain. Reading one solid
+//! entry rebuilds that chain from the last reset; extract
+//! decodes sequentially, once per pass. Per-entry CRC/BLAKE2sp
+//! verification is unchanged, and an earlier entry that cannot
+//! decode fails the solid target with no partial output.
 //!
 //! RAR5 encryption (version 0, AES-256-CBC) is supported for
-//! stored entries and for non-solid algorithm-version-0
-//! compressed entries (decrypt-then-unpack) through the
+//! stored entries and for algorithm-version-0
+//! compressed entries, solid included (decrypt-then-unpack
+//! against the dictionary chain; the verified plaintext feeds
+//! the window), through the
 //! `*_with_password` APIs: the
 //! file encryption extra record (KDF count, salt, IV, optional
 //! password check value, tweaked-checksum flag) is parsed,
@@ -90,7 +103,7 @@
 //! never retained.
 //!
 //! Compressed RAR4 entries with unpack version 29 (the RAR
-//! 2.9-4.x algorithm, methods 1-5, non-solid) decode through
+//! 2.9-4.x algorithm, methods 1-5) decode through
 //! their LZSS + Huffman stream: byte-aligned blocks, each block
 //! either PPMd or LZ (a keep-table flag says whether the 404
 //! code lengths -- 299 literal/length, 60 distance-slot, 17
@@ -104,10 +117,18 @@
 //! low-distance repeat-16 mechanism. This follows the behaviour
 //! of libarchive's BSD-licensed RAR reader; the UnRAR source was
 //! not used. Split compressed entries decode once their
-//! fragments are merged from a complete volume set.
+//! fragments are merged from a complete volume set. Solid RAR4
+//! entries carry the same dictionary chain as RAR5, plus the
+//! delta length-table base and low-offset state; a file's end
+//! marker (symbol 256, file-end bit, then a bit saying whether
+//! new tables follow) decides whether the next solid file
+//! starts with fresh tables or reuses the previous file's
+//! directly, and a stream ending without the marker leaves the
+//! next file to carry its own tables.
 //!
-//! Encrypted RAR4 entries (stored, and non-solid
-//! unpack-version-29 compressed via decrypt-then-unpack) and
+//! Encrypted RAR4 entries (stored, and
+//! unpack-version-29 compressed via decrypt-then-unpack, solid
+//! included) and
 //! encrypted RAR4 headers
 //! (unpack version 29+, the AES-128 generation) decrypt with a
 //! password through the `*_with_password` APIs: the RAR 3.x
@@ -121,7 +142,7 @@
 //! Header-encrypted archives carry an 8-byte salt before each
 //! encrypted header (header padded to 16 bytes, cipher
 //! re-initialised per header); file data keeps its own per-file
-//! salt. Solid encrypted entries and pre-AES
+//! salt. Pre-AES
 //! unpack versions (15/20/26) stay `Unsupported` even with the
 //! password. A wrong password on a compressed entry surfaces as
 //! wrong-password-or-corrupt (the decrypted stream fails to
@@ -130,7 +151,7 @@
 //! `Unsupported`.
 
 //!
-//! Header-detectable refusals (solid, unknown/reserved
+//! Header-detectable refusals (unknown/reserved
 //! compression method or algorithm/unpack version, reserved
 //! compression-information flags) are reported up front by
 //! [`RarEntry::unsupported_reason`] before any decoding, in the
@@ -145,12 +166,8 @@
 //! Honest limits: RAR4 PPMd blocks and VM-filter programs (the
 //! same limits as libarchive's RAR reader), RAR4 compressed
 //! entries with unpack versions 15/20/26 (the older RAR
-//! 1.5/2.x algorithms), RAR 7.0 algorithm-version-1 entries,
-//! solid compressed entries, encrypted or not (their dictionary
-//! and tables
-//! continue from earlier files, which the per-entry read API
-//! does not carry), still list with full metadata; reading one
-//! returns
+//! 1.5/2.x algorithms) and RAR 7.0 algorithm-version-1 entries
+//! still list with full metadata; reading one returns
 //! [`ArchiveError::Unsupported`] naming the exact feature (see
 //! [`RarEntry::unsupported_reason`]; a decryptable encrypted
 //! entry has no such reason — it needs its password, not a
@@ -161,7 +178,11 @@
 //! carries a file-hash record (both tweaked — HMAC-SHA256 under
 //! the hash key — when the RAR5 encryption record says so; a
 //! mismatch is [`ArchiveError::HashMismatch`] and the data is
-//! never returned). For a split entry every non-final
+//! never returned). Solid fixtures are spec-built synthetic
+//! streams (no rar/unrar/7z tool on the build VM); interop with
+//! a WinRAR-produced solid archive is still owed, and RAR5
+//! filter ranges in a solid entry are read as addressing that
+//! entry, not the dictionary window. For a split entry every non-final
 //! fragment's hash record covers that fragment's packed bytes
 //! and is verified as such; the final fragment's covers the
 //! whole unpacked data. An unknown future hash-record type is
@@ -353,11 +374,11 @@ impl RarEntry {
     /// Why this entry cannot be extracted even with the
     /// complete volume set and (for encrypted entries) the
     /// correct password, when that is knowable from its header
-    /// alone: solid compressed data, an unknown/reserved
+    /// alone: an unknown/reserved
     /// compression method (including an unknown RAR4 method
     /// byte), algorithm or unpack version, reserved
     /// compression-information flags, or an encrypted entry a
-    /// password cannot help with (solid, malformed or
+    /// password cannot help with (malformed or
     /// unknown-version encryption record, implausible KDF
     /// count, unknown unpacked size, pre-AES cipher, missing
     /// salt), named distinctly for stored vs compressed and
@@ -398,11 +419,6 @@ impl RarEntry {
                     "rar5 unknown compression method (only stored and methods 1-5 can be extracted)",
                 );
             }
-            if self.solid && self.method != 0 {
-                return Some(
-                    "rar5 solid compressed entry (dictionary continues from earlier files)",
-                );
-            }
             return None;
         }
         if let Some(byte) = self.method_byte {
@@ -436,9 +452,6 @@ impl RarEntry {
             return Some(
                 "rar4 unknown unpack version (only versions 15, 20, 26 and 29 are recognized)",
             );
-        }
-        if self.solid && self.method != 0 {
-            return Some("rar4 solid compressed entry (dictionary continues from earlier files)");
         }
         None
     }
@@ -487,12 +500,6 @@ impl RarEntry {
                     (false, (false, false)) => "rar5 encrypted compressed entry at unknown compression algorithm version (only RAR 5.0 entries can be extracted; password cannot help)",
                 });
             }
-            if self.solid && self.method != 0 {
-                return Some(match self.split {
-                    true => "rar5 encrypted split-volume solid compressed entry (dictionary continues from earlier files; password cannot help)",
-                    false => "rar5 encrypted solid compressed entry (dictionary continues from earlier files; password cannot help)",
-                });
-            }
             let Some(encryption) = &self.encryption else {
                 // Malformed/truncated record: listed as encrypted
                 // (main's listing resilience), refused precisely
@@ -539,16 +546,6 @@ impl RarEntry {
                 });
             }
         }
-        if self.solid {
-            // Compressed solid and stored solid alike stay
-            // list-only when encrypted (main's read path).
-            return Some(match kind {
-                (true, true) => "rar4 encrypted split-volume solid stored entry (dictionary continues from earlier files; password cannot help)",
-                (true, false) => "rar4 encrypted split-volume solid compressed entry (dictionary continues from earlier files; password cannot help)",
-                (false, true) => "rar4 encrypted solid stored entry (dictionary continues from earlier files; password cannot help)",
-                (false, false) => "rar4 encrypted solid compressed entry (dictionary continues from earlier files; password cannot help)",
-            });
-        }
         if self.algorithm_version < 29 {
             return Some(match kind {
                 (true, true) => "rar4 encrypted split-volume stored entry from the pre-AES cipher generation (unpack version below 29; password cannot help)",
@@ -591,8 +588,9 @@ impl RarEntry {
     }
 
     /// True when this entry's bytes can be read: stored, a
-    /// non-solid RAR5 algorithm-version-0 compressed entry, or a
-    /// non-solid RAR4 unpack-version-29 compressed entry (a
+    /// RAR5 algorithm-version-0 compressed entry, or a
+    /// RAR4 unpack-version-29 compressed entry, solid entries
+    /// included (their read rebuilds the dictionary chain; a
     /// PPMd block or VM filter inside such an entry still
     /// refuses at read time); unencrypted, not a link, and every
     /// fragment present (use [`read_rar_entry`] for a
@@ -612,13 +610,14 @@ impl RarEntry {
     /// True when this is an encrypted entry that a password can
     /// actually decrypt (and unpack, when compressed): RAR5
     /// AES-256 (encryption record version 0, sane KDF count;
-    /// compressed entries must be non-solid algorithm version 0)
-    /// or RAR4 AES-128 (non-solid, per-file salt present; stored
+    /// compressed entries must be algorithm version 0)
+    /// or RAR4 AES-128 (per-file salt present; stored
     /// entries unpack version 29+ — the AES generation, older
     /// versions used other ciphers — compressed entries exactly
     /// unpack version 29, the only compressed algorithm the
-    /// reader decodes). Solid encrypted entries stay list-only,
-    /// as do RAR4 PPMd/VM-filter streams (only detectable after
+    /// reader decodes). Solid encrypted entries decrypt the
+    /// same way and unpack against the dictionary chain; RAR4
+    /// PPMd/VM-filter streams stay list-only (only detectable after
     /// decryption). The password-aware readers still verify the
     /// RAR5 password check value (when present) and the data
     /// CRC before returning bytes.
@@ -632,15 +631,15 @@ impl RarEntry {
         }
         if self.is_rar5 {
             !self.unknown_size
-                && (self.method == 0 || (!self.solid && self.algorithm_version == 0))
+                && (self.method == 0 || self.algorithm_version == 0)
                 && self
                     .encryption
                     .as_ref()
                     .is_some_and(|e| e.version == 0 && e.kdf_count <= MAX_KDF_COUNT)
         } else if self.method == 0 {
-            !self.solid && self.algorithm_version >= 29 && self.salt.is_some()
+            self.algorithm_version >= 29 && self.salt.is_some()
         } else {
-            !self.solid && self.algorithm_version == 29 && self.salt.is_some()
+            self.algorithm_version == 29 && self.salt.is_some()
         }
     }
 
@@ -2048,6 +2047,7 @@ impl BitReader<'_> {
 
 /// Canonical Huffman table built from code lengths (0 = unused).
 /// Codes are assigned in (length, symbol) order, as in the format.
+#[derive(Clone)]
 struct Huffman {
     /// Symbols sorted by (length, symbol).
     symbols: Vec<u16>,
@@ -2121,6 +2121,7 @@ impl Huffman {
     }
 }
 
+#[derive(Clone)]
 struct Rar5Tables {
     literal: Huffman,
     distance: Huffman,
@@ -2369,19 +2370,41 @@ fn apply_rar5_filter(out: &mut [u8], raw: &[u8], filter: &Rar5Filter) {
     }
 }
 
-/// Decode a whole RAR5 compressed entry's packed bytes.
-/// `expected` is the unpacked size when the header records one.
+/// Decoder state a solid RAR5 entry inherits from the entries
+/// before it: Huffman tables (a block may reuse the previous
+/// file's by clearing its table-present flag), the distance
+/// cache and the last match length. The dictionary window
+/// itself travels separately in [`SolidChain`].
+#[derive(Default)]
+struct Rar5State {
+    tables: Option<Rar5Tables>,
+    dist_cache: [usize; 4],
+    last_len: usize,
+}
+
 /// Decode a RAR5 compressed stream. `max_trailing` bounds bytes
 /// allowed after the last block: 0 for a plain entry (the packed
 /// size is the stream size), 15 for an encrypted entry (the CBC
 /// padding that rounds the ciphertext up to a 16-byte multiple).
-fn decompress_rar5(packed: &[u8], expected: Option<u64>, max_trailing: usize) -> Result<Vec<u8>> {
-    let cap = expected.unwrap_or(MAX_UNKNOWN_UNPACKED);
-    let mut out: Vec<u8> = Vec::new();
+/// `window` is the solid dictionary (earlier files' unpacked
+/// bytes, empty for a non-solid entry): matches may reach back
+/// into it, and `state` carries tables/distance cache across
+/// solid entries. Returns only this entry's bytes (filters
+/// applied; filter ranges address this entry, not the window).
+fn decompress_rar5(
+    packed: &[u8],
+    expected: Option<u64>,
+    max_trailing: usize,
+    window: &[u8],
+    state: &mut Rar5State,
+) -> Result<Vec<u8>> {
+    let base = window.len();
+    let cap = base as u64 + expected.unwrap_or(MAX_UNKNOWN_UNPACKED);
+    let mut out: Vec<u8> = window.to_vec();
     let mut filters: Vec<Rar5Filter> = Vec::new();
-    let mut tables: Option<Rar5Tables> = None;
-    let mut dist_cache = [0usize; 4];
-    let mut last_len = 0usize;
+    let mut tables: Option<Rar5Tables> = state.tables.take();
+    let mut dist_cache = state.dist_cache;
+    let mut last_len = state.last_len;
     let mut at = 0usize;
     let mut saw_last_block = false;
 
@@ -2481,7 +2504,7 @@ fn decompress_rar5(packed: &[u8], expected: Option<u64>, max_trailing: usize) ->
                 }
                 256 => {
                     let previous = filters.last().map(|f| (f.start, f.len));
-                    filters.push(parse_rar5_filter(&mut reader, out.len(), previous)?);
+                    filters.push(parse_rar5_filter(&mut reader, out.len() - base, previous)?);
                 }
                 257 => {
                     if last_len != 0 {
@@ -2544,25 +2567,29 @@ fn decompress_rar5(packed: &[u8], expected: Option<u64>, max_trailing: usize) ->
         ));
     }
     if let Some(expected) = expected {
-        if out.len() as u64 != expected {
+        if (out.len() - base) as u64 != expected {
             return Err(ArchiveError::Invalid(
                 "rar5 decoded size does not match the unpacked size",
             ));
         }
     }
+    state.tables = tables;
+    state.dist_cache = dist_cache;
+    state.last_len = last_len;
+    let current = &out[base..];
     if filters.is_empty() {
-        return Ok(out);
+        return Ok(current.to_vec());
     }
     for filter in &filters {
-        if filter.start + filter.len > out.len() {
+        if filter.start + filter.len > current.len() {
             return Err(ArchiveError::Invalid(
                 "rar5 filter range exceeds the decoded data",
             ));
         }
     }
-    let mut filtered = out.clone();
+    let mut filtered = current.to_vec();
     for filter in &filters {
-        apply_rar5_filter(&mut filtered, &out, filter);
+        apply_rar5_filter(&mut filtered, current, filter);
     }
     Ok(filtered)
 }
@@ -2629,6 +2656,7 @@ const RAR4_OFFSET_BITS: [u32; RAR4_OFFSET] = [
 const RAR4_SHORT_BASES: [usize; 8] = [0, 4, 8, 16, 32, 64, 128, 192];
 const RAR4_SHORT_BITS: [u32; 8] = [2, 2, 3, 4, 5, 6, 6, 6];
 
+#[derive(Clone)]
 struct Rar4Tables {
     main: Huffman,
     offset: Huffman,
@@ -2775,38 +2803,91 @@ fn parse_rar4_tables(
     })
 }
 
-/// Decode a whole RAR4 unpack-version-29 compressed entry's
-/// packed bytes to exactly `expected` bytes. `dict_size` is the
+/// Decoder state a solid RAR4 entry inherits from the entries
+/// before it: Huffman tables and their delta base (the next
+/// file may carry no tables at all when the previous file's
+/// end marker says so, or delta-coded tables against these),
+/// the distance cache, the last match and the low-offset
+/// repeat state. The dictionary window itself travels
+/// separately in [`SolidChain`].
+struct Rar4State {
+    tables: Option<Rar4Tables>,
+    length_table: [u8; RAR4_TABLE_SIZE],
+    dist_cache: [usize; 4],
+    last_len: usize,
+    last_dist: usize,
+    last_low_offset: usize,
+    low_offset_repeats: usize,
+    /// The next entry's stream starts with a block/table header
+    /// (true initially and whenever the previous file's end
+    /// marker promised new tables; false when it said the
+    /// tables carry over, so commands start immediately).
+    need_tables: bool,
+}
+
+impl Default for Rar4State {
+    fn default() -> Self {
+        Self {
+            tables: None,
+            length_table: [0; RAR4_TABLE_SIZE],
+            dist_cache: [0; 4],
+            last_len: 0,
+            last_dist: 0,
+            last_low_offset: 0,
+            low_offset_repeats: 0,
+            need_tables: true,
+        }
+    }
+}
+
+/// Decode a RAR4 unpack-version-29 compressed stream to
+/// exactly `expected` bytes for this entry. `dict_size` is the
 /// header's dictionary size (0 = no stated limit beyond the
-/// format's 4 MiB maximum distance).
-fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u8>> {
+/// format's 4 MiB maximum distance). `window` is the solid
+/// dictionary (earlier files' unpacked bytes, empty for a
+/// non-solid entry) and `state` carries tables/caches across
+/// solid entries. Returns only this entry's bytes.
+fn decompress_rar4(
+    packed: &[u8],
+    expected: u64,
+    dict_size: u32,
+    window: &[u8],
+    state: &mut Rar4State,
+) -> Result<Vec<u8>> {
     if expected == 0 {
         // A PPMd block flag is still a named refusal even though
         // it could only decode to nothing; an LZ end marker or
-        // padding for an empty file is accepted as empty.
-        if packed.first().is_some_and(|byte| byte & 0x80 != 0) {
+        // padding for an empty file is accepted as empty. (Only
+        // when a block header is expected: with carried tables
+        // the first byte is command bits, not a block flag.)
+        if state.need_tables && packed.first().is_some_and(|byte| byte & 0x80 != 0) {
             return Err(ArchiveError::Unsupported(
                 "rar4 PPMd compressed block (only LZSS/Huffman blocks can be extracted)",
             ));
         }
         return Ok(Vec::new());
     }
+    let base = window.len();
     let total_bits = packed.len() * 8;
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = window.to_vec();
     let mut reader = BitReader {
         data: packed,
         pos: 0,
     };
-    let mut length_table = [0u8; RAR4_TABLE_SIZE];
-    let mut tables = parse_rar4_tables(&mut reader, &mut length_table)?;
-    let mut dist_cache = [0usize; 4];
-    let mut last_len = 0usize;
-    let mut last_dist = 0usize;
-    let mut last_low_offset = 0usize;
-    let mut low_offset_repeats = 0usize;
+    let mut length_table = state.length_table;
+    let mut tables = if state.need_tables || state.tables.is_none() {
+        parse_rar4_tables(&mut reader, &mut length_table)?
+    } else {
+        state.tables.take().expect("checked above")
+    };
+    let mut dist_cache = state.dist_cache;
+    let mut last_len = state.last_len;
+    let mut last_dist = state.last_dist;
+    let mut last_low_offset = state.last_low_offset;
+    let mut low_offset_repeats = state.low_offset_repeats;
 
     let check_room = |out: &Vec<u8>, add: usize| -> Result<()> {
-        if out.len() as u64 + add as u64 > expected {
+        if out.len() as u64 + add as u64 > base as u64 + expected {
             return Err(ArchiveError::Invalid(
                 "rar4 decoded data exceeds the unpacked size",
             ));
@@ -2829,7 +2910,7 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
         }};
     }
 
-    while (out.len() as u64) < expected {
+    while ((out.len() - base) as u64) < expected {
         if reader.pos >= total_bits {
             return Err(ArchiveError::Invalid("rar4 compressed stream truncated"));
         }
@@ -2937,16 +3018,78 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
             ));
         }
     }
-    Ok(out)
+    // The file's end marker, when present, says whether the
+    // next solid file carries new tables: symbol 256, a 0 bit
+    // (file ends), then a bit that is 1 when new tables follow
+    // for the next file and 0 when these tables carry over.
+    // A stream that ends without the marker (padding only)
+    // leaves the next file to start with its own tables.
+    state.need_tables = true;
+    if reader.pos < total_bits {
+        if let Ok(256) = tables.main.decode(&mut reader) {
+            if reader.pos < total_bits && reader.bits(1) == 0 && reader.pos < total_bits {
+                state.need_tables = reader.bits(1) == 1;
+            }
+        }
+    }
+    state.tables = Some(tables);
+    state.length_table = length_table;
+    state.dist_cache = dist_cache;
+    state.last_len = last_len;
+    state.last_dist = last_dist;
+    state.last_low_offset = last_low_offset;
+    state.low_offset_repeats = low_offset_repeats;
+    Ok(out[base..].to_vec())
 }
 
-/// Shared read path over an entry's fragments. `volumes` is the
+/// Solid-archive decoder chain: the dictionary window (earlier
+/// files' unpacked bytes, trimmed to the format's maximum
+/// dictionary) plus each generation's table/cache state. A
+/// non-solid entry resets the chain; solid entries decode
+/// against everything decoded since the last reset, in archive
+/// order. Stored entries feed the window too (their bytes are
+/// part of the dictionary a later solid match may reach into);
+/// directories and links contribute nothing.
+#[derive(Default)]
+struct SolidChain {
+    window: Vec<u8>,
+    rar5: Rar5State,
+    rar4: Rar4State,
+}
+
+impl SolidChain {
+    /// Record a successfully decoded (and CRC-verified) entry
+    /// in the dictionary window, trimmed to the largest
+    /// distance a later match may use.
+    fn absorb(&mut self, entry: &RarEntry, plain: &[u8]) {
+        let max_window = if entry.is_rar5 {
+            64 * 1024 * 1024
+        } else if entry.dict_size != 0 {
+            entry.dict_size as usize
+        } else {
+            4 * 1024 * 1024
+        };
+        self.window.extend_from_slice(plain);
+        if self.window.len() > max_window {
+            let excess = self.window.len() - max_window;
+            self.window.drain(..excess);
+        }
+    }
+}
+
+/// Shared read path over an entry's fragments, decoding against
+/// (and updating) the solid `chain`; callers reading a solid
+/// entry first decode the entries before it in archive order
+/// through the same chain (see [`read_entry_in_context`]),
+/// while a non-solid entry resets the chain and reads
+/// standalone. `volumes` is the
 /// byte slice of each volume in set order (a single-element slice
 /// for a plain archive).
-fn read_entry_fragments(
+fn decode_entry_with_chain(
     volumes: &[&[u8]],
     entry: &RarEntry,
     password: Option<&[u8]>,
+    chain: &mut SolidChain,
 ) -> Result<Vec<u8>> {
     if entry.is_dir {
         return Ok(Vec::new());
@@ -2954,8 +3097,11 @@ fn read_entry_fragments(
     if entry.link_target.is_some() {
         return Err(ArchiveError::Unsupported("rar link entry has no file data"));
     }
+    if !entry.solid {
+        *chain = SolidChain::default();
+    }
     // Header-detectable refusals a password cannot help with
-    // (solid, unknown method/version, malformed/pre-AES/saltless
+    // (unknown method/version, malformed/pre-AES/saltless
     // encryption) come before the split check: such a fragment
     // would still refuse in a complete volume set, so name that
     // feature rather than telling the user to open the set. A
@@ -2978,11 +3124,6 @@ fn read_entry_fragments(
         if !entry.is_rar5 && entry.algorithm_version != 29 {
             return Err(ArchiveError::Unsupported(
                 "rar4 compression unpack version (only unpack version 29 entries can be extracted)",
-            ));
-        }
-        if entry.solid {
-            return Err(ArchiveError::Unsupported(
-                "rar solid compressed entry (dictionary continues from earlier files)",
             ));
         }
     }
@@ -3014,13 +3155,6 @@ fn read_entry_fragments(
         ));
     }
     if entry.encrypted {
-        // Compressed solid entries already refused above; a
-        // solid-flagged RAR4 stored entry stays list-only too.
-        if entry.solid && !entry.is_rar5 {
-            return Err(ArchiveError::Unsupported(
-                "rar solid encrypted entry (dictionary continues from earlier files)",
-            ));
-        }
         if !entry.is_rar5 {
             // RAR4 AES-128 entry: stored (unpack version 29+) or
             // compressed unpack version 29 (checked above),
@@ -3057,7 +3191,14 @@ fn read_entry_fragments(
                 // size). No password-check value exists, so an
                 // unpack failure is wrong-password-or-corrupt;
                 // PPMd/VM refusals stay Unsupported.
-                decompress_rar4(&decrypted, entry.size, entry.dict_size).map_err(|e| match e {
+                decompress_rar4(
+                    &decrypted,
+                    entry.size,
+                    entry.dict_size,
+                    &chain.window,
+                    &mut chain.rar4,
+                )
+                .map_err(|e| match e {
                     ArchiveError::Invalid(_) => {
                         ArchiveError::Invalid("wrong password or corrupt encrypted rar4 entry")
                     }
@@ -3074,9 +3215,10 @@ fn read_entry_fragments(
                     ));
                 }
             }
+            chain.absorb(entry, &plain);
             return Ok(plain);
         }
-        // Encrypted RAR5 entry (stored, or non-solid
+        // Encrypted RAR5 entry (stored, or
         // algorithm-version-0 compressed — checked above):
         // AES-256 only; a malformed
         // record has no parsed encryption record to decrypt with.
@@ -3137,7 +3279,14 @@ fn read_entry_fragments(
             // password surfaces; with one, the password is proven
             // and the stream itself is corrupt, so keep the
             // specific error.
-            decompress_rar5(&decrypted, Some(entry.size), 15).map_err(|e| match e {
+            decompress_rar5(
+                &decrypted,
+                Some(entry.size),
+                15,
+                &chain.window,
+                &mut chain.rar5,
+            )
+            .map_err(|e| match e {
                 ArchiveError::Invalid(_) if encryption.check_value.is_none() => {
                     ArchiveError::Invalid("wrong password or corrupt rar encrypted entry")
                 }
@@ -3176,6 +3325,7 @@ fn read_entry_fragments(
                 other => other,
             })?;
         }
+        chain.absorb(entry, &plain);
         return Ok(plain);
     }
     // Non-final split fragments hash their packed bytes; verify
@@ -3197,9 +3347,17 @@ fn read_entry_fragments(
                 Some(entry.size)
             },
             0,
+            &chain.window,
+            &mut chain.rar5,
         )?
     } else {
-        decompress_rar4(&bytes, entry.size, entry.dict_size)?
+        decompress_rar4(
+            &bytes,
+            entry.size,
+            entry.dict_size,
+            &chain.window,
+            &mut chain.rar4,
+        )?
     };
     if let Some(expected) = entry.data_crc32 {
         let actual = crc32(&bytes);
@@ -3210,15 +3368,67 @@ fn read_entry_fragments(
     if let Some(expected) = &entry.blake2sp {
         verify_blake2sp(&bytes, expected, None)?;
     }
+    chain.absorb(entry, &bytes);
     Ok(bytes)
+}
+
+/// Read `entries[index]` with its solid context: decode from
+/// the last non-solid data entry at or before it (or the first
+/// entry, when every entry is solid-flagged) through the target
+/// in archive order, so the dictionary window and table state
+/// are exactly what the writer left. Earlier entries are
+/// CRC-verified as they decode; one that cannot decode (PPMd,
+/// pre-AES, wrong password, ...) fails the solid read with that
+/// entry's own error, and no partial output is returned.
+fn read_entry_in_context(
+    volumes: &[&[u8]],
+    entries: &[RarEntry],
+    index: usize,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let target = entries
+        .get(index)
+        .ok_or(ArchiveError::Invalid("archive entry index"))?;
+    if target.is_dir {
+        return Ok(Vec::new());
+    }
+    if target.link_target.is_some() {
+        return Err(ArchiveError::Unsupported("rar link entry has no file data"));
+    }
+    let start = if target.solid {
+        (0..=index)
+            .rev()
+            .find(|&i| !entries[i].solid && !entries[i].is_dir && entries[i].link_target.is_none())
+            .unwrap_or(0)
+    } else {
+        index
+    };
+    let mut chain = SolidChain::default();
+    let mut result = Vec::new();
+    for entry in &entries[start..=index] {
+        if entry.is_dir || entry.link_target.is_some() {
+            continue;
+        }
+        result = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
+    }
+    Ok(result)
+}
+
+/// Locate `entry` in a fresh listing of the same archive (exact
+/// field equality: a listing of the same bytes reproduces the
+/// entry bit for bit) so a solid read can rebuild its chain.
+fn find_entry_index(entries: &[RarEntry], entry: &RarEntry) -> Option<usize> {
+    entries.iter().position(|candidate| candidate == entry)
 }
 
 /// Read one entry's bytes from a single-volume archive. Stored
 /// entries (incl. RAR5 AES-256 / RAR4 AES-128 encrypted
 /// entries via
-/// [`read_rar_entry_with_password`]), non-solid RAR5
-/// algorithm-version-0 compressed entries and non-solid RAR4
-/// unpack-version-29 compressed entries can be read (non-split,
+/// [`read_rar_entry_with_password`]), RAR5
+/// algorithm-version-0 compressed entries and RAR4
+/// unpack-version-29 compressed entries can be read, solid
+/// entries included (the dictionary chain is rebuilt from the
+/// entries before them; non-split,
 /// non-link); the data CRC32 and BLAKE2sp hash are verified
 /// when the header carries them. An entry from a merged volume set whose data lies in (or
 /// spans) later volumes is refused here — use
@@ -3229,7 +3439,7 @@ pub fn read_rar_entry(data: &[u8], entry: &RarEntry) -> Result<Vec<u8>> {
 
 /// [`read_rar_entry`] with an optional password (UTF-8 bytes):
 /// RAR5 AES-256 and RAR4 AES-128 encrypted entries (stored, or
-/// non-solid compressed via decrypt-then-unpack)
+/// compressed via decrypt-then-unpack, solid included)
 /// decrypt and CRC-verify; unencrypted entries ignore it. A
 /// wrong RAR5 password fails on the password check value (or
 /// unpack/CRC failure without one); RAR4 has no check value, so
@@ -3244,7 +3454,16 @@ pub fn read_rar_entry_with_password(
             "rar multi-volume entry (split across volumes; open the volume set)",
         ));
     }
-    read_entry_fragments(&[data], entry, password)
+    if entry.solid && !entry.is_dir && entry.link_target.is_none() {
+        // Solid: rebuild the dictionary chain from the entries
+        // before this one in the same archive.
+        let entries = parse_entries(data, password)?;
+        let index = find_entry_index(&entries, entry).ok_or(ArchiveError::Unsupported(
+            "rar solid entry (not found in this archive; dictionary context unavailable)",
+        ))?;
+        return read_entry_in_context(&[data], &entries, index, password);
+    }
+    decode_entry_with_chain(&[data], entry, password, &mut SolidChain::default())
 }
 
 /// List and read the entry at `index` in one call, with an
@@ -3256,10 +3475,10 @@ pub fn read_rar_entry_index_with_password(
     password: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let entries = list_rar_with_password(data, password)?;
-    let entry = entries
-        .get(index)
-        .ok_or(ArchiveError::Invalid("archive entry index"))?;
-    read_rar_entry_with_password(data, entry, password)
+    if entries.get(index).is_none() {
+        return Err(ArchiveError::Invalid("archive entry index"));
+    }
+    read_entry_in_context(&[data], &entries, index, password)
 }
 
 /// Read one merged entry's bytes from a complete volume set
@@ -3267,8 +3486,9 @@ pub fn read_rar_entry_index_with_password(
 /// Stored, RAR5-compressed, RAR4 unpack-version-29 compressed
 /// and RAR5 AES-256 / RAR4 AES-128 encrypted entries
 /// are reassembled
-/// across volumes, decoded/decrypted and CRC-32/BLAKE2sp verified;
-/// solid, RAR 7.0 and older-unpack-version entries stay
+/// across volumes, decoded/decrypted and CRC-32/BLAKE2sp verified,
+/// solid entries included (chain rebuilt across the set);
+/// RAR 7.0 and older-unpack-version entries stay
 /// `Unsupported`.
 pub fn read_rar_entry_volumes(volumes: &[&[u8]], entry: &RarEntry) -> Result<Vec<u8>> {
     read_rar_entry_volumes_with_password(volumes, entry, None)
@@ -3283,7 +3503,14 @@ pub fn read_rar_entry_volumes_with_password(
     entry: &RarEntry,
     password: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    read_entry_fragments(volumes, entry, password)
+    if entry.solid && !entry.is_dir && entry.link_target.is_none() {
+        let entries = list_rar_volumes_with_password(volumes, password)?;
+        let index = find_entry_index(&entries, entry).ok_or(ArchiveError::Unsupported(
+            "rar solid entry (not found in this volume set; dictionary context unavailable)",
+        ))?;
+        return read_entry_in_context(volumes, &entries, index, password);
+    }
+    decode_entry_with_chain(volumes, entry, password, &mut SolidChain::default())
 }
 
 /// Merge per-volume fragment listings into logical entries,
@@ -3497,11 +3724,16 @@ fn split_volume_header_error(error: ArchiveError, in_volume_set: bool) -> Archiv
 /// before writing anything, so a failure never leaves a
 /// half-extracted tree. Link entries are skipped, never created.
 fn extract_entries(
+    volumes: &[&[u8]],
     entries: &[RarEntry],
     dest: &Path,
-    read: &dyn Fn(&RarEntry) -> Result<Vec<u8>>,
+    password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
+    // Each pass decodes in archive order through one solid
+    // chain, so every entry is decoded once per pass however
+    // many solid entries follow it.
     let mut budget = ExtractionBudget::default();
+    let mut chain = SolidChain::default();
     for entry in entries {
         if entry.link_target.is_some() {
             continue;
@@ -3512,12 +3744,13 @@ fn extract_entries(
             Some(entry.packed_size),
         )?;
         if !entry.is_dir {
-            read(entry)?;
+            decode_entry_with_chain(volumes, entry, password, &mut chain)?;
         }
     }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
+    let mut chain = SolidChain::default();
     for entry in entries {
         if entry.link_target.is_some() {
             continue;
@@ -3527,7 +3760,7 @@ fn extract_entries(
             mtimes.dir(&path, entry.mtime_unix);
             continue;
         }
-        let bytes = read(entry)?;
+        let bytes = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
         let path = write_contained_file(&dest, &entry.name, &bytes)?;
         // Stamp before applying the stored mode (read-only modes
         // must not block it); chmod does not change mtime.
@@ -3550,7 +3783,7 @@ fn extract_entries(
 /// Extract a single-volume RAR5 or RAR4 archive under `dest`
 /// (zip-slip safe via [`safe_join`]). Fails before writing
 /// anything if any entry cannot be extracted
-/// (solid/encrypted/split/PPMd/VM-filter); link entries are
+/// (encrypted/split/PPMd/VM-filter); link entries are
 /// skipped, never created. Returns paths of files written.
 pub fn extract_rar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
     extract_rar_with_password(data, dest, None)
@@ -3581,9 +3814,7 @@ pub fn extract_rar_with_password_and_report(
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
     let entries = parse_entries(data, password)?;
-    extract_entries(&entries, dest, &|entry| {
-        read_rar_entry_with_password(data, entry, password)
-    })
+    extract_entries(&[data], &entries, dest, password)
 }
 
 /// Extract a complete RAR volume set (volume bytes in set order)
@@ -3619,9 +3850,7 @@ pub fn extract_rar_volumes_with_password_and_report(
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
     let entries = list_rar_volumes_with_password(volumes, password)?;
-    extract_entries(&entries, dest, &|entry| {
-        read_rar_entry_volumes_with_password(volumes, entry, password)
-    })
+    extract_entries(volumes, &entries, dest, password)
 }
 
 // ---------- volume naming & loading from disk ----------
@@ -3827,8 +4056,9 @@ impl RarVolumeSet {
 
     /// Read the entry at `index` (as in [`RarVolumeSet::entries`]),
     /// reassembling split data across volumes with CRC-32
-    /// verification. Solid/PPMd/VM-filter entries are
-    /// `Unsupported`; encrypted entries need
+    /// verification. PPMd/VM-filter entries are
+    /// `Unsupported`; solid entries decode in context and
+    /// encrypted entries need
     /// [`RarVolumeSet::read_entry_with_password`].
     pub fn read_entry(&self, index: usize) -> Result<Vec<u8>> {
         self.read_entry_with_password(index, None)
@@ -3841,12 +4071,11 @@ impl RarVolumeSet {
         index: usize,
         password: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        let entry = self
-            .entries
-            .get(index)
-            .ok_or(ArchiveError::Invalid("archive entry index"))?;
+        if self.entries.get(index).is_none() {
+            return Err(ArchiveError::Invalid("archive entry index"));
+        }
         let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
-        read_rar_entry_volumes_with_password(&volumes, entry, password)
+        read_entry_in_context(&volumes, &self.entries, index, password)
     }
 
     /// Extract the whole set under `dest` with the same zip-slip
@@ -3881,9 +4110,7 @@ impl RarVolumeSet {
         password: Option<&[u8]>,
     ) -> Result<ExtractionReport> {
         let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
-        extract_entries(&self.entries, dest, &|entry| {
-            read_rar_entry_volumes_with_password(&volumes, entry, password)
-        })
+        extract_entries(&volumes, &self.entries, dest, password)
     }
 }
 
@@ -4775,8 +5002,8 @@ mod tests {
 
     #[test]
     fn rar4_compressed_encrypted_split_list_only() {
-        // Compressed (method 0x33 = normal): lists, read/extract
-        // are honest Unsupported and nothing is written.
+        // Compressed (method 0x33 = normal) solid garbage: lists,
+        // read/extract fail on the stream and nothing is written.
         let mut spec = rar4_stored(b"packed.txt", b"not really compressed");
         spec.method = 0x33;
         spec.unp_size = Some(1000);
@@ -4787,10 +5014,7 @@ mod tests {
         assert_eq!(entries[0].size, 1000);
         assert!(entries[0].solid);
         assert!(!entries[0].is_stored());
-        assert!(matches!(
-            read_rar_entry(&data, &entries[0]),
-            Err(ArchiveError::Unsupported(_))
-        ));
+        assert!(read_rar_entry(&data, &entries[0]).is_err());
         let dest = std::env::temp_dir().join(format!("crabby-rar4-test-c-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
         assert!(extract_rar(&data, &dest).is_err());
@@ -6273,21 +6497,29 @@ mod tests {
             read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")),
             Err(ArchiveError::Invalid(_))
         ));
-        // Solid and RAR 7.0 algorithm-version-1 encrypted
-        // compressed entries stay Unsupported even with the
-        // password (and are not marked decryptable).
-        for extra_bits in [0x40u64, 1] {
-            let mut spec = compressed_spec("abc.txt", &cipher, &expected);
-            spec.extra = extra.clone();
-            spec.compression_extra = extra_bits;
-            let data = archive(&[file_block(&spec)]);
-            let entries = list_rar(&data).unwrap();
-            assert!(!entries[0].is_decryptable(), "bits {extra_bits:#x}");
-            assert!(matches!(
-                read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")),
-                Err(ArchiveError::Unsupported(_))
-            ));
-        }
+        // A solid-flagged first entry decrypts and unpacks
+        // against the empty dictionary; RAR 7.0 algorithm
+        // version 1 stays Unsupported even with the password.
+        let mut spec = compressed_spec("abc.txt", &cipher, &expected);
+        spec.extra = extra.clone();
+        spec.compression_extra = 0x40;
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].solid && entries[0].is_decryptable());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")).unwrap(),
+            expected
+        );
+        let mut spec = compressed_spec("abc.txt", &cipher, &expected);
+        spec.extra = extra.clone();
+        spec.compression_extra = 1;
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(!entries[0].is_decryptable());
+        assert!(matches!(
+            read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")),
+            Err(ArchiveError::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -6405,19 +6637,24 @@ mod tests {
         let entries = list_rar(&data).unwrap();
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
 
-        // Solid and RAR 7.0 (algorithm version 1) stay Unsupported
-        // even with a decodable stream, and say so in is_readable.
-        for extra in [0x40u64, 1] {
-            let mut spec = compressed_spec("abc.txt", &packed, &expected);
-            spec.compression_extra = extra;
-            let data = archive(&[file_block(&spec)]);
-            let entries = list_rar(&data).unwrap();
-            assert!(!entries[0].is_readable());
-            assert!(matches!(
-                read_rar_entry(&data, &entries[0]),
-                Err(ArchiveError::Unsupported(_))
-            ));
-        }
+        // A solid-flagged first entry decodes against the empty
+        // dictionary; RAR 7.0 (algorithm version 1) stays
+        // Unsupported even with a decodable stream.
+        let mut spec = compressed_spec("abc.txt", &packed, &expected);
+        spec.compression_extra = 0x40;
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].solid && entries[0].is_readable());
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
+        let mut spec = compressed_spec("abc.txt", &packed, &expected);
+        spec.compression_extra = 1;
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(!entries[0].is_readable());
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::Unsupported(_))
+        ));
 
         // Wrong data CRC over correctly decoded bytes.
         let mut spec = compressed_spec("abc.txt", &packed, &expected);
@@ -6875,9 +7112,20 @@ mod tests {
                 assert_eq!(bytes, expected, "mutated byte {at}");
             }
         }
-        // Solid and pre-29 unpack versions stay Unsupported even
-        // with the password (and are not marked decryptable).
-        for (flags, unp_ver) in [(LHD_SOLID, 29u8), (0, 26), (0, 20)] {
+        // A solid-flagged first entry decrypts against the empty
+        // dictionary; pre-29 unpack versions stay Unsupported
+        // even with the password (not marked decryptable).
+        let mut spec = rar4_compressed_spec(b"abc.txt", &cipher, &expected);
+        spec.flags |= LHD_PASSWORD | LHD_SOLID;
+        spec.salt = true;
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].solid && entries[0].is_decryptable());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(RAR4_PW)).unwrap(),
+            expected
+        );
+        for (flags, unp_ver) in [(0u16, 26u8), (0, 20)] {
             let mut spec = rar4_compressed_spec(b"abc.txt", &cipher, &expected);
             spec.flags |= LHD_PASSWORD | flags;
             spec.salt = true;
@@ -6995,9 +7243,15 @@ mod tests {
     fn rar4_compressed_honest_limits_and_corruption() {
         let (packed, expected) = rar4_abc_packed();
 
-        // Solid and older unpack versions list but refuse, even
-        // with a decodable stream.
-        for (flags, unp_ver) in [(0x00c0 | LHD_SOLID, 29u8), (0x00c0, 20), (0x00c0, 26)] {
+        // A solid-flagged first entry decodes against the empty
+        // dictionary; older unpack versions list but refuse.
+        let mut spec = rar4_compressed_spec(b"abc.txt", &packed, &expected);
+        spec.flags = 0x00c0 | LHD_SOLID;
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].solid && entries[0].is_readable());
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
+        for (flags, unp_ver) in [(0x00c0u16, 20u8), (0x00c0, 26)] {
             let mut spec = rar4_compressed_spec(b"abc.txt", &packed, &expected);
             spec.flags = flags;
             spec.unp_ver = unp_ver;
@@ -7100,7 +7354,7 @@ mod tests {
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"");
     }
 
-    // ---- honest-refusal depth (solid / PPMd / VM / unknown
+    // ---- honest-refusal depth (PPMd / VM / unknown
     // compression features) ----
     // All fixtures below are synthetic: hand-built headers over
     // the spec-crafted streams above, plus a hand-built minimal
@@ -7134,8 +7388,7 @@ mod tests {
         // A decodable stream under each header feature: refusal
         // must come from the header, before any decoding.
         let (packed, expected) = abc_packed();
-        let cases: [(u64, u64, &str); 6] = [
-            (3, 0x40, "rar5 solid compressed entry"),
+        let cases: [(u64, u64, &str); 5] = [
             (3, 1, "rar 7.0 compression algorithm version 1"),
             (3, 2, "rar unknown compression algorithm version"),
             (6, 0, "rar5 unknown compression method"),
@@ -7193,9 +7446,10 @@ mod tests {
             out.extend_from_slice(&end_header());
             out
         };
-        // First compressed entry is self-contained and reads;
-        // the second is solid by archive declaration alone (its
-        // per-file flag is clear) and refuses by name.
+        // First compressed entry is self-contained; the second
+        // is solid by archive declaration alone (its per-file
+        // flag is clear) and decodes in context (its stream
+        // carries fresh tables and only self-references).
         let data = solid_archive(&[
             file_block(&compressed_spec("one.txt", &packed, &expected)),
             file_block(&compressed_spec("two.txt", &packed, &expected)),
@@ -7203,8 +7457,9 @@ mod tests {
         let entries = list_rar(&data).unwrap();
         assert!(!entries[0].solid && entries[0].is_readable());
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
-        assert!(entries[1].solid && !entries[1].is_readable());
-        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar5 solid");
+        assert!(entries[1].solid && entries[1].is_readable());
+        assert_eq!(entries[1].unsupported_reason(), None);
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected);
         // A leading directory contributes no dictionary, so the
         // first data entry after it still reads.
         let dir = FileSpec {
@@ -7226,8 +7481,8 @@ mod tests {
         ]);
         let entries = list_rar(&data).unwrap();
         assert!(entries[0].is_readable());
-        assert!(entries[1].solid);
-        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar5 solid");
+        assert!(entries[1].solid && entries[1].is_readable());
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected);
 
         // RAR4 MHD_SOLID behaves the same.
         let packed4 = hex_bytes(RAR4_LZ_PACKED_1);
@@ -7242,8 +7497,8 @@ mod tests {
         out.extend_from_slice(&rar4_end());
         let entries = list_rar(&out).unwrap();
         assert!(entries[0].is_readable());
-        assert!(entries[1].solid && !entries[1].is_readable());
-        assert_unsupported(read_rar_entry(&out, &entries[1]), "rar4 solid");
+        assert!(entries[1].solid && entries[1].is_readable());
+        assert_eq!(read_rar_entry(&out, &entries[1]).unwrap(), RAR4_LZ_PLAIN_1);
     }
 
     #[test]
@@ -7309,15 +7564,15 @@ mod tests {
                 "unknown compression method byte",
             );
         }
-        // Solid RAR4 names the generation.
+        // A solid-flagged first RAR4 entry decodes against the
+        // empty dictionary and has no unsupported reason.
         let mut spec = rar4_compressed_spec(b"packed.txt", &packed, RAR4_LZ_PLAIN_1);
         spec.flags = LHD_SOLID;
         let data = rar4_archive(&[rar4_file(&spec)]);
         let entries = list_rar(&data).unwrap();
-        assert_unsupported(
-            read_rar_entry(&data, &entries[0]),
-            "rar4 solid compressed entry",
-        );
+        assert!(entries[0].solid && entries[0].is_readable());
+        assert_eq!(entries[0].unsupported_reason(), None);
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), RAR4_LZ_PLAIN_1);
     }
 
     /// Hand-built minimal RAR4 version-29 LZ block: incomplete
@@ -7432,10 +7687,10 @@ mod tests {
     }
 
     #[test]
-    fn solid_split_entries_refuse_by_feature_not_split() {
-        // A lone solid fragment names solid (it would refuse in
-        // the complete set too), and the merged split entry
-        // refuses the same way through the volume reader.
+    fn solid_split_entries_decode_in_complete_set() {
+        // A lone solid fragment names the split (the complete
+        // set decodes it), and the merged split entry reads and
+        // extracts through the volume reader.
         let (packed, expected) = abc_packed();
         let half = packed.len() / 2;
         let mut a = split_spec("abc.txt", &packed[..half], &expected, FLAG_SPLIT_AFTER);
@@ -7446,21 +7701,19 @@ mod tests {
         b.compression_extra = 0x40;
         let v1 = rar5_volume(0, &[file_block(&a)], true);
         let entries = list_rar(&v1).unwrap();
-        assert_unsupported(read_rar_entry(&v1, &entries[0]), "rar5 solid");
+        assert_unsupported(read_rar_entry(&v1, &entries[0]), "rar multi-volume entry");
         let v2 = rar5_volume(1, &[file_block(&b)], false);
         let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
-        assert!(entries[0].split && entries[0].solid && !entries[0].is_readable());
-        assert_unsupported(
-            read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
-            "rar5 solid",
+        assert!(entries[0].split && entries[0].solid && entries[0].is_readable());
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[0]).unwrap(),
+            expected
         );
-        let dest = std::env::temp_dir().join(format!(
-            "crabby-rar-refuse-solid-split-{}",
-            std::process::id()
-        ));
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar-solid-split-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
-        assert_unsupported(extract_rar_volumes(&[&v1, &v2], &dest), "rar5 solid");
-        assert!(!dest.exists());
+        extract_rar_volumes(&[&v1, &v2], &dest).unwrap();
+        assert_eq!(fs::read(dest.join("abc.txt")).unwrap(), expected);
         let _ = fs::remove_dir_all(&dest);
     }
 
@@ -7470,7 +7723,7 @@ mod tests {
     // carry placeholder ciphertext). No WinRAR/rar-produced
     // archive is claimed. Reconciled with main's RAR
     // encryption: decryptable encrypted entries (RAR5 AES-256 /
-    // RAR4 AES-128, stored or non-solid compressed, split or
+    // RAR4 AES-128, stored or compressed, solid or not, split or
     // not) have no unsupported reason and ask for their
     // password; only entries a password cannot help with refuse
     // by exact combination.
@@ -7721,8 +7974,9 @@ mod tests {
             let lone = list_rar(&v1).unwrap();
             assert_unsupported(read_rar_entry(&v1, &lone[0]), "rar multi-volume entry");
         }
-        // RAR4 still-unsupported encrypted split combinations:
-        // solid (stored/compressed), pre-AES, and saltless.
+        // RAR4 encrypted split solid entries are decryptable
+        // (stored and compressed alike); pre-AES and saltless
+        // combinations still refuse by exact combination.
         let rar4_case = |method: u8, extra_flags: u16, salt: bool, unp_ver: u8, needle: &str| {
             let frag = |part: &'static [u8], flags: u16| {
                 let mut spec = rar4_stored(b"secret.bin", part);
@@ -7749,20 +8003,26 @@ mod tests {
             let lone = list_rar(&v1).unwrap();
             assert_unsupported(read_rar_entry(&v1, &lone[0]), needle);
         };
-        rar4_case(
-            0x30,
-            LHD_SOLID,
-            true,
-            29,
-            "rar4 encrypted split-volume solid stored entry",
-        );
-        rar4_case(
-            0x33,
-            LHD_SOLID,
-            true,
-            29,
-            "rar4 encrypted split-volume solid compressed entry",
-        );
+        for method in [0x30u8, 0x33] {
+            let frag = |part: &'static [u8], flags: u16| {
+                let mut spec = rar4_stored(b"secret.bin", part);
+                spec.method = method;
+                spec.flags = flags | LHD_PASSWORD | LHD_SOLID;
+                spec.salt = true;
+                spec.unp_size = Some(full.len() as u64);
+                spec.crc_override = Some(crc32(full));
+                rar4_file(&spec)
+            };
+            let v1 = rar4_volume(&[frag(b"01234567", LHD_SPLIT_AFTER)], true);
+            let v2 = rar4_volume(&[frag(b"89abcdef", LHD_SPLIT_BEFORE)], false);
+            let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+            assert!(entries[0].solid && entries[0].is_decryptable());
+            assert_eq!(entries[0].unsupported_reason(), None);
+            assert_unsupported(
+                read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
+                "rar4 encrypted entry (password required)",
+            );
+        }
         rar4_case(
             0x30,
             0,
@@ -7966,5 +8226,501 @@ mod tests {
             read_rar_entry(&data, &entries[0]),
             "unknown compression method byte",
         );
+    }
+
+    // ---- solid-archive extraction ----
+    // Fixtures are spec-built synthetic streams (no rar/unrar/
+    // 7z tool exists on this VM, so no WinRAR-produced solid
+    // archive is claimed): the second entry's stream carries no
+    // Huffman tables and its matches reach back into the first
+    // entry's unpacked bytes, so it can only decode through the
+    // solid dictionary chain. Expected outputs are computed
+    // independently of the decoder (pattern arithmetic below).
+
+    /// RAR5 solid continuation for `abc_packed`'s 28-byte output:
+    /// no tables (carried from the previous file), one match of
+    /// length 9 at distance 28 (the whole previous file), then
+    /// repeat-last. Yields 18 bytes of the "abc" pattern.
+    fn rar5_solid_continuation() -> (Vec<u8>, Vec<u8>) {
+        let mut writer = BitWriter::default();
+        writer.code(&nc_lengths(), 262 + 7); // length slot 7 => len 9
+        writer.code(&dc_lengths(), 9); // distance slot 9: base 25
+        writer.bits(3, 3); // +3 => distance 28
+        writer.code(&nc_lengths(), 257); // repeat last match
+        let packed = compressed_block(writer, false, true);
+        let expected: Vec<u8> = b"abc".iter().copied().cycle().take(18).collect();
+        (packed, expected)
+    }
+
+    fn solid_spec<'a>(name: &'a str, packed: &'a [u8], expected: &[u8]) -> FileSpec<'a> {
+        let mut spec = compressed_spec(name, packed, expected);
+        spec.compression_extra = 0x40; // solid
+        spec
+    }
+
+    #[test]
+    fn rar5_solid_chain_tables_window_stored_and_reset() {
+        let (packed1, expected1) = abc_packed();
+        let (packed2, expected2) = rar5_solid_continuation();
+        // Stored solid entry feeds the window; the next solid
+        // entry (fresh tables) matches the stored bytes, then
+        // reaches all the way back to the first file.
+        let stored_bytes = b"XYZ!";
+        let mut writer = BitWriter::default();
+        writer.tables();
+        writer.code(&nc_lengths(), 262 + 2); // len 4
+        writer.code(&dc_lengths(), 3); // distance 4: the stored bytes
+        writer.code(&nc_lengths(), 262 + 4); // len 6
+        writer.code(&dc_lengths(), 11); // distance base 49
+        writer.code(&ldc_lengths(), 5); // low distance +5 => 54
+        let packed4 = compressed_block(writer, true, true);
+        let expected4 = b"XYZ!abcabc".to_vec();
+        let mut stored_spec = stored("seed.bin", stored_bytes);
+        stored_spec.compression_extra = 0x40;
+        let data = archive(&[
+            file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+            file_block(&solid_spec("two.txt", &packed2, &expected2)),
+            file_block(&stored_spec),
+            file_block(&solid_spec("four.txt", &packed4, &expected4)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(!entries[0].solid);
+        assert!(entries[1..].iter().all(|e| e.solid && e.is_readable()));
+        assert!(entries.iter().all(|e| e.unsupported_reason().is_none()));
+        // Reading a solid entry alone rebuilds its context.
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected2);
+        assert_eq!(read_rar_entry(&data, &entries[3]).unwrap(), expected4);
+        assert_eq!(
+            read_rar_entry_index_with_password(&data, 3, None).unwrap(),
+            expected4
+        );
+        let dest = std::env::temp_dir().join(format!("crabby-rar5-solid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let written = extract_rar(&data, &dest).unwrap();
+        assert_eq!(written.len(), 4);
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        assert_eq!(fs::read(dest.join("four.txt")).unwrap(), expected4);
+        let _ = fs::remove_dir_all(&dest);
+
+        // Archive-level solid declaration: per-file flags clear,
+        // the table-less continuation still decodes in context.
+        let mut solid_archive = RAR5_SIGNATURE.to_vec();
+        solid_archive.extend_from_slice(&block(HEADER_MAIN, 0, &[0x04], &[], &[]));
+        solid_archive.extend_from_slice(&file_block(&compressed_spec(
+            "one.txt", &packed1, &expected1,
+        )));
+        solid_archive.extend_from_slice(&file_block(&compressed_spec(
+            "two.txt", &packed2, &expected2,
+        )));
+        solid_archive.extend_from_slice(&end_header());
+        let entries = list_rar(&solid_archive).unwrap();
+        assert!(entries[1].solid && entries[1].is_readable());
+        assert_eq!(
+            read_rar_entry(&solid_archive, &entries[1]).unwrap(),
+            expected2
+        );
+
+        // A non-solid entry resets the chain: the solid entry
+        // after it matches the reset entry's bytes, not older
+        // dictionary content (distance 6 from "reset!").
+        let mut writer = BitWriter::default();
+        writer.tables();
+        writer.code(&nc_lengths(), 262 + 4); // len 6
+        writer.code(&dc_lengths(), 4); // distance base 5, 1 extra bit
+        writer.bits(1, 1); // distance 6
+        let packed_reset = compressed_block(writer, true, true);
+        let data = archive(&[
+            file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+            file_block(&solid_spec("two.txt", &packed2, &expected2)),
+            file_block(&stored("reset.txt", b"reset!")),
+            file_block(&solid_spec("after.txt", &packed_reset, b"reset!")),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[3]).unwrap(), b"reset!");
+    }
+
+    #[test]
+    fn rar5_solid_filter_and_failure_modes() {
+        let (packed1, expected1) = abc_packed();
+        // Solid entry with a delta filter over its first 12
+        // bytes, then a match back into the first file. Filter
+        // ranges address this entry; the match reads the window.
+        let desired = b"hello world!";
+        let mut raw_delta = Vec::new();
+        for channel in 0..2 {
+            let mut prev = 0u8;
+            let mut at = channel;
+            while at < desired.len() {
+                raw_delta.push(prev.wrapping_sub(desired[at]));
+                prev = desired[at];
+                at += 2;
+            }
+        }
+        let mut writer = BitWriter::default();
+        writer.tables();
+        writer.filter(0, 12, 0, Some(2));
+        for &byte in &raw_delta {
+            writer.literal(byte);
+        }
+        writer.code(&nc_lengths(), 262 + 4); // len 6
+        writer.code(&dc_lengths(), 10); // distance base 33
+        writer.code(&ldc_lengths(), 7); // +7 => distance 40
+        let packed2 = compressed_block(writer, true, true);
+        let mut expected2 = desired.to_vec();
+        expected2.extend_from_slice(b"abcabc");
+        let data = archive(&[
+            file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+            file_block(&solid_spec("two.bin", &packed2, &expected2)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected2);
+
+        // A match reaching before the window is Invalid, never a
+        // panic or mis-decode.
+        let mut writer = BitWriter::default();
+        writer.code(&nc_lengths(), 262 + 2); // len 4
+        writer.code(&dc_lengths(), 12); // distance base 65
+        writer.bits(2, 1); // high extra: +32
+        writer.code(&ldc_lengths(), 3); // +3 => distance 100 > 28
+        let packed_far = compressed_block(writer, false, true);
+        let data = archive(&[
+            file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+            file_block(&solid_spec("far.txt", &packed_far, b"abcd")),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[1]),
+            Err(ArchiveError::Invalid(_))
+        ));
+
+        // An earlier entry that fails CRC verification fails the
+        // solid target too, and extract writes nothing.
+        let (packed2, expected2) = rar5_solid_continuation();
+        let mut first = compressed_spec("one.txt", &packed1, &expected1);
+        first.crc_override = Some(crc32(b"other"));
+        let data = archive(&[
+            file_block(&first),
+            file_block(&solid_spec("two.txt", &packed2, &expected2)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[1]),
+            Err(ArchiveError::CrcMismatch { .. })
+        ));
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar5-solid-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(extract_rar(&data, &dest).is_err());
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dest);
+
+        // A solid entry read against an archive that does not
+        // contain it refuses for missing dictionary context.
+        let good = archive(&[
+            file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+            file_block(&solid_spec("two.txt", &packed2, &expected2)),
+        ]);
+        let entries = list_rar(&good).unwrap();
+        let other = archive(&[file_block(&stored("x.txt", b"x"))]);
+        assert_unsupported(
+            read_rar_entry(&other, &entries[1]),
+            "dictionary context unavailable",
+        );
+    }
+
+    /// RAR4 solid pair: first entry ends with the table-carry
+    /// end marker (256, file-end 0, new-tables 0); the solid
+    /// second entry has no table header at all and matches back
+    /// into the first file, then repeats that distance.
+    fn rar4_solid_pair() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let main = rar4_main_lengths();
+        let table = rar4_table_lengths();
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &[0; RAR4_TABLE_SIZE], false);
+        for byte in b"abc" {
+            rar4_lit(&mut w, &main, *byte);
+        }
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 9, 3, &mut low); // 12 bytes
+        w.code(&main, 256);
+        w.bits(0, 1); // file ends
+        w.bits(0, 1); // tables carry to the next solid file
+        w.align();
+        let expected1: Vec<u8> = b"abc".iter().copied().cycle().take(12).collect();
+        let packed1 = w.bytes;
+
+        let mut w = BitWriter::default();
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 12, 12, &mut low); // whole first file
+        rar4_rep_match(&mut w, 0, 6); // distance 12 again
+        rar4_end_block(&mut w, &main, true); // next file: new tables
+        w.align();
+        let expected2: Vec<u8> = b"abc".iter().copied().cycle().take(18).collect();
+        (packed1, expected1, w.bytes, expected2)
+    }
+
+    #[test]
+    fn rar4_solid_chain_table_carry_keep_tables_and_stored_seed() {
+        let (packed1, expected1, packed2, expected2) = rar4_solid_pair();
+        // Third solid entry carries delta tables (keep flag, all
+        // deltas zero) after the second declared new tables.
+        let main = rar4_main_lengths();
+        let table = rar4_table_lengths();
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &table, true);
+        for byte in b"XYZ" {
+            rar4_lit(&mut w, &main, *byte);
+        }
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 6, 3, &mut low);
+        rar4_end_block(&mut w, &main, true);
+        w.align();
+        let packed3 = w.bytes;
+        let expected3 = b"XYZXYZXYZ".to_vec();
+        let solid4 = |name: &'static [u8], packed: &'static [u8], expected: &[u8]| {
+            let mut spec = rar4_compressed_spec(name, packed, expected);
+            spec.flags |= LHD_SOLID;
+            spec
+        };
+        // Leak the packed buffers so specs can borrow them.
+        let packed1: &'static [u8] = Box::leak(packed1.into_boxed_slice());
+        let packed2: &'static [u8] = Box::leak(packed2.into_boxed_slice());
+        let packed3: &'static [u8] = Box::leak(packed3.into_boxed_slice());
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"one.txt", packed1, &expected1)),
+            rar4_file(&solid4(b"two.txt", packed2, &expected2)),
+            rar4_file(&solid4(b"three.txt", packed3, &expected3)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(!entries[0].solid);
+        assert!(entries[1..].iter().all(|e| e.solid && e.is_readable()));
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected2);
+        assert_eq!(read_rar_entry(&data, &entries[2]).unwrap(), expected3);
+        let dest = std::env::temp_dir().join(format!("crabby-rar4-solid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar(&data, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        assert_eq!(fs::read(dest.join("three.txt")).unwrap(), expected3);
+        let _ = fs::remove_dir_all(&dest);
+
+        // Archive-level MHD_SOLID: per-file flags clear, the
+        // table-less continuation still decodes in context.
+        let mut out = RAR4_SIGNATURE.to_vec();
+        out.extend_from_slice(&rar4_main(MHD_SOLID));
+        out.extend_from_slice(&rar4_file(&rar4_compressed_spec(
+            b"one.txt", packed1, &expected1,
+        )));
+        out.extend_from_slice(&rar4_file(&rar4_compressed_spec(
+            b"two.txt", packed2, &expected2,
+        )));
+        out.extend_from_slice(&rar4_end());
+        let entries = list_rar(&out).unwrap();
+        assert!(entries[1].solid && entries[1].is_readable());
+        assert_eq!(read_rar_entry(&out, &entries[1]).unwrap(), expected2);
+
+        // A stored seed feeds the dictionary a solid match
+        // reaches into.
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &[0; RAR4_TABLE_SIZE], false);
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 8, 8, &mut low);
+        rar4_end_block(&mut w, &main, true);
+        w.align();
+        let packed_seed: &'static [u8] = Box::leak(w.bytes.into_boxed_slice());
+        let data = rar4_archive(&[
+            rar4_file(&rar4_stored(b"seed.txt", b"seedseed")),
+            rar4_file(&solid4(b"two.txt", packed_seed, b"seedseed")),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), b"seedseed");
+    }
+
+    #[test]
+    fn rar4_solid_ppmd_and_vm_still_refuse_no_partial_output() {
+        // First entry ends declaring new tables for the next
+        // file, so the solid second entry starts a fresh block
+        // (PPMd flag / VM command are then visible as such).
+        let (packed1, expected1) = rar4_abc_packed();
+        let packed1: &'static [u8] = Box::leak(packed1.into_boxed_slice());
+        // Solid PPMd entry after a good first entry.
+        let mut spec = rar4_compressed_spec(b"two.txt", &[0x80], b"ab");
+        spec.flags |= LHD_SOLID;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"one.txt", packed1, &expected1)),
+            rar4_file(&spec),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[1].solid);
+        assert_unsupported(
+            read_rar_entry(&data, &entries[1]),
+            "rar4 PPMd compressed block",
+        );
+        assert_extract_writes_nothing(&data, "rar4-solid-ppmd", "rar4 PPMd");
+        // Solid VM-filter entry (minimal LZ tables, then the VM
+        // command symbol).
+        let mut writer = rar4_minimal_lz_block();
+        writer.bits(0b10, 2); // VM filter command
+        writer.align();
+        let packed_vm: &'static [u8] = Box::leak(writer.bytes.into_boxed_slice());
+        let mut spec = rar4_compressed_spec(b"two.txt", packed_vm, b"ab");
+        spec.flags |= LHD_SOLID;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"one.txt", packed1, &expected1)),
+            rar4_file(&spec),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar4 VM filter");
+        assert_extract_writes_nothing(&data, "rar4-solid-vm", "rar4 VM filter");
+    }
+
+    #[test]
+    fn encrypted_solid_entries_decrypt_then_unpack_in_chain() {
+        // RAR5: encrypted compressed first entry, solid encrypted
+        // compressed continuation (own record, table-less stream
+        // matching into the first file's plaintext).
+        let (packed1, expected1) = abc_packed();
+        let (_, cipher1, extra) = rar5_encrypted_compressed(&packed1, &expected1, true, false);
+        let (packed2, expected2) = rar5_solid_continuation();
+        let keys = derive_rar5_keys(b"packed-pw", &[0x42u8; 16], 10).unwrap();
+        let cipher2 = aes_cbc_encrypt(&keys.key, &[0x24u8; 16], &packed2);
+        let mut first = compressed_spec("one.txt", &cipher1, &expected1);
+        first.extra = extra.clone();
+        let mut second = solid_spec("two.txt", &cipher2, &expected2);
+        second.extra = extra;
+        let data = archive(&[file_block(&first), file_block(&second)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[1].solid && entries[1].encrypted && entries[1].is_decryptable());
+        assert_eq!(entries[1].unsupported_reason(), None);
+        let err = read_rar_entry(&data, &entries[1]).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        assert!(read_rar_entry_with_password(&data, &entries[1], Some(b"wrong")).is_err());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[1], Some(b"packed-pw")).unwrap(),
+            expected2
+        );
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar5-solid-enc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar_with_password(&data, &dest, Some(b"packed-pw")).unwrap();
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        let _ = fs::remove_dir_all(&dest);
+
+        // RAR4: encrypted compressed first entry, solid encrypted
+        // table-less continuation.
+        let (packed1, expected1, packed2, expected2) = rar4_solid_pair();
+        let (_, cipher1) = rar4_encrypted_compressed(&packed1, &expected1);
+        let (key, iv) = rar4_derive_key_iv(RAR4_PW, &[0xabu8; 8]).unwrap();
+        let cipher2 = aes_cbc_encrypt(&key, &iv, &packed2);
+        let cipher1: &'static [u8] = Box::leak(cipher1.into_boxed_slice());
+        let cipher2: &'static [u8] = Box::leak(cipher2.into_boxed_slice());
+        let mut first = rar4_compressed_spec(b"one.txt", cipher1, &expected1);
+        first.flags |= LHD_PASSWORD;
+        first.salt = true;
+        let mut second = rar4_compressed_spec(b"two.txt", cipher2, &expected2);
+        second.flags |= LHD_PASSWORD | LHD_SOLID;
+        second.salt = true;
+        let data = rar4_archive(&[rar4_file(&first), rar4_file(&second)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[1].solid && entries[1].encrypted && entries[1].is_decryptable());
+        assert!(read_rar_entry_with_password(&data, &entries[1], None).is_err());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[1], Some(RAR4_PW)).unwrap(),
+            expected2
+        );
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar4-solid-enc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar_with_password(&data, &dest, Some(RAR4_PW)).unwrap();
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        let _ = fs::remove_dir_all(&dest);
+
+        // RAR4 encrypted stored solid entry after a plain seed.
+        let plain = b"secretseed";
+        let cipher = aes_cbc_encrypt(&key, &iv, plain);
+        let cipher: &'static [u8] = Box::leak(cipher.into_boxed_slice());
+        let mut spec = rar4_stored(b"two.txt", cipher);
+        spec.flags |= LHD_PASSWORD | LHD_SOLID;
+        spec.salt = true;
+        spec.unp_size = Some(plain.len() as u64);
+        spec.crc_override = Some(crc32(plain));
+        let data = rar4_archive(&[
+            rar4_file(&rar4_stored(b"seed.txt", b"seedseed")),
+            rar4_file(&spec),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[1].solid && entries[1].is_decryptable());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[1], Some(RAR4_PW)).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn split_solid_entries_decode_with_prior_context() {
+        // RAR5: solid continuation split across two volumes,
+        // its dictionary seed wholly in volume 1.
+        let (packed1, expected1) = abc_packed();
+        let (packed2, expected2) = rar5_solid_continuation();
+        let half = packed2.len() / 2;
+        let mut a = split_spec("two.txt", &packed2[..half], &expected2, FLAG_SPLIT_AFTER);
+        a.method = 3;
+        a.compression_extra = 0x40;
+        let mut b = split_spec("two.txt", &packed2[half..], &expected2, FLAG_SPLIT_BEFORE);
+        b.method = 3;
+        b.compression_extra = 0x40;
+        let v1 = rar5_volume(
+            0,
+            &[
+                file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+                file_block(&a),
+            ],
+            true,
+        );
+        let v2 = rar5_volume(1, &[file_block(&b)], false);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].split && entries[1].solid && entries[1].is_readable());
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[1]).unwrap(),
+            expected2
+        );
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar5-solid-split-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar_volumes(&[&v1, &v2], &dest).unwrap();
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        let _ = fs::remove_dir_all(&dest);
+
+        // RAR4: same shape in legacy volumes.
+        let (packed1, expected1, packed2, expected2) = rar4_solid_pair();
+        let packed1: &'static [u8] = Box::leak(packed1.into_boxed_slice());
+        let packed2: &'static [u8] = Box::leak(packed2.into_boxed_slice());
+        let half = packed2.len() / 2;
+        let frag = |data: &'static [u8], flags: u16| {
+            let mut spec = rar4_compressed_spec(b"two.txt", data, &expected2);
+            spec.flags |= LHD_SOLID | flags;
+            rar4_file(&spec)
+        };
+        let v1 = rar4_volume(
+            &[
+                rar4_file(&rar4_compressed_spec(b"one.txt", packed1, &expected1)),
+                frag(&packed2[..half], LHD_SPLIT_AFTER),
+            ],
+            true,
+        );
+        let v2 = rar4_volume(&[frag(&packed2[half..], LHD_SPLIT_BEFORE)], false);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].split && entries[1].solid && entries[1].is_readable());
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[1]).unwrap(),
+            expected2
+        );
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar4-solid-split-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar_volumes(&[&v1, &v2], &dest).unwrap();
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        let _ = fs::remove_dir_all(&dest);
     }
 }
