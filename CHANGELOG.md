@@ -7,6 +7,72 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
+- **Archive**: split-volume RAR compressed/encrypted depth.
+  Compressed entries spanning volumes are proven at every
+  packed-stream cut point in both generations (RAR5 and RAR4
+  version-29: fragments reassemble, then decode, including
+  empty/1-byte outer fragments and three-volume extract).
+  Encrypted split entries now refuse by exact combination —
+  RAR5/RAR4, split/unsplit, stored/compressed — via
+  `RarEntry::unsupported_reason`, so listing detail, read,
+  integrity and extract agree, and a lone encrypted fragment
+  names encryption rather than a missing volume.
+  Header-encrypted volumes name their generation and, when a
+  volume set was supplied or sequenced from disk, the
+  split-volume set. Fragment continuity also compares the
+  encryption parameters each fragment header repeats (RAR5
+  encryption extra record, RAR4 salt), the RAR4 method byte,
+  reserved compression flags and the unknown-size flag;
+  mismatched continuations refuse to merge, and a RAR5
+  encryption record too short for its salt/IV (or flagged
+  password-check value) is corrupt rather than listed as
+  merely encrypted. Fixtures are synthetic spec-shaped
+  headers with placeholder ciphertext; no WinRAR-produced
+  archive is claimed. Honest limits: RAR encryption
+  extraction remains unimplemented (encrypted split entries
+  list merged and refuse, never returning ciphertext as
+  plaintext); no RAR writing. No UI layout/rendering change,
+  no new dependencies.
+
+### Added / Fixed (Archive RAR honest refusals, 2026-12-17)
+- **Archive**: RAR solid/PPMd/VM-filter honest-refusal depth.
+  Unsupported compression features refuse by name, consistently
+  in list, read, integrity-test and extract paths, with no
+  partial output written. Header-detectable classes refuse up
+  front via the new `RarEntry::unsupported_reason` (surfaced in
+  the Archive app listing detail): solid compressed entries
+  (per-file flag, plus archive-level solid flags marking later
+  entries), RAR5 methods 6/7, RAR 7.0 and unknown algorithm
+  versions, reserved compression-information flags, RAR4
+  unpack versions 15/20/26 compressed, unknown unpack
+  versions, and unknown RAR4 method bytes (which now list with
+  the byte preserved instead of failing the whole archive).
+  RAR4 PPMd blocks (including later-block and empty-entry
+  cases) and VM-filter commands, and RAR5 unknown output
+  filter types and reserved block header sizes, refuse by name
+  when reached in the stream. Fixtures are synthetic
+  hand-built headers/streams; no WinRAR-produced archive is
+  claimed. Honest limits: PPMd/VM decoding, solid-archive
+  extraction and encrypted RAR remain unimplemented; no RAR
+  writing. No UI layout/rendering change, no new dependencies.
+
+### Added / Fixed (Archive RAR4 compressed stage 1, 2026-12-17)
+- **Archive**: RAR4 unpack-version-29 (RAR 2.9 / 3.x-4.x)
+  non-solid LZSS/Huffman compressed entries now decode in core
+  and extract through the Archive app and Explorer browsing,
+  including split-volume reassembly, with CRC-32 verification:
+  byte-aligned blocks, keep-old-table delta-coded Huffman
+  tables (299 literal/length, 60 distance, 17 low-distance,
+  28 repeat-length), short/repeat-last/repeat-distance matches
+  and the low-offset repeat marker. Fixtures were produced by
+  an independent Python encoder and cross-checked byte-exact
+  through libarchive 3.7.2; no WinRAR-produced archive is
+  pinned yet. Honest limits: PPMd blocks, VM filters, solid
+  archives, unpack versions 15/20/26 and encrypted RAR entries
+  remain named Unsupported; no RAR writing. No UI surface
+  changed, no new dependencies.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
