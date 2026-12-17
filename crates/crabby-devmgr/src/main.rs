@@ -169,8 +169,13 @@ fn local_permission() -> Permission {
 }
 
 impl App {
-    fn new(theme: Theme, query: String, category: Option<Category>) -> Self { Self::with_locale(theme, query, category, Locale::En, false) }
-    fn with_locale(theme: Theme, query: String, category: Option<Category>, locale: Locale, problems_only: bool) -> Self {
+    fn with_locale(
+        theme: Theme,
+        query: String,
+        category: Option<Category>,
+        locale: Locale,
+        problems_only: bool,
+    ) -> Self {
         let mut app = Self {
             theme,
             mgr: DeviceManager::system(),
@@ -189,34 +194,98 @@ impl App {
         app
     }
     fn visible(&self) -> Vec<&Device> {
-        self.mgr.list_devices(&DeviceFilter {
-            category: self.category,
-            status: None,
-            query: self.query.clone(),
-        }).into_iter().filter(|d| !self.problems_only || is_problem(d)).collect()
+        self.mgr
+            .list_devices(&DeviceFilter {
+                category: self.category,
+                status: None,
+                query: self.query.clone(),
+            })
+            .into_iter()
+            .filter(|d| !self.problems_only || is_problem(d))
+            .collect()
     }
     fn toggle_problems(&mut self) {
         self.problems_only = !self.problems_only;
         self.scroll = 0;
         self.status = if self.problems_only {
-            format!("{}: {} devices need attention. Ctrl+P shows all.", self.locale.tr("problems_only"), self.visible().len())
-        } else { "Showing all devices.".into() };
-        if self.selected_device().map_or(true, |d| self.problems_only && !is_problem(d)) {
+            format!(
+                "{}: {} devices need attention. Ctrl+P shows all.",
+                self.locale.tr("problems_only"),
+                self.visible().len()
+            )
+        } else {
+            "Showing all devices.".into()
+        };
+        if self
+            .selected_device()
+            .map_or(true, |d| self.problems_only && !is_problem(d))
+        {
             self.selected = self.visible().first().map(|d| d.id.clone());
         }
         self.save_prefs();
     }
     fn export_inventory(&mut self) {
-        let path = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("devmgr-inventory.csv"))
-            .unwrap_or_else(|| "devmgr-inventory.csv".into());
-        self.status = match std::fs::write(&path, export_csv(self.mgr.devices())) {
-            Ok(()) => format!("Exported {} devices to {}", self.mgr.devices().len(), path.display()),
+        // Never clobber: create_new with a numeric suffix, 0600 on Unix
+        // (inventory carries device ids/locations), no symlink following.
+        let dir = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| ".".into());
+        let body = export_csv(self.mgr.devices());
+        let mut result = Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "export name exhausted",
+        ));
+        for n in 0..100u32 {
+            let name = if n == 0 {
+                "devmgr-inventory.csv".to_string()
+            } else {
+                format!("devmgr-inventory-{n}.csv")
+            };
+            let path = dir.join(name);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    result = f
+                        .write_all(body.as_bytes())
+                        .and_then(|()| f.sync_all())
+                        .map(|()| path);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => result = Err(e),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        self.status = match result {
+            Ok(path) => format!(
+                "Exported {} devices to {}",
+                self.mgr.devices().len(),
+                path.display()
+            ),
             Err(e) => format!("Export failed: {e}"),
         };
     }
     fn save_prefs(&self) {
-        let prefs = Prefs { theme: match self.theme.kind { ThemeKind::Light => "light", ThemeKind::Dark => "dark", ThemeKind::Glass => "glass" }.into(),
-            locale: self.locale, category: self.category, problems_only: self.problems_only };
+        let prefs = Prefs {
+            theme: match self.theme.kind {
+                ThemeKind::Light => "light",
+                ThemeKind::Dark => "dark",
+                ThemeKind::Glass => "glass",
+            }
+            .into(),
+            locale: self.locale,
+            category: self.category,
+            problems_only: self.problems_only,
+        };
         let _ = prefs.save();
     }
     fn selected_device(&self) -> Option<&Device> {
@@ -758,7 +827,15 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             t.text,
         );
     }
-    button(app, text, &mut p, l.refresh_btn, app.locale.tr("refresh"), None, true);
+    button(
+        app,
+        text,
+        &mut p,
+        l.refresh_btn,
+        app.locale.tr("refresh"),
+        None,
+        true,
+    );
     button(
         app,
         text,
@@ -823,7 +900,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let counts = app.mgr.category_counts();
     let total: usize = counts.iter().map(|(_, n)| n).sum();
-    let mut rows: Vec<(Option<Category>, &str, usize)> = vec![(None, app.locale.tr("all_devices"), total)];
+    let mut rows: Vec<(Option<Category>, &str, usize)> =
+        vec![(None, app.locale.tr("all_devices"), total)];
     for (cat, n) in &counts {
         rows.push((Some(*cat), app.locale.category(*cat), *n));
     }
@@ -1336,11 +1414,21 @@ fn print_once(args: &Args) {
         status: None,
         query: args.search.clone(),
     };
-    let vis: Vec<&Device> = mgr.list_devices(&filter).into_iter()
-        .filter(|d| !args.problems_only || is_problem(d)).collect();
+    let vis: Vec<&Device> = mgr
+        .list_devices(&filter)
+        .into_iter()
+        .filter(|d| !args.problems_only || is_problem(d))
+        .collect();
     if let Some(kind) = &args.export {
         let owned: Vec<Device> = vis.iter().map(|d| (*d).clone()).collect();
-        print!("{}", if kind == "csv" { export_csv(&owned) } else { export_text(&owned) });
+        print!(
+            "{}",
+            if kind == "csv" {
+                export_csv(&owned)
+            } else {
+                export_text(&owned)
+            }
+        );
         return;
     }
     if args.json {
@@ -1393,19 +1481,31 @@ fn main() {
         print_once(&args);
         return;
     }
-    let prefs = Prefs::load();
+    // Screenshot renders are hermetic: explicit args only, never the
+    // operator's saved prefs (theme/locale/category/problems filter).
+    let rendering = args.render.is_some() || std::env::var_os("CRABBY_DEVMGR_RENDER").is_some();
+    let prefs = if rendering {
+        Prefs::default()
+    } else {
+        Prefs::load()
+    };
     let choice = args
         .theme
-        .or_else(|| parse_theme(&prefs.theme))
         .or_else(|| {
             std::env::var("CRABBY_DEVMGR_THEME")
                 .ok()
                 .and_then(|v| parse_theme(&v))
         })
+        .or_else(|| parse_theme(&prefs.theme))
         .unwrap_or(ThemeChoice::Glass);
     let locale = args.locale.unwrap_or(prefs.locale);
-    let app = App::with_locale(theme_from(choice), args.search.clone(),
-        args.category.or(prefs.category), locale, args.problems_only || prefs.problems_only);
+    let app = App::with_locale(
+        theme_from(choice),
+        args.search.clone(),
+        args.category.or(prefs.category),
+        locale,
+        args.problems_only || prefs.problems_only,
+    );
     let text = Text::load();
 
     if let Some(path) = args

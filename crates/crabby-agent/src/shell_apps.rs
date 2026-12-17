@@ -2818,25 +2818,53 @@ impl SemanticApp for DevmgrApp {
             "health" => {
                 let h = crabby_devmgr::health_summary(self.manager.devices());
                 read(Json::obj(vec![
-                    ("total", Json::Num(h.total as f64)), ("ok", Json::Num(h.ok as f64)),
-                    ("info", Json::Num(h.info as f64)), ("warning", Json::Num(h.warning as f64)),
+                    ("total", Json::Num(h.total as f64)),
+                    ("ok", Json::Num(h.ok as f64)),
+                    ("info", Json::Num(h.info as f64)),
+                    ("warning", Json::Num(h.warning as f64)),
                     ("problem", Json::Num(h.problem as f64)),
-                    ("attention", Json::Arr(h.attention_ids.iter().map(|id| Json::s(id)).collect())),
+                    (
+                        "attention",
+                        Json::Arr(h.attention_ids.iter().map(|id| Json::s(id)).collect()),
+                    ),
                 ]))
             }
-            "categories" => read(Json::obj(vec![("categories", Json::Arr(
-                self.manager.category_counts().iter().map(|(c, n)| Json::obj(vec![
-                    ("category", Json::s(c.short_label())), ("count", Json::Num(*n as f64))])).collect()))])),
+            "categories" => read(Json::obj(vec![(
+                "categories",
+                Json::Arr(
+                    self.manager
+                        .category_counts()
+                        .iter()
+                        .map(|(c, n)| {
+                            Json::obj(vec![
+                                ("category", Json::s(c.short_label())),
+                                ("count", Json::Num(*n as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            )])),
             "diagnose" => {
                 let id = arg_str(args, "id")?;
-                let d = self.manager.get_device(id).ok_or_else(|| BusError::NotFound {
-                    reason: format!("no device with id {id:?}") })?;
+                let d = self
+                    .manager
+                    .get_device(id)
+                    .ok_or_else(|| BusError::NotFound {
+                        reason: format!("no device with id {id:?}"),
+                    })?;
                 let diag = crabby_devmgr::diagnose(d);
                 read(Json::obj(vec![
                     ("severity", Json::s(diag.severity.label())),
-                    ("headline", Json::s(&diag.headline)), ("detail", Json::s(&diag.detail)),
-                    ("evidence", Json::Arr(diag.evidence.iter().map(|e| Json::s(e)).collect())),
-                    ("next_steps", Json::Arr(diag.next_steps.iter().map(|e| Json::s(e)).collect())),
+                    ("headline", Json::s(&diag.headline)),
+                    ("detail", Json::s(&diag.detail)),
+                    (
+                        "evidence",
+                        Json::Arr(diag.evidence.iter().map(|e| Json::s(e)).collect()),
+                    ),
+                    (
+                        "next_steps",
+                        Json::Arr(diag.next_steps.iter().map(|e| Json::s(e)).collect()),
+                    ),
                 ]))
             }
             "export" => {
@@ -2844,15 +2872,36 @@ impl SemanticApp for DevmgrApp {
                 let body = match fmt {
                     "csv" => crabby_devmgr::export_csv(self.manager.devices()),
                     "text" => crabby_devmgr::export_text(self.manager.devices()),
-                    other => return Err(err(format!("unknown export format {other:?} (csv|text)"))),
+                    other => {
+                        return Err(err(format!("unknown export format {other:?} (csv|text)")))
+                    }
                 };
-                read(Json::obj(vec![("format", Json::s(fmt)), ("body", Json::s(&body))]))
+                read(Json::obj(vec![
+                    ("format", Json::s(fmt)),
+                    ("body", Json::s(&body)),
+                ]))
             }
-            "accessibility_tree" => read(Json::obj(vec![("nodes", Json::Arr(
-                crabby_devmgr::accessibility_tree(self.manager.devices(), None, None, crabby_devmgr::Locale::En)
-                    .iter().map(|n| Json::obj(vec![
-                        ("role", Json::s(n.role)), ("label", Json::s(&n.label)),
-                        ("selected", Json::Bool(n.selected)), ("level", Json::Num(n.level as f64))])).collect()))])),
+            "accessibility_tree" => read(Json::obj(vec![(
+                "nodes",
+                Json::Arr(
+                    crabby_devmgr::accessibility_tree(
+                        self.manager.devices(),
+                        None,
+                        None,
+                        crabby_devmgr::Locale::En,
+                    )
+                    .iter()
+                    .map(|n| {
+                        Json::obj(vec![
+                            ("role", Json::s(n.role)),
+                            ("label", Json::s(&n.label)),
+                            ("selected", Json::Bool(n.selected)),
+                            ("level", Json::Num(n.level as f64)),
+                        ])
+                    })
+                    .collect(),
+                ),
+            )])),
             other => Err(unknown("devmgr", other)),
         }
     }

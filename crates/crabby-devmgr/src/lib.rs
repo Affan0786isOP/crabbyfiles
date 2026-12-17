@@ -27,7 +27,10 @@ use std::collections::BTreeMap;
 
 pub mod bundle;
 pub mod diagnosis;
-pub use bundle::{accessibility_tree, announcement, export_csv, export_text, is_problem, problem_devices, A11yNode, Locale, Prefs};
+pub use bundle::{
+    accessibility_tree, announcement, export_csv, export_text, is_problem, problem_devices,
+    A11yNode, Locale, Prefs,
+};
 mod winmac;
 pub use diagnosis::{
     diagnose, health_summary, Diagnosis, DriverUpdateState, HealthSummary, Severity,
@@ -574,21 +577,32 @@ pub fn platform_note() -> &'static str {
 fn enumerate_bluetooth(sys: &Path, out: &mut Vec<Device>) {
     let base = sys.join("class/bluetooth");
     for name in list_sorted(&base) {
-        if !name.starts_with("hci") || name.contains(':') { continue; }
+        if !name.starts_with("hci") || name.contains(':') {
+            continue;
+        }
         let dir = base.join(&name);
         let address = read_trim(&dir.join("address"));
+        let driver = driver_of(&dir);
         out.push(Device {
             id: format!("bluetooth:{name}"),
             name: format!("Bluetooth adapter {name}"),
             category: Category::Network,
-            status: Status::Working,
+            // Presence in sysfs is not proof the adapter works; only a
+            // bound driver earns Working (adapter up/down is not read).
+            status: if driver.is_some() {
+                Status::Working
+            } else {
+                Status::NoDriver
+            },
             manufacturer: None,
-            driver: driver_of(&dir),
+            driver: driver.clone(),
             bus: "bluetooth".into(),
             location: format!("Bluetooth {name}"),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
-            properties: props(vec![("Address", address),
-                ("Driver version", driver_version(sys, &driver_of(&dir)))]),
+            properties: props(vec![
+                ("Address", address),
+                ("Driver version", driver_version(sys, &driver)),
+            ]),
         });
     }
 }
@@ -1685,10 +1699,17 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--once" => a.once = true,
             "--json" => a.json = true,
             "--problems" => a.problems_only = true,
-            "--locale" => { let v = it.next().ok_or("--locale needs en|fr|de|es")?;
-                a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?); }
-            "--export" => { let v = it.next().ok_or("--export needs csv|text")?;
-                if v != "csv" && v != "text" { return Err(format!("unknown export {v:?}")); } a.export = Some(v); }
+            "--locale" => {
+                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
+            }
+            "--export" => {
+                let v = it.next().ok_or("--export needs csv|text")?;
+                if v != "csv" && v != "text" {
+                    return Err(format!("unknown export {v:?}"));
+                }
+                a.export = Some(v);
+            }
             "--theme" => {
                 let v = it.next().ok_or("--theme needs light|dark|glass")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
