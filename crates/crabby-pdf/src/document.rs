@@ -356,6 +356,49 @@ impl Document {
         true
     }
 
+    /// Report the reader's zoom factor for Zoom `/AS`
+    /// usage applications: groups the document marks
+    /// zoom-managed turn ON/OFF as the factor crosses their
+    /// `/Usage /Zoom` range, and extraction, search,
+    /// thumbnails and rendering re-derive. Returns true
+    /// when a group's state changed. The factor is reader
+    /// state: it survives configuration switches and
+    /// [`Document::reset_layers`].
+    pub fn set_layer_zoom(&mut self, zoom: f64) -> bool {
+        if !self.scan.optional_content.set_usage_zoom(zoom) {
+            return false;
+        }
+        self.apply_layer_state();
+        true
+    }
+
+    /// Select the reader locale for Language `/AS` usage
+    /// applications (`None` = document default): matching
+    /// language layers show, others hide, and extraction,
+    /// search, thumbnails and rendering re-derive. Returns
+    /// true when a group's state changed. Reader state:
+    /// survives configuration switches and reset.
+    pub fn set_layer_language(&mut self, language: Option<&str>) -> bool {
+        if !self.scan.optional_content.set_usage_language(language) {
+            return false;
+        }
+        self.apply_layer_state();
+        true
+    }
+
+    /// Select the reader identity for User `/AS` usage
+    /// applications (`None` = no identity): matching
+    /// user-managed layers show, others hide, and
+    /// extraction, search, thumbnails and rendering
+    /// re-derive. Returns true when a state changed.
+    pub fn set_layer_user(&mut self, user: Option<crate::optional_content::LayerUser>) -> bool {
+        if !self.scan.optional_content.set_usage_user(user) {
+            return false;
+        }
+        self.apply_layer_state();
+        true
+    }
+
     /// Drop every layer toggle and return to the document's
     /// default configuration. Returns true when anything
     /// was reset.
@@ -389,11 +432,15 @@ impl Document {
             self.scan.page_runs = rescan.page_runs;
             self.scan.optional_content = rescan.optional_content;
         }
-        // The render engine parses the default configuration
-        // itself; an alternate selection is pushed as a
-        // session configuration (raw states + intents), then
-        // session toggles ride on top as overrides.
-        if model.selected_configuration() == 0 {
+        // The evaluated states (configuration + /AS usage
+        // applications against the runtime context) are
+        // pushed as a session configuration (raw states +
+        // intents) so rendering agrees with extraction even
+        // under the default configuration, where a Zoom
+        // application can change states as the reader zooms;
+        // session toggles then ride on top as overrides.
+        // No groups: clear any earlier session config.
+        if model.groups().is_empty() {
             self.inner.set_optional_content_session_config(None, &[]);
         } else {
             self.inner.set_optional_content_session_config(
@@ -1187,6 +1234,57 @@ mod tests {
         let reset_render = doc.render_page(0, 1.0).unwrap();
         assert_eq!(default_render.pixels, reset_render.pixels);
         assert!(!doc.reset_layers(), "nothing left to reset");
+    }
+
+    #[test]
+    fn context_sample_zoom_drives_extraction_and_rendering() {
+        let mut doc = Document::open_bytes(&crate::sample::context_sample_pdf()).unwrap();
+        assert!(doc.optional_content().has_zoom_applications());
+        let text = doc.page_text(0).to_string();
+        assert!(text.contains("Base layer"), "{text}");
+        assert!(!text.contains("Zoom detail"), "hidden at 100%: {text}");
+        assert!(doc.set_layer_zoom(2.0));
+        let text = doc.page_text(0).to_string();
+        assert!(text.contains("Zoom detail layer"), "{text}");
+        assert!(!doc.set_layer_zoom(2.5), "still in range");
+        assert!(doc.set_layer_zoom(4.0), "max exclusive");
+        let text = doc.page_text(0).to_string();
+        assert!(!text.contains("Zoom detail"), "{text}");
+        assert!(doc.set_layer_zoom(1.5), "min inclusive");
+        let text = doc.page_text(0).to_string();
+        assert!(text.contains("Zoom detail layer"), "{text}");
+        // Language: French is not preferred, so it hides
+        // under the document default and shows for fr/fr-CA.
+        assert!(doc.optional_content().has_language_applications());
+        assert_eq!(doc.optional_content().available_languages(), ["fr"]);
+        assert!(!text.contains("French layer"), "{text}");
+        assert!(doc.set_layer_language(Some("fr-CA")));
+        let text = doc.page_text(0).to_string();
+        assert!(text.contains("French layer"), "{text}");
+        assert!(doc.set_layer_language(Some("de")));
+        assert!(!doc.page_text(0).contains("French layer"));
+        // de -> default flips nothing (French is not
+        // preferred), so no state change is reported.
+        assert!(!doc.set_layer_language(None));
+        assert!(!doc.page_text(0).contains("French layer"));
+        // User: reviewer notes show only for a named
+        // individual identity.
+        use crate::optional_content::{LayerUser, LayerUserType};
+        assert!(doc.optional_content().has_user_applications());
+        assert_eq!(doc.optional_content().available_users().len(), 2);
+        assert!(!doc.page_text(0).contains("Reviewer layer"));
+        assert!(doc.set_layer_user(Some(LayerUser {
+            user_type: LayerUserType::Individual,
+            name: "ada lovelace".into(),
+        })));
+        assert!(doc.page_text(0).contains("Reviewer layer"));
+        assert!(doc.set_layer_user(Some(LayerUser {
+            user_type: LayerUserType::Title,
+            name: "Ada Lovelace".into(),
+        })));
+        assert!(!doc.page_text(0).contains("Reviewer layer"));
+        assert!(!doc.set_layer_user(None), "already hidden");
+        assert!(!doc.page_text(0).contains("Reviewer layer"));
     }
 
     #[test]
