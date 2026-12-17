@@ -7,6 +7,19 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Notifications screenshot states, 2026-12-17)
+- **Notifications**: tested `apply_render_state` dispatch
+  (`CRABBY_NOTIFICATIONS_RENDER_STATE=history|apps|dnd`,
+  render-only, unknown names inert) driving the frozen demo
+  through the real tab/toggle/focus/send-test paths, plus
+  Light/Dark/Glass trios for the previously uncovered
+  History tab (closed items with Action/Dismissed/Expired
+  reason chips), Apps per-app permissions (Store blocked,
+  Backup banners off, Calendar allow-in-Focus), and Do Not
+  Disturb + quiet hours holding a new arrival silently in
+  the inbox. Gallery 1369 to 1378 (Notifications 6 to 15),
+  index recounted against disk, refs == disk.
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries
