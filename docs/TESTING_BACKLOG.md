@@ -483,6 +483,12 @@ app, the testing still owed before the app can be called done.
 - [ ] Screen-reader pass (Orca/UIA/VoiceOver) over Settings
       sidebar/search/applet rows; keyboard-only applet activation
 
+### Disk Management (diskmgmt bundle)
+- [ ] GPT/MBR probe against real disks + sgdisk/fdisk cross-check (synthetic fixtures only so far)
+- [ ] 4K-sector GPT, hybrid MBR, backup-header recovery cases
+- [ ] SMART/NVMe health attributes (not implemented)
+- [ ] Real Windows/macOS volume enumeration proof
+- [ ] Screen-reader pass; wire i18n label model into GUI chrome
 ## Standalone app.toml manifests (2026-12-17, PR #232)
 
 - [ ] Validator/generator drift check wired into CI or the
