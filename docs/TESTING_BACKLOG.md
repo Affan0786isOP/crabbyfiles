@@ -67,6 +67,23 @@ app, the testing still owed before the app can be called done.
 ### Browser (chief)
 
 - [ ] Standard end gate for the completed app
+- [ ] Whole-app run (release/browser-wholeapp) end gate: fmt,
+      crabby-browser full tests, affected workspace crates
+      (crabby-agent adapter), Light/Dark/Glass trio for every new
+      UI state (downloads, script dialog, a11y focus, i18n,
+      generated-content/opacity), gallery refs == disk
+- [ ] Downloads: Content-Disposition (incl. filename*),
+      attachment vs renderable types, `download` attribute,
+      collision naming, atomic .part write, failure state,
+      saved-path persistence, agent start_download confirmation
+- [ ] JS runtime retention: shell click/key/change dispatch to
+      page listeners + inline handlers, preventDefault,
+      script navigation follow with loop guard, alert/confirm/
+      prompt dialog queue; localStorage per-origin persistence
+      across restart, sessionStorage separation, quota refusal,
+      clear-data removal
+- [ ] CSS generated content ::before/::after (string/attr/none),
+      opacity, text-transform against fixture renderings
 - [ ] Real-site compatibility pass (top sites render/interact;
       JS subset, service workers, WOFF2 limits recorded honestly)
 - [ ] CSS depth verification: custom properties/`var()`,

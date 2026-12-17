@@ -163,14 +163,15 @@ impl Profile {
         }
         for d in self.downloads.items() {
             out.push_str(&format!(
-                "download\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "download\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 escape(&d.source_url),
                 escape(&d.filename),
                 d.total_bytes.map(|n| n.to_string()).unwrap_or_default(),
                 d.received_bytes,
                 state_name(d.state),
                 d.started,
-                escape(d.error.as_deref().unwrap_or(""))
+                escape(d.error.as_deref().unwrap_or("")),
+                escape(d.saved_path.as_deref().unwrap_or(""))
             ));
         }
         out.push_str(&format!(
@@ -258,7 +259,7 @@ impl Profile {
                         true
                     }
                 }
-                "download" if fields.len() == 7 || fields.len() == 8 => {
+                "download" if (7..=9).contains(&fields.len()) => {
                     let Some(state) = state_from_name(fields[5]) else {
                         profile.skipped_lines += 1;
                         continue;
@@ -272,6 +273,10 @@ impl Profile {
                         state,
                         started: fields[6].parse::<u64>().unwrap_or(0),
                         error: fields.get(7).map(|e| unescape(e)).filter(|e| !e.is_empty()),
+                        saved_path: fields
+                            .get(8)
+                            .map(|e| unescape(e))
+                            .filter(|e| !e.is_empty()),
                     });
                     true
                 }

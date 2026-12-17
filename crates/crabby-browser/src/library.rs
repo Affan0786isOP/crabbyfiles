@@ -384,6 +384,9 @@ pub struct Download {
     pub state: DownloadState,
     pub started: u64,
     pub error: Option<String>,
+    /// Where the completed file was saved (real downloads);
+    /// None for list-only/legacy entries.
+    pub saved_path: Option<String>,
 }
 
 impl Download {
@@ -509,9 +512,45 @@ impl Downloads {
                 state: DownloadState::Active,
                 started: now,
                 error: None,
+                saved_path: None,
             },
         );
         id
+    }
+
+    /// Start with a server/link-suggested filename (already
+    /// sanitized by the caller; sanitized again here).
+    pub fn start_named(
+        &mut self,
+        url: &str,
+        filename: &str,
+        total_bytes: Option<u64>,
+        now: u64,
+    ) -> u64 {
+        let id = self.start(url, total_bytes, now);
+        if let Some(d) = self.get_mut(id) {
+            d.filename = sanitize_filename(filename);
+        }
+        id
+    }
+
+    /// Mark complete with the path the bytes were saved to.
+    pub fn complete(&mut self, id: u64, received: u64, saved_path: &str) -> bool {
+        match self.get_mut(id) {
+            Some(d) if !d.state.is_finished() => {
+                d.received_bytes = received;
+                d.total_bytes = Some(received);
+                d.state = DownloadState::Complete;
+                d.saved_path = Some(saved_path.to_string());
+                d.error = None;
+                // The saved name may differ (collision suffix).
+                if let Some(name) = std::path::Path::new(saved_path).file_name() {
+                    d.filename = name.to_string_lossy().into_owned();
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn items(&self) -> &[Download] {
