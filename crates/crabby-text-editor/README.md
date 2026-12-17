@@ -74,8 +74,14 @@ cargo run -p crabby-text-editor -- [FILE...]
   named on the command line; settings/recent always restore.
   `CRABBY_EDIT_SESSION=<path>` relocates the file,
   `CRABBY_EDIT_SESSION=off` disables persistence. Collapsed folds
-  restore per tab and per file path; undo history and find state
-  are not restored.
+  restore per tab and per file path. The global find-bar state
+  (open, query, replacement, case/whole-word options, and the
+  current match when its offset is still a match in the restored
+  tab) also restores — note that puts the search query and
+  replacement text on disk in the per-user session file, where
+  they can outlive the tab they were searched in (the same file
+  already holds unsaved buffer text; `CRABBY_EDIT_SESSION=off`
+  disables all persistence). Undo history is not restored.
 - **External changes**: files changed on disk by another program
   are detected (mtime+size, checked every 2s); clean tabs reload
   in place keeping caret/scroll, dirty tabs warn once per change
@@ -86,17 +92,23 @@ cargo run -p crabby-text-editor -- [FILE...]
   panel, Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 go to
   definition, Shift+F12 find all references (bottom panel with
   file:line + source preview per row, sorted/de-duplicated,
-  Up/Down + Enter or click to jump, Esc closes), Shift+Alt+F
-  format selection/document as one undo step. Only capabilities
-  the server actually offers are used; code actions/semantic
-  tokens are not implemented and not advertised. Rename exists
-  at the library layer only (`prepare_rename`/`rename` in
-  `src/lsp.rs`, capability-gated, strict WorkspaceEdit parsing,
-  pure application restricted to caller-provided open documents
-  with version/overlap/resource-operation refusal): it is not
-  advertised to servers and has no UI yet — advertising
-  `textDocument.rename` + `workspace.applyEdit`, an F2 prompt,
-  and multi-tab application as one undo step are still needed.
+  Up/Down + Enter or click to jump, Esc closes), F2 rename
+  symbol (prepareRename when the server offers it, modal prompt
+  seeded with the placeholder; the returned WorkspaceEdit —
+  `changes` or `documentChanges` — is validated against every
+  affected file before any tab changes, closed files open as
+  tabs, and every touched tab is left dirty/unsaved, one undo
+  step each: rename never writes to disk by itself, and file
+  create/rename/delete operations in an edit are refused by
+  name), Shift+Alt+F format selection/document as one undo
+  step. Document sync follows the server's declared kind:
+  incremental servers (`textDocumentSync.change: 2`, static or
+  dynamically registered) get single range edits computed by
+  prefix/suffix diff, full-sync servers get the whole
+  document, and sync-none servers get no change events. Only
+  capabilities the server actually offers are used;
+  code actions/semantic tokens are not implemented and not
+  advertised.
 
 ## Agent API
 

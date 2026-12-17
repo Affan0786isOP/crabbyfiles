@@ -499,7 +499,7 @@ impl AgentApi {
         }
         match execute_restore(&plan) {
             Ok(report) => {
-                self.log(now, "execute_restore", format!("{} -> {}: {} copied, {} overwritten, {} renamed, {} skipped, {} metadata-only", plan.snapshot_id, plan.target_root.display(), report.copied, report.overwritten, report.renamed, report.skipped, report.metadata_updated), true, "overwritten files cannot be restored from the target; the snapshot itself is unchanged");
+                self.log(now, "execute_restore", format!("{} -> {}: {} copied, {} overwritten, {} renamed, {} skipped, {} metadata-only, {} hard-linked", plan.snapshot_id, plan.target_root.display(), report.copied, report.overwritten, report.renamed, report.skipped, report.metadata_updated, report.hardlinks_created), true, "overwritten files cannot be restored from the target; the snapshot itself is unchanged");
                 Ok(report)
             }
             Err(e) => {

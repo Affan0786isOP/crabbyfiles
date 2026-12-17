@@ -17,10 +17,13 @@
 //! spaces, then trims trailing blanks per line like the linear
 //! form, so every extracted row starts at the same column.
 //!
-//! Honest scope: a selection does not track output that scrolls
-//! new lines in above it (absolute lines shift when scrollback
-//! trims); the GUI clears the selection when new output arrives
-//! in that pane rather than highlighting the wrong text.
+//! When scrollback trims at its cap,
+//! [`Selection::shift_for_trim`] re-anchors the selection to
+//! the same text (clamping to the first retained line on a
+//! partial trim, clearing when the whole selection was
+//! trimmed away), so the highlight and a later copy never
+//! silently point at newer text. Typing, pasting, or
+//! switching tabs still clears the selection in the GUI.
 
 /// One cell position: absolute line + cell column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -120,6 +123,45 @@ impl Selection {
 
     pub fn finish(&mut self) {
         self.dragging = false;
+    }
+
+    /// Re-anchor after the grid dropped `trimmed` oldest
+    /// scrollback lines: every retained line's absolute index
+    /// decreases by `trimmed`, so the endpoints must too or the
+    /// highlight (and a later copy) points at newer text than
+    /// the user selected.
+    ///
+    /// Returns `false` when nothing of the selection survives —
+    /// both endpoints were trimmed away, or clamping collapsed
+    /// a finished selection to a single cell (a plain click
+    /// selects nothing) — and the caller clears it. A partial
+    /// trim clamps the lost endpoint to the first retained
+    /// line: column 0 for a linear selection, so the retained
+    /// suffix stays selected and a copy returns that suffix;
+    /// its own column for a block selection, so the
+    /// rectangle's column span is preserved. A selection still
+    /// being dragged is kept even if it collapses: the head
+    /// will move in the new coordinates as the drag continues.
+    pub fn shift_for_trim(&mut self, trimmed: usize) -> bool {
+        if trimmed == 0 {
+            return true;
+        }
+        if self.range().1.line < trimmed {
+            return false;
+        }
+        let block = self.is_block();
+        let shift = |pos: CellPos| {
+            if pos.line >= trimmed {
+                CellPos::new(pos.line - trimmed, pos.col)
+            } else if block {
+                CellPos::new(0, pos.col)
+            } else {
+                CellPos::new(0, 0)
+            }
+        };
+        self.anchor = shift(self.anchor);
+        self.head = shift(self.head);
+        self.dragging || !self.is_empty()
     }
 
     /// Ordered (start, end) regardless of drag direction. `end`
@@ -416,6 +458,115 @@ mod tests {
         assert_eq!(&line[a..=b], "--release");
         assert_eq!(word_range(line, 3), None); // space
         assert_eq!(word_range(line, 999), None);
+    }
+
+    fn finished(anchor: (usize, usize), head: (usize, usize)) -> Selection {
+        let mut sel = Selection::start(PaneId::Primary, CellPos::new(anchor.0, anchor.1));
+        sel.extend_to(CellPos::new(head.0, head.1));
+        sel.finish();
+        sel
+    }
+
+    #[test]
+    fn trim_above_selection_shifts_both_endpoints() {
+        let mut sel = finished((10, 3), (12, 5));
+        assert!(sel.shift_for_trim(4));
+        assert_eq!(sel.range(), (CellPos::new(6, 3), CellPos::new(8, 5)));
+        assert_eq!(sel.cols_on_line(6, 20), Some((3, 19)));
+        assert_eq!(sel.cols_on_line(8, 20), Some((0, 5)));
+        assert_eq!(sel.cols_on_line(10, 20), None);
+    }
+
+    #[test]
+    fn trim_exactly_to_selection_start_preserves_column() {
+        let mut sel = finished((10, 3), (12, 5));
+        assert!(sel.shift_for_trim(10));
+        assert_eq!(sel.range(), (CellPos::new(0, 3), CellPos::new(2, 5)));
+    }
+
+    #[test]
+    fn trim_into_selection_clamps_start_to_first_retained_line() {
+        let mut sel = finished((10, 3), (12, 5));
+        assert!(sel.shift_for_trim(11));
+        assert_eq!(sel.range(), (CellPos::new(0, 0), CellPos::new(1, 5)));
+        // Copy after a partial trim returns the retained suffix
+        // from the start of the oldest retained line.
+        let retained: Vec<String> = vec!["retained line".into(), "second line here".into()];
+        assert_eq!(sel.extract(&retained), "retained line\nsecond");
+    }
+
+    #[test]
+    fn trim_past_selection_clears_it() {
+        let mut sel = finished((2, 0), (4, 5));
+        assert!(!sel.shift_for_trim(5));
+        // Boundary: trimming exactly end.line + 1 also clears.
+        let mut sel = finished((2, 0), (4, 5));
+        assert!(!sel.shift_for_trim(4 + 1));
+    }
+
+    #[test]
+    fn trim_reverse_drag_partial_overlap_clamps_head() {
+        // Dragged upward: anchor below, head above.
+        let mut sel = finished((12, 5), (10, 3));
+        assert!(sel.shift_for_trim(11));
+        assert_eq!(sel.head, CellPos::new(0, 0));
+        assert_eq!(sel.anchor, CellPos::new(1, 5));
+        assert_eq!(sel.range(), (CellPos::new(0, 0), CellPos::new(1, 5)));
+    }
+
+    #[test]
+    fn trim_zero_is_noop_and_preserves_dragging() {
+        let mut sel = Selection::start(PaneId::Primary, CellPos::new(3, 1));
+        sel.extend_to(CellPos::new(3, 1));
+        assert!(sel.shift_for_trim(0));
+        assert!(sel.dragging);
+        assert_eq!(sel.anchor, CellPos::new(3, 1));
+        assert_eq!(sel.head, CellPos::new(3, 1));
+    }
+
+    #[test]
+    fn extract_after_trim_returns_same_text() {
+        let all: Vec<String> = (0..8).map(|i| format!("line {i} text")).collect();
+        let mut sel = finished((5, 5), (7, 6));
+        let before = sel.extract(&all);
+        let retained: Vec<String> = all[4..].to_vec();
+        assert!(sel.shift_for_trim(4));
+        assert_eq!(sel.extract(&retained), before);
+        assert_eq!(before, "5 text\nline 6 text\nline 7");
+    }
+
+    #[test]
+    fn trim_collapsing_to_single_cell_clears_when_finished() {
+        // Start clamps to (0,0), end shifts to (0,0): a finished
+        // single-cell selection is just a click, so it clears.
+        let mut sel = finished((10, 3), (11, 0));
+        assert!(!sel.shift_for_trim(11));
+        // Mid-drag the same collapse is kept; the head will move
+        // in the new coordinates.
+        let mut sel = Selection::start(PaneId::Primary, CellPos::new(10, 3));
+        sel.extend_to(CellPos::new(11, 0));
+        assert!(sel.shift_for_trim(11));
+        assert!(sel.dragging);
+    }
+
+    #[test]
+    fn block_trim_partial_preserves_column_span() {
+        // Block over cols 8..=12, lines 10..=12; trimming 11
+        // drops the top two rows. The lost endpoint clamps to
+        // line 0 keeping its column, so the rectangle's span
+        // survives on the retained row.
+        let mut sel = Selection::start_block(PaneId::Primary, CellPos::new(10, 8));
+        sel.extend_to(CellPos::new(12, 12));
+        sel.finish();
+        assert!(sel.shift_for_trim(11));
+        assert_eq!(sel.block_rect(), (0, 1, 8, 12));
+        assert_eq!(sel.cols_on_line(0, 20), Some((8, 12)));
+        assert_eq!(sel.cols_on_line(1, 20), Some((8, 12)));
+        // Fully trimmed block clears.
+        let mut sel = Selection::start_block(PaneId::Primary, CellPos::new(1, 8));
+        sel.extend_to(CellPos::new(3, 12));
+        sel.finish();
+        assert!(!sel.shift_for_trim(4));
     }
 
     #[test]
