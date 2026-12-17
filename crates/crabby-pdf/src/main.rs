@@ -47,9 +47,20 @@
 //! CRABBY_PDF_LAYER_ZOOM=<factor> sets the Zoom /AS context
 //! (and view zoom) through the real panel path;
 //! CRABBY_PDF_LAYER_LANG=<tag> selects the Language /AS
-//! locale through the real panel path;
+//! locale through the real panel path (the Language context
+//! otherwise defaults to the detected OS locale -- POSIX
+//! LC_ALL/LANGUAGE/LC_MESSAGES/LANG -- until the reader
+//! enters one by hand; CRABBY_PDF_OS_LOCALE=<posix value>
+//! overrides the detected value for screenshot QA, parsed
+//! through the same POSIX conversion);
 //! CRABBY_PDF_LAYER_USER=<name> or <Ind|Title|Org>:<name>
 //! selects the User /AS identity through the real path;
+//! CRABBY_PDF_LAYER_EDIT=language|user[:<draft>] opens the
+//! free-text locale/identity editor in the Layers panel
+//! (clicking the Language/User row does the same: type any
+//! locale tag or identity, Tab cycles the document's own
+//! choices into the draft, Enter applies, Esc cancels,
+//! empty clears to document default / no identity);
 //! CRABBY_PDF_TAB=outline|pages|notes|layers picks the
 //! sidebar tab; CRABBY_PDF_LAYERS_DEMO=1 opens the layered
 //! sample with the Layers tab up and the draft layer toggled
@@ -289,6 +300,21 @@ struct App {
     /// Collapsed /Order headings by heading key (session
     /// only; cleared on open/configuration switch/reset).
     collapsed_layer_headings: std::collections::HashSet<String>,
+    /// Inline free-text editor for the Language/User
+    /// runtime-context row, while it is being typed into.
+    /// Owns Text/keyboard input until Enter/Esc.
+    layer_context_edit: Option<LayerContextEdit>,
+    /// Detected OS locale for Language `/AS` context, when
+    /// the environment publishes one. Applied to each opened
+    /// document until the reader enters a locale by hand.
+    os_layer_language: Option<String>,
+    /// Hand-entered Language context (`Some(None)` = reader
+    /// explicitly cleared to document default). Wins over OS
+    /// detection and carries across documents.
+    layer_language_choice: Option<Option<String>>,
+    /// True while the live Language value came from OS
+    /// detection (the panel row shows an `(OS)` suffix).
+    layer_language_from_os: bool,
     drag_start: Option<Point>,
     drag_now: Option<Point>,
     page_cache: Option<(usize, i32, u16, Image)>,
@@ -340,6 +366,10 @@ impl App {
             layer_focus,
             layer_heading_focus: None,
             collapsed_layer_headings: std::collections::HashSet::new(),
+            layer_context_edit: None,
+            os_layer_language: None,
+            layer_language_choice: None,
+            layer_language_from_os: false,
             drag_start: None,
             drag_now: None,
             page_cache: None,
@@ -381,6 +411,22 @@ impl App {
         self.sidebar_scroll = 0.0;
         self.layer_heading_focus = None;
         self.collapsed_layer_headings.clear();
+        self.layer_context_edit = None;
+        // Reader language state carries across documents: a
+        // hand-entered locale wins, else the detected OS
+        // locale applies to the newly opened document.
+        match &self.layer_language_choice {
+            Some(choice) => {
+                let choice = choice.clone();
+                self.doc.set_layer_language(choice.as_deref());
+                self.layer_language_from_os = false;
+            }
+            None => {
+                let os = self.os_layer_language.clone();
+                self.doc.set_layer_language(os.as_deref());
+                self.layer_language_from_os = os.is_some();
+            }
+        }
         self.layer_focus = self
             .doc
             .optional_content()
@@ -861,25 +907,165 @@ impl App {
         );
     }
 
-    /// Layers-panel locale input: cycle document default ->
-    /// each language the document names -> default.
-    fn cycle_layer_language(&mut self) {
-        let langs = self.doc.optional_content().available_languages();
-        if langs.is_empty() {
+    /// Begin free-text editing of the Language or User
+    /// runtime-context row, seeded with the current value
+    /// (empty for document default / no identity). Any value
+    /// may be typed -- the document's own choices are Tab
+    /// suggestions, not a closed list -- and is validated on
+    /// Enter; Esc cancels without touching the context.
+    fn begin_layer_context_edit(&mut self, kind: LayerContextKind) {
+        let context = self.doc.optional_content().usage_context();
+        let draft = match kind {
+            LayerContextKind::Language => context.language.unwrap_or_default(),
+            LayerContextKind::User => context
+                .user
+                .map(|u| format!("{}:{}", u.user_type.name(), u.name))
+                .unwrap_or_default(),
+            LayerContextKind::Zoom => return,
+        };
+        self.begin_layer_context_edit_with(kind, draft);
+    }
+
+    fn begin_layer_context_edit_with(&mut self, kind: LayerContextKind, draft: String) {
+        self.layer_context_edit = Some(LayerContextEdit { kind, draft });
+        self.status = match kind {
+            LayerContextKind::Language => "Layer language: type a locale tag (e.g. fr-CA),                  Tab cycles document choices, Enter applies, Esc cancels, empty = document default"
+                .into(),
+            LayerContextKind::User => "Layer user: type a name or Ind:/Title:/Org: name,                  Tab cycles document choices, Enter applies, Esc cancels, empty = no identity"
+                .into(),
+            LayerContextKind::Zoom => return,
+        };
+    }
+
+    /// Append typed text to the context-editor draft
+    /// (control characters dropped, draft capped).
+    fn push_layer_context_text(&mut self, text: &str) {
+        if let Some(edit) = &mut self.layer_context_edit {
+            for ch in text.chars() {
+                if !ch.is_control() && edit.draft.chars().count() < 160 {
+                    edit.draft.push(ch);
+                }
+            }
+        }
+    }
+
+    /// Tab while editing: cycle the draft through the
+    /// choices the document itself names (plus empty =
+    /// default/none), so the old click-to-cycle behaviour
+    /// survives as suggestions inside free-text entry.
+    fn cycle_layer_context_suggestion(&mut self, backwards: bool) {
+        let Some(edit) = &self.layer_context_edit else {
+            return;
+        };
+        let mut choices: Vec<String> = vec![String::new()];
+        match edit.kind {
+            LayerContextKind::Language => {
+                choices.extend(self.doc.optional_content().available_languages());
+            }
+            LayerContextKind::User => {
+                choices.extend(
+                    self.doc
+                        .optional_content()
+                        .available_users()
+                        .iter()
+                        .map(|u| format!("{}:{}", u.user_type.name(), u.name)),
+                );
+            }
+            LayerContextKind::Zoom => return,
+        }
+        if choices.len() < 2 {
             return;
         }
-        let current = self.doc.optional_content().usage_context().language;
-        let next = match &current {
-            None => Some(langs[0].clone()),
-            Some(tag) => langs
-                .iter()
-                .position(|l| l.eq_ignore_ascii_case(tag))
-                .and_then(|i| langs.get(i + 1).cloned()),
+        let current = edit.draft.trim().to_string();
+        let pos = choices
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&current));
+        let next = match pos {
+            Some(i) if backwards => choices[(i + choices.len() - 1) % choices.len()].clone(),
+            Some(i) => choices[(i + 1) % choices.len()].clone(),
+            None if backwards => choices[choices.len() - 1].clone(),
+            None => choices[1].clone(),
         };
-        self.set_layer_language(next.as_deref());
+        if let Some(edit) = &mut self.layer_context_edit {
+            edit.draft = next;
+        }
+    }
+
+    /// Enter while editing: validate and apply the draft.
+    /// An invalid draft stays in the editor with the reason
+    /// in the status line; the live context is untouched.
+    /// Returns true when the editor closed.
+    fn commit_layer_context_edit(&mut self) -> bool {
+        let Some(edit) = self.layer_context_edit.clone() else {
+            return true;
+        };
+        match edit.kind {
+            LayerContextKind::Language => {
+                match crabby_pdf::parse_layer_language_input(&edit.draft) {
+                    Ok(language) => {
+                        self.layer_context_edit = None;
+                        self.set_layer_language(language.as_deref());
+                        true
+                    }
+                    Err(reason) => {
+                        self.status = format!("Layer language not applied: {reason}");
+                        false
+                    }
+                }
+            }
+            LayerContextKind::User => match crabby_pdf::parse_layer_identity_input(&edit.draft) {
+                Ok(user) => {
+                    self.layer_context_edit = None;
+                    self.set_layer_user(user);
+                    true
+                }
+                Err(reason) => {
+                    self.status = format!("Layer user not applied: {reason}");
+                    false
+                }
+            },
+            LayerContextKind::Zoom => {
+                self.layer_context_edit = None;
+                true
+            }
+        }
+    }
+
+    fn cancel_layer_context_edit(&mut self) {
+        if self.layer_context_edit.take().is_some() {
+            self.status = "Layer context edit cancelled; value unchanged.".into();
+        }
+    }
+
+    /// Record the detected OS locale and apply it to the
+    /// current document, unless the reader has already
+    /// entered a locale by hand (hand entry always wins).
+    fn apply_os_layer_language(&mut self, locale: Option<String>) {
+        self.os_layer_language = locale;
+        if self.layer_language_choice.is_some() {
+            return;
+        }
+        let changed = self
+            .doc
+            .set_layer_language(self.os_layer_language.as_deref());
+        self.layer_language_from_os = self.os_layer_language.is_some();
+        if changed {
+            self.refresh_layer_context();
+        }
+        if let Some(tag) = &self.os_layer_language {
+            if self.doc.optional_content().has_language_applications() {
+                self.status =
+                    format!("Layer language: {tag} (OS locale; click Language to enter another)");
+            }
+        }
     }
 
     fn set_layer_language(&mut self, language: Option<&str>) {
+        // Hand entry (panel editor or QA hook): wins over OS
+        // detection for the rest of the session, including
+        // an explicit clear to document default.
+        self.layer_language_choice = Some(language.map(str::to_string));
+        self.layer_language_from_os = false;
         let changed = self.doc.set_layer_language(language);
         if changed {
             self.refresh_layer_context();
@@ -893,26 +1079,6 @@ impl App {
                 ""
             }
         );
-    }
-
-    /// Layers-panel identity input: cycle no identity ->
-    /// each identity the document names -> none.
-    fn cycle_layer_user(&mut self) {
-        let users = self.doc.optional_content().available_users();
-        if users.is_empty() {
-            return;
-        }
-        let current = self.doc.optional_content().usage_context().user;
-        let next = match &current {
-            None => users.first().cloned(),
-            Some(user) => users
-                .iter()
-                .position(|u| {
-                    u.user_type == user.user_type && u.name.eq_ignore_ascii_case(&user.name)
-                })
-                .and_then(|i| users.get(i + 1).cloned()),
-        };
-        self.set_layer_user(next);
     }
 
     fn set_layer_user(&mut self, user: Option<crabby_pdf::LayerUser>) {
@@ -1215,12 +1381,23 @@ struct LayerContextRow {
     kind: LayerContextKind,
     label: String,
     value: String,
+    /// True while this row is the free-text editor target;
+    /// `value` then shows the draft plus a caret.
+    editing: bool,
+}
+
+/// Inline free-text draft for a Language/User context row.
+#[derive(Clone)]
+struct LayerContextEdit {
+    kind: LayerContextKind,
+    draft: String,
 }
 
 /// Runtime-context controls above the layer rows, present
 /// only when the selected configuration actually carries
-/// that kind of `/AS` application: clicking cycles the
-/// value. Shared by drawing, pointer and semantics.
+/// that kind of `/AS` application: clicking Zoom cycles
+/// presets; clicking Language/User opens free-text entry.
+/// Shared by drawing, pointer and semantics.
 fn layer_context_rows(app: &App) -> Vec<LayerContextRow> {
     let oc = app.doc.optional_content();
     let top = toolbar_h() + 50.0;
@@ -1233,31 +1410,49 @@ fn layer_context_rows(app: &App) -> Vec<LayerContextRow> {
             kind: LayerContextKind::Zoom,
             label: "Zoom".into(),
             value: format!("{}%", (oc.usage_context().zoom * 100.0).round() as i64),
+            editing: false,
         });
         y += 32.0;
     }
     if oc.has_language_applications() {
+        let edit = app
+            .layer_context_edit
+            .as_ref()
+            .filter(|e| e.kind == LayerContextKind::Language);
         rows.push(LayerContextRow {
             rect: Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
             kind: LayerContextKind::Language,
             label: "Language".into(),
-            value: oc
-                .usage_context()
-                .language
-                .unwrap_or_else(|| "Default".into()),
+            value: match edit {
+                Some(edit) => format!("{}|", edit.draft),
+                None => match oc.usage_context().language {
+                    Some(tag) if app.layer_language_from_os => format!("{tag} (OS)"),
+                    Some(tag) => tag,
+                    None => "Default".into(),
+                },
+            },
+            editing: edit.is_some(),
         });
         y += 32.0;
     }
     if oc.has_user_applications() {
+        let edit = app
+            .layer_context_edit
+            .as_ref()
+            .filter(|e| e.kind == LayerContextKind::User);
         rows.push(LayerContextRow {
             rect: Rect::new(8.0, y, SIDEBAR_W - 16.0, 28.0),
             kind: LayerContextKind::User,
             label: "User".into(),
-            value: oc
-                .usage_context()
-                .user
-                .map(|u| u.display())
-                .unwrap_or_else(|| "None".into()),
+            value: match edit {
+                Some(edit) => format!("{}|", edit.draft),
+                None => oc
+                    .usage_context()
+                    .user
+                    .map(|u| u.display())
+                    .unwrap_or_else(|| "None".into()),
+            },
+            editing: edit.is_some(),
         });
         y += 32.0;
     }
@@ -1410,17 +1605,36 @@ fn layer_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
                     row.value
                 ),
             ),
+            LayerContextKind::Language if row.editing => (
+                "layer-context-language",
+                format!(
+                    "Editing language for language-managed layers, draft {}; type a locale tag, Tab cycles document choices, Enter applies, Escape cancels",
+                    row.value.trim_end_matches('|')
+                ),
+            ),
             LayerContextKind::Language => (
                 "layer-context-language",
                 format!(
-                    "Language for language-managed layers, currently {}; activate to change locale",
-                    row.value
+                    "Language for language-managed layers, currently {}{}; activate to type a locale tag",
+                    row.value,
+                    if row.value.ends_with("(OS)") {
+                        ", from the operating system locale"
+                    } else {
+                        ""
+                    }
+                ),
+            ),
+            LayerContextKind::User if row.editing => (
+                "layer-context-user",
+                format!(
+                    "Editing user identity for user-managed layers, draft {}; type a name or Ind, Title or Org prefixed name, Tab cycles document choices, Enter applies, Escape cancels",
+                    row.value.trim_end_matches('|')
                 ),
             ),
             LayerContextKind::User => (
                 "layer-context-user",
                 format!(
-                    "User identity for user-managed layers, currently {}; activate to change identity",
+                    "User identity for user-managed layers, currently {}; activate to type an identity",
                     row.value
                 ),
             ),
@@ -2293,8 +2507,11 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             row.rect,
                             &suite::palette(t.kind),
                             row.rect.contains(app.hover),
-                            false,
+                            row.editing,
                         );
+                        if row.editing {
+                            p.border(row.rect, 6.0, 2.0, CRAB);
+                        }
                         text.draw(
                             p,
                             &row.label,
@@ -2311,16 +2528,18 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             row.rect.right() - 28.0 - vw,
                             row.rect.y() + 19.0,
                             13.0,
-                            t.text_muted,
+                            if row.editing { t.text } else { t.text_muted },
                         );
-                        text.draw(
-                            p,
-                            ">",
-                            row.rect.right() - 20.0,
-                            row.rect.y() + 19.0,
-                            13.0,
-                            t.text_faint,
-                        );
+                        if !row.editing {
+                            text.draw(
+                                p,
+                                ">",
+                                row.rect.right() - 20.0,
+                                row.rect.y() + 19.0,
+                                13.0,
+                                t.text_faint,
+                            );
+                        }
                     }
                 }
                 for row in layer_rows(app) {
@@ -3521,11 +3740,31 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
             for (rect, id, _meta) in layer_semantics(app) {
                 if rect.contains(pt) {
                     if id == "layer-context-zoom" {
-                        app.cycle_layer_zoom();
+                        if app.commit_layer_context_edit() {
+                            app.cycle_layer_zoom();
+                        }
                     } else if id == "layer-context-language" {
-                        app.cycle_layer_language();
+                        // Click opens free-text entry; clicking
+                        // the row again applies the draft.
+                        if app
+                            .layer_context_edit
+                            .as_ref()
+                            .is_some_and(|e| e.kind == LayerContextKind::Language)
+                        {
+                            app.commit_layer_context_edit();
+                        } else if app.commit_layer_context_edit() {
+                            app.begin_layer_context_edit(LayerContextKind::Language);
+                        }
                     } else if id == "layer-context-user" {
-                        app.cycle_layer_user();
+                        if app
+                            .layer_context_edit
+                            .as_ref()
+                            .is_some_and(|e| e.kind == LayerContextKind::User)
+                        {
+                            app.commit_layer_context_edit();
+                        } else if app.commit_layer_context_edit() {
+                            app.begin_layer_context_edit(LayerContextKind::User);
+                        }
                     } else if id == "layer-reset" {
                         app.reset_layers();
                     } else if let Some(position) = id
@@ -3705,6 +3944,14 @@ fn main() {
     let (file, theme) = parse_args();
     let text = Text::load();
     let mut app = App::new(theme, Document::sample());
+    // Language /AS context defaults to the OS locale until
+    // the reader enters one by hand. The QA override feeds a
+    // POSIX value through the same conversion detection uses.
+    let os_locale = match std::env::var("CRABBY_PDF_OS_LOCALE") {
+        Ok(value) => crabby_pdf::parse_posix_locale(&value),
+        Err(_) => crabby_pdf::detect_os_locale(),
+    };
+    app.apply_os_layer_language(os_locale);
     let mut sample_attempted = false;
     if file.is_none() {
         let sample = match std::env::var("CRABBY_PDF_SAMPLE").as_deref() {
@@ -3897,6 +4144,33 @@ fn main() {
         };
         app.set_layer_user(Some(crabby_pdf::LayerUser { user_type, name }));
     }
+    if let Ok(want) = std::env::var("CRABBY_PDF_LAYER_EDIT") {
+        // Screenshot QA: open the free-text locale/identity
+        // editor through the real begin-edit path, optionally
+        // with a draft (`language:fr-CA`, `user:Title:Manager`).
+        if app.doc.optional_content().groups().is_empty() {
+            app.open_bytes_named(
+                "context-sample.pdf".into(),
+                crabby_pdf::sample::context_sample_pdf(),
+            );
+        }
+        app.tab = SidebarTab::Layers;
+        let (kind, draft) = match want.split_once(':') {
+            Some((kind, draft)) => (kind.trim().to_ascii_lowercase(), Some(draft.to_string())),
+            None => (want.trim().to_ascii_lowercase(), None),
+        };
+        let kind = match kind.as_str() {
+            "language" | "lang" => Some(LayerContextKind::Language),
+            "user" | "identity" => Some(LayerContextKind::User),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            match draft {
+                Some(draft) => app.begin_layer_context_edit_with(kind, draft),
+                None => app.begin_layer_context_edit(kind),
+            }
+        }
+    }
     if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
         if let Ok(n) = page.parse::<usize>() {
             app.goto_page(n.saturating_sub(1));
@@ -4021,6 +4295,8 @@ fn main() {
             Some(Event::Text(s)) => {
                 if let Some(prompt) = &mut app.prompt {
                     prompt.push_str(&s);
+                } else if app.layer_context_edit.is_some() {
+                    app.push_layer_context_text(&s);
                 } else {
                     match &app.dialog {
                         Dialog::Note(_) => app.note_draft.push_str(&s),
@@ -4096,6 +4372,26 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
                     prompt.backspace();
                 }
             }
+            _ => {}
+        }
+        return;
+    }
+    // Free-text layer-context editor owns the keyboard:
+    // Enter applies (invalid drafts stay open with the
+    // reason in the status line), Esc cancels, Tab cycles
+    // the document's own choices into the draft.
+    if app.layer_context_edit.is_some() {
+        match key {
+            Key::Escape => app.cancel_layer_context_edit(),
+            Key::Enter => {
+                app.commit_layer_context_edit();
+            }
+            Key::Backspace => {
+                if let Some(edit) = &mut app.layer_context_edit {
+                    edit.draft.pop();
+                }
+            }
+            Key::Tab => app.cycle_layer_context_suggestion(shift),
             _ => {}
         }
         return;
@@ -4575,9 +4871,15 @@ mod gui_wiring_tests {
         handle_action(&mut app, Action::ZoomOut, 1280.0, 800.0);
         assert!(app.doc.optional_content().usage_context().zoom < 1.5);
         assert!(!app.doc.page_text(0).contains("Zoom detail"));
-        // Language row cycles Default -> fr -> Default.
+        // Language row opens free-text entry: Tab cycles the
+        // document's own choices (empty -> fr), Enter applies.
         let lang_rect = layer_context_rows(&app)[1].rect;
         sidebar_click(&mut app, lang_rect.center(), 800.0);
+        assert!(layer_context_rows(&app)[1].editing);
+        assert_eq!(layer_context_rows(&app)[1].value, "|");
+        handle_key(&mut app, Key::Tab, false, false, 1280.0, 800.0);
+        assert_eq!(layer_context_rows(&app)[1].value, "fr|");
+        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
         assert_eq!(
             app.doc
                 .optional_content()
@@ -4587,12 +4889,59 @@ mod gui_wiring_tests {
             Some("fr")
         );
         assert!(app.doc.page_text(0).contains("French layer"));
+        // Free text the document does not name: fr-CA is
+        // normalised and still matches the fr group by
+        // primary subtag; de matches nothing and hides it.
         sidebar_click(&mut app, lang_rect.center(), 800.0);
-        assert_eq!(app.doc.optional_content().usage_context().language, None);
+        assert_eq!(layer_context_rows(&app)[1].value, "fr|");
+        app.layer_context_edit.as_mut().unwrap().draft.clear();
+        app.push_layer_context_text("fr_ca");
+        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        assert_eq!(
+            app.doc
+                .optional_content()
+                .usage_context()
+                .language
+                .as_deref(),
+            Some("fr-CA")
+        );
+        assert!(app.doc.page_text(0).contains("French layer"));
+        sidebar_click(&mut app, lang_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft = "de".into();
+        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
         assert!(!app.doc.page_text(0).contains("French layer"));
-        // User row cycles None -> Ada -> Grace -> None.
+        // An invalid tag stays in the editor, context
+        // untouched; Esc cancels back to the live value.
+        sidebar_click(&mut app, lang_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft = "not a locale".into();
+        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        assert!(app.layer_context_edit.is_some(), "invalid draft stays open");
+        assert!(app.status.contains("not applied"), "{}", app.status);
+        assert_eq!(
+            app.doc
+                .optional_content()
+                .usage_context()
+                .language
+                .as_deref(),
+            Some("de")
+        );
+        handle_key(&mut app, Key::Escape, false, false, 1280.0, 800.0);
+        assert!(app.layer_context_edit.is_none());
+        assert_eq!(layer_context_rows(&app)[1].value, "de");
+        // Empty draft clears to the document default.
+        sidebar_click(&mut app, lang_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft.clear();
+        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().usage_context().language, None);
+
+        // User row: Tab suggestions are the named identities;
+        // free text can enter an unnamed identity (matches
+        // nothing) or the same name under the wrong /Type.
         let user_rect = layer_context_rows(&app)[2].rect;
         sidebar_click(&mut app, user_rect.center(), 800.0);
+        handle_key(&mut app, Key::Tab, false, false, 1280.0, 800.0);
+        assert_eq!(layer_context_rows(&app)[2].value, "Ind:Ada Lovelace|");
+        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
         assert!(app.doc.page_text(0).contains("Reviewer layer"));
         assert_eq!(
             app.doc
@@ -4603,10 +4952,64 @@ mod gui_wiring_tests {
             Some("Ada Lovelace (Ind)".into())
         );
         sidebar_click(&mut app, user_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft = "Title:Grace Hopper".into();
+        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        assert!(
+            !app.doc.page_text(0).contains("Reviewer layer"),
+            "right name, wrong type hides"
+        );
+        sidebar_click(&mut app, user_rect.center(), 800.0);
+        app.layer_context_edit.as_mut().unwrap().draft = "Grace Hopper".into();
+        // Clicking the row again applies the draft.
+        sidebar_click(&mut app, user_rect.center(), 800.0);
+        assert!(app.layer_context_edit.is_none());
         assert!(app.doc.page_text(0).contains("Reviewer layer"));
         sidebar_click(&mut app, user_rect.center(), 800.0);
-        assert_eq!(app.doc.optional_content().usage_context().user, None);
-        assert!(!app.doc.page_text(0).contains("Reviewer layer"));
+        app.layer_context_edit.as_mut().unwrap().draft = "Robot:R2".into();
+        handle_key(&mut app, Key::Enter, false, false, 1280.0, 800.0);
+        assert!(app.layer_context_edit.is_some());
+        assert!(app.status.contains("Ind, Title or Org"), "{}", app.status);
+        handle_key(&mut app, Key::Escape, false, false, 1280.0, 800.0);
+        assert!(app.doc.page_text(0).contains("Reviewer layer"));
+    }
+
+    #[test]
+    fn os_locale_defaults_language_context_until_hand_entry() {
+        let doc = Document::open_bytes(&crabby_pdf::sample::context_sample_pdf()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
+        app.tab = SidebarTab::Layers;
+        assert!(!app.doc.page_text(0).contains("French layer"));
+        // Detected OS locale applies and is labelled as such.
+        app.apply_os_layer_language(crabby_pdf::parse_posix_locale("fr_CA.UTF-8"));
+        assert_eq!(layer_context_rows(&app)[1].value, "fr-CA (OS)");
+        assert!(app.doc.page_text(0).contains("French layer"));
+        assert!(app.status.contains("OS locale"), "{}", app.status);
+        let sem = layer_semantics(&app);
+        assert!(sem.iter().any(|(_, id, meta)| {
+            id == "layer-context-language" && meta.label.contains("operating system locale")
+        }));
+        // Reopening a document reapplies the OS locale.
+        let doc = Document::open_bytes(&crabby_pdf::sample::context_sample_pdf()).unwrap();
+        app.open_document(doc);
+        assert_eq!(layer_context_rows(&app)[1].value, "fr-CA (OS)");
+        assert!(app.doc.page_text(0).contains("French layer"));
+        // Hand entry wins over detection, carries across
+        // documents, and a later detection does not override.
+        app.set_layer_language(Some("de"));
+        assert_eq!(layer_context_rows(&app)[1].value, "de");
+        assert!(!app.doc.page_text(0).contains("French layer"));
+        app.apply_os_layer_language(Some("fr".into()));
+        assert_eq!(layer_context_rows(&app)[1].value, "de");
+        let doc = Document::open_bytes(&crabby_pdf::sample::context_sample_pdf()).unwrap();
+        app.open_document(doc);
+        assert_eq!(layer_context_rows(&app)[1].value, "de");
+        // Explicitly clearing to document default also wins:
+        // the OS locale does not come back on reopen.
+        app.set_layer_language(None);
+        let doc = Document::open_bytes(&crabby_pdf::sample::context_sample_pdf()).unwrap();
+        app.open_document(doc);
+        assert_eq!(layer_context_rows(&app)[1].value, "Default");
+        assert!(!app.doc.page_text(0).contains("French layer"));
     }
 
     #[test]
