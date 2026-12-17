@@ -38,8 +38,23 @@
 //! destructive (undoable), PNG/BMP
 //! export flattens layers via the shared suite-ui encoder,
 //! mouse pressure is 1.0 (no stylus pressure from platform).
+//!
+//! Keyboard / assistive tech: Tab and Shift+Tab move through
+//! every control (theme, toolbar, tools, canvas, colour,
+//! layers and adjustments) with a visible focus ring; arrows
+//! move within roving groups (tools, colours, layers) and on
+//! the canvas move the drawing cursor; Enter or Space
+//! activates the focused control or applies the tool at the
+//! canvas cursor. Controls register accessible
+//! names/roles/states via `push_semantic`, and the semantics
+//! tree is published to the AT-SPI bridge on Unix (issue #9)
+//! so AT can browse roles and invoke actions. Canvas pixels
+//! and text-object contents are not exposed as a text/image
+//! object beyond the named canvas; not yet verified with a
+//! real screen reader.
 
 use crabby_suite_ui::chrome;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -61,7 +76,8 @@ use crabby_paint::text_tool::{
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{
-    create_window, Candidates, Composition, Event, Key as PKey, MouseButton, WindowConfig,
+    create_window, Candidates, Composition, Event, Key as PKey, Modifiers, MouseButton,
+    WindowConfig,
 };
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
@@ -204,6 +220,8 @@ struct App {
     kind: ThemeKind,
     hover: Point,
     hits: Hits,
+    a11y: SuiteA11y,
+    a11y_shared: ui::A11yShared,
     status: String,
     demo: bool,
     doc: Document,
@@ -303,6 +321,8 @@ impl App {
             kind,
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
+            a11y: SuiteA11y::load(),
+            a11y_shared: ui::A11yShared::new(),
             status: if demo {
                 "Demo artwork drawn with the canvas primitives. Pick a tool and draw.".into()
             } else {
@@ -976,7 +996,10 @@ impl App {
         // controls or nowhere (never through to the canvas).
         if self.font_picker_open {
             if let Some(id) = self.hits.hit(pt).map(str::to_string) {
-                self.activate(&id);
+                if id.starts_with("font") {
+                    self.a11y.pointer_focus(&id);
+                    self.activate(&id);
+                }
             }
             return;
         }
@@ -986,6 +1009,7 @@ impl App {
                 let hit = Rect::new(rect.x() - 6.0, rect.y() - 10.0, rect.width() + 12.0, 26.0);
                 if hit.contains(pt) {
                     let frac = (pt.x - rect.x()) / rect.width();
+                    self.a11y.pointer_focus(&format!("dyn-slider:{index}"));
                     self.set_dynamics_slider(index, frac);
                     return;
                 }
@@ -997,12 +1021,14 @@ impl App {
             if let Some(rect) = self.text_slider_rect {
                 let hit = Rect::new(rect.x() - 6.0, rect.y() - 10.0, rect.width() + 12.0, 26.0);
                 if hit.contains(pt) {
+                    self.a11y.pointer_focus("text-size-slider");
                     self.set_text_size_frac((pt.x - rect.x()) / rect.width());
                     return;
                 }
             }
         }
         if let Some((cx, cy)) = self.to_canvas(pt) {
+            self.a11y.pointer_focus("canvas");
             self.focus_path = false;
             self.focus_hex = false;
             match self.tool {
@@ -1107,6 +1133,7 @@ impl App {
             self.focus_hex = false;
             return;
         };
+        self.a11y.pointer_focus(&id);
         self.activate(&id);
     }
 
@@ -1327,7 +1354,284 @@ impl App {
         self.shape_end = None;
     }
 
+    /// Keyboard routing over the semantic registry. Tab always
+    /// traverses; arrows select within roving groups, adjust a
+    /// focused slider, or move the canvas cursor; Enter/Space
+    /// activates. Text entry / path / hex editing and the font
+    /// picker's list keys keep priority in the main loop.
+    fn handle_a11y_key(&mut self, key: PKey, modifiers: Modifiers) -> bool {
+        if modifiers.alt {
+            if let PKey::Char(c) = key {
+                let outcome = self.a11y.handle_key(A11yKey::AccessKey(c));
+                return matches!(outcome, A11yKeyOutcome::Focused(_));
+            }
+            return false;
+        }
+        match key {
+            PKey::Tab => {
+                let _ = self.a11y.handle_key(if modifiers.shift {
+                    A11yKey::ShiftTab
+                } else {
+                    A11yKey::Tab
+                });
+                true
+            }
+            PKey::Left
+            | PKey::Right
+            | PKey::Up
+            | PKey::Down
+            | PKey::Home
+            | PKey::End
+            | PKey::PageUp
+            | PKey::PageDown => {
+                if self.font_picker_open
+                    && matches!(key, PKey::Up | PKey::Down | PKey::PageUp | PKey::PageDown)
+                {
+                    return false; // picker list keys in main loop
+                }
+                if self.a11y.focused_id() == Some("canvas")
+                    && matches!(key, PKey::Left | PKey::Right | PKey::Up | PKey::Down)
+                {
+                    let step = if modifiers.shift { 1 } else { 10 };
+                    let (mut cx, mut cy) = self
+                        .cursor_canvas
+                        .unwrap_or((self.canvas.width as i32 / 2, self.canvas.height as i32 / 2));
+                    match key {
+                        PKey::Left => cx -= step,
+                        PKey::Right => cx += step,
+                        PKey::Up => cy -= step,
+                        _ => cy += step,
+                    }
+                    cx = cx.clamp(0, self.canvas.width.saturating_sub(1) as i32);
+                    cy = cy.clamp(0, self.canvas.height.saturating_sub(1) as i32);
+                    self.cursor_canvas = Some((cx, cy));
+                    self.status = format!(
+                        "Canvas cursor {cx}, {cy}. Enter applies {}.",
+                        self.tool.label()
+                    );
+                    return true;
+                }
+                if matches!(key, PKey::Left | PKey::Right) {
+                    if let Some(id) = self.a11y.focused_id().map(str::to_string) {
+                        if self.adjust_slider(&id, key == PKey::Right) {
+                            return true;
+                        }
+                    }
+                }
+                if self.text_entry.is_some() && self.a11y.focused_id().is_none() {
+                    return false;
+                }
+                let nav = match key {
+                    PKey::Left => A11yKey::Left,
+                    PKey::Right => A11yKey::Right,
+                    PKey::Up => A11yKey::Up,
+                    PKey::Down => A11yKey::Down,
+                    PKey::Home => A11yKey::Home,
+                    PKey::End => A11yKey::End,
+                    PKey::PageUp => A11yKey::PageUp,
+                    _ => A11yKey::PageDown,
+                };
+                let outcome = self.a11y.handle_key(nav);
+                if let A11yKeyOutcome::Focused(id) = outcome {
+                    // Selection follows focus in roving groups.
+                    if id.starts_with("tool:")
+                        || id.starts_with("color:")
+                        || id.starts_with("brush:")
+                        || id.starts_with("layer:select:")
+                        || id.starts_with("font:")
+                    {
+                        self.activate(&id);
+                    }
+                    true
+                } else {
+                    matches!(outcome, A11yKeyOutcome::Trapped)
+                }
+            }
+            PKey::Enter | PKey::Space => {
+                if self.font_picker_open
+                    || self.text_entry.is_some()
+                    || self.focus_path
+                    || self.focus_hex
+                {
+                    return false;
+                }
+                match self.a11y.handle_key(if key == PKey::Enter {
+                    A11yKey::Enter
+                } else {
+                    A11yKey::Space
+                }) {
+                    A11yKeyOutcome::Activate(id) => {
+                        self.activate(&id);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn adjust_slider(&mut self, id: &str, increase: bool) -> bool {
+        let dir = if increase { 1.0 } else { -1.0 };
+        if id == "text-size-slider" {
+            self.text_size = clamp_text_size(self.text_size + dir * 4.0);
+            self.status = format!("Text size: {:.0} px", self.text_size);
+            return true;
+        }
+        if let Some(n) = id.strip_prefix("dyn-slider:") {
+            if let Ok(i) = n.parse::<usize>() {
+                let sliders = self.dynamics_sliders();
+                if let Some((_, value, min, max)) = sliders.get(i) {
+                    let frac = ((value - min) / (max - min) + dir * 0.05).clamp(0.0, 1.0);
+                    self.set_dynamics_slider(i, frac);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Drain AT commands and route through the same paths as
+    /// keyboard/pointer. Range/caret/multi-selection honestly
+    /// unhandled beyond slider SetValue (fraction 0..1).
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    self.a11y.pointer_focus(&action_id);
+                    self.activate(&action_id);
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    let _ = self.a11y.focus(&action_id);
+                }
+                ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                    "path-field" => self.path = text.chars().take(512).collect(),
+                    "hex-field" => {
+                        self.hex_text = text.chars().take(16).collect();
+                        self.apply_hex();
+                    }
+                    "font-search" if self.font_picker_open => {
+                        if let Some(catalog) = &self.font_catalog {
+                            let families = catalog.families().to_vec();
+                            self.font_picker.set_query(&families, text);
+                        }
+                    }
+                    _ => {}
+                },
+                ui::A11yCommand::SetValue { action_id, value } => {
+                    let frac = value.clamp(0.0, 1.0) as f32;
+                    if action_id == "text-size-slider" {
+                        self.set_text_size_frac(frac);
+                    } else if let Some(n) = action_id.strip_prefix("dyn-slider:") {
+                        if let Ok(i) = n.parse::<usize>() {
+                            self.set_dynamics_slider(i, frac);
+                        }
+                    }
+                }
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Paint", Rect::new(0.0, 0.0, 1280.0, 820.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        self.a11y.pointer_focus(&id);
+                        self.activate(&id);
+                    }
+                }
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
+    }
+
+    /// Apply the current tool at the keyboard canvas cursor.
+    fn apply_at_cursor(&mut self) {
+        let (cx, cy) = self
+            .cursor_canvas
+            .map(|(x, y)| (x as f32, y as f32))
+            .unwrap_or((
+                self.canvas.width as f32 / 2.0,
+                self.canvas.height as f32 / 2.0,
+            ));
+        self.cursor_canvas = Some((cx as i32, cy as i32));
+        match self.tool {
+            Tool::Picker => {
+                if let Some(px) = self.canvas.get(cx as i32, cy as i32) {
+                    self.set_color(px | 0xff00_0000);
+                    self.status = format!("Picked #{:06x}.", px & 0xffffff);
+                }
+            }
+            Tool::Fill => {
+                self.history.push(&self.doc);
+                let changed = self.doc.active_canvas_mut().flood_fill(
+                    cx as i32,
+                    cy as i32,
+                    self.color,
+                    self.fill_tolerance,
+                );
+                self.refresh();
+                self.status = format!("Filled {changed} pixels on the active layer.");
+            }
+            Tool::Text => {
+                if let Some((layer, id)) = self.doc.find_text_at(cx, cy) {
+                    self.selected_text = Some((layer, id));
+                    self.doc.active = layer;
+                    self.status = "Text selected. Enter in the tools panel edits it.".into();
+                } else {
+                    self.start_text_entry(cx, cy);
+                }
+            }
+            Tool::Pencil | Tool::Brush | Tool::Spray | Tool::Eraser => {
+                self.history.push(&self.doc);
+                self.stamp_at(cx, cy);
+                self.refresh();
+                self.status = format!(
+                    "{} stamped at {}, {}.",
+                    self.tool.label(),
+                    cx as i32,
+                    cy as i32
+                );
+            }
+            _ if self.tool.is_shape() => {
+                if self.shape_start.is_none() {
+                    self.shape_start = Some((cx, cy));
+                    self.shape_end = Some((cx, cy));
+                    self.drawing = true;
+                    self.status = "Shape start set. Move with arrows, Enter completes.".into();
+                } else {
+                    self.shape_end = Some((cx, cy));
+                    self.pointer_up();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn activate(&mut self, id: &str) {
+        if id == "canvas" {
+            self.apply_at_cursor();
+            return;
+        }
+        if id == "text-size-slider" || id.starts_with("dyn-slider:") {
+            self.adjust_slider(id, true);
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -1439,7 +1743,7 @@ impl App {
             "font-use" => {
                 self.close_font_picker(true);
             }
-            "font-cancel" => {
+            "font-cancel" | "font-close" => {
                 self.close_font_picker(false);
             }
             "font-scroll-up" | "font-scroll-down" => {
@@ -2222,7 +2526,7 @@ fn tool_icon(p: &mut Painter, tool: Tool, c: Point, color: Color) {
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = chrome::palette(app.kind);
+    let pal = app.a11y.palette(app.kind);
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
 
@@ -2254,6 +2558,18 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut app.hits,
         );
         draw_toolbar(app, text, &mut p, toolbar_y, w, &pal);
+        app.hits.push_semantic(
+            canvas_area,
+            "canvas",
+            HitMeta::button(format!(
+                "Canvas {} by {} pixels, {} tool, layer {}",
+                app.canvas.width,
+                app.canvas.height,
+                app.tool.label(),
+                app.doc.active_layer().name
+            ))
+            .role(ui::Role::Image),
+        );
         draw_tools(
             app, text, &mut p, 16.0, content_y, tools_w, content_h, &pal, glass,
         );
@@ -2746,6 +3062,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         let zy = canvas_area.y() + canvas_area.height() - 40.0;
         let mut zx = canvas_area.x() + 14.0;
         for (label, id) in [("-", "zoom-out"), ("Fit", "zoom-fit"), ("+", "zoom-in")] {
+            let a11y_label = match id {
+                "zoom-out" => "Zoom out",
+                "zoom-in" => "Zoom in",
+                _ => "Zoom to fit",
+            };
             let bw = if label == "Fit" { 52.0 } else { 40.0 };
             let r = Rect::new(zx, zy, bw, 32.0);
             small_button(
@@ -2757,7 +3078,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 &pal,
                 r.contains(app.hover),
             );
-            app.hits.push(r, id);
+            app.hits
+                .push_semantic(r, id, HitMeta::button(a11y_label).group("Zoom"));
             zx += bw + 8.0;
         }
         let pct = format!("{:.0}%", app.canvas_scale * 100.0);
@@ -2816,6 +3138,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             app.kind,
             &pal,
         );
+        if app.font_picker_open {
+            // Modal: keyboard/AT see only dialog controls.
+            app.hits.retain_id_prefix("font");
+        }
+        app.a11y.sync_hits(&app.hits);
+        app.a11y.draw_focus_ring(&mut p, &pal);
+        if let (Some(node), _issues) = app.a11y.publish("Crabby Paint", Rect::new(0.0, 0.0, w, h)) {
+            app.a11y_shared.set(node);
+        }
     }
 }
 
@@ -2945,7 +3276,11 @@ fn draw_dynamics_panel(
         let bw = text.width(label, 11.5) + 22.0;
         let r = Rect::new(px, panel.y() + 58.0, bw, 28.0);
         small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
-        app.hits.push(r, id);
+        app.hits.push_semantic(
+            r,
+            id,
+            HitMeta::button(format!("{label} brush preset")).group("Brush presets"),
+        );
         px += bw + 6.0;
     }
     // Sliders.
@@ -2983,6 +3318,13 @@ fn draw_dynamics_panel(
         p.circle(Point::new(knob_x, track.center().y), 8.0, Color::WHITE);
         p.circle_border(Point::new(knob_x, track.center().y), 8.0, 1.6, CRAB);
         app.dyn_slider_rects.push((track, i));
+        app.hits.push_semantic(
+            Rect::new(track.x(), track.y() - 8.0, track.width(), 22.0),
+            format!("dyn-slider:{i}"),
+            HitMeta::button(format!("{label} {shown}"))
+                .role(ui::Role::ScrollBar)
+                .group("Brush dynamics"),
+        );
     }
     let note_y = panel.y() + 102.0 + 8.0 * 38.0 + 8.0;
     text.draw(
@@ -3039,7 +3381,29 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, y: f32, w: f32, pal
             _ => *style,
         };
         chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 13.5);
-        app.hits.push(r, *id);
+        let mut meta = HitMeta::button(if *id == "dynamics" {
+            "Brush dynamics panel".to_string()
+        } else {
+            label.to_string()
+        })
+        .group("Toolbar");
+        if *id == "dynamics" {
+            meta = meta.role(ui::Role::ToggleButton).checked(app.dynamics_open);
+        }
+        if matches!(*id, "undo" if !app.history.can_undo())
+            || matches!(*id, "redo" if !app.history.can_redo())
+        {
+            meta = meta.disabled(true);
+        }
+        meta = match *id {
+            "new" => meta.access_key('n'),
+            "open" => meta.access_key('o').shortcut("Ctrl+O"),
+            "save-png" => meta.access_key('s').shortcut("Ctrl+S"),
+            "undo" => meta.shortcut("Ctrl+Z"),
+            "redo" => meta.shortcut("Ctrl+Y"),
+            _ => meta,
+        };
+        app.hits.push_semantic(r, *id, meta);
         x += bw + 8.0;
     }
     // Path field fills the rest.
@@ -3053,7 +3417,11 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, y: f32, w: f32, pal
     );
     let shown = text.fit(&app.path.clone(), 13.0, field.width() - 24.0);
     text.draw(p, &shown, field.x() + 12.0, y + 24.0, 13.0, pal.ink);
-    app.hits.push(field, "path-field");
+    app.hits.push_semantic(
+        field,
+        "path-field",
+        HitMeta::button(format!("File path {}", app.path)).role(ui::Role::TextField),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3102,7 +3470,29 @@ fn draw_tools(
             if active { pal.ink } else { pal.muted },
             active,
         );
-        app.hits.push(r, format!("tool:{i}"));
+        let shortcut = match tool {
+            Tool::Pencil => Some("P"),
+            Tool::Brush => Some("B"),
+            Tool::Spray => Some("A"),
+            Tool::Eraser => Some("E"),
+            Tool::Fill => Some("G"),
+            Tool::Line => Some("L"),
+            Tool::Rect => Some("R"),
+            Tool::Ellipse => Some("O"),
+            Tool::Select => Some("S"),
+            Tool::Picker => Some("I"),
+            Tool::Text => Some("T"),
+            _ => None,
+        };
+        let mut meta = HitMeta::button(format!("{} tool", tool.label()))
+            .role(ui::Role::RadioButton)
+            .selected(active)
+            .checked(active)
+            .group("Tools");
+        if let Some(sc) = shortcut {
+            meta = meta.shortcut(sc);
+        }
+        app.hits.push_semantic(r, format!("tool:{i}"), meta);
     }
     cy += 8.0 * 44.0 + 4.0;
     // Fill/soft toggles side by side (small_button: chrome
@@ -3124,7 +3514,13 @@ fn draw_tools(
             pal,
             r.contains(app.hover),
         );
-        app.hits.push(r, *id);
+        app.hits.push_semantic(
+            r,
+            *id,
+            HitMeta::button(*label)
+                .role(ui::Role::ToggleButton)
+                .checked(*on),
+        );
     }
     cy += 37.0;
     app.text_slider_rect = None;
@@ -3161,7 +3557,15 @@ fn draw_tools(
             (radius * 0.42).clamp(1.5, 13.0),
             if active { CRAB } else { pal.muted },
         );
-        app.hits.push(r, format!("brush:{radius}"));
+        app.hits.push_semantic(
+            r,
+            format!("brush:{radius}"),
+            HitMeta::button(format!("Brush diameter {} pixels", (radius * 2.0) as i32))
+                .role(ui::Role::RadioButton)
+                .selected(active)
+                .checked(active)
+                .group("Brush size"),
+        );
     }
     cy += 80.0;
     // Selection actions.
@@ -3196,9 +3600,13 @@ fn draw_tools(
                 pal,
                 r.contains(app.hover),
             );
-            if enabled {
-                app.hits.push(r, *id);
-            }
+            app.hits.push_semantic(
+                r,
+                *id,
+                HitMeta::button(format!("Selection {}", label.to_ascii_lowercase()))
+                    .group("Selection")
+                    .disabled(!enabled),
+            );
         }
     }
 }
@@ -3251,7 +3659,11 @@ fn draw_text_controls(
         1.8,
         pal.muted,
     );
-    app.hits.push(font_r, "font-open");
+    app.hits.push_semantic(
+        font_r,
+        "font-open",
+        HitMeta::button(format!("Font family {}", app.text_family_label())),
+    );
     cy += 42.0;
     // Size slider, same visual language as Brush dynamics.
     let track = Rect::new(x + 14.0, cy + 6.0, w - 28.0, 6.0);
@@ -3268,6 +3680,11 @@ fn draw_text_controls(
     p.circle(Point::new(knob_x, track.center().y), 8.0, Color::WHITE);
     p.circle_border(Point::new(knob_x, track.center().y), 8.0, 1.6, CRAB);
     app.text_slider_rect = Some(track);
+    app.hits.push_semantic(
+        Rect::new(track.x(), track.y() - 8.0, track.width(), 22.0),
+        "text-size-slider",
+        HitMeta::button(format!("Text size {:.0} pixels", app.text_size)).role(ui::Role::ScrollBar),
+    );
     text.draw(p, "12", x + 14.0, cy + 28.0, 10.0, pal.faint);
     text.draw_right(p, "96", x + w - 14.0, cy + 28.0, 10.0, pal.faint, false);
     cy += 36.0;
@@ -3286,14 +3703,28 @@ fn draw_text_controls(
         pal,
         bold_r.contains(app.hover),
     );
-    app.hits.push(bold_r, "text-bold");
+    app.hits.push_semantic(
+        bold_r,
+        "text-bold",
+        HitMeta::button("Bold text")
+            .role(ui::Role::ToggleButton)
+            .checked(app.text_bold),
+    );
     for (i, (label, id)) in [("-", "text-size-down"), ("+", "text-size-up")]
         .iter()
         .enumerate()
     {
         let r = Rect::new(x + 78.0 + i as f32 * 38.0, cy, 32.0, 30.0);
         small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
-        app.hits.push(r, *id);
+        app.hits.push_semantic(
+            r,
+            *id,
+            HitMeta::button(if *id == "text-size-down" {
+                "Decrease text size"
+            } else {
+                "Increase text size"
+            }),
+        );
     }
     cy += 38.0;
     // Commit / cancel while typing; Edit / Delete for a
@@ -3316,7 +3747,8 @@ fn draw_text_controls(
         for (i, (label, id, style)) in actions.iter().enumerate() {
             let r = Rect::new(x + 14.0 + i as f32 * (half + 8.0), cy, half, 30.0);
             small_button(text, p, r, label, *style, pal, r.contains(app.hover));
-            app.hits.push(r, *id);
+            app.hits
+                .push_semantic(r, *id, HitMeta::button(format!("{label} text")));
         }
         cy += 38.0;
     }
@@ -3492,7 +3924,8 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
         1.8,
         pal.muted,
     );
-    app.hits.push(close_r, "font-cancel");
+    app.hits
+        .push_semantic(close_r, "font-close", HitMeta::button("Close font picker"));
 
     // Search field.
     let search_r = Rect::new(ix, d.y() + 70.0, iw, 38.0);
@@ -3514,7 +3947,11 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
         1.8,
         pal.muted,
     );
-    app.hits.push(search_r, "font-search");
+    app.hits.push_semantic(
+        search_r,
+        "font-search",
+        HitMeta::button(format!("Search font families {query}")).role(ui::Role::TextField),
+    );
 
     // Family list.
     let list_y = d.y() + 122.0;
@@ -3634,7 +4071,14 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
             let shown = text.fit(&family.name, 14.5, name_max);
             text.draw(p, &shown, name_x, baseline, 14.5, pal.ink);
         }
-        app.hits.push(r, format!("font:{fi}"));
+        app.hits.push_semantic(
+            r,
+            format!("font:{fi}"),
+            HitMeta::button(format!("Font {}", family.name))
+                .role(ui::Role::ListItem)
+                .selected(is_selected)
+                .group("Font families"),
+        );
     }
     // Scroll buttons + scrollbar in the list's right rail.
     let rail_x = ix + iw - 36.0;
@@ -3662,7 +4106,15 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
         };
         p.line(a, b, 1.8, pal.muted);
         p.line(b, cc, 1.8, pal.muted);
-        app.hits.push(r, id);
+        app.hits.push_semantic(
+            r,
+            id,
+            HitMeta::button(if up {
+                "Scroll font list up"
+            } else {
+                "Scroll font list down"
+            }),
+        );
     }
     let track = Rect::new(rail_x + 8.0, list_y + 36.0, 8.0, list_h - 72.0);
     let frac = if visible.is_empty() {
@@ -3788,7 +4240,11 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
         pal,
         cancel_r.contains(hover),
     );
-    app.hits.push(cancel_r, "font-cancel");
+    app.hits.push_semantic(
+        cancel_r,
+        "font-cancel",
+        HitMeta::button("Cancel font picker"),
+    );
     small_button(
         text,
         p,
@@ -3798,7 +4254,8 @@ fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32,
         pal,
         use_r.contains(hover),
     );
-    app.hits.push(use_r, "font-use");
+    app.hits
+        .push_semantic(use_r, "font-use", HitMeta::button("Use selected font"));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3823,7 +4280,14 @@ fn draw_palette(
     let swatch2 = Rect::new(x + 76.0, y + 36.0, 52.0, 30.0);
     p.rounded_rect(swatch2, 9.0, Color::from_argb_u32(app.color2));
     p.border(swatch2, 9.0, 1.0, pal.border);
-    app.hits.push(swatch2, "set-secondary");
+    app.hits.push_semantic(
+        swatch2,
+        "set-secondary",
+        HitMeta::button(format!(
+            "Secondary colour #{:06x}, set from primary",
+            app.color2 & 0xffffff
+        )),
+    );
     let swap = Rect::new(x + 136.0, y + 36.0, w - 152.0, 30.0);
     chrome::button(
         text,
@@ -3835,7 +4299,11 @@ fn draw_palette(
         swap.contains(app.hover),
         12.5,
     );
-    app.hits.push(swap, "swap-colors");
+    app.hits.push_semantic(
+        swap,
+        "swap-colors",
+        HitMeta::button("Swap primary and secondary colours"),
+    );
     text.draw(
         p,
         "Primary / secondary",
@@ -3868,7 +4336,12 @@ fn draw_palette(
         pal.faint,
         false,
     );
-    app.hits.push(field, "hex-field");
+    app.hits.push_semantic(
+        field,
+        "hex-field",
+        HitMeta::button(format!("Primary colour hex #{:06x}", app.color & 0xffffff))
+            .role(ui::Role::TextField),
+    );
 
     // Palette grid.
     let cols = 6;
@@ -3889,7 +4362,15 @@ fn draw_palette(
         } else {
             p.border(r, 7.0, 1.0, pal.border);
         }
-        app.hits.push(r, format!("color:{i}"));
+        app.hits.push_semantic(
+            r,
+            format!("color:{i}"),
+            HitMeta::button(format!("Colour #{:06x}", color & 0xffffff))
+                .role(ui::Role::RadioButton)
+                .selected(*color == app.color)
+                .checked(*color == app.color)
+                .group("Palette colours"),
+        );
     }
     let mut cy = gy + 5.0 * 22.0 + 2.0;
     // Harmonies of the current colour.
@@ -3898,7 +4379,12 @@ fn draw_palette(
         let r = Rect::new(x + 88.0 + i as f32 * 27.0, cy, 23.0, 22.0);
         p.rounded_rect(r, 6.0, Color::from_argb_u32(*color));
         p.border(r, 6.0, 1.0, pal.border);
-        app.hits.push(r, format!("harmony:{i}"));
+        app.hits.push_semantic(
+            r,
+            format!("harmony:{i}"),
+            HitMeta::button(format!("Harmony colour #{:06x}", color & 0xffffff))
+                .group("Harmony colours"),
+        );
     }
     cy += 26.0;
     // Recent colours.
@@ -3920,7 +4406,12 @@ fn draw_palette(
             }
             p.rounded_rect(r, 6.0, Color::from_argb_u32(*color));
             p.border(r, 6.0, 1.0, pal.border);
-            app.hits.push(r, format!("recent:{i}"));
+            app.hits.push_semantic(
+                r,
+                format!("recent:{i}"),
+                HitMeta::button(format!("Recent colour #{:06x}", color & 0xffffff))
+                    .group("Recent colours"),
+            );
         }
     }
     cy += 26.0;
@@ -3939,7 +4430,16 @@ fn draw_palette(
     for (i, (label, id)) in layer_btns.iter().enumerate() {
         let r = Rect::new(x + 16.0 + i as f32 * (bw + 6.0), cy + 20.0, bw, 26.0);
         small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
-        app.hits.push(r, *id);
+        let a11y_label = match *id {
+            "layer:add" => "Add layer",
+            "layer:dup" => "Duplicate layer",
+            "layer:del" => "Delete layer",
+            "layer:up" => "Move layer up",
+            "layer:down" => "Move layer down",
+            _ => "Merge layer down",
+        };
+        app.hits
+            .push_semantic(r, *id, HitMeta::button(a11y_label).group("Layer actions"));
     }
     cy += 50.0;
     let max_rows = 4usize;
@@ -4000,8 +4500,25 @@ fn draw_palette(
             pal.muted,
             false,
         );
-        app.hits.push(eye, format!("layer:eye:{idx}"));
-        app.hits.push(r, format!("layer:select:{idx}"));
+        app.hits.push_semantic(
+            r,
+            format!("layer:select:{idx}"),
+            HitMeta::button(format!("Layer {} {}", layer.name, meta))
+                .role(ui::Role::ListItem)
+                .selected(active)
+                .group("Layers"),
+        );
+        app.hits.push_semantic(
+            eye,
+            format!("layer:eye:{idx}"),
+            HitMeta::button(format!(
+                "{} layer {}",
+                if layer.visible { "Hide" } else { "Show" },
+                layer.name
+            ))
+            .role(ui::Role::ToggleButton)
+            .checked(layer.visible),
+        );
     }
     cy += max_rows.min(total) as f32 * 33.0 + 2.0;
     if total > max_rows {
@@ -4035,7 +4552,16 @@ fn draw_palette(
     {
         let r = Rect::new(x + 16.0 + i as f32 * (third + 8.0), cy, third, row_h);
         small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
-        app.hits.push(r, id.clone());
+        app.hits.push_semantic(
+            r,
+            id.clone(),
+            HitMeta::button(if id.starts_with("layer:blend") {
+                format!("Layer blend mode {label}")
+            } else {
+                label.clone()
+            })
+            .group("Layer properties"),
+        );
     }
     cy += row_h + 8.0;
     // Layer mask panel: real mask engine (add/invert/apply/
@@ -4099,9 +4625,26 @@ fn draw_palette(
             Btn::Normal
         };
         small_button(text, p, r, label, style, pal, r.contains(app.hover));
-        if *enabled {
-            app.hits.push(r, *id);
-        }
+        app.hits.push_semantic(
+            r,
+            *id,
+            HitMeta::button(match *id {
+                "layer:mask-paint" => format!("Mask paint mode {label}"),
+                "layer:mask-add" => "Add layer mask".to_string(),
+                "layer:mask-invert" => "Invert layer mask".to_string(),
+                "layer:mask-apply" => "Apply layer mask".to_string(),
+                "layer:mask-remove" => "Remove layer mask".to_string(),
+                _ => format!("Gradient kind {label}"),
+            })
+            .role(if matches!(*id, "layer:mask-paint" | "gradient-kind") {
+                ui::Role::ToggleButton
+            } else {
+                ui::Role::Button
+            })
+            .checked(*selected)
+            .disabled(!*enabled)
+            .group("Layer mask"),
+        );
     }
     cy += 2.0 * (row_h + 6.0) + 2.0;
 
@@ -4134,7 +4677,11 @@ fn draw_palette(
                 30.0,
             );
             small_button(text, p, r, label, Btn::Ghost, pal, r.contains(app.hover));
-            app.hits.push(r, *id);
+            app.hits.push_semantic(
+                r,
+                *id,
+                HitMeta::button(format!("Adjust {label}")).group("Adjustments"),
+            );
         }
     }
 }
@@ -4195,7 +4742,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|a11y-focus]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -4402,6 +4949,11 @@ fn main() {
             "IME composing: preedit underlined, clause highlighted, candidates below; commit inserts, Esc cancels composition."
                 .into();
     }
+    if args.view == "a11y-focus" {
+        app.status =
+            "Keyboard focus on the Brush tool. Tab moves, arrows choose tools, Enter activates."
+                .into();
+    }
     if let Some(open) = &args.open {
         app.path = open.clone();
         app.open_path();
@@ -4411,6 +4963,15 @@ fn main() {
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
         let mut fb = Framebuffer::new(w, h);
+        if args.view == "a11y-focus" {
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            for _ in 0..40 {
+                if app.a11y.focused_id() == Some("tool:1") {
+                    break;
+                }
+                app.handle_a11y_key(PKey::Tab, Modifiers::NONE);
+            }
+        }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
         if let Some(parent) = PathBuf::from(&path).parent() {
@@ -4436,6 +4997,15 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Paint"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     let mut dirty = true;
     loop {
         match window.next_event(Duration::from_millis(120)) {
@@ -4496,8 +5066,9 @@ fn main() {
                 modifiers,
             }) => {
                 let primary = modifiers.primary();
-                // Font picker keys win while the dialog is open.
-                if app.font_picker_open {
+                if app.handle_a11y_key(key, modifiers) {
+                    // consumed; redraw below
+                } else if app.font_picker_open {
                     match key {
                         PKey::Escape => app.close_font_picker(false),
                         PKey::Enter => app.close_font_picker(true),
@@ -4671,6 +5242,9 @@ fn main() {
                 dirty = true;
             }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         if dirty {
             let scale = window.scale_factor();
@@ -5126,5 +5700,140 @@ mod gui_wiring_tests {
             selection: None,
         }));
         assert!(!app.is_composing());
+    }
+
+    fn drawn_paint() -> App {
+        let mut app = App::new(ThemeKind::Light, true);
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        app
+    }
+
+    #[test]
+    fn keyboard_traversal_activation_and_roving_tools() {
+        let mut app = drawn_paint();
+        let text = Text::load();
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            assert!(app.handle_a11y_key(PKey::Tab, Modifiers::NONE));
+            let mut fb = Framebuffer::new(1280, 820);
+            draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+            if let Some(id) = app.a11y.focused_id() {
+                seen.push(id.to_string());
+            }
+            if app.a11y.focused_id() == Some("tool:1") {
+                break;
+            }
+        }
+        assert_eq!(app.a11y.focused_id(), Some("tool:1"), "{seen:?}");
+        assert!(seen.iter().any(|id| id.starts_with("theme:")), "{seen:?}");
+        // Arrow inside Tools roving group selects the tool.
+        assert!(app.handle_a11y_key(PKey::Right, Modifiers::NONE));
+        assert_eq!(app.a11y.focused_id(), Some("tool:2"));
+        assert_eq!(app.tool, Tool::Spray);
+        // Alt+S focuses Save PNG; Enter activates (status changes
+        // or file written under the demo path name in cwd-free
+        // status text — assert focus + consumption only).
+        assert!(app.handle_a11y_key(
+            PKey::Char('s'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert_eq!(app.a11y.focused_id(), Some("save-png"));
+    }
+
+    #[test]
+    fn canvas_cursor_keyboard_drawing() {
+        let mut app = drawn_paint();
+        assert!(app.a11y.focus("canvas"));
+        app.cursor_canvas = Some((100, 100));
+        assert!(app.handle_a11y_key(PKey::Right, Modifiers::NONE));
+        assert_eq!(app.cursor_canvas, Some((110, 100)));
+        let before = app.canvas.get(110, 100).unwrap();
+        assert!(app.handle_a11y_key(PKey::Enter, Modifiers::NONE));
+        assert_ne!(app.canvas.get(110, 100).unwrap(), before);
+    }
+
+    #[test]
+    fn atspi_tree_roles_names_audit_and_commands() {
+        let mut app = drawn_paint();
+        for (_rect, id, meta) in app.hits.entries() {
+            assert_ne!(meta.label, id, "unnamed control {id}");
+            assert!(!meta.label.trim().is_empty(), "{id}");
+        }
+        let mut ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), app.hits.len(), "duplicate control ids");
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Paint", Rect::new(0.0, 0.0, 1280.0, 820.0));
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "{issues:?}"
+        );
+        let node = node.expect("published tree");
+        let role_name = |id: &str| {
+            let n = node
+                .find_by_action_id(id)
+                .unwrap_or_else(|| panic!("missing node {id}"));
+            (
+                ui::atspi::AtspiRole::from_role(n.role).name(),
+                n.name.clone(),
+                n.state.selected,
+                n.state.checked,
+            )
+        };
+        assert_eq!(role_name("tool:1").0, "radio button");
+        assert!(role_name("tool:1").2 && role_name("tool:1").3);
+        assert!(role_name("tool:1").1.contains("Brush"));
+        assert_eq!(role_name("canvas").0, "image");
+        assert_eq!(role_name("path-field").0, "entry");
+        assert_eq!(role_name("fill-toggle").0, "toggle button");
+        // AT commands route through activation / set-text / selection.
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "tool:4".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.tool, Tool::Fill);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "hex-field".into(),
+            text: "#112233".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.color & 0xffffff, 0x112233);
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Tools".into(),
+            index: 0,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.tool, Tool::Pencil);
+        assert!(!app.poll_a11y_commands());
+    }
+
+    #[test]
+    fn font_picker_modal_semantics_only_dialog_controls() {
+        let mut app = drawn_paint();
+        app.tool = Tool::Text;
+        app.open_font_picker();
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        assert!(app.hits.len() > 3);
+        assert!(
+            app.hits.entries().all(|(_, id, _)| id.starts_with("font")),
+            "modal leaked underlying controls"
+        );
+        let (_node, issues) = app
+            .a11y
+            .publish("Crabby Paint", Rect::new(0.0, 0.0, 1280.0, 820.0));
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "{issues:?}"
+        );
     }
 }
