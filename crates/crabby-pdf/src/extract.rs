@@ -13,8 +13,9 @@
 //! Honest scope: positions are in *text space* points with the
 //! origin at the first `BT` — the CTM (`cm`) is tracked as a
 //! simple translate/scale, rotation is reported via run order
-//! only, and Form XObject text (`Do`) is not entered (same limit
-//! as scan). That is enough for the overwhelmingly common
+//! only, and Form XObject text (`Do`) is not entered here (this
+//! entry point has no object map to resolve `Do` against; the
+//! scan layer's page text does enter forms). That is enough for the overwhelmingly common
 //! single-column and simple two-column documents; complex
 //! magazine layout will still interleave.
 

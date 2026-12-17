@@ -39,8 +39,17 @@
 //!   Unicode; fonts without a CMap fall back to WinAnsi-ish
 //!   byte decoding. Font resources are resolved through the
 //!   page's `/Resources` (inline or referenced, inherited from
-//!   page-tree parents). Text drawn inside Form XObjects
-//!   (`Do`) is not extracted yet.
+//!   page-tree parents). Form XObjects (`/Subtype /Form` invoked
+//!   with `Do` — where producers put repeated headers, logos and
+//!   whole imported pages) are entered recursively in drawing
+//!   order, with the form's own `/Resources` shadowing the
+//!   page's by name; image/PS XObjects carry no extractable
+//!   text and are skipped. Recursion is depth-, cycle- and
+//!   total-size-capped so a self-referencing or fan-out form
+//!   cannot hang or blow up extraction; a form past a cap is
+//!   skipped, never half-faked. Optional-content (layer)
+//!   visibility is not evaluated: text in a hidden layer
+//!   extracts like visible text (same for page content).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -1460,8 +1469,21 @@ fn page_text(page_num: u32, page: &Object, objects: &HashMap<u32, Object>) -> St
             }
         }
     }
-    let fonts = page_fonts(page_num, page, objects);
-    extract_text_with_fonts(&content, &fonts).trim().to_string()
+    let resources = page_resources(page_num, page, objects);
+    let mut out = String::new();
+    let mut budget = MAX_FORM_EXPANSION_BYTES;
+    extract_content(
+        &content,
+        &resources,
+        &resources,
+        objects,
+        0,
+        &mut Vec::new(),
+        &mut budget,
+        None,
+        &mut out,
+    );
+    out.trim().to_string()
 }
 
 /// Filter-decode an object stream (FlateDecode via the render
@@ -1477,36 +1499,121 @@ fn decode_stream(obj: &Object, stream: &[u8]) -> Vec<u8> {
 
 // ---------------------------------------------------------- font / ToUnicode resolution
 
-/// Resource name -> ToUnicode map for every font on this page
-/// that carries one. Resolution walks the page dict then its
+/// Fonts + XObjects visible to one content stream (a page, or
+/// a Form XObject entered from it). `font_names` tracks every
+/// defined font name, including ones without a ToUnicode map,
+/// so a closer definition shadows a caller's same-named font
+/// instead of silently inheriting its CMap.
+#[derive(Clone, Default)]
+struct TextResources {
+    fonts: HashMap<String, crate::cmap::ToUnicode>,
+    font_names: HashSet<String>,
+    xobjects: HashMap<String, u32>,
+}
+
+impl TextResources {
+    /// Merge one dict's `/Resources` (page, page-tree node or
+    /// form dict) into `self`; names already present win, so
+    /// callers merge closest-first.
+    fn merge_resources(&mut self, dict: &str, objects: &HashMap<u32, Object>) {
+        if let Some(font_dict) = resources_category_dict(dict, objects, "Font") {
+            for (name, font_dict_text) in font_entries(&font_dict, objects) {
+                if !self.font_names.insert(name.clone()) {
+                    continue;
+                }
+                if let Some(cmap) = font_tounicode(&font_dict_text, objects) {
+                    self.fonts.insert(name, cmap);
+                }
+            }
+        }
+        if let Some(xobj_dict) = resources_category_dict(dict, objects, "XObject") {
+            for (name, num) in xobject_entries(&xobj_dict) {
+                self.xobjects.entry(name).or_insert(num);
+            }
+        }
+    }
+
+    /// Resources for entering a Form XObject, called on the
+    /// *page* resources: the form's own `/Resources` shadow the
+    /// page's by name, the page's fill the gaps (a form with no
+    /// `/Resources` at all uses the page's, per ISO 32000
+    /// \u{00a7}8.10.1 — notably not an enclosing form's, whose
+    /// same-named fonts must not leak into a nested form).
+    fn for_form(&self, form_dict: &str, objects: &HashMap<u32, Object>) -> TextResources {
+        let mut out = TextResources::default();
+        out.merge_resources(form_dict, objects);
+        for (name, cmap) in &self.fonts {
+            if !out.font_names.contains(name) {
+                out.fonts.insert(name.clone(), cmap.clone());
+            }
+        }
+        out.font_names.extend(self.font_names.iter().cloned());
+        for (name, num) in &self.xobjects {
+            out.xobjects.entry(name.clone()).or_insert(*num);
+        }
+        out
+    }
+}
+
+/// Entries of an `/XObject` dict: (resource name, object
+/// number). XObjects are streams, hence always indirect; an
+/// inline dict value is malformed and skipped.
+fn xobject_entries(xobj_dict: &str) -> Vec<(String, u32)> {
+    let bytes = xobj_dict.as_bytes();
+    let mut entries = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'/' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < bytes.len()
+            && !bytes[end].is_ascii_whitespace()
+            && !matches!(
+                bytes[end],
+                b'/' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'%'
+            )
+        {
+            end += 1;
+        }
+        if end == start {
+            i += 1;
+            continue;
+        }
+        let name = unescape_name(&xobj_dict[start..end]);
+        let rest = xobj_dict[end..].trim_start();
+        if rest.starts_with("<<") {
+            match extract_balanced_dict(rest) {
+                Some((_, used)) => i = xobj_dict.len() - rest.len() + used,
+                None => break,
+            }
+        } else {
+            if let Some(num) = parse_ref(rest) {
+                entries.push((name, num));
+            }
+            i = end;
+        }
+    }
+    entries
+}
+
+/// Fonts + XObjects for a page: its own `/Resources`, then the
 /// `/Parent` chain (Resources are inheritable); a name defined
 /// closer to the page shadows the same name on an ancestor,
-/// even when the closer font has no CMap. `/Resources` and
-/// `/Font` may each be an indirect reference or an inline dict,
-/// and a font entry may itself be inline. Font dictionaries
-/// inside object streams resolve through the same object map
-/// as everything else.
-fn page_fonts(
-    page_num: u32,
-    page: &Object,
-    objects: &HashMap<u32, Object>,
-) -> HashMap<String, crate::cmap::ToUnicode> {
-    let mut fonts = HashMap::new();
-    let mut seen_names: HashSet<String> = HashSet::new();
+/// even when the closer font has no CMap. `/Resources`, `/Font`
+/// and `/XObject` may each be an indirect reference or an
+/// inline dict, and a font entry may itself be inline. Font
+/// dictionaries inside object streams resolve through the same
+/// object map as everything else.
+fn page_resources(page_num: u32, page: &Object, objects: &HashMap<u32, Object>) -> TextResources {
+    let mut resources = TextResources::default();
     let mut visited: HashSet<u32> = HashSet::new();
     visited.insert(page_num);
     let mut dict = page.dict.clone();
     for _ in 0..32 {
-        if let Some(font_dict) = resources_font_dict(&dict, objects) {
-            for (name, font_dict_text) in font_entries(&font_dict, objects) {
-                if !seen_names.insert(name.clone()) {
-                    continue;
-                }
-                if let Some(cmap) = font_tounicode(&font_dict_text, objects) {
-                    fonts.insert(name, cmap);
-                }
-            }
-        }
+        resources.merge_resources(&dict, objects);
         match dict_ref(&dict, "Parent") {
             Some(parent) if visited.insert(parent) => match objects.get(&parent) {
                 Some(obj) => dict = obj.dict.clone(),
@@ -1515,14 +1622,18 @@ fn page_fonts(
             _ => break,
         }
     }
-    fonts
+    resources
 }
 
-/// The `/Font` dictionary text inside a page/page-tree dict's
+/// The `/Font` or `/XObject` dictionary text inside a dict's
 /// `/Resources`, resolving references and inline dicts.
-fn resources_font_dict(dict: &str, objects: &HashMap<u32, Object>) -> Option<String> {
+fn resources_category_dict(
+    dict: &str,
+    objects: &HashMap<u32, Object>,
+    category: &str,
+) -> Option<String> {
     let resources = dict_value_dict(dict, "Resources", objects)?;
-    dict_value_dict(&resources, "Font", objects)
+    dict_value_dict(&resources, category, objects)
 }
 
 /// Value of `/Key` as dictionary text: `N G R` resolves through
@@ -1691,13 +1802,66 @@ pub fn extract_text(content: &[u8]) -> String {
 
 /// As [`extract_text`], decoding each string through the
 /// ToUnicode CMap of the font selected by the most recent `Tf`
-/// operator (resource name -> map, from [`page_fonts`]). Fonts
-/// without a map — and text shown before any `Tf` — fall back
-/// to WinAnsi-ish byte decoding, as before.
+/// operator (resource name -> map). Fonts without a map — and
+/// text shown before any `Tf` — fall back to WinAnsi-ish byte
+/// decoding, as before. This entry point has no object map, so
+/// `Do` cannot be resolved here; page extraction
+/// ([`page_text`]) enters Form XObjects.
 pub fn extract_text_with_fonts(
     content: &[u8],
     fonts: &HashMap<String, crate::cmap::ToUnicode>,
 ) -> String {
+    let resources = TextResources {
+        fonts: fonts.clone(),
+        font_names: fonts.keys().cloned().collect(),
+        xobjects: HashMap::new(),
+    };
+    let mut out = String::new();
+    let mut budget = 0;
+    extract_content(
+        content,
+        &resources,
+        &resources,
+        &HashMap::new(),
+        0,
+        &mut Vec::new(),
+        &mut budget,
+        None,
+        &mut out,
+    );
+    out
+}
+
+/// Deepest Form XObject nesting entered (real producers nest a
+/// handful deep; the cap only stops pathological files).
+const MAX_FORM_DEPTH: usize = 16;
+/// Total decoded Form XObject bytes entered per page. A header
+/// form reused on a page is kilobytes; 16 MiB is far past any
+/// legitimate page while bounding fan-out bombs (one form
+/// invoking many copies of another).
+const MAX_FORM_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
+
+/// Extract shown text from one content stream into `out`,
+/// entering Form XObjects at `Do` in drawing order. `stack`
+/// holds the form object numbers currently open (a form that
+/// invokes itself, directly or through a cycle, is entered
+/// once and the recursive invocation skipped); `budget` is the
+/// remaining decoded-form bytes for the page. The caller's
+/// font selection is inherited into the form (text state is
+/// part of the graphics state `Do` saves/restores) and is
+/// unaffected by whatever the form selects.
+#[allow(clippy::too_many_arguments)]
+fn extract_content(
+    content: &[u8],
+    resources: &TextResources,
+    page_resources: &TextResources,
+    objects: &HashMap<u32, Object>,
+    depth: usize,
+    stack: &mut Vec<u32>,
+    budget: &mut usize,
+    inherited_font: Option<String>,
+    out: &mut String,
+) {
     #[derive(Clone)]
     enum Tok {
         /// Raw string bytes; decoded at show time, when the
@@ -1767,16 +1931,15 @@ pub fn extract_text_with_fonts(
     }
 
     let decode = |bytes: &[u8], font: &Option<String>| -> String {
-        match font.as_ref().and_then(|name| fonts.get(name)) {
+        match font.as_ref().and_then(|name| resources.fonts.get(name)) {
             Some(cmap) => cmap.decode(bytes),
             None => decode_pdf_string(bytes),
         }
     };
 
-    let mut out = String::new();
     let mut last_str: Option<Vec<u8>> = None;
     let mut last_name: Option<String> = None;
-    let mut current_font: Option<String> = None;
+    let mut current_font: Option<String> = inherited_font;
     let mut array: Vec<Tok> = Vec::new();
     let mut in_array = false;
     for tok in toks {
@@ -1819,11 +1982,127 @@ pub fn extract_text_with_fonts(
                         out.push('\n');
                     }
                 }
+                "Do" => {
+                    if let Some(name) = last_name.take() {
+                        enter_form(
+                            &name,
+                            resources,
+                            page_resources,
+                            objects,
+                            depth,
+                            stack,
+                            budget,
+                            &current_font,
+                            out,
+                        );
+                    }
+                }
                 _ => {}
             },
         }
     }
-    out
+}
+
+/// Enter the Form XObject named `name` at a `Do`, appending its
+/// text to `out` between newline separators (a form is a
+/// self-contained drawing — header, logo block, imported page —
+/// so its text must not fuse with the caller's words). Unknown
+/// names, image/PS XObjects, missing/truncated streams,
+/// unsupported stream filters, cycles and cap overruns are all
+/// skipped silently: the page text simply lacks that form,
+/// exactly as it did before forms were entered, and never
+/// contains garbage decoded from a stream we cannot read.
+#[allow(clippy::too_many_arguments)]
+fn enter_form(
+    name: &str,
+    resources: &TextResources,
+    page_resources: &TextResources,
+    objects: &HashMap<u32, Object>,
+    depth: usize,
+    stack: &mut Vec<u32>,
+    budget: &mut usize,
+    current_font: &Option<String>,
+    out: &mut String,
+) {
+    if depth >= MAX_FORM_DEPTH || *budget == 0 {
+        return;
+    }
+    let Some(&num) = resources.xobjects.get(name) else {
+        return;
+    };
+    if stack.contains(&num) {
+        return;
+    }
+    let Some(obj) = objects.get(&num) else {
+        return;
+    };
+    // Only Form XObjects carry a content stream of text. The
+    // subtype value must be exactly /Form (not /FormSomething).
+    let is_form = find_key(&obj.dict, "/Subtype").is_some_and(|pos| {
+        let rest = obj.dict[pos + "/Subtype".len()..].trim_start();
+        rest.strip_prefix("/Form").is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || matches!(c, '/' | '<' | '>' | '[' | ']'))
+        })
+    });
+    if !is_form {
+        return;
+    }
+    // decode_stream only really decodes FlateDecode; a form
+    // behind another filter (LZW, ASCII85, ...) would extract
+    // as garbage, so skip it instead.
+    if let Some(pos) = find_key(&obj.dict, "/Filter") {
+        let rest = &obj.dict[pos + "/Filter".len()..];
+        let end = rest.find(">>").unwrap_or(rest.len());
+        let filters = &rest[..end];
+        let names: Vec<&str> = filters
+            .split('/')
+            .skip(1)
+            .map(|n| {
+                n.trim()
+                    .split(|c: char| c.is_whitespace() || matches!(c, ']' | '>' | '['))
+                    .next()
+                    .unwrap_or("")
+            })
+            .collect();
+        if names.iter().any(|n| !matches!(*n, "FlateDecode" | "Fl")) {
+            return;
+        }
+    }
+    let Some(stream) = &obj.stream else {
+        return;
+    };
+    let decoded = decode_stream(obj, stream);
+    if decoded.len() > *budget {
+        return;
+    }
+    *budget -= decoded.len();
+    let form_resources = page_resources.for_form(&obj.dict, objects);
+    let before = out.len();
+    if !out.is_empty() && !out.ends_with(|c: char| c.is_whitespace()) {
+        out.push('\n');
+    }
+    stack.push(num);
+    extract_content(
+        &decoded,
+        &form_resources,
+        page_resources,
+        objects,
+        depth + 1,
+        stack,
+        budget,
+        current_font.clone(),
+        out,
+    );
+    stack.pop();
+    if out.len() == before {
+        // Form carried no text; drop the separator we added.
+        out.truncate(before);
+    } else if !out.ends_with(|c: char| c.is_whitespace()) {
+        out.push('\n');
+    }
 }
 
 #[cfg(test)]
@@ -2354,5 +2633,211 @@ mod tests {
             &fonts,
         );
         assert_eq!(text.trim(), "\u{3a9}raw\u{3a9}");
+    }
+
+    #[test]
+    fn form_xobject_text_extracted_in_drawing_order() {
+        // Header-style form with its own resources: its /F1 is a
+        // CID font with ToUnicode (the page /F1 is plain
+        // Helvetica — same name, different font, must not leak
+        // either way). The form invokes a nested form with no
+        // /Resources of its own, which therefore resolves /F1
+        // against the page (Helvetica), not the enclosing form's
+        // CID font. The page also draws
+        // an image XObject whose stream bytes contain fake text
+        // operators, and selects the form by an escaped name.
+        let cmap = b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+            1 beginbfchar <0001> <03A9> endbfchar";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources << /Font << /F1 7 0 R >> \
+                              /XObject << /Fm1 5 0 R /Im1 8 0 R >> >> \
+               /Contents 4 0 R >>"
+                .to_vec(),
+            stream_obj(
+                "",
+                b"BT /F1 12 Tf (Before) Tj ET q /Fm#31 Do Q /Im1 Do \
+                  /Nope Do BT (After) Tj ET",
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 50] \
+                 /Resources << /Font << /F1 6 0 R >> \
+                                /XObject << /Inner 9 0 R >> >>",
+                b"BT /F1 12 Tf <0001> Tj ET /Inner Do",
+            ),
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEE+Subset \
+               /ToUnicode 10 0 R >>"
+                .to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            stream_obj(
+                "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                b"BT (fake image text) Tj ET",
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 20]",
+                b"BT /F1 12 Tf (inner) Tj ET",
+            ),
+            stream_obj("", cmap),
+        ];
+        let s = scan(&make_pdf(&objects));
+        assert!(s.complete, "{:?}", s.error);
+        let text = &s.page_texts[0];
+        let pos = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing from {text:?}"))
+        };
+        assert!(pos("Before") < pos("\u{3a9}"), "{text:?}");
+        assert!(pos("\u{3a9}") < pos("inner"), "{text:?}");
+        assert!(pos("inner") < pos("After"), "{text:?}");
+        assert!(!text.contains("fake image text"), "{text:?}");
+    }
+
+    #[test]
+    fn form_cycles_terminate_and_repeats_still_extract() {
+        // A invokes B, B invokes A and itself: the recursive
+        // invocations are skipped, but invoking A a second time
+        // from the page (a repeated header) extracts again.
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources << /XObject << /A 5 0 R /B 6 0 R >> >> \
+               /Contents 4 0 R >>"
+                .to_vec(),
+            stream_obj("", b"/A Do /A Do"),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 20]",
+                b"BT (alpha) Tj ET /B Do",
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 20]",
+                b"BT (beta) Tj ET /A Do /B Do",
+            ),
+        ];
+        let s = scan(&make_pdf(&objects));
+        assert_eq!(
+            s.page_texts[0].matches("alpha").count(),
+            2,
+            "{:?}",
+            s.page_texts
+        );
+        assert_eq!(
+            s.page_texts[0].matches("beta").count(),
+            2,
+            "{:?}",
+            s.page_texts
+        );
+    }
+
+    #[test]
+    fn form_font_shadowing_filter_and_malformed_forms() {
+        // Page /F1 has a ToUnicode map (<0001> -> Omega). Form
+        // /Shadow redefines /F1 as a plain font with no map: its
+        // <0001> must NOT decode through the page map. Form
+        // /Inherit defines no fonts: the page map applies. An
+        // LZW-filtered form, a /FormX subtype and a form with an
+        // unterminated literal are skipped/handled without
+        // garbage or a hang.
+        let cmap = b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+            1 beginbfchar <0001> <03A9> endbfchar";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources << /Font << /F1 11 0 R >> \
+                              /XObject << /Shadow 5 0 R /Inherit 6 0 R \
+                                          /Lzw 7 0 R /NotForm 8 0 R \
+                                          /Broken 9 0 R >> >> \
+               /Contents 4 0 R >>"
+                .to_vec(),
+            stream_obj(
+                "",
+                b"BT (start) Tj ET /Shadow Do /Inherit Do /Lzw Do \
+                  /NotForm Do /Broken Do BT (end) Tj ET",
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 20] \
+                 /Resources << /Font << /F1 10 0 R >> >>",
+                b"BT /F1 12 Tf <0001> Tj (shadow) Tj ET",
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 20]",
+                b"BT /F1 12 Tf <0001> Tj ET",
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 20] \
+                 /Filter /LZWDecode",
+                b"BT (lzw garbage) Tj ET",
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /FormX /BBox [0 0 100 20]",
+                b"BT (not a form) Tj ET",
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 20]",
+                b"BT (unterminated",
+            ),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type0 /ToUnicode 12 0 R >>".to_vec(),
+            stream_obj("", cmap),
+        ];
+        let pdf = make_pdf(&objects);
+        let s = scan(&pdf);
+        let text = &s.page_texts[0];
+        assert_eq!(
+            text.matches("\u{3a9}").count(),
+            1,
+            "only inherited: {text:?}"
+        );
+        assert!(text.contains("shadow"), "{text:?}");
+        assert!(!text.contains("lzw garbage"), "{text:?}");
+        assert!(!text.contains("not a form"), "{text:?}");
+        assert!(text.contains("start") && text.contains("end"), "{text:?}");
+        // Every truncation of the whole file scans without panic.
+        for cut in (0..pdf.len()).step_by(7) {
+            let _ = scan(&pdf[..cut]);
+        }
+    }
+
+    #[test]
+    fn form_nesting_depth_is_capped() {
+        // A 24-deep chain of forms, each invoking the next:
+        // extraction enters MAX_FORM_DEPTH levels and stops,
+        // rather than following a pathological producer file
+        // arbitrarily deep.
+        let depth = 24usize;
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources << /XObject << /Next 5 0 R >> >> \
+               /Contents 4 0 R >>"
+                .to_vec(),
+            stream_obj("", b"/Next Do"),
+        ];
+        for level in 0..depth {
+            let next = 6 + level;
+            objects.push(stream_obj(
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 100 20] \
+                     /Resources << /XObject << /Next {next} 0 R >> >>"
+                ),
+                format!("BT (level{level}) Tj ET /Next Do").as_bytes(),
+            ));
+        }
+        let s = scan(&make_pdf(&objects));
+        let text = &s.page_texts[0];
+        assert!(text.contains("level0"), "{text:?}");
+        assert!(
+            text.contains(&format!("level{}", MAX_FORM_DEPTH - 1)),
+            "{text:?}"
+        );
+        assert!(
+            !text.contains(&format!("level{MAX_FORM_DEPTH}")),
+            "past the cap: {text:?}"
+        );
     }
 }
