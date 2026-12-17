@@ -255,8 +255,14 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                     | "read_revision"
                     | "diff_revision"
             )
-            | ("pdf", "page_text" | "search" | "info")
-            | ("archive", "read_entry" | "list" | "test_integrity")
+            | (
+                "pdf",
+                "page_text" | "search" | "info" | "list_attachments" | "extract_attachment"
+            )
+            | (
+                "archive",
+                "read_entry" | "list" | "test_integrity" | "health"
+            )
             | (
                 "backup",
                 "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
@@ -3187,6 +3193,8 @@ impl SemanticApp for PdfApp {
                 ),
                 destructive("remove_annotation", &[("id", "integer", true)]),
                 destructive("clear_annotations", &[]),
+                verb("list_attachments", false, &[]),
+                verb("extract_attachment", false, &[("index", "integer", true)]),
                 destructive("save_annotations", &[]),
             ],
             vec![extra(
@@ -3352,6 +3360,41 @@ impl SemanticApp for PdfApp {
                     ]),
                 )
             }
+            "list_attachments" => {
+                let items = self.api.list_attachments().map_err(classify)?;
+                ok_read(Json::obj(vec![(
+                    "attachments",
+                    Json::Arr(
+                        items
+                            .iter()
+                            .map(|a| {
+                                Json::obj(vec![
+                                    ("name", Json::s(&a.name)),
+                                    (
+                                        "description",
+                                        a.description.as_deref().map(Json::s).unwrap_or(Json::Null),
+                                    ),
+                                    ("mime", a.mime.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                                    ("size", Json::Num(a.size as f64)),
+                                    (
+                                        "error",
+                                        a.error.as_deref().map(Json::s).unwrap_or(Json::Null),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "extract_attachment" => {
+                let index = arg_u64(args, "index")? as usize;
+                let data = self.api.extract_attachment(index, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("index", Json::Num(index as f64)),
+                    ("size", Json::Num(data.len() as f64)),
+                    ("data_base64", Json::s(crabby_core::base64_encode(&data))),
+                ]))
+            }
             "save_annotations" => {
                 let path = self
                     .api
@@ -3462,6 +3505,7 @@ impl SemanticApp for ArchiveApp {
             &[
                 verb("list", false, &[("query", "string", false)]),
                 verb("probe", false, &[]),
+                verb("health", false, &[]),
                 verb("test_integrity", false, &[]),
                 verb("read_entry", false, &[("index", "integer", true)]),
                 destructive(
@@ -3540,6 +3584,47 @@ impl SemanticApp for ArchiveApp {
                     (
                         "warnings",
                         Json::Arr(probe.warnings.iter().map(Json::s).collect()),
+                    ),
+                ]))
+            }
+            "health" => {
+                let h = self.api.health().map_err(classify)?;
+                let strs = |v: &[String]| Json::Arr(v.iter().map(Json::s).collect());
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(h.summary())),
+                    ("clean", Json::Bool(h.is_clean())),
+                    ("files", Json::Num(h.files as f64)),
+                    ("directories", Json::Num(h.directories as f64)),
+                    ("total_unpacked", Json::Num(h.total_unpacked as f64)),
+                    ("total_packed_known", Json::Num(h.total_packed_known as f64)),
+                    ("packed_unknown", Json::Num(h.packed_unknown as f64)),
+                    (
+                        "savings_ratio",
+                        h.savings_ratio.map(Json::Num).unwrap_or(Json::Null),
+                    ),
+                    ("empty_files", Json::Num(h.empty_files as f64)),
+                    ("encrypted", Json::Num(h.encrypted as f64)),
+                    ("links", Json::Num(h.links as f64)),
+                    ("split", Json::Num(h.split as f64)),
+                    ("duplicate_names", strs(&h.duplicate_names)),
+                    (
+                        "case_collisions",
+                        Json::Arr(h.case_collisions.iter().map(|g| strs(g)).collect()),
+                    ),
+                    ("unsafe_names", strs(&h.unsafe_names)),
+                    (
+                        "largest",
+                        Json::Arr(
+                            h.largest
+                                .iter()
+                                .map(|(name, size)| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(name)),
+                                        ("size", Json::Num(*size as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
                     ),
                 ]))
             }
