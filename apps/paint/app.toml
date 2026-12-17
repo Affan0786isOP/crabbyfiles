@@ -7,7 +7,7 @@ schema_version = 1
 name = "Crabby Paint"
 slug = "paint"
 tier = 1  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
-pitch = "Lightweight raster drawing — brush, shapes and fill on a layers-free canvas, in pure Rust."
+pitch = "Lightweight raster drawing — brush, shapes, fill and layers on Crabby's own engine, in pure Rust."
 category = "graphics"
 accent = "#E45C9E"  # proposal, pending owner/brand confirmation
 icon_master = "assets/icons/suite/crabby-paint.svg"
@@ -29,7 +29,7 @@ targets = ["windows", "linux", "macos"]
 status = "not-yet-standalone-released"
 
 [listing]
-short_description = "Lightweight raster drawing — brush, shapes and fill on a layers-free canvas, in pure Rust."
+short_description = "Lightweight raster drawing — brush, shapes, fill and layers on Crabby's own engine, in pure Rust."
 long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
 keywords = ["paint", "drawing", "image editor"]
 license = "MIT"
@@ -49,7 +49,7 @@ update_channel = "paint-stable"
 tag_prefix = "paint-v"
 
 [limits]
-honest_limits = ["Layers-free by design; not a Photoshop/GIMP replacement.", "Not yet released as a standalone download."]
+honest_limits = ["A focused drawing tool, not a Photoshop/GIMP replacement.", "Not yet released as a standalone download."]
 
 [owner]
 todo = ["Confirm accent color (proposal).", "Decide default-handler claim vs Crabby Viewer for image types."]

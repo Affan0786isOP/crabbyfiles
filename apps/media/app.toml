@@ -7,7 +7,7 @@ schema_version = 1
 name = "Crabby Media"
 slug = "media"
 tier = 1  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
-pitch = "A music and video player with a local library, on Crabby's pure-Rust engine — no C codecs stack."
+pitch = "A music and video player with a local library, on Crabby's pure-Rust engine — no C codec stack."
 category = "media-player"
 accent = "#8E44AD"  # proposal, pending owner/brand confirmation
 icon_master = "assets/icons/suite/crabby-media.svg"
@@ -29,7 +29,7 @@ targets = ["windows", "linux", "macos"]
 status = "not-yet-standalone-released"
 
 [listing]
-short_description = "A music and video player with a local library, on Crabby's pure-Rust engine — no C codecs stack."
+short_description = "A music and video player with a local library, on Crabby's pure-Rust engine — no C codec stack."
 long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
 keywords = ["media player", "music player", "video player"]
 license = "MIT"

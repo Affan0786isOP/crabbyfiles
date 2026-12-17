@@ -131,17 +131,43 @@ resolve it.
 
 ## Validation rules (enforced by `app_manifest.py check`)
 
-- `schema_version == 1`; every required section/key present.
-- Slugs unique, well-formed, and equal to their directory names.
+Schema v1 is **closed and type-strict**: manifest fields feed
+installer/listing/website generators, so unknown sections/keys,
+wrong types (including `tier = true`), and merely plausible values
+are errors. Adding a field is a schema change in this doc and the
+tool together.
+
+- `schema_version == 1`; every required section/key present; no
+  unknown sections or keys; sections are tables, strings are
+  strings, lists are lists of strings without duplicates.
+- Slugs unique, well-formed, and equal to their directory names;
+  display names unique.
 - `tier ∈ {1,2,3}`; name follows `Crabby X`; pitch 20–160 chars;
-  category known; accent `#RRGGBB`; icon master exists on disk.
-- `package_id == binary_name == crabby-<slug>`; `crate_path` exists;
-  `crate_name` and `current_version` match the crate's `Cargo.toml`.
+  category known; accent `#RRGGBB`; icon master is an existing
+  repo-relative SVG (absolute or repo-escaping paths rejected —
+  same for `crate_path` and `screenshots_dir`).
+- `package_id == binary_name == crabby-<slug>`; `crate_path` exists
+  and is claimed by exactly one manifest; `crate_name` and
+  `current_version` match the crate's `Cargo.toml`.
+- Status fields use fixed vocabularies, so a manifest cannot claim
+  a state the project has not reached: associations
+  `proposed-owner-confirm|registered`, platforms
+  `not-yet-standalone-released|released-prerelease-unsigned|released-signed`,
+  website `planned|live|live-as-homepage`, long description
+  `owner-fill-in|hand-written`.
+- Listing identity is pinned: license `MIT`, homepage the suite
+  hub, `page_url` exactly `https://crabbyfiles.com/apps/<slug>`,
+  support the one repo tracker. No free-form URLs into listings.
 - Platform targets valid; `website.path == /apps/<slug>`;
   screenshots dir exists (warning if not yet).
 - `tag_prefix == <slug>-v`; `update_channel == <slug>-stable`;
-  version is semver; `honest_limits` non-empty; extensions lowercase
-  without dots.
+  `version_source == crate Cargo.toml`; version is strict semver;
+  `honest_limits` is a non-empty list of non-empty strings.
+- Extensions match `[a-z0-9][a-z0-9+_-]*` (lowercase, no dot);
+  MIME types are well-formed `type/subtype`; `default_for` entries
+  are extensions the app lists, claimed by at most one app.
+- Committed `generated/*.json` must match the generator byte for
+  byte; drift (hand-edits, stale regeneration) fails `check`.
 
 ## What this does not do yet (owed, testing-at-end)
 

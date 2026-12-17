@@ -49,7 +49,7 @@ update_channel = "store-stable"
 tag_prefix = "store-v"
 
 [limits]
-honest_limits = ["Catalog covers the Crabby suite; not a general third-party app store.", "Not yet released as a standalone download."]
+honest_limits = ["Catalog covers the Crabby suite; not a general third-party app store.", "No production signing key or update server yet; signed-manifest verification is proven locally with test keys.", "Not yet released as a standalone download."]
 
 [owner]
 todo = ["Confirm accent color (proposal)."]
