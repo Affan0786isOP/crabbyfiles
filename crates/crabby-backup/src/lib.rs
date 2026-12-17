@@ -5,21 +5,30 @@
 //!
 //! ```text
 //! <destination>/<job-id>/snapshots/<snapshot-id>/manifest.txt
-//! <destination>/<job-id>/snapshots/<snapshot-id>/files/<rel-path>...
+//! <destination>/<job-id>/snapshots/<snapshot-id>/files/<empty dirs>
+//! <destination>/<job-id>/chunks/<2-hex>/<62-hex>   (chunk store)
 //! <destination>/<job-id>/history.log
 //! ```
 //!
 //! Every file in a snapshot is recorded in the manifest with its size,
 //! modification time and SHA-256 (foundation's audited pure-Rust
-//! `crypto::Sha256`, ADR 0002). A run first scans and hashes the
-//! sources, diffs them against the previous snapshot
-//! (added / changed / deleted / unchanged), then copies only the
-//! added+changed files; unchanged files are hard-linked from the
-//! previous snapshot when the filesystem allows it (falling back to a
-//! copy, which is then reported as copied, never hidden). The new
-//! snapshot is built in a `.partial-` directory and renamed into
-//! place, so an interrupted run never leaves a half snapshot that
-//! looks complete.
+//! `crypto::Sha256`, ADR 0002). File content is stored once in the
+//! job's content-addressed chunk store ([`dedup`]): content-defined
+//! chunking splits each file, chunks are kept under their SHA-256,
+//! and the manifest records the ordered chunk references, so
+//! unchanged files, duplicate files and unchanged regions of edited
+//! files are stored a single time across all snapshots. A run first
+//! scans and hashes the sources, diffs them against the previous
+//! snapshot (added / changed / deleted / unchanged), then ingests
+//! added+changed files (unchanged files reuse the previous chunk
+//! references when the chunks are still present). The new snapshot
+//! is built in a `.partial-` directory and renamed into place, so
+//! an interrupted run never leaves a half snapshot that looks
+//! complete; chunks written by a failed run are unreferenced and
+//! reclaimable by plan-first GC ([`dedup::plan_gc`]), never deleted
+//! implicitly. Manifests written before dedup have no `chunk`
+//! records: those files stay plain under the snapshot's `files/`
+//! folder and verify/restore exactly as before.
 //!
 //! Safety rules, by design:
 //! - Nothing outside `destination/<job-id>/` is ever written by a
@@ -65,6 +74,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use foundation::crypto::Sha256;
 
 pub mod agent;
+pub mod dedup;
+pub use dedup::{
+    chunk_path, chunk_ranges, chunk_refs, execute_gc, plan_gc, ChunkRef, GcChunk, GcPlan, GcReport,
+    CHUNK_MAX_LEN, CHUNK_MIN_LEN,
+};
 pub mod encryption;
 pub use encryption::{
     decrypt_file as decrypt_backup_file, encrypt_file as encrypt_backup_file, inspect_encrypted,
@@ -302,6 +316,11 @@ impl BackupJob {
     pub fn snapshots_dir(&self) -> PathBuf {
         self.job_dir().join("snapshots")
     }
+    /// Content-addressed chunk store shared by all snapshots of
+    /// this job (see [`dedup`]).
+    pub fn chunk_store_dir(&self) -> PathBuf {
+        self.job_dir().join("chunks")
+    }
 
     /// Shape checks that do not touch the filesystem, plus the
     /// source/destination containment rule. Source existence is
@@ -410,6 +429,18 @@ pub struct FileEntry {
     pub size: u64,
     pub modified_unix: u64,
     pub sha256_hex: String,
+    /// Ordered content-addressed chunks holding this file's bytes
+    /// in the job's chunk store (see [`dedup`]). Empty means a
+    /// legacy plain file under the snapshot's `files/` folder
+    /// (manifests written before dedup); a chunked empty file has
+    /// one zero-length chunk, so the two are never ambiguous.
+    pub chunks: Vec<ChunkRef>,
+}
+
+impl FileEntry {
+    pub fn is_chunked(&self) -> bool {
+        !self.chunks.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -484,6 +515,15 @@ impl SnapshotManifest {
                 f.modified_unix,
                 f.sha256_hex
             ));
+            for (i, c) in f.chunks.iter().enumerate() {
+                s.push_str(&format!(
+                    "chunk\t{}\t{}\t{}\t{}\n",
+                    escape(&f.rel_path),
+                    i,
+                    c.sha256_hex,
+                    c.len
+                ));
+            }
         }
         s
     }
@@ -493,6 +533,10 @@ impl SnapshotManifest {
         // created/parent line means a hand-edited or spliced manifest,
         // and silently taking the last one would hide that.
         let mut seen_singletons: Vec<&str> = Vec::new();
+        // `chunk` records collected in file order, attached to
+        // their file records after the parse; indices must run
+        // 0,1,2,... per file exactly as the writer emits them.
+        let mut chunk_records: Vec<(String, usize, ChunkRef)> = Vec::new();
         let mut m = SnapshotManifest {
             version: 0,
             snapshot_id: String::new(),
@@ -591,13 +635,81 @@ impl SnapshotManifest {
                         size: parts[2].parse().map_err(|_| bad("bad size"))?,
                         modified_unix: parts[3].parse().map_err(|_| bad("bad mtime"))?,
                         sha256_hex: parts[4].to_ascii_lowercase(),
+                        chunks: Vec::new(),
                     });
+                }
+                "chunk" => {
+                    if parts.len() != 5 {
+                        return Err(bad("chunk needs rel, index, sha256, len"));
+                    }
+                    let rel_path = unescape(parts[1]);
+                    check_rel_path(&rel_path)?;
+                    if !is_sha256_hex(parts[3]) {
+                        return Err(bad("chunk sha256 is not 64 hex digits"));
+                    }
+                    let index: usize = parts[2].parse().map_err(|_| bad("bad chunk index"))?;
+                    let len: u32 = parts[4].parse().map_err(|_| bad("bad chunk len"))?;
+                    if len as usize > dedup::CHUNK_MAX_LEN {
+                        return Err(bad("chunk len exceeds the format maximum"));
+                    }
+                    if chunk_records
+                        .iter()
+                        .any(|(rel, i, _)| *rel == rel_path && *i == index)
+                    {
+                        return Err(bad(&format!(
+                            "duplicate chunk record {rel_path:?} #{index}"
+                        )));
+                    }
+                    chunk_records.push((
+                        rel_path,
+                        index,
+                        ChunkRef {
+                            sha256_hex: parts[3].to_ascii_lowercase(),
+                            len,
+                        },
+                    ));
                 }
                 other => return Err(bad(&format!("unknown record {other:?}"))),
             }
         }
         if m.version == 0 || m.snapshot_id.is_empty() || m.job_id.is_empty() {
             return invalid("manifest is missing its header");
+        }
+        // Attach chunk records: every record must name a recorded
+        // file, indices must be exactly 0..n-1, lengths must sum
+        // to the file size, and a zero-length chunk is only the
+        // sole chunk of an empty file. Anything else is a spliced
+        // or hand-edited manifest, rejected rather than guessed.
+        for (rel_path, index, chunk) in chunk_records {
+            let Some(file) = m.files.iter_mut().find(|f| f.rel_path == rel_path) else {
+                return invalid(format!(
+                    "manifest chunk record for unknown file {rel_path:?}"
+                ));
+            };
+            if index != file.chunks.len() {
+                return invalid(format!(
+                    "manifest chunk records for {rel_path:?} are out of order or gapped at #{index}"
+                ));
+            }
+            file.chunks.push(chunk);
+        }
+        for f in &m.files {
+            if f.chunks.is_empty() {
+                continue; // legacy plain file
+            }
+            let sum: u64 = f.chunks.iter().map(|c| c.len as u64).sum();
+            if sum != f.size {
+                return invalid(format!(
+                    "manifest chunks for {:?} sum to {sum} bytes, file size is {}",
+                    f.rel_path, f.size
+                ));
+            }
+            if f.chunks.iter().any(|c| c.len == 0) && !(f.chunks.len() == 1 && f.size == 0) {
+                return invalid(format!(
+                    "manifest chunks for {:?} contain a zero-length chunk",
+                    f.rel_path
+                ));
+            }
         }
         // An empty-dir record must not contradict the file list: the
         // same path cannot be both, a directory claimed empty cannot
@@ -803,6 +915,7 @@ fn push_file(scan: &mut ScanResult, rel_path: String, path: PathBuf) -> Result<(
             size,
             modified_unix: modified_unix(&md),
             sha256_hex,
+            chunks: Vec::new(),
         },
         path,
     ));
@@ -1035,7 +1148,7 @@ pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
         }
         let dir = entry.path();
         // A symlinked "snapshot" is never listed (and so never
-        // pruned or hard-linked from): retention must only ever
+        // pruned or restored from): retention must only ever
         // remove real directories inside snapshots/.
         if fs::symlink_metadata(&dir)
             .map(|m| m.file_type().is_symlink() || !m.is_dir())
@@ -1069,11 +1182,20 @@ pub struct RunReport {
     pub snapshot_dir: PathBuf,
     pub manifest: SnapshotManifest,
     pub diff: Diff,
-    /// Files actually copied (added + changed, plus any unchanged
-    /// file whose hard-link failed and had to be copied).
+    /// Files that wrote at least one new chunk to the store.
     pub copied_files: usize,
+    /// Bytes of new chunks written (== `new_chunk_bytes`).
     pub copied_bytes: u64,
-    pub hardlinked_files: usize,
+    /// Files whose every chunk already existed in the store
+    /// (unchanged, duplicated, or fully shared content): they
+    /// cost no new storage.
+    pub fully_deduped_files: usize,
+    pub new_chunks: usize,
+    pub reused_chunks: usize,
+    pub new_chunk_bytes: u64,
+    /// Chunk bytes referenced but not rewritten because the store
+    /// already held them: what deduplication saved this run.
+    pub reused_chunk_bytes: u64,
     /// Empty directories recorded in the manifest (and created
     /// under `files/`), nested ones included.
     pub empty_dirs: usize,
@@ -1083,7 +1205,9 @@ pub struct RunReport {
 
 /// Run one backup now. Creates a new snapshot even if nothing
 /// changed (the manifest is the record that the sources were checked
-/// and matched), hard-linking every unchanged file.
+/// and matched). Content goes to the job's chunk store ([`dedup`]);
+/// unchanged files reuse the previous snapshot's chunk references
+/// when those chunks are still present.
 pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     job.validate()?;
     if !job.enabled {
@@ -1119,41 +1243,70 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
     fs::create_dir_all(&files_root)?;
 
     let unchanged: Vec<&str> = diff.unchanged.iter().map(|s| s.as_str()).collect();
-    let (mut copied_files, mut copied_bytes, mut hardlinked_files) = (0usize, 0u64, 0usize);
-    let build = |copied_files: &mut usize,
-                 copied_bytes: &mut u64,
-                 hardlinked_files: &mut usize|
+    let store = job.chunk_store_dir();
+    let mut stats = dedup::IngestStats::default();
+    let (mut copied_files, mut fully_deduped_files) = (0usize, 0usize);
+    let mut current = current;
+    let build = |current: &mut Vec<FileEntry>,
+                 stats: &mut dedup::IngestStats,
+                 copied_files: &mut usize,
+                 fully_deduped_files: &mut usize|
      -> Result<()> {
         for dir in &scan.empty_dirs {
             fs::create_dir_all(files_root.join(dir))?;
         }
-        for (entry, src) in &scan.files {
-            let dest = files_root.join(&entry.rel_path);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let linked = if unchanged.contains(&entry.rel_path.as_str()) {
-                previous
+        for ((_, src), entry) in scan.files.iter().zip(current.iter_mut()) {
+            // Unchanged file whose previous references are still
+            // in the store: reuse them without re-reading the
+            // source. A missing chunk falls through to ingest,
+            // which re-creates it from the source (self-healing).
+            if unchanged.contains(&entry.rel_path.as_str()) {
+                if let Some(prev) = previous
                     .as_ref()
-                    .map(|p| {
-                        fs::hard_link(p.dir.join("files").join(&entry.rel_path), &dest).is_ok()
+                    .and_then(|p| p.manifest.get(&entry.rel_path))
+                    .filter(|prev| {
+                        prev.is_chunked()
+                            && prev.sha256_hex == entry.sha256_hex
+                            && prev.size == entry.size
+                            && dedup::chunks_present(&store, &prev.chunks)
                     })
-                    .unwrap_or(false)
-            } else {
-                false
-            };
-            if linked {
-                *hardlinked_files += 1;
-            } else {
-                fs::copy(src, &dest)?;
+                {
+                    entry.chunks = prev.chunks.clone();
+                    stats.reused_chunks += prev.chunks.len();
+                    stats.reused_bytes += entry.size;
+                    *fully_deduped_files += 1;
+                    continue;
+                }
+            }
+            let (refs, size, hash, file_stats) = dedup::ingest_file(&store, src)?;
+            if size != entry.size || hash != entry.sha256_hex {
+                return invalid(format!(
+                    "source {:?} changed during backup (scan {} bytes/{}, ingest {} bytes/{}); retry",
+                    entry.rel_path, entry.size, entry.sha256_hex, size, hash
+                ));
+            }
+            entry.chunks = refs;
+            stats.new_chunks += file_stats.new_chunks;
+            stats.reused_chunks += file_stats.reused_chunks;
+            stats.new_bytes += file_stats.new_bytes;
+            stats.reused_bytes += file_stats.reused_bytes;
+            if file_stats.new_chunks > 0 {
                 *copied_files += 1;
-                *copied_bytes += entry.size;
+            } else {
+                *fully_deduped_files += 1;
             }
         }
         Ok(())
     };
-    if let Err(e) = build(&mut copied_files, &mut copied_bytes, &mut hardlinked_files) {
+    if let Err(e) = build(
+        &mut current,
+        &mut stats,
+        &mut copied_files,
+        &mut fully_deduped_files,
+    ) {
         // Best-effort cleanup of the partial we just created.
+        // Chunks already written stay in the store unreferenced;
+        // plan-first GC reclaims them, never an implicit delete.
         let _ = fs::remove_dir_all(&partial);
         let _ = append_history(
             &job.job_dir(),
@@ -1209,8 +1362,12 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
         manifest,
         diff,
         copied_files,
-        copied_bytes,
-        hardlinked_files,
+        copied_bytes: stats.new_bytes,
+        fully_deduped_files,
+        new_chunks: stats.new_chunks,
+        reused_chunks: stats.reused_chunks,
+        new_chunk_bytes: stats.new_bytes,
+        reused_chunk_bytes: stats.reused_bytes,
         empty_dirs: scan.empty_dirs.len(),
         skipped_symlinks: scan.skipped_symlinks,
         skipped_excluded: scan.skipped_excluded,
@@ -1243,6 +1400,14 @@ pub struct VerifyReport {
     /// empty directory. Same tamper signal as `extra` files;
     /// never auto-deleted by verification.
     pub extra_empty_dirs: Vec<String>,
+    /// Chunk references checked / hash-verified in the job's
+    /// chunk store (chunked files only; legacy plain files
+    /// contribute none). A missing/corrupt chunk also flags its
+    /// file in `missing`/`corrupt` above.
+    pub chunks_checked: usize,
+    pub chunks_ok: usize,
+    pub missing_chunks: Vec<String>,
+    pub corrupt_chunks: Vec<String>,
 }
 
 impl VerifyReport {
@@ -1277,8 +1442,11 @@ impl VerifyReport {
     }
 }
 
-/// Re-hash every file in a snapshot and compare with its manifest,
-/// and walk `files/` for content the manifest does not list.
+/// Re-hash every file in a snapshot and compare with its manifest
+/// (chunked files are re-assembled from the job's chunk store,
+/// hash-verifying every chunk and the whole file; legacy plain
+/// files are hashed under `files/`), and walk `files/` for
+/// content the manifest does not list as plain.
 pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
     let text = fs::read_to_string(snapshot_dir.join(MANIFEST_NAME)).map_err(|e| {
         BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display()))
@@ -1288,8 +1456,54 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
         snapshot_id: manifest.snapshot_id.clone(),
         ..Default::default()
     };
+    let store = dedup::store_for_snapshot(snapshot_dir);
     for f in &manifest.files {
         report.checked += 1;
+        if f.is_chunked() {
+            report.chunks_checked += f.chunks.len();
+            let assembled = store
+                .as_ref()
+                .map(|store| dedup::assemble_chunks(store, &f.chunks, None));
+            match assembled {
+                Some(Ok((size, hash))) if size == f.size && hash == f.sha256_hex => {
+                    report.ok += 1;
+                    report.chunks_ok += f.chunks.len();
+                }
+                Some(Err(dedup::ChunkFault::Missing)) => {
+                    report.missing.push(f.rel_path.clone());
+                    for c in &f.chunks {
+                        if !store
+                            .as_ref()
+                            .map(|st| dedup::chunks_present(st, std::slice::from_ref(c)))
+                            .unwrap_or(false)
+                        {
+                            report.missing_chunks.push(c.sha256_hex.clone());
+                        }
+                    }
+                }
+                // Corrupt chunk, whole-file hash mismatch, or a
+                // snapshot outside the job layout (no store to
+                // assemble from): corrupt/missing, never ok.
+                Some(_) => {
+                    report.corrupt.push(f.rel_path.clone());
+                    if let Some(store) = &store {
+                        for c in &f.chunks {
+                            match dedup::assemble_chunks(store, std::slice::from_ref(c), None) {
+                                Ok(_) => report.chunks_ok += 1,
+                                Err(dedup::ChunkFault::Missing) => {
+                                    report.missing_chunks.push(c.sha256_hex.clone())
+                                }
+                                Err(dedup::ChunkFault::Corrupt) => {
+                                    report.corrupt_chunks.push(c.sha256_hex.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+                None => report.missing.push(f.rel_path.clone()),
+            }
+            continue;
+        }
         let path = snapshot_dir.join("files").join(&f.rel_path);
         if fs::symlink_metadata(&path)
             .map(|m| m.file_type().is_symlink())
@@ -1321,8 +1535,14 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
             Err(_) => report.corrupt.push(dir.clone()),
         }
     }
-    let listed: std::collections::BTreeSet<&str> =
-        manifest.files.iter().map(|f| f.rel_path.as_str()).collect();
+    // Only legacy plain files belong under `files/`; a plain copy
+    // of a chunked file there is unlisted content, not the file.
+    let listed: std::collections::BTreeSet<&str> = manifest
+        .files
+        .iter()
+        .filter(|f| !f.is_chunked())
+        .map(|f| f.rel_path.as_str())
+        .collect();
     let mut on_disk = Vec::new();
     let mut dirs_on_disk = Vec::new();
     collect_snapshot_files(
@@ -1348,12 +1568,17 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
             || manifest
                 .files
                 .iter()
+                .filter(|f| !f.is_chunked())
                 .any(|f| f.rel_path.starts_with(&format!("{dir}/")))
             || manifest
                 .empty_dirs
                 .iter()
                 .any(|d| d.starts_with(&format!("{dir}/")))
     };
+    report.missing_chunks.sort();
+    report.missing_chunks.dedup();
+    report.corrupt_chunks.sort();
+    report.corrupt_chunks.dedup();
     dirs_on_disk.sort();
     report.extra_empty_dirs = dirs_on_disk
         .into_iter()
@@ -1441,10 +1666,18 @@ pub enum RestoreActionKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoreAction {
     pub rel_path: String,
+    /// Legacy plain file: its path under the snapshot's `files/`.
+    /// Chunked file: the job's chunk store directory (the bytes
+    /// are assembled from `chunks`, hash-verified, at execute).
     pub source: PathBuf,
     pub destination: PathBuf,
     pub kind: RestoreActionKind,
     pub size: u64,
+    /// Manifest whole-file SHA-256; chunked assembly must match
+    /// it before anything lands at the destination.
+    pub sha256_hex: String,
+    /// Ordered chunk references; empty for a legacy plain file.
+    pub chunks: Vec<ChunkRef>,
 }
 
 /// What restore does about one recorded empty directory.
@@ -1472,6 +1705,10 @@ pub struct RestoreDirAction {
 #[derive(Clone, Debug)]
 pub struct RestorePlan {
     pub snapshot_id: String,
+    /// Snapshot the plan was made from; `execute_restore` checks
+    /// every source against it, so a fabricated plan cannot point
+    /// at arbitrary files or an arbitrary chunk store.
+    pub snapshot_dir: PathBuf,
     pub target_root: PathBuf,
     pub policy: ConflictPolicy,
     pub actions: Vec<RestoreAction>,
@@ -1543,10 +1780,15 @@ pub fn plan_restore(
         BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display()))
     })?;
     let manifest = SnapshotManifest::from_text(&text)?;
+    let store = dedup::store_for_snapshot(snapshot_dir);
     let mut actions = Vec::new();
     for f in &manifest.files {
         check_rel_path(&f.rel_path)?;
-        let source = snapshot_dir.join("files").join(&f.rel_path);
+        let source = if f.is_chunked() {
+            store.clone().unwrap_or_else(|| snapshot_dir.join("chunks"))
+        } else {
+            snapshot_dir.join("files").join(&f.rel_path)
+        };
         let mut destination = target_root.join(&f.rel_path);
         // A symlink at (or above) the destination would redirect
         // the restore write outside target_root. That is a hard
@@ -1577,6 +1819,8 @@ pub fn plan_restore(
             destination,
             kind,
             size: f.size,
+            sha256_hex: f.sha256_hex.clone(),
+            chunks: f.chunks.clone(),
         });
     }
     // Empty directories: create what is missing, skip a directory
@@ -1606,6 +1850,7 @@ pub fn plan_restore(
     }
     Ok(RestorePlan {
         snapshot_id: manifest.snapshot_id,
+        snapshot_dir: snapshot_dir.to_path_buf(),
         target_root: target_root.to_path_buf(),
         policy,
         actions,
@@ -1687,16 +1932,85 @@ fn restore_path_has_symlink(target_root: &Path, destination: &Path) -> bool {
     false
 }
 
+/// Assemble a chunked file to a temp file beside its destination,
+/// verify the whole-file hash against the manifest, then land it:
+/// rename when the destination is absent, copy-over when it exists
+/// (rename-over-existing is not portable). Any failure removes
+/// the temp file and leaves the destination untouched.
+fn restore_chunked_file(a: &RestoreAction) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let parent = a
+        .destination
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut temp = None;
+    for _ in 0..100 {
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let candidate = parent.join(format!(".crabby-restore-{}-{seq}", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temp = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let Some((temp_path, mut temp_file)) = temp else {
+        return invalid("restore refused: cannot create a temp file beside the destination");
+    };
+    let assembled = dedup::assemble_chunks(&a.source, &a.chunks, Some(&mut temp_file));
+    let outcome = match assembled {
+        Ok((size, hash)) if size == a.size && hash == a.sha256_hex.to_ascii_lowercase() => {
+            temp_file.sync_all().map_err(BackupError::from)
+        }
+        Ok(_) => invalid(format!(
+            "restore refused: assembled {:?} does not match its manifest hash; destination untouched",
+            a.rel_path
+        )),
+        Err(fault) => invalid(format!(
+            "restore refused: chunk {:?} while assembling {:?}; destination untouched",
+            fault, a.rel_path
+        )),
+    };
+    drop(temp_file);
+    if let Err(e) = outcome {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    let landed = if a.destination.exists() {
+        fs::copy(&temp_path, &a.destination).map(|_| ())
+    } else {
+        fs::rename(&temp_path, &a.destination)
+    };
+    if landed.is_ok() && a.destination.exists() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    landed.map_err(BackupError::from)
+}
+
 /// Execute a plan. Refuses (writing nothing) if the plan contains a
 /// `Fail` file or empty-directory action, if any action's destination is not the one
 /// `plan_restore` would have produced under `plan.target_root`
 /// (plans are plain data and must not become an arbitrary
 /// copy-anywhere primitive), if a destination chain contains a
 /// symlink, if a source is missing/not a regular file/is a
-/// symlink, or if the target changed since planning (a `Copy` /
+/// symlink (legacy plain files) or is not the chunk store
+/// belonging to `plan.snapshot_dir` with every referenced chunk
+/// present (chunked files), or if the target changed since
+/// planning (a `Copy` /
 /// `Rename` destination that now exists, an `Overwrite` target
 /// that vanished). All checks run before the first write.
-/// Never deletes; overwriting is a plain file copy.
+/// Never deletes. Chunked files are assembled to a temp file in
+/// the destination folder and hash-verified against the manifest
+/// before landing, so a corrupt chunk never leaves partial or
+/// wrong bytes at the destination.
 pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
     let failed_files = plan
         .actions
@@ -1760,13 +2074,54 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 a.destination.display()
             ));
         }
-        match fs::symlink_metadata(&a.source) {
-            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
-            _ => {
+        if a.chunks.is_empty() {
+            // Legacy plain file: source must be exactly the
+            // snapshot's files/<rel>, a regular non-symlink file.
+            if a.source != plan.snapshot_dir.join("files").join(&a.rel_path) {
                 return invalid(format!(
-                    "restore refused: source {} is missing or not a regular file",
-                    a.source.display()
-                ))
+                    "restore refused: source {} is not the snapshot file for {:?}",
+                    a.source.display(),
+                    a.rel_path
+                ));
+            }
+            match fs::symlink_metadata(&a.source) {
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+                _ => {
+                    return invalid(format!(
+                        "restore refused: source {} is missing or not a regular file",
+                        a.source.display()
+                    ))
+                }
+            }
+        } else {
+            // Chunked file: source must be the chunk store that
+            // belongs to this snapshot's job, references must be
+            // well-formed and sum to the file size, and every
+            // chunk must be present before the first write.
+            let expected_store = dedup::store_for_snapshot(&plan.snapshot_dir);
+            if expected_store.as_deref() != Some(a.source.as_path()) {
+                return invalid(format!(
+                    "restore refused: chunk store {} does not belong to snapshot {}",
+                    a.source.display(),
+                    plan.snapshot_dir.display()
+                ));
+            }
+            if !is_sha256_hex(&a.sha256_hex)
+                || a.chunks
+                    .iter()
+                    .any(|c| !is_sha256_hex(&c.sha256_hex) || c.len as usize > dedup::CHUNK_MAX_LEN)
+                || a.chunks.iter().map(|c| c.len as u64).sum::<u64>() != a.size
+            {
+                return invalid(format!(
+                    "restore refused: malformed chunk references for {:?}",
+                    a.rel_path
+                ));
+            }
+            if !dedup::chunks_present(&a.source, &a.chunks) {
+                return invalid(format!(
+                    "restore refused: chunk(s) missing from store for {:?}; verify the snapshot",
+                    a.rel_path
+                ));
             }
         }
         let dest_exists = fs::symlink_metadata(&a.destination).is_ok();
@@ -1854,7 +2209,11 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 if let Some(parent) = a.destination.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::copy(&a.source, &a.destination)?;
+                if a.chunks.is_empty() {
+                    fs::copy(&a.source, &a.destination)?;
+                } else {
+                    restore_chunked_file(a)?;
+                }
                 report.bytes += a.size;
                 match kind {
                     RestoreActionKind::Copy => report.copied += 1,
@@ -1873,6 +2232,9 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
 /// Remove prune candidates for a job. Only directories directly
 /// under this job's `snapshots/` folder with a parseable manifest
 /// are ever removed, and the newest snapshot is always kept.
+/// Chunks the pruned snapshots referenced are NOT deleted here;
+/// they become unreferenced and are reclaimed only by plan-first
+/// GC ([`dedup::plan_gc`] / [`dedup::execute_gc`]).
 /// Returns the removed snapshot ids.
 pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
     let snapshots = list_snapshots(job);
@@ -2124,6 +2486,12 @@ pub struct Args {
     pub destination: Option<String>,
     /// `--run-job <id>`: back up one job from the jobs file now.
     pub run_job: Option<String>,
+    /// `--gc-plan <id>`: print the chunk GC plan for a job
+    /// (deletes nothing) and exit.
+    pub gc_plan: Option<String>,
+    /// `--gc-execute <id>`: print the chunk GC plan for a job,
+    /// then execute exactly that plan and exit.
+    pub gc_execute: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -2165,6 +2533,18 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     it.next()
                         .ok_or_else(|| BackupError::Invalid("--run-job needs a job id".into()))?,
                 );
+            }
+            "--gc-plan" => {
+                a.gc_plan = Some(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--gc-plan needs a job id".into()))?,
+                );
+            }
+            "--gc-execute" => {
+                a.gc_execute =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--gc-execute needs a job id".into())
+                    })?);
             }
             "--destination" => {
                 a.destination =
@@ -2234,6 +2614,12 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    Create a job in the jobs file and exit;
                    the window then shows and runs real jobs
   --run-job <id>   Back up one job from the jobs file now
+  --gc-plan <id>   Print the job's chunk garbage-collection plan
+                   (unreferenced chunks; deletes nothing)
+  --gc-execute <id>
+                   Print that plan, then execute exactly it
+                   (chunks referenced again since planning are
+                   kept; unrecognized store entries never deleted)
   --help           This text
 
 With a jobs file present the window shows your real jobs and
@@ -2437,6 +2823,7 @@ mod tests {
                 size: 5,
                 modified_unix: 42,
                 sha256_hex: "ab".repeat(32),
+                chunks: Vec::new(),
             }],
         };
         let parsed = SnapshotManifest::from_text(&m.to_text()).unwrap();
@@ -2450,12 +2837,120 @@ mod tests {
     }
 
     #[test]
+    fn chunk_manifest_records_round_trip_and_reject_splices() {
+        let (_tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        assert!(report.manifest.files.iter().all(|f| f.is_chunked()));
+        let text = report.manifest.to_text();
+        assert!(text.contains("chunk\t0-documents/a.txt\t0\t"));
+        assert_eq!(SnapshotManifest::from_text(&text).unwrap(), report.manifest);
+        // Chunk record for an unknown file, a gapped index, a
+        // length sum that disagrees with the file size, and a
+        // duplicate index are all rejected, not guessed.
+        let unknown = format!(
+            "{text}chunk\t0-documents/nope.txt\t0\t{}\t5\n",
+            "cd".repeat(32)
+        );
+        assert!(SnapshotManifest::from_text(&unknown).is_err());
+        let gapped = text.replacen(
+            "chunk\t0-documents/a.txt\t0\t",
+            "chunk\t0-documents/a.txt\t1\t",
+            1,
+        );
+        assert!(SnapshotManifest::from_text(&gapped).is_err());
+        let bad_sum = text.replacen("\t5\n", "\t4\n", 1);
+        assert_ne!(bad_sum, text);
+        assert!(SnapshotManifest::from_text(&bad_sum).is_err());
+        let chunk_line = text
+            .lines()
+            .find(|l| l.starts_with("chunk\t"))
+            .unwrap()
+            .to_string();
+        let dup = format!("{text}{chunk_line}\n");
+        assert!(SnapshotManifest::from_text(&dup).is_err());
+    }
+
+    #[test]
+    fn legacy_plain_snapshot_verifies_restores_and_migrates() {
+        let (tmp, job) = fixture();
+        // Hand-build a pre-dedup snapshot: plain files under
+        // files/, manifest with no chunk records.
+        let legacy_id = snapshot_id_for(1_700_000_000);
+        let legacy_dir = job.snapshots_dir().join(&legacy_id);
+        write(&legacy_dir.join("files/0-documents/a.txt"), "alpha");
+        write(
+            &legacy_dir.join("files/0-documents/sub/b.txt"),
+            "bravo bravo",
+        );
+        let entry = |rel: &str, body: &[u8]| FileEntry {
+            rel_path: rel.into(),
+            size: body.len() as u64,
+            modified_unix: 1,
+            sha256_hex: hex(&foundation::crypto::sha256(body)),
+            chunks: Vec::new(),
+        };
+        let legacy = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: legacy_id.clone(),
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            created_unix: 1_700_000_000,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec![],
+            files: vec![
+                entry("0-documents/a.txt", b"alpha"),
+                entry("0-documents/sub/b.txt", b"bravo bravo"),
+            ],
+        };
+        let legacy_text = legacy.to_text();
+        assert!(!legacy_text.contains("chunk\t"));
+        // Byte-identical round trip: the parent-digest chain over
+        // legacy manifests is undisturbed by dedup.
+        assert_eq!(
+            SnapshotManifest::from_text(&legacy_text).unwrap().to_text(),
+            legacy_text
+        );
+        fs::write(legacy_dir.join(MANIFEST_NAME), &legacy_text).unwrap();
+        let verify = verify_snapshot(&legacy_dir).unwrap();
+        assert!(verify.is_healthy(), "{}", verify.summary());
+        assert_eq!(verify.chunks_checked, 0);
+        let target = tmp.path().join("legacy-restore");
+        let plan = plan_restore(&legacy_dir, &target, ConflictPolicy::FailOnConflict).unwrap();
+        execute_restore(&plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/a.txt")).unwrap(),
+            "alpha"
+        );
+        // Next backup migrates to chunked storage, chained to the
+        // legacy parent digest; the legacy snapshot still verifies.
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        assert_eq!(
+            report.manifest.parent_id.as_deref(),
+            Some(legacy_id.as_str())
+        );
+        assert_eq!(
+            report.manifest.parent_manifest_sha256.as_deref(),
+            Some(legacy.digest().as_str())
+        );
+        assert!(report.manifest.files.iter().all(|f| f.is_chunked()));
+        assert!(verify_snapshot(&report.snapshot_dir).unwrap().is_healthy());
+        assert!(verify_snapshot(&legacy_dir).unwrap().is_healthy());
+        // GC sees the legacy snapshot (no chunks) plus the new
+        // one: nothing unreferenced.
+        let gc = dedup::plan_gc(&job).unwrap();
+        assert_eq!(gc.snapshots_scanned, 2);
+        assert!(gc.unreferenced.is_empty(), "{}", gc.summary());
+    }
+
+    #[test]
     fn first_backup_copies_everything_and_verifies() {
         let (_tmp, job) = fixture();
         let report = run_backup(&job, 1_765_000_000).unwrap();
         assert_eq!(report.diff.added.len(), 2, "{}", report.diff.summary());
         assert_eq!(report.copied_files, 2);
-        assert_eq!(report.hardlinked_files, 0);
+        assert_eq!(report.fully_deduped_files, 0);
         assert_eq!(report.skipped_excluded, 1, "*.tmp excluded");
         assert_eq!(report.manifest.files.len(), 2);
         assert!(report
@@ -2489,7 +2984,7 @@ mod tests {
         assert_eq!(second.diff.unchanged, vec!["0-documents/a.txt".to_string()]);
         assert!(second.diff.deleted.is_empty());
         assert_eq!(second.copied_files, 2, "only added+changed copied");
-        assert_eq!(second.hardlinked_files, 1, "unchanged hard-linked");
+        assert_eq!(second.fully_deduped_files, 1, "unchanged deduplicated");
         assert_eq!(
             second.manifest.parent_id.as_deref(),
             Some(first.snapshot_id.as_str())
@@ -2502,9 +2997,15 @@ mod tests {
         assert_eq!(third.diff.deleted, vec!["0-documents/d.txt".to_string()]);
         assert_eq!(third.copied_files, 0, "deletion copies nothing");
         assert_eq!(third.manifest.files.len(), 2);
-        assert!(!third.snapshot_dir.join("files/0-documents/d.txt").exists());
-        // The older snapshot still has it: snapshots are immutable.
-        assert!(second.snapshot_dir.join("files/0-documents/d.txt").exists());
+        assert!(third.manifest.get("0-documents/d.txt").is_none());
+        // The older snapshot still references it (chunked, in the
+        // store): snapshots are immutable, and it still verifies.
+        assert!(second
+            .manifest
+            .get("0-documents/d.txt")
+            .map(|f| f.is_chunked())
+            .unwrap_or(false));
+        assert!(verify_snapshot(&second.snapshot_dir).unwrap().is_healthy());
         assert_eq!(list_snapshots(&job).len(), 3);
         assert_eq!(load_history(&job.job_dir()).len(), 3);
     }
@@ -2513,14 +3014,23 @@ mod tests {
     fn verify_detects_corruption_and_missing() {
         let (_tmp, job) = fixture();
         let report = run_backup(&job, 1_765_000_000).unwrap();
-        let victim = report.snapshot_dir.join("files/0-documents/a.txt");
-        // Break the hard-link story: replace contents in place.
-        fs::write(&victim, "tampered!").unwrap();
-        fs::remove_file(report.snapshot_dir.join("files/0-documents/sub/b.txt")).unwrap();
+        // Corrupt a.txt's chunk in the store (same length, wrong
+        // bytes) and delete b.txt's chunk outright.
+        let chunk_of = |rel: &str| {
+            let entry = report.manifest.get(rel).unwrap();
+            assert!(entry.is_chunked());
+            dedup::chunk_path(&job.chunk_store_dir(), &entry.chunks[0].sha256_hex).unwrap()
+        };
+        let victim = chunk_of("0-documents/a.txt");
+        fs::write(&victim, "tampe").unwrap();
+        fs::remove_file(chunk_of("0-documents/sub/b.txt")).unwrap();
         let verify = verify_snapshot(&report.snapshot_dir).unwrap();
         assert!(!verify.is_healthy());
         assert_eq!(verify.corrupt, vec!["0-documents/a.txt".to_string()]);
         assert_eq!(verify.missing, vec!["0-documents/sub/b.txt".to_string()]);
+        assert_eq!(verify.corrupt_chunks.len(), 1);
+        assert_eq!(verify.missing_chunks.len(), 1);
+        assert_eq!(verify.chunks_checked, 2);
     }
 
     #[test]
@@ -2635,6 +3145,7 @@ mod tests {
             size: 1,
             modified_unix: 0,
             sha256_hex: hash.into(),
+            chunks: Vec::new(),
         };
         let prev = SnapshotManifest {
             version: 1,
@@ -2729,6 +3240,7 @@ mod agent_audit_tests {
         // become an arbitrary-copy primitive.
         let evil = RestorePlan {
             snapshot_id: report.snapshot_id.clone(),
+            snapshot_dir: report.snapshot_dir.clone(),
             target_root: target.clone(),
             policy: ConflictPolicy::Overwrite,
             actions: vec![RestoreAction {
@@ -2737,6 +3249,8 @@ mod agent_audit_tests {
                 destination: root.join("escaped.txt"),
                 kind: RestoreActionKind::Copy,
                 size: 5,
+                sha256_hex: "ab".repeat(32),
+                chunks: vec![],
             }],
             empty_dirs: vec![],
         };

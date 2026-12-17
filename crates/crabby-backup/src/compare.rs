@@ -336,6 +336,7 @@ mod tests {
                     size: *size,
                     modified_unix: 0,
                     sha256_hex: hash.to_string(),
+                    chunks: Vec::new(),
                 })
                 .collect(),
         }
