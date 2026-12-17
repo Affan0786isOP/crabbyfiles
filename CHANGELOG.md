@@ -13,7 +13,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   generated (manifest check 19/0). Office agent facade wired
   into the crabby-agent bus: 11 `office.*` verbs over in-process
   models, writes confirmation-gated, no file/network/shell
-  action (catalog 364 to 375). `crabby-office --version` added;
+  action (catalog 369 to 380 after merging main). `crabby-office --version` added;
   crate README added.
 
 ### Disk Management bundle (2026-12-17)
