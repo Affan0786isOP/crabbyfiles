@@ -277,7 +277,8 @@ app, the testing still owed before the app can be called done.
 - [x] Standard end gate for the completed app (whole-app run:
       fmt clean, 65 lib + 14 bin tests, insights Light/Dark/
       Glass recaptured and visually verified, gallery exact
-      1675; affected crabby-search 28 tests)
+      1696 after merging main; affected crabby-search 28 +
+      crabby-agent 68 tests)
 - [ ] Real OS clipboard interop (Windows/macOS/Linux formats,
       images, files) copy in Crabby, paste in other apps and
       vice versa
