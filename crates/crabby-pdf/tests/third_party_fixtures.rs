@@ -211,3 +211,36 @@ fn layer_cross_check_fixtures_match_generators_and_poppler_table() {
         );
     }
 }
+
+/// Crabby-written filled-form update (`write_form_values`
+/// over the generated sample: full_name=Ada Lovelace,
+/// agree=Yes, color=blue). Byte-equal to the deterministic
+/// generator, so any write-back change regenerates the
+/// fixture deliberately. Externally verified with poppler
+/// 24.02 on 2026-12-17: `pdfinfo` shows Title/Author,
+/// `Form: AcroForm`, 3 pages; `pdftotext` extracts the
+/// regenerated appearance text "Ada Lovelace" on page 1;
+/// `pdftoppm` renders cleanly (see fixtures README).
+#[test]
+fn crabby_filled_fixture_matches_generator_and_reparses() {
+    let bytes = include_bytes!("fixtures/crabby-filled.pdf");
+    let pdf = crabby_pdf::sample::sample_pdf();
+    assert!(bytes.starts_with(&pdf), "incremental update prefix");
+    let mut form = crabby_pdf::parse_form(&pdf).unwrap();
+    form.set_value("full_name", "Ada Lovelace").unwrap();
+    form.set_value("agree", "Yes").unwrap();
+    form.set_value("color", "blue").unwrap();
+    let generated = crabby_pdf::write_form_values(&pdf, &form).unwrap();
+    assert_eq!(generated.as_slice(), bytes.as_slice());
+    let back = crabby_pdf::parse_form(bytes).unwrap();
+    assert_eq!(
+        back.field("full_name").unwrap().value.as_text(),
+        "Ada Lovelace"
+    );
+    assert_eq!(back.field("agree").unwrap().value.as_text(), "Yes");
+    assert_eq!(back.field("color").unwrap().value.as_text(), "blue");
+    assert!(!back.need_appearances);
+    let doc = Document::open_bytes(bytes).expect("filled fixture opens");
+    assert_eq!(doc.title, "Crabby PDF Sample");
+    assert_eq!(doc.page_count(), 3);
+}
