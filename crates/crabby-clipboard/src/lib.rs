@@ -9,8 +9,8 @@
 //!
 //! Honest limits: no background watcher (capture is on-demand
 //! or poll-while-open), secret detection is heuristic, the
-//! store file is plain text, and the agent API is a library
-//! facade, not a network endpoint.
+//! store file and its last-good backup are plain text, and
+//! the agent API is a library facade, not a network endpoint.
 
 pub mod agent;
 pub mod model;
@@ -24,8 +24,9 @@ pub use model::{
     EntryKind, History, HistoryStats, RetentionPolicy, Source,
 };
 pub use persist::{
-    deserialize_history, deserialize_history_with_report, load_history, load_history_with_report,
-    save_history, serialize_history, LoadReport, MAX_STORE_BYTES, MAX_STORE_ENTRIES,
+    backup_path, deserialize_history, deserialize_history_with_report, load_history,
+    load_history_with_report, save_history, serialize_history, LoadReport, MAX_STORE_BYTES,
+    MAX_STORE_ENTRIES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use transform::{apply as apply_transform, apply_text, Transform};
