@@ -1,15 +1,18 @@
 //! Opus SILK/Hybrid LP-layer parsing, stages 1-2 (RFC 6716
-//! §4.2.2–§4.2.7.7): config derivation, header bits (VAD +
-//! LBRR flags), per-frame LBRR flags, stereo prediction
-//! weights and mid-only flag, and the first SILK frame's
-//! indices through frame type, subframe gains, normalized-LSF
-//! stage-1 + stage-2 residuals (with backwards-prediction
-//! residual dequantization), LSF interpolation factor, pitch
-//! lag/contour, LTP periodicity/filter indices and taps,
-//! LTP scaling, and the LCG seed.
+//! §4.2.2–§4.2.7.7) plus normalized-LSF reconstruction and
+//! stabilization (§4.2.7.5.3–§4.2.7.5.4): config derivation,
+//! header bits (VAD + LBRR flags), per-frame LBRR flags,
+//! stereo prediction weights and mid-only flag, and the
+//! first SILK frame's indices through frame type, subframe
+//! gains, normalized-LSF stage-1 + stage-2 residuals (with
+//! backwards-prediction residual dequantization), the
+//! reconstructed stabilized NLSF vector in Q15, LSF
+//! interpolation factor, pitch lag/contour, LTP
+//! periodicity/filter indices and taps, LTP scaling, and
+//! the LCG seed.
 //!
-//! What is not here: LSF reconstruction from the stage-1
-//! codebook vectors (Tables 23-24) and stabilization,
+//! What is not here: LSF interpolation against the previous
+//! frame (§4.2.7.5.5, needs cross-frame state),
 //! LSF-to-LPC conversion, excitation (shell) decoding,
 //! LPC/LTP synthesis, stereo unmixing, resampling, and the
 //! Hybrid CELT high band. Only the first SILK frame's indices are
@@ -23,13 +26,14 @@
 //! RFC 6716 §4.2 (Tables 4, 6–14), the same normative-spec
 //! source as the CELT tables in [`crate::celt`]. No reference
 //! (BSD) or other implementation tables were copied. Stage 2
-//! adds Tables 15-22 and 26, 29-43 on the same basis. The
-//! remaining SILK stages need the stage-1 LSF codebook
-//! vectors (Tables 23-24), stabilization/cosine tables
-//! (25, 27-28), and excitation tables (44-52); whether to
-//! transcribe those from the RFC or seek another provenance
-//! is a coordinator decision, flagged like the AAC Huffman
-//! tables.
+//! adds Tables 15-22 and 26, 29-43 on the same basis; the
+//! LSF reconstruction stage adds the stage-1 codebook
+//! vectors (Tables 23-24) and minimum spacings (Table 25)
+//! on the same basis. The remaining SILK stages need the
+//! cosine/ordering tables (27-28) and excitation tables
+//! (44-52); whether to transcribe those from the RFC or
+//! seek another provenance is a coordinator decision,
+//! flagged like the AAC Huffman tables.
 
 use crate::celt::RangeDecoder;
 use crate::decoder::{DecodeError, DecodeResult};
@@ -300,6 +304,148 @@ const LSF_PRED_SELECT_WB: [&str; 32] = [
     "DCCCCCCCCCCDCCC",
     "CCDCCDDDCCDCCDC",
 ];
+/// Stage-1 normalized-LSF codebook vectors in Q8, NB/MB
+/// (RFC Table 23), indexed by stage-1 index.
+const LSF_CODEBOOK_NB_Q8: [[u8; 10]; 32] = [
+    [12, 35, 60, 83, 108, 132, 157, 180, 206, 228],
+    [15, 32, 55, 77, 101, 125, 151, 175, 201, 225],
+    [19, 42, 66, 89, 114, 137, 162, 184, 209, 230],
+    [12, 25, 50, 72, 97, 120, 147, 172, 200, 223],
+    [26, 44, 69, 90, 114, 135, 159, 180, 205, 225],
+    [13, 22, 53, 80, 106, 130, 156, 180, 205, 228],
+    [15, 25, 44, 64, 90, 115, 142, 168, 196, 222],
+    [19, 24, 62, 82, 100, 120, 145, 168, 190, 214],
+    [22, 31, 50, 79, 103, 120, 151, 170, 203, 227],
+    [21, 29, 45, 65, 106, 124, 150, 171, 196, 224],
+    [30, 49, 75, 97, 121, 142, 165, 186, 209, 229],
+    [19, 25, 52, 70, 93, 116, 143, 166, 192, 219],
+    [26, 34, 62, 75, 97, 118, 145, 167, 194, 217],
+    [25, 33, 56, 70, 91, 113, 143, 165, 196, 223],
+    [21, 34, 51, 72, 97, 117, 145, 171, 196, 222],
+    [20, 29, 50, 67, 90, 117, 144, 168, 197, 221],
+    [22, 31, 48, 66, 95, 117, 146, 168, 196, 222],
+    [24, 33, 51, 77, 116, 134, 158, 180, 200, 224],
+    [21, 28, 70, 87, 106, 124, 149, 170, 194, 217],
+    [26, 33, 53, 64, 83, 117, 152, 173, 204, 225],
+    [27, 34, 65, 95, 108, 129, 155, 174, 210, 225],
+    [20, 26, 72, 99, 113, 131, 154, 176, 200, 219],
+    [34, 43, 61, 78, 93, 114, 155, 177, 205, 229],
+    [23, 29, 54, 97, 124, 138, 163, 179, 209, 229],
+    [30, 38, 56, 89, 118, 129, 158, 178, 200, 231],
+    [21, 29, 49, 63, 85, 111, 142, 163, 193, 222],
+    [27, 48, 77, 103, 133, 158, 179, 196, 215, 232],
+    [29, 47, 74, 99, 124, 151, 176, 198, 220, 237],
+    [33, 42, 61, 76, 93, 121, 155, 174, 207, 225],
+    [29, 53, 87, 112, 136, 154, 170, 188, 208, 227],
+    [24, 30, 52, 84, 131, 150, 166, 186, 203, 229],
+    [37, 48, 64, 84, 104, 118, 156, 177, 201, 230],
+];
+/// Stage-1 normalized-LSF codebook vectors in Q8, WB
+/// (RFC Table 24), indexed by stage-1 index.
+const LSF_CODEBOOK_WB_Q8: [[u8; 16]; 32] = [
+    [
+        7, 23, 38, 54, 69, 85, 100, 116, 131, 147, 162, 178, 193, 208, 223, 239,
+    ],
+    [
+        13, 25, 41, 55, 69, 83, 98, 112, 127, 142, 157, 171, 187, 203, 220, 236,
+    ],
+    [
+        15, 21, 34, 51, 61, 78, 92, 106, 126, 136, 152, 167, 185, 205, 225, 240,
+    ],
+    [
+        10, 21, 36, 50, 63, 79, 95, 110, 126, 141, 157, 173, 189, 205, 221, 237,
+    ],
+    [
+        17, 20, 37, 51, 59, 78, 89, 107, 123, 134, 150, 164, 184, 205, 224, 240,
+    ],
+    [
+        10, 15, 32, 51, 67, 81, 96, 112, 129, 142, 158, 173, 189, 204, 220, 236,
+    ],
+    [
+        8, 21, 37, 51, 65, 79, 98, 113, 126, 138, 155, 168, 179, 192, 209, 218,
+    ],
+    [
+        12, 15, 34, 55, 63, 78, 87, 108, 118, 131, 148, 167, 185, 203, 219, 236,
+    ],
+    [
+        16, 19, 32, 36, 56, 79, 91, 108, 118, 136, 154, 171, 186, 204, 220, 237,
+    ],
+    [
+        11, 28, 43, 58, 74, 89, 105, 120, 135, 150, 165, 180, 196, 211, 226, 241,
+    ],
+    [
+        6, 16, 33, 46, 60, 75, 92, 107, 123, 137, 156, 169, 185, 199, 214, 225,
+    ],
+    [
+        11, 19, 30, 44, 57, 74, 89, 105, 121, 135, 152, 169, 186, 202, 218, 234,
+    ],
+    [
+        12, 19, 29, 46, 57, 71, 88, 100, 120, 132, 148, 165, 182, 199, 216, 233,
+    ],
+    [
+        17, 23, 35, 46, 56, 77, 92, 106, 123, 134, 152, 167, 185, 204, 222, 237,
+    ],
+    [
+        14, 17, 45, 53, 63, 75, 89, 107, 115, 132, 151, 171, 188, 206, 221, 240,
+    ],
+    [
+        9, 16, 29, 40, 56, 71, 88, 103, 119, 137, 154, 171, 189, 205, 222, 237,
+    ],
+    [
+        16, 19, 36, 48, 57, 76, 87, 105, 118, 132, 150, 167, 185, 202, 218, 236,
+    ],
+    [
+        12, 17, 29, 54, 71, 81, 94, 104, 126, 136, 149, 164, 182, 201, 221, 237,
+    ],
+    [
+        15, 28, 47, 62, 79, 97, 115, 129, 142, 155, 168, 180, 194, 208, 223, 238,
+    ],
+    [
+        8, 14, 30, 45, 62, 78, 94, 111, 127, 143, 159, 175, 192, 207, 223, 239,
+    ],
+    [
+        17, 30, 49, 62, 79, 92, 107, 119, 132, 145, 160, 174, 190, 204, 220, 235,
+    ],
+    [
+        14, 19, 36, 45, 61, 76, 91, 108, 121, 138, 154, 172, 189, 205, 222, 238,
+    ],
+    [
+        12, 18, 31, 45, 60, 76, 91, 107, 123, 138, 154, 171, 187, 204, 221, 236,
+    ],
+    [
+        13, 17, 31, 43, 53, 70, 83, 103, 114, 131, 149, 167, 185, 203, 220, 237,
+    ],
+    [
+        17, 22, 35, 42, 58, 78, 93, 110, 125, 139, 155, 170, 188, 206, 224, 240,
+    ],
+    [
+        8, 15, 34, 50, 67, 83, 99, 115, 131, 146, 162, 178, 193, 209, 224, 239,
+    ],
+    [
+        13, 16, 41, 66, 73, 86, 95, 111, 128, 137, 150, 163, 183, 206, 225, 241,
+    ],
+    [
+        17, 25, 37, 52, 63, 75, 92, 102, 119, 132, 144, 160, 175, 191, 212, 231,
+    ],
+    [
+        19, 31, 49, 65, 83, 100, 117, 133, 147, 161, 174, 187, 200, 213, 227, 242,
+    ],
+    [
+        18, 31, 52, 68, 88, 103, 117, 126, 138, 149, 163, 177, 192, 207, 223, 239,
+    ],
+    [
+        16, 29, 47, 61, 76, 90, 106, 119, 133, 147, 161, 176, 193, 209, 224, 240,
+    ],
+    [
+        15, 21, 35, 50, 61, 73, 86, 97, 110, 119, 129, 141, 175, 198, 218, 237,
+    ],
+];
+/// Minimum NLSF spacing in Q15 (RFC Table 25); entry `k` is
+/// the minimum `NLSF[k] - NLSF[k-1]`, with `NLSF[-1] = 0`
+/// and `NLSF[d_LPC] = 32768`, hence `d_LPC + 1` entries.
+const LSF_DELTA_MIN_NB_Q15: [i32; 11] = [250, 3, 6, 3, 3, 3, 4, 3, 3, 3, 461];
+const LSF_DELTA_MIN_WB_Q15: [i32; 17] =
+    [100, 3, 40, 3, 3, 3, 5, 14, 14, 10, 11, 3, 8, 9, 7, 3, 347];
 /// LSF interpolation factor PDF (RFC Table 26), 20 ms only.
 const LSF_INTERP_PDF: [u16; 5] = [13, 22, 29, 11, 181];
 /// Pitch lag high-part PDF (RFC Table 29).
@@ -569,9 +715,16 @@ pub struct SilkFirstFrame {
     /// LPC coefficient.
     pub lsf_stage2: Vec<i32>,
     /// Backwards-prediction residual dequantized, Q10
-    /// (RFC §4.2.7.5.2); added to the weighted stage-1
-    /// codebook vector during reconstruction (not yet done).
+    /// (RFC §4.2.7.5.2), weighted by the inverse-harmonic-
+    /// mean weights during reconstruction.
     pub lsf_residual_q10: Vec<i32>,
+    /// Reconstructed normalized LSF coefficients in Q15,
+    /// stabilized (RFC §4.2.7.5.3–§4.2.7.5.4): strictly
+    /// increasing, each gap (including to 0 and to 32768)
+    /// at least the Table 25 minimum for the bandwidth.
+    /// Not yet interpolated against the previous frame or
+    /// converted to LPC coefficients.
+    pub lsf_q15: Vec<i32>,
     /// LSF interpolation factor w_Q2, 0..=4 (20 ms frames
     /// only; `None` for 10 ms).
     pub lsf_interp_q2: Option<usize>,
@@ -610,6 +763,125 @@ fn log2lin(in_log_q7: i32) -> i32 {
 
 fn gain_q16(log_gain: u8) -> i32 {
     log2lin(((0x1D1C71 * log_gain as i32) >> 16) + 2090)
+}
+
+/// Inverse-harmonic-mean weight in Q9 for one stage-1
+/// codebook coefficient (RFC §4.2.7.5.3), from the gaps to
+/// its neighbours (`cb1[-1] = 0`, `cb1[d_LPC] = 256`).
+fn lsf_weight_q9(cb1_q8: &[u8], k: usize) -> i32 {
+    let prev = if k == 0 { 0 } else { i32::from(cb1_q8[k - 1]) };
+    let next = if k + 1 == cb1_q8.len() {
+        256
+    } else {
+        i32::from(cb1_q8[k + 1])
+    };
+    let cur = i32::from(cb1_q8[k]);
+    // Codebook vectors are strictly increasing (asserted in
+    // tests), so both gaps are positive.
+    let w2_q18 = ((1024 / (cur - prev)) + (1024 / (next - cur))) << 16;
+    // ilog: number of bits needed to represent the value
+    // (RFC §1.1.10), i.e. floor(log2(w2)) + 1 for w2 > 0.
+    let i = 32 - w2_q18.leading_zeros() as i32;
+    let f = (w2_q18 >> (i - 8)) & 127;
+    let y = if i & 1 == 1 { 32768 } else { 46214 } >> ((32 - i) >> 1);
+    y + ((213 * f * y) >> 16)
+}
+
+/// Stabilize reconstructed NLSF coefficients in place
+/// (RFC §4.2.7.5.4): up to 20 minimum-distortion
+/// adjustments of the most-violated gap, then the sorting
+/// fallback that guarantees every Table 25 spacing.
+fn stabilize_lsf_q15(nlsf_q15: &mut [i32], delta_min_q15: &[i32]) {
+    let order = nlsf_q15.len();
+    debug_assert_eq!(delta_min_q15.len(), order + 1);
+    let at = |nlsf: &[i32], k: i32| -> i32 {
+        if k < 0 {
+            0
+        } else if k as usize >= order {
+            32768
+        } else {
+            nlsf[k as usize]
+        }
+    };
+    for _ in 0..20 {
+        // Index i (0..=order) whose gap is furthest below
+        // its minimum; ties go to the lower index.
+        let mut worst_i = 0usize;
+        let mut worst = i32::MAX;
+        for i in 0..=order {
+            let slack = at(nlsf_q15, i as i32) - at(nlsf_q15, i as i32 - 1) - delta_min_q15[i];
+            if slack < worst {
+                worst = slack;
+                worst_i = i;
+            }
+        }
+        if worst >= 0 {
+            break;
+        }
+        if worst_i == 0 {
+            nlsf_q15[0] = delta_min_q15[0];
+        } else if worst_i == order {
+            nlsf_q15[order - 1] = 32768 - delta_min_q15[order];
+        } else {
+            let half = delta_min_q15[worst_i] >> 1;
+            let min_center = half + delta_min_q15[..worst_i].iter().sum::<i32>();
+            let max_center = 32768 - half - delta_min_q15[worst_i + 1..].iter().sum::<i32>();
+            let center = ((nlsf_q15[worst_i - 1] + nlsf_q15[worst_i] + 1) >> 1)
+                .clamp(min_center, max_center);
+            nlsf_q15[worst_i - 1] = center - half;
+            nlsf_q15[worst_i] = nlsf_q15[worst_i - 1] + delta_min_q15[worst_i];
+        }
+    }
+    // Fallback (a no-op when the loop already satisfied
+    // every spacing): sort, then enforce minima forwards
+    // and backwards.
+    nlsf_q15.sort_unstable();
+    for k in 0..order {
+        let floor = at(nlsf_q15, k as i32 - 1) + delta_min_q15[k];
+        if nlsf_q15[k] < floor {
+            nlsf_q15[k] = floor;
+        }
+    }
+    for k in (0..order).rev() {
+        let ceil = at(nlsf_q15, k as i32 + 1) - delta_min_q15[k + 1];
+        if nlsf_q15[k] > ceil {
+            nlsf_q15[k] = ceil;
+        }
+    }
+}
+
+/// Reconstruct the stabilized normalized LSF coefficients
+/// in Q15 from a stage-1 codebook index and the
+/// dequantized stage-2 residual (RFC §4.2.7.5.3–§4.2.7.5.4).
+/// `lpc_order` is 10 (NB/MB) or 16 (WB/Hybrid); returns
+/// `None` for any other order, a stage-1 index past 31, or
+/// a residual of the wrong length. Arbitrary residual
+/// values cannot overflow or panic: the weighted term is
+/// computed in 64 bits and clamped to `0..=32767` before
+/// stabilization, exactly as the RFC formula clamps.
+pub fn reconstruct_lsf_q15(
+    lpc_order: usize,
+    stage1: usize,
+    residual_q10: &[i32],
+) -> Option<Vec<i32>> {
+    let (cb1_q8, delta_min_q15): (&[u8], &[i32]) = match lpc_order {
+        10 => (LSF_CODEBOOK_NB_Q8.get(stage1)?, &LSF_DELTA_MIN_NB_Q15),
+        16 => (LSF_CODEBOOK_WB_Q8.get(stage1)?, &LSF_DELTA_MIN_WB_Q15),
+        _ => return None,
+    };
+    if residual_q10.len() != lpc_order {
+        return None;
+    }
+    let mut nlsf_q15: Vec<i32> = (0..lpc_order)
+        .map(|k| {
+            let weighted = (i64::from(residual_q10[k]) << 14) / i64::from(lsf_weight_q9(cb1_q8, k));
+            (i64::from(cb1_q8[k]) << 7)
+                .saturating_add(weighted)
+                .clamp(0, 32767) as i32
+        })
+        .collect();
+    stabilize_lsf_q15(&mut nlsf_q15, delta_min_q15);
+    Some(nlsf_q15)
 }
 
 /// Parse the LP layer of one SILK or Hybrid Opus frame.
@@ -789,6 +1061,12 @@ fn finish(
         lsf_residual_q10[k] = pred + ((((i2 << 10) - i2.signum() * 102) * qstep) >> 16);
     }
 
+    // Reconstruction + stabilization (§4.2.7.5.3–.4). The
+    // index/residual just decoded always satisfy the
+    // helper's preconditions.
+    let lsf_q15 = reconstruct_lsf_q15(cfg.lpc_order, lsf_stage1, &lsf_residual_q10)
+        .expect("decoded LSF indices reconstruct");
+
     // LSF interpolation factor (§4.2.7.5.5), 20 ms only.
     let lsf_interp_q2 = if cfg.silk_frame_ms == 20 {
         Some(dec_pdf(&mut dec, &LSF_INTERP_PDF))
@@ -867,6 +1145,7 @@ fn finish(
             lsf_stage1,
             lsf_stage2,
             lsf_residual_q10,
+            lsf_q15,
             lsf_interp_q2,
             pitch,
             lcg_seed,
@@ -981,11 +1260,31 @@ mod tests {
             let mut voiced = 0;
             let mut interp4 = 0;
             let mut small_residuals = 0;
+            let mut near_codebook = 0;
             let mut residuals = 0;
             for f in &frames {
                 let ff = &f.first_frame;
                 assert_eq!(ff.lsf_stage2.len(), order);
                 assert_eq!(ff.lsf_residual_q10.len(), order);
+                assert_eq!(ff.lsf_q15.len(), order);
+                assert_lsf_spacing(&ff.lsf_q15);
+                // Reconstruction tracks the stage-1 codebook
+                // vector: most coefficients stay within a
+                // quarter of the Q15 range of it (individual
+                // large residuals legitimately move further;
+                // a desynced stage-1 index would not track
+                // at all).
+                let cb: &[u8] = if order == 10 {
+                    &LSF_CODEBOOK_NB_Q8[ff.lsf_stage1]
+                } else {
+                    &LSF_CODEBOOK_WB_Q8[ff.lsf_stage1]
+                };
+                near_codebook += ff
+                    .lsf_q15
+                    .iter()
+                    .zip(cb)
+                    .filter(|(value, cb)| (*value - (i32::from(**cb) << 7)).abs() <= 8192)
+                    .count();
                 assert!(ff.lsf_stage2.iter().all(|i| (-10..=10).contains(i)));
                 assert!(ff.lcg_seed < 4);
                 assert!((f.bits_consumed as usize) < f.frame_bits);
@@ -1024,6 +1323,10 @@ mod tests {
             assert!(
                 small_residuals * 2 > residuals,
                 "small {small_residuals}/{residuals}"
+            );
+            assert!(
+                near_codebook * 2 > residuals,
+                "near codebook {near_codebook}/{residuals}"
             );
         }
     }
@@ -1194,6 +1497,87 @@ mod tests {
         }
     }
 
+    fn assert_lsf_spacing(lsf_q15: &[i32]) {
+        let delta_min: &[i32] = if lsf_q15.len() == 10 {
+            &LSF_DELTA_MIN_NB_Q15
+        } else {
+            &LSF_DELTA_MIN_WB_Q15
+        };
+        assert_eq!(delta_min.len(), lsf_q15.len() + 1);
+        let mut prev = 0;
+        for (k, value) in lsf_q15.iter().enumerate() {
+            assert!(
+                value - prev >= delta_min[k],
+                "gap {k}: {prev} -> {value} below {}",
+                delta_min[k]
+            );
+            prev = *value;
+        }
+        assert!(32768 - prev >= delta_min[lsf_q15.len()]);
+    }
+
+    #[test]
+    fn lsf_codebooks_monotonic_and_weights_in_rfc_range() {
+        // RFC §4.2.7.5.3: weights are 13-bit, 1819..=5227.
+        // That range plus strict monotonicity catches
+        // transcription slips in Tables 23-24.
+        for row in LSF_CODEBOOK_NB_Q8 {
+            assert!(row.windows(2).all(|w| w[0] < w[1]), "{row:?}");
+            for k in 0..row.len() {
+                assert!((1819..=5227).contains(&lsf_weight_q9(&row, k)));
+            }
+        }
+        for row in LSF_CODEBOOK_WB_Q8 {
+            assert!(row.windows(2).all(|w| w[0] < w[1]), "{row:?}");
+            for k in 0..row.len() {
+                assert!((1819..=5227).contains(&lsf_weight_q9(&row, k)));
+            }
+        }
+    }
+
+    #[test]
+    fn lsf_zero_residual_is_codebook_vector() {
+        // Zero residual: NLSF_Q15[k] = cb1_Q8[k] << 7, and
+        // every codebook vector already satisfies Table 25,
+        // so stabilization must not move anything.
+        for (order, stage1) in [(10, 0), (10, 31), (16, 0), (16, 31)] {
+            let lsf = reconstruct_lsf_q15(order, stage1, &vec![0; order]).unwrap();
+            let cb: &[u8] = if order == 10 {
+                &LSF_CODEBOOK_NB_Q8[stage1]
+            } else {
+                &LSF_CODEBOOK_WB_Q8[stage1]
+            };
+            assert_eq!(
+                lsf,
+                cb.iter().map(|v| i32::from(*v) << 7).collect::<Vec<_>>()
+            );
+            assert_lsf_spacing(&lsf);
+        }
+    }
+
+    #[test]
+    fn lsf_extreme_residuals_stabilize() {
+        // Residuals far past anything the bitstream can
+        // produce (including i32 extremes) still clamp and
+        // stabilize to a Table 25-satisfying vector.
+        for order in [10, 16] {
+            for residual in [
+                vec![i32::MAX; order],
+                vec![i32::MIN; order],
+                (0..order)
+                    .map(|k| if k % 2 == 0 { 100_000 } else { -100_000 })
+                    .collect(),
+                (0..order).map(|k| (order - k) as i32 * 10_000).collect(),
+            ] {
+                let lsf = reconstruct_lsf_q15(order, 7, &residual).unwrap();
+                assert_lsf_spacing(&lsf);
+            }
+        }
+        assert!(reconstruct_lsf_q15(12, 0, &[0; 12]).is_none());
+        assert!(reconstruct_lsf_q15(10, 32, &[0; 10]).is_none());
+        assert!(reconstruct_lsf_q15(16, 0, &[0; 10]).is_none());
+    }
+
     #[test]
     fn gain_dequant_bounds() {
         assert_eq!(gain_q16(0), 81920);
@@ -1209,7 +1593,9 @@ mod tests {
             demux_ogg(include_bytes!("../tests/fixtures/tone-silk-wb-stereo.opus")).unwrap();
         let packet = &demux.packets[10].data;
         for cut in 1..packet.len() {
-            let _ = parse_silk_frame(9, true, &packet[1..cut]);
+            if let Ok(parsed) = parse_silk_frame(9, true, &packet[1..cut]) {
+                assert_lsf_spacing(&parsed.first_frame.lsf_q15);
+            }
         }
         for i in 1..packet.len() {
             for flip in [0x01u8, 0x80, 0xff] {
@@ -1224,6 +1610,9 @@ mod tests {
                     .all(|i| (-10..=10).contains(i)));
                 assert!(parsed.first_frame.lcg_seed < 4);
                 assert!(parsed.first_frame.log_gains.iter().all(|g| *g < 64));
+                // Even a desynced stream reconstructs a
+                // stabilized, correctly spaced LSF vector.
+                assert_lsf_spacing(&parsed.first_frame.lsf_q15);
             }
         }
     }
