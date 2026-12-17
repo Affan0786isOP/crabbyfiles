@@ -21,7 +21,7 @@ use crabby_core::archive::{
     read_archive_entry, write_contained_file, ArchiveEntry, ArchiveFormat, ExtractionBudget,
     ZipWriter,
 };
-use crabby_core::sevenzip::SevenZipWriter;
+use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 use crabby_core::tar::{gzip, TarWriter};
 
 /// Largest archive we will load into memory for browsing.
@@ -312,7 +312,7 @@ pub(crate) fn compress_tar_gz(paths: &[PathBuf], dest: &Path) -> Result<usize, S
 }
 
 /// Compress `paths` into a new 7Z at `dest` (one solid folder,
-/// Deflate-coded when that shrinks it; see core's SevenZipWriter).
+/// LZMA-coded when that shrinks it; see core's SevenZipWriter).
 pub(crate) fn compress_7z(paths: &[PathBuf], dest: &Path) -> Result<usize, String> {
     let items = collect_for_compress(paths)?;
     let mut writer = SevenZipWriter::new();
@@ -325,7 +325,8 @@ pub(crate) fn compress_7z(paths: &[PathBuf], dest: &Path) -> Result<usize, Strin
         }
     }
     let count = items.len();
-    std::fs::write(dest, writer.finish(true)).map_err(|e| format!("{}: {e}", dest.display()))?;
+    std::fs::write(dest, writer.finish_with_coder(SevenZipCoder::Lzma))
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok(count)
 }
 

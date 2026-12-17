@@ -1,8 +1,8 @@
 //! 7z archive reader and writer, std only.
 //!
 //! The writer ([`SevenZipWriter`]) emits one solid folder coded
-//! with Copy (stored) or Deflate (core's own encoder; there is no
-//! LZMA encoder in the tree yet, so we never claim LZMA output),
+//! with Copy (stored), Deflate, or LZMA1 (core's own encoders;
+//! see [`SevenZipCoder`]),
 //! a plain (unencoded) header, per-pack/folder/substream CRC-32s,
 //! UTF-16LE names with `/` separators (as libarchive writes), and
 //! Windows attributes carrying the Unix mode in the high 16 bits
@@ -60,7 +60,7 @@ use crate::archive::{
     crc32, create_contained_dir, deflate, inflate_capped, prepare_dest, safe_join,
     write_contained_file, ArchiveError, ExtractionBudget, Result,
 };
-use crate::lzma::{decode_lzma, decode_lzma2, LzmaProps};
+use crate::lzma::{decode_lzma, decode_lzma2, encode_lzma, LzmaProps};
 
 const SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 const MAX_FILES: u64 = 1 << 24;
@@ -1405,6 +1405,23 @@ fn push_property(header: &mut Vec<u8>, id: u8, payload: &[u8]) {
     header.extend_from_slice(payload);
 }
 
+/// Coder for the writer's solid folder. `Deflate` and `Lzma`
+/// fall back to `Copy` when coding would not shrink the folder
+/// (never grow the data and call it compression); the archive
+/// then honestly lists `Copy` as its method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SevenZipCoder {
+    /// Stored, no compression.
+    Copy,
+    /// Raw Deflate (coder `040108`), core's deflate encoder.
+    Deflate,
+    /// LZMA1 (coder `030101`, lc=3/lp=0/pb=2, dictionary sized to
+    /// the folder up to 8 MiB, no end marker — the header carries
+    /// the unpacked size), core's LZMA encoder. Greedy parsing,
+    /// so ratios trail 7-Zip/liblzma; see [`crate::lzma`].
+    Lzma,
+}
+
 /// Builds a 7z archive in memory, mirroring [`crate::archive::ZipWriter`].
 /// Names are stored as given (backslashes normalized to `/`, a
 /// trailing `/` on directories stripped); callers validate names
@@ -1451,8 +1468,20 @@ impl SevenZipWriter {
     /// Serialize. With `compress`, the solid folder is Deflate-coded
     /// when that actually shrinks it, and Copy-coded otherwise
     /// (same honesty rule as the ZIP writer: never grow the data
-    /// and call it compression).
+    /// and call it compression). Kept for existing callers; new
+    /// code picks a coder explicitly with
+    /// [`Self::finish_with_coder`].
     pub fn finish(self, compress: bool) -> Vec<u8> {
+        self.finish_with_coder(if compress {
+            SevenZipCoder::Deflate
+        } else {
+            SevenZipCoder::Copy
+        })
+    }
+
+    /// Serialize with an explicit folder coder (see
+    /// [`SevenZipCoder`] for the shrink-or-store rule).
+    pub fn finish_with_coder(self, coder: SevenZipCoder) -> Vec<u8> {
         // Non-empty files share one solid folder, in entry order;
         // empty files and directories carry no stream.
         let stream_files: Vec<&[u8]> = self
@@ -1461,15 +1490,35 @@ impl SevenZipWriter {
             .filter_map(|(_, data, _)| data.as_deref().filter(|d| !d.is_empty()))
             .collect();
         let unpack: Vec<u8> = stream_files.concat();
-        let (coder_id, packed): (&[u8], Vec<u8>) = if compress && unpack.len() > 16 {
-            let deflated = deflate(&unpack);
-            if deflated.len() < unpack.len() {
-                (&[0x04, 0x01, 0x08], deflated)
-            } else {
-                (&[0x00], unpack.clone())
+        let (coder_id, coder_props, packed): (&[u8], Option<[u8; 5]>, Vec<u8>) = match coder {
+            SevenZipCoder::Deflate if unpack.len() > 16 => {
+                let deflated = deflate(&unpack);
+                if deflated.len() < unpack.len() {
+                    (&[0x04, 0x01, 0x08], None, deflated)
+                } else {
+                    (&[0x00], None, unpack.clone())
+                }
             }
-        } else {
-            (&[0x00], unpack.clone())
+            SevenZipCoder::Lzma if unpack.len() > 16 => {
+                // Dictionary sized to the folder (4 KiB..8 MiB)
+                // so small archives do not ask readers for an
+                // 8 MiB window they will never use.
+                let mut dict_size = 4096u32;
+                while (dict_size as usize) < unpack.len() && dict_size < (1 << 23) {
+                    dict_size <<= 1;
+                }
+                let props = LzmaProps {
+                    dict_size,
+                    ..LzmaProps::default_props()
+                };
+                match encode_lzma(&unpack, &props, false) {
+                    Ok(encoded) if encoded.len() < unpack.len() => {
+                        (&[0x03, 0x01, 0x01], Some(props.to_bytes()), encoded)
+                    }
+                    _ => (&[0x00], None, unpack.clone()),
+                }
+            }
+            _ => (&[0x00], None, unpack.clone()),
         };
 
         let mut header = vec![K_HEADER];
@@ -1491,8 +1540,14 @@ impl SevenZipWriter {
             push_vint(&mut header, 1);
             header.push(0); // folder data inline, not external
             push_vint(&mut header, 1); // coders in folder
-            header.push(coder_id.len() as u8); // id length, no props/complex flags
+                                       // Id length in the low nibble; 0x20 flags coder
+                                       // properties following the id (LZMA's 5-byte block).
+            header.push(coder_id.len() as u8 | if coder_props.is_some() { 0x20 } else { 0 });
             header.extend_from_slice(coder_id);
+            if let Some(props) = coder_props {
+                push_vint(&mut header, props.len() as u64);
+                header.extend_from_slice(&props);
+            }
             header.push(K_CODERS_UNPACK_SIZE);
             push_vint(&mut header, unpack.len() as u64);
             header.push(K_CRC);
@@ -1967,6 +2022,65 @@ mod tests {
         }
         // Deflate must actually shrink this compressible sample.
         assert!(writer_sample(true).len() < writer_sample(false).len());
+    }
+
+    #[test]
+    fn writer_lzma_coder_roundtrip_and_fallback() {
+        // Solid LZMA folder: method lists as LZMA, contents and
+        // CRCs round-trip, and it beats the stored size.
+        let mut w = SevenZipWriter::new();
+        w.add_file("hello.txt", &b"Hello, unify explorer!\n".repeat(50));
+        w.add_file("empty.txt", b"");
+        w.add_dir("dir");
+        w.add_file(
+            "dir/data.bin",
+            &(0..256).map(|i| i as u8).collect::<Vec<_>>().repeat(8),
+        );
+        let data = w.finish_with_coder(SevenZipCoder::Lzma);
+        let entries = list_7z(&data).unwrap();
+        for entry in entries.iter().filter(|e| e.has_stream) {
+            assert_eq!(entry.method, "LZMA");
+            assert!(entry.solid);
+            assert!(entry.crc32.is_some());
+        }
+        assert_eq!(
+            read_7z_entry(&data, &entries[0]).unwrap(),
+            b"Hello, unify explorer!\n".repeat(50)
+        );
+        let expect: Vec<u8> = (0..256).map(|i| i as u8).collect::<Vec<_>>().repeat(8);
+        assert_eq!(read_7z_entry(&data, &entries[3]).unwrap(), expect);
+        let dir = tempdir("writer-lzma");
+        let written = extract_7z(&data, &dir).unwrap();
+        assert_eq!(written.len(), 3);
+        assert_eq!(fs::read(dir.join("dir/data.bin")).unwrap(), expect);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Single file: exact packed size, smaller than unpacked.
+        let mut w = SevenZipWriter::new();
+        w.add_file("one.txt", &b"single ".repeat(200));
+        let data = w.finish_with_coder(SevenZipCoder::Lzma);
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries[0].method, "LZMA");
+        assert!(entries[0].packed_size.is_some_and(|n| n < 200));
+        assert_eq!(
+            read_7z_entry(&data, &entries[0]).unwrap(),
+            b"single ".repeat(200)
+        );
+
+        // Incompressible data falls back to Copy, honestly listed.
+        let mut state = 0x1234_5678u32;
+        let noise: Vec<u8> = (0..4096)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let mut w = SevenZipWriter::new();
+        w.add_file("noise.bin", &noise);
+        let data = w.finish_with_coder(SevenZipCoder::Lzma);
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries[0].method, "Copy");
+        assert_eq!(read_7z_entry(&data, &entries[0]).unwrap(), noise);
     }
 
     #[test]
