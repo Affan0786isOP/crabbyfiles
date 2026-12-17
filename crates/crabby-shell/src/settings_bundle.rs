@@ -284,7 +284,21 @@ const SENSITIVE_MARKERS: &[&str] = &[
 
 pub fn is_sensitive_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    SENSITIVE_MARKERS.iter().any(|m| k.contains(m))
+    if SENSITIVE_MARKERS.iter().any(|m| k.contains(m)) {
+        return true;
+    }
+    // Security-posture keys, not just secrets: an import must not
+    // flip auto-login, agent permissions, sign-in options or the
+    // privacy sensors the settings agent API already treats as
+    // sensitive, and export/history must not disclose them either.
+    let segments: Vec<&str> = k.split('.').collect();
+    if segments.iter().any(|s| matches!(*s, "agent" | "signin")) {
+        return true;
+    }
+    matches!(
+        k.as_str(),
+        "accounts.auto_login" | "privacy.location" | "privacy.microphone" | "privacy.camera"
+    ) || k.ends_with(".auto_login")
 }
 
 pub const REDACTED: &str = "<redacted>";
@@ -339,23 +353,42 @@ fn validate_import(text: &str) -> Result<Config, String> {
             flat.len()
         ));
     }
+    fn validate_value(key: &str, value: &ConfigValue, depth: usize) -> Result<(), String> {
+        match value {
+            ConfigValue::String(s) => {
+                if s.chars().count() > MAX_VALUE_CHARS {
+                    return Err(format!("value for {key} exceeds {MAX_VALUE_CHARS} chars"));
+                }
+                if s.chars().any(|c| c.is_control() && c != '\t') {
+                    return Err(format!("value for {key} contains control characters"));
+                }
+                Ok(())
+            }
+            ConfigValue::Float(f) if !f.is_finite() => {
+                Err(format!("value for {key} is not finite"))
+            }
+            ConfigValue::Array(items) => {
+                if depth > 4 || items.len() > 1024 {
+                    return Err(format!("value for {key} is nested or long beyond limits"));
+                }
+                items
+                    .iter()
+                    .try_for_each(|v| validate_value(key, v, depth + 1))
+            }
+            _ => Ok(()),
+        }
+    }
     for (key, value) in &flat {
         if key.is_empty()
             || key.len() > 256
+            || key.split('.').any(|seg| seg.is_empty())
             || !key
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         {
             return Err(format!("invalid key in import: {key:?}"));
         }
-        if let ConfigValue::String(s) = value {
-            if s.chars().count() > MAX_VALUE_CHARS {
-                return Err(format!("value for {key} exceeds {MAX_VALUE_CHARS} chars"));
-            }
-            if s.chars().any(|c| c.is_control() && c != '\t') {
-                return Err(format!("value for {key} contains control characters"));
-            }
-        }
+        validate_value(key, value, 0)?;
     }
     Ok(cfg)
 }
@@ -480,8 +513,7 @@ pub fn record_history(id: &str, value: &str) -> std::io::Result<()> {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let path = history_path();
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut entries = parse_history(&existing);
+    let mut entries = parse_history(&read_history_tail(&path));
     entries.push(HistoryEntry {
         unix_secs: unix,
         id: sanitize_field(id),
@@ -504,31 +536,81 @@ pub fn record_history(id: &str, value: &str) -> std::io::Result<()> {
             std::fs::create_dir_all(dir)?;
         }
     }
-    let tmp = path.with_extension(format!("log.tmp-{}", std::process::id()));
-    #[cfg(unix)]
-    {
+    // Unique create_new temp: a predictable name would let a
+    // pre-planted symlink redirect the truncate onto another file.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("log.tmp-{}-{nonce}", std::process::id()));
+    let write_tmp = |tmp: &std::path::Path| -> std::io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(tmp)?;
         f.write_all(text.as_bytes())?;
-        f.sync_all()?;
+        f.sync_all()
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    #[cfg(not(unix))]
-    std::fs::write(&tmp, text.as_bytes())?;
-    std::fs::rename(&tmp, &path)
+    match std::fs::rename(&tmp, &path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Bounded tail read: the log is capped at write time, but a
+/// planted or corrupted oversized file must not be slurped whole.
+fn read_history_tail(path: &std::path::Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_HISTORY_BYTES: u64 = 256 * 1024;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(MAX_HISTORY_BYTES);
+    if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if f.take(MAX_HISTORY_BYTES).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0 {
+        // Drop the partial first line the seek landed inside.
+        match text.find('\n') {
+            Some(i) => text[i + 1..].to_string(),
+            None => String::new(),
+        }
+    } else {
+        text
+    }
 }
 
 pub fn recent_history(limit: usize) -> Vec<HistoryEntry> {
-    let text = std::fs::read_to_string(history_path()).unwrap_or_default();
-    let mut entries = parse_history(&text);
+    let mut entries = parse_history(&read_history_tail(&history_path()));
+    // Redact again on read: a hand-edited log must not become a
+    // disclosure channel for sensitive values.
+    for e in &mut entries {
+        if is_sensitive_key(&e.id) {
+            e.value = REDACTED.into();
+        }
+        e.id = sanitize_field(&e.id);
+        e.value = sanitize_field(&e.value);
+    }
     entries.reverse();
-    entries.truncate(limit);
+    entries.truncate(limit.min(MAX_HISTORY_ENTRIES));
     entries
 }
 
@@ -684,6 +766,27 @@ mod tests {
         assert!(import_preview(&current, &"x".repeat(MAX_IMPORT_BYTES + 1)).is_err());
         let long_value = format!("a.b = \"{}\"", "y".repeat(MAX_VALUE_CHARS + 1));
         assert!(import_preview(&current, &long_value).is_err());
+    }
+
+    #[test]
+    fn import_refuses_security_posture_keys() {
+        let current = sample();
+        let incoming = "accounts.auto_login = true\n\
+                        privacy.location = true\n\
+                        agent.level = \"full\"\n\
+                        accounts.agent.enabled = true\n\
+                        accounts.signin.pin = \"1234\"\n\
+                        personalization.theme = \"light\"\n";
+        let preview = import_preview(&current, incoming).unwrap();
+        assert_eq!(preview.changed, vec!["personalization.theme"]);
+        assert_eq!(preview.refused.len(), 5);
+        let (applied, _) = import_apply(&current, incoming).unwrap();
+        assert_eq!(applied.get_bool("accounts.auto_login"), None);
+        assert_eq!(applied.get_string("agent.level"), None);
+        // Export redacts them too.
+        let mut c = sample();
+        c.set("agent.level", ConfigValue::String("full".into()));
+        assert!(!export_text(&c).contains("full"));
     }
 
     #[test]

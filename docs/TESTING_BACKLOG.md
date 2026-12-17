@@ -461,8 +461,8 @@ app, the testing still owed before the app can be called done.
       crabby-shell 407+5, crabby-agent lib 24 + integration
       suites passed; CLI export/search/applets/import/history
       smoke (sensitive refused); bundle-{i18n-es,search,applets}
-      Light/Dark/Glass trios visually verified, gallery 1832
-      exact (header == refs == disk == TOC)
+      Light/Dark/Glass trios visually verified, gallery exact
+      (1832 at author gate; 1838 after union with #234)
 - [ ] Real Windows/Mac/Linux: applet sibling launches, deep-link
       category switches, export/import round-trip on a real
       profile, history file permissions
@@ -471,6 +471,7 @@ app, the testing still owed before the app can be called done.
       catalogues still owed, English fallback today)
 - [ ] Screen-reader pass (Orca/UIA/VoiceOver) over Settings
       sidebar/search/applet rows; keyboard-only applet activation
+
 ## Standalone app.toml manifests (2026-12-17, PR #232)
 
 - [ ] Validator/generator drift check wired into CI or the
@@ -506,3 +507,10 @@ app, the testing still owed before the app can be called done.
       release; no C/framework/webview regression
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
+
+## Device Manager bundle (2026-12-17)
+- [ ] Real Bluetooth adapter + driver-version sysfs proof on
+      hardware with hci devices (VM may expose none)
+- [ ] Screen-reader pass over accessibility_tree model
+      (Orca/UIA/VoiceOver); i18n beyond chrome labels
+- [ ] Enable/disable/uninstall on real Windows/macOS hardware

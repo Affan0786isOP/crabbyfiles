@@ -796,7 +796,13 @@ pub struct SearchHit {
 /// category. Header rows are excluded.
 pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     use crate::settings_bundle::{category_label, fold, Lang};
-    let tokens: Vec<String> = fold(query).split_whitespace().map(str::to_string).collect();
+    // Bounded: an agent-supplied query must not turn into an
+    // unbounded per-row token loop.
+    let tokens: Vec<String> = fold(&query.chars().take(512).collect::<String>())
+        .split_whitespace()
+        .take(16)
+        .map(str::to_string)
+        .collect();
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -979,7 +985,7 @@ pub fn clear_override(row_id: &str) -> Result<bool, String> {
     if !is_ext_id(row_id) {
         return Err(format!("{row_id} is not an extension row"));
     }
-    let mut cfg = settings::load_config_file();
+    let mut cfg = settings::load_config_file_checked()?;
     if !cfg.remove(&override_key(row_id)) {
         return Ok(false);
     }

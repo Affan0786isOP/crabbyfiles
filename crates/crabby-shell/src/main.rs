@@ -6472,6 +6472,33 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
 /// Semantic agent CLI: `crabby-shell settings list|get|set|reset|--json`.
 /// Writes go through AgentApi, so Privacy > Agent access and
 /// per-action confirmation apply exactly as for any other agent.
+/// Read at most `max + 1` bytes as UTF-8 text; the caller's
+/// validator reports the over-cap file by size.
+fn read_bounded_text(path: &str, max: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut buf)?;
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Create a new owner-only file; refuses to clobber or follow a
+/// symlink onto an existing target.
+fn write_new_private(path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
 fn settings_cli(args: &[String]) -> i32 {
     let confirmed = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
@@ -6596,9 +6623,18 @@ fn settings_cli(args: &[String]) -> i32 {
             }
         },
         Some("export") => {
-            let text = settings_bundle::export_text(&settings::load_config_file());
+            let cfg = match settings::load_config_file_checked() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            let text = settings_bundle::export_text(&cfg);
             match args.get(1) {
-                Some(path) => match std::fs::write(path, &text) {
+                // No-clobber, owner-only: an export must never
+                // truncate an existing file or follow a symlink.
+                Some(path) => match write_new_private(path, &text) {
                     Ok(()) => {
                         println!(
                             "{}",
@@ -6622,14 +6658,22 @@ fn settings_cli(args: &[String]) -> i32 {
         }
         Some("import") => match args.get(1) {
             Some(path) => {
-                let text = match std::fs::read_to_string(path) {
+                // Bounded read: the size cap must bite before a
+                // hostile file is slurped whole into memory.
+                let text = match read_bounded_text(path, settings_bundle::MAX_IMPORT_BYTES) {
                     Ok(t) => t,
                     Err(e) => {
                         eprintln!("could not read import: {e}");
                         return 1;
                     }
                 };
-                let current = settings::load_config_file();
+                let current = match settings::load_config_file_checked() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
                 match settings_bundle::import_preview(&current, &text) {
                     Ok(preview) => {
                         println!(
@@ -6696,7 +6740,13 @@ fn settings_cli(args: &[String]) -> i32 {
                 );
                 return 0;
             }
-            let mut cfg = settings::load_config_file();
+            let mut cfg = match settings::load_config_file_checked() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
             let ext = settings_bundle::reset_ext_overrides(&mut cfg);
             match settings::write_config_document(&cfg)
                 .and_then(|()| api.reset(None, true).map_err(std::io::Error::other))

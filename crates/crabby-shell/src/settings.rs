@@ -779,6 +779,46 @@ pub fn load_config_file() -> Config {
         .unwrap_or_default()
 }
 
+/// Checked variant for whole-document operations (import,
+/// reset-all, clear-override, export): a missing file is an empty
+/// document, but a present-yet-corrupt or oversized file is an
+/// error — never silently treated as empty, which would let the
+/// following whole-document write destroy the recoverable
+/// original. Bounded read for the same reason.
+pub fn load_config_file_checked() -> Result<Config, String> {
+    use std::io::Read;
+    const MAX_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
+    let path = Settings::file_path();
+    let mut f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::new()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let mut buf = Vec::new();
+    f.by_ref()
+        .take(MAX_SETTINGS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err(format!(
+            "{} exceeds {MAX_SETTINGS_BYTES} bytes; refusing whole-document operation",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(buf).map_err(|_| {
+        format!(
+            "{} is not valid UTF-8; refusing to overwrite it",
+            path.display()
+        )
+    })?;
+    Config::parse(&text).map_err(|e| {
+        format!(
+            "{} is corrupt ({e}); refusing to overwrite it",
+            path.display()
+        )
+    })
+}
+
 /// Overlay `owned` onto the on-disk document and write it back
 /// atomically, preserving every key the caller does not own.
 pub fn write_config_merged(owned: &Config) -> std::io::Result<()> {
@@ -802,28 +842,35 @@ fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
             std::fs::create_dir_all(dir)?;
         }
     }
-    // Temp file beside the target so rename stays on one filesystem.
-    let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+    // Temp file beside the target so rename stays on one
+    // filesystem. Unique create_new name: a predictable temp would
+    // let a pre-planted symlink redirect the write onto another
+    // file before the rename.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("toml.tmp-{}-{nonce}", std::process::id()));
     let bytes = cfg.serialize();
     // Privacy preferences: owner-only on unix (0600), matching the
     // quarantine/audit handling elsewhere in the suite.
-    #[cfg(unix)]
-    {
+    let write_tmp = |tmp: &Path| -> std::io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(tmp)?;
         f.write_all(bytes.as_bytes())?;
-        f.sync_all()?;
+        f.sync_all()
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    #[cfg(not(unix))]
-    std::fs::write(&tmp, &bytes)?;
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
