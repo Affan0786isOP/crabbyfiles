@@ -166,7 +166,10 @@ impl FilesApp {
         Json::obj(vec![
             ("roots_total", Json::Num(self.agent.roots().len() as f64)),
             ("roots_read_only", Json::Num(count(Access::ReadOnly) as f64)),
-            ("roots_read_write", Json::Num(count(Access::ReadWrite) as f64)),
+            (
+                "roots_read_write",
+                Json::Num(count(Access::ReadWrite) as f64),
+            ),
             ("allow_trash", Json::Bool(policy.allow_trash)),
             (
                 "allow_content_search",
