@@ -1179,6 +1179,26 @@ nothing here claims real-Windows/Mac proof.
   libarchive-cross-checked but add no new coverage
   over the local spec-crafted suite.
 
+## Closed 2026-12-17 (Calendar accessibility, issue #9)
+
+- Calendar: keyboard + AT-SPI accessibility wiring on the
+  Clock/Notes pattern (SuiteA11y), closing the Calendar
+  a11y gap. Semantic hit registry in Tab order replacing
+  manual click geometry, name/role/selected/checked state
+  for theme/view radios, search, toolbar, mini/main day
+  grids, calendar checkboxes, visible events, search
+  results, reminder banner and all three dialogs (modal
+  in the registry, focus-on-open/return-on-close, CalDAV
+  password never in the tree), Tab/Shift+Tab traversal
+  with visible ring, roving-group arrows (spatial day
+  grids), Alt mnemonics, Enter/Space plus AT
+  Action/EditableText/Selection commands through the same
+  activate path as pointer clicks, tree published to the
+  AT-SPI bridge on Unix, high-contrast palette honoured.
+  Not verified with a real screen reader; only visible
+  days/events are in the tree. Light/Dark/Glass
+  `apps/calendar/calendar-a11y-focus-*.png`.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1266,6 +1286,8 @@ nothing here claims real-Windows/Mac proof.
    media-aac-huffman trio byte-identical to
    media-aac-synth, no new exact duplicates. Scale
    refresh of other surfaces still owed.
+   unit-tested with synthetic buffers), and a macOS I/O
+   counter source (still honestly unsupported).
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.

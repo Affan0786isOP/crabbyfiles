@@ -376,6 +376,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   the VM. (Compressed RAR4 and RAR4 AES-128 landed round 6;
   encrypted compressed remains list-only Unsupported.) No UI surface changed, so no new
   screenshots; no new dependencies.
+
 ### Added (Task Manager macOS I/O counters)
 - **Task Manager**: macOS network/disk I/O counter source
   (Remaining #5). Network via the `NET_RT_IFLIST2` sysctl
@@ -390,6 +391,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   dependencies; parsers unit-tested with synthetic buffers
   and the FFI compile-checked for apple-darwin, but never
   run on a real Mac. No UI change, no screenshots.
+
 ### Added (Media: H.264 stage-1 structure parsing)
 - **H.264**: new `h264` module — Annex B and AVCC
   length-prefixed NAL splitting, `avcC` parsing, RBSP
@@ -406,6 +408,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   macroblock decoding — H.264 remains indexed-only, frames
   still report `Unsupported`. No UI change, no screenshots,
   no new dependencies.
+
 ### Accessibility (Clipboard keyboard + AT-SPI wiring, issue #9)
 - **Clipboard** adopts `SuiteA11y` on the Clock/Notes
   pattern: every control registers accessible
@@ -426,6 +429,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   1090 to 1093, Clipboard 24 to 27; counts reconcile if
   parallel screenshot PRs merge first). Honest limit: no
   real Orca/screen-reader verification; AT-SPI only.
+
 ### Added (Archive RAR4 AES-128 decryption, 2026-12-17)
 - **Archive**: AES-128-encrypted RAR4 stored entries and
   header-encrypted RAR4 archives (unpack version 29+) now
@@ -447,6 +451,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   pre-AES cipher generations remain honest Unsupported
   (RAR5 AES-256 landed separately as PR #25). No UI surface changed, so no new
   screenshots.
+
 ### Added / Fixed (Media AAC tools + playback)
 - **Media**: AAC TNS/PNS/intensity-stereo tools are now
   applied (PNS noise at coded energy with cross-frame
@@ -462,11 +467,37 @@ version (currently 0.2.0, pre-release; packaging prep on
   indexed-only with named reasons. No UI change, no new
   dependencies.
 
+### Added / Fixed (Calendar keyboard + AT-SPI accessibility, issue #9, 2026-12-17)
+- **Calendar**: adopted `SuiteA11y` over a semantic hit
+  registry rebuilt each draw in Tab order (theme/view
+  radios, search, toolbar, mini-calendar days, calendar
+  visibility checkboxes, upcoming reminders, sync/week-start,
+  visible month/week/day/agenda days and events, search
+  results, reminder banner), replacing manual click
+  geometry: pointer, Tab/Shift+Tab traversal with visible
+  ring, roving-group arrows (spatial day grids; selection
+  follows focus for theme/view/days only), Alt mnemonics,
+  Enter/Space and AT Action/EditableText/Selection commands
+  all route through one `activate` path, and the audited
+  tree is published to the AT-SPI bridge on Unix
+  (`CRABBY_A11Y_DISABLE=1` opts out). Dialogs (event form
+  with steppers/unit cyclers, event detail, CalDAV with
+  conflict resolution) are modal in the registry with
+  focus-on-open and return-focus-on-close; the CalDAV
+  password name carries only its character count. Legacy
+  arrows/PageUp/PageDown/Home/type-to-search/Ctrl+N are
+  preserved outside roving groups. High-contrast palette
+  honoured. Light/Dark/Glass
+  `apps/calendar/calendar-a11y-focus-*.png` (gallery
+  1090 to 1093, Calendar 36 to 39). Honest limit: no real
+  Orca/AT-SPI desktop verification; issue #9 stays open.
+
 ### Packaging (AUR static audit, issue #7, PR #22)
 - **AUR**: PKGBUILD/.SRCINFO audited against the tree; `!lto`
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+
 ### Added (SILK/Hybrid Opus stage-1+2 parsing, 2026-12-17)
 - **Media**: new `silk` module parses the Opus LP layer
   (RFC 6716 §4.2) through the first frame's LCG seed:
@@ -500,6 +531,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   armed) and Light/Dark/Glass screenshots for those plus the
   existing tag-entry state — Notes 36 to 45 shots, gallery
   1090 to 1099. Screenshot states only; no behaviour change.
+
 ### Added (Clock screenshot states, 2026-12-17)
 - **Clock**: three new QA render states
   (`CRABBY_CLOCK_RENDER_STATE=world-sorted|timer-finished|focus-finished`)
@@ -508,6 +540,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   `screenshots/apps/clock/clock-{world-sorted,timer-finished,focus-finished}-*.png`
   (Clock 27 to 36 shots, gallery 1090 to 1099). Screenshot
   states only; no behaviour change, no new dependencies.
+
 ### Added (Terminal screenshot states, 2026-12-17)
 - **Terminal**: three new QA render states with Light/Dark/
   Glass screenshots (27 to 36, gallery 1090 to 1099):
@@ -540,6 +573,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   outline/thumbnail hint tables are bounds-checked by offset
   only; encrypted hint contents are skipped. No UI change, no
   new dependencies.
+
 ### Added / Fixed (Archive 7z third-party interop, 2026-12-16)
 - **Archive**: third-party 7z interop verified in both
   directions. Pinned fixtures written by py7zr 1.1.4 — plain
@@ -558,6 +592,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   real 7-Zip-binary archive has been read yet. No UI change,
   no new product dependencies (py7zr/libarchive-c were
   fixture/verification tools only).
+
 ### Docs (Dependency & supply-chain audit, 2026-12-16)
 - **Dependency audit (issue #11)**: full verified inventory of
   the shipped workspace in `docs/DEPENDENCY_AUDIT.md` — 62
@@ -573,6 +608,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   toolchain, unpinned cargo-audit install and dev-only Pillow;
   SHA-pinning actions is recommended follow-up. No dependency
   added, removed, or upgraded; no UI change, no screenshots.
+
 ### Added / Fixed (PDF LibreOffice producer corpus, 2026-12-16)
 - **PDF**: pinned a real LibreOffice 24.2.7.2 Writer producer
   fixture (tagged PDF 1.7, subset fonts with ToUnicode,
@@ -588,6 +624,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   corpus, AES-256 R6 producer file and hint-stream decoding
   remain open. No UI change, so no screenshots; no new
   dependencies.
+
 ### Added / Fixed (parser truncation/mutation tests, 2026-12-16)
 - **Archive/Calendar**: truncation/mutation no-panic tests
   (issue #10). Every truncation prefix and systematic
@@ -601,6 +638,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   sliced past the end of input when the final entry's data
   padding was truncated away. No UI change, no screenshots,
   no new dependencies.
+
 ### Added / Fixed (Clock keyboard + AT-SPI wiring, issue #9, 2026-12-16)
 - **Clock**: first suite app to adopt the shared `SuiteA11y`
   wiring end to end. Every control on every tab now registers
@@ -627,6 +665,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   need per-app adoption. Screenshots:
   `apps/clock/clock-a11y-focus-{light,dark,glass}.png`
   (gallery 1048 to 1051). No new dependencies.
+
 ### Fixed (Keyboard shortcuts docs verified, 2026-12-16)
 - **Docs (issue #6)**: the `docs/USER_GUIDE.md` keyboard
   shortcuts table was verified line by line against the
@@ -668,6 +707,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   asserts the partial plural-category contract, and CI runs the
   parity checker. This is not a native-speaker pass; issue #5
   stays open for that. No UI layout change, no new screenshots.
+
 ### Fixed / Added (Notes display-scale QA, issue #11, 2026-12-16)
 - **Notes**: screenshot refresh at 100%/125%/150% UI scale
   x Light/Dark/Glass (`screenshots/apps/notes/notes-scale*`,
