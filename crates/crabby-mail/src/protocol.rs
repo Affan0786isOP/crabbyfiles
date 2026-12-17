@@ -27,8 +27,11 @@
 //! the start/poll/done watcher API), APPEND with UIDPLUS
 //! `APPENDUID` (RFC 3501/4315), EXPUNGE / UID EXPUNGE, untagged
 //! mailbox events (EXISTS/RECENT/EXPUNGE/flag FETCH/VANISHED) and
-//! the CONDSTORE read side (`SELECT (CONDSTORE)`, HIGHESTMODSEQ,
-//! `CHANGEDSINCE` flag fetch, RFC 4551) and QRESYNC (RFC 7162:
+//! CONDSTORE (RFC 7162, obsoleting RFC 4551: `ENABLE
+//! CONDSTORE`, `SELECT (CONDSTORE)`, HIGHESTMODSEQ/NOMODSEQ,
+//! `CHANGEDSINCE` flag fetch, and conditional `UID STORE
+//! (UNCHANGEDSINCE m)` with `[MODIFIED uid-set]` conflict
+//! reporting) and QRESYNC (RFC 7162:
 //! `ENABLE QRESYNC`, `SELECT (QRESYNC (...))` with
 //! `VANISHED (EARLIER)` + changed-flag FETCH, and
 //! `CHANGEDSINCE ... VANISHED`) are implemented and
@@ -595,10 +598,49 @@ pub struct SelectInfo {
     pub uid_validity: Option<u64>,
     pub uid_next: Option<u64>,
     pub read_only: bool,
-    /// CONDSTORE (RFC 4551) highest modification sequence, when
-    /// the server reports one (`[HIGHESTMODSEQ n]`). `None` also
-    /// covers `[NOMODSEQ]` (permanent modseqs unsupported).
+    /// CONDSTORE (RFC 7162) highest modification sequence, when
+    /// the server reports one (`[HIGHESTMODSEQ n]`).
     pub highest_modseq: Option<u64>,
+    /// True when the server answered `[NOMODSEQ]`: this folder
+    /// has no permanent modseqs, so `CHANGEDSINCE` /
+    /// `UNCHANGEDSINCE` must not be used for it and any stored
+    /// modseq for the folder is stale. Distinct from
+    /// `highest_modseq == None` on a plain SELECT that simply
+    /// never asked.
+    pub nomodseq: bool,
+}
+
+/// How a conditional flag store changes flags (RFC 7162
+/// `UID STORE (UNCHANGEDSINCE m) [+|-]FLAGS (...)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlagStoreMode {
+    Add,
+    Remove,
+    Replace,
+}
+
+/// Outcome of a conditional `UID STORE (UNCHANGEDSINCE m)`.
+/// The tagged reply is OK even when some messages conflict;
+/// those UIDs arrive in the `[MODIFIED uid-set]` response code
+/// and their flags were NOT changed by this store. `updated`
+/// holds the FETCH records for messages the store applied to,
+/// `conflict_state` the FETCH records (current flags/modseq,
+/// when the server sent them) for the conflicted ones, so the
+/// caller can re-sync or retry against the newer modseq
+/// instead of silently overwriting another client's change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConditionalStoreResult {
+    pub updated: Vec<(u64, Flags, Option<u64>)>,
+    pub modified: Vec<u64>,
+    pub conflict_state: Vec<(u64, Flags, Option<u64>)>,
+}
+
+impl ConditionalStoreResult {
+    /// True when every requested message was stored (no
+    /// `[MODIFIED ...]` conflict was reported).
+    pub fn all_applied(&self) -> bool {
+        self.modified.is_empty()
+    }
 }
 
 /// RFC 2177 recommends re-issuing IDLE at least every 29 minutes
@@ -919,6 +961,17 @@ pub struct ImapClient<T: Transport> {
     idle_tag: Option<String>,
     /// Extensions turned on with ENABLE (RFC 5161), e.g. QRESYNC.
     enabled: Vec<String>,
+    /// CONDSTORE is active for the selected folder (via
+    /// `ENABLE CONDSTORE`/`ENABLE QRESYNC` connection-wide, or
+    /// a `SELECT (CONDSTORE)` / QRESYNC SELECT for this folder).
+    /// `CHANGEDSINCE` and `UNCHANGEDSINCE` are only legal then.
+    condstore_active: bool,
+    /// Selected folder answered `[NOMODSEQ]`.
+    selected_nomodseq: bool,
+    /// `ENABLE CONDSTORE` was refused on this connection;
+    /// do not re-ask for every folder (SELECT (CONDSTORE)
+    /// remains the per-folder fallback).
+    condstore_enable_refused: bool,
 }
 
 impl ImapClient<RealTransport> {
@@ -946,6 +999,9 @@ impl<T: Transport> ImapClient<T> {
             pending_events: Vec::new(),
             idle_tag: None,
             enabled: Vec::new(),
+            condstore_active: false,
+            selected_nomodseq: false,
+            condstore_enable_refused: false,
         };
         let greeting = client.read_line()?;
         let upper = greeting.text.to_ascii_uppercase();
@@ -1004,6 +1060,17 @@ impl<T: Transport> ImapClient<T> {
     /// Run a tagged command; returns untagged lines. `secret` is
     /// only used to scrub server text out of errors.
     fn command(&mut self, cmd: &str, secret: Option<&Secret>) -> MailResult<Vec<ImapLine>> {
+        Ok(self.command_with_tagged(cmd, secret)?.0)
+    }
+
+    /// Like [`ImapClient::command`], but also returns the tagged
+    /// OK line text, for response codes that live there
+    /// (`[MODIFIED uid-set]`, `[APPENDUID ...]`).
+    fn command_with_tagged(
+        &mut self,
+        cmd: &str,
+        secret: Option<&Secret>,
+    ) -> MailResult<(Vec<ImapLine>, String)> {
         self.tag += 1;
         let tag = format!("a{:03}", self.tag);
         self.conn.write_line(&format!("{tag} {cmd}"))?;
@@ -1018,7 +1085,7 @@ impl<T: Transport> ImapClient<T> {
                     if !caps.is_empty() {
                         self.capabilities = caps;
                     }
-                    return Ok(untagged);
+                    return Ok((untagged, line.text.clone()));
                 }
                 if upper.starts_with("NO") || upper.starts_with("BAD") {
                     return Err(MailError::Server(scrub(rest, secret)));
@@ -1083,6 +1150,19 @@ impl<T: Transport> ImapClient<T> {
     /// True once `ENABLE QRESYNC` succeeded on this connection.
     pub fn qresync_enabled(&self) -> bool {
         self.enabled.iter().any(|c| c == "QRESYNC")
+    }
+    /// True once `ENABLE CONDSTORE` succeeded on this
+    /// connection. Enabling QRESYNC implicitly enables
+    /// CONDSTORE (RFC 7162), so that counts too.
+    pub fn condstore_enabled(&self) -> bool {
+        self.enabled
+            .iter()
+            .any(|c| c == "CONDSTORE" || c == "QRESYNC")
+    }
+    /// True when CONDSTORE is active for the selected folder
+    /// (connection-wide ENABLE, or `SELECT (CONDSTORE)`).
+    pub fn condstore_active(&self) -> bool {
+        self.condstore_active
     }
     /// Folder currently SELECTed/EXAMINEd, if any.
     pub fn selected_folder(&self) -> Option<&str> {
@@ -1195,7 +1275,7 @@ impl<T: Transport> ImapClient<T> {
         Ok(self.select_inner(folder, true, "")?.0)
     }
 
-    /// SELECT with the CONDSTORE parameter (RFC 4551): asks the
+    /// SELECT with the CONDSTORE parameter (RFC 7162): asks the
     /// server to report `[HIGHESTMODSEQ n]` and to include
     /// MODSEQ in FETCH responses, enabling `fetch_changed_since`
     /// flag sync. Refused locally when the server is known not
@@ -1206,37 +1286,80 @@ impl<T: Transport> ImapClient<T> {
         Ok(self.select_inner(folder, false, " (CONDSTORE)")?.0)
     }
 
-    /// `ENABLE QRESYNC` (RFC 5161 + RFC 7162): must precede a
-    /// QRESYNC SELECT, and switches expunge reporting on this
-    /// connection from `* n EXPUNGE` to `* VANISHED uid-set`
-    /// (including during IDLE). Idempotent. Refused locally
-    /// when the server is known not to advertise QRESYNC or
-    /// ENABLE; a tagged OK whose `* ENABLED` omits QRESYNC is
-    /// surfaced as unsupported, never silently assumed on.
-    pub fn enable_qresync(&mut self) -> MailResult<()> {
-        if self.qresync_enabled() {
+    /// Shared `ENABLE <ext>` (RFC 5161): refused locally when
+    /// the server is known not to advertise the extension or
+    /// ENABLE; a tagged OK whose `* ENABLED` omits the
+    /// extension is surfaced as unsupported, never silently
+    /// assumed on. Previously enabled extensions are kept
+    /// (ENABLE is cumulative on a connection).
+    fn enable_extension(&mut self, ext: &str) -> MailResult<()> {
+        if self.enabled.iter().any(|c| c == ext) {
             return Ok(());
         }
-        self.require_cap("QRESYNC")?;
+        self.require_cap(ext)?;
         self.require_cap("ENABLE")?;
-        let lines = self.command("ENABLE QRESYNC", None)?;
-        let mut enabled: Vec<String> = Vec::new();
+        let lines = self.command(&format!("ENABLE {ext}"), None)?;
+        let mut confirmed: Vec<String> = Vec::new();
         for line in &lines {
             let upper = line.text.to_ascii_uppercase();
             if let Some(i) = upper.find("* ENABLED") {
-                enabled = line.text[i + 9..]
+                confirmed = line.text[i + 9..]
                     .split_whitespace()
                     .map(|c| c.to_ascii_uppercase())
                     .collect();
             }
         }
-        if !enabled.iter().any(|c| c == "QRESYNC") {
+        if !confirmed.iter().any(|c| c == ext) {
+            return Err(MailError::Unsupported(format!(
+                "server did not confirm ENABLE {ext}"
+            )));
+        }
+        for cap in confirmed {
+            if !self.enabled.contains(&cap) {
+                self.enabled.push(cap);
+            }
+        }
+        if ext == "CONDSTORE" || ext == "QRESYNC" {
+            self.condstore_active = true;
+        }
+        Ok(())
+    }
+
+    /// `ENABLE CONDSTORE` (RFC 5161 + RFC 7162): turns
+    /// CONDSTORE on connection-wide, so a plain SELECT reports
+    /// `[HIGHESTMODSEQ n]` (or `[NOMODSEQ]`) and FETCH/IDLE
+    /// flag records carry MODSEQ, without needing the
+    /// `SELECT (CONDSTORE)` parameter per folder. Idempotent;
+    /// a no-op when QRESYNC already enabled it implicitly.
+    /// Refusal (NO/BAD, or `* ENABLED` omitting CONDSTORE) is
+    /// an error: callers fall back to `SELECT (CONDSTORE)`,
+    /// then to plain SELECT + batched flag FETCH.
+    pub fn enable_condstore(&mut self) -> MailResult<()> {
+        if self.condstore_enabled() {
+            self.condstore_active = true;
+            return Ok(());
+        }
+        if self.condstore_enable_refused {
             return Err(MailError::Unsupported(
-                "server did not confirm ENABLE QRESYNC".into(),
+                "server already refused ENABLE CONDSTORE on this connection".into(),
             ));
         }
-        self.enabled = enabled;
-        Ok(())
+        let result = self.enable_extension("CONDSTORE");
+        if matches!(
+            result,
+            Err(MailError::Server(_) | MailError::Unsupported(_))
+        ) {
+            self.condstore_enable_refused = true;
+        }
+        result
+    }
+
+    /// `ENABLE QRESYNC` (RFC 5161 + RFC 7162): must precede a
+    /// QRESYNC SELECT, and switches expunge reporting on this
+    /// connection from `* n EXPUNGE` to `* VANISHED uid-set`
+    /// (including during IDLE). Idempotent.
+    pub fn enable_qresync(&mut self) -> MailResult<()> {
+        self.enable_extension("QRESYNC")
     }
 
     /// SELECT with QRESYNC quick resynchronisation (RFC 7162):
@@ -1302,16 +1425,27 @@ impl<T: Transport> ImapClient<T> {
                 info.uid_validity = bracket_number(&line.text, "UIDVALIDITY");
             } else if upper.contains("UIDNEXT") {
                 info.uid_next = bracket_number(&line.text, "UIDNEXT");
-            } else if upper.contains("HIGHESTMODSEQ") {
-                info.highest_modseq = bracket_number(&line.text, "HIGHESTMODSEQ");
             } else if upper.contains("[NOMODSEQ]") {
                 info.highest_modseq = None;
+                info.nomodseq = true;
+            } else if upper.contains("HIGHESTMODSEQ") {
+                info.highest_modseq = bracket_number(&line.text, "HIGHESTMODSEQ");
+                info.nomodseq = false;
             } else if upper.contains("[READ-ONLY]") {
                 info.read_only = true;
             }
         }
         self.selected = Some(folder.to_string());
         self.state = ConnectionState::Selected(folder.to_string());
+        // CONDSTORE is active for this folder when enabled
+        // connection-wide or requested via the SELECT
+        // parameter; a plain SELECT on a fresh connection
+        // turns a previous folder's SELECT (CONDSTORE) off.
+        let param_upper = param.to_ascii_uppercase();
+        self.condstore_active = self.condstore_enabled()
+            || param_upper.contains("CONDSTORE")
+            || param_upper.contains("QRESYNC");
+        self.selected_nomodseq = info.nomodseq;
         Ok((info, lines))
     }
 
@@ -1482,6 +1616,87 @@ impl<T: Transport> ImapClient<T> {
             }
         }
         Ok(last)
+    }
+
+    /// Conditional flag store (RFC 7162): `UID STORE set
+    /// (UNCHANGEDSINCE m) [+|-]FLAGS (...)` applies only to
+    /// messages whose modseq is still `<= m` (i.e. unchanged
+    /// since the caller last synced them at modseq `m`).
+    /// Messages another client touched since then are NOT
+    /// overwritten: the tagged OK carries `[MODIFIED uid-set]`
+    /// naming them, returned in
+    /// [`ConditionalStoreResult::modified`] with any FETCH
+    /// records the server sent for them in `conflict_state`.
+    /// Requires CONDSTORE active for the selected folder
+    /// (`enable_condstore` / `select_condstore` / QRESYNC) and
+    /// a folder with permanent modseqs; on a `[NOMODSEQ]`
+    /// folder this is refused locally so the caller falls back
+    /// to an unconditional [`ImapClient::store_flags`] knowingly
+    /// rather than sending a modifier the server must reject.
+    /// FETCH records are returned, not also queued for
+    /// [`ImapClient::take_events`].
+    pub fn store_flags_unchanged_since(
+        &mut self,
+        uid_set: &str,
+        mode: FlagStoreMode,
+        flags: &Flags,
+        unchanged_since: u64,
+    ) -> MailResult<ConditionalStoreResult> {
+        validate_uid_set(uid_set)?;
+        if unchanged_since == 0 {
+            return invalid("UNCHANGEDSINCE needs a non-zero modseq");
+        }
+        let list = flags_to_imap(flags);
+        if list == "()" {
+            return invalid("conditional STORE needs at least one flag");
+        }
+        if self.selected.is_none() {
+            return invalid("UID STORE requires a selected folder");
+        }
+        self.require_cap("CONDSTORE")?;
+        if self.selected_nomodseq {
+            return Err(MailError::Unsupported(
+                "folder has no permanent modseqs ([NOMODSEQ]); conditional STORE is unavailable"
+                    .into(),
+            ));
+        }
+        if !self.condstore_active {
+            return Err(MailError::Unsupported(
+                "CONDSTORE is not active for the selected folder; enable it or SELECT (CONDSTORE) first"
+                    .into(),
+            ));
+        }
+        let sign = match mode {
+            FlagStoreMode::Add => "+",
+            FlagStoreMode::Remove => "-",
+            FlagStoreMode::Replace => "",
+        };
+        let queued_before = self.pending_events.len();
+        let (lines, tagged) = self.command_with_tagged(
+            &format!("UID STORE {uid_set} (UNCHANGEDSINCE {unchanged_since}) {sign}FLAGS {list}"),
+            None,
+        )?;
+        self.pending_events.truncate(queued_before);
+        let mut result = ConditionalStoreResult {
+            modified: parse_modified_uids(&tagged),
+            ..ConditionalStoreResult::default()
+        };
+        for line in &lines {
+            if let Some(MailboxEvent::FlagsChanged {
+                uid: Some(uid),
+                flags,
+                modseq,
+                ..
+            }) = parse_untagged_event(&line.text)
+            {
+                if result.modified.contains(&uid) {
+                    result.conflict_state.push((uid, flags, modseq));
+                } else {
+                    result.updated.push((uid, flags, modseq));
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Enter IDLE on the selected folder. Pair with
@@ -1978,7 +2193,7 @@ impl<T: Transport> ImapClient<T> {
             .collect())
     }
 
-    /// CONDSTORE flag sync (RFC 4551): `UID FETCH set (UID FLAGS
+    /// CONDSTORE flag sync (RFC 7162): `UID FETCH set (UID FLAGS
     /// MODSEQ) (CHANGEDSINCE modseq)` returns only messages
     /// whose flags changed after `modseq` (from a previous
     /// [`SelectInfo::highest_modseq`]). Returns
@@ -1992,7 +2207,21 @@ impl<T: Transport> ImapClient<T> {
         modseq: u64,
     ) -> MailResult<Vec<(u64, Flags, Option<u64>)>> {
         validate_uid_set(uid_set)?;
+        if modseq == 0 {
+            return invalid("CHANGEDSINCE needs a non-zero modseq");
+        }
         self.require_cap("CONDSTORE")?;
+        if self.selected_nomodseq {
+            return Err(MailError::Unsupported(
+                "folder has no permanent modseqs ([NOMODSEQ]); CHANGEDSINCE is unavailable".into(),
+            ));
+        }
+        if !self.condstore_active {
+            return Err(MailError::Unsupported(
+                "CONDSTORE is not active for the selected folder; enable it or SELECT (CONDSTORE) first"
+                    .into(),
+            ));
+        }
         let lines = self.command(
             &format!("UID FETCH {uid_set} (UID FLAGS MODSEQ) (CHANGEDSINCE {modseq})"),
             None,
@@ -2073,6 +2302,10 @@ impl<T: Transport> ImapClient<T> {
         }
         self.state = ConnectionState::Disconnected;
         self.selected = None;
+        self.enabled.clear();
+        self.condstore_active = false;
+        self.selected_nomodseq = false;
+        self.condstore_enable_refused = false;
         Ok(())
     }
 }
@@ -2320,6 +2553,27 @@ pub fn parse_untagged_event(text: &str) -> Option<MailboxEvent> {
         }
         _ => None,
     }
+}
+
+/// `[MODIFIED uid-set]` from a tagged conditional-STORE OK
+/// (RFC 7162): the UIDs the store did not apply to because
+/// their modseq moved past UNCHANGEDSINCE. Sorted, deduped,
+/// expansion-capped via [`parse_uid_set`].
+fn parse_modified_uids(tagged: &str) -> Vec<u64> {
+    let upper = tagged.to_ascii_uppercase();
+    let Some(i) = upper.find("[MODIFIED") else {
+        return Vec::new();
+    };
+    let rest = &tagged[i + 9..];
+    let end = rest.find(']').unwrap_or(rest.len());
+    let set = rest[..end].trim();
+    if validate_uid_set(set).is_err() {
+        return Vec::new();
+    }
+    let mut uids = parse_uid_set(set);
+    uids.sort_unstable();
+    uids.dedup();
+    uids
 }
 
 /// `[APPENDUID <uidvalidity> <uid>]` from a tagged APPEND OK.
@@ -3222,6 +3476,13 @@ pub struct SyncReport {
     /// Folders resynchronised with QRESYNC (RFC 7162) instead
     /// of CONDSTORE/plain SELECT on this cycle.
     pub qresync_folders: usize,
+    /// Folders where CONDSTORE reported a HIGHESTMODSEQ this
+    /// cycle (flag sync can use CHANGEDSINCE next cycle).
+    pub condstore_folders: usize,
+    /// Folders that answered `[NOMODSEQ]` (no permanent
+    /// modseqs): flag sync fell back to batched header FETCH
+    /// and any stored modseq for the folder was cleared.
+    pub nomodseq_folders: usize,
 }
 
 /// Log in over an already-connected IMAP client, mirror the
@@ -3470,7 +3731,9 @@ pub fn parse_imap_label(label: &str, remote: &RemoteFolder) -> Option<(String, u
 ///   supports it and a UIDVALIDITY + modseq are on file (its
 ///   `VANISHED (EARLIER)` also removes expunged local copies,
 ///   and its flag FETCH replaces the refresh below), else
-///   CONDSTORE `CHANGEDSINCE`, else one batched header FETCH
+///   CONDSTORE (`ENABLE CONDSTORE` when offered, falling back
+///   to `SELECT (CONDSTORE)` on refusal) `CHANGEDSINCE`, else
+///   one batched header FETCH
 ///   per 50 known UIDs (not one round trip each). A QRESYNC
 ///   refusal falls back to CONDSTORE/plain SELECT; a network
 ///   failure does not (connection state would be unknown).
@@ -3544,9 +3807,29 @@ fn sync_one_folder<T: Transport>(
             }
             Err(e) => return Err(e),
         },
-        None if client.supports_condstore() => client.select_condstore(&remote.name)?,
+        None if client.supports_condstore() => {
+            // Prefer connection-wide ENABLE CONDSTORE (plain
+            // SELECT then reports HIGHESTMODSEQ and IDLE/FETCH
+            // carry MODSEQ); a server refusal falls back to the
+            // per-folder SELECT (CONDSTORE) parameter. Io /
+            // protocol errors propagate: the connection state
+            // would be unknown.
+            match client.enable_condstore() {
+                Ok(()) => client.select(&remote.name)?,
+                Err(
+                    MailError::Server(_) | MailError::Unsupported(_) | MailError::NotConfigured(_),
+                ) => client.select_condstore(&remote.name)?,
+                Err(e) => return Err(e),
+            }
+        }
         None => client.select(&remote.name)?,
     };
+    if info.highest_modseq.is_some() {
+        report.condstore_folders += 1;
+    }
+    if info.nomodseq {
+        report.nomodseq_folders += 1;
+    }
     if remote.kind == FolderKind::Inbox {
         report.inbox_exists = info.exists;
         report.uid_validity = info.uid_validity;
@@ -3685,7 +3968,9 @@ fn sync_one_folder<T: Transport>(
     if qresync.is_none() && !existing_window.is_empty() {
         let prior_modseq = prior.as_ref().and_then(|p| p.highest_modseq);
         let condstore_done = match (client.supports_condstore(), prior_modseq) {
-            (true, Some(modseq)) => {
+            // [NOMODSEQ]: CHANGEDSINCE would be rejected; the
+            // batched header FETCH below is the honest fallback.
+            (true, Some(modseq)) if !info.nomodseq => {
                 let uid_set = existing_window
                     .iter()
                     .map(|u| u.to_string())
@@ -3777,9 +4062,16 @@ fn sync_one_folder<T: Transport>(
         uid_validity: info
             .uid_validity
             .or(prior.as_ref().and_then(|p| p.uid_validity)),
-        highest_modseq: info
-            .highest_modseq
-            .or(prior.as_ref().and_then(|p| p.highest_modseq)),
+        // [NOMODSEQ] clears any stale stored modseq: keeping it
+        // would send a meaningless CHANGEDSINCE/QRESYNC token
+        // next cycle. A plain SELECT that reported nothing
+        // keeps the prior value.
+        highest_modseq: if info.nomodseq {
+            None
+        } else {
+            info.highest_modseq
+                .or(prior.as_ref().and_then(|p| p.highest_modseq))
+        },
         last_uid: uids.last().copied().unwrap_or(0),
     };
     match store
@@ -5465,6 +5757,270 @@ mod tests {
             .any(|l| l.contains("UID FETCH 1:* (UID FLAGS MODSEQ) (CHANGEDSINCE 900)")));
     }
 
+    /// Mock advertising CONDSTORE + ENABLE (no QRESYNC).
+    /// `enable_mode`: 0 confirm, 1 tagged NO, 2 OK but
+    /// `* ENABLED` omits CONDSTORE. Folder "Nomodseq" answers
+    /// `[NOMODSEQ]`; conditional STORE of 42:43 conflicts on
+    /// 43 (`[MODIFIED 43]`), other conditional stores apply.
+    fn condstore_handler(
+        enable_mode: u8,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(
+                w,
+                "* OK [CAPABILITY IMAP4rev1 IDLE UIDPLUS CONDSTORE ENABLE] mock\r\n",
+            );
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(
+                        w,
+                        "* CAPABILITY IMAP4rev1 IDLE UIDPLUS CONDSTORE ENABLE\r\n",
+                    );
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" ENABLE") {
+                    match enable_mode {
+                        1 => send(w, &format!("{tag} NO enable refused\r\n")),
+                        2 => {
+                            send(w, "* ENABLED\r\n");
+                            send(w, &format!("{tag} OK enabled\r\n"));
+                        }
+                        _ => {
+                            send(w, "* ENABLED CONDSTORE\r\n");
+                            send(w, &format!("{tag} OK enabled\r\n"));
+                        }
+                    }
+                } else if upper.contains(" SELECT") || upper.contains(" EXAMINE") {
+                    send(w, "* 2 EXISTS\r\n* 0 RECENT\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    if upper.contains("NOMODSEQ") {
+                        send(w, "* OK [NOMODSEQ] no permanent modseqs\r\n");
+                    } else {
+                        send(w, "* OK [HIGHESTMODSEQ 900] modseq\r\n");
+                    }
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("UNCHANGEDSINCE") {
+                    if upper.contains("STORE 42:43") {
+                        // 42 applied (new modseq 901); 43 was
+                        // touched by another client at 905, so
+                        // the store skipped it: FETCH shows its
+                        // current state, tagged OK names it.
+                        send(w, "* 1 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (901))\r\n");
+                        send(w, "* 2 FETCH (UID 43 FLAGS (\\Flagged) MODSEQ (905))\r\n");
+                        send(
+                            w,
+                            &format!("{tag} OK [MODIFIED 43] conditional store failed\r\n"),
+                        );
+                    } else {
+                        send(
+                            w,
+                            "* 1 FETCH (UID 42 FLAGS (\\Seen \\Flagged) MODSEQ (902))\r\n",
+                        );
+                        send(w, &format!("{tag} OK store done\r\n"));
+                    }
+                } else if upper.contains("CHANGEDSINCE") {
+                    send(w, "* 1 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (901))\r\n");
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn condstore_enable_then_conditional_store_conflict() {
+        let (port, transcript, server) = mock_server(condstore_handler(0));
+        let mut client = push_client(port);
+        assert!(client.supports_condstore() && client.supports_enable());
+        assert!(!client.condstore_enabled() && !client.condstore_active());
+        // Plain SELECT first: CONDSTORE not active, so both
+        // CHANGEDSINCE and UNCHANGEDSINCE are refused locally
+        // instead of drawing a server BAD.
+        let seen = Flags {
+            read: true,
+            ..Flags::default()
+        };
+        client.select("INBOX").unwrap();
+        assert!(matches!(
+            client.fetch_changed_since("42", 900),
+            Err(MailError::Unsupported(_))
+        ));
+        assert!(matches!(
+            client.store_flags_unchanged_since("42", FlagStoreMode::Add, &seen, 900),
+            Err(MailError::Unsupported(_))
+        ));
+        // ENABLE CONDSTORE is confirmed and idempotent; a plain
+        // SELECT now reports HIGHESTMODSEQ.
+        client.enable_condstore().unwrap();
+        client.enable_condstore().unwrap();
+        assert!(client.condstore_enabled());
+        let info = client.select("INBOX").unwrap();
+        assert_eq!(info.highest_modseq, Some(900));
+        assert!(!info.nomodseq);
+        assert!(client.condstore_active());
+        // Bad inputs are refused before any bytes are sent.
+        assert!(matches!(
+            client.store_flags_unchanged_since("42", FlagStoreMode::Add, &seen, 0),
+            Err(MailError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.store_flags_unchanged_since("42", FlagStoreMode::Add, &Flags::default(), 900),
+            Err(MailError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.fetch_changed_since("42", 0),
+            Err(MailError::InvalidInput(_))
+        ));
+        // Conflict: 42 applies, 43 was modified since 900 and
+        // must be reported, not overwritten.
+        let result = client
+            .store_flags_unchanged_since("42:43", FlagStoreMode::Add, &seen, 900)
+            .unwrap();
+        assert!(!result.all_applied());
+        assert_eq!(result.modified, vec![43]);
+        assert_eq!(result.updated.len(), 1);
+        assert_eq!(result.updated[0].0, 42);
+        assert!(result.updated[0].1.read);
+        assert_eq!(result.updated[0].2, Some(901));
+        assert_eq!(result.conflict_state.len(), 1);
+        assert_eq!(result.conflict_state[0].0, 43);
+        assert!(result.conflict_state[0].1.flagged && !result.conflict_state[0].1.read);
+        assert_eq!(result.conflict_state[0].2, Some(905));
+        // Returned, not double-queued as mailbox events.
+        assert!(client
+            .take_events()
+            .iter()
+            .all(|e| !matches!(e, MailboxEvent::FlagsChanged { .. })));
+        // Clean conditional store: no MODIFIED, all applied.
+        let flagged = Flags {
+            flagged: true,
+            ..Flags::default()
+        };
+        let result = client
+            .store_flags_unchanged_since("42", FlagStoreMode::Add, &flagged, 901)
+            .unwrap();
+        assert!(result.all_applied());
+        assert_eq!(result.updated[0].2, Some(902));
+        // CHANGEDSINCE works under ENABLE (no SELECT parameter).
+        let changed = client.fetch_changed_since("42:43", 900).unwrap();
+        assert_eq!(changed.len(), 1);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert_eq!(
+            sent.iter().filter(|l| l.contains(" ENABLE ")).count(),
+            1,
+            "{sent:?}"
+        );
+        assert!(sent.iter().any(|l| l.contains(" ENABLE CONDSTORE")));
+        assert!(sent
+            .iter()
+            .any(|l| { l.contains("UID STORE 42:43 (UNCHANGEDSINCE 900) +FLAGS (\\Seen)") }));
+        assert!(sent
+            .iter()
+            .any(|l| { l.contains("UID STORE 42 (UNCHANGEDSINCE 901) +FLAGS (\\Flagged)") }));
+    }
+
+    #[test]
+    fn condstore_enable_refusal_and_nomodseq_fallback() {
+        // Tagged NO refusal: error, not assumed on, and a retry
+        // on the same connection does not re-ask.
+        let (port, transcript, server) = mock_server(condstore_handler(1));
+        let mut client = push_client(port);
+        assert!(matches!(
+            client.enable_condstore(),
+            Err(MailError::Server(_))
+        ));
+        assert!(!client.condstore_enabled());
+        assert!(matches!(
+            client.enable_condstore(),
+            Err(MailError::Unsupported(_))
+        ));
+        // Fallback: SELECT (CONDSTORE) still activates it for
+        // the folder, and NOMODSEQ is reported distinctly.
+        let info = client.select_condstore("Nomodseq").unwrap();
+        assert!(info.nomodseq);
+        assert_eq!(info.highest_modseq, None);
+        assert!(client.condstore_active());
+        // No permanent modseqs: both modifiers refused locally
+        // so the caller falls back knowingly.
+        let seen = Flags {
+            read: true,
+            ..Flags::default()
+        };
+        assert!(matches!(
+            client.fetch_changed_since("42", 900),
+            Err(MailError::Unsupported(_))
+        ));
+        assert!(matches!(
+            client.store_flags_unchanged_since("42", FlagStoreMode::Add, &seen, 900),
+            Err(MailError::Unsupported(_))
+        ));
+        // A folder with modseqs on the same connection works.
+        let info = client.select_condstore("INBOX").unwrap();
+        assert_eq!(info.highest_modseq, Some(900));
+        assert!(!info.nomodseq);
+        assert_eq!(client.fetch_changed_since("42", 900).unwrap().len(), 1);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert_eq!(
+            sent.iter().filter(|l| l.contains(" ENABLE ")).count(),
+            1,
+            "refusal is sticky per connection: {sent:?}"
+        );
+        assert!(!sent.iter().any(|l| l.contains("UNCHANGEDSINCE")));
+        assert_eq!(
+            sent.iter().filter(|l| l.contains("CHANGEDSINCE")).count(),
+            1,
+            "only the INBOX fetch was sent: {sent:?}"
+        );
+
+        // Tagged OK whose * ENABLED omits CONDSTORE: also a
+        // refusal, never silently assumed on.
+        let (port, _t, server) = mock_server(condstore_handler(2));
+        let mut client = push_client(port);
+        assert!(matches!(
+            client.enable_condstore(),
+            Err(MailError::Unsupported(_))
+        ));
+        assert!(!client.condstore_enabled());
+        client.logout().unwrap();
+        server.join().unwrap();
+
+        // No ENABLE advertised (push_handler): refused locally,
+        // nothing sent; SELECT (CONDSTORE) remains available.
+        let (port, transcript, server) = mock_server(push_handler());
+        let mut client = push_client(port);
+        assert!(matches!(
+            client.enable_condstore(),
+            Err(MailError::NotConfigured(_))
+        ));
+        assert_eq!(
+            client.select_condstore("INBOX").unwrap().highest_modseq,
+            Some(900)
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+        assert!(!transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains(" ENABLE ")));
+    }
+
     #[test]
     fn parse_untagged_event_shapes() {
         assert_eq!(
@@ -5770,6 +6326,8 @@ mod tests {
         enable_fails: bool,
         /// UIDs reported as VANISHED (EARLIER) on QRESYNC SELECT.
         vanished: Vec<u64>,
+        /// Answer `[NOMODSEQ]` instead of HIGHESTMODSEQ.
+        nomodseq: bool,
     }
 
     /// Stateful single-folder IMAP mock with CONDSTORE, so a
@@ -5798,6 +6356,9 @@ mod tests {
                 } else if upper.contains(" ENABLE") {
                     if snapshot.enable_fails {
                         send(w, &format!("{tag} NO enable refused\r\n"));
+                    } else if upper.contains("CONDSTORE") {
+                        send(w, "* ENABLED CONDSTORE\r\n");
+                        send(w, &format!("{tag} OK enabled\r\n"));
                     } else {
                         send(w, "* ENABLED QRESYNC\r\n");
                         send(w, &format!("{tag} OK enabled\r\n"));
@@ -5813,10 +6374,14 @@ mod tests {
                         w,
                         &format!("* OK [UIDVALIDITY {}] validity\r\n", snapshot.uid_validity),
                     );
-                    send(
-                        w,
-                        &format!("* OK [HIGHESTMODSEQ {}] modseq\r\n", snapshot.modseq),
-                    );
+                    if snapshot.nomodseq {
+                        send(w, "* OK [NOMODSEQ] no permanent modseqs\r\n");
+                    } else {
+                        send(
+                            w,
+                            &format!("* OK [HIGHESTMODSEQ {}] modseq\r\n", snapshot.modseq),
+                        );
+                    }
                     if upper.contains("QRESYNC") {
                         if !snapshot.vanished.is_empty() {
                             let set = snapshot
@@ -5935,6 +6500,7 @@ mod tests {
             qresync: false,
             enable_fails: false,
             vanished: Vec::new(),
+            nomodseq: false,
         }));
         let (port, transcript, server) = mock_server(stateful_imap_handler(state.clone()));
         let (mut store, acc) = incremental_store();
@@ -5997,6 +6563,7 @@ mod tests {
             qresync: true,
             enable_fails: false,
             vanished: Vec::new(),
+            nomodseq: false,
         }));
         let (port, transcript, server) = mock_server(stateful_imap_handler(state.clone()));
         let (mut store, acc) = incremental_store();
@@ -6066,6 +6633,7 @@ mod tests {
             qresync: true,
             enable_fails: true,
             vanished: Vec::new(),
+            nomodseq: false,
         }));
         let (port, transcript, server) = mock_server(stateful_imap_handler(state.clone()));
         let (mut store, acc) = incremental_store();
@@ -6097,6 +6665,49 @@ mod tests {
     }
 
     #[test]
+    fn incremental_sync_nomodseq_clears_stale_modseq_and_falls_back() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
+            nomodseq: false,
+        }));
+        let (port, transcript, server) = mock_server(stateful_imap_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        assert_eq!(report.condstore_folders, 1);
+        assert_eq!(report.nomodseq_folders, 0);
+        assert_eq!(store.folder_sync[0].highest_modseq, Some(10));
+        // Server drops permanent modseqs and UID 2 is marked
+        // read elsewhere: flag sync must fall back to batched
+        // headers (no CHANGEDSINCE), and the stale modseq must
+        // be cleared rather than reused next cycle.
+        {
+            let mut s = state.lock().unwrap();
+            s.nomodseq = true;
+            s.seen_uid = Some(2);
+        }
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.condstore_folders, 0);
+        assert_eq!(report.nomodseq_folders, 1);
+        assert_eq!(report.flags_refreshed, 1, "UID 2 read via header FETCH");
+        assert_eq!(store.folder_sync[0].highest_modseq, None);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("CHANGEDSINCE"), "{sent}");
+        assert!(sent.contains("HEADER.FIELDS"), "{sent}");
+    }
+
+    #[test]
     fn uidvalidity_change_relabels_without_duplicates_or_deletes() {
         let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
             uids: vec![1, 2],
@@ -6106,6 +6717,7 @@ mod tests {
             qresync: false,
             enable_fails: false,
             vanished: Vec::new(),
+            nomodseq: false,
         }));
         let (port, _t, server) = mock_server(stateful_imap_handler(state.clone()));
         let (mut store, acc) = incremental_store();
@@ -6147,6 +6759,7 @@ mod tests {
             qresync: false,
             enable_fails: false,
             vanished: Vec::new(),
+            nomodseq: false,
         }));
         let (port, transcript, server) = mock_server(stateful_imap_handler(state));
         let (mut store, acc) = incremental_store();

@@ -158,7 +158,9 @@ client (implicit TLS and STARTTLS; no downgrade path):
   server errors surface in the sidebar card and footer. While a
   cycle runs, mutating input is paused so the store swap on
   completion cannot discard edits. Sync is incremental:
-  CONDSTORE flag refresh (batched header FETCH otherwise),
+  QRESYNC/CONDSTORE flag refresh (ENABLE CONDSTORE with
+  SELECT (CONDSTORE) fallback; batched header FETCH on
+  [NOMODSEQ] or without CONDSTORE),
   expunge reconciliation, and UIDVALIDITY relabeling, with
   per-folder state persisted between cycles. After a successful
   cycle a persistent IDLE watcher (one login, DONE + re-IDLE
