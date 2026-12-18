@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Pin workspace metadata so a version bump or new crate cannot
+silently desync the shipped workspace.
+
+Checked, against the root Cargo.toml as source of truth:
+- members are unique, exist, and none is also excluded;
+  excluded paths exist (quarantines stay deliberate);
+- every directory under crates/ is accounted for: a member or
+  an excluded quarantine, never neither (a new crate that was
+  never added to the workspace would otherwise build nowhere
+  while still counting toward the public crate count);
+- every member package (and the excluded crates/ quarantine)
+  carries the same version as crates/app, license MIT, and
+  edition 2021 -- the uniformity every packaging surface
+  (AUR/nix/macOS/winget/MSIX) assumes when it reads the app
+  version and stamps it on the whole suite;
+- package names are unique across members;
+- every internal path dependency (dependencies,
+  dev-dependencies, build-dependencies, target tables)
+  resolves to a workspace member whose package name matches
+  the dependency key (or its `package` rename), so a renamed
+  crate cannot leave dependents pointing at the wrong package.
+
+Static only: this does not build anything; cargo itself remains
+the authority on whether the workspace compiles. External
+dependencies are pinned by the ADR 0002 allowlist in ci.yml,
+not here.
+
+Read-only. Exit 1 with one line per drift, 2 on bad usage.
+"""
+import pathlib
+import sys
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+EXPECTED_LICENSE = "MIT"
+EXPECTED_EDITION = "2021"
+
+
+def load_toml(path, problems):
+    try:
+        with path.open("rb") as fh:
+            return tomllib.load(fh)
+    except FileNotFoundError:
+        problems.append(f"{path} is missing")
+    except tomllib.TOMLDecodeError as exc:
+        problems.append(f"{path} does not parse: {exc}")
+    return None
+
+
+def dep_tables(manifest):
+    """Yield (table_name, deps_dict) for every dependency table."""
+    for name in ("dependencies", "dev-dependencies",
+                 "build-dependencies"):
+        deps = manifest.get(name)
+        if isinstance(deps, dict):
+            yield name, deps
+    target = manifest.get("target")
+    if isinstance(target, dict):
+        for cfg, tables in target.items():
+            if not isinstance(tables, dict):
+                continue
+            for name in ("dependencies", "dev-dependencies",
+                         "build-dependencies"):
+                deps = tables.get(name)
+                if isinstance(deps, dict):
+                    yield f"target.{cfg}.{name}", deps
+
+
+def check(root):
+    problems = []
+    workspace = load_toml(root / "Cargo.toml", problems)
+    if workspace is None:
+        return problems
+    ws = workspace.get("workspace", {})
+    members = ws.get("members", [])
+    exclude = ws.get("exclude", [])
+    if not members:
+        problems.append("root Cargo.toml lists no workspace members")
+        return problems
+    if len(set(members)) != len(members):
+        problems.append("workspace members contain duplicates")
+    for rel in members:
+        if rel in exclude:
+            problems.append(f"{rel} is both a member and excluded")
+    for rel in exclude:
+        if not (root / rel).is_dir():
+            problems.append(f"excluded path {rel} does not exist")
+
+    crates_dir = root / "crates"
+    on_disk = ({f"crates/{p.name}" for p in crates_dir.iterdir()
+                if p.is_dir()} if crates_dir.is_dir() else set())
+    accounted = {m for m in members if m.startswith("crates/")}
+    accounted |= {e for e in exclude if e.startswith("crates/")}
+    for rel in sorted(on_disk - accounted):
+        problems.append(
+            f"{rel} is neither a workspace member nor excluded")
+    for rel in sorted(accounted - on_disk):
+        problems.append(f"{rel} is listed but not on disk")
+
+    manifests = {}
+    for rel in members:
+        manifest = load_toml(root / rel / "Cargo.toml", problems)
+        if manifest is not None:
+            manifests[rel] = manifest
+
+    app = manifests.get("crates/app", {}).get("package", {})
+    app_version = app.get("version")
+    if app_version is None:
+        problems.append("crates/app has no package version")
+        return problems
+
+    names = {}
+    # Members plus the excluded crates/ quarantine share the
+    # version/license/edition uniformity packaging assumes.
+    uniform = list(members) + [e for e in exclude
+                               if e.startswith("crates/")]
+    for rel in uniform:
+        manifest = manifests.get(rel)
+        if manifest is None:
+            manifest = load_toml(root / rel / "Cargo.toml", problems)
+            if manifest is None:
+                continue
+            manifests[rel] = manifest
+        pkg = manifest.get("package", {})
+        name = pkg.get("name")
+        if not name:
+            problems.append(f"{rel} has no package name")
+        elif rel in members:
+            if name in names:
+                problems.append(
+                    f"package name {name} used by both "
+                    f"{names[name]} and {rel}")
+            names[name] = rel
+        if pkg.get("version") != app_version:
+            problems.append(
+                f"{rel} version {pkg.get('version')!r} != "
+                f"crates/app version {app_version!r}")
+        if pkg.get("license") != EXPECTED_LICENSE:
+            problems.append(
+                f"{rel} license {pkg.get('license')!r} != "
+                f"{EXPECTED_LICENSE!r}")
+        if pkg.get("edition") != EXPECTED_EDITION:
+            problems.append(
+                f"{rel} edition {pkg.get('edition')!r} != "
+                f"{EXPECTED_EDITION!r}")
+
+    member_set = set(members)
+    for rel in members:
+        manifest = manifests.get(rel)
+        if manifest is None:
+            continue
+        for table, deps in dep_tables(manifest):
+            for dep_name, spec in deps.items():
+                if not isinstance(spec, dict) or "path" not in spec:
+                    continue
+                target = (root / rel / spec["path"]).resolve()
+                try:
+                    target_rel = target.relative_to(
+                        root.resolve()).as_posix()
+                except ValueError:
+                    problems.append(
+                        f"{rel} {table}.{dep_name} path "
+                        f"{spec['path']} escapes the repo")
+                    continue
+                if target_rel not in member_set:
+                    problems.append(
+                        f"{rel} {table}.{dep_name} path "
+                        f"{spec['path']} resolves to {target_rel}, "
+                        f"not a workspace member")
+                    continue
+                target_pkg = manifests.get(target_rel, {}).get(
+                    "package", {})
+                expected = spec.get("package", dep_name)
+                if target_pkg.get("name") != expected:
+                    problems.append(
+                        f"{rel} {table}.{dep_name} expects package "
+                        f"{expected}, {target_rel} is "
+                        f"{target_pkg.get('name')!r}")
+    return problems
+
+
+def main(argv):
+    root = ROOT
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg == "--root" and args:
+            root = pathlib.Path(args.pop(0))
+        else:
+            print(f"usage: check-workspace.py [--root DIR]",
+                  file=sys.stderr)
+            return 2
+    problems = check(root)
+    for problem in problems:
+        print(f"workspace drift: {problem}")
+    if problems:
+        return 1
+    ws = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    print(f"check-workspace: OK ({len(ws['members'])} members, "
+          f"{len(ws.get('exclude', []))} excluded, uniform "
+          f"version/license/edition, path deps resolve)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
