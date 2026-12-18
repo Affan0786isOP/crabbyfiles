@@ -198,7 +198,17 @@ impl App {
                 }
                 self.can_undo = exec.undoable;
                 self.status = match &exec.host_plan {
-                    Some(plan) => run_host_plan(plan, self.demo),
+                    Some(plan) => {
+                        let (status, acted) = run_host_plan(plan, self.demo);
+                        // Spotlight behaviour: a plan that really
+                        // spawned/changed something closes the
+                        // overlay; failures and demo dry-runs
+                        // stay open with the honest status.
+                        if acted {
+                            self.close_requested = true;
+                        }
+                        status
+                    }
                     None => exec.message,
                 };
                 self.persist();
@@ -946,9 +956,19 @@ fn draw_preview(
     // Action button + undo.
     let by = y + h - 62.0;
     let confirming = app.pending_confirm.as_deref() == Some(item.id.as_str());
+    let has_host_plan = crabby_search::host_plan(
+        &item.action,
+        &item.preview.meta,
+        &std::env::var("HOME").unwrap_or_default(),
+    )
+    .is_some();
     let verb = if confirming {
         format!("Confirm: {}", item.action.verb().to_lowercase())
-    } else if item.action.is_wired() {
+    } else if has_host_plan && app.demo {
+        // Demo dry-runs host plans; say so on the button even
+        // though the action counts as wired in live mode.
+        format!("{}  (Enter dry-runs in demo)", item.action.verb())
+    } else if item.action.is_wired() || has_host_plan {
         format!("{}  (Enter)", item.action.verb())
     } else {
         format!("{} - details  (Enter)", item.action.verb())
@@ -1015,11 +1035,16 @@ fn resolve_program(program: &str) -> Option<PathBuf> {
 /// Execute a validated host plan and report what actually
 /// happened. Demo mode dry-runs: seeded fixture items must
 /// never spawn real programs or delete a real trash.
-fn run_host_plan(plan: &HostPlan, demo: bool) -> String {
+/// Returns (status, acted): `acted` is true only when a
+/// program really spawned or the filesystem really changed.
+fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
     if demo {
-        return format!(
-            "Demo dry run: {} (nothing spawned or changed).",
-            plan.describe()
+        return (
+            format!(
+                "Demo dry run: {} (nothing spawned or changed).",
+                plan.describe()
+            ),
+            false,
         );
     }
     match plan {
@@ -1044,23 +1069,29 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> String {
                     .spawn()
                 {
                     Ok(child) => {
-                        return format!(
-                            "{description}: started {} (pid {}).",
-                            resolved.display(),
-                            child.id()
+                        return (
+                            format!(
+                                "{description}: started {} (pid {}).",
+                                resolved.display(),
+                                child.id()
+                            ),
+                            true,
                         );
                     }
                     Err(e) => {
-                        return format!(
-                            "{description}: {} failed to start: {e}",
-                            resolved.display()
+                        return (
+                            format!("{description}: {} failed to start: {e}", resolved.display()),
+                            false,
                         );
                     }
                 }
             }
-            format!(
-                "{description}: not installed (tried {}); nothing started.",
-                tried.join(", ")
+            (
+                format!(
+                    "{description}: not installed (tried {}); nothing started.",
+                    tried.join(", ")
+                ),
+                false,
             )
         }
         HostPlan::EmptyTrash { dirs } => {
@@ -1084,10 +1115,16 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> String {
                 }
             }
             if errors == 0 {
-                format!("Trash emptied: {removed} item(s) permanently deleted.")
+                (
+                    format!("Trash emptied: {removed} item(s) permanently deleted."),
+                    removed > 0,
+                )
             } else {
-                format!(
-                    "Trash partially emptied: {removed} deleted, {errors} could not be removed."
+                (
+                    format!(
+                        "Trash partially emptied: {removed} deleted, {errors} could not be removed."
+                    ),
+                    removed > 0,
                 )
             }
         }
@@ -1100,12 +1137,15 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> String {
                 };
                 let path = PathBuf::from(parent).join(&name);
                 match std::fs::create_dir(&path) {
-                    Ok(()) => return format!("Created {}.", path.display()),
+                    Ok(()) => return (format!("Created {}.", path.display()), true),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return format!("Could not create folder in {parent}: {e}"),
+                    Err(e) => return (format!("Could not create folder in {parent}: {e}"), false),
                 }
             }
-            format!("Could not create folder in {parent}: too many New Folder names taken.")
+            (
+                format!("Could not create folder in {parent}: too many New Folder names taken."),
+                false,
+            )
         }
     }
 }

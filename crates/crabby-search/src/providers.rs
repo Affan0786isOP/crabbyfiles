@@ -376,7 +376,7 @@ impl Provider for SettingsProvider {
                     ItemAction::OpenSetting(id.to_string()),
                     preview(
                         name,
-                        &[desc, "Deep link: crabby-settings://PAGE (the shell resolves it to this settings page; see crabby-shell settings_deeplink). Enter spawns crabby-shell --settings-page=PAGE."],
+                        &[desc, "Deep link: crabby-settings://PAGE (the shell resolves it to this settings page; see crabby-shell settings_deeplink). Enter spawns crabby-shell --open-settings=crabby-settings://PAGE."],
                         &[("Category", "Setting".into()), ("Source", "Catalog only".into()), ("Deep link", format!("crabby-settings://{id}"))],
                     ),
                 )
@@ -1313,7 +1313,7 @@ impl Provider for FilesProvider {
                         &name,
                         &[
                             &e.path.display().to_string(),
-                            "Opening from the overlay needs Crabby Shell / CrabbyFiles integration; Enter explains instead of opening for now.",
+                            "Enter opens this (folders in CrabbyFiles; files in their default app).",
                         ],
                         &[
                             ("Category", "File".into()),

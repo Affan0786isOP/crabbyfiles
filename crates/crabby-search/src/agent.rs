@@ -94,6 +94,9 @@ pub struct ResultView {
     pub score: i32,
     pub verb: String,
     pub wired: bool,
+    /// Enter yields a validated host plan the host performs
+    /// (launch/open/settings/system action).
+    pub host_plan: bool,
     pub destructive: bool,
 }
 
@@ -126,11 +129,73 @@ impl HostPlan {
     }
 }
 
-fn valid_slug(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+/// Settings catalog slugs the shell resolver accepts
+/// (`crabby-shell` `settings_deeplink` aliases); a slug outside
+/// this list is not a page this overlay may ask it to open.
+const SETTINGS_SLUGS: &[&str] = &[
+    "appearance",
+    "wallpaper",
+    "display",
+    "network",
+    "bluetooth",
+    "sound",
+    "notifications",
+    "privacy",
+    "accounts",
+    "accessibility",
+    "keyboard",
+    "search",
+    "about",
+    "power",
+    "storage",
+    "printers",
+    "default-apps",
+    "startup",
+    "gaming",
+    "time-language",
+    "update",
+];
+
+/// Suite catalog id -> installed binary. `files` is the one
+/// whose binary is not `crabby-<id>`; anything outside this
+/// table is not a suite app and never reaches argv.
+const SUITE_PROGRAMS: &[(&str, &str)] = &[
+    ("files", "crabbyfiles"),
+    ("terminal", "crabby-terminal"),
+    ("text-editor", "crabby-text-editor"),
+    ("calculator", "crabby-calculator"),
+    ("clipboard", "crabby-clipboard"),
+    ("notes", "crabby-notes"),
+    ("calendar", "crabby-calendar"),
+    ("clock", "crabby-clock"),
+    ("paint", "crabby-paint"),
+    ("image-viewer", "crabby-image-viewer"),
+    ("media", "crabby-media"),
+    ("browser", "crabby-browser"),
+    ("mail", "crabby-mail"),
+    ("pdf", "crabby-pdf"),
+    ("archive", "crabby-archive"),
+    ("backup", "crabby-backup"),
+    ("task-manager", "crabby-task-manager"),
+    ("store", "crabby-store"),
+    ("security", "crabby-security"),
+    ("shell", "crabby-shell"),
+];
+
+/// Absolute paths only (POSIX, Windows drive, UNC): the scan/
+/// index/enumeration only ever produce absolute paths, so a
+/// relative or `~` path is fixture or hostile data.
+fn valid_absolute_path(s: &str) -> bool {
+    if s.is_empty() || s.len() > 4096 || s.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let b = s.as_bytes();
+    s.starts_with('/')
+        || s.starts_with("\\\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/'))
 }
 
 fn valid_program(s: &str) -> bool {
@@ -153,7 +218,10 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
             // Installed app: prefer its desktop entry via
             // gio/gtk-launch, else spawn the bare program.
             if let Some(entry) = meta_get("Entry") {
-                if entry.ends_with(".desktop") && !entry.contains("..") {
+                if entry.ends_with(".desktop")
+                    && valid_absolute_path(&entry)
+                    && !entry.split('/').any(|seg| seg == "..")
+                {
                     let mut chain = vec![vec!["gio".into(), "launch".into(), entry]];
                     if let Some(program) = meta_get("Program").filter(|p| valid_program(p)) {
                         chain.push(vec![program]);
@@ -170,37 +238,53 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
                     argv_chain: vec![vec![program]],
                 });
             }
-            // Suite catalog id -> sibling/PATH crabby-<id>.
-            if valid_slug(id) {
+            // Suite catalog id -> installed binary (allowlist;
+            // `files` launches `crabbyfiles`, not `crabby-files`).
+            if let Some((_, program)) = SUITE_PROGRAMS.iter().find(|(suite_id, _)| suite_id == id) {
                 return Some(HostPlan::SpawnChain {
                     description: format!("Launch Crabby app {id}"),
-                    argv_chain: vec![vec![format!("crabby-{id}")]],
+                    argv_chain: vec![vec![program.to_string()]],
                 });
             }
             None
         }
         ItemAction::OpenPath(path) => {
-            if path.is_empty() || path.len() > 4096 || path.chars().any(|c| c.is_control()) {
+            if !valid_absolute_path(path) {
                 return None;
             }
-            Some(HostPlan::SpawnChain {
-                description: format!("Open {path}"),
-                argv_chain: vec![
+            // Folders open in CrabbyFiles; files open in their
+            // default app, with CrabbyFiles --select as the
+            // suite-native fallback.
+            let is_folder = meta_get("Kind").as_deref() == Some("Folder");
+            let argv_chain = if is_folder {
+                vec![
+                    vec!["crabbyfiles".into(), path.clone()],
                     vec!["xdg-open".into(), path.clone()],
                     vec!["gio".into(), "open".into(), path.clone()],
                     vec!["open".into(), path.clone()],
-                ],
+                ]
+            } else {
+                vec![
+                    vec!["xdg-open".into(), path.clone()],
+                    vec!["gio".into(), "open".into(), path.clone()],
+                    vec!["open".into(), path.clone()],
+                    vec!["crabbyfiles".into(), format!("--select={path}")],
+                ]
+            };
+            Some(HostPlan::SpawnChain {
+                description: format!("Open {path}"),
+                argv_chain,
             })
         }
         ItemAction::OpenSetting(slug) => {
-            if !valid_slug(slug) {
+            if !SETTINGS_SLUGS.contains(&slug.as_str()) {
                 return None;
             }
             Some(HostPlan::SpawnChain {
                 description: format!("Open Settings page {slug}"),
                 argv_chain: vec![vec![
                     "crabby-shell".into(),
-                    format!("--settings-page={slug}"),
+                    format!("--open-settings=crabby-settings://{slug}"),
                 ]],
             })
         }
@@ -475,6 +559,12 @@ impl AgentApi {
             score: scored.score,
             verb: item.action.verb().to_string(),
             wired: item.action.is_wired(),
+            host_plan: host_plan(
+                &item.action,
+                &item.preview.meta,
+                &std::env::var("HOME").unwrap_or_default(),
+            )
+            .is_some(),
             destructive: item.action.is_destructive(),
         }
     }
@@ -1453,6 +1543,40 @@ mod tests {
         assert!(host_plan(&ItemAction::LaunchApp("../../bin/sh".into()), &[], home).is_none());
         assert!(host_plan(&ItemAction::OpenSetting("../etc".into()), &[], home).is_none());
         assert!(host_plan(&ItemAction::OpenPath("/tmp/a\nb".into()), &[], home).is_none());
+        // Relative/~ paths and unknown suite/settings ids refuse.
+        assert!(host_plan(&ItemAction::OpenPath("~/a.txt".into()), &[], home).is_none());
+        assert!(host_plan(&ItemAction::OpenPath("relative/a.txt".into()), &[], home).is_none());
+        assert!(host_plan(&ItemAction::LaunchApp("not-a-suite-app".into()), &[], home).is_none());
+        assert!(host_plan(&ItemAction::OpenSetting("not-a-page".into()), &[], home).is_none());
+        // Suite binary map: files -> crabbyfiles.
+        match host_plan(&ItemAction::LaunchApp("files".into()), &[], home) {
+            Some(HostPlan::SpawnChain { argv_chain, .. }) => {
+                assert_eq!(argv_chain, vec![vec!["crabbyfiles".to_string()]]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Settings deep link; folder opens in CrabbyFiles first.
+        match host_plan(&ItemAction::OpenSetting("network".into()), &[], home) {
+            Some(HostPlan::SpawnChain { argv_chain, .. }) => assert_eq!(
+                argv_chain,
+                vec![vec![
+                    "crabby-shell".to_string(),
+                    "--open-settings=crabby-settings://network".to_string()
+                ]]
+            ),
+            other => panic!("{other:?}"),
+        }
+        let folder_meta = vec![("Kind".into(), "Folder".into())];
+        match host_plan(
+            &ItemAction::OpenPath("/home/tester/Documents".into()),
+            &folder_meta,
+            home,
+        ) {
+            Some(HostPlan::SpawnChain { argv_chain, .. }) => {
+                assert_eq!(argv_chain[0][0], "crabbyfiles");
+            }
+            other => panic!("{other:?}"),
+        }
         // System actions chain fallbacks.
         match host_plan(&ItemAction::RunAction("lock-screen".into()), &[], home) {
             Some(HostPlan::SpawnChain { argv_chain, .. }) => {
