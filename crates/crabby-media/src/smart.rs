@@ -285,6 +285,33 @@ pub enum SmartSort {
 pub const MAX_SMART_RULES: usize = 256;
 pub const MAX_SMART_LIMIT: usize = 100_000;
 pub const MAX_SMART_TEXT_BYTES: usize = 256 * 1024;
+/// Cap on the playlist name and each text rule value, in
+/// chars, applied on both serialize and parse.
+pub const MAX_SMART_TEXT_CHARS: usize = 500;
+
+/// What [`SmartPlaylist::to_text_with_report`] had to drop
+/// or alter to keep the written text loadable, so no loss
+/// is silent: `rules_dropped` counts whole rules not
+/// written (entry/byte caps, non-finite values);
+/// `texts_altered` counts written texts (the name, each
+/// text rule value) that were shortened to
+/// [`MAX_SMART_TEXT_CHARS`] chars or had control chars
+/// replaced with spaces to stay on one line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmartTextReport {
+    pub rules_dropped: usize,
+    pub texts_altered: usize,
+}
+
+impl SmartTextReport {
+    pub fn total(&self) -> usize {
+        self.rules_dropped + self.texts_altered
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.total() > 0
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SmartPlaylist {
@@ -391,28 +418,52 @@ impl SmartPlaylist {
         self.to_text_with_report().0
     }
 
-    /// [`SmartPlaylist::to_text`] plus the number of rules
-    /// dropped. Serialize-side caps mirror [`from_text`]:
-    /// at most [`MAX_SMART_RULES`] rules and
+    /// [`SmartPlaylist::to_text`] plus a report of every
+    /// drop/alteration. Serialize-side caps mirror
+    /// [`from_text`]: at most [`MAX_SMART_RULES`] rules and
     /// [`MAX_SMART_TEXT_BYTES`] bytes total (first rules
     /// win; a rule that does not fit is skipped whole,
     /// never truncated mid-line), the limit is clamped to
-    /// [`MAX_SMART_LIMIT`], and non-finite number/range
-    /// rules — which `from_text` would drop — are not
-    /// written. The output therefore always reloads
-    /// instead of producing a text `from_text` refuses.
+    /// [`MAX_SMART_LIMIT`], non-finite number/range rules
+    /// — which `from_text` would drop — are not written,
+    /// and the name / text rule values are shortened to
+    /// [`MAX_SMART_TEXT_CHARS`] chars (counted in
+    /// [`SmartTextReport::texts_altered`], as is control
+    /// chars replaced with spaces). The output therefore
+    /// always reloads instead of producing a text
+    /// `from_text` refuses, and no loss is silent.
     ///
     /// [`from_text`]: SmartPlaylist::from_text
-    pub fn to_text_with_report(&self) -> (String, usize) {
-        let one_line = |t: &str| -> String {
-            t.chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .take(500)
-                .collect()
+    pub fn to_text_with_report(&self) -> (String, SmartTextReport) {
+        // Returns the one-line capped text and whether it
+        // differs from the input (shortened or sanitized).
+        let one_line = |t: &str| -> (String, bool) {
+            let mut altered = false;
+            let out: String = t
+                .chars()
+                .map(|c| {
+                    if c.is_control() {
+                        altered = true;
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .take(MAX_SMART_TEXT_CHARS + 1)
+                .collect();
+            if out.chars().count() > MAX_SMART_TEXT_CHARS {
+                altered = true;
+                (out.chars().take(MAX_SMART_TEXT_CHARS).collect(), altered)
+            } else {
+                (out, altered)
+            }
         };
+        let mut report = SmartTextReport::default();
+        let (name, name_altered) = one_line(&self.name);
+        report.texts_altered += usize::from(name_altered);
         let mut out = format!(
             "crabby-smart 1\nname {}\nmode {}\nsort {:?} {}\n",
-            one_line(&self.name),
+            name,
             match self.mode {
                 MatchMode::All => "all",
                 MatchMode::Any => "any",
@@ -423,11 +474,14 @@ impl SmartPlaylist {
         if let Some(limit) = self.limit {
             out.push_str(&format!("limit {}\n", limit.min(MAX_SMART_LIMIT)));
         }
-        let mut dropped = self.rules.len().saturating_sub(MAX_SMART_RULES);
+        report.rules_dropped = self.rules.len().saturating_sub(MAX_SMART_RULES);
         for rule in self.rules.iter().take(MAX_SMART_RULES) {
+            let mut text_altered = false;
             let line = match &rule.value {
                 RuleValue::Text(t) => {
-                    format!("rule {:?} {:?} text {}\n", rule.field, rule.op, one_line(t))
+                    let (text, altered) = one_line(t);
+                    text_altered = altered;
+                    format!("rule {:?} {:?} text {}\n", rule.field, rule.op, text)
                 }
                 RuleValue::Number(n) if n.is_finite() => {
                     format!("rule {:?} {:?} num {n}\n", rule.field, rule.op)
@@ -436,18 +490,21 @@ impl SmartPlaylist {
                     format!("rule {:?} {:?} range {lo} {hi}\n", rule.field, rule.op)
                 }
                 _ => {
-                    dropped += 1;
+                    report.rules_dropped += 1;
                     continue;
                 }
             };
             if out.len() + line.len() > MAX_SMART_TEXT_BYTES {
-                dropped += 1;
+                // Dropped whole: counted once as a dropped
+                // rule, not also as an altered text.
+                report.rules_dropped += 1;
                 continue;
             }
+            report.texts_altered += usize::from(text_altered);
             out.push_str(&line);
         }
         debug_assert!(out.len() <= MAX_SMART_TEXT_BYTES);
-        (out, dropped)
+        (out, report)
     }
 
     pub fn from_text(text: &str) -> Option<SmartPlaylist> {
@@ -464,7 +521,7 @@ impl SmartPlaylist {
         for line in lines {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("name ") {
-                playlist.name = rest.chars().take(500).collect();
+                playlist.name = rest.chars().take(MAX_SMART_TEXT_CHARS).collect();
             } else if let Some(rest) = line.strip_prefix("mode ") {
                 playlist.mode = if rest == "any" {
                     MatchMode::Any
@@ -532,7 +589,7 @@ fn parse_rule(rest: &str) -> Option<Rule> {
     let value = parts.next().unwrap_or("");
     let finite = |v: &str| v.parse::<f64>().ok().filter(|n| n.is_finite());
     let value = match kind {
-        "text" => RuleValue::Text(value.chars().take(500).collect()),
+        "text" => RuleValue::Text(value.chars().take(MAX_SMART_TEXT_CHARS).collect()),
         "num" => RuleValue::Number(finite(value)?),
         "range" => {
             let mut nums = value.split_whitespace();
@@ -751,11 +808,20 @@ mod tests {
         playlist
             .rules
             .push(Rule::number(RuleField::Year, RuleOp::Is, f64::NAN));
-        let (text, dropped) = playlist.to_text_with_report();
+        let (text, report) = playlist.to_text_with_report();
         assert!(text.len() <= MAX_SMART_TEXT_BYTES, "{}", text.len());
-        assert!(dropped > 1, "byte-cap and entry-cap drops counted");
+        assert!(
+            report.rules_dropped > 1,
+            "byte-cap and entry-cap drops counted"
+        );
+        // The 500-char rule texts are exactly at the cap:
+        // written whole, not counted as altered.
+        assert_eq!(report.texts_altered, 0);
         let back = SmartPlaylist::from_text(&text).unwrap();
-        assert_eq!(back.rules.len() + dropped, playlist.rules.len());
+        assert_eq!(
+            back.rules.len() + report.rules_dropped,
+            playlist.rules.len()
+        );
         assert_eq!(back.limit, Some(MAX_SMART_LIMIT));
         // Non-finite rules are not written at all.
         let mut nan = SmartPlaylist::new("NaN");
@@ -768,9 +834,48 @@ mod tests {
             op: RuleOp::Between,
             value: RuleValue::Range(1950.0, f64::NAN),
         });
-        let (text, dropped) = nan.to_text_with_report();
-        assert_eq!(dropped, 2);
+        let (text, report) = nan.to_text_with_report();
+        assert_eq!(report.rules_dropped, 2);
+        assert_eq!(report.texts_altered, 0);
         assert!(SmartPlaylist::from_text(&text).unwrap().rules.is_empty());
+    }
+
+    #[test]
+    fn to_text_report_counts_500_char_truncation() {
+        // The 500-char cap on name/rule text used to sit
+        // outside the drop report: every shortening (and
+        // control-char sanitization) is now counted, while
+        // exactly-at-cap text is written whole uncounted.
+        let mut playlist = SmartPlaylist::new("n".repeat(MAX_SMART_TEXT_CHARS + 1));
+        playlist.rules.push(Rule::text(
+            RuleField::Title,
+            RuleOp::Contains,
+            "x".repeat(MAX_SMART_TEXT_CHARS + 100),
+        ));
+        playlist.rules.push(Rule::text(
+            RuleField::Genre,
+            RuleOp::Contains,
+            "y".repeat(MAX_SMART_TEXT_CHARS),
+        ));
+        playlist
+            .rules
+            .push(Rule::text(RuleField::Artist, RuleOp::Contains, "a\tb"));
+        let (text, report) = playlist.to_text_with_report();
+        assert_eq!(report.rules_dropped, 0);
+        // Name + over-cap rule + control-char rule.
+        assert_eq!(report.texts_altered, 3);
+        assert!(report.truncated());
+        assert_eq!(report.total(), 3);
+        let back = SmartPlaylist::from_text(&text).unwrap();
+        assert_eq!(back.name.chars().count(), MAX_SMART_TEXT_CHARS);
+        assert_eq!(back.rules.len(), 3);
+        // Re-serializing the reloaded playlist alters
+        // nothing further: the cap is a fixed point.
+        let (_, report2) = back.to_text_with_report();
+        assert_eq!(report2, SmartTextReport::default());
+        // A clean playlist reports no loss at all.
+        let clean = SmartPlaylist::new("Clean");
+        assert_eq!(clean.to_text_with_report().1, SmartTextReport::default());
     }
 
     #[test]
