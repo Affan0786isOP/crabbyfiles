@@ -9,11 +9,12 @@
 //!
 //! Honesty: extension rows are stored preferences until a backend
 //! applies them — their descriptions say so, every write is
-//! confirmation-gated; devices button rows are the exception:
-//! confirming runs the allowlisted device backend executor
-//! (bluetoothctl scan, CUPS/SANE discovery, v4l2 probe, udisks
-//! eject) and reports its parsed outcome instead of storing a
-//! "requested" override. Every other write is
+//! confirmation-gated; backend button/write rows are the
+//! exception: confirming runs the allowlisted backend executor
+//! (devices, power session/profile, network radios/proxy/DNS,
+//! update check/reset, sound test/reset/mono, gaming game mode,
+//! account sign-in) and reports its parsed outcome instead of
+//! storing a "requested" override. Every other write is
 //! confirmation-gated by the shell, and confirmed writes persist
 //! as `ext.<module>.<row-id>` overrides in the shared settings
 //! file via the merge-save in [`crate::settings`], never by
@@ -621,8 +622,9 @@ fn native_rows(module: &str) -> Vec<Row> {
                         settings_power::RowKind::Stepper { label, frac } => {
                             RowKind::Stepper { label, frac }
                         }
-                        // Session actions stay confirmation-gated
-                        // stored requests; never executed from here.
+                        // Session actions execute through the
+                        // power backend on confirm (restart/
+                        // shutdown still need the typed phrase).
                         settings_power::RowKind::SessionAction(a) => RowKind::Button {
                             label: a.label().to_string(),
                             danger: true,
@@ -1544,6 +1546,279 @@ fn apply_device_button(row: &Row) -> Option<Result<String, String>> {
     Some(Ok(format!("{}: {}", row.label, outcome.message)))
 }
 
+/// Button rows that execute a real backend on confirm instead of
+/// storing "requested": power session actions, update check /
+/// Crabby-settings reset, sound test/reset, account sign-in
+/// configuration. Restart/shutdown refuse here (typed phrase
+/// required, which a click-confirm cannot supply); system reset
+/// refuses (no reinstall backend). Everything else returns None
+/// and keeps the stored-preference path.
+fn backend_button(row: &Row) -> Option<Result<String, String>> {
+    let runner = |secs: u64| crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(secs),
+    };
+    let outcome: Option<String> = match row.id.as_str() {
+        "ext.power.power.session.sleep" => Some(
+            settings_power::execute_session_action_with(
+                settings_power::SessionAction::Sleep,
+                None,
+                true,
+                &runner(15),
+            )
+            .message,
+        ),
+        "ext.power.power.session.hibernate" => Some(
+            settings_power::execute_session_action_with(
+                settings_power::SessionAction::Hibernate,
+                None,
+                true,
+                &runner(15),
+            )
+            .message,
+        ),
+        "ext.power.power.session.lock" => Some(
+            settings_power::execute_session_action_with(
+                settings_power::SessionAction::Lock,
+                None,
+                true,
+                &runner(15),
+            )
+            .message,
+        ),
+        "ext.power.power.session.logout" => Some(
+            settings_power::execute_session_action_with(
+                settings_power::SessionAction::LogOut,
+                None,
+                true,
+                &runner(15),
+            )
+            .message,
+        ),
+        "ext.power.power.session.restart" | "ext.power.power.session.shutdown" => Some(
+            settings_power::execute_session_action_with(
+                if row.id.ends_with("restart") {
+                    settings_power::SessionAction::Restart
+                } else {
+                    settings_power::SessionAction::Shutdown
+                },
+                None,
+                true,
+                &runner(15),
+            )
+            .message,
+        ),
+        "ext.system_update.update.check" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let os_release =
+                std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+            let mut cfg = settings_system_update::UpdateConfig::default();
+            Some(
+                cfg.check_for_updates_with(now, &runner(60), &os_release)
+                    .summary(),
+            )
+        }
+        "ext.system_update.recovery.reset_settings" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let dir = settings::home_dir().join(".config/crabby");
+            Some(
+                settings_system_update::reset_crabby_settings(&dir, now)
+                    .unwrap_or_else(|e| e),
+            )
+        }
+        "ext.system_update.recovery.reset_system" => Some(
+            "System reset not run: no reinstall backend exists; this stays a gated plan (backup, power, typed RESET) in Recovery".into(),
+        ),
+        "ext.sound.sound.test" => Some(
+            settings_sound::play_test_sound_with(
+                &runner(15),
+                &settings_sound::default_sound_roots(),
+            )
+            .message,
+        ),
+        "ext.sound.sound.reset" => {
+            Some(settings_sound::reset_sound_with(&runner(15)).message)
+        }
+        "ext.accounts.accounts.signin.password"
+        | "ext.accounts.accounts.signin.pin"
+        | "ext.accounts.accounts.signin.fingerprint"
+        | "ext.accounts.accounts.signin.face" => {
+            let method = match row.id.rsplit('.').next() {
+                Some("password") => settings_accounts::SignInMethod::Password,
+                Some("pin") => settings_accounts::SignInMethod::Pin,
+                Some("fingerprint") => settings_accounts::SignInMethod::Fingerprint,
+                _ => settings_accounts::SignInMethod::Face,
+            };
+            let username = std::env::var("USER").unwrap_or_default();
+            Some(
+                settings_accounts::configure_signin_with(
+                    method,
+                    &runner(120),
+                    &crate::settings_backends::path_dirs(),
+                    &username,
+                )
+                .message,
+            )
+        }
+        "ext.accounts.accounts.family.add" => Some(
+            "Add account not run: creating a system account needs admin (useradd); Crabby never escalates from Settings".into(),
+        ),
+        _ => None,
+    };
+    let message = outcome?;
+    let _ = crate::settings_bundle::record_history(&row.id, &message);
+    Some(Ok(format!("{}: {}", row.label, message)))
+}
+
+fn is_backend_button(id: &str) -> bool {
+    matches!(
+        id,
+        "ext.power.power.session.sleep"
+            | "ext.power.power.session.hibernate"
+            | "ext.power.power.session.lock"
+            | "ext.power.power.session.logout"
+            | "ext.power.power.session.restart"
+            | "ext.power.power.session.shutdown"
+            | "ext.system_update.update.check"
+            | "ext.system_update.recovery.reset_settings"
+            | "ext.system_update.recovery.reset_system"
+            | "ext.sound.sound.test"
+            | "ext.sound.sound.reset"
+            | "ext.accounts.accounts.signin.password"
+            | "ext.accounts.accounts.signin.pin"
+            | "ext.accounts.accounts.signin.fingerprint"
+            | "ext.accounts.accounts.signin.face"
+            | "ext.accounts.accounts.family.add"
+    )
+}
+
+/// Stored writes that also apply through a real backend after
+/// the override persists. Returns the honest suffix; a backend
+/// failure never undoes the stored preference and says so.
+fn backend_write_suffix(row: &Row, value: &str) -> Option<String> {
+    let runner = crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(15),
+    };
+    let on = value == "on";
+    let message = match row.id.as_str() {
+        "ext.network.network.wifi_enabled" => {
+            settings_network::apply_agent_action_with(
+                &settings_network::AgentAction::SetWifiEnabled(on),
+                &runner,
+            )
+            .message
+        }
+        "ext.network.network.airplane_mode" => {
+            settings_network::apply_agent_action_with(
+                &settings_network::AgentAction::SetAirplaneMode(on),
+                &runner,
+            )
+            .message
+        }
+        "ext.network.network.ethernet_enabled" => {
+            settings_network::apply_agent_action_with(
+                &settings_network::AgentAction::SetEthernetEnabled(on),
+                &runner,
+            )
+            .message
+        }
+        "ext.network.network.wifi.auto_connect" => {
+            settings_network::apply_agent_action_with(
+                &settings_network::AgentAction::SetWifiAutoConnect(on),
+                &runner,
+            )
+            .message
+        }
+        "ext.network.network.wifi.mac_randomization" => {
+            let mode = settings_network::MacRandomization::from_str(value)?;
+            settings_network::apply_agent_action_with(
+                &settings_network::AgentAction::SetMacRandomization(mode),
+                &runner,
+            )
+            .message
+        }
+        "ext.network.network.proxy.mode" => {
+            let mut proxy = settings_network::ProxySettings::default();
+            proxy.mode = match value.to_ascii_lowercase().as_str() {
+                "off" | "none" => settings_network::ProxyMode::Off,
+                "manual" => settings_network::ProxyMode::Manual,
+                "auto-pac" | "auto" | "pac" => settings_network::ProxyMode::AutoPac,
+                _ => return None,
+            };
+            settings_network::apply_agent_action_with(
+                &settings_network::AgentAction::SetProxy(proxy),
+                &runner,
+            )
+            .message
+        }
+        "ext.network.network.dns.mode" => {
+            let mut dns = settings_network::DnsSettings::default();
+            dns.mode = match value.to_ascii_lowercase().as_str() {
+                "auto" => settings_network::DnsMode::Auto,
+                "manual" => settings_network::DnsMode::Manual,
+                "doh" => settings_network::DnsMode::EncryptedHttps,
+                "dot" => settings_network::DnsMode::EncryptedTls,
+                _ => return None,
+            };
+            settings_network::apply_agent_action_with(
+                &settings_network::AgentAction::SetDns(dns),
+                &runner,
+            )
+            .message
+        }
+        "ext.network.network.firewall.enabled" | "ext.network.network.firewall.profile" => {
+            settings_network::apply_agent_action_with(
+                &settings_network::AgentAction::SetFirewall(
+                    settings_network::FirewallSettings::default(),
+                ),
+                &runner,
+            )
+            .message
+        }
+        "ext.gaming.gaming.game_mode.enabled" => {
+            let mut cfg = settings_gaming::GameModeSettings::default();
+            cfg.enabled = on;
+            settings_gaming::apply_game_mode_with(&cfg, &runner).message
+        }
+        "ext.sound.sound.mono_audio" => settings_sound::set_mono_audio_with(&runner, on).message,
+        "ext.power.power.profile.ac" | "ext.power.power.profile.battery" => {
+            let profile = match value.to_ascii_lowercase().as_str() {
+                "saver" | "power saver" | "power-saver" => settings_power::PowerProfile::Saver,
+                "balanced" => settings_power::PowerProfile::Balanced,
+                "performance" => settings_power::PowerProfile::Performance,
+                _ => return None,
+            };
+            settings_power::apply_profile_with(profile, &runner).message
+        }
+        _ => return None,
+    };
+    Some(format!(" (backend: {message})"))
+}
+
+fn is_backend_write(id: &str) -> bool {
+    matches!(
+        id,
+        "ext.network.network.wifi_enabled"
+            | "ext.network.network.airplane_mode"
+            | "ext.network.network.ethernet_enabled"
+            | "ext.network.network.wifi.auto_connect"
+            | "ext.network.network.wifi.mac_randomization"
+            | "ext.network.network.proxy.mode"
+            | "ext.network.network.dns.mode"
+            | "ext.network.network.firewall.enabled"
+            | "ext.network.network.firewall.profile"
+            | "ext.gaming.gaming.game_mode.enabled"
+            | "ext.sound.sound.mono_audio"
+            | "ext.power.power.profile.ac"
+            | "ext.power.power.profile.battery"
+    )
+}
+
 /// Every extension write confirms first: these are stored
 /// preferences, and the dialog says exactly that.
 pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
@@ -1557,6 +1832,20 @@ pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
         Some(core_id) => (
             format!(
                 "This changes the shared {core_id} setting and applies it through the core backend, exactly like the core Settings row."
+            ),
+            "Apply",
+        ),
+        None if is_backend_button(&row.id) => (
+            format!(
+                "This runs the real backend for {} now (allowlisted unprivileged tools with read-back where the tool reports state; restart/shutdown still need their typed phrase, privileged actions refuse). Nothing is stored as a preference.",
+                row.label
+            ),
+            "Run",
+        ),
+        None if is_backend_write(&row.id) => (
+            format!(
+                "This stores the preference locally ({}) and applies it through the real backend now (allowlisted unprivileged tools, read-back where available). A backend failure is reported and does not undo the stored preference.",
+                row.id
             ),
             "Apply",
         ),
@@ -1629,6 +1918,9 @@ pub fn apply_write(
     }
     if action == Action::Press {
         if let Some(result) = apply_device_button(row) {
+            return result;
+        }
+        if let Some(result) = backend_button(row) {
             return result;
         }
     }
@@ -1725,6 +2017,9 @@ pub fn apply_write(
             ),
             Err(e) => format!(" (stored; bluetoothctl unavailable: {e})"),
         };
+        return Ok(format!("{} stored as {value}{suffix}", row.label));
+    }
+    if let Some(suffix) = backend_write_suffix(row, &value) {
         return Ok(format!("{} stored as {value}{suffix}", row.label));
     }
     Ok(format!(

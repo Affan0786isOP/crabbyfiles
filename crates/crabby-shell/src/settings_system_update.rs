@@ -10,11 +10,12 @@
 //! - About reads the real Linux system (`/etc/os-release`,
 //!   `/proc/cpuinfo`, `/proc/meminfo`, DMI product strings). Serial
 //!   numbers and machine UUIDs are never read or shown.
-//! - There is no Crabby update server and no package-manager
-//!   integration yet, so a check can only report
-//!   [`CheckOutcome::Unavailable`]. It never fabricates "up to date"
-//!   or an available version. Channel / scheduling / pause choices
-//!   are stored preferences until a backend exists.
+//! - There is no Crabby update server; the check backend at the
+//!   bottom of this file queries the system package managers
+//!   (apt/dnf/pacman/zypper + flatpak/snap, read-only) and only
+//!   then reports [`CheckOutcome::Checked`]. The model-only entry
+//!   point still reports Unavailable. It never fabricates
+//!   "up to date" or an available version.
 //! - Recovery produces a *plan* with confirmation gates; executing
 //!   a system reset from this model is refused outright. Restore
 //!   points and advanced startup are listed as unavailable with
@@ -395,10 +396,21 @@ impl RestartPolicy {
     }
 }
 
-/// The only outcome a check can honestly produce today.
+/// A check outcome. `Unavailable` is what the model-only entry
+/// point produces; `Checked` only ever comes from the real
+/// backend executor (`check_for_updates_with`) after a package
+/// manager actually answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckOutcome {
-    Unavailable { reason: String, attempted_at: i64 },
+    Unavailable {
+        reason: String,
+        attempted_at: i64,
+    },
+    Checked {
+        sources: Vec<UpdateSourceResult>,
+        total_updates: usize,
+        attempted_at: i64,
+    },
 }
 
 pub const UPDATE_UNAVAILABLE_REASON: &str =
@@ -528,9 +540,14 @@ impl UpdateConfig {
         }
     }
     pub fn status_line(&self) -> String {
-        match self.last_check_attempt {
-            None => "Never checked. No update backend yet.".into(),
-            Some(_) => format!("Last check attempt: {UPDATE_UNAVAILABLE_REASON}."),
+        match (self.last_successful_check, self.last_check_attempt) {
+            (Some(_), _) => {
+                "Last check completed via the system package manager(s); see the check result for counts.".into()
+            }
+            (None, None) => "Never checked yet. Check now queries the system package manager(s).".into(),
+            (None, Some(_)) => {
+                format!("Last check attempt: {UPDATE_UNAVAILABLE_REASON}.")
+            }
         }
     }
     pub fn pause_active(&self, now: i64) -> bool {
@@ -772,9 +789,10 @@ pub fn advanced_startup_options() -> Vec<StartupOption> {
     ]
 }
 
-/// Honest stub: there is no snapshot backend to create one with.
+/// Model-only entry point (no runner). The real backend is
+/// `create_restore_point_with` (snapper/timeshift).
 pub fn create_restore_point(_name: &str) -> Result<(), String> {
-    Err("No snapshot backend yet; no restore point was created".into())
+    Err("No snapshot backend in the model; no restore point was created".into())
 }
 
 // ---------- Remote desktop ----------
@@ -1883,13 +1901,13 @@ pub fn rows(section: Section, s: &SystemUpdateSettings, specs: &DeviceSpecs) -> 
             info(
                 "update.status",
                 "Update status",
-                "Honest status; no update backend yet",
+                "Status from the last real package-manager check",
                 s.update.status_line(),
             ),
             Row {
                 id: "update.check",
                 label: "Check for updates".into(),
-                desc: "Reports unavailable until an update backend exists".into(),
+                desc: "Queries apt/dnf/pacman/zypper + flatpak/snap (read-only)".into(),
                 kind: RowKind::Action {
                     label: "Check now".into(),
                 },
@@ -1907,7 +1925,7 @@ pub fn rows(section: Section, s: &SystemUpdateSettings, specs: &DeviceSpecs) -> 
             toggle(
                 "update.auto_check",
                 "Check automatically",
-                "Stored; applies when an update backend lands",
+                "Stored; automatic checks use the package-manager backend",
                 s.update.auto_check,
             ),
             toggle(
@@ -2198,8 +2216,10 @@ pub enum Effect {
 pub fn apply(s: &mut SystemUpdateSettings, id: &str, action: Action, now: i64) -> (Effect, String) {
     match (id, action) {
         ("update.check", Action::Activate) => {
-            let CheckOutcome::Unavailable { reason, .. } = s.update.check_for_updates(now);
-            (Effect::Unavailable, reason)
+            // Model-only path (no runner): the shell registry
+            // intercepts this button and runs the real backend.
+            let outcome = s.update.check_for_updates(now);
+            (Effect::Unavailable, outcome.summary())
         }
         ("update.channel", Action::CycleChoice) => {
             let i = UpdateChannel::ALL
@@ -2511,6 +2531,516 @@ pub fn apply(s: &mut SystemUpdateSettings, id: &str, action: Action, now: i64) -
             }
             (Effect::None, String::new())
         }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Real backend executor. The model check (`check_for_updates`)
+// still reports Unavailable without a runner; `check_for_updates_with`
+// here queries the actual package managers present (apt / dnf /
+// pacman / zypper for the system, flatpak / snap alongside),
+// read-only: it never installs, never refreshes metadata with
+// privileges, and only sets `last_successful_check` when a real
+// source answered. Restore points go through snapper/timeshift
+// when present (their privilege failure is reported, never
+// sudo'd around), Crabby-settings reset backs up then removes
+// the settings files for real, and UEFI setup reboot is the one
+// advanced-startup option systemd can actually do.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateSourceResult {
+    pub source: String,
+    pub updates: Vec<String>,
+}
+
+impl CheckOutcome {
+    pub fn summary(&self) -> String {
+        match self {
+            CheckOutcome::Unavailable { reason, .. } => reason.clone(),
+            CheckOutcome::Checked {
+                sources,
+                total_updates,
+                ..
+            } => {
+                if *total_updates == 0 {
+                    format!(
+                        "Checked {}: everything is up to date",
+                        sources
+                            .iter()
+                            .map(|s| s.source.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    let detail: Vec<String> = sources
+                        .iter()
+                        .filter(|s| !s.updates.is_empty())
+                        .map(|s| {
+                            format!(
+                                "{}: {} ({})",
+                                s.source,
+                                s.updates.len(),
+                                s.updates
+                                    .iter()
+                                    .take(5)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "{total_updates} update(s) available — {}",
+                        detail.join("; ")
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub const UPDATE_BACKEND_PROGRAMS: &[&str] = &[
+    "apt",
+    "dnf",
+    "pacman",
+    "zypper",
+    "flatpak",
+    "snap",
+    "snapper",
+    "timeshift",
+    "systemctl",
+];
+
+type Runner<'a> = &'a dyn crate::settings_backends::CommandRunner;
+
+fn run_argv(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    argv: &[&str],
+) -> Result<crate::settings_backends::CommandOutput, String> {
+    debug_assert!(UPDATE_BACKEND_PROGRAMS.contains(&argv[0]));
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    attempted.push(owned.clone());
+    runner.run(&owned)
+}
+
+/// Distro family from /etc/os-release text (ID + ID_LIKE).
+pub fn distro_family(os_release: &str) -> &'static str {
+    let mut id = String::new();
+    let mut like = String::new();
+    for line in os_release.lines() {
+        if let Some(v) = line.strip_prefix("ID=") {
+            id = v.trim_matches('"').to_ascii_lowercase();
+        } else if let Some(v) = line.strip_prefix("ID_LIKE=") {
+            like = v.trim_matches('"').to_ascii_lowercase();
+        }
+    }
+    let all = format!("{id} {like}");
+    if all.contains("debian") || all.contains("ubuntu") {
+        "debian"
+    } else if all.contains("fedora") || all.contains("rhel") || all.contains("centos") {
+        "fedora"
+    } else if all.contains("arch") || all.contains("manjaro") {
+        "arch"
+    } else if all.contains("suse") {
+        "suse"
+    } else {
+        "unknown"
+    }
+}
+
+/// `apt list --upgradable`: `name/suite version arch [upgradable from: x]`.
+pub fn parse_apt_upgradable(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter(|l| l.contains("[upgradable from:"))
+        .filter_map(|l| l.split('/').next().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .take(200)
+        .collect()
+}
+
+/// `dnf check-update`: package lines `name.arch  version  repo`
+/// after any metadata chatter; exit 100 means updates exist.
+pub fn parse_dnf_check_update(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let name = parts.next()?;
+            let _version = parts.next()?;
+            let _repo = parts.next()?;
+            // Package names carry an arch suffix or are plain
+            // lowercase; reject metadata sentences.
+            let base = name.rsplit_once('.').map(|(b, _)| b).unwrap_or(name);
+            (base.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'-' | b'_' | b'+' | b'.')
+            }) && !base.is_empty()
+                && l.split_whitespace().count() == 3)
+                .then(|| base.to_string())
+        })
+        .take(200)
+        .collect()
+}
+
+/// `pacman -Qu`: `name old -> new`.
+pub fn parse_pacman_qu(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let name = parts.next()?;
+            (parts.next().is_some() && l.contains("->")).then(|| name.to_string())
+        })
+        .take(200)
+        .collect()
+}
+
+/// `zypper --non-interactive list-updates`: table rows after the
+/// `---+---` separator; name is the 3rd `|` column.
+pub fn parse_zypper_updates(stdout: &str) -> Vec<String> {
+    let mut seen_separator = false;
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if line.contains("---+") {
+            seen_separator = true;
+            continue;
+        }
+        if seen_separator && line.contains('|') {
+            let cols: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
+            if cols.len() >= 3 && !cols[2].is_empty() {
+                out.push(cols[2].to_string());
+            }
+        }
+    }
+    out.truncate(200);
+    out
+}
+
+/// `flatpak remote-ls --updates --columns=application`: one app
+/// id per line.
+pub fn parse_flatpak_updates(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(|l| l.trim().split_whitespace().next().unwrap_or(""))
+        .filter(|s| s.contains('.') && !s.starts_with('-'))
+        .map(|s| s.to_string())
+        .take(200)
+        .collect()
+}
+
+/// `snap refresh --list`: table with a Name header, or
+/// "All snaps up to date.".
+pub fn parse_snap_updates(stdout: &str) -> Vec<String> {
+    if stdout.contains("up to date") {
+        return Vec::new();
+    }
+    stdout
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("Name"))
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().next().map(|s| s.to_string()))
+        .take(200)
+        .collect()
+}
+
+impl UpdateConfig {
+    /// Real check. System manager is chosen by distro family
+    /// (falling back to probing each), flatpak/snap are checked
+    /// alongside when present. A source that is absent is skipped;
+    /// a source that errors is reported in the summary only via
+    /// exclusion — if *no* source answered, the outcome is
+    /// Unavailable and `last_successful_check` stays untouched.
+    pub fn check_for_updates_with(
+        &mut self,
+        now: i64,
+        runner: Runner<'_>,
+        os_release: &str,
+    ) -> CheckOutcome {
+        self.last_check_attempt = Some(now);
+        let mut attempted: Vec<Vec<String>> = Vec::new();
+        let family = distro_family(os_release);
+        let system: Vec<(&str, Vec<&str>, fn(&str) -> Vec<String>)> = match family {
+            "debian" => vec![(
+                "apt",
+                vec!["apt", "list", "--upgradable"],
+                parse_apt_upgradable,
+            )],
+            "fedora" => vec![("dnf", vec!["dnf", "check-update"], parse_dnf_check_update)],
+            "arch" => vec![("pacman", vec!["pacman", "-Qu"], parse_pacman_qu)],
+            "suse" => vec![(
+                "zypper",
+                vec!["zypper", "--non-interactive", "list-updates"],
+                parse_zypper_updates,
+            )],
+            _ => vec![
+                (
+                    "apt",
+                    vec!["apt", "list", "--upgradable"],
+                    parse_apt_upgradable,
+                ),
+                ("dnf", vec!["dnf", "check-update"], parse_dnf_check_update),
+                ("pacman", vec!["pacman", "-Qu"], parse_pacman_qu),
+                (
+                    "zypper",
+                    vec!["zypper", "--non-interactive", "list-updates"],
+                    parse_zypper_updates,
+                ),
+            ],
+        };
+        let mut sources: Vec<UpdateSourceResult> = Vec::new();
+        for (name, argv, parse) in &system {
+            match run_argv(runner, &mut attempted, argv) {
+                Ok(out) => {
+                    // dnf exits 100 when updates exist; pacman -Qu
+                    // exits 1 when none. Output shape decides.
+                    let updates = parse(&out.stdout);
+                    let answered = out.success
+                        || !updates.is_empty()
+                        || (*name == "pacman" && out.stdout.trim().is_empty())
+                        || (*name == "dnf" && out.stdout.contains("Last metadata"));
+                    if answered {
+                        sources.push(UpdateSourceResult {
+                            source: (*name).to_string(),
+                            updates,
+                        });
+                        break;
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+        for (name, argv, parse) in [
+            (
+                "flatpak",
+                vec!["flatpak", "remote-ls", "--updates", "--columns=application"],
+                parse_flatpak_updates as fn(&str) -> Vec<String>,
+            ),
+            (
+                "snap",
+                vec!["snap", "refresh", "--list"],
+                parse_snap_updates as fn(&str) -> Vec<String>,
+            ),
+        ] {
+            if let Ok(out) = run_argv(runner, &mut attempted, &argv) {
+                if out.success {
+                    sources.push(UpdateSourceResult {
+                        source: name.to_string(),
+                        updates: parse(&out.stdout),
+                    });
+                }
+            }
+        }
+        if sources.is_empty() {
+            return CheckOutcome::Unavailable {
+                reason: format!(
+                    "No package manager answered (tried {}); nothing was checked",
+                    attempted
+                        .iter()
+                        .map(|a| a[0].clone())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                attempted_at: now,
+            };
+        }
+        let total = sources.iter().map(|s| s.updates.len()).sum();
+        self.last_successful_check = Some(now);
+        CheckOutcome::Checked {
+            sources,
+            total_updates: total,
+            attempted_at: now,
+        }
+    }
+}
+
+/// Real restore point via snapper, then timeshift. Name is
+/// validated; privilege failures are reported verbatim (these
+/// tools usually need admin — Crabby never sudo's).
+pub fn create_restore_point_with(name: &str, runner: Runner<'_>) -> Result<String, String> {
+    if name.is_empty()
+        || name.len() > 64
+        || name.starts_with('-')
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err("restore point name failed validation; nothing created".into());
+    }
+    let mut attempted: Vec<Vec<String>> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for argv in [
+        vec![
+            "snapper",
+            "-c",
+            "root",
+            "create",
+            "--type",
+            "single",
+            "--description",
+            name,
+        ],
+        vec!["timeshift", "--create", "--comments", name, "--tags", "O"],
+    ] {
+        match run_argv(runner, &mut attempted, &argv) {
+            Ok(out) if out.success => {
+                let detail = out
+                    .stdout
+                    .trim()
+                    .lines()
+                    .last()
+                    .unwrap_or("created")
+                    .to_string();
+                return Ok(format!(
+                    "Restore point {name:?} created via {} ({detail})",
+                    argv[0]
+                ));
+            }
+            Ok(out) => failures.push(format!(
+                "{}: {}",
+                argv[0],
+                out.stderr
+                    .trim()
+                    .lines()
+                    .last()
+                    .filter(|l| !l.is_empty())
+                    .or_else(|| out.stdout.trim().lines().last())
+                    .unwrap_or("failed")
+            )),
+            Err(e) => failures.push(format!("{}: {e}", argv[0])),
+        }
+    }
+    Err(format!(
+        "No restore point created ({})",
+        failures.join("; ")
+    ))
+}
+
+/// Execute the Crabby-settings reset plan for real: copy
+/// `config_dir` (must be a `.../crabby` directory) to a
+/// timestamped sibling backup, then remove its top-level
+/// `*.toml` settings files and verify they are gone. Files and
+/// apps outside the config dir are untouched.
+pub fn reset_crabby_settings(
+    config_dir: &std::path::Path,
+    now_unix: i64,
+) -> Result<String, String> {
+    if config_dir
+        .file_name()
+        .map(|n| n != "crabby")
+        .unwrap_or(true)
+    {
+        return Err(format!(
+            "refusing to reset {}: not a crabby config directory",
+            config_dir.display()
+        ));
+    }
+    if !config_dir.is_dir() {
+        return Ok(format!(
+            "No Crabby settings directory at {}; defaults already apply",
+            config_dir.display()
+        ));
+    }
+    let parent = config_dir
+        .parent()
+        .ok_or("config directory has no parent for the backup")?;
+    let backup = parent.join(format!("crabby-backup-{now_unix}"));
+    if backup.exists() {
+        return Err(format!(
+            "backup {} already exists; refusing to overwrite",
+            backup.display()
+        ));
+    }
+    copy_dir_capped(config_dir, &backup, 512).map_err(|e| {
+        format!(
+            "backup to {} failed: {e}; nothing removed",
+            backup.display()
+        )
+    })?;
+    let mut removed = 0usize;
+    let entries = std::fs::read_dir(config_dir).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().map(|x| x == "toml").unwrap_or(false) {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("could not remove {}: {e}", path.display()))?;
+            removed += 1;
+        }
+    }
+    // Verify.
+    let remaining = std::fs::read_dir(config_dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.path().is_file() && e.path().extension().map(|x| x == "toml").unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    if remaining > 0 {
+        return Err(format!(
+            "{remaining} settings file(s) still present after reset; backup is at {}",
+            backup.display()
+        ));
+    }
+    Ok(format!(
+        "Crabby settings reset: {removed} file(s) removed, backup at {} (defaults return on next start)",
+        backup.display()
+    ))
+}
+
+fn copy_dir_capped(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    cap: usize,
+) -> std::io::Result<usize> {
+    let mut count = 0usize;
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((from, to)) = stack.pop() {
+        std::fs::create_dir_all(&to)?;
+        for entry in std::fs::read_dir(&from)?.flatten() {
+            let path = entry.path();
+            let target = to.join(entry.file_name());
+            if path.is_dir() {
+                stack.push((path, target));
+            } else if path.is_file() {
+                count += 1;
+                if count > cap {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("more than {cap} files; refusing unbounded backup"),
+                    ));
+                }
+                std::fs::copy(&path, &target)?;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Reboot into UEFI firmware setup via systemd. Destructive:
+/// requires the typed phrase, like restart.
+pub fn reboot_to_firmware_with(typed: Option<&str>, runner: Runner<'_>) -> Result<String, String> {
+    if typed.map(str::trim) != Some("RESTART") {
+        return Err("type RESTART exactly to reboot into UEFI firmware settings".into());
+    }
+    let mut attempted = Vec::new();
+    match run_argv(
+        runner,
+        &mut attempted,
+        &["systemctl", "reboot", "--firmware-setup"],
+    ) {
+        Ok(out) if out.success => Ok("Rebooting into UEFI firmware settings (systemctl)".into()),
+        Ok(out) => Err(format!(
+            "firmware reboot failed: {}",
+            out.stderr
+                .trim()
+                .lines()
+                .last()
+                .unwrap_or("firmware setup may not be supported on this machine")
+        )),
+        Err(e) => Err(format!("systemctl unavailable: {e}; nothing rebooted")),
     }
 }
 
@@ -2912,5 +3442,161 @@ mod tests {
         assert!(SystemUpdateSettings::default()
             .validate(1_700_000_000)
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn parsers_for_every_manager() {
+        assert_eq!(
+            parse_apt_upgradable(
+                "Listing... Done\ncurl/jammy-updates 7.81 amd64 [upgradable from: 7.80]\nlibssl3/jammy 3.0 amd64 [upgradable from: 2.9]\n"
+            ),
+            vec!["curl", "libssl3"]
+        );
+        assert_eq!(
+            parse_dnf_check_update(
+                "Last metadata expiration check: 0:01:00 ago.\n\ncurl.x86_64  7.81.0  updates\nkernel.x86_64 6.8.1 updates\n"
+            ),
+            vec!["curl", "kernel"]
+        );
+        assert_eq!(
+            parse_pacman_qu("linux 6.8.1-1 -> 6.8.2-1\nmesa 24.0-1 -> 24.0-2\n"),
+            vec!["linux", "mesa"]
+        );
+        assert_eq!(
+            parse_zypper_updates(
+                "S | Repository | Name | Current | Available | Arch\n--+---+---+---+---+---\nv | repo | curl | 7.8 | 7.9 | x86_64\n"
+            ),
+            vec!["curl"]
+        );
+        assert_eq!(
+            parse_flatpak_updates("org.mozilla.firefox\norg.gimp.GIMP\n"),
+            vec!["org.mozilla.firefox", "org.gimp.GIMP"]
+        );
+        assert_eq!(
+            parse_snap_updates("All snaps up to date.\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_snap_updates(
+                "Name  Version  Rev  Size  Publisher  Notes\ncore22  1  2  3  canonical  base\n"
+            ),
+            vec!["core22"]
+        );
+        assert_eq!(distro_family("ID=ubuntu\nID_LIKE=debian\n"), "debian");
+        assert_eq!(distro_family("ID=arch\n"), "arch");
+        assert_eq!(distro_family("ID=fedora\n"), "fedora");
+    }
+
+    #[test]
+    fn real_check_aggregates_and_only_then_claims_success() {
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new()
+            .on(
+                &["apt", "list", "--upgradable"],
+                CommandOutput::ok("curl/jammy 7.81 amd64 [upgradable from: 7.80]\n"),
+            )
+            .on(
+                &["flatpak", "remote-ls", "--updates", "--columns=application"],
+                CommandOutput::ok("org.mozilla.firefox\n"),
+            );
+        let outcome = u.check_for_updates_with(5000, &runner, "ID=ubuntu\n");
+        match &outcome {
+            CheckOutcome::Checked {
+                total_updates,
+                sources,
+                ..
+            } => {
+                assert_eq!(*total_updates, 2);
+                assert_eq!(sources.len(), 2);
+            }
+            other => panic!("expected Checked, got {other:?}"),
+        }
+        assert_eq!(u.last_successful_check, Some(5000));
+        assert!(outcome.summary().contains("2 update(s)"));
+        assert!(outcome.summary().contains("curl"));
+
+        // No manager answers -> Unavailable, success untouched.
+        let mut u = UpdateConfig::default();
+        let outcome = u.check_for_updates_with(6000, &MockRunner::new(), "ID=ubuntu\n");
+        assert!(matches!(outcome, CheckOutcome::Unavailable { .. }));
+        assert_eq!(u.last_successful_check, None);
+
+        // dnf exit-100 shape: failure status, updates in stdout.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["dnf", "check-update"],
+            CommandOutput {
+                success: false,
+                stdout: "curl.x86_64 7.81 updates\n".into(),
+                stderr: String::new(),
+            },
+        );
+        let outcome = u.check_for_updates_with(7000, &runner, "ID=fedora\n");
+        assert!(matches!(
+            outcome,
+            CheckOutcome::Checked {
+                total_updates: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn restore_point_and_firmware_gates() {
+        let runner = MockRunner::new().on(
+            &[
+                "snapper",
+                "-c",
+                "root",
+                "create",
+                "--type",
+                "single",
+                "--description",
+                "before update",
+            ],
+            CommandOutput::ok("created snapshot 42\n"),
+        );
+        assert!(create_restore_point_with("before update", &runner)
+            .unwrap()
+            .contains("snapper"));
+        assert!(create_restore_point_with("--help", &MockRunner::new()).is_err());
+        assert!(create_restore_point_with("x", &MockRunner::new()).is_err());
+        assert!(reboot_to_firmware_with(None, &MockRunner::new()).is_err());
+        let runner = MockRunner::new().on(
+            &["systemctl", "reboot", "--firmware-setup"],
+            CommandOutput::ok(""),
+        );
+        assert!(reboot_to_firmware_with(Some("RESTART"), &runner).is_ok());
+    }
+
+    #[test]
+    fn crabby_settings_reset_backs_up_then_removes() {
+        let base = std::env::temp_dir().join(format!("crabby-reset-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cfg = base.join("crabby");
+        std::fs::create_dir_all(cfg.join("sub")).unwrap();
+        std::fs::write(cfg.join("settings.toml"), "theme=\"dark\"\n").unwrap();
+        std::fs::write(cfg.join("keep.txt"), "keep\n").unwrap();
+        std::fs::write(cfg.join("sub/nested.toml"), "x=1\n").unwrap();
+        let msg = reset_crabby_settings(&cfg, 12345).unwrap();
+        assert!(msg.contains("1 file(s) removed"), "{msg}");
+        assert!(!cfg.join("settings.toml").exists());
+        assert!(cfg.join("keep.txt").exists());
+        let backup = base.join("crabby-backup-12345");
+        assert_eq!(
+            std::fs::read_to_string(backup.join("settings.toml")).unwrap(),
+            "theme=\"dark\"\n"
+        );
+        // Refuses non-crabby dirs and double backup.
+        assert!(reset_crabby_settings(&base, 999).is_err());
+        std::fs::write(cfg.join("settings.toml"), "x=1\n").unwrap();
+        assert!(reset_crabby_settings(&cfg, 12345).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

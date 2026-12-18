@@ -4,12 +4,13 @@
 //! controller, Proton/Wine compatibility profiles, FPS limiter,
 //! per-game profiles, and agent actions / permissions / audit config.
 //!
-//! Honesty rules (same as `settings.rs`): this is a *model only*.
-//! Nothing here talks to a GameMode daemon, MangoHud, a capture
-//! encoder, Mesa/PRIME, evdev, Steam/Proton, Wine, or a compositor,
-//! and nothing is applied to a running game. Preferences are stored
-//! values; helpers that would need a backend return
-//! [`StubError::NotImplemented`] instead of pretending to work.
+//! Honesty rules (same as `settings.rs`): the model entry points
+//! talk to nothing and return [`StubError::NotImplemented`]
+//! instead of pretending to work. The backend executor at the
+//! bottom of this file (`*_with`) is what actually talks to
+//! power-profiles-daemon/GameMode, MangoHud (FPS config),
+//! wf-recorder/gpu-screen-recorder/OBS (capture), and
+//! Proton/Wine/native launchers, with PATH-probed status.
 //! Pure computations that need no backend (deadzone math, FPS frame
 //! intervals, replay-buffer size estimates, overlay text layout,
 //! launch-*plan* construction, permission decisions) are real and
@@ -2249,9 +2250,9 @@ impl GamingSettings {
 
 // ---------------------------------------------------------------- honest stubs
 
-/// Backend availability. This module probes nothing, so every flag
-/// is `false` until a real backend is wired in and can report
-/// otherwise. Do not "fix" these to `true` without that backend.
+/// Backend availability. The model probes nothing, so this
+/// returns all-false; `backend_status_probed` is the PATH-probed
+/// truth the shell should display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BackendStatus {
     pub game_mode_daemon: bool,
@@ -2929,6 +2930,543 @@ pub fn apply(s: &mut GamingSettings, id: &str, action: Action) -> (Effect, Strin
 
 // ---------------------------------------------------------------- tests
 
+// ---------------------------------------------------------------------
+// Real backend executor. The model entry points above
+// (`apply_game_mode`, `start_capture`, `execute_launch_plan`,
+// `enforce_fps_limit`, `backend_status`) stay honest refusals
+// without a runner/filesystem; the `*_with` functions here are
+// the backend: GameMode/power-profiles-daemon for game mode,
+// wf-recorder / gpu-screen-recorder / OBS for capture (spawned
+// detached, pid reported, never waited on), MangoHud config for
+// the FPS cap (a real consumer reads it), and a validated
+// Proton/Wine/native launcher that wraps gamemoderun/mangohud/
+// prime-run only when those tools exist. Env hints are
+// allowlist-filtered; executable lookup is PATH or an explicit
+// existing file, never a shell.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecStatus {
+    Applied,
+    Spawned,
+    Unavailable,
+    Failed,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecOutcome {
+    pub status: ExecStatus,
+    pub message: String,
+    pub attempted: Vec<Vec<String>>,
+    pub pid: Option<u32>,
+}
+
+impl ExecOutcome {
+    fn new(status: ExecStatus, message: String, attempted: Vec<Vec<String>>) -> Self {
+        Self {
+            status,
+            message,
+            attempted,
+            pid: None,
+        }
+    }
+    pub fn applied(&self) -> bool {
+        matches!(self.status, ExecStatus::Applied | ExecStatus::Spawned)
+    }
+}
+
+type Runner<'a> = &'a dyn crate::settings_backends::CommandRunner;
+
+pub const GAMING_BACKEND_PROGRAMS: &[&str] = &[
+    "gamemoded",
+    "powerprofilesctl",
+    "wf-recorder",
+    "gpu-screen-recorder",
+    "obs",
+    "grim",
+    "scrot",
+    "import",
+];
+
+fn tool_exists(dirs: &[std::path::PathBuf], tool: &str) -> bool {
+    crate::settings_backends::tool_in_dirs(tool, dirs)
+}
+
+/// Probed backend status: PATH lookup only, so a flag is true
+/// exactly when the tool that would do the work exists.
+pub fn backend_status_in(dirs: &[std::path::PathBuf]) -> BackendStatus {
+    BackendStatus {
+        game_mode_daemon: tool_exists(dirs, "gamemoded") || tool_exists(dirs, "gamemoderun"),
+        overlay_renderer: tool_exists(dirs, "mangohud"),
+        capture_encoder: tool_exists(dirs, "wf-recorder")
+            || tool_exists(dirs, "gpu-screen-recorder")
+            || tool_exists(dirs, "obs"),
+        gpu_switching: tool_exists(dirs, "prime-run") || tool_exists(dirs, "switcherooctl"),
+        controller_input: std::path::Path::new("/dev/input").is_dir(),
+        proton_wine_launcher: tool_exists(dirs, "proton")
+            || tool_exists(dirs, "wine")
+            || tool_exists(dirs, "wine64"),
+        fps_limiter_enforcement: tool_exists(dirs, "mangohud"),
+    }
+}
+
+pub fn backend_status_probed() -> BackendStatus {
+    backend_status_in(&crate::settings_backends::path_dirs())
+}
+
+fn run_argv(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    argv: &[&str],
+) -> Result<crate::settings_backends::CommandOutput, String> {
+    debug_assert!(GAMING_BACKEND_PROGRAMS.contains(&argv[0]));
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    attempted.push(owned.clone());
+    runner.run(&owned)
+}
+
+/// Apply game mode: power profile through power-profiles-daemon
+/// (read back), plus GameMode daemon status probe. Notification
+/// suspension / compositor effects / priority are shell concerns
+/// and are reported as not applied here, never claimed.
+pub fn apply_game_mode_with(cfg: &GameModeSettings, runner: Runner<'_>) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    let profile = if cfg.enabled {
+        cfg.power_profile.as_str()
+    } else {
+        "balanced"
+    };
+    match run_argv(
+        runner,
+        &mut attempted,
+        &["powerprofilesctl", "set", profile],
+    ) {
+        Ok(out) if out.success => {
+            if let Ok(rb) = run_argv(runner, &mut attempted, &["powerprofilesctl", "get"]) {
+                if rb.success && rb.stdout.trim() != profile {
+                    return ExecOutcome::new(
+                        ExecStatus::Failed,
+                        format!(
+                            "game mode profile set to {profile} but read back {:?}; not claiming success",
+                            rb.stdout.trim()
+                        ),
+                        attempted,
+                    );
+                }
+            }
+            let daemon = match run_argv(runner, &mut attempted, &["gamemoded", "-s"]) {
+                Ok(out) if out.success => {
+                    let text = out.stdout.trim().to_ascii_lowercase();
+                    if text.contains("inactive") || text.contains("not active") {
+                        "GameMode daemon present, currently inactive (activates per game via gamemoderun)"
+                    } else if text.contains("active") {
+                        "GameMode daemon active"
+                    } else {
+                        "GameMode daemon answered"
+                    }
+                }
+                _ => "no GameMode daemon (profile-only game mode)",
+            };
+            ExecOutcome::new(
+                ExecStatus::Applied,
+                format!(
+                    "game mode {}: power profile {profile} (read back); {daemon}; notification/compositor/priority effects are shell-side and not applied here",
+                    if cfg.enabled { "on" } else { "off" }
+                ),
+                attempted,
+            )
+        }
+        Ok(out) => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!(
+                "powerprofilesctl set {profile} failed: {}",
+                out.stderr.trim().lines().last().unwrap_or("no output")
+            ),
+            attempted,
+        ),
+        Err(e) => ExecOutcome::new(
+            ExecStatus::Unavailable,
+            format!(
+                "game mode backend unavailable: powerprofilesctl not usable ({e}); stored only"
+            ),
+            attempted,
+        ),
+    }
+}
+
+/// MangoHud config text for an FPS cap. `fps_limit=0` removes the
+/// cap. This is the file MangoHud actually reads
+/// (`~/.config/MangoHud/MangoHud.conf`).
+pub fn mangohud_config_text(fps_cap: Option<u16>) -> String {
+    match fps_cap {
+        Some(fps) => format!(
+            "# Written by Crabby Settings (Gaming). MangoHud reads this file.\nfps_limit={fps}\nfps_limit_method=late\n"
+        ),
+        None => "# Written by Crabby Settings (Gaming). MangoHud reads this file.\nfps_limit=0\n"
+            .into(),
+    }
+}
+
+/// Enforce the FPS limiter by writing the MangoHud config under
+/// `config_home` (injected for tests) and reading it back. Games
+/// launched without MangoHud are not capped; the message says so.
+pub fn enforce_fps_limit_with(
+    cfg: &FpsLimiterSettings,
+    refresh_hz: Option<u16>,
+    config_home: &std::path::Path,
+) -> ExecOutcome {
+    let cap = cfg.effective_fps(refresh_hz);
+    if cfg.mode != FpsLimitMode::Off && cap.is_none() {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            "refresh-relative FPS cap needs a known display refresh rate; nothing written".into(),
+            Vec::new(),
+        );
+    }
+    let dir = config_home.join("MangoHud");
+    let path = dir.join("MangoHud.conf");
+    let text = mangohud_config_text(cap);
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &text)) {
+        return ExecOutcome::new(
+            ExecStatus::Failed,
+            format!("could not write {}: {e}", path.display()),
+            Vec::new(),
+        );
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(back) if back == text => ExecOutcome::new(
+            ExecStatus::Applied,
+            match cap {
+                Some(fps) => format!(
+                    "FPS cap {fps} written to {} (MangoHud enforces it for games launched with mangohud)",
+                    path.display()
+                ),
+                None => format!("FPS cap removed in {}", path.display()),
+            },
+            Vec::new(),
+        ),
+        _ => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!("MangoHud config read-back disagrees at {}", path.display()),
+            Vec::new(),
+        ),
+    }
+}
+
+fn expand_home(folder: &str, home: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !is_safe_rel_path(folder) {
+        return None;
+    }
+    Some(match folder.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => home.join(folder),
+    })
+}
+
+/// Capture argv for the first available encoder, or the refusal.
+/// Pure planning so tests pin the exact argv; spawning is
+/// `start_capture_with`. Output name is timestamped by the caller.
+pub fn capture_argv(
+    cfg: &CaptureSettings,
+    dirs: &[std::path::PathBuf],
+    output: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    if !cfg.enabled {
+        return Err("captures are disabled in settings; nothing started".into());
+    }
+    let out = output.to_string_lossy().into_owned();
+    if tool_exists(dirs, "wf-recorder") {
+        let mut argv = vec![
+            "wf-recorder".to_string(),
+            "-f".into(),
+            out,
+            "-r".into(),
+            cfg.capture_fps.to_string(),
+            "-c".into(),
+            match cfg.video_format {
+                VideoFormat::Mp4 => "libx264".into(),
+                VideoFormat::Webm => "libvpx-vp9".into(),
+                VideoFormat::Mkv => "libx264".into(),
+            },
+        ];
+        if cfg.record_desktop_audio {
+            argv.push("-a".into());
+        }
+        Ok(argv)
+    } else if tool_exists(dirs, "gpu-screen-recorder") {
+        let mut argv = vec![
+            "gpu-screen-recorder".to_string(),
+            "-w".into(),
+            "screen".into(),
+            "-f".into(),
+            cfg.capture_fps.to_string(),
+            "-o".into(),
+            out,
+        ];
+        if cfg.record_desktop_audio {
+            argv.push("-a".into());
+            argv.push("default_output".into());
+        }
+        if cfg.record_microphone {
+            argv.push("-a".into());
+            argv.push("default_input".into());
+        }
+        Ok(argv)
+    } else if tool_exists(dirs, "obs") {
+        Ok(vec![
+            "obs".to_string(),
+            "--startrecording".into(),
+            "--minimize-to-tray".into(),
+        ])
+    } else {
+        Err(
+            "no capture encoder found (wf-recorder / gpu-screen-recorder / obs); nothing started"
+                .into(),
+        )
+    }
+}
+
+/// Start a capture: validate folder, create it, spawn the encoder
+/// detached and report its pid. The caller stops it by pid/signal;
+/// this never blocks waiting for a recording to finish.
+pub fn start_capture_with(
+    cfg: &CaptureSettings,
+    dirs: &[std::path::PathBuf],
+    home: &std::path::Path,
+    now_unix: i64,
+) -> ExecOutcome {
+    let Some(folder) = expand_home(&cfg.folder, home) else {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            format!("capture folder {:?} failed validation", cfg.folder),
+            Vec::new(),
+        );
+    };
+    if let Err(e) = std::fs::create_dir_all(&folder) {
+        return ExecOutcome::new(
+            ExecStatus::Failed,
+            format!("could not create capture folder {}: {e}", folder.display()),
+            Vec::new(),
+        );
+    }
+    let output = folder.join(format!(
+        "crabby-capture-{now_unix}.{}",
+        cfg.video_format.as_str()
+    ));
+    let argv = match capture_argv(cfg, dirs, &output) {
+        Ok(argv) => argv,
+        Err(reason) => return ExecOutcome::new(ExecStatus::Unavailable, reason, Vec::new()),
+    };
+    spawn_detached(&argv, &[], &format!("recording to {}", output.display()))
+}
+
+/// Screenshot argv chain (grim -> scrot -> import), pure planning.
+pub fn screenshot_argv(
+    cfg: &CaptureSettings,
+    dirs: &[std::path::PathBuf],
+    output: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    let out = output.to_string_lossy().into_owned();
+    if tool_exists(dirs, "grim") {
+        Ok(vec!["grim".into(), out])
+    } else if tool_exists(dirs, "scrot") {
+        Ok(vec!["scrot".into(), out])
+    } else if tool_exists(dirs, "import") {
+        Ok(vec!["import".into(), "-window".into(), "root".into(), out])
+    } else {
+        let _ = cfg;
+        Err("no screenshot tool found (grim / scrot / import)".into())
+    }
+}
+
+fn spawn_detached(argv: &[String], env: &[(String, String)], what: &str) -> ExecOutcome {
+    let Some((program, args)) = argv.split_first() else {
+        return ExecOutcome::new(ExecStatus::Refused, "empty argv".into(), Vec::new());
+    };
+    match std::process::Command::new(program)
+        .args(args)
+        .envs(env.iter().cloned())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => {
+            let mut out = ExecOutcome::new(
+                ExecStatus::Spawned,
+                format!("{what} (pid {})", child.id()),
+                vec![argv.to_vec()],
+            );
+            out.pid = Some(child.id());
+            out
+        }
+        Err(e) => ExecOutcome::new(
+            ExecStatus::Unavailable,
+            format!("{program} could not start: {e}; nothing launched"),
+            vec![argv.to_vec()],
+        ),
+    }
+}
+
+/// Env keys a launch plan may set. Anything else in a hand-built
+/// plan (LD_PRELOAD, PATH, …) is dropped and reported.
+pub const LAUNCH_ENV_ALLOWLIST: &[&str] = &[
+    "DRI_PRIME",
+    "PROTON_USE_WINED3D",
+    "PROTON_ENABLE_NVAPI",
+    "WINEESYNC",
+    "WINEFSYNC",
+    "WINEPREFIX",
+    "STEAM_COMPAT_DATA_PATH",
+    "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+    "MANGOHUD",
+    "MANGOHUD_CONFIG",
+    "__NV_PRIME_RENDER_OFFLOAD",
+    "__GLX_VENDOR_LIBRARY_NAME",
+    "VK_ICD_FILENAMES",
+    "DXVK_HUD",
+    "VKD3D_CONFIG",
+];
+
+/// Build the real launch argv for a plan: runtime prefix
+/// (proton run / wine) for `.exe` titles, gamemoderun and
+/// mangohud wrappers when present and requested, prime-run for
+/// discrete-GPU preference when present. Pure planning; the
+/// executable must resolve in `dirs` or exist as a file under
+/// `home` (basename only, per the model).
+pub fn launch_argv(
+    plan: &LaunchPlan,
+    dirs: &[std::path::PathBuf],
+    home: &std::path::Path,
+) -> Result<(Vec<String>, Vec<(String, String)>, Vec<String>), String> {
+    if !is_basename(&plan.executable) || plan.executable.starts_with('-') {
+        return Err(format!(
+            "executable {:?} is not a plain basename; refusing to launch",
+            plan.executable
+        ));
+    }
+    let exe_path = if tool_exists(dirs, &plan.executable) {
+        plan.executable.clone()
+    } else {
+        // Search a few conventional game folders under home.
+        let mut found = None;
+        for sub in ["Games", "games", ".local/share/games", ""] {
+            let candidate = home.join(sub).join(&plan.executable);
+            if candidate.is_file() {
+                found = Some(candidate.to_string_lossy().into_owned());
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            format!(
+                "{} not found on PATH or in ~/Games; nothing launched",
+                plan.executable
+            )
+        })?
+    };
+    let mut notes: Vec<String> = Vec::new();
+    let mut argv: Vec<String> = Vec::new();
+    if plan.game_mode && tool_exists(dirs, "gamemoderun") {
+        argv.push("gamemoderun".into());
+    } else if plan.game_mode {
+        notes.push("gamemoderun absent; launching without GameMode".into());
+    }
+    if matches!(
+        plan.gpu,
+        GpuPreference::Discrete | GpuPreference::HighPerformance
+    ) && tool_exists(dirs, "prime-run")
+    {
+        argv.push("prime-run".into());
+    }
+    if plan.fps_cap.is_some() && tool_exists(dirs, "mangohud") {
+        argv.push("mangohud".into());
+    } else if plan.fps_cap.is_some() {
+        notes.push("mangohud absent; FPS cap not enforced for this launch".into());
+    }
+    match plan.runtime {
+        CompatRuntime::Native => argv.push(exe_path),
+        CompatRuntime::Proton => {
+            if tool_exists(dirs, "proton") {
+                argv.push("proton".into());
+                argv.push("run".into());
+                argv.push(exe_path);
+            } else if tool_exists(dirs, "wine") || tool_exists(dirs, "wine64") {
+                notes.push("proton absent; falling back to wine".into());
+                argv.push(if tool_exists(dirs, "wine") {
+                    "wine".into()
+                } else {
+                    "wine64".into()
+                });
+                argv.push(exe_path);
+            } else {
+                return Err(
+                    "Proton/Wine runtime not found (proton / wine); nothing launched".into(),
+                );
+            }
+        }
+        CompatRuntime::Wine => {
+            if tool_exists(dirs, "wine") || tool_exists(dirs, "wine64") {
+                argv.push(if tool_exists(dirs, "wine") {
+                    "wine".into()
+                } else {
+                    "wine64".into()
+                });
+                argv.push(exe_path);
+            } else {
+                return Err("Wine runtime not found; nothing launched".into());
+            }
+        }
+    }
+    // Extra plan args after the executable, minus the executable
+    // itself (plan.argv[0]) and anything that looks like a shell.
+    for arg in plan.argv.iter().skip(1) {
+        if arg.contains('\0') || arg.len() > 512 {
+            return Err("launch argument failed validation".into());
+        }
+        argv.push(arg.clone());
+    }
+    let mut env: Vec<(String, String)> = Vec::new();
+    for (k, v) in &plan.env_hints {
+        if LAUNCH_ENV_ALLOWLIST.contains(&k.as_str()) && !v.contains('\0') && v.len() <= 512 {
+            env.retain(|(existing, _)| existing != k);
+            env.push((k.clone(), v.clone()));
+        } else {
+            notes.push(format!("dropped non-allowlisted env hint {k}"));
+        }
+    }
+    if let Some(fps) = plan.fps_cap {
+        env.retain(|(k, _)| k != "MANGOHUD_CONFIG");
+        env.push(("MANGOHUD_CONFIG".into(), format!("fps_limit={fps}")));
+    }
+    Ok((argv, env, notes))
+}
+
+/// Execute a launch plan for real: validate, wrap, spawn
+/// detached, report pid. `plan.executed` in the model stays
+/// false; this outcome is the execution record.
+pub fn execute_launch_plan_with(
+    plan: &LaunchPlan,
+    dirs: &[std::path::PathBuf],
+    home: &std::path::Path,
+) -> ExecOutcome {
+    match launch_argv(plan, dirs, home) {
+        Ok((argv, env, notes)) => {
+            let what = format!(
+                "launched {} via {}",
+                plan.game_id,
+                argv.first().cloned().unwrap_or_default()
+            );
+            let mut out = spawn_detached(&argv, &env, &what);
+            if out.applied() && !notes.is_empty() {
+                out.message = format!("{} ({})", out.message, notes.join("; "));
+            }
+            out
+        }
+        Err(reason) => ExecOutcome::new(ExecStatus::Unavailable, reason, Vec::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3304,5 +3842,176 @@ mod tests {
         assert!(is_safe_rel_path("~/Videos/Crabby"));
         assert!(!is_safe_rel_path("~/../etc"));
         assert!(!is_safe_rel_path("/tmp/x"));
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    fn fake_tool_dir(tools: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-gaming-test-{}-{}",
+            std::process::id(),
+            tools.join("-")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for tool in tools {
+            let p = dir.join(tool);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        dir
+    }
+
+    #[test]
+    fn probed_status_reflects_path() {
+        let dir = fake_tool_dir(&["gamemoded", "mangohud", "wf-recorder", "wine"]);
+        let status = backend_status_in(std::slice::from_ref(&dir));
+        assert!(status.game_mode_daemon && status.overlay_renderer);
+        assert!(status.capture_encoder && status.proton_wine_launcher);
+        assert!(status.fps_limiter_enforcement);
+        assert!(!status.gpu_switching);
+        let empty = backend_status_in(&[]);
+        assert!(!empty.game_mode_daemon && !empty.capture_encoder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_mode_profile_readback() {
+        let mut cfg = GameModeSettings::default();
+        cfg.enabled = true;
+        cfg.power_profile = PowerProfile::Performance;
+        let runner = MockRunner::new()
+            .on(
+                &["powerprofilesctl", "set", "performance"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["powerprofilesctl", "get"],
+                CommandOutput::ok("performance\n"),
+            )
+            .on(
+                &["gamemoded", "-s"],
+                CommandOutput::ok("gamemode is inactive\n"),
+            );
+        let out = apply_game_mode_with(&cfg, &runner);
+        assert!(out.applied(), "{}", out.message);
+        assert!(out.message.contains("inactive"));
+        let out = apply_game_mode_with(&cfg, &MockRunner::new());
+        assert_eq!(out.status, ExecStatus::Unavailable);
+    }
+
+    #[test]
+    fn fps_limit_writes_mangohud_config() {
+        let home = fake_tool_dir(&[]);
+        let cfg = FpsLimiterSettings {
+            mode: FpsLimitMode::Fixed,
+            target_fps: 90,
+            ..FpsLimiterSettings::default()
+        };
+        let out = enforce_fps_limit_with(&cfg, Some(144), &home);
+        assert!(out.applied(), "{}", out.message);
+        let text = std::fs::read_to_string(home.join("MangoHud/MangoHud.conf")).unwrap();
+        assert!(text.contains("fps_limit=90"));
+        // Refresh-relative without a refresh rate refuses.
+        let cfg = FpsLimiterSettings {
+            mode: FpsLimitMode::HalfRefresh,
+            ..FpsLimiterSettings::default()
+        };
+        assert_eq!(
+            enforce_fps_limit_with(&cfg, None, &home).status,
+            ExecStatus::Refused
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn capture_and_launch_argv_planning() {
+        let dir = fake_tool_dir(&[
+            "wf-recorder",
+            "gamemoderun",
+            "mangohud",
+            "wine",
+            "star-drift.exe",
+        ]);
+        let mut captures = CaptureSettings::default();
+        captures.enabled = true;
+        captures.record_desktop_audio = true;
+        let argv = capture_argv(
+            &captures,
+            std::slice::from_ref(&dir),
+            std::path::Path::new("/tmp/out.mp4"),
+        )
+        .unwrap();
+        assert_eq!(argv[0], "wf-recorder");
+        assert!(argv.iter().any(|a| a == "-a"));
+        captures.enabled = false;
+        assert!(capture_argv(
+            &captures,
+            std::slice::from_ref(&dir),
+            std::path::Path::new("/tmp/o.mp4")
+        )
+        .is_err());
+
+        let mut s = GamingSettings::default();
+        s.games.push(GameProfile {
+            id: "star-drift".into(),
+            title: "Star Drift".into(),
+            executable: "star-drift.exe".into(),
+            gpu: GpuPreference::Discrete,
+            fps_override: Some(120),
+            compat_profile_id: Some("proton-stable".into()),
+            game_mode_override: Some(true),
+        });
+        let mut plan = s.launch_plan("star-drift", Some(144)).unwrap();
+        plan.env_hints
+            .push(("LD_PRELOAD".into(), "/tmp/evil.so".into()));
+        let (argv, env, notes) = launch_argv(&plan, std::slice::from_ref(&dir), &dir).unwrap();
+        assert_eq!(argv[0], "gamemoderun");
+        assert!(argv.iter().any(|a| a == "mangohud"));
+        assert!(
+            argv.iter().any(|a| a == "wine"),
+            "proton absent -> wine fallback: {argv:?}"
+        );
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "MANGOHUD_CONFIG" && v == "fps_limit=120"));
+        assert!(!env.iter().any(|(k, _)| k == "LD_PRELOAD"));
+        assert!(notes.iter().any(|n| n.contains("LD_PRELOAD")));
+        // Missing executable / crafted name refuse.
+        plan.executable = "missing-game".into();
+        assert!(launch_argv(&plan, std::slice::from_ref(&dir), &dir).is_err());
+        plan.executable = "../evil".into();
+        assert!(launch_argv(&plan, std::slice::from_ref(&dir), &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_spawns_real_process() {
+        // `true` as a native game: real spawn, real pid.
+        let dir = fake_tool_dir(&["true"]);
+        let plan = LaunchPlan {
+            game_id: "smoke".into(),
+            executable: "true".into(),
+            argv: vec!["true".into()],
+            env_hints: vec![],
+            compat_profile_id: "native".into(),
+            runtime: CompatRuntime::Native,
+            gpu: GpuPreference::Auto,
+            fps_cap: None,
+            game_mode: false,
+            executed: false,
+        };
+        let out = execute_launch_plan_with(&plan, std::slice::from_ref(&dir), &dir);
+        assert!(out.applied(), "{}", out.message);
+        assert!(out.pid.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
