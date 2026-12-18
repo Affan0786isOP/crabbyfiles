@@ -267,6 +267,14 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // permissions. (memory_saver_status /
                 // plan_tab_discards are counts/indices only.)
                 | "list_discard_exceptions"
+                // Leap-12 planners: history import/export counts
+                // are history-derived (facade history grant);
+                // site-permission plan names an origin like
+                // site_permission. (plan_bookmark_import is
+                // counts over caller-supplied text only.)
+                | "plan_history_import"
+                | "plan_library_export"
+                | "plan_site_permission"
         ) | (
             "mail",
             "read_message"
@@ -296,6 +304,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // freebie. (plan_deferral returns only the
                 // caller's own planned instant.)
                 | "list_deferrals"
+                // Thread plan is reduced to counts/rollups at
+                // the bus (no subjects/participants/ids), but
+                // it still maps the mailbox conversation graph.
+                | "plan_conversation_threads"
         ) | (
             "calendar",
             "get_event"
@@ -348,6 +360,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Snapshot ids + prune decisions, like
                 // restore_dry_run path lists.
                 | "retention_dry_run"
+                // Restore-point ids + prune decisions, like
+                // retention_dry_run. Sample paths and finding
+                // details are withheld at the bus.
+                | "restore_point_verify_plan"
+                | "restore_point_prune_guard"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -600,6 +617,40 @@ fn discard_plan_json(v: &crabby_browser::DiscardPlanView) -> Json {
             "note",
             Json::s(
                 "estimates only; facade signals are session state (active/pinned/internal/exceptions/activity), no audible/form/capture signals",
+            ),
+        ),
+    ])
+}
+
+fn import_plan_json(v: &crabby_browser::ImportPlanView) -> Json {
+    Json::obj(vec![
+        ("format", Json::s(v.format)),
+        ("total_candidates", Json::Num(v.total_candidates as f64)),
+        ("add_bookmarks", Json::Num(v.add_bookmarks as f64)),
+        ("update_bookmarks", Json::Num(v.update_bookmarks as f64)),
+        ("add_history", Json::Num(v.add_history as f64)),
+        ("update_history", Json::Num(v.update_history as f64)),
+        (
+            "duplicates_in_import",
+            Json::Num(v.duplicates_in_import as f64),
+        ),
+        ("skipped_existing", Json::Num(v.skipped_existing as f64)),
+        (
+            "skipped_over_limit",
+            Json::Num(v.skipped_over_limit as f64),
+        ),
+        ("rejected", Json::Num(v.rejected as f64)),
+        ("gated_bookmarklets", Json::Num(v.gated_bookmarklets as f64)),
+        (
+            "credentials_stripped",
+            Json::Num(v.credentials_stripped as f64),
+        ),
+        ("folders_to_create", Json::Num(v.folders_to_create as f64)),
+        ("parse_error", Json::Bool(v.parse_error)),
+        (
+            "note",
+            Json::s(
+                "read-only import plan; counts only, no URLs/titles/folders returned, nothing applied",
             ),
         ),
     ])
@@ -859,6 +910,30 @@ impl SemanticApp for BrowserApp {
                     &[("secs", "integer", true)],
                 ),
                 verb("disable_memory_saver", true, &[]),
+                // Leap-12 import/export + site-permission
+                // planners: read-only counts/outcomes, nothing
+                // applied or granted (history variants sensitive
+                // + facade history grant; see is_sensitive).
+                verb("plan_bookmark_import", false, &[("text", "string", true)]),
+                verb("plan_history_import", false, &[("text", "string", true)]),
+                verb(
+                    "plan_library_export",
+                    false,
+                    &[
+                        ("format", "string", false),
+                        ("include_history", "boolean", false),
+                    ],
+                ),
+                verb(
+                    "plan_site_permission",
+                    false,
+                    &[
+                        ("origin", "string", true),
+                        ("kind", "string", true),
+                        ("top_level_origin", "string", false),
+                        ("user_gesture", "boolean", false),
+                    ],
+                ),
                 destructive("enable_memory_saver", &[]),
                 destructive("remove_discard_exception", &[("site", "string", true)]),
                 destructive("set_default_permission", &[]),
@@ -2030,6 +2105,93 @@ impl SemanticApp for BrowserApp {
                     "re-enabling the memory saver is user-only, no agent undo",
                 )
             }
+            "plan_bookmark_import" | "plan_history_import" => {
+                let text = arg_str(args, "text")?;
+                let v = if action == "plan_bookmark_import" {
+                    self.api.plan_bookmark_import(text, now)
+                } else {
+                    self.api.plan_history_import(text, now)
+                }
+                .map_err(classify)?;
+                ok_read(import_plan_json(&v))
+            }
+            "plan_library_export" => {
+                let v = self
+                    .api
+                    .plan_library_export(
+                        opt_str(args, "format").unwrap_or("json"),
+                        opt_bool(args, "include_history", false),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("format", Json::s(v.format)),
+                    (
+                        "bookmarks_included",
+                        Json::Num(v.bookmarks_included as f64),
+                    ),
+                    (
+                        "history_included",
+                        Json::Num(v.history_included as f64),
+                    ),
+                    ("excluded", Json::Num(v.excluded as f64)),
+                    ("bytes", Json::Num(v.bytes as f64)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only export plan; counts and byte size only, contents never returned, nothing exported",
+                        ),
+                    ),
+                ]))
+            }
+            "plan_site_permission" => {
+                let v = self
+                    .api
+                    .plan_site_permission(
+                        arg_str(args, "origin")?,
+                        arg_str(args, "kind")?,
+                        opt_str(args, "top_level_origin"),
+                        opt_bool(args, "user_gesture", false),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    (
+                        "origin",
+                        v.origin.as_ref().map(Json::s).unwrap_or(Json::Null),
+                    ),
+                    ("kind", Json::s(&v.kind)),
+                    ("outcome", Json::s(v.outcome)),
+                    ("source", Json::s(v.source)),
+                    (
+                        "matched_origin",
+                        v.matched_origin
+                            .as_ref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "expires_unix",
+                        v.expires_unix
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "would_consume_one_time",
+                        Json::Bool(v.would_consume_one_time),
+                    ),
+                    (
+                        "default_prompt_option",
+                        v.default_prompt_option.map(Json::s).unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only plan; one-time decisions peeked, not consumed, nothing granted",
+                        ),
+                    ),
+                ]))
+            }
             "enable_memory_saver" => Err(unavailable(
                 "browser",
                 action,
@@ -2891,6 +3053,23 @@ impl SemanticApp for MailApp {
                     ],
                 ),
                 verb("list_deferrals", false, &[]),
+                // Leap-12 conversation threading plan: read-only,
+                // sensitive (conversation graph); bus returns
+                // counts/rollups only, never subjects,
+                // participants, message ids, or bodies.
+                verb(
+                    "plan_conversation_threads",
+                    false,
+                    &[
+                        ("folder_id", "string", false),
+                        ("subject_fallback", "boolean", false),
+                        ("require_participant_overlap", "boolean", false),
+                        ("max_messages", "integer", false),
+                        ("max_thread_size", "integer", false),
+                        ("max_depth", "integer", false),
+                        ("max_references", "integer", false),
+                    ],
+                ),
                 verb(
                     "schedule_deferral",
                     true,
@@ -3750,6 +3929,122 @@ impl SemanticApp for MailApp {
                     .collect();
                 ok_read(Json::obj(vec![("deferrals", Json::Arr(items))]))
             }
+            "plan_conversation_threads" => {
+                let mut config = crabby_mail::ThreadingConfig::default();
+                if let Some(v) = args.get("subject_fallback").and_then(Json::as_bool) {
+                    config.subject_fallback = v;
+                }
+                if let Some(v) = args
+                    .get("require_participant_overlap")
+                    .and_then(Json::as_bool)
+                {
+                    config.require_participant_overlap = v;
+                }
+                if let Some(n) = opt_u64(args, "max_messages") {
+                    config.max_messages = n as usize;
+                }
+                if let Some(n) = opt_u64(args, "max_thread_size") {
+                    config.max_thread_size = n as usize;
+                }
+                if let Some(n) = opt_u64(args, "max_depth") {
+                    config.max_depth = n as usize;
+                }
+                if let Some(n) = opt_u64(args, "max_references") {
+                    config.max_references = n as usize;
+                }
+                let plan = self
+                    .api
+                    .plan_conversation_threads(opt_str(args, "folder_id"), &config, now)
+                    .map_err(classify)?;
+                let r = &plan.report;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(plan.summary())),
+                    (
+                        "threads",
+                        Json::Arr(
+                            plan.threads
+                                .iter()
+                                .map(|t| {
+                                    Json::obj(vec![
+                                        (
+                                            "message_count",
+                                            Json::Num(t.message_count as f64),
+                                        ),
+                                        (
+                                            "placeholder_count",
+                                            Json::Num(t.placeholder_count as f64),
+                                        ),
+                                        ("unread_count", Json::Num(t.unread_count as f64)),
+                                        (
+                                            "flagged_count",
+                                            Json::Num(t.flagged_count as f64),
+                                        ),
+                                        ("any_flagged", Json::Bool(t.any_flagged)),
+                                        (
+                                            "participant_count",
+                                            Json::Num(t.participants.len() as f64),
+                                        ),
+                                        ("earliest_unix", Json::Num(t.earliest_unix as f64)),
+                                        ("latest_unix", Json::Num(t.latest_unix as f64)),
+                                        ("max_depth", Json::Num(t.max_depth as f64)),
+                                        (
+                                            "truncated_count",
+                                            Json::Num(t.truncated_count as f64),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "report",
+                        Json::obj(vec![
+                            ("input_messages", Json::Num(r.input_messages as f64)),
+                            (
+                                "dropped_messages",
+                                Json::Num(r.dropped_messages as f64),
+                            ),
+                            ("thread_count", Json::Num(r.thread_count as f64)),
+                            (
+                                "placeholder_nodes",
+                                Json::Num(r.placeholder_nodes as f64),
+                            ),
+                            ("missing_parents", Json::Num(r.missing_parents as f64)),
+                            (
+                                "duplicate_message_ids",
+                                Json::Num(r.duplicate_message_ids as f64),
+                            ),
+                            (
+                                "invalid_message_ids",
+                                Json::Num(r.invalid_message_ids as f64),
+                            ),
+                            ("self_references", Json::Num(r.self_references as f64)),
+                            ("cycles_broken", Json::Num(r.cycles_broken as f64)),
+                            ("depth_capped", Json::Num(r.depth_capped as f64)),
+                            ("subject_merges", Json::Num(r.subject_merges as f64)),
+                            (
+                                "truncated_references",
+                                Json::Num(r.truncated_references as f64),
+                            ),
+                            ("truncated_nodes", Json::Num(r.truncated_nodes as f64)),
+                            (
+                                "invalid_participants",
+                                Json::Num(r.invalid_participants as f64),
+                            ),
+                            (
+                                "truncated_participants",
+                                Json::Num(r.truncated_participants as f64),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only threading plan; counts and rollups only, no subjects, participants, message ids, or bodies, nothing moved",
+                        ),
+                    ),
+                ]))
+            }
             "schedule_deferral" => {
                 let (kind, preset, clock, policy) = deferral_args(args)?;
                 let target_id = arg_str(args, "target_id")?.to_string();
@@ -4282,6 +4577,31 @@ impl SemanticApp for CalendarApp {
                         ("search_days", "integer", false),
                         ("max_alternatives", "integer", false),
                         ("min_duration_minutes", "integer", false),
+                    ],
+                ),
+                // Leap-12 availability planner: read-only, times
+                // and counts only (no titles), plain readonly.
+                // Horizon defaults to now..now+7d, zone UTC and
+                // weekday 09:00-17:00 windows unless overridden.
+                verb(
+                    "plan_availability",
+                    false,
+                    &[
+                        ("start_unix", "integer", false),
+                        ("end_unix", "integer", false),
+                        ("zone", "string", false),
+                        ("duration_minutes", "integer", false),
+                        ("min_slot_minutes", "integer", false),
+                        ("buffer_before_minutes", "integer", false),
+                        ("buffer_after_minutes", "integer", false),
+                        ("granularity_minutes", "integer", false),
+                        ("max_slots", "integer", false),
+                        ("tentative_blocks", "boolean", false),
+                        ("all_day_blocks", "boolean", false),
+                        ("rank", "string", false),
+                        ("window_start_minute", "integer", false),
+                        ("window_end_minute", "integer", false),
+                        ("weekdays_only", "boolean", false),
                     ],
                 ),
                 verb(
@@ -4995,6 +5315,181 @@ impl SemanticApp for CalendarApp {
                     (
                         "note",
                         Json::s("planning only; applying a move is update_event"),
+                    ),
+                ]))
+            }
+            "plan_availability" => {
+                let start = opt_i64(args, "start_unix").unwrap_or(now);
+                let end = opt_i64(args, "end_unix").unwrap_or(start + 7 * 86_400);
+                let zone = match opt_str(args, "zone") {
+                    Some(id) => crabby_calendar::TimeZone::named(id),
+                    None => crabby_calendar::TimeZone::utc(),
+                };
+                let mut config = crabby_calendar::AvailabilityConfig::new(
+                    crabby_calendar::DateTime::from_epoch_seconds_utc(start),
+                    crabby_calendar::DateTime::from_epoch_seconds_utc(end),
+                    zone,
+                );
+                let set_u32 = |key: &str, slot: &mut u32| {
+                    if let Some(n) = opt_u64(args, key) {
+                        *slot = n.min(u64::from(u32::MAX)) as u32;
+                    }
+                };
+                set_u32("duration_minutes", &mut config.duration_minutes);
+                set_u32("min_slot_minutes", &mut config.min_slot_minutes);
+                set_u32("buffer_before_minutes", &mut config.buffer_before_minutes);
+                set_u32("buffer_after_minutes", &mut config.buffer_after_minutes);
+                set_u32("granularity_minutes", &mut config.granularity_minutes);
+                if let Some(n) = opt_u64(args, "max_slots") {
+                    config.max_slots = n as usize;
+                }
+                if let Some(v) = args.get("tentative_blocks").and_then(Json::as_bool) {
+                    config.tentative_blocks = v;
+                }
+                if let Some(v) = args.get("all_day_blocks").and_then(Json::as_bool) {
+                    config.all_day_blocks = v;
+                }
+                config.rank = match opt_str(args, "rank").unwrap_or("earliest") {
+                    "earliest" => crabby_calendar::SlotRank::Earliest,
+                    "best_fit" => crabby_calendar::SlotRank::BestFit,
+                    "least_fragmentation" => crabby_calendar::SlotRank::LeastFragmentation,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "unknown rank {other:?} \
+                                 (earliest|best_fit|least_fragmentation)"
+                            ),
+                        })
+                    }
+                };
+                if args.get("window_start_minute").is_some()
+                    || args.get("window_end_minute").is_some()
+                    || args.get("weekdays_only").is_some()
+                {
+                    let start_minute =
+                        opt_u64(args, "window_start_minute").unwrap_or(9 * 60) as u32;
+                    let end_minute = opt_u64(args, "window_end_minute").unwrap_or(17 * 60) as u32;
+                    let mut window =
+                        crabby_calendar::DailyWindow::weekdays(start_minute, end_minute);
+                    if !opt_bool(args, "weekdays_only", true) {
+                        window.weekdays = [true; 7];
+                    }
+                    config.windows = vec![window];
+                }
+                let plan = self.api.plan_availability(&config, now).map_err(classify)?;
+                let span_json = |span: &crabby_calendar::TimeSpan| {
+                    Json::obj(vec![
+                        (
+                            "start_unix",
+                            Json::Num(span.start.epoch_seconds_as_utc() as f64),
+                        ),
+                        (
+                            "end_unix",
+                            Json::Num(span.end.epoch_seconds_as_utc() as f64),
+                        ),
+                        ("minutes", Json::Num(span.minutes() as f64)),
+                    ])
+                };
+                let r = &plan.report;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(plan.summary())),
+                    (
+                        "slots",
+                        Json::Arr(
+                            plan.slots
+                                .iter()
+                                .map(|slot| {
+                                    Json::obj(vec![
+                                        (
+                                            "start_unix",
+                                            Json::Num(
+                                                slot.start.epoch_seconds_as_utc() as f64,
+                                            ),
+                                        ),
+                                        (
+                                            "end_unix",
+                                            Json::Num(
+                                                slot.end.epoch_seconds_as_utc() as f64,
+                                            ),
+                                        ),
+                                        ("local_start", Json::s(slot.local_start.to_string())),
+                                        ("local_end", Json::s(slot.local_end.to_string())),
+                                        ("free_block", span_json(&slot.free_block)),
+                                        (
+                                            "tentative_overlap_minutes",
+                                            Json::Num(
+                                                slot.tentative_overlap_minutes as f64,
+                                            ),
+                                        ),
+                                        ("score", Json::Num(slot.score as f64)),
+                                        ("reasons", strs_json(&slot.reasons)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "busy_blocks",
+                        Json::Arr(plan.busy_blocks.iter().map(span_json).collect()),
+                    ),
+                    (
+                        "working_windows",
+                        Json::Arr(plan.working_windows.iter().map(span_json).collect()),
+                    ),
+                    (
+                        "report",
+                        Json::obj(vec![
+                            (
+                                "events_considered",
+                                Json::Num(r.events_considered as f64),
+                            ),
+                            ("dropped_events", Json::Num(r.dropped_events as f64)),
+                            ("invalid_events", Json::Num(r.invalid_events as f64)),
+                            (
+                                "ignored_declined",
+                                Json::Num(r.ignored_declined as f64),
+                            ),
+                            (
+                                "ignored_cancelled",
+                                Json::Num(r.ignored_cancelled as f64),
+                            ),
+                            (
+                                "ignored_transparent",
+                                Json::Num(r.ignored_transparent as f64),
+                            ),
+                            (
+                                "ignored_all_day",
+                                Json::Num(r.ignored_all_day as f64),
+                            ),
+                            (
+                                "tentative_events",
+                                Json::Num(r.tentative_events as f64),
+                            ),
+                            (
+                                "merged_busy_blocks",
+                                Json::Num(r.merged_busy_blocks as f64),
+                            ),
+                            ("working_windows", Json::Num(r.working_windows as f64)),
+                            ("free_blocks", Json::Num(r.free_blocks as f64)),
+                            (
+                                "candidates_evaluated",
+                                Json::Num(r.candidates_evaluated as f64),
+                            ),
+                            (
+                                "candidates_truncated",
+                                Json::Bool(r.candidates_truncated),
+                            ),
+                            (
+                                "unresolved_windows",
+                                Json::Num(r.unresolved_windows as f64),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only availability plan over stored times read as UTC; times and counts only, no titles, nothing booked",
+                        ),
                     ),
                 ]))
             }
@@ -8208,6 +8703,23 @@ impl SemanticApp for BackupApp {
                         ("pinned_ids", "array", false),
                     ],
                 ),
+                // Leap-12 restore-point verification plan +
+                // prune guard: read-only, sensitive (restore
+                // point ids/decisions); sample paths and
+                // finding details withheld at the bus.
+                verb(
+                    "restore_point_verify_plan",
+                    false,
+                    &[("job_id", "string", true), ("policy_text", "string", false)],
+                ),
+                verb(
+                    "restore_point_prune_guard",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("candidate_ids", "array", false),
+                    ],
+                ),
                 verb(
                     "file_history",
                     false,
@@ -8865,6 +9377,204 @@ impl SemanticApp for BackupApp {
                         "note",
                         Json::s(
                             "dry run only, nothing deleted; a blocked verdict must not be applied",
+                        ),
+                    ),
+                ]))
+            }
+            "restore_point_verify_plan" => {
+                let plan = self
+                    .api
+                    .restore_point_verify_plan(
+                        arg_str(args, "job_id")?,
+                        opt_str(args, "policy_text"),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(plan.summary())),
+                    ("blocked", Json::Bool(plan.is_blocked())),
+                    ("in_window", Json::Bool(plan.in_window)),
+                    (
+                        "last_verified_id",
+                        plan.last_verified_id
+                            .as_ref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("quarantined_ids", strs_json(&plan.quarantined_ids)),
+                    (
+                        "total_bytes_to_hash",
+                        Json::Num(plan.total_bytes_to_hash as f64),
+                    ),
+                    (
+                        "decisions",
+                        Json::Arr(
+                            plan.decisions
+                                .iter()
+                                .map(|d| {
+                                    let mut fields = vec![
+                                        ("point_id", Json::s(&d.point_id)),
+                                        ("kind", Json::s(d.kind.label())),
+                                        (
+                                            "created_unix",
+                                            Json::Num(d.created_unix as f64),
+                                        ),
+                                        ("action", Json::s(d.action.label())),
+                                        ("prune_protected", Json::Bool(d.prune_protected)),
+                                        (
+                                            "findings_total",
+                                            Json::Num(d.findings_total as f64),
+                                        ),
+                                        (
+                                            "findings",
+                                            Json::Arr(
+                                                d.findings
+                                                    .iter()
+                                                    .map(|f| {
+                                                        Json::obj(vec![
+                                                            (
+                                                                "kind",
+                                                                Json::s(f.kind.label()),
+                                                            ),
+                                                            (
+                                                                "severe",
+                                                                Json::Bool(f.kind.is_severe()),
+                                                            ),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        ),
+                                    ];
+                                    match &d.action {
+                                        crabby_backup::VerifyAction::VerifyNow {
+                                            tier,
+                                            files_to_hash,
+                                            bytes_to_hash,
+                                            paths,
+                                            windows_needed,
+                                        } => {
+                                            fields.push(("tier", Json::s(tier.label())));
+                                            fields.push((
+                                                "files_to_hash",
+                                                Json::Num(*files_to_hash as f64),
+                                            ));
+                                            fields.push((
+                                                "bytes_to_hash",
+                                                Json::Num(*bytes_to_hash as f64),
+                                            ));
+                                            // Sample paths withheld:
+                                            // backup path lists stay
+                                            // off the bus.
+                                            fields.push((
+                                                "sample_paths_listed",
+                                                Json::Num(paths.len() as f64),
+                                            ));
+                                            fields.push((
+                                                "windows_needed",
+                                                Json::Num(*windows_needed as f64),
+                                            ));
+                                        }
+                                        crabby_backup::VerifyAction::DeferOutsideWindow {
+                                            tier,
+                                            next_window_start_unix,
+                                        } => {
+                                            fields.push(("tier", Json::s(tier.label())));
+                                            fields.push((
+                                                "next_window_start_unix",
+                                                Json::Num(*next_window_start_unix as f64),
+                                            ));
+                                        }
+                                        crabby_backup::VerifyAction::SkipRecentlyVerified {
+                                            next_due_unix,
+                                        } => {
+                                            fields.push((
+                                                "next_due_unix",
+                                                Json::Num(*next_due_unix as f64),
+                                            ));
+                                        }
+                                        crabby_backup::VerifyAction::Quarantine {
+                                            reasons,
+                                        } => {
+                                            fields.push((
+                                                "quarantine_reason_count",
+                                                Json::Num(reasons.len() as f64),
+                                            ));
+                                        }
+                                        crabby_backup::VerifyAction::BlockedByChain {
+                                            ancestor_id,
+                                        } => {
+                                            fields.push((
+                                                "ancestor_id",
+                                                Json::s(ancestor_id),
+                                            ));
+                                        }
+                                    }
+                                    Json::obj(fields)
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "gates",
+                        Json::Arr(
+                            plan.gates
+                                .iter()
+                                .map(|g| {
+                                    Json::obj(vec![
+                                        (
+                                            "severity",
+                                            Json::s(match g.severity {
+                                                crabby_backup::GateSeverity::Block => "block",
+                                                crabby_backup::GateSeverity::Warn => "warn",
+                                            }),
+                                        ),
+                                        ("code", Json::s(g.code)),
+                                        ("message", Json::s(&g.message)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only verification plan; nothing re-hashed or deleted, sample paths and finding details withheld",
+                        ),
+                    ),
+                ]))
+            }
+            "restore_point_prune_guard" => {
+                let candidate_ids = match args.get("candidate_ids") {
+                    Some(_) => str_arr(args, "candidate_ids")?,
+                    None => Vec::new(),
+                };
+                let report = self
+                    .api
+                    .restore_point_prune_guard(arg_str(args, "job_id")?, &candidate_ids, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("allowed", strs_json(&report.allowed)),
+                    (
+                        "refused",
+                        Json::Arr(
+                            report
+                                .refused
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("point_id", Json::s(&r.point_id)),
+                                        ("reason", Json::s(&r.reason)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("unknown", strs_json(&report.unknown)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only prune guard; deletes nothing - allowed candidates still need the retention plan and its gates",
                         ),
                     ),
                 ]))
@@ -9534,6 +10244,59 @@ fn version_map_arg(
     }
 }
 
+/// Parse caller-supplied channel offers
+/// (`[{channel, version, rollout_percent?, security_critical?}]`)
+/// for the Leap-12 store planners. Offers are facts from a
+/// verified manifest the host already holds; malformed rows
+/// refuse instead of defaulting.
+fn channel_offers_arg(args: &Json) -> Result<Vec<crabby_store::ChannelOffer>, BusError> {
+    let bad = |reason: String| BusError::InvalidInput { reason };
+    match args.get("offers") {
+        None => Ok(Vec::new()),
+        Some(Json::Arr(rows)) => rows
+            .iter()
+            .map(|row| {
+                let channel = row
+                    .get("channel")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| bad("each offer needs a string channel".into()))?;
+                let version = row
+                    .get("version")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| bad("each offer needs a string version".into()))?;
+                let version = crabby_store::Version::parse(version)
+                    .ok_or_else(|| bad(format!("invalid offer version {version:?}")))?;
+                let rollout_percent = match row.get("rollout_percent").and_then(Json::as_u64) {
+                    Some(n) => u8::try_from(n.min(100)).unwrap_or(100),
+                    None => 100,
+                };
+                Ok(crabby_store::ChannelOffer {
+                    channel: crabby_store::Channel::parse(channel),
+                    version,
+                    rollout_percent,
+                    security_critical: row
+                        .get("security_critical")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect(),
+        Some(_) => Err(bad("offers must be an array of offer objects".into())),
+    }
+}
+
+fn channel_offer_json(offer: &crabby_store::ChannelOffer) -> Json {
+    Json::obj(vec![
+        ("channel", Json::s(offer.channel.name())),
+        ("version", Json::s(offer.version.to_string())),
+        (
+            "rollout_percent",
+            Json::Num(f64::from(offer.rollout_percent)),
+        ),
+        ("security_critical", Json::Bool(offer.security_critical)),
+    ])
+}
+
 pub struct StoreApp {
     api: crabby_store::agent::AgentApi,
 }
@@ -9602,6 +10365,33 @@ impl SemanticApp for StoreApp {
                     ],
                 ),
                 verb("host_conditions", false, &[]),
+                // Leap-12 channel resolution + entitlement
+                // update planners: read-only plans over
+                // caller-supplied offers/entitlement facts;
+                // nothing fetched, charged, or installed.
+                verb(
+                    "channel_resolution_plan",
+                    false,
+                    &[("app_id", "string", true), ("offers", "array", false)],
+                ),
+                verb(
+                    "entitlement_update_plan",
+                    false,
+                    &[
+                        ("app_id", "string", true),
+                        ("offers", "array", false),
+                        ("installed_version", "string", false),
+                        ("channel", "string", false),
+                        ("entitlement_state", "string", false),
+                        ("entitled_max_version", "string", false),
+                        ("entitlement_ends_unix", "integer", false),
+                        ("last_validated_unix", "integer", false),
+                        ("install_id", "string", false),
+                        ("offline_grace_days", "integer", false),
+                        ("trial_includes_nightly", "boolean", false),
+                        ("expiry_warning_days", "integer", false),
+                    ],
+                ),
                 verb(
                     "resolve_plan",
                     false,
@@ -10063,6 +10853,120 @@ impl SemanticApp for StoreApp {
                     (
                         "unknown",
                         Json::Arr(probe.unknown.iter().map(|u| Json::s(*u)).collect()),
+                    ),
+                ]))
+            }
+            "channel_resolution_plan" => {
+                let offers = channel_offers_arg(args)?;
+                let resolution = self
+                    .api
+                    .channel_resolution_plan(arg_str(args, "app_id")?, &offers, now)
+                    .map_err(classify)?;
+                let mut fields = vec![(
+                    "note",
+                    Json::s(
+                        "read-only channel resolution plan over caller-supplied offers; downgrades and same-version offers are never updates, nothing downloaded or installed",
+                    ),
+                )];
+                match &resolution {
+                    crabby_store::ChannelResolution::Resolved(offer) => {
+                        fields.push(("outcome", Json::s("resolved")));
+                        fields.push(("offer", channel_offer_json(offer)));
+                    }
+                    crabby_store::ChannelResolution::NoNewerOffer { newest_seen } => {
+                        fields.push(("outcome", Json::s("no_newer_offer")));
+                        fields.push((
+                            "newest_seen",
+                            newest_seen
+                                .as_ref()
+                                .map(|v| Json::s(v.to_string()))
+                                .unwrap_or(Json::Null),
+                        ));
+                    }
+                    crabby_store::ChannelResolution::ChannelMismatch { offered_channels } => {
+                        fields.push(("outcome", Json::s("channel_mismatch")));
+                        fields.push(("offered_channels", strs_json(offered_channels)));
+                    }
+                    crabby_store::ChannelResolution::NoOffers => {
+                        fields.push(("outcome", Json::s("no_offers")));
+                    }
+                }
+                ok_read(Json::obj(fields))
+            }
+            "entitlement_update_plan" => {
+                // Entitlement facts are caller/host-supplied;
+                // with none supplied the honest default is no
+                // entitlement (denied), never an invented owned
+                // state. Empty install_id inherits the facade's
+                // host-configured device id.
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let state = match opt_str(args, "entitlement_state") {
+                    Some(raw) => crabby_store::EntitlementState::parse(raw).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: format!(
+                                "unknown entitlement_state {raw:?} \
+                                 (none|trial|owned|expired|refunded)"
+                            ),
+                        }
+                    })?,
+                    None => crabby_store::EntitlementState::None,
+                };
+                let mut entitlement = crabby_store::Entitlement::new(&app_id, state);
+                if let Some(raw) = opt_str(args, "entitled_max_version") {
+                    entitlement.entitled_max_version =
+                        Some(crabby_store::Version::parse(raw).ok_or_else(|| {
+                            BusError::InvalidInput {
+                                reason: format!("invalid entitled_max_version {raw:?}"),
+                            }
+                        })?);
+                }
+                entitlement.ends_unix = opt_i64(args, "entitlement_ends_unix");
+                entitlement.last_validated_unix = opt_i64(args, "last_validated_unix");
+                let mut policy = crabby_store::EntitlementPolicy::default();
+                if let Some(n) = opt_u64(args, "offline_grace_days") {
+                    policy.offline_grace_days = n.min(u64::from(u32::MAX)) as u32;
+                }
+                if let Some(v) = args.get("trial_includes_nightly").and_then(Json::as_bool) {
+                    policy.trial_includes_nightly = v;
+                }
+                if let Some(n) = opt_u64(args, "expiry_warning_days") {
+                    policy.expiry_warning_days = n.min(u64::from(u32::MAX)) as u32;
+                }
+                let installed = match opt_str(args, "installed_version") {
+                    Some(raw) => Some(crabby_store::Version::parse(raw).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: format!("invalid installed_version {raw:?}"),
+                        }
+                    })?),
+                    None => None,
+                };
+                let input = crabby_store::UpdateAccessInput {
+                    app_id,
+                    install_id: opt_str(args, "install_id").unwrap_or("").to_string(),
+                    installed,
+                    device_channel: crabby_store::Channel::parse(
+                        opt_str(args, "channel").unwrap_or("stable"),
+                    ),
+                    offers: channel_offers_arg(args)?,
+                    entitlement,
+                    policy,
+                    now_unix: now,
+                };
+                let plan = self
+                    .api
+                    .entitlement_update_plan(&input, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&plan.app_id)),
+                    ("decision", Json::s(plan.decision.label())),
+                    ("is_offer", Json::Bool(plan.decision.is_offer())),
+                    ("summary", Json::s(plan.summary())),
+                    ("reasons", strs_json(&plan.reasons)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only entitlement/channel/rollout plan over caller-supplied facts (no entitlement supplied = denied, never invented); nothing downloaded, charged, or installed",
+                        ),
                     ),
                 ]))
             }

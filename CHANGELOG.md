@@ -7,6 +7,52 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Leap-12 planners + agent catalog wiring (2026-12-18)
+- **Explorer duplicate-detection planner**: metadata-only
+  size/name pre-grouping, hash-tier escalation schedule,
+  keeper policy, reclaimable vs potential accounting, and
+  delete-safety gates; no content read, nothing removed,
+  groups pending host hash confirmation.
+- **Browser import/export + site-permission planners**:
+  bookmark/history import dry runs and library export dry
+  run (counts and byte size only, contents never returned;
+  history variants behind the history grant), plus a
+  per-site permission resolution plan that peeks at
+  one-time decisions without consuming or granting.
+- **Mail conversation threading + calendar availability
+  planners**: reply trees from References/In-Reply-To with
+  missing-parent placeholders, cycle protection, subject
+  fallback, and unread/flag rollups (headers only); ranked
+  free/busy availability slots with working windows,
+  buffers, and all-day/tentative treatment (times only,
+  nothing booked).
+- **Backup restore-point verification + store entitlement
+  planners**: manifest completeness/hostile-entry findings,
+  checksum tier per point, chain integrity, corruption
+  quarantine, and a prune guard refusing the last verified
+  point, its ancestors, the newest point, and quarantined
+  evidence (plan only, deletes nothing); channel resolution
+  with downgrade protection plus entitlement
+  (owned/trial/expired/refunded), offline grace, version
+  ceiling, and staged-rollout decision (plan only, nothing
+  fetched, charged, or installed).
+- **Start/search federation planners**: tiered ranking over
+  apps/files/settings/commands/recent with privacy gates
+  (clipboard and private items excluded by count only,
+  history titles never exposed, private mode suppresses
+  history signals) and history-forget plans (steps/counts
+  only, deletes nothing).
+- **Agent catalog**: all 15 Leap-12 planner verbs wired
+  read-only into the bus (612 to **631**, including 4 wm
+  depth verbs auto-counted since the 612 pin whose bus
+  dispatch is still owed); sensitive
+  classification for history-derived browser counts,
+  site-permission origin, mail conversation graph, backup
+  restore-point decisions, and search/shell federation
+  inventories, so `readonly` excludes them. Mail thread
+  subjects/participants/ids, backup sample paths and
+  finding details are withheld at the bus.
+
 ### Task Manager Leap-3 (2026-12-18)
 - **History tab**: persisted app usage history — per-name
   credited CPU seconds/share, peak CPU/RSS/instances, I/O

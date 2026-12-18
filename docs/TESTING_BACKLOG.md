@@ -1167,3 +1167,83 @@ app, the testing still owed before the app can be called done.
       confirmation-token flow for discard/restore, deferral
       schedule/cancel, settings apply/rollback, widget todo
       edits on Win/Mac
+## Chief Leap-12 bundles + integration catalog wiring (2026-12-18, catalog 612 -> 631 incl. 4 wm depth auto-counted)
+- [ ] Explorer Leap-12 duplicate-detection planner:
+      duplicate-review dialog Light/Dark/Glass screenshots
+      (pending/confirmed groups, keeper choice, escalation
+      steps, safety gates, potential vs reclaimable bytes);
+      host-executor wiring proof (scheduled partial/full
+      hashes run by the host, confirmed groups handed to
+      the trash-only cleanup plan, no delete list released
+      from the metadata-only plan); real-input plan on a
+      large real folder incl. hard links, protected/system
+      copies, and hostile names on real Windows and macOS
+- [ ] Browser Leap-12 import/export + site-permission
+      planners: import/export dialog Light/Dark/Glass
+      screenshots (format detection, add/update/reject
+      counts, gated bookmarklets, credentials stripped,
+      export byte size); permission-plan surface (outcome/
+      source, one-time peek not consumed); host-executor
+      wiring proof (apply import/export and grant/deny stay
+      user/GUI actions, history variants refused without
+      the history grant); real Netscape HTML/JSON files from
+      real Chrome/Firefox/Safari exports on Win/Mac
+- [ ] Mail Leap-12 conversation threading: threaded view
+      Light/Dark/Glass screenshots (reply trees,
+      missing-parent placeholders, cycle-broken and
+      subject-fallback rows, unread/flag rollups); GUI
+      wiring proof on a real multi-folder mailbox (bus
+      returns counts/rollups only, subjects/participants/
+      ids stay in the GUI); real-input threading over
+      imported mbox with deep/cyclic References chains
+- [ ] Calendar Leap-12 availability planner: availability/
+      slot-picker Light/Dark/Glass screenshots (working
+      windows, busy blocks, ranked slots, tentative
+      overlap, rank modes); host wiring proof with a real
+      timezone table and multi-calendar store (stored times
+      read as UTC convention verified against GUI zones,
+      DST window materialisation); real-input slot pick
+      through create_event on Win/Mac
+- [ ] Backup Leap-12 restore-point verification + prune
+      guard: verification panel Light/Dark/Glass
+      screenshots (tier decisions, quarantine, chain-
+      blocked points, gates, prune-protected badges);
+      host-executor wiring proof (scheduled sample/full
+      re-hash runs in-window, quarantine disposition is a
+      human action, prune executor refuses guard-refused
+      candidates incl. last verified/ancestors/newest);
+      real-input verify plan + prune guard on real
+      snapshots with a strict policy text (deletes nothing)
+- [ ] Store Leap-12 channel/entitlement planners: update
+      surface Light/Dark/Glass screenshots (channel
+      resolution, downgrade refusal, entitlement states,
+      offline grace, rollout deferral); host wiring proof
+      with real verified-manifest offers and host-supplied
+      entitlement facts (no entitlement supplied = denied,
+      never invented; nothing fetched/charged/installed by
+      the planners); real staged-rollout bucketing parity
+      with update_offers on Win/Mac
+- [ ] Search/Shell Leap-12 federation planners: Start/
+      search federation Light/Dark/Glass screenshots
+      (tiered rows, merged sources, suppressed-private
+      counts, private-mode state, forget-plan steps);
+      host wiring proof (recents/files only from
+      host-granted sources, clipboard never a federation
+      source, history recording decision honoured by the
+      host, forget executor confirmation-gated and
+      local-only); real-input federation + forget on a
+      live shell/search profile on Win/Mac
+- [ ] WM depth verbs auto-counted since the 612 pin
+      (wm.accessibility_tree/diagnostics/force_close/
+      kill_window, Remy WM depth): bus dispatch + schemas
+      still owed (currently descriptor-only, mutates=true
+      by default incl. the two reads); wire or list
+      unavailable, with Light/Dark/Glass + real-input proof
+- [ ] Integration catalog wiring (631): agent-host GUI/MCP
+      discovery of the 15 Leap-12 planner verbs with real
+      grants (readonly excludes sensitive history-import/
+      library-export/site-permission/threading/restore-
+      point/federation reads; all 15 read-only, no
+      confirmation or undo surface); real Windows/Mac/
+      hardware proof for every planner surface above
+      (VM/headless evidence only so far)

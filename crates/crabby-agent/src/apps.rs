@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use crabby_core::{
     Access, Agent, AgentConflict, AgentEntry, AgentError, AgentPolicy, AgentRequest, AgentResponse,
-    KeepRule,
+    KeepRule, KeeperPolicy,
 };
 
 use crate::bus::{
@@ -185,6 +185,25 @@ impl FilesApp {
                         ),
                     })?,
                 },
+            },
+            // Leap-12: metadata-only duplicate-detection plan
+            // (pre-grouping, hash-tier escalation, keeper and
+            // delete-safety gates); no content read, nothing
+            // removed, groups pending host hash confirmation.
+            "duplicates_detect_plan" => AgentRequest::DuplicatesDetectPlan {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+                keeper: match opt_str(args, "keeper").unwrap_or("newest") {
+                    label => {
+                        KeeperPolicy::from_label(label).ok_or_else(|| BusError::InvalidInput {
+                            reason: format!(
+                                "unknown keeper policy {label:?} \
+                                 (newest|oldest|shortest-path|preferred-root)"
+                            ),
+                        })?
+                    }
+                },
+                limit: opt_u64(args, "limit").map(|n| n as usize),
             },
             "storage_analyze" => AgentRequest::StorageAnalyze {
                 path: path("path")?,
@@ -521,6 +540,208 @@ fn response_json(r: &AgentResponse) -> Json {
                 ),
             ),
         ]),
+        AgentResponse::DuplicatesDetectPlanned {
+            root,
+            plan,
+            files_scanned,
+            excluded_copies,
+            truncated,
+        } => Json::obj(vec![
+            ("root", Json::s(root.to_string_lossy())),
+            ("keeper_policy", Json::s(plan.keeper_policy.label())),
+            ("name_grouping", Json::s(plan.name_grouping.label())),
+            (
+                "groups",
+                Json::Arr(
+                    plan.groups
+                        .iter()
+                        .map(|g| {
+                            Json::obj(vec![
+                                ("size", Json::Num(g.size as f64)),
+                                ("stage", Json::s(g.stage.label())),
+                                ("display_name", Json::s(&g.display_name)),
+                                ("name_match", Json::Bool(g.name_match)),
+                                (
+                                    "keeper",
+                                    g.keeper
+                                        .as_ref()
+                                        .map(|p| Json::s(p.to_string_lossy()))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "members",
+                                    Json::Arr(
+                                        g.members
+                                            .iter()
+                                            .map(|m| {
+                                                Json::obj(vec![
+                                                    (
+                                                        "path",
+                                                        Json::s(m.path.to_string_lossy()),
+                                                    ),
+                                                    (
+                                                        "display_name",
+                                                        Json::s(&m.display_name),
+                                                    ),
+                                                    (
+                                                        "disposition",
+                                                        Json::s(m.disposition.label()),
+                                                    ),
+                                                    ("protected", Json::Bool(m.protected)),
+                                                    (
+                                                        "system_path",
+                                                        Json::Bool(m.system_path),
+                                                    ),
+                                                    (
+                                                        "hardlink_alias",
+                                                        Json::Bool(m.hardlink_alias),
+                                                    ),
+                                                ])
+                                            })
+                                            .collect(),
+                                    ),
+                                ),
+                                ("total_members", Json::Num(g.total_members as f64)),
+                                ("omitted_members", Json::Num(g.omitted_members as f64)),
+                                (
+                                    "escalation",
+                                    Json::Arr(
+                                        g.escalation
+                                            .iter()
+                                            .map(|step| {
+                                                Json::obj(vec![
+                                                    (
+                                                        "path",
+                                                        Json::s(step.path.to_string_lossy()),
+                                                    ),
+                                                    ("tier", Json::s(step.tier.label())),
+                                                    (
+                                                        "bytes_to_read",
+                                                        Json::Num(step.bytes_to_read as f64),
+                                                    ),
+                                                    (
+                                                        "conditional",
+                                                        Json::Bool(step.conditional),
+                                                    ),
+                                                ])
+                                            })
+                                            .collect(),
+                                    ),
+                                ),
+                                (
+                                    "gates",
+                                    Json::Arr(
+                                        g.gates.iter().map(|gate| Json::s(gate.label())).collect(),
+                                    ),
+                                ),
+                                (
+                                    "reclaimable_bytes",
+                                    Json::Num(g.reclaimable_bytes as f64),
+                                ),
+                                (
+                                    "potential_reclaimable_bytes",
+                                    Json::Num(g.potential_reclaimable_bytes as f64),
+                                ),
+                                (
+                                    "delete_candidates",
+                                    Json::Num(g.delete_candidates as f64),
+                                ),
+                                (
+                                    "provisional_delete_candidates",
+                                    Json::Num(g.provisional_delete_candidates as f64),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "summary",
+                Json::obj(vec![
+                    (
+                        "input_candidates",
+                        Json::Num(plan.summary.input_candidates as f64),
+                    ),
+                    (
+                        "accepted_candidates",
+                        Json::Num(plan.summary.accepted_candidates as f64),
+                    ),
+                    (
+                        "excluded_candidates",
+                        Json::Num(plan.summary.excluded_candidates as f64),
+                    ),
+                    (
+                        "excluded_by_reason",
+                        Json::Arr(
+                            plan.summary
+                                .excluded_by_reason
+                                .iter()
+                                .map(|(reason, count)| {
+                                    Json::obj(vec![
+                                        ("reason", Json::s(reason)),
+                                        ("count", Json::Num(*count as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("groups", Json::Num(plan.summary.groups as f64)),
+                    (
+                        "confirmed_groups",
+                        Json::Num(plan.summary.confirmed_groups as f64),
+                    ),
+                    (
+                        "pending_groups",
+                        Json::Num(plan.summary.pending_groups as f64),
+                    ),
+                    (
+                        "omitted_groups",
+                        Json::Num(plan.summary.omitted_groups as f64),
+                    ),
+                    (
+                        "delete_candidates",
+                        Json::Num(plan.summary.delete_candidates as f64),
+                    ),
+                    (
+                        "provisional_delete_candidates",
+                        Json::Num(plan.summary.provisional_delete_candidates as f64),
+                    ),
+                    (
+                        "reclaimable_bytes",
+                        Json::Num(plan.summary.reclaimable_bytes as f64),
+                    ),
+                    (
+                        "potential_reclaimable_bytes",
+                        Json::Num(plan.summary.potential_reclaimable_bytes as f64),
+                    ),
+                    (
+                        "planned_hash_bytes",
+                        Json::Num(plan.summary.planned_hash_bytes as f64),
+                    ),
+                    (
+                        "conditional_hash_bytes",
+                        Json::Num(plan.summary.conditional_hash_bytes as f64),
+                    ),
+                    (
+                        "input_truncated",
+                        Json::Bool(plan.summary.input_truncated),
+                    ),
+                    (
+                        "output_truncated",
+                        Json::Bool(plan.summary.output_truncated),
+                    ),
+                ]),
+            ),
+            ("files_scanned", Json::Num(*files_scanned as f64)),
+            ("excluded_copies", Json::Num(*excluded_copies as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            (
+                "note",
+                Json::s(
+                    "read-only metadata-only plan; no content read and nothing removed - groups are pending host hash confirmation, reclaim is potential, no delete list is releasable from this plan",
+                ),
+            ),
+        ]),
         AgentResponse::StorageAnalyzed {
             root,
             files,
@@ -729,6 +950,19 @@ impl SemanticApp for FilesApp {
                     ("path", "string", true),
                     ("include_hidden", "boolean", false),
                     ("rule", "string", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "duplicates_detect_plan",
+                "Plan duplicate detection under a folder from metadata only (size/name pre-grouping, hash-tier escalation schedule, keeper policy, reclaimable vs potential accounting, delete-safety gates); read-only, no content read, nothing removed, sensitive/denied/hidden excluded and counted (keeper: newest|oldest|shortest-path|preferred-root)",
+                false,
+                false,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
+                    ("keeper", "string", false),
+                    ("limit", "integer", false),
                 ]),
             ),
             desc(
@@ -3993,11 +4227,37 @@ mod catalog_pin_tests {
             "login.diagnostics",
             "lock.accessibility_tree",
             "lock.diagnostics",
+            // Leap-12 chief bundles (612 + 15 Leap-12 + 4 wm
+            // depth verbs auto-counted since the 612 pin
+            // (wm.accessibility_tree/diagnostics/force_close/
+            // kill_window, Remy WM depth, dispatch still owed)
+            // = 631): explorer
+            // duplicate-detection plan, browser import/export
+            // + site-permission planners, mail threading,
+            // calendar availability, backup restore-point
+            // verify/prune guard, store channel/entitlement,
+            // search + shell Start federation/forget planners.
+            // All read-only planners, nothing mutated.
+            "files.duplicates_detect_plan",
+            "browser.plan_bookmark_import",
+            "browser.plan_history_import",
+            "browser.plan_library_export",
+            "browser.plan_site_permission",
+            "mail.plan_conversation_threads",
+            "calendar.plan_availability",
+            "backup.restore_point_verify_plan",
+            "backup.restore_point_prune_guard",
+            "store.channel_resolution_plan",
+            "store.entitlement_update_plan",
+            "search.federation_plan",
+            "search.plan_history_forget",
+            "shell.start_search_federation",
+            "shell.plan_start_history_forget",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 612; // 574 + 27 Leap-11 + 7 widgets #446 + 4 login/lock #457 facade verbs
+    const CATALOG_PIN: usize = 631; // 612 + 15 Leap-12 + 4 wm depth facade verbs auto-counted since the 612 pin
 }

@@ -272,7 +272,11 @@ fn every_facade_action_registered_exactly_once() {
     // +19 Leap-11 facade verbs (browser memory saver x11,
     // mail deferrals x4, calendar conflict planner x3,
     // backup retention_dry_run): measured 252.
-    assert_eq!(actual.len(), 252);
+    // +10 Leap-12 facade verbs (browser import/export +
+    // site-permission planners x4, mail threading x1,
+    // calendar availability x1, backup restore-point x2,
+    // store channel/entitlement x2): measured 262.
+    assert_eq!(actual.len(), 262);
 }
 
 #[test]

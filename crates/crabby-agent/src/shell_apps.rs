@@ -89,6 +89,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // class as settings.search / search.query, never
                 // a readonly freebie.
                 | "search_overlay"
+                // Leap-12 Start federation returns the same
+                // apps/settings/commands inventory class as
+                // search_overlay. (plan_start_history_forget
+                // is steps/counts only, plain read.)
+                | "start_search_federation"
                 // Grant state + recent-access usage history:
                 // sensitive even without paths/content.
                 | "privacy_overview"
@@ -113,7 +118,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             // personal metadata, never a readonly freebie. The
             // verb is `query`; a stale `search` entry here left
             // it readable under the readonly grant.
-            | ("search", "query" | "facets" | "query_grouped")
+            | ("search", "query" | "facets" | "query_grouped" | "federation_plan")
             | (
                 "eventviewer",
                 "load" | "query" | "export" | "describe" | "apply_view" | "list_views"
@@ -670,6 +675,21 @@ impl SemanticApp for ShellApp {
                         true,
                         schema(&[("text", "string", true), ("policy", "string", false)]),
                     ),
+                    // Leap-12 Start/search federation planners:
+                    // read-only (federation sensitive like
+                    // search_overlay; forget plan steps only).
+                    "start_search_federation" => (
+                        false,
+                        schema(&[
+                            ("query", "string", true),
+                            ("limit", "integer", false),
+                            ("private_mode", "boolean", false),
+                        ]),
+                    ),
+                    "plan_start_history_forget" => (
+                        false,
+                        schema(&[("scope", "string", false), ("value", "string", false)]),
+                    ),
                     _ => (true, schema(&[])),
                 };
                 facade_desc(
@@ -941,6 +961,90 @@ impl SemanticApp for ShellApp {
                                     ])
                                 })
                                 .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "start_search_federation" => {
+                let v = self
+                    .api
+                    .start_search_federation(
+                        arg_str(args, "query")?,
+                        opt_u64(args, "limit").unwrap_or(20) as usize,
+                        opt_bool(args, "private_mode", false),
+                        now,
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("query", Json::s(&v.query)),
+                    ("query_truncated", Json::Bool(v.query_truncated)),
+                    ("query_stripped", Json::Num(v.query_stripped as f64)),
+                    (
+                        "results",
+                        Json::Arr(
+                            v.results
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("source", Json::s(&r.source)),
+                                        ("id", Json::s(&r.id)),
+                                        ("title", Json::s(&r.title)),
+                                        ("subtitle", Json::s(&r.subtitle)),
+                                        ("score", Json::Num(f64::from(r.score))),
+                                        ("tier", Json::s(&r.tier)),
+                                        ("pinned", Json::Bool(r.pinned)),
+                                        ("merged_sources", strings(&r.merged_sources)),
+                                        (
+                                            "accessibility_label",
+                                            Json::s(&r.accessibility_label),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "duplicates_removed",
+                        Json::Num(v.duplicates_removed as f64),
+                    ),
+                    (
+                        "suppressed_private",
+                        Json::Num(v.suppressed_private as f64),
+                    ),
+                    (
+                        "suppressed_by_policy",
+                        Json::Num(v.suppressed_by_policy as f64),
+                    ),
+                    ("record_query", Json::Bool(v.record_query)),
+                    ("record_selection", Json::Bool(v.record_selection)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only federation plan over builtin corpus + installed apps; no recents, files, values, or exec strings, nothing launched or recorded by this call",
+                        ),
+                    ),
+                ]))
+            }
+            "plan_start_history_forget" => {
+                let v = self
+                    .api
+                    .plan_start_history_forget(
+                        opt_str(args, "scope").unwrap_or("all"),
+                        opt_str(args, "value").unwrap_or(""),
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("steps", strings(&v.steps)),
+                    (
+                        "requires_confirmation",
+                        Json::Bool(v.requires_confirmation),
+                    ),
+                    ("local_only", Json::Bool(v.local_only)),
+                    ("reason", Json::s(&v.reason)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only forget plan; steps only, deletes nothing, no history contents exposed",
                         ),
                     ),
                 ]))
@@ -2447,6 +2551,21 @@ impl SemanticApp for SearchApp {
                         schema(&[("text", "string", true), ("limit", "integer", false)]),
                     ),
                     "execute" => (true, schema(&[("id", "string", true)])),
+                    // Leap-12 federation planners: read-only
+                    // (federation sensitive like query; forget
+                    // plan steps/counts only).
+                    "federation_plan" => (
+                        false,
+                        schema(&[
+                            ("text", "string", true),
+                            ("limit", "integer", false),
+                            ("private_mode", "boolean", false),
+                        ]),
+                    ),
+                    "plan_history_forget" => (
+                        false,
+                        schema(&[("scope", "string", false), ("value", "string", false)]),
+                    ),
                     _ => (true, schema(&[])),
                 };
                 facade_desc(
@@ -2700,6 +2819,92 @@ impl SemanticApp for SearchApp {
                         ]),
                     ),
                     ("suggestions", Json::Arr(suggestions)),
+                ]))
+            }
+            "federation_plan" => {
+                let v = self
+                    .api
+                    .federation_plan(
+                        arg_str(args, "text")?,
+                        opt_u64(args, "limit").unwrap_or(20) as usize,
+                        opt_bool(args, "private_mode", false),
+                        now,
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("query", Json::s(&v.query)),
+                    ("query_truncated", Json::Bool(v.query_truncated)),
+                    ("query_stripped", Json::Num(v.query_stripped as f64)),
+                    (
+                        "results",
+                        Json::Arr(
+                            v.results
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("source", Json::s(&r.source)),
+                                        ("id", Json::s(&r.id)),
+                                        ("title", Json::s(&r.title)),
+                                        ("subtitle", Json::s(&r.subtitle)),
+                                        ("score", Json::Num(f64::from(r.score))),
+                                        ("tier", Json::s(&r.tier)),
+                                        ("pinned", Json::Bool(r.pinned)),
+                                        ("merged_sources", strings(&r.merged_sources)),
+                                        (
+                                            "accessibility_label",
+                                            Json::s(&r.accessibility_label),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "duplicates_removed",
+                        Json::Num(v.duplicates_removed as f64),
+                    ),
+                    (
+                        "suppressed_private",
+                        Json::Num(v.suppressed_private as f64),
+                    ),
+                    (
+                        "suppressed_by_policy",
+                        Json::Num(v.suppressed_by_policy as f64),
+                    ),
+                    ("record_query", Json::Bool(v.record_query)),
+                    ("record_selection", Json::Bool(v.record_selection)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only federation plan; clipboard/private items excluded by count only, history titles never exposed, nothing executed or recorded by this call",
+                        ),
+                    ),
+                ]))
+            }
+            "plan_history_forget" => {
+                let v = self
+                    .api
+                    .plan_history_forget(
+                        opt_str(args, "scope").unwrap_or("all"),
+                        opt_str(args, "value").unwrap_or(""),
+                        now,
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("steps", strings(&v.steps)),
+                    (
+                        "requires_confirmation",
+                        Json::Bool(v.requires_confirmation),
+                    ),
+                    ("local_only", Json::Bool(v.local_only)),
+                    ("history_entries", Json::Num(v.history_entries as f64)),
+                    ("reason", Json::s(&v.reason)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only forget plan; steps and entry count only, deletes nothing, no history contents exposed",
+                        ),
+                    ),
                 ]))
             }
             "execute" => {
