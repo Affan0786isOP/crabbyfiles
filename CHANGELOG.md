@@ -7,6 +7,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### App-manifest generated-metadata drift gate (2026-12-18)
+- **`app_manifest.py check-generated`**: regenerates all 19
+  apps' website/listing JSON in memory and byte-diffs the
+  committed `apps/<slug>/generated/` pairs (also part of
+  `check`, so the packaging integration gate runs it);
+  missing/stale/extra/symlinked generated entries and
+  manifest-less app directories fail. Claims audit pins each
+  manifest's crate to its suite-catalog binary/package row
+  (four documented naming-drift exceptions) and to a real
+  binary entry point. All 19 generated pairs were already
+  committed and regenerate byte-identically; no manifest
+  drift found. Store/website consumption still owed — no
+  consumer exists yet, nothing submitted or signed.
+
 ### Installer Install step wired to helper bridge (2026-12-18)
 - **Rendered Install step consumes WizardRun**: Summary seals
   the plan, Install step renders the pure per-phase view
