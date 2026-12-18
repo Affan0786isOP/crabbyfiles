@@ -65,7 +65,7 @@ use crabby_compat::vmimage::{
     Snapshot, SnapshotKind,
 };
 use crabby_compat::vmstore::{load_vm_registry_file, save_vm_registry_file};
-use crabby_compat::{read_bounded_text, read_head_bytes, MAX_TEXT_INPUT_BYTES};
+use crabby_compat::{open_regular_file, read_bounded_text, read_head_bytes, MAX_TEXT_INPUT_BYTES};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -75,7 +75,9 @@ use std::time::Duration;
 /// not just the post-read length. Returns `None` when the file
 /// exceeds the cap.
 fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let file = std::fs::File::open(path)?;
+    // Non-blocking regular-file open: a fifo password/store/
+    // transcript path must refuse, not hang the CLI.
+    let file = open_regular_file(path)?;
     let mut bytes = Vec::new();
     file.take(cap + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {

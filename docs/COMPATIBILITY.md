@@ -81,6 +81,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   reads — install/uninstall refuse an oversized mimeapps.list
   instead of overwriting it), and `plan` classifies from a
   4096-byte head read instead of loading the whole program.
+  Direct file inputs (ticket/password files, transcripts,
+  program sniffing, ISO/image inspection) open non-blocking
+  and require a regular file, so a fifo path refuses instead
+  of hanging the CLI.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
   KVM or honest TCG downgrade with warning, QXL + SPICE display

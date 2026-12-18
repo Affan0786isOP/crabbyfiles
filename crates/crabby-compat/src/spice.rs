@@ -335,15 +335,16 @@ fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(target_os = "linux")]
-        const O_NOFOLLOW: i32 = 0o400000;
+        const FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
         #[cfg(not(target_os = "linux"))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        opts.custom_flags(O_NOFOLLOW);
+        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+        opts.custom_flags(FLAGS);
     }
     let file = opts.open(path)?;
-    // The opened object itself must be a regular file (a FIFO
-    // swapped in after the stat would otherwise block the read;
-    // O_NOFOLLOW already refuses a swapped-in symlink).
+    // The opened object itself must be a regular file.
+    // O_NONBLOCK keeps a FIFO swapped in after the stat from
+    // blocking the open itself; O_NOFOLLOW refuses a
+    // swapped-in symlink.
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -486,6 +487,18 @@ mod tests {
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&good, &link).unwrap();
             assert!(read_ticket_file(&link)
+                .unwrap_err()
+                .contains("regular file"));
+            // A fifo swapped in after the stat must refuse at
+            // open, not block: exercise open_no_follow directly.
+            let fifo = dir.join("pipe");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(open_no_follow(&fifo).is_err());
+            assert!(read_ticket_file(&fifo)
                 .unwrap_err()
                 .contains("regular file"));
         }

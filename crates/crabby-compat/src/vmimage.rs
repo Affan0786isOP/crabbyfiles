@@ -144,7 +144,7 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
         };
     };
     // Read enough to cover the header + backing-file name.
-    let head = std::fs::File::open(path)
+    let head = crate::textfmt::open_regular_file(path)
         .and_then(|mut f| {
             use std::io::Read;
             let mut buf = vec![0u8; 64 * 1024];
