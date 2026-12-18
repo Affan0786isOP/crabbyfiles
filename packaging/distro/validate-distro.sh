@@ -1109,6 +1109,14 @@ rec_case 'crabby.recovery=1 crabby.recovery=0' 3 inconsistent
 rec_case 'crabby.recovery=true' 3 inconsistent
 rec_case 'crabby.recovery=1 crabby.smoke=1' 3 inconsistent
 rec_case 'root=UUID=a root=UUID=b' 3 inconsistent
+# Fallback parity with the Rust parser: persistence keys count bare
+# or with any value, quotes group/strip, empty root= still conflicts.
+rec_case 'boot=live crabby.recovery=1 persistence=1' 3 inconsistent
+rec_case 'boot=live crabby.recovery=1 persistence-encryption' 3 inconsistent
+rec_case 'boot=live crabby.recovery="1"' 0 recovery
+rec_case 'boot=live label="x crabby.recovery=1 y"' 0 normal
+rec_case 'root= root=UUID=a crabby.recovery=1' 3 inconsistent
+rec_case 'boot="live" crabby.recovery=1' 0 recovery
 printf 'boot=live crabby.recovery=1\n' > "$REC_TMP/cmdline"
 CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/cmdline" sh "$REC_STATUS" --status \
   | grep -q 'recovery plan (plan only, nothing executed)' \
