@@ -214,25 +214,11 @@ pub fn detect_virtiofsd(path_dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-/// `swtpm` on the given PATH dirs (no libexec fallback: distros
-/// install it on PATH).
+/// `swtpm` on the given PATH dirs. Delegates to
+/// [`crate::swtpm::detect_swtpm`] (absolute, executable) so VM
+/// planning and the supervisor agree on what counts as present.
 pub fn detect_swtpm(path_dirs: &[PathBuf]) -> Option<PathBuf> {
-    for dir in path_dirs {
-        let cand = dir.join("swtpm");
-        #[cfg(unix)]
-        let executable = {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&cand)
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-        };
-        #[cfg(not(unix))]
-        let executable = cand.is_file();
-        if executable {
-            return Some(cand);
-        }
-    }
-    None
+    crate::swtpm::detect_swtpm(path_dirs)
 }
 
 /// Socket a folder's virtiofsd listens on and QEMU connects to.
