@@ -101,6 +101,27 @@ def test_checker(rows, tmp):
     proc = aur_on_fixture()
     check(proc.returncode == 1 and "desync" in proc.stdout,
           "AUR check fails on desynced .SRCINFO (drift guard)")
+    proc = run([sys.executable,
+                "packaging/linux/check-shell-integration.py"])
+    check(proc.returncode == 0,
+          f"shell-integration pin passes ({proc.stdout.strip()})")
+    shell_fixture = tmp / "shell-fixture"
+    shutil.copytree(ROOT / "packaging/linux",
+                    shell_fixture / "packaging/linux")
+    (shell_fixture / "crates/platform/src").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/platform/src/shell.rs",
+                shell_fixture / "crates/platform/src/shell.rs")
+    def shell_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "packaging/linux/check-shell-integration.py"),
+                    "--root", str(shell_fixture)])
+    check(shell_on_fixture().returncode == 0,
+          "shell-integration pin passes on unmutated fixture")
+    nemo = shell_fixture / "packaging/linux/shell/crabbyfiles.nemo_action"
+    nemo.write_text(nemo.read_text().replace("--select", "--open"))
+    proc = shell_on_fixture()
+    check(proc.returncode == 1 and "drifted" in proc.stdout,
+          "shell-integration pin fails on drifted Nemo action")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
@@ -301,7 +322,10 @@ def test_workflow_wiring():
                 # both sides must trigger the workflow or drift
                 # hides until an unrelated packaging change.
                 "docs/DISTRO.md", "docs/DISTRO_INSTALLER.md",
-                "crates/crabby-installer/**"]
+                "crates/crabby-installer/**",
+                # check-shell-integration.py pins packaged
+                # shell-integration copies to these templates.
+                "crates/platform/src/shell.rs"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and
