@@ -18,16 +18,20 @@
 //! plan + confirm into a stub executor (model updates, exact
 //! unprivileged command shown, hardware untouched, never sudo);
 //! the tray registry is the SNI model with demo items until the
-//! crabby-shell D-Bus watcher/host transport lands.
+//! crabby-shell D-Bus watcher/host transport lands. Live mode
+//! re-probes hardware every 30s and reconciles drift
+//! (AdoptActual: reality wins, schedules apply locally,
+//! volume/mute honestly unprobed).
 
 use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_quicksettings::model::{Change, MutationPlan};
 use crabby_quicksettings::persist::{load_state, save_state};
+use crabby_quicksettings::reconcile::{reconcile, ReconcilePolicy};
 use crabby_quicksettings::{
     add_months, civil_from_unix, demo_registry, discover_offset_min, encode_png_argb, month_grid,
     now_unix, probe_linux, Battery, PowerProfile, QuickState, Readout, Slider, Toggle,
@@ -65,6 +69,8 @@ struct App {
     slider_rects: Vec<(Slider, Rect)>,
     dragging: Option<Slider>,
     drag_value: Option<u8>,
+    /// Last hardware reconcile tick (live mode only).
+    last_reconcile: Option<Instant>,
 }
 
 impl App {
@@ -133,11 +139,59 @@ impl App {
             slider_rects: Vec::new(),
             dragging: None,
             drag_value: None,
+            last_reconcile: None,
         }
     }
 
     fn now(&self) -> i64 {
         self.frozen_now.unwrap_or_else(now_unix)
+    }
+
+    /// Periodic drift reconcile against a fresh probe
+    /// (AdoptActual). Returns true when the model changed,
+    /// so the caller persists + redraws. Demo mode never
+    /// reconciles: its state is frozen and labelled.
+    fn reconcile_tick(&mut self, force: bool) -> bool {
+        if self.demo {
+            return false;
+        }
+        if !force {
+            if let Some(last) = self.last_reconcile {
+                if last.elapsed() < Duration::from_secs(30) {
+                    return false;
+                }
+            }
+        }
+        self.last_reconcile = Some(Instant::now());
+        let probe = probe_linux();
+        self.readouts = probe.readouts.clone();
+        let civil = civil_from_unix(self.now(), self.offset_min);
+        let minute_of_day = civil.hour * 60 + civil.minute;
+        let outcome = reconcile(
+            &mut self.state,
+            &probe,
+            Some(minute_of_day),
+            ReconcilePolicy::AdoptActual,
+        );
+        if outcome.model_updated {
+            let labels: Vec<String> = outcome
+                .report
+                .entries
+                .iter()
+                .filter(|e| e.actionable())
+                .map(|e| e.label())
+                .collect();
+            self.status = format!(
+                "Reconciled with hardware: {}",
+                if labels.is_empty() {
+                    outcome.report.summary()
+                } else {
+                    labels.join("; ")
+                }
+            );
+            self.log(format!("Reconcile: {}", outcome.report.summary()));
+        }
+        outcome.model_updated
     }
 
     fn log(&mut self, entry: String) {
@@ -322,6 +376,7 @@ impl App {
                     let probe = probe_linux();
                     self.readouts = probe.readouts.clone();
                     self.status = "Readouts refreshed from /proc and /sys.".into();
+                    self.reconcile_tick(true);
                 }
             }
             "overflow" => self.overflow_open = !self.overflow_open,
@@ -2117,6 +2172,9 @@ fn main() {
             }
         }
     }
+    // Restored state may be stale against current hardware:
+    // reconcile once before first paint (live mode only).
+    app.reconcile_tick(true);
     if let Some(view) = args.view.as_deref() {
         if !apply_render_state(&mut app, view) {
             eprintln!("crabby-quicksettings: unknown view {view:?} (quick|tray|calendar|confirm|overflow)");
@@ -2234,6 +2292,11 @@ fn main() {
         }
         // Calendar clock ticks once a second in live mode.
         if app.tab == 2 && !app.demo {
+            dirty = true;
+        }
+        // Hardware drift reconcile every 30s in live mode.
+        if app.reconcile_tick(false) {
+            persist(&app);
             dirty = true;
         }
         if dirty {

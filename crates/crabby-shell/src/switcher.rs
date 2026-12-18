@@ -48,6 +48,14 @@ pub const TILE_W: f32 = 176.0;
 pub const TILE_H: f32 = 124.0;
 pub const TILE_GAP: f32 = 10.0;
 pub const STRIP_PAD: f32 = 14.0;
+/// Header band (title + scope/grouping chips) above the tiles.
+pub const STRIP_HEADER_H: f32 = 46.0;
+/// Footer band (status line + hints) below the tiles.
+pub const STRIP_FOOTER_H: f32 = 50.0;
+/// Most tile rows the strip ever shows at once; longer lists
+/// window around the selection (see `visible_window`) instead
+/// of growing off-screen.
+pub const MAX_STRIP_ROWS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwitcherScope {
@@ -169,6 +177,78 @@ impl SwitcherPrefs {
     }
 }
 
+/// Where switcher prefs persist beside the other shell state.
+pub fn prefs_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("switcher-prefs.txt")
+}
+
+impl SwitcherPrefs {
+    pub fn load_from(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .map(|t| SwitcherPrefs::from_text(&t))
+            .unwrap_or_default()
+    }
+    /// Atomic-ish save (temp + rename) so a crash mid-write
+    /// keeps the previous prefs.
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("txt.tmp");
+        std::fs::write(&tmp, self.to_text())?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
+/// Whether a tile may show a live window preview. Live
+/// thumbnails need a compositor window-capture channel; the
+/// shell does not have one today (the portal screenshot path
+/// is full-screen and consent-gated, not per-window live), so
+/// the gate stays closed and tiles render honest descriptors
+/// (app, title, state) instead of fake previews. The gate is
+/// a value, not a comment, so the renderer and tests share
+/// the decision and it flips in exactly one place when a
+/// compositor channel lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbnailAvailability {
+    Live,
+    DescriptorOnly { reason: &'static str },
+}
+
+impl ThumbnailAvailability {
+    pub fn is_live(self) -> bool {
+        matches!(self, ThumbnailAvailability::Live)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ThumbnailAvailability::Live => "Live preview",
+            ThumbnailAvailability::DescriptorOnly { reason } => reason,
+        }
+    }
+}
+
+/// Decide thumbnail availability. `compositor_channel` is
+/// true only when a real per-window capture channel is
+/// connected; `show_thumbnails` is the user's multitasking
+/// preference. Either one off means descriptor tiles, with
+/// the reason labelled in the strip footer.
+pub fn thumbnail_availability(
+    compositor_channel: bool,
+    show_thumbnails: bool,
+) -> ThumbnailAvailability {
+    if !show_thumbnails {
+        ThumbnailAvailability::DescriptorOnly {
+            reason: "Thumbnails off in Settings; showing window details",
+        }
+    } else if !compositor_channel {
+        ThumbnailAvailability::DescriptorOnly {
+            reason: "Live previews need a compositor capture channel; showing window details",
+        }
+    } else {
+        ThumbnailAvailability::Live
+    }
+}
+
 /// One tile in the strip. In ByApp grouping a tile stands for
 /// several windows of one app; `window_id` is the app's most
 /// recent window (what commit focuses) and `group_ids` lists
@@ -266,6 +346,10 @@ pub struct SwitcherSession {
     scope: SwitcherScope,
     scope_app: Option<String>,
     filter: String,
+    /// Window selected before filtering began, restored
+    /// when the filter clears (Esc / backspace to empty) so
+    /// clearing a filter never jumps the selection.
+    pre_filter_selected: Option<u64>,
     tiles: Vec<SwitcherTile>,
     selected: usize,
     opened_at_ms: u64,
@@ -300,6 +384,7 @@ impl SwitcherSession {
             scope: prefs.scope,
             scope_app,
             filter: String::new(),
+            pre_filter_selected: None,
             tiles: Vec::new(),
             selected: 0,
             opened_at_ms: now_ms,
@@ -422,6 +507,40 @@ impl SwitcherSession {
     pub fn strip_shown(&self) -> bool {
         self.strip_shown
     }
+    pub fn prefs(&self) -> SwitcherPrefs {
+        self.prefs
+    }
+    pub fn grouping(&self) -> SwitcherGrouping {
+        self.prefs.grouping
+    }
+    /// Switch grouping mid-session (strip chip), keeping the
+    /// selection on the same window when possible. Returns
+    /// the prefs to persist.
+    pub fn set_grouping(&mut self, grouping: SwitcherGrouping) -> SwitcherPrefs {
+        let keep = self.selected_tile().map(|t| t.window_id);
+        self.prefs.grouping = grouping;
+        self.rebuild_tiles();
+        if let Some(id) = keep {
+            if let Some(pos) = self.tiles.iter().position(|t| t.group_ids.contains(&id)) {
+                self.selected = pos;
+            }
+        }
+        self.prefs
+    }
+    /// Record a minimize the shell executed, so the tile
+    /// state stays truthful without rebuilding the session.
+    pub fn mark_minimized(&mut self, id: u64) {
+        if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+            w.minimized = true;
+        }
+        self.rebuild_tiles();
+    }
+    /// Tile index window `[start, end)` that fits `max_tiles`
+    /// and always contains the selection, page-aligned so
+    /// cycling does not scroll one tile at a time.
+    pub fn visible_window(&self, max_tiles: usize) -> (usize, usize) {
+        visible_window(self.selected, self.tiles.len(), max_tiles)
+    }
 
     /// Renderer reports viewport width; geometry + arrow
     /// navigation share the resulting column count.
@@ -445,6 +564,17 @@ impl SwitcherSession {
         self.scope = scope;
         self.rebuild_tiles();
         if let Some(id) = keep {
+            if let Some(pos) = self.tiles.iter().position(|t| t.group_ids.contains(&id)) {
+                self.selected = pos;
+            }
+        }
+    }
+
+    /// Restore the pre-filter selection after the filter
+    /// clears; falls back to the clamped index when that
+    /// window is gone.
+    fn restore_pre_filter_selection(&mut self) {
+        if let Some(id) = self.pre_filter_selected.take() {
             if let Some(pos) = self.tiles.iter().position(|t| t.group_ids.contains(&id)) {
                 self.selected = pos;
             }
@@ -549,6 +679,9 @@ impl SwitcherSession {
                     };
                 }
                 if !c.is_control() && self.filter.chars().count() < MAX_FILTER_CHARS {
+                    if self.filter.is_empty() {
+                        self.pre_filter_selected = self.selected_tile().map(|t| t.window_id);
+                    }
                     self.filter.push(c);
                     self.strip_shown = true;
                     self.rebuild_tiles();
@@ -559,7 +692,11 @@ impl SwitcherSession {
             SwitcherKey::Backspace => {
                 self.filter.pop();
                 self.rebuild_tiles();
-                self.selected = 0;
+                if self.filter.is_empty() {
+                    self.restore_pre_filter_selection();
+                } else {
+                    self.selected = 0;
+                }
                 SwitcherIntent::Stay
             }
             SwitcherKey::Delete => self.close_selected(),
@@ -576,6 +713,7 @@ impl SwitcherSession {
                 if !self.filter.is_empty() {
                     self.filter.clear();
                     self.rebuild_tiles();
+                    self.restore_pre_filter_selection();
                     SwitcherIntent::Stay
                 } else {
                     SwitcherIntent::Cancel
@@ -616,11 +754,11 @@ impl SwitcherSession {
         let keep = self.selected;
         self.rebuild_tiles();
         self.selected = keep.min(self.tiles.len().saturating_sub(1));
-        if self.tiles.is_empty() {
-            SwitcherIntent::Cancel
-        } else {
-            SwitcherIntent::CloseWindow(id)
-        }
+        // Always report the close, even for the last tile:
+        // the shell executes it, then closes the strip when
+        // no tiles remain. Returning Cancel here would lose
+        // the close entirely.
+        SwitcherIntent::CloseWindow(id)
     }
 
     /// Click a tile: first click selects, click on the
@@ -669,17 +807,45 @@ pub fn columns_for_width(viewport_w: f32, tiles: usize) -> usize {
     fit.clamp(1, 8).min(tiles)
 }
 
-/// Centered strip rect (x, y, w, h) for `tiles` at `cols`.
+/// Page-aligned tile window containing `selected`.
+pub fn visible_window(selected: usize, tiles: usize, max_tiles: usize) -> (usize, usize) {
+    if tiles == 0 || max_tiles == 0 {
+        return (0, 0);
+    }
+    let max_tiles = max_tiles.min(tiles);
+    let page = selected.min(tiles - 1) / max_tiles;
+    let start = (page * max_tiles).min(tiles - max_tiles);
+    (start, start + max_tiles)
+}
+
+/// Rows that fit a viewport height under the header/footer,
+/// capped at [`MAX_STRIP_ROWS`], at least one.
+pub fn rows_for_height(viewport_h: f32) -> usize {
+    let usable = viewport_h - STRIP_HEADER_H - STRIP_FOOTER_H - STRIP_PAD * 2.0 - 32.0;
+    let fit = ((usable + TILE_GAP) / (TILE_H + TILE_GAP)).floor();
+    if fit.is_finite() && fit >= 1.0 {
+        (fit as usize).min(MAX_STRIP_ROWS)
+    } else {
+        1
+    }
+}
+
+/// Centered strip rect (x, y, w, h) for `visible_tiles` at
+/// `cols`, header and footer bands included.
 pub fn strip_rect(
     viewport_w: f32,
     viewport_h: f32,
-    tiles: usize,
+    visible_tiles: usize,
     cols: usize,
 ) -> (f32, f32, f32, f32) {
-    let cols = cols.max(1).min(tiles.max(1));
-    let rows = tiles.div_ceil(cols).max(1);
+    let cols = cols.max(1).min(visible_tiles.max(1));
+    let rows = visible_tiles.div_ceil(cols).max(1);
     let w = STRIP_PAD * 2.0 + cols as f32 * TILE_W + (cols - 1) as f32 * TILE_GAP;
-    let h = STRIP_PAD * 2.0 + rows as f32 * TILE_H + (rows - 1) as f32 * TILE_GAP;
+    let h = STRIP_HEADER_H
+        + STRIP_FOOTER_H
+        + STRIP_PAD
+        + rows as f32 * TILE_H
+        + (rows - 1) as f32 * TILE_GAP;
     (
         ((viewport_w - w) / 2.0).max(0.0),
         ((viewport_h - h) / 2.0).max(0.0),
@@ -688,16 +854,67 @@ pub fn strip_rect(
     )
 }
 
-/// Tile rect relative to the strip origin.
+/// Tile rect relative to the strip origin, for the tile at
+/// position `index` inside the visible window.
 pub fn tile_rect(index: usize, cols: usize) -> (f32, f32, f32, f32) {
     let cols = cols.max(1);
     let (col, row) = (index % cols, index / cols);
     (
         STRIP_PAD + col as f32 * (TILE_W + TILE_GAP),
-        STRIP_PAD + row as f32 * (TILE_H + TILE_GAP),
+        STRIP_HEADER_H + col_row_offset(row),
         TILE_W,
         TILE_H,
     )
+}
+
+fn col_row_offset(row: usize) -> f32 {
+    row as f32 * (TILE_H + TILE_GAP)
+}
+
+/// Full strip layout shared by the renderer and hit-testing:
+/// one source for rect, columns, and the visible window, so
+/// a click can never land on a different tile than drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StripLayout {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub cols: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl StripLayout {
+    pub fn for_session(session: &SwitcherSession, viewport_w: f32, viewport_h: f32) -> StripLayout {
+        let cols = columns_for_width(viewport_w, session.tiles().len());
+        let max_tiles = cols * rows_for_height(viewport_h);
+        let (start, end) = session.visible_window(max_tiles);
+        let (x, y, w, h) = strip_rect(viewport_w, viewport_h, end - start, cols);
+        StripLayout {
+            x,
+            y,
+            w,
+            h,
+            cols,
+            start,
+            end,
+        }
+    }
+    /// Absolute rect of visible position `pos` (0-based in
+    /// the window; tile index is `start + pos`).
+    pub fn tile_abs(&self, pos: usize) -> (f32, f32, f32, f32) {
+        let (tx, ty, tw, th) = tile_rect(pos, self.cols);
+        (self.x + tx, self.y + ty, tw, th)
+    }
+    /// Tile index at an absolute point, if any.
+    pub fn tile_index_at(&self, px: f32, py: f32) -> Option<usize> {
+        tile_at(px - self.x, py - self.y, self.end - self.start, self.cols)
+            .map(|pos| self.start + pos)
+    }
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
 }
 
 /// Hit-test a point relative to the strip origin.
@@ -822,6 +1039,7 @@ mod tests {
     #[test]
     fn type_to_filter_and_two_stage_escape() {
         let mut s = session(SwitcherPrefs::default());
+        let before = s.selected_tile().unwrap().window_id;
         for c in "files".chars() {
             s.handle_key(SwitcherKey::Char(c), 1_100);
         }
@@ -831,6 +1049,8 @@ mod tests {
             SwitcherIntent::Stay
         );
         assert_eq!(s.tiles().len(), 5);
+        // Clearing the filter restores the pre-filter selection.
+        assert_eq!(s.selected_tile().unwrap().window_id, before);
         assert_eq!(
             s.handle_key(SwitcherKey::Escape, 1_100),
             SwitcherIntent::Cancel
@@ -899,7 +1119,7 @@ mod tests {
         assert!(x > 0.0 && y > 0.0 && w < 1920.0 && h < 1080.0);
         let (tx, ty, _, _) = tile_rect(4, 4);
         assert_eq!(tile_at(tx + 5.0, ty + 5.0, 5, 4), Some(4));
-        assert_eq!(tile_at(0.0, 0.0, 5, 4), None);
+        assert_eq!(tile_at(0.0, 0.0, 5, 4), None); // header band
         assert_eq!(columns_for_width(320.0, 5), 1);
         assert_eq!(columns_for_width(4000.0, 20), 8);
     }
@@ -928,5 +1148,81 @@ mod tests {
         assert_eq!(s.tiles().len(), 1);
         assert!(s.status_line().contains("All windows: 1 window"));
         assert!(s.tiles()[0].a11y_label(0, 1).contains("workspace 1"));
+    }
+    #[test]
+    fn strip_layout_windows_and_hit_tests() {
+        // 30 windows, narrow viewport: layout windows around
+        // the selection and hit-testing agrees with drawing.
+        let windows: Vec<WindowEntry> = (1..=30)
+            .map(|i| win(i, &format!("Window {i}"), "app", Some(0)))
+            .collect();
+        let mru: Vec<u64> = (1..=30).collect();
+        let mut s =
+            SwitcherSession::begin(windows, mru, 0, Some(1), SwitcherPrefs::default(), false, 0)
+                .unwrap();
+        s.set_viewport_width(800.0);
+        for _ in 0..20 {
+            s.handle_key(SwitcherKey::Tab, 0);
+        }
+        let layout = StripLayout::for_session(&s, 800.0, 600.0);
+        assert!(layout.start <= s.selected() && s.selected() < layout.end);
+        assert!(layout.end - layout.start <= layout.cols * MAX_STRIP_ROWS);
+        assert!(layout.x >= 0.0 && layout.y >= 0.0);
+        assert!(layout.x + layout.w <= 800.0 + 0.1);
+        assert!(layout.y + layout.h <= 600.0 + 0.1);
+        let pos = s.selected() - layout.start;
+        let (tx, ty, tw, th) = layout.tile_abs(pos);
+        assert_eq!(
+            layout.tile_index_at(tx + tw / 2.0, ty + th / 2.0),
+            Some(s.selected())
+        );
+        // Header band is not a tile.
+        assert_eq!(layout.tile_index_at(layout.x + 20.0, layout.y + 10.0), None);
+        assert_eq!(visible_window(0, 5, 10), (0, 5));
+        assert_eq!(visible_window(9, 10, 4), (6, 10));
+        assert_eq!(rows_for_height(800.0), 3);
+        assert_eq!(rows_for_height(300.0), 1);
+    }
+
+    #[test]
+    fn closing_last_tile_still_reports_close() {
+        let windows = vec![win(1, "Only", "app", Some(0))];
+        let mut s = SwitcherSession::begin(
+            windows,
+            vec![1],
+            0,
+            Some(1),
+            SwitcherPrefs::default(),
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            s.handle_key(SwitcherKey::Delete, 0),
+            SwitcherIntent::CloseWindow(1)
+        );
+        assert!(s.tiles().is_empty());
+    }
+
+    #[test]
+    fn thumbnail_gate_is_honest() {
+        assert!(thumbnail_availability(true, true).is_live());
+        let no_channel = thumbnail_availability(false, true);
+        assert!(!no_channel.is_live());
+        assert!(no_channel.label().contains("compositor"));
+        let off = thumbnail_availability(true, false);
+        assert!(!off.is_live());
+        assert!(off.label().contains("off in Settings"));
+    }
+
+    #[test]
+    fn grouping_switch_keeps_selection_and_prefs() {
+        let mut s = session(SwitcherPrefs::default());
+        // Selected is window 2 (terminal); grouping must keep it.
+        let prefs = s.set_grouping(SwitcherGrouping::ByApp);
+        assert_eq!(prefs.grouping, SwitcherGrouping::ByApp);
+        assert_eq!(s.selected_tile().unwrap().window_id, 2);
+        s.mark_minimized(2);
+        assert!(s.selected_tile().unwrap().minimized);
     }
 }

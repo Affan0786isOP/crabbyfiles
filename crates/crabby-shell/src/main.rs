@@ -56,6 +56,9 @@
 //!   CRABBY_SEARCH_QUERY=<text>  (seed Search overlay query;
 //!                     view=search opens apps/settings/actions/
 //!                     recents search, taskbar Search toggles it)
+//!   CRABBY_SWITCHER_GROUPING=flat|by-app  CRABBY_SWITCHER_SCOPE=
+//!                     all|workspace|app  CRABBY_SWITCHER_FILTER=<text>
+//!                     (Alt-Tab strip QA seeds; view=alttab)
 //!   CRABBY_QUICK_EDIT=1  CRABBY_QUICK_TILES=all|default
 //!                     (Quick Settings edit mode / tile seed for QA;
 //!                     the persisted layout file is not rewritten
@@ -72,7 +75,9 @@
 //!     set <id> <value> [--confirm] |
 //!     reset [id|category:Name] [--confirm] | --json
 //!   crabby-shell settings export [path] | import <path> [--confirm] |
-//!     history [n] | reset-all [--confirm] | applets [query]
+//!     history [n] | reset-all [--confirm] | applets [query] |
+//!     profile list|capture <name>|apply <name> [--confirm]|
+//!     delete <name> [--confirm]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -103,8 +108,14 @@ use crabby_shell::settings::{
     self, Action, AgentApi, AgentPermissions, Category, Confirmation, Effect, RowKind, Settings,
     Snapshot,
 };
+use crabby_shell::settings_apply_engine::{self as apply_engine, BatchOptions, FailurePolicy};
 use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
+use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
+use crabby_shell::switcher::{
+    self, StripLayout, SwitcherGrouping, SwitcherIntent, SwitcherKey, SwitcherPrefs, SwitcherScope,
+    SwitcherSession,
+};
 use crabby_shell::workspaces::WorkspaceManager;
 use crabby_shell::*;
 use crabby_suite_ui::chrome;
@@ -277,7 +288,20 @@ struct Shell {
     want_clipboard_read: bool,
     pending_screenshot: Option<CaptureMode>,
     workspaces: WorkspaceManager,
-    alt_tab: Option<crabby_shell::workspaces::AltTabSession>,
+    /// Alt-Tab strip session (switcher controller); intents
+    /// execute through `workspaces`, never directly.
+    alt_tab: Option<SwitcherSession>,
+    switcher_prefs: SwitcherPrefs,
+    /// True when the strip was opened by an Alt/Super chord:
+    /// only then does modifier release commit (a strip opened
+    /// from Search commits on Enter/click, so releasing keys
+    /// after arrowing cannot surprise-commit).
+    switcher_modifier_held: bool,
+    switcher_opened: Option<Instant>,
+    /// Last known viewport width for switcher geometry.
+    viewport_w: f32,
+    /// Named Settings profiles (Personalization rows + CLI).
+    profiles: ProfileStore,
     service_events: Option<std::sync::mpsc::Receiver<ServiceEvent>>,
     service_cmds: Option<std::sync::mpsc::Sender<ServiceCommand>>,
     toast: Option<(u64, Instant)>,
@@ -443,6 +467,25 @@ impl Shell {
             pending_screenshot: None,
             workspaces: WorkspaceManager::default(),
             alt_tab: None,
+            switcher_prefs: {
+                let mut prefs = SwitcherPrefs::load_from(&switcher::prefs_path(&data_dir()));
+                // QA seeds only; not persisted until a chip click.
+                if let Ok(v) = std::env::var("CRABBY_SWITCHER_GROUPING") {
+                    if let Some(g) = SwitcherGrouping::from_id(v.trim()) {
+                        prefs.grouping = g;
+                    }
+                }
+                if let Ok(v) = std::env::var("CRABBY_SWITCHER_SCOPE") {
+                    if let Some(sc) = SwitcherScope::from_id(v.trim()) {
+                        prefs.scope = sc;
+                    }
+                }
+                prefs
+            },
+            switcher_modifier_held: false,
+            switcher_opened: None,
+            viewport_w: 1280.0,
+            profiles: ProfileStore::load_from(&settings_profiles::profiles_path(&data_dir())),
             service_events: None,
             service_cmds: None,
             toast: None,
@@ -880,6 +923,200 @@ impl Shell {
             }
         }
     }
+
+    /// Open the Alt-Tab strip over the workspace snapshot.
+    /// `modifier_held` arms release-to-commit; `scope`
+    /// overrides the persisted scope for this session only
+    /// (Alt+` same-app cycle).
+    fn begin_switcher(&mut self, reverse: bool, modifier_held: bool, scope: Option<SwitcherScope>) {
+        let mut session = SwitcherSession::begin(
+            self.workspaces.windows(),
+            self.workspaces.mru(),
+            self.workspaces.current(),
+            self.workspaces.focused(),
+            self.switcher_prefs,
+            reverse,
+            now_ms(),
+        );
+        if let Some(session) = &mut session {
+            if let Some(scope) = scope {
+                session.set_scope(scope);
+            }
+            session.set_viewport_width(self.viewport_w);
+            if !modifier_held {
+                // Opened from Search/a click: show immediately,
+                // there is no tap to wait for.
+                session.mark_shown();
+            }
+        }
+        if session.is_none() {
+            self.status = "No windows yet. Launch an app first.".into();
+        }
+        self.alt_tab = session;
+        self.switcher_modifier_held = modifier_held && self.alt_tab.is_some();
+        self.switcher_opened = self.alt_tab.as_ref().map(|_| Instant::now());
+    }
+
+    fn close_switcher(&mut self) {
+        self.alt_tab = None;
+        self.switcher_modifier_held = false;
+        self.switcher_opened = None;
+    }
+
+    /// Execute one controller intent through the workspace
+    /// model. The controller never touches real windows;
+    /// this is the only place its intents become actions,
+    /// and the status line says what actually happened.
+    fn apply_switcher_intent(&mut self, intent: SwitcherIntent) {
+        match intent {
+            SwitcherIntent::Stay | SwitcherIntent::ExpandApp(_) => {}
+            SwitcherIntent::Cancel => {
+                self.close_switcher();
+                self.status = "Window switch cancelled".into();
+            }
+            SwitcherIntent::Commit(id) => {
+                let title = self
+                    .workspaces
+                    .get(id)
+                    .map(|w| w.title.clone())
+                    .unwrap_or_default();
+                if self.workspaces.focus(id) {
+                    self.status =
+                        format!("Workspace {} - {}", self.workspaces.current() + 1, title);
+                } else {
+                    self.status = "That window is no longer there".into();
+                }
+                self.close_switcher();
+            }
+            SwitcherIntent::CloseWindow(id) => {
+                let title = self
+                    .workspaces
+                    .get(id)
+                    .map(|w| w.title.clone())
+                    .unwrap_or_default();
+                if self.workspaces.close_window(id) {
+                    self.status = format!("Closed {title}");
+                } else {
+                    self.status = "That window is no longer there".into();
+                }
+                if self.alt_tab.as_ref().is_some_and(|s| s.tiles().is_empty()) {
+                    self.close_switcher();
+                }
+            }
+            SwitcherIntent::MinimizeWindow(id) => {
+                self.workspaces.set_minimized(id, true);
+                if let Some(session) = &mut self.alt_tab {
+                    session.mark_minimized(id);
+                }
+                let title = self
+                    .workspaces
+                    .get(id)
+                    .map(|w| w.title.clone())
+                    .unwrap_or_default();
+                self.status = format!("Minimized {title}");
+            }
+        }
+    }
+
+    /// Feed one key to the open strip. Returns true when the
+    /// strip consumed it (it is modal while open).
+    fn switcher_key(&mut self, key: SwitcherKey) -> bool {
+        let Some(session) = &mut self.alt_tab else {
+            return false;
+        };
+        session.set_viewport_width(self.viewport_w);
+        let intent = session.handle_key(key, now_ms());
+        self.apply_switcher_intent(intent);
+        true
+    }
+
+    fn persist_switcher_prefs(&mut self) {
+        if let Err(e) = self
+            .switcher_prefs
+            .save_to(&switcher::prefs_path(&data_dir()))
+        {
+            self.status = format!("Could not save switcher preferences: {e}");
+        }
+    }
+
+    /// Apply a named Settings profile through the batch
+    /// engine: merge + validate the document, write it, then
+    /// run the system-plan steps transactionally and report
+    /// applied vs stored-only honestly. Shared by the
+    /// Personalization profile rows; the CLI runs the same
+    /// library path. Confirmation already happened in the
+    /// dialog, so gated steps are confirmed.
+    fn apply_profile(&mut self, name: &str) -> String {
+        let current = match settings::load_config_file_checked() {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let (current_flat, _) = settings_profiles::flatten_scalars(&current);
+        let Some(plan) = self.profiles.apply_plan(name, &current_flat) else {
+            return format!("No settings profile named {name:?}");
+        };
+        if plan.is_empty() {
+            self.profiles.mark_active(name);
+            let _ = self
+                .profiles
+                .save_to(&settings_profiles::profiles_path(&data_dir()));
+            return format!("Profile {name} already matches current settings");
+        }
+        let merged = match settings_profiles::merged_config_for_plan(&current, &plan) {
+            Ok(m) => m,
+            Err(e) => return format!("Profile {name} refused: {e}"),
+        };
+        let changed: Vec<String> = plan.iter().map(|(k, _)| k.clone()).collect();
+        let old_settings = settings::Settings::from_config(&current);
+        let new_settings = settings::Settings::from_config(&merged);
+        if let Err(e) = settings::write_config_document(&merged) {
+            return format!("Could not save settings: {e}");
+        }
+        let report = apply_engine::run_config_change_batch(
+            &crabby_shell::settings_backends::SystemRunner::default(),
+            &self.snapshot,
+            &old_settings,
+            &new_settings,
+            &changed,
+            BatchOptions {
+                confirmed: true,
+                dry_run: false,
+                policy: FailurePolicy::BestEffort,
+            },
+        );
+        // Reload live state from what was written.
+        self.settings = Settings::load();
+        self.theme = theme_for(&self.settings.theme);
+        self.settings.publish_density();
+        self.snapshot = settings::snapshot();
+        self.profiles.mark_active(name);
+        let _ = self
+            .profiles
+            .save_to(&settings_profiles::profiles_path(&data_dir()));
+        let _ = settings_bundle::record_history(
+            "settings.profile.apply",
+            &format!("{name}: {} keys", changed.len()),
+        );
+        match report {
+            Ok(report) => {
+                let journal = apply_engine::ApplyJournal::record_and_save(
+                    &apply_engine::journal_path(&data_dir()),
+                    &report,
+                    unix_now(),
+                );
+                format!(
+                    "Profile {name}: {} setting(s) written; system changes: {}. {journal}",
+                    changed.len(),
+                    report.summary()
+                )
+            }
+            Err(e) => format!(
+                "Profile {name}: {} setting(s) written; system batch refused: {e}",
+                changed.len()
+            ),
+        }
+    }
+
     fn dispatch_search_intent(&mut self, intent: SearchIntent) {
         match intent {
             SearchIntent::LaunchApp { id } | SearchIntent::OpenRecent { id } => {
@@ -920,12 +1157,7 @@ impl Shell {
             SearchIntent::RunShellAction { action } => match action {
                 ShellAction::ToggleStart => self.view = View::Launcher,
                 ShellAction::AltTab | ShellAction::AltTabReverse => {
-                    self.alt_tab = self
-                        .workspaces
-                        .begin_alt_tab(action == ShellAction::AltTabReverse);
-                    if self.alt_tab.is_none() {
-                        self.status = "No windows yet. Launch an app first.".into();
-                    }
+                    self.begin_switcher(action == ShellAction::AltTabReverse, false, None);
                     self.view = View::Desktop;
                 }
                 ShellAction::WorkspacePrev => {
@@ -1455,6 +1687,16 @@ impl Shell {
                     Ok(()) => "Keyboard shortcuts reset to defaults".into(),
                     Err(e) => format!("Could not save shortcuts: {e}"),
                 };
+                return;
+            }
+            id if id.starts_with("shell.profile.apply.") => {
+                let profile_id = id.trim_start_matches("shell.profile.apply.");
+                let name = self
+                    .profiles
+                    .get(profile_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| profile_id.to_string());
+                self.status = self.apply_profile(&name);
                 return;
             }
             "shell.clear_launch_history" => {
@@ -2096,6 +2338,12 @@ fn panel_rect_for(shell: &Shell, w: f32, h: f32, bh: f32) -> Rect {
     }
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3886,90 +4134,294 @@ fn draw_toast(shell: &Shell, text: &Text, p: &mut Painter, w: f32) {
         );
     }
 }
-fn alt_tab_rect(w: f32, h: f32, count: usize) -> Rect {
-    let pw = (w - 80.0).clamp(320.0, 760.0);
-    let ph = 64.0 + count.min(8) as f32 * 52.0;
-    Rect::new((w - pw) / 2.0, (h - ph) / 2.0, pw, ph)
+/// Header chips on the switcher strip: scope + grouping.
+/// Geometry shared by draw + click so they cannot drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwitcherChip {
+    Scope(SwitcherScope),
+    Grouping(SwitcherGrouping),
 }
+
+fn switcher_chips(layout: &StripLayout) -> Vec<(Rect, SwitcherChip, &'static str)> {
+    let defs: [(SwitcherChip, &str, f32); 5] = [
+        (SwitcherChip::Scope(SwitcherScope::All), "All", 42.0),
+        (
+            SwitcherChip::Scope(SwitcherScope::CurrentWorkspace),
+            "Workspace",
+            88.0,
+        ),
+        (SwitcherChip::Scope(SwitcherScope::App), "App", 46.0),
+        (SwitcherChip::Grouping(SwitcherGrouping::Flat), "Flat", 46.0),
+        (
+            SwitcherChip::Grouping(SwitcherGrouping::ByApp),
+            "By app",
+            62.0,
+        ),
+    ];
+    let total: f32 = defs.iter().map(|d| d.2).sum::<f32>() + 6.0 * (defs.len() - 1) as f32;
+    // Narrow strips drop the chips rather than overlapping
+    // the title; keyboard scope/grouping still work via
+    // prefs and Alt+`.
+    if layout.w < total + 170.0 {
+        return Vec::new();
+    }
+    let mut x = layout.x + layout.w - switcher::STRIP_PAD - total;
+    let y = layout.y + 9.0;
+    defs.iter()
+        .map(|(chip, label, w)| {
+            let r = Rect::new(x, y, *w, 28.0);
+            x += w + 6.0;
+            (r, *chip, *label)
+        })
+        .collect()
+}
+
+/// Alt-Tab strip: tile grid from the switcher controller
+/// (geometry, selection, scope, filter all controller-owned;
+/// this only paints). Tiles are honest descriptors — app
+/// monogram, title, state — because live previews are gated
+/// on a compositor capture channel the shell does not have
+/// yet (`switcher::thumbnail_availability`); the footer
+/// labels that instead of faking a screenshot. Light, Dark
+/// and Glass share geometry and differ only in palette.
 fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let Some(session) = &shell.alt_tab else {
         return;
     };
-    let r = alt_tab_rect(w, h, session.order.len());
+    // Quick-switch tap: strip stays hidden until the hold
+    // threshold passes or a second Tab shows it.
+    if shell.switcher_modifier_held && !session.strip_shown() {
+        let held = shell
+            .switcher_opened
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        if held < session.prefs().quick_switch_ms {
+            return;
+        }
+    }
+    let layout = StripLayout::for_session(session, w, h);
+    let r = Rect::new(layout.x, layout.y, layout.w, layout.h);
+    let pal = palette(&shell.theme);
     p.shadow(
         r,
-        16.0,
-        Point::new(0.0, 10.0),
-        24.0,
-        Color::BLACK.with_alpha(120),
-    );
-    p.glass_panel(r, 16.0, panel_bg(shell), 8.0);
-    p.border(r, 16.0, 1.0, fg_a(shell, 56));
-    text.draw(
-        p,
-        "Switch window",
-        r.x() + 24.0,
-        r.y() + 36.0,
         18.0,
-        fg(shell),
+        Point::new(0.0, 12.0),
+        28.0,
+        Color::BLACK.with_alpha(130),
     );
+    p.rounded_rect(r, 18.0, pal.panel);
+    p.border(r, 18.0, 1.0, pal.border);
+
+    // Header: title left, scope/grouping chips right.
+    let chips = switcher_chips(&layout);
+    let title_max = chips
+        .first()
+        .map(|(cr, _, _)| cr.x() - r.x() - 36.0)
+        .unwrap_or(r.width() - 48.0);
     text.draw(
         p,
-        "Alt+Tab cycles · Enter switches · Esc cancels",
-        r.right() - 24.0 - text.width("Alt+Tab cycles · Enter switches · Esc cancels", 12.0),
-        r.y() + 36.0,
-        12.0,
-        fg_a(shell, 170),
+        &text.fit("Switch window", 17.0, title_max),
+        r.x() + 20.0,
+        r.y() + 30.0,
+        17.0,
+        pal.text,
     );
-    for (i, id) in session.order.iter().take(8).enumerate() {
-        let Some(win) = shell.workspaces.get(*id) else {
-            continue;
+    for (cr, chip, label) in &chips {
+        let active = match chip {
+            SwitcherChip::Scope(scope) => session.scope() == *scope,
+            SwitcherChip::Grouping(grouping) => session.grouping() == *grouping,
         };
-        let row = Rect::new(
-            r.x() + 16.0,
-            r.y() + 52.0 + i as f32 * 52.0,
-            r.width() - 32.0,
-            44.0,
-        );
-        let selected = i == session.index;
+        let hover = cr.contains(shell.hover);
         p.rounded_rect(
-            row,
-            10.0,
-            if selected {
+            *cr,
+            14.0,
+            if active {
                 accent(shell)
+            } else if hover {
+                pal.card_hover
             } else {
-                fg_a(shell, 20)
+                pal.card
             },
         );
-        let fg_row = if selected { Color::WHITE } else { fg(shell) };
+        if !active {
+            p.border(*cr, 14.0, 1.0, pal.border);
+        }
         text.draw(
             p,
-            &text.fit(&win.title, 15.0, row.width() - 220.0),
-            row.x() + 16.0,
-            row.center().y + 5.0,
-            15.0,
-            fg_row,
-        );
-        let meta = format!(
-            "{} · workspace {}",
-            win.app,
-            win.workspace
-                .map(|ws| (ws + 1).to_string())
-                .unwrap_or_else(|| "all".into())
-        );
-        text.draw(
-            p,
-            &meta,
-            row.right() - 16.0 - text.width(&meta, 12.0),
-            row.center().y + 4.0,
+            label,
+            cr.center().x - text.width(label, 12.0) / 2.0,
+            cr.center().y + 4.0,
             12.0,
-            if selected {
-                Color::WHITE.with_alpha(210)
-            } else {
-                fg_a(shell, 170)
-            },
+            if active { Color::WHITE } else { pal.muted },
         );
     }
+
+    // Tiles (visible window only; selection always inside).
+    if session.tiles().is_empty() {
+        let msg = if session.filter().is_empty() {
+            "No windows in this scope".to_string()
+        } else {
+            format!("No windows match \"{}\"", session.filter())
+        };
+        text.draw(
+            p,
+            &text.fit(&msg, 14.0, r.width() - 48.0),
+            r.center().x - text.width(&text.fit(&msg, 14.0, r.width() - 48.0), 14.0) / 2.0,
+            r.y() + switcher::STRIP_HEADER_H + 64.0,
+            14.0,
+            pal.muted,
+        );
+    }
+    for pos in 0..(layout.end - layout.start) {
+        let idx = layout.start + pos;
+        let tile = &session.tiles()[idx];
+        let (tx, ty, tw, th) = layout.tile_abs(pos);
+        let tr = Rect::new(tx, ty, tw, th);
+        let selected = idx == session.selected();
+        let hover = tr.contains(shell.hover);
+        p.rounded_rect(
+            tr,
+            12.0,
+            if selected {
+                pal.selected
+            } else if hover {
+                pal.card_hover
+            } else {
+                pal.card
+            },
+        );
+        p.border(
+            tr,
+            12.0,
+            if selected { 2.0 } else { 1.0 },
+            if selected { accent(shell) } else { pal.border },
+        );
+        // Descriptor preview plate: monogram + app, labelled
+        // as details (never a fake live thumbnail).
+        let plate = Rect::new(tx + 8.0, ty + 8.0, tw - 16.0, 58.0);
+        p.rounded_rect(plate, 8.0, pal.panel);
+        p.border(plate, 8.0, 1.0, pal.border);
+        let initial = tile
+            .app
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_ascii_uppercase()
+            .to_string();
+        let center = Point::new(plate.x() + 30.0, plate.center().y);
+        p.circle(center, 17.0, accent(shell));
+        text.draw(
+            p,
+            &initial,
+            center.x - text.width(&initial, 16.0) / 2.0,
+            center.y + 5.5,
+            16.0,
+            Color::WHITE,
+        );
+        let app_x = plate.x() + 56.0;
+        let app_max = plate.right() - app_x - 8.0;
+        text.draw(
+            p,
+            &text.fit(&tile.app, 13.0, app_max),
+            app_x,
+            plate.center().y - 2.0,
+            13.0,
+            pal.text,
+        );
+        text.draw(
+            p,
+            &text.fit("Window details", 10.5, app_max),
+            app_x,
+            plate.center().y + 14.0,
+            10.5,
+            pal.faint,
+        );
+        if tile.group_count() > 1 {
+            let badge = format!("x{}", tile.group_count());
+            let bw = text.width(&badge, 11.0) + 14.0;
+            let br = Rect::new(tr.right() - bw - 6.0, ty + 6.0, bw, 20.0);
+            p.rounded_rect(br, 10.0, accent(shell));
+            text.draw(
+                p,
+                &badge,
+                br.center().x - text.width(&badge, 11.0) / 2.0,
+                br.center().y + 4.0,
+                11.0,
+                Color::WHITE,
+            );
+        }
+        if tile.urgent {
+            p.circle(
+                Point::new(tr.x() + 14.0, ty + 14.0),
+                5.0,
+                Color::rgb(0xdc, 0x26, 0x26),
+            );
+        }
+        // Title + meta under the plate, fitted, never spilling.
+        text.draw(
+            p,
+            &text.fit(&tile.title, 13.5, tw - 20.0),
+            tx + 10.0,
+            ty + 88.0,
+            13.5,
+            pal.text,
+        );
+        let mut meta = match tile.workspace {
+            Some(ws) => format!("Workspace {}", ws + 1),
+            None => "All workspaces".to_string(),
+        };
+        if tile.minimized {
+            meta.push_str(" - minimized");
+        }
+        if tile.urgent {
+            meta.push_str(" - needs attention");
+        }
+        text.draw(
+            p,
+            &text.fit(&meta, 11.5, tw - 20.0),
+            tx + 10.0,
+            ty + 108.0,
+            11.5,
+            pal.muted,
+        );
+    }
+
+    // Footer: status + hints, then the thumbnail-gate label.
+    let footer_y = r.bottom() - switcher::STRIP_FOOTER_H;
+    p.fill_rect(
+        Rect::new(r.x() + 16.0, footer_y, r.width() - 32.0, 1.0),
+        pal.border,
+    );
+    let hints = "Tab cycles - Enter switches - Esc cancels - type to filter";
+    let status = session.status_line();
+    let status_max = (r.width() - 40.0 - text.width(hints, 11.5)).max(80.0);
+    text.draw(
+        p,
+        &text.fit(&status, 12.0, status_max),
+        r.x() + 20.0,
+        footer_y + 20.0,
+        12.0,
+        pal.muted,
+    );
+    if r.width() > 560.0 {
+        text.draw(
+            p,
+            hints,
+            r.right() - 20.0 - text.width(hints, 11.5),
+            footer_y + 20.0,
+            11.5,
+            pal.faint,
+        );
+    }
+    let gate = switcher::thumbnail_availability(false, true);
+    text.draw(
+        p,
+        &text.fit(gate.label(), 11.0, r.width() - 40.0),
+        r.x() + 20.0,
+        footer_y + 38.0,
+        11.0,
+        pal.faint,
+    );
 }
 
 // ---------- Quick Settings layout (shared by draw + click) ----------
@@ -6909,6 +7361,46 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             danger: false,
         },
     });
+    // Named Settings profiles: applying one merges its
+    // document and runs the system-plan batch (confirmation
+    // dialog first, applied-vs-stored reported honestly).
+    // Capture/rename/delete live in the settings CLI
+    // (`settings profile ...`), same store.
+    rows.push(settings::Row {
+        id: "shell.profiles.__header".into(),
+        label: "Settings profiles".into(),
+        desc: if shell.profiles.is_empty() {
+            "No profiles yet. Capture one with: crabby-shell settings profile capture <name>".into()
+        } else {
+            "Apply a saved profile; system changes run as one confirmed batch".into()
+        },
+        kind: RowKind::Info(format!("{} profile(s)", shell.profiles.len())),
+    });
+    {
+        let current = settings::load_config_file();
+        let (current_flat, _) = settings_profiles::flatten_scalars(&current);
+        for profile in shell.profiles.profiles() {
+            let diff = shell
+                .profiles
+                .diff(&profile.name, &current_flat)
+                .map(|d| d.summary())
+                .unwrap_or_else(|| "unavailable".into());
+            let active = shell.profiles.active_id() == Some(profile.id().as_str());
+            rows.push(settings::Row {
+                id: format!("shell.profile.apply.{}", profile.id()),
+                label: if active {
+                    format!("{} (active)", profile.name)
+                } else {
+                    profile.name.clone()
+                },
+                desc: format!("Settings profile: {diff}"),
+                kind: RowKind::Button {
+                    label: "Apply".into(),
+                    danger: false,
+                },
+            });
+        }
+    }
     rows.push(settings::Row {
         id: "shell.clear_launch_history".into(),
         label: "Clear Recommended history".into(),
@@ -8038,35 +8530,54 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
-    // Alt-Tab overlay rows commit on click.
-    if let Some(session) = shell.alt_tab.clone() {
-        let r = alt_tab_rect(w, h, session.order.len());
-        if r.contains(pt) {
-            for (i, id) in session.order.iter().take(8).enumerate() {
-                let row = Rect::new(
-                    r.x() + 16.0,
-                    r.y() + 52.0 + i as f32 * 52.0,
-                    r.width() - 32.0,
-                    44.0,
-                );
-                if row.contains(pt) {
-                    shell.workspaces.focus(*id);
-                    shell.alt_tab = None;
-                    shell.status = format!(
-                        "Workspace {} · {}",
-                        shell.workspaces.current() + 1,
-                        shell
-                            .workspaces
-                            .get(*id)
-                            .map(|win| win.title.clone())
-                            .unwrap_or_default()
-                    );
+    // Alt-Tab strip: chips switch scope/grouping (persisted),
+    // first tile click selects, click on the selected tile
+    // commits, click outside cancels. Geometry is the same
+    // StripLayout the renderer used.
+    if shell.alt_tab.is_some() {
+        shell.viewport_w = w;
+        let layout = {
+            let session = shell.alt_tab.as_ref().unwrap();
+            StripLayout::for_session(session, w, h)
+        };
+        if layout.contains(pt.x, pt.y) {
+            for (cr, chip, _) in switcher_chips(&layout) {
+                if cr.contains(pt) {
+                    match chip {
+                        SwitcherChip::Scope(scope) => {
+                            if let Some(session) = &mut shell.alt_tab {
+                                session.set_scope(scope);
+                            }
+                            shell.switcher_prefs.scope = scope;
+                            shell.persist_switcher_prefs();
+                            shell.status = format!("Switcher scope: {}", scope.label());
+                        }
+                        SwitcherChip::Grouping(grouping) => {
+                            if let Some(session) = &mut shell.alt_tab {
+                                shell.switcher_prefs = session.set_grouping(grouping);
+                            }
+                            shell.persist_switcher_prefs();
+                            shell.status = match grouping {
+                                SwitcherGrouping::Flat => "Switcher grouping: flat".into(),
+                                SwitcherGrouping::ByApp => "Switcher grouping: by app".into(),
+                            };
+                        }
+                    }
                     return;
                 }
             }
+            if let Some(idx) = layout.tile_index_at(pt.x, pt.y) {
+                let intent = shell
+                    .alt_tab
+                    .as_mut()
+                    .map(|session| session.click_tile(idx))
+                    .unwrap_or(SwitcherIntent::Stay);
+                shell.apply_switcher_intent(intent);
+            }
             return;
         }
-        shell.alt_tab = None;
+        shell.close_switcher();
+        shell.status = "Window switch cancelled".into();
         return;
     }
     for i in 0..shell.workspaces.count() {
@@ -8461,6 +8972,26 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     title: "Reset keyboard shortcuts?".into(),
                                     body: "Every shell shortcut returns to its default chord. Custom bindings are lost.".into(),
                                     confirm_label: "Reset".into(),
+                                    danger: false,
+                                },
+                                reset_category: None,
+                                ext_row: None,
+                            });
+                        } else if let Some(profile_id) = row.id.strip_prefix("shell.profile.apply.")
+                        {
+                            let name = shell
+                                .profiles
+                                .get(profile_id)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| profile_id.to_string());
+                            shell.pending_confirm = Some(PendingConfirm {
+                                id: row.id.clone(),
+                                action: Action::Press,
+                                choice_value: None,
+                                confirmation: Confirmation {
+                                    title: format!("Apply profile {name}?"),
+                                    body: "Its settings are written and system changes run as one batch. Sensitive settings are never part of a profile.".into(),
+                                    confirm_label: "Apply".into(),
                                     danger: false,
                                 },
                                 reset_category: None,
@@ -8921,6 +9452,221 @@ fn write_new_private(path: &str, text: &str) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// `settings profile list|capture <name>|apply <name>
+/// [--confirm]|delete <name> [--confirm]` — the CLI half of
+/// the profile surface (Personalization rows apply the same
+/// store). Apply without --confirm is a dry run: diff plus
+/// the batch engine's planned system changes and aggregated
+/// confirmation count, nothing written or executed. With
+/// --confirm the document is written first, then the batch
+/// runs BestEffort and reports applied vs stored-only per
+/// step; the journal records ids + outcomes only.
+fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
+    let path = settings_profiles::profiles_path(&data_dir());
+    let mut store = ProfileStore::load_from(&path);
+    match args.get(1).copied() {
+        Some("list") | None => {
+            if store.is_empty() {
+                println!("no settings profiles (capture one: settings profile capture <name>)");
+                return 0;
+            }
+            for profile in store.profiles() {
+                let active = store.active_id() == Some(profile.id().as_str());
+                println!(
+                    "{}\t{} setting(s){}",
+                    profile.name,
+                    profile.values.len(),
+                    if active { "\tactive" } else { "" }
+                );
+            }
+            0
+        }
+        Some("capture") => match args.get(2) {
+            Some(name) => {
+                let current = match settings::load_config_file_checked() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
+                let (flat, skipped) = settings_profiles::flatten_scalars(&current);
+                match store.capture(name, &flat, unix_now()) {
+                    Ok(refused) => match store.save_to(&path) {
+                        Ok(()) => {
+                            println!(
+                                "profile {name} captured ({} setting(s))",
+                                store.get(name).map(|p| p.values.len()).unwrap_or(0)
+                            );
+                            for note in refused.iter().chain(skipped.iter()) {
+                                println!("  excluded {note}");
+                            }
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("could not save profiles: {e}");
+                            1
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("{e}");
+                        1
+                    }
+                }
+            }
+            None => {
+                eprintln!("usage: crabby-shell settings profile capture <name>");
+                2
+            }
+        },
+        Some("apply") => match args.get(2) {
+            Some(name) => {
+                let current = match settings::load_config_file_checked() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
+                let (current_flat, _) = settings_profiles::flatten_scalars(&current);
+                let Some(plan) = store.apply_plan(name, &current_flat) else {
+                    eprintln!("no settings profile named {name:?}");
+                    return 1;
+                };
+                let merged = match settings_profiles::merged_config_for_plan(&current, &plan) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("profile {name} refused: {e}");
+                        return 1;
+                    }
+                };
+                let changed: Vec<String> = plan.iter().map(|(k, _)| k.clone()).collect();
+                let old_settings = settings::Settings::from_config(&current);
+                let new_settings = settings::Settings::from_config(&merged);
+                let snap = settings::snapshot();
+                let runner = crabby_shell::settings_backends::SystemRunner::default();
+                if !confirmed {
+                    match apply_engine::run_config_change_batch(
+                        &runner,
+                        &snap,
+                        &old_settings,
+                        &new_settings,
+                        &changed,
+                        BatchOptions {
+                            confirmed: false,
+                            dry_run: true,
+                            policy: FailurePolicy::BestEffort,
+                        },
+                    ) {
+                        Ok(report) => {
+                            println!("profile {name}: {} setting(s) would change", changed.len());
+                            for key in &changed {
+                                println!("  change {key}");
+                            }
+                            println!("system changes: {}", report.summary());
+                            for step in &report.steps {
+                                println!("  {}: {}", step.id, step.outcome.label());
+                            }
+                            println!("re-run with --confirm to apply");
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("system batch refused: {e}");
+                            1
+                        }
+                    }
+                } else {
+                    if let Err(e) = settings::write_config_document(&merged) {
+                        eprintln!("could not save settings: {e}");
+                        return 1;
+                    }
+                    let report = apply_engine::run_config_change_batch(
+                        &runner,
+                        &snap,
+                        &old_settings,
+                        &new_settings,
+                        &changed,
+                        BatchOptions {
+                            confirmed: true,
+                            dry_run: false,
+                            policy: FailurePolicy::BestEffort,
+                        },
+                    );
+                    store.mark_active(name);
+                    let _ = store.save_to(&path);
+                    let _ = settings_bundle::record_history(
+                        "settings.profile.apply",
+                        &format!("{name}: {} keys", changed.len()),
+                    );
+                    match report {
+                        Ok(report) => {
+                            println!(
+                                "profile {name} applied: {} setting(s) written; system changes: {}",
+                                changed.len(),
+                                report.summary()
+                            );
+                            for step in &report.steps {
+                                println!("  {}: {}", step.id, step.outcome.label());
+                            }
+                            println!(
+                                "{}",
+                                apply_engine::ApplyJournal::record_and_save(
+                                    &apply_engine::journal_path(&data_dir()),
+                                    &report,
+                                    unix_now(),
+                                )
+                            );
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "profile {name}: {} setting(s) written; system batch refused: {e}",
+                                changed.len()
+                            );
+                            1
+                        }
+                    }
+                }
+            }
+            None => {
+                eprintln!("usage: crabby-shell settings profile apply <name> [--confirm]");
+                2
+            }
+        },
+        Some("delete") => match args.get(2) {
+            Some(name) => {
+                if !confirmed {
+                    println!("delete profile {name}? re-run with --confirm");
+                    return 0;
+                }
+                if store.delete(name) {
+                    match store.save_to(&path) {
+                        Ok(()) => {
+                            println!("profile {name} deleted");
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("could not save profiles: {e}");
+                            1
+                        }
+                    }
+                } else {
+                    eprintln!("no settings profile named {name:?}");
+                    1
+                }
+            }
+            None => {
+                eprintln!("usage: crabby-shell settings profile delete <name> [--confirm]");
+                2
+            }
+        },
+        Some(other) => {
+            eprintln!("unknown profile command: {other} (list|capture|apply|delete)");
+            2
+        }
+    }
+}
+
 fn settings_cli(args: &[String]) -> i32 {
     let confirmed = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
@@ -9196,6 +9942,7 @@ fn settings_cli(args: &[String]) -> i32 {
                 2
             }
         },
+        Some("profile") => profile_cli(&args, confirmed),
         Some("export") => {
             let cfg = match settings::load_config_file_checked() {
                 Ok(c) => c,
@@ -9262,6 +10009,35 @@ fn settings_cli(args: &[String]) -> i32 {
                         for k in &preview.refused {
                             println!("  refuse {k}");
                         }
+                        // Batch-engine dry run over the merged
+                        // document: planned system changes and
+                        // the aggregated confirmation count,
+                        // before anything is written.
+                        let merged_preview = settings_bundle::import_apply(&current, &text)
+                            .map(|(merged, _)| merged);
+                        if let Ok(merged) = &merged_preview {
+                            let snap = settings::snapshot();
+                            let runner = crabby_shell::settings_backends::SystemRunner::default();
+                            if let Ok(report) = apply_engine::run_config_change_batch(
+                                &runner,
+                                &snap,
+                                &settings::Settings::from_config(&current),
+                                &settings::Settings::from_config(merged),
+                                &preview.changed,
+                                BatchOptions {
+                                    confirmed: false,
+                                    dry_run: true,
+                                    policy: FailurePolicy::BestEffort,
+                                },
+                            ) {
+                                if !report.steps.is_empty() {
+                                    println!("system changes: {}", report.summary());
+                                    for step in &report.steps {
+                                        println!("  {}: {}", step.id, step.outcome.label());
+                                    }
+                                }
+                            }
+                        }
                         if !confirmed {
                             println!("re-run with --confirm to apply");
                             return 0;
@@ -9275,6 +10051,55 @@ fn settings_cli(args: &[String]) -> i32 {
                                             &format!("{} keys", applied.changed.len()),
                                         );
                                         println!("imported {} setting(s)", applied.changed.len());
+                                        // System-plan steps for the
+                                        // imported keys, one batch;
+                                        // --confirm already gated
+                                        // the import, so gated steps
+                                        // are confirmed. Stored-only
+                                        // outcomes are reported, not
+                                        // hidden.
+                                        let snap = settings::snapshot();
+                                        let runner =
+                                            crabby_shell::settings_backends::SystemRunner::default(
+                                            );
+                                        match apply_engine::run_config_change_batch(
+                                            &runner,
+                                            &snap,
+                                            &settings::Settings::from_config(&current),
+                                            &settings::Settings::from_config(&merged),
+                                            &applied.changed,
+                                            BatchOptions {
+                                                confirmed: true,
+                                                dry_run: false,
+                                                policy: FailurePolicy::BestEffort,
+                                            },
+                                        ) {
+                                            Ok(report) if !report.steps.is_empty() => {
+                                                println!("system changes: {}", report.summary());
+                                                for step in &report.steps {
+                                                    println!(
+                                                        "  {}: {}",
+                                                        step.id,
+                                                        step.outcome.label()
+                                                    );
+                                                }
+                                                println!(
+                                                    "{}",
+                                                    apply_engine::ApplyJournal::record_and_save(
+                                                        &apply_engine::journal_path(&data_dir()),
+                                                        &report,
+                                                        unix_now(),
+                                                    )
+                                                );
+                                            }
+                                            Ok(_) => {}
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "settings written; system batch refused: {e}"
+                                                );
+                                                return 1;
+                                            }
+                                        }
                                         0
                                     }
                                     Err(e) => {
@@ -9625,7 +10450,23 @@ fn main() {
         shell.workspaces.focus(1);
         shell.workspaces.set_urgent(3);
         if std::env::var("CRABBY_SHELL_VIEW").as_deref() == Ok("alttab") {
-            shell.alt_tab = shell.workspaces.begin_alt_tab(false);
+            // Richer strip seed: same-app pair, minimized and
+            // urgent windows, sticky window, second workspace.
+            shell
+                .workspaces
+                .add_window(4, "Files - Downloads", "crabbyfiles", Some(0));
+            shell.workspaces.add_window(5, "Mail - Inbox", "mail", None);
+            shell
+                .workspaces
+                .add_window(6, "Notes - Release plan", "editor", Some(1));
+            shell.workspaces.set_minimized(6, true);
+            shell.workspaces.focus(1);
+            shell.begin_switcher(false, false, None);
+            if let Ok(filter) = std::env::var("CRABBY_SWITCHER_FILTER") {
+                for c in filter.chars() {
+                    shell.switcher_key(SwitcherKey::Char(c));
+                }
+            }
         }
         let mut toast = Notification::new(
             900,
@@ -9645,7 +10486,7 @@ fn main() {
         if std::env::var("CRABBY_SHELL_TOAST").as_deref() != Ok("0")
             && matches!(
                 std::env::var("CRABBY_SHELL_VIEW").as_deref(),
-                Err(_) | Ok("desktop") | Ok("alttab")
+                Err(_) | Ok("desktop")
             )
         {
             shell.toast = Some((900, Instant::now()));
@@ -9721,6 +10562,7 @@ fn main() {
     };
     loop {
         let mut dirty = true;
+        shell.viewport_w = w as f32;
         match window.next_event(Duration::from_millis(500)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -9902,12 +10744,18 @@ fn main() {
                 ..
             }) => right_click(&mut shell, x as f32, y as f32, w as f32, h as f32),
             Some(Event::PasteText(s)) => {
-                if shell.clipboard.push(&s) {
+                if shell.alt_tab.is_some() {
+                    // Strip is modal; paste must not leak into
+                    // clipboard history behind it.
+                } else if shell.clipboard.push(&s) {
                     shell.persist_clipboard();
                 }
             }
             Some(Event::Text(s)) => {
-                if shell.view == View::Search {
+                if shell.alt_tab.is_some() {
+                    // Filter text arrives as Key::Char; the
+                    // committed-text echo must not double it.
+                } else if shell.view == View::Search {
                     let mut q = shell.search.query().to_string();
                     q.push_str(&s);
                     shell.search.set_query(&q);
@@ -9924,6 +10772,20 @@ fn main() {
                         shell.calc.press(&ch.to_string());
                     }
                 }
+            }
+            Some(Event::Key {
+                pressed: false,
+                modifiers,
+                ..
+            }) if shell.alt_tab.is_some()
+                && shell.switcher_modifier_held
+                && !modifiers.alt
+                && !modifiers.meta =>
+            {
+                // Alt/Super released: tap commits the previous
+                // window, hold-release commits the selection
+                // (controller decides from timing).
+                shell.switcher_key(SwitcherKey::ModifierReleased);
             }
             Some(Event::Key {
                 key,
@@ -9964,12 +10826,20 @@ fn main() {
                         }
                     }
                 }
+                // Alt+` : same-app cycle (scope override for
+                // this session; persisted scope untouched).
+                Key::Char('`') if modifiers.alt && shell.alt_tab.is_none() => {
+                    shell.begin_switcher(modifiers.shift, true, Some(SwitcherScope::App));
+                }
                 // Alt-Tab / Super-Tab switcher. The Alt arm
                 // resolves through the ShortcutRegistry, so a
                 // rebound/unbound alt-tab chord is honored;
-                // Super+Tab stays as the OS-style alias.
+                // Super+Tab stays as the OS-style alias. While
+                // the strip is open Tab cycles it (with or
+                // without the modifier still held).
                 Key::Tab
-                    if (modifiers.meta && !modifiers.alt)
+                    if shell.alt_tab.is_some()
+                        || (modifiers.meta && !modifiers.alt)
                         || matches!(
                             Chord::new(
                                 modifiers.ctrl,
@@ -9982,32 +10852,45 @@ fn main() {
                             Some(ShellAction::AltTab | ShellAction::AltTabReverse)
                         ) =>
                 {
-                    match &mut shell.alt_tab {
-                        Some(session) => session.cycle(!modifiers.shift),
-                        None => {
-                            shell.alt_tab = shell.workspaces.begin_alt_tab(modifiers.shift);
-                            if shell.alt_tab.is_none() {
-                                shell.status = "No windows yet. Launch an app first.".into();
-                            }
-                        }
+                    if shell.alt_tab.is_some() {
+                        shell.switcher_key(if modifiers.shift {
+                            SwitcherKey::ShiftTab
+                        } else {
+                            SwitcherKey::Tab
+                        });
+                    } else {
+                        shell.begin_switcher(modifiers.shift, true, None);
                     }
                 }
-                Key::Enter if shell.alt_tab.is_some() => {
-                    if let Some(session) = shell.alt_tab.take() {
-                        if let Some(id) = shell.workspaces.commit_alt_tab(&session) {
-                            shell.status = format!(
-                                "Workspace {} · {}",
-                                shell.workspaces.current() + 1,
-                                shell
-                                    .workspaces
-                                    .get(id)
-                                    .map(|win| win.title.clone())
-                                    .unwrap_or_default()
-                            );
+                // The strip is modal while open: arrows, grid
+                // jumps, type-to-filter, two-stage Esc, close/
+                // minimize intents all go to the controller.
+                key if shell.alt_tab.is_some() => {
+                    let mapped = match key {
+                        Key::Enter => Some(SwitcherKey::Enter),
+                        Key::Escape => Some(SwitcherKey::Escape),
+                        Key::Backspace => Some(SwitcherKey::Backspace),
+                        Key::Delete => Some(SwitcherKey::Delete),
+                        Key::Left => Some(SwitcherKey::Left),
+                        Key::Right => Some(SwitcherKey::Right),
+                        Key::Up => Some(SwitcherKey::Up),
+                        Key::Down => Some(SwitcherKey::Down),
+                        Key::Home => Some(SwitcherKey::Home),
+                        Key::End => Some(SwitcherKey::End),
+                        Key::PageUp => Some(SwitcherKey::PageUp),
+                        Key::PageDown => Some(SwitcherKey::PageDown),
+                        Key::Char(c @ '1'..='9') if modifiers.alt || modifiers.meta => {
+                            Some(SwitcherKey::Digit(c as u8 - b'0'))
                         }
+                        Key::Char(c) if !modifiers.ctrl && !modifiers.meta => {
+                            Some(SwitcherKey::Char(c))
+                        }
+                        _ => None,
+                    };
+                    if let Some(mapped) = mapped {
+                        shell.switcher_key(mapped);
                     }
                 }
-                Key::Escape if shell.alt_tab.is_some() => shell.alt_tab = None,
                 Key::Left
                     if modifiers.alt
                         && !modifiers.ctrl
@@ -10691,8 +11574,14 @@ mod layout_tests {
         let mut shell = Shell::new(View::Control);
         shell.category = Category::Personalization;
         let rows = shell_settings_rows(&shell);
-        assert_eq!(rows.len(), ShellAction::all().len() + 3);
+        // Shortcut rows + reset/clear + profiles header (+ one
+        // apply row per saved profile on this machine).
+        assert_eq!(
+            rows.len(),
+            ShellAction::all().len() + 4 + shell.profiles.len()
+        );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
+        assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));
         assert!(rows
             .iter()
             .any(|r| r.id == "shell.shortcut.refresh-desktop"));
@@ -11067,5 +11956,67 @@ mod layout_tests {
             .results
             .iter()
             .any(|r| r.kind == search_model::ResultKind::App)));
+    }
+    #[test]
+    fn switcher_strip_wiring_intents_and_chips() {
+        let mut shell = Shell::new(View::Desktop);
+        shell
+            .workspaces
+            .add_window(1, "Files - Home", "crabbyfiles", Some(0));
+        shell
+            .workspaces
+            .add_window(2, "Terminal", "terminal", Some(0));
+        shell
+            .workspaces
+            .add_window(3, "Files - Downloads", "crabbyfiles", Some(0));
+        shell.workspaces.focus(1);
+        shell.begin_switcher(false, false, None);
+        let session = shell.alt_tab.as_ref().expect("strip open");
+        assert!(session.strip_shown());
+        assert_eq!(session.selected_tile().unwrap().window_id, 3);
+        let layout = StripLayout::for_session(session, 1280.0, 800.0);
+        let chips = switcher_chips(&layout);
+        assert_eq!(chips.len(), 5);
+        for (rect, _, _) in &chips {
+            assert!(rect.x() >= layout.x && rect.right() <= layout.x + layout.w);
+            assert!(rect.y() >= layout.y && rect.bottom() <= layout.y + layout.h);
+        }
+        for pair in chips.windows(2) {
+            assert!(pair[0].0.right() <= pair[1].0.x());
+        }
+        for c in "term".chars() {
+            shell.switcher_key(SwitcherKey::Char(c));
+        }
+        assert_eq!(shell.alt_tab.as_ref().unwrap().tiles().len(), 1);
+        shell.switcher_key(SwitcherKey::Escape);
+        assert_eq!(shell.alt_tab.as_ref().unwrap().tiles().len(), 3);
+        shell.switcher_key(SwitcherKey::Char('m'));
+        assert!(shell.workspaces.get(3).unwrap().minimized);
+        assert!(shell.alt_tab.is_some(), "strip stays open");
+        shell.switcher_key(SwitcherKey::Enter);
+        assert!(shell.alt_tab.is_none());
+        assert_eq!(shell.workspaces.focused(), Some(3));
+        shell.begin_switcher(false, true, Some(SwitcherScope::App));
+        let session = shell.alt_tab.as_ref().expect("app strip");
+        assert_eq!(session.scope(), SwitcherScope::App);
+        assert!(session.tiles().iter().all(|t| t.app == "crabbyfiles"));
+        shell.switcher_key(SwitcherKey::ModifierReleased);
+        assert!(shell.alt_tab.is_none());
+    }
+
+    #[test]
+    fn profile_rows_reflect_store() {
+        let mut shell = Shell::new(View::Control);
+        shell.profiles = ProfileStore::new();
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("display.night_light".to_string(), "true".to_string());
+        shell.profiles.capture("Evening", &values, 7).unwrap();
+        let rows = shell_settings_rows(&shell);
+        let row = rows
+            .iter()
+            .find(|r| r.id == "shell.profile.apply.evening")
+            .expect("profile apply row");
+        assert!(row.label.contains("Evening"));
+        assert!(row.desc.contains("Settings profile"));
     }
 }
