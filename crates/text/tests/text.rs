@@ -132,3 +132,36 @@ fn word_segmentation() {
     assert_eq!(bounds.first(), Some(&0));
     assert_eq!(bounds.last(), Some(&8));
 }
+
+#[test]
+fn embedded_font_end_to_end() {
+    let font = crabby_text::embedded_fallback_font().expect("embedded font");
+    assert!(font.has_glyph('A'));
+    assert!(!font.coverage().is_empty());
+    let bmp = font.rasterize(font.glyph_id('A'), 32.0);
+    assert!(!bmp.is_empty() && bmp.ink_ratio() > 0.05);
+    let shaper = crabby_text::Shaper::from_font(&font);
+    assert_eq!(shaper.shape(&font, "Hello").len(), 5);
+    assert!(shaper.measure_shaped(&font, "Hello", 16.0) > 0.0);
+    // Hostile sizes never panic or allocate absurdly. Rasterizing
+    // at 1e9px is capped to empty; measuring is pure arithmetic and
+    // stays finite/positive.
+    for size in [f32::NAN, f32::INFINITY, -1.0, 1e9] {
+        assert!(font.rasterize(font.glyph_id('A'), size).is_empty());
+    }
+    for size in [f32::NAN, f32::INFINITY, -1.0] {
+        assert_eq!(font.measure("Hello", size), 0.0);
+    }
+    assert!(font.measure("Hello", 1e9).is_finite());
+}
+
+#[test]
+fn unicode_surface() {
+    use crabby_text::*;
+    assert_eq!(grapheme_count("e\u{301}\u{1F1E6}\u{1F1E7}x"), 3);
+    assert_eq!(truncate_graphemes("abcdef", 3), "abc");
+    assert_eq!(base_direction("\u{05D0}bc"), BaseDirection::Rtl);
+    assert!(!level_runs("abc \u{05D0}", BaseDirection::Auto).is_empty());
+    let lines = break_lines("the quick brown fox", 9.0, |s| s.chars().count() as f32);
+    assert!(lines.iter().all(|l| l.chars().count() <= 9));
+}

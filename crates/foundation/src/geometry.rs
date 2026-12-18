@@ -21,9 +21,59 @@ impl Point {
 
     /// Euclidean distance to another point.
     pub fn distance(self, other: Point) -> f32 {
-        let dx = self.x - other.x;
-        let dy = self.y - other.y;
-        (dx * dx + dy * dy).sqrt()
+        // hypot avoids overflow to infinity for large coordinates.
+        (self.x - other.x).hypot(self.y - other.y)
+    }
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+    /// Replace non-finite coordinates with 0 (hostile layout input).
+    pub fn sanitized(self) -> Point {
+        Point::new(
+            if self.x.is_finite() { self.x } else { 0.0 },
+            if self.y.is_finite() { self.y } else { 0.0 },
+        )
+    }
+    pub fn lerp(self, other: Point, t: f32) -> Point {
+        let t = if t.is_finite() { t } else { 0.0 };
+        Point::new(
+            self.x + (other.x - self.x) * t,
+            self.y + (other.y - self.y) * t,
+        )
+    }
+    pub fn midpoint(self, other: Point) -> Point {
+        self.lerp(other, 0.5)
+    }
+    pub fn manhattan(self, other: Point) -> f32 {
+        (self.x - other.x).abs() + (self.y - other.y).abs()
+    }
+    /// Round/floor/ceil to whole logical pixels.
+    pub fn rounded(self) -> Point {
+        Point::new(self.x.round(), self.y.round())
+    }
+    pub fn floored(self) -> Point {
+        Point::new(self.x.floor(), self.y.floor())
+    }
+    pub fn ceiled(self) -> Point {
+        Point::new(self.x.ceil(), self.y.ceil())
+    }
+    pub fn scale(self, sx: f32, sy: f32) -> Point {
+        Point::new(self.x * sx, self.y * sy)
+    }
+    /// Component-wise clamp; inverted/non-finite bounds never panic.
+    pub fn clamp(self, min: Point, max: Point) -> Point {
+        fn c(v: f32, lo: f32, hi: f32) -> f32 {
+            if !v.is_finite() {
+                return if lo.is_finite() { lo } else { 0.0 };
+            }
+            let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            if lo.is_nan() || hi.is_nan() {
+                v
+            } else {
+                v.clamp(lo, hi)
+            }
+        }
+        Point::new(c(self.x, min.x, max.x), c(self.y, min.y, max.y))
     }
 }
 
@@ -71,6 +121,61 @@ impl Size {
 
     pub fn area(self) -> f32 {
         self.width.max(0.0) * self.height.max(0.0)
+    }
+    pub fn is_finite(self) -> bool {
+        self.width.is_finite() && self.height.is_finite()
+    }
+    /// Non-negative, finite size (negative/NaN dimensions become 0).
+    pub fn sanitized(self) -> Size {
+        Size::new(
+            if self.width.is_finite() {
+                self.width.max(0.0)
+            } else {
+                0.0
+            },
+            if self.height.is_finite() {
+                self.height.max(0.0)
+            } else {
+                0.0
+            },
+        )
+    }
+    pub fn perimeter(self) -> f32 {
+        2.0 * (self.width.max(0.0) + self.height.max(0.0))
+    }
+    pub fn aspect_ratio(self) -> Option<f32> {
+        (self.is_finite() && self.height > 0.0 && self.width >= 0.0)
+            .then(|| self.width / self.height)
+    }
+    pub fn scale(self, sx: f32, sy: f32) -> Size {
+        Size::new(self.width * sx, self.height * sy)
+    }
+    pub fn expanded(self, dw: f32, dh: f32) -> Size {
+        Size::new((self.width + dw).max(0.0), (self.height + dh).max(0.0))
+    }
+    /// Largest size with this aspect ratio fitting inside `bounds`.
+    pub fn fit_within(self, bounds: Size) -> Size {
+        let (s, b) = (self.sanitized(), bounds.sanitized());
+        if s.is_empty() || b.is_empty() {
+            return Size::ZERO;
+        }
+        let k = (b.width / s.width).min(b.height / s.height);
+        Size::new(s.width * k, s.height * k)
+    }
+    /// Smallest size with this aspect ratio covering `bounds`.
+    pub fn fill_bounds(self, bounds: Size) -> Size {
+        let (s, b) = (self.sanitized(), bounds.sanitized());
+        if s.is_empty() || b.is_empty() {
+            return Size::ZERO;
+        }
+        let k = (b.width / s.width).max(b.height / s.height);
+        Size::new(s.width * k, s.height * k)
+    }
+    pub fn max(self, other: Size) -> Size {
+        Size::new(self.width.max(other.width), self.height.max(other.height))
+    }
+    pub fn min(self, other: Size) -> Size {
+        Size::new(self.width.min(other.width), self.height.min(other.height))
     }
 }
 
@@ -226,10 +331,160 @@ impl Rect {
 
     /// Clamp a point into the rectangle (inclusive of the far edges).
     pub fn clamp_point(&self, point: Point) -> Point {
-        Point::new(
-            point.x.clamp(self.left(), self.right()),
-            point.y.clamp(self.top(), self.bottom()),
+        // Negative-size / NaN rects must not panic (f32::clamp panics
+        // on inverted bounds): normalize first, sanitize the point.
+        let r = self.normalized();
+        point.sanitized().clamp(
+            Point::new(r.left(), r.top()),
+            Point::new(r.right(), r.bottom()),
         )
+    }
+    pub fn is_finite(&self) -> bool {
+        self.origin.is_finite() && self.size.is_finite()
+    }
+    /// Rect with non-negative size spanning the same edges (a rect
+    /// built with negative width/height flips around its origin).
+    pub fn normalized(&self) -> Rect {
+        let r = Rect::from_corners(self.origin, Point::new(self.right(), self.bottom()));
+        if r.is_finite() {
+            r
+        } else {
+            Rect::new(
+                r.origin.sanitized().x,
+                r.origin.sanitized().y,
+                if r.width().is_finite() {
+                    r.width()
+                } else {
+                    0.0
+                },
+                if r.height().is_finite() {
+                    r.height()
+                } else {
+                    0.0
+                },
+            )
+        }
+    }
+    pub fn area(&self) -> f32 {
+        self.size.area()
+    }
+    pub fn perimeter(&self) -> f32 {
+        self.size.perimeter()
+    }
+    /// Corners: top-left, top-right, bottom-right, bottom-left.
+    pub fn corners(&self) -> [Point; 4] {
+        [
+            Point::new(self.left(), self.top()),
+            Point::new(self.right(), self.top()),
+            Point::new(self.right(), self.bottom()),
+            Point::new(self.left(), self.bottom()),
+        ]
+    }
+    /// True when `other` lies entirely inside (edges may touch).
+    pub fn contains_rect(&self, other: Rect) -> bool {
+        !other.is_empty()
+            && other.left() >= self.left()
+            && other.right() <= self.right()
+            && other.top() >= self.top()
+            && other.bottom() <= self.bottom()
+    }
+    pub fn intersection_area(&self, other: Rect) -> f32 {
+        self.intersect(other).map_or(0.0, |r| r.area())
+    }
+    /// Grow to include a point (empty rect becomes a point rect at it
+    /// expanded to zero size there; union semantics for real rects).
+    pub fn expand_to_include(&self, point: Point) -> Rect {
+        let point = point.sanitized();
+        if self.is_empty() {
+            return Rect::new(point.x, point.y, 0.0, 0.0);
+        }
+        let r = self.normalized();
+        Rect::from_corners(
+            Point::new(r.left().min(point.x), r.top().min(point.y)),
+            Point::new(r.right().max(point.x), r.bottom().max(point.y)),
+        )
+    }
+    /// Split into left part of width `w` (clamped) and the remainder.
+    pub fn split_vertical(&self, w: f32) -> (Rect, Rect) {
+        let w = if w.is_finite() {
+            w.clamp(0.0, self.width().max(0.0))
+        } else {
+            0.0
+        };
+        (
+            Rect::new(self.x(), self.y(), w, self.height()),
+            Rect::new(
+                self.x() + w,
+                self.y(),
+                (self.width() - w).max(0.0),
+                self.height(),
+            ),
+        )
+    }
+    /// Split into top part of height `h` (clamped) and the remainder.
+    pub fn split_horizontal(&self, h: f32) -> (Rect, Rect) {
+        let h = if h.is_finite() {
+            h.clamp(0.0, self.height().max(0.0))
+        } else {
+            0.0
+        };
+        (
+            Rect::new(self.x(), self.y(), self.width(), h),
+            Rect::new(
+                self.x(),
+                self.y() + h,
+                self.width(),
+                (self.height() - h).max(0.0),
+            ),
+        )
+    }
+    /// Center a size inside this rect (may overflow symmetrically).
+    pub fn centered(&self, size: Size) -> Rect {
+        Rect::new(
+            self.x() + (self.width() - size.width) / 2.0,
+            self.y() + (self.height() - size.height) / 2.0,
+            size.width,
+            size.height,
+        )
+    }
+    /// Distance from a point to the rect (0 when inside/on edge).
+    pub fn distance_to_point(&self, point: Point) -> f32 {
+        let r = self.normalized();
+        let point = point.sanitized();
+        let dx = (r.left() - point.x).max(point.x - r.right()).max(0.0);
+        let dy = (r.top() - point.y).max(point.y - r.bottom()).max(0.0);
+        dx.hypot(dy)
+    }
+    /// Snap edges outward to whole pixels (paint damage rects).
+    pub fn snapped_outward(&self) -> Rect {
+        let x0 = self.left().floor();
+        let y0 = self.top().floor();
+        Rect::new(x0, y0, self.right().ceil() - x0, self.bottom().ceil() - y0)
+    }
+    /// Snap edges inward to whole pixels.
+    pub fn snapped_inward(&self) -> Rect {
+        let x0 = self.left().ceil();
+        let y0 = self.top().ceil();
+        Rect::new(
+            x0,
+            y0,
+            (self.right().floor() - x0).max(0.0),
+            (self.bottom().floor() - y0).max(0.0),
+        )
+    }
+    pub fn lerp(&self, other: Rect, t: f32) -> Rect {
+        Rect::from_origin_size(
+            self.origin.lerp(other.origin, t),
+            Size::new(
+                self.width() + (other.width() - self.width()) * if t.is_finite() { t } else { 0.0 },
+                self.height()
+                    + (other.height() - self.height()) * if t.is_finite() { t } else { 0.0 },
+            ),
+        )
+    }
+    /// Scale around the origin (top-left stays put).
+    pub fn scale(&self, sx: f32, sy: f32) -> Rect {
+        Rect::new(self.x(), self.y(), self.width() * sx, self.height() * sy)
     }
 }
 
@@ -314,5 +569,58 @@ mod tests {
         let r = Rect::new(0.0, 0.0, 10.0, 10.0);
         assert_eq!(r.clamp_point(Point::new(-5.0, 15.0)), Point::new(0.0, 10.0));
         assert_eq!(r.clamp_point(Point::new(5.0, 5.0)), Point::new(5.0, 5.0));
+    }
+    #[test]
+    fn hostile_geometry_never_panics() {
+        // Negative-size rect: clamp used to panic on inverted bounds.
+        let r = Rect::new(10.0, 10.0, -20.0, -5.0);
+        assert_eq!(r.normalized(), Rect::new(-10.0, 5.0, 20.0, 5.0));
+        assert_eq!(
+            r.clamp_point(Point::new(100.0, -100.0)),
+            Point::new(10.0, 5.0)
+        );
+        let nan = Rect::new(f32::NAN, 0.0, f32::INFINITY, 10.0);
+        let _ = nan.clamp_point(Point::new(f32::NAN, f32::INFINITY));
+        assert!(!nan.normalized().is_finite() || nan.normalized().width() == 0.0);
+        assert_eq!(Point::new(3e38, 0.0).distance(Point::ZERO), 3e38);
+        assert!(Point::new(1e30, 1e30).distance(Point::ZERO).is_finite());
+    }
+
+    #[test]
+    fn rect_depth_helpers() {
+        let r = Rect::new(0.0, 0.0, 100.0, 50.0);
+        assert!(r.contains_rect(Rect::new(10.0, 10.0, 10.0, 10.0)));
+        assert!(!r.contains_rect(Rect::new(90.0, 10.0, 20.0, 10.0)));
+        assert_eq!(
+            r.intersection_area(Rect::new(50.0, 25.0, 100.0, 100.0)),
+            1250.0
+        );
+        let (a, b) = r.split_vertical(30.0);
+        assert_eq!((a.width(), b.x(), b.width()), (30.0, 30.0, 70.0));
+        let (a, b) = r.split_horizontal(999.0);
+        assert_eq!((a.height(), b.height()), (50.0, 0.0));
+        assert_eq!(
+            r.centered(Size::new(20.0, 10.0)),
+            Rect::new(40.0, 20.0, 20.0, 10.0)
+        );
+        assert_eq!(r.distance_to_point(Point::new(50.0, 25.0)), 0.0);
+        assert_eq!(r.distance_to_point(Point::new(103.0, 54.0)), 5.0);
+        assert_eq!(
+            Rect::new(0.2, 0.7, 10.5, 9.1).snapped_outward(),
+            Rect::new(0.0, 0.0, 11.0, 10.0)
+        );
+        assert_eq!(
+            r.expand_to_include(Point::new(120.0, -5.0)),
+            Rect::new(0.0, -5.0, 120.0, 55.0)
+        );
+        assert_eq!(
+            Size::new(200.0, 100.0).fit_within(Size::new(50.0, 50.0)),
+            Size::new(50.0, 25.0)
+        );
+        assert_eq!(
+            Size::new(200.0, 100.0).fill_bounds(Size::new(50.0, 50.0)),
+            Size::new(100.0, 50.0)
+        );
+        assert_eq!(Size::new(f32::NAN, -3.0).sanitized(), Size::ZERO);
     }
 }
