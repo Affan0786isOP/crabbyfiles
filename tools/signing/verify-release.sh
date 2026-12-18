@@ -5,12 +5,25 @@
 # files present but not listed. Read-only.
 set -u
 
-dir=${1:-}
+# Exactly one or two arguments, never silently ignored: a typoed
+# extra argument must not verify a different thing than asked.
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+  echo "usage: verify-release.sh <release-dir> [sums-file]" >&2
+  exit 2
+fi
+dir=$1
 if [ -z "$dir" ] || [ ! -d "$dir" ]; then
   echo "usage: verify-release.sh <release-dir> [sums-file]" >&2
   exit 2
 fi
 sums_name=${2:-SHA256SUMS.txt}
+# The sums file lives inside the release dir: a path-shaped name
+# (../, sub/dir, absolute) would read outside it.
+case "$sums_name" in
+  ''|.|..|*/*|*\\*)
+    echo "verify-release: sums-file must be a bare filename inside the release dir" >&2
+    exit 2 ;;
+esac
 sums="$dir/$sums_name"
 if [ ! -f "$sums" ]; then
   echo "verify-release: $sums not found" >&2

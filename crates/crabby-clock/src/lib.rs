@@ -21,6 +21,14 @@
 //! conversion table, and offset-difference labels — all
 //! read-gated through the agent facade.
 //!
+//! Leap-4 adds planning: calendar recurrence (daily/weekly/
+//! monthly/yearly with month-end policies) and business-day
+//! arithmetic, natural-language "when" parsing, sleep-cycle
+//! options and sleep summaries, daylight-year and DST-year
+//! analytics, alarm DST gap/fold impact, a multi-timer finish
+//! timeline, and stopwatch pace plans — read-gated through
+//! the agent facade where they apply.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -31,6 +39,7 @@ pub mod agent;
 pub mod dst;
 pub mod model;
 pub mod persist;
+pub mod planner;
 pub mod solar;
 pub mod strings;
 pub use crabby_suite_ui::png;
@@ -54,6 +63,16 @@ pub use persist::{
     backup_path, deserialize_alarms, deserialize_store, deserialize_store_at, load_alarms,
     load_store, load_store_at, save_alarms, save_store, save_store_full, serialize_alarms,
     serialize_store, serialize_store_full, ClockPrefs, Store, MAX_STORE_BYTES,
+};
+pub use planner::{
+    add_business_days, alarm_dst_days, alarm_dst_impacts, bedtime_for_alarm, bedtimes_for_wake,
+    business_days_between, daylight_change, daylight_year, dst_year_summary, is_business_day,
+    next_business_day, nth_weekday_of_month, offset_timeline, pace_plan, pace_plan_with_strategy,
+    parse_clock_time, parse_time_expression, summarize_sleep, timer_finish_timeline,
+    wake_times_for_bedtime, AlarmDstDay, AlarmDstKind, CivilDate, DaylightChange, DaylightYear,
+    DstYearSummary, MonthEndPolicy, OffsetSegment, PacePlan, PaceSplit, PaceStrategy, ParsedWhen,
+    ParsedWhenKind, Recurrence, SleepOption, SleepSummary, TimerFinish, MAX_PACE_LAPS,
+    MAX_RECURRENCE_OCCURRENCES, MAX_TIMER_TIMELINE_ENTRIES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use solar::{

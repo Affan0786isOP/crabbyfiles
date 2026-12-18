@@ -299,7 +299,10 @@ pub fn check_conf_scoped(text: &str, scope: Scope) -> Vec<String> {
         problems.push("conf is oversized (>4096 bytes)".into());
         return problems;
     }
-    if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t' && c != '\r') {
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t' && c != '\r')
+    {
         problems.push("conf contains control characters".into());
         return problems;
     }
@@ -380,11 +383,7 @@ pub enum PersistenceStatus {
     Inconsistent(String),
 }
 
-pub fn status_from_facts(
-    cmdline: &str,
-    mounts: &str,
-    label_present: bool,
-) -> PersistenceStatus {
+pub fn status_from_facts(cmdline: &str, mounts: &str, label_present: bool) -> PersistenceStatus {
     let tokens: Vec<&str> = cmdline.split_whitespace().collect();
     let opted_in = tokens.contains(&"persistence");
     let recovery = tokens.contains(&"crabby.recovery=1");
@@ -406,7 +405,9 @@ pub fn status_from_facts(
     let overlay_mounted = mounts.lines().any(|l| {
         let f: Vec<&str> = l.split_whitespace().collect();
         f.get(2) == Some(&"overlay")
-            && (f.get(1).is_some_and(|m| *m == "/home" || m.starts_with("/home/"))
+            && (f
+                .get(1)
+                .is_some_and(|m| *m == "/home" || m.starts_with("/home/"))
                 || f.get(3).is_some_and(|o| o.contains("persistence")))
     });
     if recovery && opted_in {
@@ -567,20 +568,31 @@ mod tests {
         assert!(!check_conf_scoped(FULL_UNION_CONF, Scope::HomeOnly).is_empty());
         assert!(!check_conf_scoped(TEMPLATE_CONF, Scope::FullUnion).is_empty());
         assert!(
-            !check_conf_scoped("/ union\n/home/crabby union\n", Scope::FullUnion)
-                .is_empty(),
+            !check_conf_scoped("/ union\n/home/crabby union\n", Scope::FullUnion).is_empty(),
             "mixed conf rejected"
         );
     }
 
     #[test]
     fn hostile_confs_rejected_not_normalized() {
-        assert!(!check_conf("/home/crabby/ union\n").is_empty(), "trailing slash");
-        assert!(!check_conf("/home/crabby Union\n").is_empty(), "case variant");
+        assert!(
+            !check_conf("/home/crabby/ union\n").is_empty(),
+            "trailing slash"
+        );
+        assert!(
+            !check_conf("/home/crabby Union\n").is_empty(),
+            "case variant"
+        );
         assert!(!check_conf("/home/crabby union\u{0}\n").is_empty(), "NUL");
         assert!(!check_conf(&format!("/home/crabby union {}\n", "x".repeat(300))).is_empty());
-        assert!(!check_conf(&"/home/crabby union\n".repeat(300)).is_empty(), "oversized");
-        assert!(check_conf("/home/crabby\tunion\r\n").is_empty(), "tab+CRLF ok");
+        assert!(
+            !check_conf(&"/home/crabby union\n".repeat(300)).is_empty(),
+            "oversized"
+        );
+        assert!(
+            check_conf("/home/crabby\tunion\r\n").is_empty(),
+            "tab+CRLF ok"
+        );
     }
 
     #[test]
@@ -588,7 +600,9 @@ mod tests {
         let steps = PersistencePlan::default().luks_dry_run_steps();
         assert!(steps.iter().any(|s| s.contains("cryptsetup is NOT run")));
         assert!(steps.iter().any(|s| s.contains("never argv/env/cmdline")));
-        assert!(!PersistencePlan::default().boot_params().contains("passphrase"));
+        assert!(!PersistencePlan::default()
+            .boot_params()
+            .contains("passphrase"));
         let plain = PersistencePlan {
             encryption: Encryption::None,
             ..Default::default()

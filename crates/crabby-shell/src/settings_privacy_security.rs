@@ -17,6 +17,12 @@
 //!   sharing one always needs per-report consent;
 //! - activity history is off by default, local, capped, and pruned
 //!   by retention;
+//! - default policy for new apps is ask (or deny) per kind and
+//!   can never be allow; temporary grants and queued prompts
+//!   are runtime-only and never persisted; the recent-access
+//!   log records app/kind/outcome/time only (no paths, no
+//!   coordinates, no content), is capped, pruned by retention,
+//!   and can be disabled and cleared;
 //! - agent (AI/automation) capabilities are **deny by default**,
 //!   high-risk capabilities can never hold a standing allow, every
 //!   authorization decision lands in an audit log, and reversible
@@ -233,6 +239,8 @@ pub enum Access {
     AskFirst,
     /// Files grant exists but does not cover the requested area.
     DeniedOutsideScope,
+    /// No grant, and the default policy for this kind is deny.
+    DeniedByDefault,
 }
 
 impl Access {
@@ -250,8 +258,359 @@ impl Access {
             Access::DeniedOutsideScope => {
                 "This app's file access does not cover that folder".into()
             }
+            Access::DeniedByDefault => {
+                format!("New apps are denied {} access by default", kind.label())
+            }
         }
     }
+}
+
+// ---------- default policies, temporary grants, prompts, access log ----------
+
+/// What happens for an app with no standing grant and no live
+/// temporary grant. Deliberately has no `Allow` variant: a
+/// default-allow policy would silently grant every future app
+/// sensor/file access, so it is unrepresentable here and a
+/// config asking for it is reported and ignored (see
+/// `parse_config`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultPolicy {
+    /// Prompt the user the first time each app asks.
+    Ask,
+    /// Refuse without prompting until the user grants the app
+    /// explicitly in Settings.
+    Deny,
+}
+
+impl DefaultPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            DefaultPolicy::Ask => "Ask each new app",
+            DefaultPolicy::Deny => "Deny new apps",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            DefaultPolicy::Ask => "ask",
+            DefaultPolicy::Deny => "deny",
+        }
+    }
+    /// Strict: only `ask`/`deny` (plus `prompt` as an alias for
+    /// ask). `allow` returns `None` on purpose.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "ask" | "prompt" => Some(DefaultPolicy::Ask),
+            "deny" | "denied" => Some(DefaultPolicy::Deny),
+            _ => None,
+        }
+    }
+}
+
+impl Default for DefaultPolicy {
+    fn default() -> Self {
+        DefaultPolicy::Ask
+    }
+}
+
+/// A short-lived grant: "allow once" from a prompt, or "allow
+/// for N minutes" from Settings. Temporary grants are runtime
+/// state only and are never written to config text, so a
+/// restart can never resurrect one the user forgot about.
+/// They are still inert while the global switch is off, and a
+/// standing `Deny` always beats them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TempGrant {
+    pub app_id: String,
+    pub kind: PermissionKind,
+    pub scope: Option<FileScope>,
+    /// Unix seconds; `None` means bounded only by `uses_left`.
+    pub expires_unix: Option<i64>,
+    /// Remaining uses; `None` means bounded only by expiry.
+    /// At least one of the two bounds must be present.
+    pub uses_left: Option<u32>,
+    pub granted_unix: i64,
+}
+
+impl TempGrant {
+    pub fn is_live(&self, now_unix: i64) -> bool {
+        self.expires_unix.is_none_or(|e| now_unix < e) && self.uses_left.is_none_or(|u| u > 0)
+    }
+    /// Seconds until expiry at `now_unix`, if time-bounded.
+    pub fn seconds_left(&self, now_unix: i64) -> Option<i64> {
+        self.expires_unix.map(|e| (e - now_unix).max(0))
+    }
+}
+
+/// The four answers a permission prompt offers. `*Once` answers
+/// store nothing standing; `*Always` answers write a standing
+/// grant the user can later revoke in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptChoice {
+    AllowOnce,
+    AllowAlways,
+    DenyOnce,
+    DenyAlways,
+}
+
+impl PromptChoice {
+    pub fn key(self) -> &'static str {
+        match self {
+            PromptChoice::AllowOnce => "allow_once",
+            PromptChoice::AllowAlways => "allow_always",
+            PromptChoice::DenyOnce => "deny_once",
+            PromptChoice::DenyAlways => "deny_always",
+        }
+    }
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "allow_once" | "once" => Some(PromptChoice::AllowOnce),
+            "allow_always" | "always" => Some(PromptChoice::AllowAlways),
+            "deny_once" => Some(PromptChoice::DenyOnce),
+            "deny_always" | "never" => Some(PromptChoice::DenyAlways),
+            _ => None,
+        }
+    }
+    pub fn allows(self) -> bool {
+        matches!(self, PromptChoice::AllowOnce | PromptChoice::AllowAlways)
+    }
+}
+
+/// One queued permission prompt. The shell renders it; the
+/// model only queues, deduplicates and resolves it. Prompts
+/// expire so a stale dialog can never be answered hours later
+/// for a request the app has long abandoned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionPrompt {
+    pub id: u64,
+    pub app_id: String,
+    pub kind: PermissionKind,
+    /// Files area key the app asked for, if any. Never a path.
+    pub area: Option<String>,
+    pub requested_unix: i64,
+    pub expires_unix: i64,
+}
+
+impl PermissionPrompt {
+    pub fn question(&self) -> String {
+        match self.kind {
+            PermissionKind::Files => match &self.area {
+                Some(area) => format!("Allow {} to access your {} folder?", self.app_id, area),
+                None => format!("Allow {} to access your files?", self.app_id),
+            },
+            kind => format!(
+                "Allow {} to use your {}?",
+                self.app_id,
+                kind.label().to_ascii_lowercase()
+            ),
+        }
+    }
+}
+
+/// How long a queued prompt stays answerable.
+pub const PROMPT_TTL_SECS: i64 = 120;
+/// Cap on queued prompts; a misbehaving app cannot flood the
+/// shell with dialogs (further requests are denied, logged).
+pub const MAX_PENDING_PROMPTS: usize = 16;
+/// Cap on temporary grants held at once.
+pub const MAX_TEMP_GRANTS: usize = 256;
+/// Cap on recent-access entries kept in memory.
+pub const MAX_ACCESS_ENTRIES: usize = 1000;
+/// Longest temporary grant the model will create (24 h).
+pub const MAX_TEMP_GRANT_SECS: i64 = 86_400;
+
+/// Outcome recorded for one access attempt. `Prompted` means
+/// the user had not answered yet when the attempt was logged;
+/// the resolution logs its own entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessOutcome {
+    Allowed,
+    AllowedTemporary,
+    Denied,
+    Prompted,
+}
+
+impl AccessOutcome {
+    pub fn key(self) -> &'static str {
+        match self {
+            AccessOutcome::Allowed => "allowed",
+            AccessOutcome::AllowedTemporary => "allowed_temporary",
+            AccessOutcome::Denied => "denied",
+            AccessOutcome::Prompted => "prompted",
+        }
+    }
+    pub fn is_allowed(self) -> bool {
+        matches!(
+            self,
+            AccessOutcome::Allowed | AccessOutcome::AllowedTemporary
+        )
+    }
+}
+
+/// One recent-access entry: which app touched (or tried to
+/// touch) which permission, when, and what happened. Holds no
+/// paths, coordinates, or content — `area` is a scope key such
+/// as `"documents"`, never a filesystem path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessEntry {
+    pub at_unix: i64,
+    pub app_id: String,
+    pub kind: PermissionKind,
+    pub outcome: AccessOutcome,
+    pub area: Option<String>,
+}
+
+impl AccessEntry {
+    pub fn describe(&self) -> String {
+        let what = match self.outcome {
+            AccessOutcome::Allowed => "was allowed",
+            AccessOutcome::AllowedTemporary => "was allowed once",
+            AccessOutcome::Denied => "was denied",
+            AccessOutcome::Prompted => "asked for",
+        };
+        match &self.area {
+            Some(area) => format!(
+                "{} {} {} access ({})",
+                self.app_id,
+                what,
+                self.kind.label().to_ascii_lowercase(),
+                area
+            ),
+            None => format!(
+                "{} {} {} access",
+                self.app_id,
+                what,
+                self.kind.label().to_ascii_lowercase()
+            ),
+        }
+    }
+}
+
+/// Result of `request_access`: proceed, refuse, or show the
+/// queued prompt and wait for `resolve_prompt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessRequest {
+    Allowed,
+    Denied(Access),
+    Prompt(PermissionPrompt),
+}
+
+/// Per-(app, kind) usage roll-up for the "recently used by"
+/// lists and the agent facade.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageSummary {
+    pub app_id: String,
+    pub kind: PermissionKind,
+    pub allowed: usize,
+    pub denied: usize,
+    pub prompted: usize,
+    pub last_unix: i64,
+}
+
+/// Per-kind overview card data for the permissions page header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KindOverview {
+    pub kind: PermissionKind,
+    pub global_on: bool,
+    pub default_policy: DefaultPolicy,
+    pub allowed_apps: usize,
+    pub denied_apps: usize,
+    pub ask_apps: usize,
+    pub temp_grants: usize,
+    pub pending_prompts: usize,
+    pub last_access_unix: Option<i64>,
+}
+
+/// One cell of the app x permission matrix the page renders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatrixCell {
+    pub kind: PermissionKind,
+    /// Standing decision (`Ask` when no grant row exists).
+    pub decision: Decision,
+    pub scope: Option<FileScope>,
+    pub has_temp_grant: bool,
+    pub last_access_unix: Option<i64>,
+}
+
+/// Settings navigation entry for the privacy surface: stable
+/// id, internal route, and the search keywords that should
+/// find it. Keywords are plain words; matching is substring
+/// over the joined keyword text (see `matches_privacy_query`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivacyNavEntry {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub route: &'static str,
+    pub keywords: &'static str,
+}
+
+pub const PRIVACY_NAV: [PrivacyNavEntry; 6] = [
+    PrivacyNavEntry {
+        id: "privacy.permissions",
+        label: "App permissions",
+        route: "@settings/privacy-security/permissions",
+        keywords: "permissions camera microphone mic location files folders grant revoke allow deny ask default policy",
+    },
+    PrivacyNavEntry {
+        id: "privacy.recent-access",
+        label: "Recent permission access",
+        route: "@settings/privacy-security/recent-access",
+        keywords: "recent access usage history who used camera microphone location log",
+    },
+    PrivacyNavEntry {
+        id: "privacy.agent-access",
+        label: "Agent permissions",
+        route: "@settings/privacy-security/agent",
+        keywords: "agent ai automation capabilities audit undo allow once",
+    },
+    PrivacyNavEntry {
+        id: "privacy.activity",
+        label: "Activity history",
+        route: "@settings/privacy-security/activity",
+        keywords: "activity history timeline record clear retention",
+    },
+    PrivacyNavEntry {
+        id: "privacy.diagnostics",
+        label: "Diagnostics & telemetry",
+        route: "@settings/privacy-security/diagnostics",
+        keywords: "telemetry diagnostics crash reports data collection feedback",
+    },
+    PrivacyNavEntry {
+        id: "privacy.security-status",
+        label: "Security status",
+        route: "@settings/privacy-security/status",
+        keywords: "firewall antivirus encryption disk lock screen protection scan",
+    },
+];
+
+/// Every keyword that should surface the privacy page in
+/// settings search, deduplicated, in nav order.
+pub fn privacy_search_keywords() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for entry in PRIVACY_NAV {
+        for word in entry.keywords.split_whitespace() {
+            if !out.contains(&word) {
+                out.push(word);
+            }
+        }
+    }
+    out
+}
+
+/// Nav entries matching a settings-search query. Empty query
+/// matches everything; otherwise every whitespace-separated
+/// term must appear in the label or keywords.
+pub fn matches_privacy_query(query: &str) -> Vec<&'static PrivacyNavEntry> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    PRIVACY_NAV
+        .iter()
+        .filter(|e| {
+            let hay = format!("{} {}", e.label, e.keywords).to_ascii_lowercase();
+            terms.iter().all(|t| hay.contains(t.as_str()))
+        })
+        .collect()
 }
 
 // ---------- telemetry, diagnostics, activity history ----------
@@ -726,12 +1085,28 @@ pub struct PrivacySecuritySettings {
     /// (allowed, but warned on). Clamped to 0..=240.
     pub auto_lock_minutes: u16,
     pub require_password_on_wake: bool,
+    // Default policy for apps with no grant, per kind.
+    default_camera: DefaultPolicy,
+    default_microphone: DefaultPolicy,
+    default_location: DefaultPolicy,
+    default_files: DefaultPolicy,
+    /// Recent-access log switch. On by default so the user can
+    /// see which app used a sensor; entries hold no paths,
+    /// coordinates or content, and turning it off stops all
+    /// recording (clearing is a separate, explicit action).
+    pub access_log_enabled: bool,
+    /// Clamped to 1..=90 days.
+    pub access_log_retention_days: u16,
     // Probe-supplied status; not persisted in the config text.
     pub encryption: EncryptionStatus,
     pub protection: ProtectionStatus,
     app_grants: Vec<AppGrant>,
     agent_grants: Vec<AgentGrant>,
     activity_entries: Vec<ActivityEntry>,
+    temp_grants: Vec<TempGrant>,
+    prompts: Vec<PermissionPrompt>,
+    access_log: Vec<AccessEntry>,
+    next_prompt_id: u64,
     audit: Vec<AuditEntry>,
     undo_stack: Vec<UndoEntry>,
     next_seq: u64,
@@ -749,11 +1124,21 @@ impl Default for PrivacySecuritySettings {
             activity: ActivityHistory::default(),
             auto_lock_minutes: 5,
             require_password_on_wake: true,
+            default_camera: DefaultPolicy::Ask,
+            default_microphone: DefaultPolicy::Ask,
+            default_location: DefaultPolicy::Ask,
+            default_files: DefaultPolicy::Ask,
+            access_log_enabled: true,
+            access_log_retention_days: 7,
             encryption: EncryptionStatus::default(),
             protection: ProtectionStatus::default(),
             app_grants: Vec::new(),
             agent_grants: Vec::new(),
             activity_entries: Vec::new(),
+            temp_grants: Vec::new(),
+            prompts: Vec::new(),
+            access_log: Vec::new(),
+            next_prompt_id: 1,
             audit: Vec::new(),
             undo_stack: Vec::new(),
             next_seq: 1,
@@ -891,7 +1276,10 @@ impl PrivacySecuritySettings {
         }
         match self.app_decision(app_id, kind) {
             Decision::Deny => Access::DeniedByUser,
-            Decision::Ask => Access::AskFirst,
+            Decision::Ask => match self.default_policy(kind) {
+                DefaultPolicy::Ask => Access::AskFirst,
+                DefaultPolicy::Deny => Access::DeniedByDefault,
+            },
             Decision::Allow => {
                 if kind == PermissionKind::Files {
                     let scope = self
@@ -1305,6 +1693,610 @@ impl PrivacySecuritySettings {
     }
 }
 
+// ---------- default policies, temporary grants, prompts, access log ----------
+
+impl PrivacySecuritySettings {
+    fn policy_slot(&mut self, kind: PermissionKind) -> &mut DefaultPolicy {
+        match kind {
+            PermissionKind::Camera => &mut self.default_camera,
+            PermissionKind::Microphone => &mut self.default_microphone,
+            PermissionKind::Location => &mut self.default_location,
+            PermissionKind::Files => &mut self.default_files,
+        }
+    }
+
+    pub fn default_policy(&self, kind: PermissionKind) -> DefaultPolicy {
+        match kind {
+            PermissionKind::Camera => self.default_camera,
+            PermissionKind::Microphone => self.default_microphone,
+            PermissionKind::Location => self.default_location,
+            PermissionKind::Files => self.default_files,
+        }
+    }
+
+    /// Set the default policy for new apps. There is no allow
+    /// variant to pass (see `DefaultPolicy`); the string form
+    /// used by config/agent callers goes through
+    /// `set_default_policy_key`, which rejects `"allow"`.
+    pub fn set_default_policy(&mut self, kind: PermissionKind, policy: DefaultPolicy) {
+        *self.policy_slot(kind) = policy;
+    }
+
+    pub fn set_default_policy_key(&mut self, kind: PermissionKind, key: &str) -> Result<(), Issue> {
+        match DefaultPolicy::from_key(key) {
+            Some(policy) => {
+                self.set_default_policy(kind, policy);
+                Ok(())
+            }
+            None => Err(Issue::error(
+                "default-policy-allow-forbidden",
+                format!(
+                    "{key:?} is not a default policy; new apps are asked or denied, never allowed by default"
+                ),
+            )),
+        }
+    }
+
+    // ----- temporary grants -----
+
+    pub fn temp_grants(&self) -> &[TempGrant] {
+        &self.temp_grants
+    }
+
+    /// Live temporary grants only, at `now_unix`.
+    pub fn live_temp_grants(&self, now_unix: i64) -> Vec<&TempGrant> {
+        self.temp_grants
+            .iter()
+            .filter(|g| g.is_live(now_unix))
+            .collect()
+    }
+
+    fn validate_temp(
+        &self,
+        app_id: &str,
+        kind: PermissionKind,
+        scope: Option<FileScope>,
+    ) -> Result<String, Issue> {
+        let app_id = app_id.trim();
+        if !valid_app_id(app_id) {
+            return Err(Issue::error(
+                "invalid-app-id",
+                format!("{app_id:?} is not a valid app id"),
+            ));
+        }
+        if kind != PermissionKind::Files && scope.is_some() {
+            return Err(Issue::error(
+                "scope-not-applicable",
+                format!("{} grants do not take a file scope", kind.label()),
+            ));
+        }
+        if kind == PermissionKind::Files && scope.is_none() {
+            return Err(Issue::error(
+                "files-scope-required",
+                "Allowing file access requires choosing a folder scope",
+            ));
+        }
+        Ok(app_id.to_string())
+    }
+
+    /// Grant `app_id` access for the next `minutes` minutes
+    /// (clamped to 1 minute..=24 hours). Replaces any existing
+    /// temporary grant for the same app+kind.
+    pub fn grant_temporary_minutes(
+        &mut self,
+        app_id: &str,
+        kind: PermissionKind,
+        scope: Option<FileScope>,
+        minutes: i64,
+        now_unix: i64,
+    ) -> Result<(), Issue> {
+        let app_id = self.validate_temp(app_id, kind, scope)?;
+        let secs = (minutes.saturating_mul(60)).clamp(60, MAX_TEMP_GRANT_SECS);
+        self.push_temp(TempGrant {
+            app_id,
+            kind,
+            scope: if kind == PermissionKind::Files {
+                scope
+            } else {
+                None
+            },
+            expires_unix: Some(now_unix.saturating_add(secs)),
+            uses_left: None,
+            granted_unix: now_unix,
+        });
+        Ok(())
+    }
+
+    /// Grant exactly `uses` accesses (clamped to 1..=100).
+    pub fn grant_temporary_uses(
+        &mut self,
+        app_id: &str,
+        kind: PermissionKind,
+        scope: Option<FileScope>,
+        uses: u32,
+        now_unix: i64,
+    ) -> Result<(), Issue> {
+        let app_id = self.validate_temp(app_id, kind, scope)?;
+        self.push_temp(TempGrant {
+            app_id,
+            kind,
+            scope: if kind == PermissionKind::Files {
+                scope
+            } else {
+                None
+            },
+            expires_unix: None,
+            uses_left: Some(uses.clamp(1, 100)),
+            granted_unix: now_unix,
+        });
+        Ok(())
+    }
+
+    fn push_temp(&mut self, grant: TempGrant) {
+        self.temp_grants
+            .retain(|g| !(g.app_id == grant.app_id && g.kind == grant.kind));
+        self.temp_grants.push(grant);
+        if self.temp_grants.len() > MAX_TEMP_GRANTS {
+            let excess = self.temp_grants.len() - MAX_TEMP_GRANTS;
+            self.temp_grants.drain(..excess);
+        }
+    }
+
+    pub fn revoke_temporary(&mut self, app_id: &str, kind: PermissionKind) -> bool {
+        let before = self.temp_grants.len();
+        self.temp_grants
+            .retain(|g| !(g.app_id == app_id && g.kind == kind));
+        self.temp_grants.len() != before
+    }
+
+    /// Drop expired/exhausted temporary grants and stale
+    /// prompts. Returns how many of each were removed.
+    pub fn prune_transient(&mut self, now_unix: i64) -> (usize, usize) {
+        let before = self.temp_grants.len();
+        self.temp_grants.retain(|g| g.is_live(now_unix));
+        let grants = before - self.temp_grants.len();
+        let before = self.prompts.len();
+        self.prompts.retain(|p| now_unix < p.expires_unix);
+        (grants, before - self.prompts.len())
+    }
+
+    fn live_temp(&self, app_id: &str, kind: PermissionKind, now_unix: i64) -> Option<&TempGrant> {
+        self.temp_grants
+            .iter()
+            .find(|g| g.app_id == app_id && g.kind == kind && g.is_live(now_unix))
+    }
+
+    /// Effective access at a point in time, including temporary
+    /// grants and the default policy. Order: global switch,
+    /// standing deny, standing allow (scope-checked), live
+    /// temporary grant (scope-checked), default policy.
+    /// Read-only: use `request_access` to consume a use and
+    /// log the attempt.
+    pub fn check_app_at(
+        &self,
+        app_id: &str,
+        kind: PermissionKind,
+        area: Option<&str>,
+        now_unix: i64,
+    ) -> Access {
+        if !self.global_enabled(kind) {
+            return Access::DeniedGlobalOff;
+        }
+        match self.app_decision(app_id, kind) {
+            Decision::Deny => return Access::DeniedByUser,
+            Decision::Allow => {
+                return self.scope_check(kind, self.grant_scope(app_id, kind), area);
+            }
+            Decision::Ask => {}
+        }
+        if let Some(temp) = self.live_temp(app_id, kind, now_unix) {
+            return self.scope_check(kind, temp.scope, area);
+        }
+        match self.default_policy(kind) {
+            DefaultPolicy::Ask => Access::AskFirst,
+            DefaultPolicy::Deny => Access::DeniedByDefault,
+        }
+    }
+
+    fn grant_scope(&self, app_id: &str, kind: PermissionKind) -> Option<FileScope> {
+        self.app_grants
+            .iter()
+            .find(|g| g.app_id == app_id && g.kind == kind)
+            .and_then(|g| g.scope)
+    }
+
+    fn scope_check(
+        &self,
+        kind: PermissionKind,
+        scope: Option<FileScope>,
+        area: Option<&str>,
+    ) -> Access {
+        if kind != PermissionKind::Files {
+            return Access::Allowed;
+        }
+        match (scope, area) {
+            (Some(s), Some(a)) if !s.covers(a) => Access::DeniedOutsideScope,
+            (None, _) => Access::AskFirst,
+            _ => Access::Allowed,
+        }
+    }
+
+    // ----- access requests & prompts -----
+
+    pub fn pending_prompts(&self) -> &[PermissionPrompt] {
+        &self.prompts
+    }
+
+    /// One app asking for access right now. Allowed/denied
+    /// attempts are logged; an `AskFirst` outcome queues (or
+    /// reuses) a prompt instead of granting anything. A live
+    /// use-bounded temporary grant is consumed here, and only
+    /// here, so peeking with `check_app_at` never burns a use.
+    pub fn request_access(
+        &mut self,
+        app_id: &str,
+        kind: PermissionKind,
+        area: Option<&str>,
+        now_unix: i64,
+    ) -> AccessRequest {
+        let app_id = app_id.trim();
+        if !valid_app_id(app_id) {
+            self.record_access(now_unix, app_id, kind, AccessOutcome::Denied, area);
+            return AccessRequest::Denied(Access::DeniedByUser);
+        }
+        self.prune_transient(now_unix);
+        let access = self.check_app_at(app_id, kind, area, now_unix);
+        match access {
+            Access::Allowed => {
+                let temporary = self.app_decision(app_id, kind) != Decision::Allow;
+                if temporary {
+                    self.consume_temp_use(app_id, kind);
+                }
+                self.record_access(
+                    now_unix,
+                    app_id,
+                    kind,
+                    if temporary {
+                        AccessOutcome::AllowedTemporary
+                    } else {
+                        AccessOutcome::Allowed
+                    },
+                    area,
+                );
+                AccessRequest::Allowed
+            }
+            Access::AskFirst => {
+                if let Some(existing) = self
+                    .prompts
+                    .iter()
+                    .find(|p| p.app_id == app_id && p.kind == kind)
+                    .cloned()
+                {
+                    return AccessRequest::Prompt(existing);
+                }
+                if self.prompts.len() >= MAX_PENDING_PROMPTS {
+                    self.record_access(now_unix, app_id, kind, AccessOutcome::Denied, area);
+                    return AccessRequest::Denied(Access::AskFirst);
+                }
+                let prompt = PermissionPrompt {
+                    id: self.next_prompt_id,
+                    app_id: app_id.to_string(),
+                    kind,
+                    area: area.map(|a| a.trim().to_ascii_lowercase()),
+                    requested_unix: now_unix,
+                    expires_unix: now_unix.saturating_add(PROMPT_TTL_SECS),
+                };
+                self.next_prompt_id += 1;
+                self.prompts.push(prompt.clone());
+                self.record_access(now_unix, app_id, kind, AccessOutcome::Prompted, area);
+                AccessRequest::Prompt(prompt)
+            }
+            denied => {
+                self.record_access(now_unix, app_id, kind, AccessOutcome::Denied, area);
+                AccessRequest::Denied(denied)
+            }
+        }
+    }
+
+    fn consume_temp_use(&mut self, app_id: &str, kind: PermissionKind) {
+        if let Some(g) = self
+            .temp_grants
+            .iter_mut()
+            .find(|g| g.app_id == app_id && g.kind == kind)
+        {
+            if let Some(uses) = g.uses_left.as_mut() {
+                *uses = uses.saturating_sub(1);
+            }
+        }
+        self.temp_grants
+            .retain(|g| g.uses_left.is_none_or(|u| u > 0));
+    }
+
+    /// Answer a queued prompt. `scope` is required to allow
+    /// Files (once or always) and rejected for other kinds.
+    /// Returns the access the app now has for the area it
+    /// asked about; the caller re-runs its request.
+    pub fn resolve_prompt(
+        &mut self,
+        prompt_id: u64,
+        choice: PromptChoice,
+        scope: Option<FileScope>,
+        now_unix: i64,
+    ) -> Result<Access, Issue> {
+        let Some(pos) = self.prompts.iter().position(|p| p.id == prompt_id) else {
+            return Err(Issue::error(
+                "prompt-not-found",
+                format!("no pending permission prompt {prompt_id}"),
+            ));
+        };
+        let prompt = self.prompts[pos].clone();
+        if now_unix >= prompt.expires_unix {
+            self.prompts.remove(pos);
+            return Err(Issue::error(
+                "prompt-expired",
+                "this permission prompt expired; the app must ask again",
+            ));
+        }
+        if choice.allows() {
+            // Validate before consuming the prompt, so a missing
+            // file scope leaves the prompt answerable.
+            self.validate_temp(&prompt.app_id, prompt.kind, scope)?;
+        }
+        self.prompts.remove(pos);
+        match choice {
+            PromptChoice::AllowOnce => {
+                self.grant_temporary_uses(&prompt.app_id, prompt.kind, scope, 1, now_unix)?;
+            }
+            PromptChoice::AllowAlways => {
+                self.set_app_permission(&prompt.app_id, prompt.kind, Decision::Allow, scope)?;
+            }
+            PromptChoice::DenyOnce => {}
+            PromptChoice::DenyAlways => {
+                self.set_app_permission(&prompt.app_id, prompt.kind, Decision::Deny, None)?;
+            }
+        }
+        let access = self.check_app_at(
+            &prompt.app_id,
+            prompt.kind,
+            prompt.area.as_deref(),
+            now_unix,
+        );
+        self.record_access(
+            now_unix,
+            &prompt.app_id,
+            prompt.kind,
+            if choice.allows() && access.is_allowed() {
+                AccessOutcome::Allowed
+            } else {
+                AccessOutcome::Denied
+            },
+            prompt.area.as_deref(),
+        );
+        Ok(access)
+    }
+
+    /// Dismiss a prompt without answering (treated as deny
+    /// once; nothing is stored).
+    pub fn dismiss_prompt(&mut self, prompt_id: u64) -> bool {
+        let before = self.prompts.len();
+        self.prompts.retain(|p| p.id != prompt_id);
+        self.prompts.len() != before
+    }
+
+    // ----- recent-access log -----
+
+    pub fn access_log(&self) -> &[AccessEntry] {
+        &self.access_log
+    }
+
+    /// Record one attempt. Stores nothing while the log is
+    /// disabled. Area is normalised to a scope key; anything
+    /// path-like is dropped rather than stored.
+    pub fn record_access(
+        &mut self,
+        now_unix: i64,
+        app_id: &str,
+        kind: PermissionKind,
+        outcome: AccessOutcome,
+        area: Option<&str>,
+    ) -> bool {
+        if !self.access_log_enabled {
+            return false;
+        }
+        let area = area.and_then(|a| {
+            let a = a.trim().to_ascii_lowercase();
+            FileScope::from_key(&a).map(|_| a)
+        });
+        self.access_log.push(AccessEntry {
+            at_unix: now_unix,
+            app_id: app_id.trim().chars().take(128).collect(),
+            kind,
+            outcome,
+            area,
+        });
+        self.prune_access_log(now_unix);
+        true
+    }
+
+    /// Drop entries past retention or over the cap.
+    pub fn prune_access_log(&mut self, now_unix: i64) -> usize {
+        let before = self.access_log.len();
+        let cutoff = now_unix - i64::from(self.access_log_retention_days.clamp(1, 90)) * 86_400;
+        self.access_log.retain(|e| e.at_unix >= cutoff);
+        if self.access_log.len() > MAX_ACCESS_ENTRIES {
+            let excess = self.access_log.len() - MAX_ACCESS_ENTRIES;
+            self.access_log.drain(..excess);
+        }
+        before - self.access_log.len()
+    }
+
+    pub fn clear_access_log(&mut self) -> usize {
+        let n = self.access_log.len();
+        self.access_log.clear();
+        n
+    }
+
+    /// Newest-first recent entries, optionally filtered.
+    pub fn recent_access(
+        &self,
+        kind: Option<PermissionKind>,
+        app_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<&AccessEntry> {
+        self.access_log
+            .iter()
+            .rev()
+            .filter(|e| kind.is_none_or(|k| e.kind == k))
+            .filter(|e| app_id.is_none_or(|a| e.app_id == a))
+            .take(limit)
+            .collect()
+    }
+
+    /// Apps that were allowed `kind` since `since_unix`,
+    /// most recent first, deduplicated.
+    pub fn apps_recently_using(&self, kind: PermissionKind, since_unix: i64) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for e in self.access_log.iter().rev() {
+            if e.kind == kind && e.at_unix >= since_unix && e.outcome.is_allowed() {
+                if !out.contains(&e.app_id.as_str()) {
+                    out.push(e.app_id.as_str());
+                }
+            }
+        }
+        out
+    }
+
+    /// Usage roll-up since `since_unix`, busiest first.
+    pub fn usage_summary(&self, since_unix: i64) -> Vec<UsageSummary> {
+        let mut out: Vec<UsageSummary> = Vec::new();
+        for e in self.access_log.iter().filter(|e| e.at_unix >= since_unix) {
+            let row = match out
+                .iter_mut()
+                .find(|u: &&mut UsageSummary| u.app_id == e.app_id && u.kind == e.kind)
+            {
+                Some(r) => r,
+                None => {
+                    out.push(UsageSummary {
+                        app_id: e.app_id.clone(),
+                        kind: e.kind,
+                        allowed: 0,
+                        denied: 0,
+                        prompted: 0,
+                        last_unix: e.at_unix,
+                    });
+                    out.last_mut().expect("just pushed")
+                }
+            };
+            match e.outcome {
+                AccessOutcome::Allowed | AccessOutcome::AllowedTemporary => row.allowed += 1,
+                AccessOutcome::Denied => row.denied += 1,
+                AccessOutcome::Prompted => row.prompted += 1,
+            }
+            row.last_unix = row.last_unix.max(e.at_unix);
+        }
+        out.sort_by(|a, b| {
+            (b.allowed + b.denied + b.prompted)
+                .cmp(&(a.allowed + a.denied + a.prompted))
+                .then(b.last_unix.cmp(&a.last_unix))
+                .then(a.app_id.cmp(&b.app_id))
+        });
+        out
+    }
+
+    pub fn last_access_unix(&self, app_id: &str, kind: PermissionKind) -> Option<i64> {
+        self.access_log
+            .iter()
+            .rev()
+            .find(|e| e.app_id == app_id && e.kind == kind && e.outcome.is_allowed())
+            .map(|e| e.at_unix)
+    }
+
+    // ----- overviews for the page / facade -----
+
+    pub fn kind_overview(&self, kind: PermissionKind, now_unix: i64) -> KindOverview {
+        KindOverview {
+            kind,
+            global_on: self.global_enabled(kind),
+            default_policy: self.default_policy(kind),
+            allowed_apps: self.apps_with(kind, Decision::Allow).len(),
+            denied_apps: self.apps_with(kind, Decision::Deny).len(),
+            ask_apps: self.apps_with(kind, Decision::Ask).len(),
+            temp_grants: self
+                .temp_grants
+                .iter()
+                .filter(|g| g.kind == kind && g.is_live(now_unix))
+                .count(),
+            pending_prompts: self.prompts.iter().filter(|p| p.kind == kind).count(),
+            last_access_unix: self
+                .access_log
+                .iter()
+                .rev()
+                .find(|e| e.kind == kind && e.outcome.is_allowed())
+                .map(|e| e.at_unix),
+        }
+    }
+
+    pub fn permission_overview(&self, now_unix: i64) -> Vec<KindOverview> {
+        PermissionKind::ALL
+            .iter()
+            .map(|k| self.kind_overview(*k, now_unix))
+            .collect()
+    }
+
+    /// The app x permission matrix row for one app.
+    pub fn app_matrix(&self, app_id: &str, now_unix: i64) -> Vec<MatrixCell> {
+        PermissionKind::ALL
+            .iter()
+            .map(|kind| MatrixCell {
+                kind: *kind,
+                decision: self.app_decision(app_id, *kind),
+                scope: self.grant_scope(app_id, *kind),
+                has_temp_grant: self.live_temp(app_id, *kind, now_unix).is_some(),
+                last_access_unix: self.last_access_unix(app_id, *kind),
+            })
+            .collect()
+    }
+
+    /// Every app id the page should list: standing grants,
+    /// temporary grants and recent access, sorted.
+    pub fn known_app_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let push = |id: &str, out: &mut Vec<String>| {
+            if valid_app_id(id) && !out.iter().any(|x| x == id) {
+                out.push(id.to_string());
+            }
+        };
+        for g in &self.app_grants {
+            push(&g.app_id, &mut out);
+        }
+        for g in &self.temp_grants {
+            push(&g.app_id, &mut out);
+        }
+        for e in &self.access_log {
+            push(&e.app_id, &mut out);
+        }
+        out.sort();
+        out
+    }
+
+    /// Reset every app permission to the private defaults:
+    /// standing and temporary grants gone, prompts dismissed,
+    /// default policies back to Ask. Global switches and the
+    /// access log are left alone (separate user choices).
+    /// Returns (standing removed, temporary removed).
+    pub fn reset_app_permissions(&mut self) -> (usize, usize) {
+        let standing = self.app_grants.len();
+        let temp = self.temp_grants.len();
+        self.app_grants.clear();
+        self.temp_grants.clear();
+        self.prompts.clear();
+        for kind in PermissionKind::ALL {
+            self.set_default_policy(kind, DefaultPolicy::Ask);
+        }
+        (standing, temp)
+    }
+}
+
 // ---------- validation & sanitization ----------
 
 impl PrivacySecuritySettings {
@@ -1447,6 +2439,53 @@ impl PrivacySecuritySettings {
                 ));
             }
         }
+        if !(1..=90).contains(&self.access_log_retention_days) {
+            issues.push(Issue::warn(
+                "access-log-retention-range",
+                "Recent-access retention must be 1..=90 days",
+            ));
+        }
+        for g in &self.temp_grants {
+            if !valid_app_id(&g.app_id) {
+                issues.push(Issue::error(
+                    "invalid-app-id",
+                    format!(
+                        "{:?} is not a valid app id; temporary grant will be dropped",
+                        g.app_id
+                    ),
+                ));
+            }
+            if g.expires_unix.is_none() && g.uses_left.is_none() {
+                issues.push(Issue::error(
+                    "temp-grant-unbounded",
+                    format!(
+                        "Temporary {} grant for {} has no expiry and no use limit; dropped",
+                        g.kind.label(),
+                        g.app_id
+                    ),
+                ));
+            }
+            if g.kind == PermissionKind::Files && g.scope.is_none() {
+                issues.push(Issue::error(
+                    "files-scope-required",
+                    format!(
+                        "Temporary file grant for {} has no folder scope; dropped",
+                        g.app_id
+                    ),
+                ));
+            }
+            if !g.is_live(now_unix) {
+                issues.push(Issue::new(
+                    Severity::Info,
+                    "temp-grant-expired",
+                    format!(
+                        "Temporary {} grant for {} has expired",
+                        g.kind.label(),
+                        g.app_id
+                    ),
+                ));
+            }
+        }
         let (health, reasons) = self.protection_health(now_unix);
         if health == Health::Critical || health == Health::Warning {
             for r in reasons {
@@ -1501,6 +2540,18 @@ impl PrivacySecuritySettings {
         }
         kept.sort_by_key(|g| g.capability.key());
         self.agent_grants = kept;
+        // Temporary grants: only bounded, scoped, valid, live
+        // ones survive; sanitize never extends one.
+        self.access_log_retention_days = self.access_log_retention_days.clamp(1, 90);
+        self.temp_grants.retain(|g| {
+            valid_app_id(&g.app_id)
+                && g.is_live(now_unix)
+                && (g.expires_unix.is_some() || g.uses_left.is_some())
+                && (g.kind != PermissionKind::Files || g.scope.is_some())
+                && (g.kind == PermissionKind::Files || g.scope.is_none())
+        });
+        self.prompts.retain(|p| now_unix < p.expires_unix);
+        self.prune_access_log(now_unix);
         issues
     }
 }
@@ -1594,6 +2645,28 @@ impl PrivacySecuritySettings {
                 "security.require_password_on_wake" => {
                     bool_field(&mut s.require_password_on_wake, &mut issues)
                 }
+                "privacy.default_policy.camera"
+                | "privacy.default_policy.microphone"
+                | "privacy.default_policy.location"
+                | "privacy.default_policy.files" => {
+                    let kind =
+                        PermissionKind::from_key(key.trim_start_matches("privacy.default_policy."))
+                            .expect("static config key");
+                    if let Err(issue) = s.set_default_policy_key(kind, value) {
+                        issues.push(Issue::warn(
+                            "config-invalid-default-policy",
+                            format!("{key}={value:?} ignored: {}", issue.message),
+                        ));
+                    }
+                }
+                "privacy.access_log.enabled" => bool_field(&mut s.access_log_enabled, &mut issues),
+                "privacy.access_log.retention_days" => match value.parse::<i64>() {
+                    Ok(n) => s.access_log_retention_days = n.clamp(0, i64::from(u16::MAX)) as u16,
+                    Err(_) => issues.push(Issue::warn(
+                        "config-invalid-number",
+                        format!("{key}={value:?} is not a number; keeping the default"),
+                    )),
+                },
                 "app_permission" => {
                     let parts: Vec<&str> = value.split(':').collect();
                     let parsed = (|| {
@@ -1689,6 +2762,21 @@ impl PrivacySecuritySettings {
             "security.auto_lock_minutes={}\n",
             self.auto_lock_minutes
         ));
+        for kind in PermissionKind::ALL {
+            out.push_str(&format!(
+                "privacy.default_policy.{}={}\n",
+                kind.key(),
+                self.default_policy(kind).key()
+            ));
+        }
+        out.push_str(&format!(
+            "privacy.access_log.enabled={}\n",
+            self.access_log_enabled
+        ));
+        out.push_str(&format!(
+            "privacy.access_log.retention_days={}\n",
+            self.access_log_retention_days
+        ));
         out.push_str(&format!(
             "security.require_password_on_wake={}\n",
             self.require_password_on_wake
@@ -1782,6 +2870,50 @@ impl PrivacySecuritySettings {
                 false,
             ));
         }
+        for kind in PermissionKind::ALL {
+            let overview = self.kind_overview(kind, now_unix);
+            rows.push(Row {
+                id: match kind {
+                    PermissionKind::Camera => "privacy.default.camera",
+                    PermissionKind::Microphone => "privacy.default.microphone",
+                    PermissionKind::Location => "privacy.default.location",
+                    PermissionKind::Files => "privacy.default.files",
+                },
+                section: "App permissions",
+                label: format!("New apps: {} access", kind.label()),
+                desc: format!(
+                    "{}; {} allowed, {} denied, {} temporary grant(s), {} pending prompt(s)",
+                    overview.default_policy.label(),
+                    overview.allowed_apps,
+                    overview.denied_apps,
+                    overview.temp_grants,
+                    overview.pending_prompts
+                ),
+                kind: RowKind::Info(overview.default_policy.key().into()),
+            });
+        }
+        rows.push(toggle_row(
+            "privacy.access_log.enabled",
+            "Recent access",
+            "Record recent permission access",
+            format!(
+                "Which app used camera, microphone, location or files; local only, kept {} day(s), no paths or content; {} recorded",
+                self.access_log_retention_days,
+                self.access_log.len()
+            ),
+            self.access_log_enabled,
+            false,
+        ));
+        rows.push(Row {
+            id: "privacy.access_log.clear",
+            section: "Recent access",
+            label: "Clear recent access".into(),
+            desc: match self.recent_access(None, None, 1).first() {
+                Some(e) => format!("Latest: {}", e.describe()),
+                None => "Nothing recorded yet".into(),
+            },
+            kind: RowKind::Info(format!("{} entries", self.access_log.len())),
+        });
         rows.push(toggle_row(
             "privacy.telemetry",
             "Telemetry & diagnostics",
@@ -1912,6 +3044,29 @@ impl PrivacySecuritySettings {
                 format!("Activity history {}", on_off(self.activity.enabled))
             }
             "activity.clear" => format!("Cleared {} activity entries", self.clear_activity()),
+            "privacy.default.camera"
+            | "privacy.default.microphone"
+            | "privacy.default.location"
+            | "privacy.default.files" => {
+                let kind = PermissionKind::from_key(id.trim_start_matches("privacy.default."))
+                    .expect("static row id");
+                let next = match self.default_policy(kind) {
+                    DefaultPolicy::Ask => DefaultPolicy::Deny,
+                    DefaultPolicy::Deny => DefaultPolicy::Ask,
+                };
+                self.set_default_policy(kind, next);
+                format!("New apps: {} access - {}", kind.label(), next.label())
+            }
+            "privacy.access_log.enabled" => {
+                self.access_log_enabled = !self.access_log_enabled;
+                format!(
+                    "Recent permission access recording {}",
+                    on_off(self.access_log_enabled)
+                )
+            }
+            "privacy.access_log.clear" => {
+                format!("Cleared {} recent-access entries", self.clear_access_log())
+            }
             _ => String::new(),
         }
     }
@@ -2383,5 +3538,541 @@ not a config line
         );
         assert!(!redact_summary(&"x ".repeat(200)).chars().count() > 160);
         assert_eq!(redact_summary("plain summary"), "plain summary");
+    }
+
+    // ----- Leap-9: default policies, temp grants, prompts, access log -----
+
+    fn cam_on() -> PrivacySecuritySettings {
+        let mut s = PrivacySecuritySettings::default();
+        s.set_global(PermissionKind::Camera, true);
+        s
+    }
+
+    #[test]
+    fn default_policy_ask_then_deny_never_allow() {
+        let mut s = cam_on();
+        assert_eq!(s.default_policy(PermissionKind::Camera), DefaultPolicy::Ask);
+        assert_eq!(
+            s.check_app("org.example.App", PermissionKind::Camera, None),
+            Access::AskFirst
+        );
+        s.set_default_policy(PermissionKind::Camera, DefaultPolicy::Deny);
+        assert_eq!(
+            s.check_app("org.example.App", PermissionKind::Camera, None),
+            Access::DeniedByDefault
+        );
+        assert_eq!(
+            s.check_app_at("org.example.App", PermissionKind::Camera, None, NOW),
+            Access::DeniedByDefault
+        );
+        // "allow" is not a default policy, by key or by config.
+        assert!(s
+            .set_default_policy_key(PermissionKind::Camera, "allow")
+            .is_err());
+        assert_eq!(
+            s.default_policy(PermissionKind::Camera),
+            DefaultPolicy::Deny
+        );
+        let (parsed, issues) =
+            PrivacySecuritySettings::parse_config("privacy.default_policy.camera=allow\n", NOW);
+        assert_eq!(
+            parsed.default_policy(PermissionKind::Camera),
+            DefaultPolicy::Ask
+        );
+        assert!(issues
+            .iter()
+            .any(|i| i.code == "config-invalid-default-policy"));
+        // A standing grant still wins over a deny default.
+        s.set_app_permission(
+            "org.example.App",
+            PermissionKind::Camera,
+            Decision::Allow,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            s.check_app_at("org.example.App", PermissionKind::Camera, None, NOW),
+            Access::Allowed
+        );
+    }
+
+    #[test]
+    fn temporary_minutes_grant_expires_and_is_inert_when_global_off() {
+        let mut s = cam_on();
+        s.grant_temporary_minutes("org.example.App", PermissionKind::Camera, None, 15, NOW)
+            .unwrap();
+        assert_eq!(
+            s.check_app_at("org.example.App", PermissionKind::Camera, None, NOW + 60),
+            Access::Allowed
+        );
+        assert_eq!(
+            s.check_app_at(
+                "org.example.App",
+                PermissionKind::Camera,
+                None,
+                NOW + 15 * 60
+            ),
+            Access::AskFirst
+        );
+        // Global off beats a live temporary grant.
+        s.set_global(PermissionKind::Camera, false);
+        assert_eq!(
+            s.check_app_at("org.example.App", PermissionKind::Camera, None, NOW + 60),
+            Access::DeniedGlobalOff
+        );
+        // Standing deny beats a live temporary grant.
+        s.set_global(PermissionKind::Camera, true);
+        s.set_app_permission(
+            "org.example.App",
+            PermissionKind::Camera,
+            Decision::Deny,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            s.check_app_at("org.example.App", PermissionKind::Camera, None, NOW + 60),
+            Access::DeniedByUser
+        );
+        assert!(s.revoke_temporary("org.example.App", PermissionKind::Camera));
+        assert!(!s.revoke_temporary("org.example.App", PermissionKind::Camera));
+    }
+
+    #[test]
+    fn temporary_grant_bounds_are_clamped_and_validated() {
+        let mut s = cam_on();
+        s.grant_temporary_minutes(
+            "org.example.App",
+            PermissionKind::Camera,
+            None,
+            100_000,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            s.temp_grants()[0].seconds_left(NOW),
+            Some(MAX_TEMP_GRANT_SECS)
+        );
+        assert!(s
+            .grant_temporary_minutes("../evil", PermissionKind::Camera, None, 5, NOW)
+            .is_err());
+        assert!(s
+            .grant_temporary_uses("org.example.App", PermissionKind::Files, None, 1, NOW)
+            .is_err());
+        assert!(s
+            .grant_temporary_uses(
+                "org.example.App",
+                PermissionKind::Camera,
+                Some(FileScope::Home),
+                1,
+                NOW
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn request_access_prompts_dedupes_and_logs() {
+        let mut s = cam_on();
+        let first = s.request_access("org.example.App", PermissionKind::Camera, None, NOW);
+        let AccessRequest::Prompt(prompt) = first else {
+            panic!("expected prompt, got {first:?}");
+        };
+        assert!(prompt.question().contains("camera"));
+        // Same app asking again reuses the queued prompt.
+        let again = s.request_access("org.example.App", PermissionKind::Camera, None, NOW + 1);
+        assert_eq!(again, AccessRequest::Prompt(prompt.clone()));
+        assert_eq!(s.pending_prompts().len(), 1);
+        assert_eq!(s.access_log().len(), 1);
+        assert_eq!(s.access_log()[0].outcome, AccessOutcome::Prompted);
+        // Deny once: prompt consumed, nothing stored, asks again.
+        assert_eq!(
+            s.resolve_prompt(prompt.id, PromptChoice::DenyOnce, None, NOW + 2)
+                .unwrap(),
+            Access::AskFirst
+        );
+        assert!(s.app_grants().is_empty() && s.temp_grants().is_empty());
+        assert!(matches!(
+            s.request_access("org.example.App", PermissionKind::Camera, None, NOW + 3),
+            AccessRequest::Prompt(_)
+        ));
+    }
+
+    #[test]
+    fn resolve_allow_once_consumes_exactly_one_use() {
+        let mut s = cam_on();
+        let AccessRequest::Prompt(prompt) =
+            s.request_access("org.example.App", PermissionKind::Camera, None, NOW)
+        else {
+            panic!("expected prompt");
+        };
+        assert_eq!(
+            s.resolve_prompt(prompt.id, PromptChoice::AllowOnce, None, NOW + 1)
+                .unwrap(),
+            Access::Allowed
+        );
+        // Peeking does not burn the use.
+        assert_eq!(
+            s.check_app_at("org.example.App", PermissionKind::Camera, None, NOW + 2),
+            Access::Allowed
+        );
+        assert_eq!(
+            s.request_access("org.example.App", PermissionKind::Camera, None, NOW + 3),
+            AccessRequest::Allowed
+        );
+        // The one use is spent: back to prompting.
+        assert!(matches!(
+            s.request_access("org.example.App", PermissionKind::Camera, None, NOW + 4),
+            AccessRequest::Prompt(_)
+        ));
+        let outcomes: Vec<AccessOutcome> = s.access_log().iter().map(|e| e.outcome).collect();
+        assert!(outcomes.contains(&AccessOutcome::AllowedTemporary));
+    }
+
+    #[test]
+    fn resolve_always_writes_standing_grant_and_deny_always_sticks() {
+        let mut s = cam_on();
+        let AccessRequest::Prompt(p) =
+            s.request_access("org.example.App", PermissionKind::Camera, None, NOW)
+        else {
+            panic!("expected prompt");
+        };
+        s.resolve_prompt(p.id, PromptChoice::AllowAlways, None, NOW)
+            .unwrap();
+        assert_eq!(
+            s.app_decision("org.example.App", PermissionKind::Camera),
+            Decision::Allow
+        );
+        let AccessRequest::Prompt(p) =
+            s.request_access("org.other.App", PermissionKind::Camera, None, NOW)
+        else {
+            panic!("expected prompt");
+        };
+        s.resolve_prompt(p.id, PromptChoice::DenyAlways, None, NOW)
+            .unwrap();
+        assert_eq!(
+            s.request_access("org.other.App", PermissionKind::Camera, None, NOW + 1),
+            AccessRequest::Denied(Access::DeniedByUser)
+        );
+    }
+
+    #[test]
+    fn prompt_expiry_and_missing_scope_keep_prompt_answerable() {
+        let mut s = PrivacySecuritySettings::default();
+        s.set_global(PermissionKind::Files, true);
+        let AccessRequest::Prompt(p) = s.request_access(
+            "org.example.App",
+            PermissionKind::Files,
+            Some("documents"),
+            NOW,
+        ) else {
+            panic!("expected prompt");
+        };
+        // Allowing files without a scope fails and keeps the prompt.
+        assert!(s
+            .resolve_prompt(p.id, PromptChoice::AllowAlways, None, NOW + 1)
+            .is_err());
+        assert_eq!(s.pending_prompts().len(), 1);
+        assert_eq!(
+            s.resolve_prompt(
+                p.id,
+                PromptChoice::AllowAlways,
+                Some(FileScope::Documents),
+                NOW + 2
+            )
+            .unwrap(),
+            Access::Allowed
+        );
+        // Expired prompts cannot be answered.
+        let AccessRequest::Prompt(p) =
+            s.request_access("org.other.App", PermissionKind::Files, Some("home"), NOW)
+        else {
+            panic!("expected prompt");
+        };
+        let err = s
+            .resolve_prompt(
+                p.id,
+                PromptChoice::AllowOnce,
+                Some(FileScope::Home),
+                NOW + PROMPT_TTL_SECS,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "prompt-expired");
+        assert!(s.pending_prompts().is_empty());
+        assert_eq!(
+            s.resolve_prompt(9999, PromptChoice::DenyOnce, None, NOW)
+                .unwrap_err()
+                .code,
+            "prompt-not-found"
+        );
+    }
+
+    #[test]
+    fn prompt_flood_is_capped() {
+        let mut s = cam_on();
+        for i in 0..MAX_PENDING_PROMPTS {
+            let app = format!("org.example.App{i}");
+            assert!(matches!(
+                s.request_access(&app, PermissionKind::Camera, None, NOW),
+                AccessRequest::Prompt(_)
+            ));
+        }
+        assert_eq!(
+            s.request_access("org.example.OneMore", PermissionKind::Camera, None, NOW),
+            AccessRequest::Denied(Access::AskFirst)
+        );
+        assert_eq!(s.pending_prompts().len(), MAX_PENDING_PROMPTS);
+    }
+
+    #[test]
+    fn access_log_records_no_paths_and_respects_switch() {
+        let mut s = cam_on();
+        s.set_app_permission(
+            "org.example.App",
+            PermissionKind::Camera,
+            Decision::Allow,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            s.request_access(
+                "org.example.App",
+                PermissionKind::Camera,
+                Some("/home/user/secret"),
+                NOW
+            ),
+            AccessRequest::Allowed
+        );
+        assert_eq!(s.access_log()[0].area, None);
+        s.access_log_enabled = false;
+        s.request_access("org.example.App", PermissionKind::Camera, None, NOW + 1);
+        assert_eq!(s.access_log().len(), 1);
+        assert_eq!(s.clear_access_log(), 1);
+        assert!(s.access_log().is_empty());
+    }
+
+    #[test]
+    fn access_log_prunes_by_retention_and_cap() {
+        let mut s = cam_on();
+        s.access_log_retention_days = 7;
+        s.record_access(
+            NOW - 8 * 86_400,
+            "org.old.App",
+            PermissionKind::Camera,
+            AccessOutcome::Allowed,
+            None,
+        );
+        assert_eq!(s.prune_access_log(NOW), 1);
+        assert!(s.access_log().is_empty());
+        for i in 0..(MAX_ACCESS_ENTRIES + 5) {
+            s.record_access(
+                NOW + i as i64,
+                "org.example.App",
+                PermissionKind::Camera,
+                AccessOutcome::Allowed,
+                None,
+            );
+        }
+        assert_eq!(s.access_log().len(), MAX_ACCESS_ENTRIES);
+    }
+
+    #[test]
+    fn recent_access_usage_and_overview_rollups() {
+        let mut s = cam_on();
+        s.set_global(PermissionKind::Microphone, true);
+        s.set_app_permission(
+            "org.example.App",
+            PermissionKind::Camera,
+            Decision::Allow,
+            None,
+        )
+        .unwrap();
+        s.request_access("org.example.App", PermissionKind::Camera, None, NOW);
+        s.request_access("org.example.App", PermissionKind::Camera, None, NOW + 10);
+        s.request_access("org.other.App", PermissionKind::Microphone, None, NOW + 20);
+        assert_eq!(
+            s.apps_recently_using(PermissionKind::Camera, NOW),
+            vec!["org.example.App"]
+        );
+        assert!(s
+            .apps_recently_using(PermissionKind::Microphone, NOW)
+            .is_empty());
+        let usage = s.usage_summary(NOW);
+        assert_eq!(usage[0].app_id, "org.example.App");
+        assert_eq!(usage[0].allowed, 2);
+        assert_eq!(usage[0].last_unix, NOW + 10);
+        assert_eq!(s.recent_access(None, None, 1)[0].app_id, "org.other.App");
+        assert_eq!(
+            s.recent_access(Some(PermissionKind::Camera), None, 10)
+                .len(),
+            2
+        );
+        let overview = s.kind_overview(PermissionKind::Camera, NOW + 30);
+        assert!(overview.global_on);
+        assert_eq!(overview.allowed_apps, 1);
+        assert_eq!(overview.last_access_unix, Some(NOW + 10));
+        assert_eq!(s.permission_overview(NOW).len(), 4);
+        let matrix = s.app_matrix("org.example.App", NOW + 30);
+        assert_eq!(matrix.len(), 4);
+        assert_eq!(matrix[0].decision, Decision::Allow);
+        assert_eq!(s.known_app_ids(), vec!["org.example.App", "org.other.App"]);
+    }
+
+    #[test]
+    fn config_round_trip_policies_and_access_log_not_transient_state() {
+        let mut s = cam_on();
+        s.set_default_policy(PermissionKind::Location, DefaultPolicy::Deny);
+        s.access_log_enabled = false;
+        s.access_log_retention_days = 30;
+        s.grant_temporary_minutes("org.example.App", PermissionKind::Camera, None, 15, NOW)
+            .unwrap();
+        s.record_access(
+            NOW,
+            "org.example.App",
+            PermissionKind::Camera,
+            AccessOutcome::Allowed,
+            None,
+        );
+        let text = s.to_config_text();
+        assert!(text.contains("privacy.default_policy.location=deny"));
+        assert!(text.contains("privacy.access_log.enabled=false"));
+        // Temporary grants and the access log never persist.
+        assert!(!text.contains("temporary"));
+        let (parsed, issues) = PrivacySecuritySettings::parse_config(&text, NOW);
+        assert!(
+            issues.iter().all(|i| i.severity != Severity::Error),
+            "{issues:?}"
+        );
+        assert_eq!(
+            parsed.default_policy(PermissionKind::Location),
+            DefaultPolicy::Deny
+        );
+        assert!(!parsed.access_log_enabled);
+        assert_eq!(parsed.access_log_retention_days, 30);
+        assert!(parsed.temp_grants().is_empty());
+        assert!(parsed.access_log().is_empty());
+        // Strict parsing: bad values are reported, defaults kept.
+        let (parsed, issues) = PrivacySecuritySettings::parse_config(
+            "privacy.access_log.retention_days=banana\nprivacy.default_policy.files=maybe\n",
+            NOW,
+        );
+        assert_eq!(parsed.access_log_retention_days, 7);
+        assert_eq!(
+            parsed.default_policy(PermissionKind::Files),
+            DefaultPolicy::Ask
+        );
+        assert_eq!(
+            issues
+                .iter()
+                .filter(|i| i.code.starts_with("config-"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn sanitize_drops_unbounded_and_expired_temp_grants() {
+        let mut s = cam_on();
+        s.temp_grants.push(TempGrant {
+            app_id: "org.example.App".into(),
+            kind: PermissionKind::Camera,
+            scope: None,
+            expires_unix: None,
+            uses_left: None,
+            granted_unix: NOW,
+        });
+        s.grant_temporary_minutes("org.other.App", PermissionKind::Camera, None, 5, NOW - 3600)
+            .unwrap();
+        let issues = s.sanitize(NOW);
+        assert!(issues.iter().any(|i| i.code == "temp-grant-unbounded"));
+        assert!(s.temp_grants().is_empty());
+    }
+
+    #[test]
+    fn reset_app_permissions_restores_private_defaults() {
+        let mut s = cam_on();
+        s.set_default_policy(PermissionKind::Camera, DefaultPolicy::Deny);
+        s.set_app_permission(
+            "org.example.App",
+            PermissionKind::Camera,
+            Decision::Allow,
+            None,
+        )
+        .unwrap();
+        s.grant_temporary_minutes("org.other.App", PermissionKind::Camera, None, 5, NOW)
+            .unwrap();
+        assert_eq!(s.reset_app_permissions(), (1, 1));
+        assert_eq!(s.default_policy(PermissionKind::Camera), DefaultPolicy::Ask);
+        assert_eq!(
+            s.check_app_at("org.example.App", PermissionKind::Camera, None, NOW),
+            Access::AskFirst
+        );
+        // Global switch untouched by the reset.
+        assert!(s.camera);
+    }
+
+    #[test]
+    fn rows_and_toggles_cover_policies_and_access_log() {
+        let mut s = cam_on();
+        s.request_access("org.example.App", PermissionKind::Camera, None, NOW);
+        let rows = s.rows(NOW);
+        for id in [
+            "privacy.default.camera",
+            "privacy.default.files",
+            "privacy.access_log.enabled",
+            "privacy.access_log.clear",
+        ] {
+            assert!(rows.iter().any(|r| r.id == id), "missing row {id}");
+        }
+        assert!(s
+            .apply_toggle("privacy.default.camera")
+            .contains("Deny new apps"));
+        assert_eq!(
+            s.default_policy(PermissionKind::Camera),
+            DefaultPolicy::Deny
+        );
+        assert!(s
+            .apply_toggle("privacy.default.camera")
+            .contains("Ask each new app"));
+        assert_eq!(
+            s.apply_toggle("privacy.access_log.enabled"),
+            "Recent permission access recording off"
+        );
+        assert!(!s.access_log_enabled);
+        assert!(s
+            .apply_toggle("privacy.access_log.clear")
+            .contains("Cleared 1"));
+        assert!(s.access_log().is_empty());
+    }
+
+    #[test]
+    fn privacy_nav_search_keywords_match() {
+        assert_eq!(matches_privacy_query("").len(), PRIVACY_NAV.len());
+        let hits = matches_privacy_query("recent camera");
+        assert!(hits.iter().any(|e| e.id == "privacy.recent-access"));
+        assert!(matches_privacy_query("telemetry")
+            .iter()
+            .any(|e| e.id == "privacy.diagnostics"));
+        assert!(matches_privacy_query("nonexistentterm").is_empty());
+        let keywords = privacy_search_keywords();
+        for word in ["camera", "microphone", "location", "revoke", "telemetry"] {
+            assert!(keywords.contains(&word), "missing keyword {word}");
+        }
+        for entry in PRIVACY_NAV {
+            assert!(entry.route.starts_with("@settings/"), "{}", entry.id);
+        }
+    }
+
+    #[test]
+    fn prompt_choice_keys_round_trip() {
+        for choice in [
+            PromptChoice::AllowOnce,
+            PromptChoice::AllowAlways,
+            PromptChoice::DenyOnce,
+            PromptChoice::DenyAlways,
+        ] {
+            assert_eq!(PromptChoice::from_key(choice.key()), Some(choice));
+        }
+        assert_eq!(PromptChoice::from_key("sometimes"), None);
+        assert!(PromptChoice::AllowOnce.allows());
+        assert!(!PromptChoice::DenyAlways.allows());
     }
 }

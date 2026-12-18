@@ -153,6 +153,30 @@ temp directories:
   and the chunk store themselves stay plain; encryption is the
   export layer. No recovery key; PBKDF2 is not memory-hard (Argon2
   needs the ADR 0002 dependency process first).
+- **Diff detail + restore dry run** (`src/diffplan.rs`, Leap-9) —
+  moved-file detection over the compare diff (deleted/added
+  paired by exact SHA-256 + size, deterministic path-order
+  pairing with ambiguous duplicate groups reported, mode/mtime
+  change flags; a move-plus-edit stays delete + add), entry
+  kind changes (file/symlink/empty-dir), largest changes, and a
+  bounded report (`--diff <id> [--diff-from/--diff-to]
+  [--diff-limit]`, default previous -> latest). New
+  `KeepNewer` conflict policy: overwrite only when the snapshot
+  copy's recorded mtime is strictly newer than the target file;
+  newer/equal/unknown-age targets and different existing
+  symlinks (links record no age) are kept, and execute
+  re-checks the age justification before writing. It is the
+  fifth restore-dialog policy (en/es/fr/de label) and the
+  default for `--restore-plan <id> --destination <dir>
+  [--policy keep-newer|overwrite|skip|keep-both|fail]
+  [--restore-snapshot <id>]`, a dry run that writes nothing and
+  reports counts, bytes to write/replaced, net space delta,
+  peak extra space (staged-temp aware; volume free space is
+  not probed), kept-newer decisions with reasons, and blocked
+  paths (exit 1 when any). Agent verbs `diff_snapshots` /
+  `restore_dry_run` are read-only, audited, bounded; a
+  KeepNewer plan containing overwrites needs `can_overwrite`
+  to execute, like an Overwrite plan.
 - **Compare + selective restore** (`src/compare.rs`) — diff any two
   snapshot manifests (added/changed/deleted/unchanged, per-source
   grouping; manifest-deep, Verify is the re-hash check) and plan a
@@ -193,7 +217,7 @@ temp directories:
   byte counts; the callback returning `false` cancels between
   files, removes the `.partial-` folder, records the failure in
   history, and leaves written chunks for plan-first GC.
-- **i18n** (`src/i18n.rs`) — 181-label message catalog
+- **i18n** (`src/i18n.rs`) — 186-label message catalog
   (en/es/fr/de) over foundation locale fallback + CLDR plurals
   for the window chrome, panels, detail/stat cards, restore
   and health dialogs, editor, status lines and AT labels.

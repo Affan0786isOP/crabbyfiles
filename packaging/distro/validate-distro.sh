@@ -283,6 +283,16 @@ rm "$STAGE_TMP/release/crabby-agent-mcp"
 if sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" "$STAGE_TMP/includes.chroot" 2>/dev/null; then
   err "stage-suite.sh succeeded with a missing binary"
 fi
+# Strict CLI: extra args are usage errors (rc2), never ignored;
+# qemu-boot-test env knobs are validated before tool checks.
+rc=0; sh "$DISTRO/stage-suite.sh" a b c 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh extra arg rc=$rc, want 2"
+rc=0; sh "$DISTRO/qemu-boot-test.sh" a b c 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "qemu-boot-test.sh extra arg rc=$rc, want 2"
+rc=0; QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "qemu-boot-test.sh bad timeout rc=$rc, want 2"
+rc=0; QEMU_MEMORY_MB=99999999999999999999 sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "qemu-boot-test.sh huge memory rc=$rc, want 2"
 
 # --- first-boot hook: once per home, opt-out honored ---
 mkdir -p "$STAGE_TMP/home" "$STAGE_TMP/stubbin"
@@ -342,6 +352,26 @@ HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TM
 RUNS=$(wc -l < "$STAGE_TMP/home/first-boot-runs" 2>/dev/null || echo 0)
 [ "$RUNS" = "2" ] || err "first-boot failure+retry ran $RUNS times, want 2"
 echo "first-boot: once per home, installer preferred, fallback + opt-out + recovery skip + failure retry honored"
+# Shipped live scripts refuse extra/unknown args (rc2), never ignore them.
+PS="$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup"
+RS="$CFG/includes.chroot/usr/local/bin/crabby-recovery-status"
+for bad in "--plan extra" "--check a b" "--yes"; do
+  # shellcheck disable=SC2086
+  rc=0; sh "$PS" $bad >/dev/null 2>&1 || rc=$?
+  [ "$rc" = "2" ] || err "crabby-persistence-setup $bad rc=$rc, want 2"
+done
+for bad in "--json extra" "--status --json" "--restore"; do
+  # shellcheck disable=SC2086
+  rc=0; CRABBY_RECOVERY_BIN= sh "$RS" $bad >/dev/null 2>&1 || rc=$?
+  [ "$rc" = "2" ] || err "crabby-recovery-status $bad rc=$rc, want 2"
+done
+rc=0; HOME="$STAGE_TMP/home" sh "$FB" extra >/dev/null 2>&1 || rc=$?
+[ "$rc" = "2" ] || err "crabby-first-boot extra rc=$rc, want 2"
+rc=0; HOME="$STAGE_TMP/home" CRABBY_FIRST_BOOT=maybe sh "$FB" >/dev/null 2>&1 || rc=$?
+[ "$rc" = "2" ] || err "CRABBY_FIRST_BOOT=maybe rc=$rc, want 2"
+rc=0; env -u HOME -u XDG_CONFIG_HOME sh "$FB" >/dev/null 2>&1 || rc=$?
+[ "$rc" = "0" ] || err "crabby-first-boot without HOME/XDG rc=$rc, want 0 (quiet skip)"
+echo "live scripts: strict args rc2 (persistence-setup, recovery-status, first-boot)"
 # Branding hook: hostname/banners alongside os-release + autologin.
 for needle in '/etc/hostname' '/etc/issue.net' '/etc/motd'; do
   grep -q "$needle" "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
@@ -482,6 +512,25 @@ if python3 "$DISTRO/check-persistence.py" --full-union \
     "$DISTRO/fixtures/persistence/mixed.conf" >/dev/null 2>&1; then
   err "full-union checker accepted the mixed conf"
 fi
+# Strict CLI/input handling: unknown/repeated flags are rc2,
+# non-UTF-8 and oversized confs are listed problems, never
+# tracebacks or unbounded reads.
+PERSIST_TMP=$(mktemp -d)
+printf '\377\376/home/crabby union\n' > "$PERSIST_TMP/bad.conf"
+python3 -c "open('$PERSIST_TMP/big.conf','w').write('/home/crabby union\n#' + 'x' * 100000)"
+for bad_args in "--bogus" "--full-union --full-union"; do
+  rc=0
+  # shellcheck disable=SC2086
+  python3 "$DISTRO/check-persistence.py" $bad_args >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || err "persistence checker accepted bad args: $bad_args"
+done
+for bad_file in bad.conf big.conf missing.conf; do
+  rc=0
+  out=$(python3 "$DISTRO/check-persistence.py" "$PERSIST_TMP/$bad_file" 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] || err "persistence checker rc != 1 for $bad_file"
+  case "$out" in *Traceback*) err "persistence checker tracebacked on $bad_file";; esac
+done
+rm -rf "$PERSIST_TMP"
 echo "persistence: fixture conf ok, 8 bad fixtures rejected, full-union scope gated, setup refused (dry-run)"
 
 # --- guest persistence probe (fixture home, no poweroff) ---
@@ -582,6 +631,33 @@ printf 'wrong-pass\n' | python3 "$DISTRO/qemu-serial-driver.py" \
 if grep -q 'fixture-pass' "$HARNESS_TMP/driver-ok.log"; then
   err "serial driver leaked passphrase into log"
 fi
+# Echoing guest: console echo of the typed passphrase must be
+# redacted from the log, not recorded verbatim.
+cat > "$HARNESS_TMP/echo-guest.sh" <<'ECHO'
+#!/bin/sh
+printf 'Please unlock disk sda1: '
+read -r pass
+printf '%s\nCRABBY_PERSIST_CHECK_OK\n' "$pass"
+ECHO
+printf 'fixture-pass\n' | python3 "$DISTRO/qemu-serial-driver.py" \
+    --log "$HARNESS_TMP/driver-echo.log" --timeout 30 \
+    --expect CRABBY_PERSIST_CHECK_OK --passphrase-fd 3 \
+    -- /bin/sh "$HARNESS_TMP/echo-guest.sh" 3<&0 >/dev/null \
+  || err "serial driver echoing-guest fixture failed"
+if grep -q 'fixture-pass' "$HARNESS_TMP/driver-echo.log"; then
+  err "serial driver leaked echoed passphrase into log"
+fi
+grep -q '\[redacted\]' "$HARNESS_TMP/driver-echo.log" \
+  || err "serial driver echo redaction missing from log"
+# Argument validation: fd 0/1/2, non-positive timeout/prompts.
+for bad in "--passphrase-fd 0" "--passphrase-fd 2" "--timeout -5" \
+           "--timeout inf" "--max-prompts 0"; do
+  # shellcheck disable=SC2086
+  python3 "$DISTRO/qemu-serial-driver.py" \
+      --log "$HARNESS_TMP/driver-bad.log" --expect X $bad \
+      -- true >/dev/null 2>&1
+  [ "$?" = "2" ] || err "serial driver bad args not rc2: $bad"
+done
 rm -rf "$HARNESS_TMP"
 echo "persistence harness: dry-run image ok, --luks refuses without ISO, serial driver fixture ok"
 
@@ -594,12 +670,28 @@ python3 "$DISTRO/check-install-plan.py" \
   "$DISTRO/fixtures/install/plan.conf" \
   "$DISTRO/fixtures/install/plan-luks.conf" >/dev/null \
   || err "install plan checker rejected good fixtures"
-for bad in device-target tiny-disk bad-layout bad-token unknown-key; do
+for bad in device-target tiny-disk bad-layout bad-token unknown-key negative-size path-name underscore-int; do
   if python3 "$DISTRO/check-install-plan.py" \
       "$DISTRO/fixtures/install/$bad.conf" >/dev/null 2>&1; then
     err "install plan checker accepted fixtures/install/$bad.conf"
   fi
 done
+# Oversized and huge-digit plans are listed problems, never a
+# full-file load or an int-conversion traceback.
+PLAN_TMP=$(mktemp -d)
+python3 -c 'import sys; sys.stdout.write("x" * 70000)' > "$PLAN_TMP/oversized.conf"
+sed "s/^disk_size_gib=.*/disk_size_gib=$(python3 -c 'print("9" * 5000)')/" \
+  "$DISTRO/fixtures/install/plan.conf" > "$PLAN_TMP/huge-digits.conf"
+for bad in oversized huge-digits; do
+  if python3 "$DISTRO/check-install-plan.py" \
+      "$PLAN_TMP/$bad.conf" >"$PLAN_TMP/$bad.log" 2>&1; then
+    err "install plan checker accepted $bad plan"
+  fi
+  if grep -q Traceback "$PLAN_TMP/$bad.log"; then
+    err "install plan checker tracebacked on $bad plan"
+  fi
+done
+rm -rf "$PLAN_TMP"
 INSTALL_TMP=$(mktemp -d)
 if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP" \
     > "$INSTALL_TMP/dry-run.log" 2>&1; then
@@ -741,6 +833,60 @@ printf 'Types: deb\nURIs: http://example.invalid/debian\nSuites: trixie trixie-u
 if CRABBY_APT_SOURCES="$UC_TMP/foreign.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted non-Debian URI"
 fi
+# An empty Signed-By value is not a signature: the bare field name
+# must not satisfy the check by itself.
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By:\n' > "$UC_TMP/empty-signed.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/empty-signed.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted empty Signed-By"
+fi
+# A disabled stanza configures nothing, however complete it looks.
+printf 'Types: deb\nEnabled: no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/disabled.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/disabled.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Enabled: no stanza"
+fi
+# Trusted: yes bypasses signature verification; refused by policy
+# even alongside a Signed-By.
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\nTrusted: yes\n' > "$UC_TMP/trusted.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/trusted.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Trusted: yes"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: contrib\nSigned-By: /x.gpg\n' > "$UC_TMP/nomain.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/nomain.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted stanza without main"
+fi
+printf 'Types: deb\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/duplicate.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/duplicate.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted duplicate field"
+fi
+# Extra arguments are refused, never ignored: --status --apply must
+# not silently run as a plain status.
+if sh "$UPDATE_CHECK" --status --apply >/dev/null 2>&1; then
+  err "crabby-update-check accepted extra argument"
+fi
+# deb822 as apt parses it: field names are case-insensitive and a
+# continuation line extends the previous field.
+printf 'types: deb\nuris: http://deb.debian.org/debian\nsuites: trixie\n trixie-updates trixie-security\ncomponents: main\nsigned-by: /x.gpg\n' > "$UC_TMP/lowercase.sources"
+CRABBY_APT_SOURCES="$UC_TMP/lowercase.sources" sh "$UPDATE_CHECK" --status \
+  | grep -q 'debian base channel: configured' \
+  || err "crabby-update-check --status rejected lowercase/continuation deb822"
+# Continuations apply to booleans too, garbage booleans fail
+# closed, and a whitespace-only line separates stanzas.
+printf 'Types: deb\nEnabled:\n no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/enabled-cont.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/enabled-cont.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Enabled continuation no"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\nTrusted:\n yes\n' > "$UC_TMP/trusted-cont.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/trusted-cont.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Trusted continuation yes"
+fi
+printf 'Types: deb\nEnabled: maybe\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/enabled-maybe.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/enabled-maybe.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted garbage Enabled value"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponents: main\nSigned-By: /x.gpg\n   \nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/ws-sep.sources"
+CRABBY_APT_SOURCES="$UC_TMP/ws-sep.sources" sh "$UPDATE_CHECK" --status \
+  | grep -q 'debian base channel: configured' \
+  || err "crabby-update-check --status rejected whitespace-separated stanzas"
 rm -rf "$UC_TMP"
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
 
@@ -803,10 +949,28 @@ sh "$DISTRO/qemu-persistence-test.sh" --luks --luks x.iso >/dev/null 2>&1
 [ "$?" = "2" ] || err "qemu-persistence-test.sh accepted repeated --luks"
 set -e
 echo "qemu harness strict: extra args/bad env/repeated --luks refused rc2"
+# --- build-iso.sh strict args/env/workdir ---
+set +e
+sh "$DISTRO/build-iso.sh" a b >/dev/null 2>&1
+[ "$?" = "2" ] || err "build-iso.sh accepted extra positional args"
+sh "$DISTRO/build-iso.sh" /etc >/dev/null 2>&1
+[ "$?" = "2" ] || err "build-iso.sh accepted a system dir as workdir"
+SKIP_CARGO=yes sh "$DISTRO/build-iso.sh" >/dev/null 2>&1
+[ "$?" = "2" ] || err "build-iso.sh accepted SKIP_CARGO=yes"
+set -e
+echo "build-iso strict: extra args/system workdir/bad SKIP_CARGO refused rc2"
 
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1
 python3 "$DISTRO/check-doc-drift.py" --self-test || FAIL=1
+# Strict CLI: unknown/extra/repeated flags and a valueless
+# --root are rc2, never silently ignored or a traceback.
+for bad_args in "--bogus" "extra" "--root" "--self-test --self-test"; do
+  rc=0
+  # shellcheck disable=SC2086
+  python3 "$DISTRO/check-doc-drift.py" $bad_args >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || err "check-doc-drift.py accepted bad args: $bad_args"
+done
 
 if [ "$FAIL" != 0 ]; then echo "validate-distro: FAILED" >&2; exit 1; fi
 echo "validate-distro: OK"

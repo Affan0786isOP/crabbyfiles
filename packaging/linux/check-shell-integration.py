@@ -20,8 +20,15 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-if "--root" in sys.argv:
-    ROOT = pathlib.Path(sys.argv[sys.argv.index("--root") + 1])
+_args = sys.argv[1:]
+if _args:
+    if len(_args) == 2 and _args[0] == "--root" \
+            and not _args[1].startswith("-"):
+        ROOT = pathlib.Path(_args[1])
+    else:
+        print("usage: check-shell-integration.py [--root DIR]",
+              file=sys.stderr)
+        sys.exit(2)
 SHELL_RS = ROOT / "crates/platform/src/shell.rs"
 LINUX = ROOT / "packaging/linux"
 INSTALL_SH = LINUX / "install.sh"
