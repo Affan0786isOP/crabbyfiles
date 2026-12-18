@@ -36,6 +36,19 @@
 //! with import always confirmation-gated and export audited
 //! as a bulk read. There is no way to read cookie/cache/storage
 //! contents (counts only; values are never exposed).
+//! Memory saver (Leap-11): status and discard planning are
+//! counts/estimates only; discarding or restoring a tab is an
+//! ordinary confirmed control action (reversible, unlike
+//! snapshot erasure). Policy changes through this facade are
+//! tightening-only, mirroring site permissions: an agent may
+//! protect a site from discarding, raise the idle threshold,
+//! or disable the saver, but enabling it, lowering the
+//! threshold, removing a protection, or weakening a
+//! protection toggle is never delegable. The facade has no
+//! audible/form-dirty/capture signals, so its evaluations use
+//! session state only (active/pinned/internal/exceptions and
+//! tracked activity); the GUI host supplies richer signals
+//! through `memory_saver` directly.
 //! Session snapshots (Leap-10): listing is counts/metadata
 //! only (snapshot URLs are history); capturing the current
 //! session is an ordinary control action; restoring or
@@ -47,6 +60,7 @@
 //! see README.
 
 use crate::library::{Bookmark, Bookmarks, Download, Downloads, History, HistoryEntry};
+use crate::memory_saver::{ExceptionKind, MemorySaver};
 use crate::permissions::{Decision, PermissionKind, SitePermissions};
 use crate::reading_list::{ReadingItem, ReadingList};
 use crate::restore::{
@@ -111,6 +125,10 @@ pub struct BrowserHealth {
     pub reading_unread: usize,
     pub session_snapshots: usize,
     pub snapshot_tabs: usize,
+    /// Memory saver (Leap-11), counts/estimates only.
+    pub discarded_tabs: usize,
+    pub discard_exceptions: usize,
+    pub memory_saver_enabled: bool,
     pub permission_sites: usize,
     pub permission_entries: usize,
     pub downloads_total: usize,
@@ -186,6 +204,10 @@ pub struct TabView {
     /// display label (color name when unnamed).
     pub group_id: Option<u64>,
     pub group_name: Option<String>,
+    /// Discarded by the memory saver (Leap-11): still in the
+    /// strip with its URL/stacks, engine state dropped by the
+    /// host until restored.
+    pub discarded: bool,
 }
 
 /// What an agent sees of one site-permission decision
@@ -239,6 +261,44 @@ pub struct RestoreSummaryView {
     pub skipped_other: usize,
 }
 
+/// Memory-saver status (Leap-11): policy and counts/estimates
+/// only, no URLs or hostnames. Byte figures are planning
+/// estimates, not measured memory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemorySaverStatusView {
+    pub mode: &'static str,
+    pub idle_threshold_secs: i64,
+    pub effective_idle_threshold_secs: i64,
+    pub memory_budget_bytes: Option<u64>,
+    pub tracked_tabs: usize,
+    pub discarded_tabs: usize,
+    pub est_saved_bytes_now: u64,
+    pub site_exceptions: usize,
+    pub discards_total: u64,
+    pub restores_total: u64,
+}
+
+/// Outcome of a discard plan / idle sweep (Leap-11): tab
+/// indices and counts, estimates labelled as estimates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscardPlanView {
+    pub discard_indices: Vec<usize>,
+    pub discarded: usize,
+    pub est_saved_bytes: u64,
+    pub projected_est_bytes: u64,
+    pub shortfall_bytes: u64,
+    pub protected_tabs: usize,
+    pub not_idle_tabs: usize,
+}
+
+/// One per-site discard exception as an agent sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscardExceptionView {
+    pub pattern: String,
+    pub kind: &'static str,
+    pub custom_idle_secs: Option<i64>,
+}
+
 pub struct AgentApi {
     pub session: Session,
     pub history: History,
@@ -253,6 +313,10 @@ pub struct AgentApi {
     /// store here; `new` starts empty so existing hosts keep
     /// working.
     pub restore_store: SnapshotStore,
+    /// Tab lifecycle / memory saver (Leap-11). Hosts assign
+    /// the profile's saver here; `new` starts at the balanced
+    /// default so existing hosts keep working.
+    pub memory_saver: MemorySaver,
     pub downloads: Downloads,
     pub privacy: PrivacySettings,
     pub stores: DataStores,
@@ -277,6 +341,7 @@ impl AgentApi {
             reading_list: ReadingList::new(),
             site_permissions: SitePermissions::new(),
             restore_store: SnapshotStore::new(),
+            memory_saver: MemorySaver::new(),
             downloads,
             privacy,
             stores: DataStores::default(),
@@ -330,6 +395,9 @@ impl AgentApi {
             bookmarks: self.bookmarks.len(),
             reading_items: self.reading_list.len(),
             reading_unread: self.reading_list.unread_count(),
+            discarded_tabs: self.memory_saver.discarded_tab_ids().len(),
+            discard_exceptions: self.memory_saver.exceptions().len(),
+            memory_saver_enabled: self.memory_saver.policy.enabled(),
             session_snapshots: self.restore_store.snapshots().len(),
             snapshot_tabs: self
                 .restore_store
@@ -386,6 +454,7 @@ impl AgentApi {
                 .group_id
                 .and_then(|id| self.session.group(id))
                 .map(|g| g.label()),
+            discarded: self.memory_saver.is_discarded(tab.id),
         }
     }
 
@@ -951,6 +1020,83 @@ impl AgentApi {
                 destructive_reason.clone(),
             ),
             info(
+                "memory_saver_status",
+                "Memory-saver mode, thresholds and discard counts (estimates only, no URLs)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_tab_discards",
+                "Preview which tabs an idle sweep would discard (audited; session signals only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "list_discard_exceptions",
+                "List per-site never-discard / custom-idle exceptions",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "discard_tab",
+                "Discard one tab by index to free memory (hard protections still refuse; reversible)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "restore_discarded_tab",
+                "Restore a discarded tab by index",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "discard_idle_tabs",
+                "Run one idle/budget discard sweep over all tabs (protections intact; reversible)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "protect_site_from_discard",
+                "Add a never-discard exception for a site (tightening only)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_memory_saver_idle_threshold",
+                "Raise the idle threshold before tabs are discarded (lowering is user-only)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "disable_memory_saver",
+                "Turn the memory saver off (tightening only; enabling is user-only)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "enable_memory_saver",
+                "Enable the memory saver or weaken its protections",
+                false,
+                false,
+                "never delegable: discarding policy that can lose page state is user-only".into(),
+            ),
+            info(
+                "remove_discard_exception",
+                "Remove a per-site discard protection",
+                false,
+                false,
+                "never delegable: removing a protection is user-only".into(),
+            ),
+            info(
                 "set_default_permission",
                 "Change a permission default for all sites",
                 false,
@@ -1069,6 +1215,8 @@ impl AgentApi {
         self.history
             .record(&entry.url, &entry.title, now.max(0) as u64);
         let index = self.session.open_tab(entry, true);
+        self.memory_saver
+            .note_activity(self.session.tabs()[index].id, now);
         let view = self.tab_view(index);
         self.log(
             now,
@@ -1108,6 +1256,8 @@ impl AgentApi {
         self.history
             .record(&entry.url, &entry.title, now.max(0) as u64);
         self.session.active_mut().navigate(entry);
+        let active_id = self.session.active().id;
+        self.memory_saver.note_activity(active_id, now);
         let view = self.tab_view(self.session.active_index());
         self.log(
             now,
@@ -1126,8 +1276,12 @@ impl AgentApi {
 
     pub fn close_tab(&mut self, index: usize, confirmed: bool, now: i64) -> Result<String, String> {
         self.gate("close_tab", confirmed, now)?;
+        let closing_id = self.session.tabs().get(index).map(|t| t.id);
         match self.session.close_tab(index) {
             Some(title) => {
+                if let Some(id) = closing_id {
+                    self.memory_saver.note_tab_closed(id);
+                }
                 self.log(
                     now,
                     "close_tab",
@@ -1217,6 +1371,8 @@ impl AgentApi {
             return Err(format!("no tab at index {index}"));
         }
         self.session.activate(index);
+        let active_id = self.session.tabs()[index].id;
+        self.memory_saver.note_activity(active_id, now);
         self.log(
             now,
             "activate_tab",
@@ -1550,6 +1706,8 @@ impl AgentApi {
         self.gate("restore_closed_tab", confirmed, now)?;
         match self.session.restore_closed() {
             Some(index) => {
+                let restored_id = self.session.tabs()[index].id;
+                self.memory_saver.note_activity(restored_id, now);
                 let view = self.tab_view(index);
                 self.log(
                     now,
@@ -2616,6 +2774,325 @@ impl AgentApi {
         Ok(removed)
     }
 
+    // ---- memory saver (Leap-11) ----
+    // Status/planning are counts and estimates only. Discard
+    // and restore are ordinary confirmed control (reversible).
+    // Policy verbs are tightening-only: protect a site, raise
+    // the idle threshold, disable. Enabling, lowering, removing
+    // a protection, or weakening a toggle is never delegable,
+    // mirroring site permissions. The facade has no audible /
+    // form-dirty / capture signals, so evaluations here use
+    // session state plus tracked activity only.
+
+    pub fn memory_saver_status(&self) -> Result<MemorySaverStatusView, String> {
+        self.read_gate()?;
+        let summary = self.memory_saver.summary();
+        Ok(MemorySaverStatusView {
+            mode: summary.mode.name(),
+            idle_threshold_secs: summary.idle_threshold_secs,
+            effective_idle_threshold_secs: summary.effective_idle_threshold_secs,
+            memory_budget_bytes: summary.memory_budget_bytes,
+            tracked_tabs: summary.tracked_tabs,
+            discarded_tabs: summary.discarded_tabs,
+            est_saved_bytes_now: summary.est_saved_bytes_now,
+            site_exceptions: summary.site_exceptions,
+            discards_total: summary.stats.discards_total,
+            restores_total: summary.stats.restores_total,
+        })
+    }
+
+    fn discard_plan_view(&self, plan: &crate::memory_saver::DiscardPlan) -> DiscardPlanView {
+        DiscardPlanView {
+            discard_indices: plan
+                .discards
+                .iter()
+                .filter_map(|d| self.session.tabs().iter().position(|t| t.id == d.tab_id))
+                .collect(),
+            discarded: 0,
+            est_saved_bytes: plan.est_saved_bytes,
+            projected_est_bytes: plan.projected_est_bytes,
+            shortfall_bytes: plan.shortfall_bytes,
+            protected_tabs: plan.protected_count(),
+            not_idle_tabs: plan.not_idle_count(),
+        }
+    }
+
+    /// Preview one idle/budget sweep without applying it.
+    /// Audited: idle ages reveal activity patterns, so the
+    /// audit entry carries counts only, never tab URLs.
+    pub fn plan_tab_discards(&mut self, now: i64) -> Result<DiscardPlanView, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "plan_tab_discards",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the browser".into());
+        }
+        let signals = self
+            .memory_saver
+            .signals_from_session(&self.session, &[], now);
+        let plan = self.memory_saver.plan(&signals, now);
+        let view = self.discard_plan_view(&plan);
+        self.log(
+            now,
+            "plan_tab_discards",
+            format!(
+                "{} discard candidate(s), {} protected, {} not idle",
+                view.discard_indices.len(),
+                view.protected_tabs,
+                view.not_idle_tabs
+            ),
+            true,
+            "read-only",
+        );
+        Ok(view)
+    }
+
+    pub fn list_discard_exceptions(&self) -> Result<Vec<DiscardExceptionView>, String> {
+        self.read_gate()?;
+        Ok(self
+            .memory_saver
+            .exceptions()
+            .iter()
+            .map(|e| DiscardExceptionView {
+                pattern: e.pattern.clone(),
+                kind: e.kind.name(),
+                custom_idle_secs: match e.kind {
+                    ExceptionKind::CustomIdle { secs } => Some(secs),
+                    ExceptionKind::NeverDiscard => None,
+                },
+            })
+            .collect())
+    }
+
+    /// Discard one tab by index (manual: bypasses mode, idle
+    /// threshold and site exceptions; active/pinned/internal
+    /// and other hard protections still refuse, with reasons).
+    pub fn discard_tab(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabView, String> {
+        self.gate("discard_tab", confirmed, now)?;
+        if index >= self.session.tabs().len() {
+            self.log(
+                now,
+                "discard_tab",
+                format!("no tab at index {index}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no tab at index {index}"));
+        }
+        let signals = self
+            .memory_saver
+            .signals_from_session(&self.session, &[], now);
+        match self.memory_saver.discard_tab(&signals[index], now) {
+            Ok(planned) => {
+                self.log(
+                    now,
+                    "discard_tab",
+                    format!(
+                        "discarded tab {index} (est {} bytes saved)",
+                        planned.est_saved_bytes
+                    ),
+                    true,
+                    "restore_discarded_tab to undo",
+                );
+                Ok(self.tab_view(index))
+            }
+            Err(eval) => {
+                let reasons: Vec<&str> = eval.protections.iter().map(|r| r.name()).collect();
+                let reason = if reasons.is_empty() {
+                    eval.verdict.name().to_string()
+                } else {
+                    reasons.join(", ")
+                };
+                self.log(
+                    now,
+                    "discard_tab",
+                    format!("refused tab {index}: {reason}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("tab {index} cannot be discarded: {reason}"))
+            }
+        }
+    }
+
+    pub fn restore_discarded_tab(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabView, String> {
+        self.gate("restore_discarded_tab", confirmed, now)?;
+        let Some(tab) = self.session.tabs().get(index) else {
+            self.log(
+                now,
+                "restore_discarded_tab",
+                format!("no tab at index {index}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no tab at index {index}"));
+        };
+        let tab_id = tab.id;
+        match self.memory_saver.restore_tab(tab_id, now) {
+            Ok(outcome) => {
+                self.log(
+                    now,
+                    "restore_discarded_tab",
+                    format!(
+                        "restored tab {index} after {}s discarded",
+                        outcome.discarded_for_secs
+                    ),
+                    true,
+                    "discard_tab to undo",
+                );
+                Ok(self.tab_view(index))
+            }
+            Err(err) => {
+                self.log(
+                    now,
+                    "restore_discarded_tab",
+                    format!("refused tab {index}: {}", err.message()),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("tab {index}: {}", err.message()))
+            }
+        }
+    }
+
+    /// Run one automatic idle/budget sweep. The plan is
+    /// re-checked against fresh session signals at apply time,
+    /// so a tab activated in between is never discarded.
+    pub fn discard_idle_tabs(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<DiscardPlanView, String> {
+        self.gate("discard_idle_tabs", confirmed, now)?;
+        let signals = self
+            .memory_saver
+            .signals_from_session(&self.session, &[], now);
+        let plan = self.memory_saver.plan(&signals, now);
+        let mut view = self.discard_plan_view(&plan);
+        let fresh = self
+            .memory_saver
+            .signals_from_session(&self.session, &[], now);
+        let report = self.memory_saver.apply_plan(&plan, &fresh, now);
+        view.discarded = report.discarded.len();
+        view.est_saved_bytes = report.est_saved_bytes;
+        view.discard_indices = report
+            .discarded
+            .iter()
+            .filter_map(|id| self.session.tabs().iter().position(|t| t.id == *id))
+            .collect();
+        self.log(
+            now,
+            "discard_idle_tabs",
+            format!(
+                "discarded {} tab(s), {} skipped, est {} bytes saved",
+                report.discarded.len(),
+                report.skipped_changed.len() + report.skipped_already_discarded.len(),
+                report.est_saved_bytes
+            ),
+            true,
+            "restore_discarded_tab per tab to undo",
+        );
+        Ok(view)
+    }
+
+    /// Tightening only: add a never-discard exception. Input
+    /// may be a host, `*.host`, or a full URL (reduced to its
+    /// host; credentials in a pasted URL never persist).
+    pub fn protect_site_from_discard(
+        &mut self,
+        site: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("protect_site_from_discard", confirmed, now)?;
+        match self
+            .memory_saver
+            .add_exception(site, ExceptionKind::NeverDiscard)
+        {
+            Some(pattern) => {
+                self.log(
+                    now,
+                    "protect_site_from_discard",
+                    format!("site {pattern} protected from discard"),
+                    true,
+                    "removing the protection is user-only",
+                );
+                Ok(pattern)
+            }
+            None => {
+                self.log(
+                    now,
+                    "protect_site_from_discard",
+                    "refused: invalid site pattern or exception cap reached".into(),
+                    false,
+                    "no state changed",
+                );
+                Err("invalid site pattern or exception cap reached".into())
+            }
+        }
+    }
+
+    /// Tightening only: the threshold may rise, never fall.
+    pub fn set_memory_saver_idle_threshold(
+        &mut self,
+        secs: i64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<i64, String> {
+        self.gate("set_memory_saver_idle_threshold", confirmed, now)?;
+        let current = self.memory_saver.policy.idle_threshold_secs;
+        if secs < current {
+            self.log(
+                now,
+                "set_memory_saver_idle_threshold",
+                format!("refused: lowering {current}s to {secs}s is user-only"),
+                false,
+                "no state changed",
+            );
+            return Err("never delegable: lowering the idle threshold is user-only".into());
+        }
+        self.memory_saver.policy.idle_threshold_secs = secs;
+        self.memory_saver.policy.sanitize();
+        let applied = self.memory_saver.policy.idle_threshold_secs;
+        self.log(
+            now,
+            "set_memory_saver_idle_threshold",
+            format!("idle threshold {current}s -> {applied}s"),
+            true,
+            "lowering it again is user-only",
+        );
+        Ok(applied)
+    }
+
+    /// Tightening only: turning the saver off. Re-enabling is
+    /// user-only (see the `enable_memory_saver` action entry).
+    pub fn disable_memory_saver(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("disable_memory_saver", confirmed, now)?;
+        self.memory_saver.policy.mode = crate::memory_saver::SaverMode::Off;
+        self.log(
+            now,
+            "disable_memory_saver",
+            "memory saver disabled".into(),
+            true,
+            "re-enabling is user-only",
+        );
+        Ok(())
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -3379,5 +3856,113 @@ mod tests {
         assert!(find("snapshot_session").allowed);
         assert!(find("restore_session_snapshot").requires_confirmation);
         assert!(find("discard_session_snapshot").requires_confirmation);
+    }
+
+    #[test]
+    fn leap11_memory_saver_verbs_gating_tightening_and_views() {
+        let now = 1_700_000_200;
+        // Default grant: status/exceptions readable, no control.
+        let mut api = demo_api(AgentPermissions::default());
+        let status = api.memory_saver_status().unwrap();
+        assert_eq!(status.mode, "balanced");
+        assert_eq!(status.discarded_tabs, 0);
+        assert!(api.list_discard_exceptions().unwrap().is_empty());
+        assert!(api.discard_tab(0, true, now).is_err());
+        assert!(api
+            .protect_site_from_discard("example.com", true, now)
+            .is_err());
+        let health = api.health().unwrap();
+        assert!(health.memory_saver_enabled);
+        assert_eq!(health.discarded_tabs, 0);
+
+        let perms = AgentPermissions {
+            can_control: true,
+            require_confirmation: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        api.open_tab("example.com/a", true, now).unwrap();
+        api.open_tab("example.org/b", true, now).unwrap();
+        // Tabs: start, example.com/a, example.org/b (active).
+        // Manual discard needs confirmation; active/internal refuse.
+        assert!(api.discard_tab(1, false, now).is_err());
+        assert!(api
+            .discard_tab(2, true, now)
+            .unwrap_err()
+            .contains("active"));
+        assert!(api
+            .discard_tab(0, true, now)
+            .unwrap_err()
+            .contains("internal_page"));
+        let view = api.discard_tab(1, true, now).unwrap();
+        assert!(view.discarded);
+        assert!(api.list_tabs().unwrap()[1].discarded);
+        assert_eq!(api.memory_saver_status().unwrap().discarded_tabs, 1);
+        assert_eq!(api.health().unwrap().discarded_tabs, 1);
+        // Restore is the undo; second restore refuses.
+        let view = api.restore_discarded_tab(1, true, now + 60).unwrap();
+        assert!(!view.discarded);
+        assert!(api.restore_discarded_tab(1, true, now + 61).is_err());
+        assert!(api.restore_discarded_tab(99, true, now).is_err());
+
+        // Idle sweep: nothing is idle yet (activity tracked on
+        // open), everything is after the threshold passes --
+        // except active, internal, and grace-protected tabs.
+        let plan = api.plan_tab_discards(now + 120).unwrap();
+        assert!(plan.discard_indices.is_empty());
+        let later = now + 31 * 60;
+        let plan = api.plan_tab_discards(later).unwrap();
+        assert_eq!(plan.discard_indices, vec![1]);
+        let swept = api.discard_idle_tabs(true, later).unwrap();
+        assert_eq!(swept.discarded, 1);
+        assert_eq!(swept.discard_indices, vec![1]);
+        assert!(swept.est_saved_bytes > 0);
+
+        // Tightening only: protect a site, raise threshold,
+        // disable. Lowering and hostile patterns refuse.
+        let pattern = api
+            .protect_site_from_discard("https://user:secret@mail.example.com/inbox", true, now)
+            .unwrap();
+        assert_eq!(pattern, "mail.example.com");
+        assert_eq!(api.list_discard_exceptions().unwrap().len(), 1);
+        assert!(api
+            .protect_site_from_discard("bad host!!", true, now)
+            .is_err());
+        assert_eq!(
+            api.set_memory_saver_idle_threshold(3_600, true, now)
+                .unwrap(),
+            3_600
+        );
+        assert!(api.set_memory_saver_idle_threshold(60, true, now).is_err());
+        api.disable_memory_saver(true, now).unwrap();
+        assert_eq!(api.memory_saver_status().unwrap().mode, "off");
+        // Manual discard still works with the saver off.
+        api.restore_discarded_tab(1, true, later + 10).unwrap();
+        assert!(api.discard_tab(1, true, later + 20).unwrap().discarded);
+
+        // Actions catalog: loosening is never delegable.
+        let actions = api.actions();
+        let find = |name: &str| actions.iter().find(|x| x.name == name).unwrap();
+        for verb in [
+            "memory_saver_status",
+            "plan_tab_discards",
+            "list_discard_exceptions",
+            "discard_tab",
+            "restore_discarded_tab",
+            "discard_idle_tabs",
+            "protect_site_from_discard",
+            "set_memory_saver_idle_threshold",
+            "disable_memory_saver",
+        ] {
+            assert!(find(verb).allowed, "{verb}");
+        }
+        assert!(!find("enable_memory_saver").allowed);
+        assert!(!find("remove_discard_exception").allowed);
+        // Audit carries counts/patterns, never page URLs or the
+        // credential from the pasted exception URL.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secret") && !e.detail.contains("/inbox")));
     }
 }

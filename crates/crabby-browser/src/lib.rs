@@ -49,7 +49,12 @@
 //! SERVICE_WORKER.md).
 //! [`restore`] adds multi-window session snapshots, crash
 //! detection and selective restore planning above the
-//! single-window session model. See README.md and `engine`
+//! single-window session model. [`memory_saver`] adds the
+//! tab-lifecycle layer: idle detection, discard eligibility
+//! with protections, per-site exceptions, a memory-budget
+//! discard planner, restore ordering and statistics (the GUI
+//! still supplies audible/form signals and drops engine state
+//! for discarded tabs). See README.md and `engine`
 //! module docs. `agent` adds the
 //! semantic agent facade (permissions, confirmation, audit;
 //! history behind its own grant).
@@ -63,6 +68,7 @@ pub mod gzip;
 pub mod i18n;
 pub mod js;
 pub mod library;
+pub mod memory_saver;
 pub mod netstate;
 pub mod omnibox;
 pub mod permissions;
@@ -82,8 +88,9 @@ pub mod webfonts;
 
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
-    AuditEntry as AgentAuditEntry, BrowserHealth, RestoreSummaryView, SitePermissionView,
-    SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
+    AuditEntry as AgentAuditEntry, BrowserHealth, DiscardExceptionView, DiscardPlanView,
+    MemorySaverStatusView, RestoreSummaryView, SitePermissionView, SnapshotView, TabGroupView,
+    TabView, MAX_AUDIT_ENTRIES,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
@@ -127,6 +134,19 @@ pub use library::{
     human_bytes, sanitize_filename, storable_url, Bookmark, Bookmarks, Download, DownloadState,
     Downloads, History, HistoryEntry, ResumePlan, MAX_BOOKMARKS, MAX_DOWNLOADS,
     MAX_DOWNLOAD_ATTEMPTS, MAX_TITLE_CHARS, MAX_URL_BYTES, MAX_VALIDATOR_CHARS,
+};
+pub use memory_saver::{
+    normalize_exception_pattern, ApplyReport, DiscardPlan, DiscardReason, DiscardTrigger,
+    Evaluation, ExceptionKind, KeptTab, LifecycleEvent, LifecycleEventKind, LifecycleState,
+    LifecycleStats, MemorySaver, MemorySaverPolicy, MemorySaverSummary, PlannedDiscard,
+    PlannedRestore, PolicyLoadReport, ProtectionReason, RestoreBatchPlan, RestoreError,
+    RestoreOutcome, RestoreRequest, RestoreSkipReason, RestoreTrigger, SaverMode, SiteException,
+    TabHostSignals, TabLifecycle, TabMemorySample, TabSignals, Verdict as DiscardVerdict,
+    DEFAULT_IDLE_THRESHOLD_SECS, DEFAULT_RESTORE_GRACE_SECS, DEFAULT_TAB_EST_BYTES,
+    MAX_DISCARDS_PER_PASS, MAX_EAGER_RESTORES, MAX_IDLE_THRESHOLD_SECS, MAX_LIFECYCLE_EVENTS,
+    MAX_MEMORY_BUDGET_BYTES, MAX_PLAN_INPUTS, MAX_RESTORE_DELAY_MS, MAX_RESTORE_GRACE_SECS,
+    MAX_SITE_EXCEPTIONS, MAX_TAB_EST_BYTES, MAX_TRACKED_TABS, MIN_IDLE_THRESHOLD_SECS,
+    MIN_MEMORY_BUDGET_BYTES, RESTORE_STAGGER_MS,
 };
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
