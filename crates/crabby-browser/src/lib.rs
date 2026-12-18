@@ -93,6 +93,7 @@
 
 pub mod agent;
 pub mod autofill;
+pub mod css_anim;
 pub mod download_queue;
 pub mod downloads;
 pub mod editor;
@@ -136,6 +137,13 @@ pub use agent::{
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
     FieldKind, FillDecision, PlannedFill,
+};
+pub use css_anim::{
+    animation_progress, apply_animation_longhand, apply_transition_longhand, find_keyframes,
+    parse_anim_value, parse_animation_shorthand, parse_keyframes, parse_time_ms,
+    parse_transition_shorthand, sample_animation, sample_keyframes, transition_for, AnimValue,
+    AnimationDirection, AnimationPhase, AnimationSpec, FillMode, JumpTerm, Keyframe, KeyframesRule,
+    RunningTransition, TimingFunction, TransitionSpec,
 };
 pub use download_queue::{
     allocate_bandwidth, canonical_queue_url, de_collide_filename, effective_tier,

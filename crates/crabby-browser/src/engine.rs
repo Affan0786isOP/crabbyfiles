@@ -3011,6 +3011,11 @@ pub struct StyleSheet {
     /// `@import` targets in source order (raw hrefs), expanded by
     /// `Document::load_external_stylesheets`.
     pub imports: Vec<String>,
+    /// `@keyframes` rules declared in this sheet, in source
+    /// order (last same-name rule wins at lookup; see
+    /// `crate::css_anim`). Rules nested in conditional group
+    /// rules are collected unconditionally (labeled subset).
+    pub keyframes: Vec<crate::css_anim::KeyframesRule>,
     /// URL this sheet was fetched from, for resolving relative
     /// `@font-face` sources against the sheet (not the
     /// document). `None` for inline `<style>` (document base).
@@ -3078,8 +3083,8 @@ pub fn parse_css(css: &str) -> StyleSheet {
 
 /// Recursive rule-block parser: style rules, `@media` /
 /// `@supports` / `@layer` / `@container` nesting, `@font-face`,
-/// `@import` statements; other at-rules (`@keyframes`, `@page`,
-/// unknown) are skipped whole.
+/// `@keyframes`, `@import` statements; other at-rules
+/// (`@page`, unknown) are skipped whole.
 fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSheet, depth: usize) {
     if depth > 8 {
         return;
@@ -3200,8 +3205,22 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
                     parse_css_block(body, Some(combined), sheet, depth + 1);
                 }
             }
+        } else if lower.starts_with("@keyframes") || lower.starts_with("@-webkit-keyframes") {
+            // Name keeps authored case (custom-ident); slice
+            // the keyword off the original prelude by length.
+            let kw = if lower.starts_with("@-webkit-keyframes") {
+                "@-webkit-keyframes".len()
+            } else {
+                "@keyframes".len()
+            };
+            let name = prelude.get(kw..).unwrap_or("").trim();
+            if sheet.keyframes.len() < crate::css_anim::MAX_KEYFRAMES_RULES {
+                if let Some(rule) = crate::css_anim::parse_keyframes(name, body) {
+                    sheet.keyframes.push(rule);
+                }
+            }
         } else if prelude.starts_with('@') || prelude.is_empty() {
-            // @keyframes/@page/unknown: skipped whole.
+            // @page/unknown: skipped whole.
             continue;
         } else {
             let decls = parse_declarations(body);
@@ -3391,6 +3410,20 @@ fn supports_condition(cond: &str) -> bool {
         "border-start-end-radius",
         "border-end-end-radius",
         "border-end-start-radius",
+        "animation",
+        "animation-name",
+        "animation-duration",
+        "animation-delay",
+        "animation-timing-function",
+        "animation-iteration-count",
+        "animation-direction",
+        "animation-fill-mode",
+        "animation-play-state",
+        "transition",
+        "transition-property",
+        "transition-duration",
+        "transition-delay",
+        "transition-timing-function",
     ];
     KNOWN.contains(&property.as_str())
 }
@@ -4636,6 +4669,12 @@ pub struct ComputedStyle {
     /// `var(--name)` makes its declaration invalid at
     /// computed-value time. Names keep their authored case.
     pub custom_properties: Vec<(String, Option<String>)>,
+    /// Parsed `animation` specs (not inherited; empty = the
+    /// initial `none`). Model + sampler in `crate::css_anim`;
+    /// the paint-loop clock that would drive them is owed.
+    pub animations: Vec<crate::css_anim::AnimationSpec>,
+    /// Parsed `transition` specs (not inherited).
+    pub transitions: Vec<crate::css_anim::TransitionSpec>,
 }
 
 impl ComputedStyle {
@@ -4760,6 +4799,8 @@ impl Default for ComputedStyle {
             border_radius: BorderRadius::default(),
             monospace: false,
             custom_properties: Vec::new(),
+            animations: Vec::new(),
+            transitions: Vec::new(),
         }
     }
 }
@@ -5765,6 +5806,20 @@ fn restore_unset(style: &mut ComputedStyle, snapshot: &ComputedStyle, name: &str
         "opacity" => style.opacity = snapshot.opacity,
         "text-transform" => style.text_transform = snapshot.text_transform,
         "content" => style.content = snapshot.content.clone(),
+        "animation"
+        | "animation-name"
+        | "animation-duration"
+        | "animation-delay"
+        | "animation-timing-function"
+        | "animation-iteration-count"
+        | "animation-direction"
+        | "animation-fill-mode"
+        | "animation-play-state" => style.animations = snapshot.animations.clone(),
+        "transition"
+        | "transition-property"
+        | "transition-duration"
+        | "transition-delay"
+        | "transition-timing-function" => style.transitions = snapshot.transitions.clone(),
         "background" | "background-color" => style.background = snapshot.background,
         "font-size" => style.font_size = snapshot.font_size,
         "font-weight" => style.bold = snapshot.bold,
@@ -6059,6 +6114,32 @@ fn apply_declarations(
             }
             "content" => {
                 style.content = Some(v.trim().to_string());
+            }
+            "animation" => {
+                if let Some(specs) = crate::css_anim::parse_animation_shorthand(v) {
+                    style.animations = specs;
+                }
+            }
+            "animation-name"
+            | "animation-duration"
+            | "animation-delay"
+            | "animation-timing-function"
+            | "animation-iteration-count"
+            | "animation-direction"
+            | "animation-fill-mode"
+            | "animation-play-state" => {
+                crate::css_anim::apply_animation_longhand(&mut style.animations, name, v);
+            }
+            "transition" => {
+                if let Some(specs) = crate::css_anim::parse_transition_shorthand(v) {
+                    style.transitions = specs;
+                }
+            }
+            "transition-property"
+            | "transition-duration"
+            | "transition-delay"
+            | "transition-timing-function" => {
+                crate::css_anim::apply_transition_longhand(&mut style.transitions, name, v);
             }
             "display" => {
                 style.display = match v.trim().to_ascii_lowercase().as_str() {
@@ -18084,6 +18165,42 @@ mod tests {
             .expect("control rounded clip");
         let shape = control_clip.rounded_shapes().next().expect("shape");
         assert_eq!(shape.radii.corners, [(18.0, 18.0); 4]);
+    }
+    #[test]
+    fn keyframes_collected_and_animation_specs_cascade() {
+        let sheet = parse_css(
+            "@keyframes fade { from { opacity: 0 } to { opacity: 1 } } \
+             @media (min-width: 1px) { @keyframes slide { to { left: 10px } } } \
+             .a { animation: fade 1s linear; transition: opacity 200ms; } \
+             @supports (animation: fade 1s) { .b { color: rgb(1,2,3) } }",
+        );
+        assert_eq!(sheet.keyframes.len(), 2);
+        assert_eq!(sheet.keyframes[0].name, "fade");
+        assert_eq!(sheet.keyframes[0].frames.len(), 2);
+        // @supports knows the animation properties now.
+        assert!(sheet
+            .rules
+            .iter()
+            .any(|r| r.declarations.iter().any(|(n, _)| n == "color")));
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations(
+                "animation: fade 1s linear infinite; animation-delay: -250ms; \
+                 transition: opacity 200ms ease-in, left 1s; \
+                 --dur: 3s; animation-duration: var(--dur)",
+            ),
+            &[],
+        );
+        assert_eq!(style.animations.len(), 1);
+        assert_eq!(style.animations[0].name.as_deref(), Some("fade"));
+        assert_eq!(style.animations[0].duration_ms, 3000.0);
+        assert_eq!(style.animations[0].delay_ms, -250.0);
+        assert_eq!(style.transitions.len(), 2);
+        assert_eq!(style.transitions[0].property, "opacity");
+        // Invalid shorthand dropped, previous value kept.
+        apply_declarations(&mut style, &parse_declarations("animation: fade -1s"), &[]);
+        assert_eq!(style.animations[0].duration_ms, 3000.0);
     }
     #[test]
     fn generated_content_opacity_and_text_transform() {

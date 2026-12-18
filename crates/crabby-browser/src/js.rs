@@ -9937,7 +9937,53 @@ impl CloneEncoder {
                 CloneData::Ref(index)
             }
             Value::Object(pairs) => {
+                if let Some(kind_name) = webapi_type(value) {
+                    return Ok(match kind_name.as_str() {
+                        "ArrayBuffer" => {
+                            CloneData::ArrayBuffer(view_bytes(value).unwrap_or_default())
+                        }
+                        "DataView" => CloneData::DataView(view_bytes(value).unwrap_or_default()),
+                        "Blob" | "File" => CloneData::Blob {
+                            bytes: view_bytes(value).unwrap_or_default(),
+                            mime: object_get_own(value, "__crabby_blob_type")
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_default(),
+                            file: (kind_name == "File").then(|| {
+                                (
+                                    object_get_own(value, "name")
+                                        .map(|v| v.to_js_string())
+                                        .unwrap_or_default(),
+                                    object_get_own(value, "lastModified")
+                                        .map(|v| v.to_number())
+                                        .unwrap_or(0.0),
+                                )
+                            }),
+                        },
+                        "DOMException" => CloneData::DomException {
+                            name: object_get_own(value, "name")
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_default(),
+                            message: object_get_own(value, "message")
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_default(),
+                        },
+                        name if TypedKind::from_name(name).is_some() => CloneData::TypedArray {
+                            kind: name.to_string(),
+                            bytes: view_bytes(value).unwrap_or_default(),
+                        },
+                        _ => {
+                            return Err(data_clone_error(format!(
+                                "{kind_name} object could not be cloned"
+                            )))
+                        }
+                    });
+                }
                 match entry_list_type(value).as_deref() {
+                    Some("FormData") => {
+                        return Ok(CloneData::FormData(
+                            entry_list_entries(value).unwrap_or_default(),
+                        ));
+                    }
                     Some("Date") => {
                         let millis = object_get_own(value, "__crabby_millis")
                             .map(|v| v.to_number())
@@ -10208,6 +10254,25 @@ fn materialize_clone(owner: &RealmOwner, graph: &CloneGraph, ports: &[u64]) -> (
                 .get(*index as usize)
                 .cloned()
                 .unwrap_or(Value::Undefined),
+            CloneData::ArrayBuffer(bytes) => make_array_buffer(bytes.clone()),
+            CloneData::DataView(bytes) => {
+                let len = bytes.len();
+                make_data_view(make_array_buffer(bytes.clone()), 0, len)
+            }
+            CloneData::TypedArray { kind, bytes } => match TypedKind::from_name(kind) {
+                Some(kind) => {
+                    let len = bytes.len() / kind.bytes_per_element();
+                    make_typed(kind, make_array_buffer(bytes.clone()), 0, len)
+                }
+                None => Value::Undefined,
+            },
+            CloneData::Blob { bytes, mime, file } => {
+                make_blob(bytes.clone(), mime.clone(), file.clone())
+            }
+            CloneData::DomException { name, message } => dom_exception(name, message),
+            CloneData::FormData(entries) => {
+                make_entry_list(EntryListKind::FormData, entries.clone())
+            }
             CloneData::Port(endpoint_id) => port_cache
                 .entry(*endpoint_id)
                 .or_insert_with(|| make_port_facade(*endpoint_id, owner.clone()))
@@ -14586,12 +14651,14 @@ impl<'d> Interp<'d> {
                     .map_err(|e| throw_dom("InvalidCharacterError", &e))
             }),
         );
+        // Same transfer-aware implementation as the global
+        // registration (structured_clone_value); this install
+        // runs later and would otherwise shadow it with a
+        // transfer-ignoring clone.
         set(
             "structuredClone",
-            Value::native("structuredClone", |_i, _t, args| {
-                let value = args.first().cloned().unwrap_or(Value::Undefined);
-                let mut memo = HashMap::new();
-                structured_clone(&value, &mut memo, 0)
+            Value::native("structuredClone", |interp, _t, args| {
+                structured_clone_value(interp, args)
             }),
         );
         set("crypto", crypto_object());
@@ -17021,11 +17088,29 @@ fn structured_clone(
                     }
                 });
             }
-            if entry_list_type(value).is_some() {
-                return Err(throw_dom(
-                    "DataCloneError",
-                    "entry-list object could not be cloned",
-                ));
+            if let Some(kind_name) = entry_list_type(value) {
+                // `__crabby_type` also marks Date and the
+                // entry-list host objects. Date and FormData
+                // are structured-clone serializable; the rest
+                // (Headers, URLSearchParams, Request/Response,
+                // ports, caches, ...) are not.
+                return Ok(match kind_name.as_str() {
+                    "Date" => date_object(
+                        object_get_own(value, "__crabby_millis")
+                            .map(|v| v.to_number())
+                            .unwrap_or(f64::NAN),
+                    ),
+                    "FormData" => make_entry_list(
+                        EntryListKind::FormData,
+                        entry_list_entries(value).unwrap_or_default(),
+                    ),
+                    _ => {
+                        return Err(throw_dom(
+                            "DataCloneError",
+                            &format!("{kind_name} object could not be cloned"),
+                        ))
+                    }
+                });
             }
             let id = Rc::as_ptr(pairs) as usize;
             if let Some(existing) = memo.get(&id) {
@@ -19035,6 +19120,18 @@ mod tests {
             out.push(sorted.join(","), new Uint8Array([5,6]).at(-1),
                      new Uint8Array([5,6]).includes(6), new Uint8Array([5,6]).indexOf(9));
             document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "78 | 8 | 8 | true | true | false | 0,2,2,255,0 | 1/-2/3 | 10/-20/30 | 1/3 | 2 | 99,30 | 1 | true | 8 | 1+2 | 0,1 | {\"0\":7,\"1\":8} | 7,8 | true | false | 1234 | 3412 | -5 | 4 | RangeError | RangeError | 1,2,3 | 6 | true | -1"
+            ),
+            "{text}"
+        );
+    }
+
     #[test]
     fn message_channel_ports_start_close_and_transfer_rules() {
         let (doc, report) = run(&page(
