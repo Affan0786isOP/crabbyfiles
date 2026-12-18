@@ -6,9 +6,12 @@ prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix plan-delete <dir> |
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
 image inspect <disk> | media inspect <install.iso> |
-profile templates | vm-plan [name] | classify <code> <stderr...> |
+profile templates | vm-plan [name] [--guest windows|linux]
+[--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
-tools | run <program> [--execute] | vm-run [name] [--execute] |
+tools | run <program> [--execute] |
+vm-run [name] [--execute] [--guest windows|linux]
+[--share-virtiofs tag=/abs/path[:ro]]... |
 gaming import <settings.txt> [--program <exe>] |
  guest-agent check <capture.bin> | guest-agent serve <socket> |
   guest-agent channel-plan | qmp plan <command> [tag] [vmstate] |
@@ -230,9 +233,15 @@ gaming import <settings.txt> [--program <exe>] |
   and emitted as data — nothing spawns QEMU or opens a socket,
   and no real SPICE session is verified. Non-loopback binds are
   refused by construction.
-- virtiofs shared folders are planned (daemon argv + device),
-  not executed: nothing spawns virtiofsd or QEMU here, and a
-  real Linux-guest mount is unproven. GPU passthrough is
+- virtiofs shared folders have a guarded daemon supervisor
+  (`daemon.rs`): `vm-plan`/`vm-run --guest linux
+  --share-virtiofs tag=/abs/path[:ro]` plan the daemon argv +
+  device, and `vm-run --execute` spawns each `virtiofsd`
+  (exact argv shape re-validated, detected binary pinned,
+  existing socket refused, socket-ready wait, kill + socket
+  cleanup after QEMU exits; dry-run spawns nothing). Evidence
+  is a fake-`virtiofsd` fixture; no real virtiofsd/QEMU run or
+  Linux-guest mount is proven yet. GPU passthrough is
   planning only (`vfio.rs`, CLI `vfio groups|plan`): IOMMU
   groups are probed from sysfs, whole-group and boot-VGA rules
   are enforced, and the plan carries `vfio-pci` QEMU fragments

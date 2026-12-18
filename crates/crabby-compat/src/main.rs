@@ -3,6 +3,7 @@
 //! explicit `--execute` spawns Wine/Proton/QEMU/native code.
 
 use crabby_compat::association::{decide_open, AssociationTable, OpenDecision};
+use crabby_compat::daemon::DaemonSupervisor;
 use crabby_compat::detection::{classify_windows_binary, detect_runtimes, ProbeRoots};
 use crabby_compat::exec::{
     decide_route, execute, host_elf_arch, plan_native_launch, plan_qemu_user_launch,
@@ -33,7 +34,8 @@ use crabby_compat::spice::{plan_spice, SpiceDisplay, SpiceListen, SpiceRequest};
 use crabby_compat::vfio::{plan_passthrough, probe_iommu_groups, PassthroughRequest, PciAddress};
 use crabby_compat::virtio_serial::{plan_virtio_serial, VirtioSerialRequest};
 use crabby_compat::vm::{
-    build_vm_plan, detect_qemu, ClipboardPolicy, GuestOs, HostCaps, SeamlessVmSpec, VmState,
+    build_vm_plan, detect_qemu, detect_virtiofsd, ClipboardPolicy, GuestOs, HostCaps,
+    SeamlessVmSpec, SharedFolder, SharedFolderBackend, VmState,
 };
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, parse_image_size, parse_qemu_snapshot_list,
@@ -59,11 +61,74 @@ fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<Option<Vec<u
     Ok(Some(bytes))
 }
 
+/// Parse `--guest` / `--share-virtiofs tag=/abs/path[:ro]`
+/// options shared by vm-plan/vm-run. Returns the remaining
+/// positional/flag args untouched, or None on a usage error.
+/// Repeated single-value flags and flag-swallowing values are
+/// refused, matching the other subcommands.
+fn parse_vm_share_options(args: &[String]) -> Option<(GuestOs, Vec<SharedFolder>, Vec<String>)> {
+    let mut guest = GuestOs::Windows;
+    let mut guest_seen = false;
+    let mut folders: Vec<SharedFolder> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--guest" => {
+                if guest_seen {
+                    eprintln!("--guest given twice");
+                    return None;
+                }
+                guest_seen = true;
+                i += 1;
+                match args.get(i).map(String::as_str) {
+                    Some("windows") => guest = GuestOs::Windows,
+                    Some("linux") => guest = GuestOs::Linux,
+                    _ => {
+                        eprintln!("--guest needs windows|linux");
+                        return None;
+                    }
+                }
+            }
+            "--share-virtiofs" => {
+                i += 1;
+                let Some(value) = args.get(i).filter(|v| !v.starts_with("--")) else {
+                    eprintln!("--share-virtiofs needs tag=/abs/path[:ro]");
+                    return None;
+                };
+                let Some((tag, path)) = value.split_once('=') else {
+                    eprintln!("--share-virtiofs needs tag=/abs/path[:ro], got {value:?}");
+                    return None;
+                };
+                let (path, read_only) = match path.strip_suffix(":ro") {
+                    Some(p) => (p, true),
+                    None => (path, false),
+                };
+                if tag.is_empty() || path.is_empty() {
+                    eprintln!("--share-virtiofs needs tag=/abs/path[:ro], got {value:?}");
+                    return None;
+                }
+                folders.push(SharedFolder {
+                    host_path: PathBuf::from(path),
+                    tag: tag.to_string(),
+                    read_only,
+                    backend: SharedFolderBackend::Virtiofs,
+                });
+            }
+            other => rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+    Some((guest, folders, rest))
+}
+
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat classify <exit-code> <stderr text...>"
-    );    ExitCode::from(2)}
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]]...  (dry-run plan; daemons listed, not spawned)\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]]...  (dry run unless --execute; virtiofsd daemons spawn only with --execute and stop after QEMU)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat classify <exit-code> <stderr text...>"
+    );
+    ExitCode::from(2)
+}
 
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
     use crabby_compat::exec::ExecOutcome;
@@ -776,11 +841,19 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("vm-plan") => {
-            let name = args.get(1).map(String::as_str).unwrap_or("windows-apps");
+            let Some((guest, folders, rest)) = parse_vm_share_options(&args[1..]) else {
+                return usage();
+            };
+            if rest.len() > 1 || rest.first().is_some_and(|a| a.starts_with("--")) {
+                return usage();
+            }
+            let name = rest.first().map(String::as_str).unwrap_or("windows-apps");
             let disk = roots
                 .home
                 .join(format!(".local/share/crabby/vm/{name}.qcow2"));
-            let spec = SeamlessVmSpec::windows_default(name, disk);
+            let mut spec = SeamlessVmSpec::windows_default(name, disk);
+            spec.guest = guest;
+            spec.shared_folders = folders;
             let host = HostCaps::probe(&roots.path_dirs);
             let qemu = detect_qemu(&roots.path_dirs)
                 .map(|p| p.to_string_lossy().into_owned())
@@ -789,6 +862,9 @@ fn main() -> ExitCode {
                 Ok(plan) => {
                     println!("seamless VM plan for {name} (dry run, not executed)");
                     println!("argv: {:?}", plan.argv);
+                    for d in &plan.daemons {
+                        println!("  daemon (spawned by vm-run --execute): {d:?}");
+                    }
                     for s in &plan.steps {
                         println!("  step: {s}");
                     }
@@ -944,6 +1020,10 @@ fn main() -> ExitCode {
             }
         }
         Some("vm-run") => {
+            let Some((guest, folders, rest)) = parse_vm_share_options(&args[1..]) else {
+                return usage();
+            };
+            let args: Vec<String> = std::iter::once(args[0].clone()).chain(rest).collect();
             let mut name = "windows-apps".to_string();
             let mut mode = ExecMode::DryRun;
             let mut disk: Option<PathBuf> = None;
@@ -985,7 +1065,9 @@ fn main() -> ExitCode {
             } else {
                 std::env::current_dir().unwrap_or_default().join(disk)
             };
-            let spec = SeamlessVmSpec::windows_default(&name, disk.clone());
+            let mut spec = SeamlessVmSpec::windows_default(&name, disk.clone());
+            spec.guest = guest;
+            spec.shared_folders = folders;
             let host = HostCaps::probe(&roots.path_dirs);
             let Some(qemu) = detect_qemu(&roots.path_dirs) else {
                 eprintln!("unavailable: qemu-system-* not found on PATH; not faking a VM launch");
@@ -1010,7 +1092,37 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match execute(&cmd, mode) {
+            // virtiofs daemons must be listening before QEMU
+            // connects; they spawn only on --execute and stop
+            // (socket cleanup included) when this scope ends,
+            // after QEMU exits. Dry-run spawns nothing.
+            let mut daemons = DaemonSupervisor::default();
+            if mode == ExecMode::Execute && !plan.daemons.is_empty() {
+                let Some(binary) = detect_virtiofsd(&roots.path_dirs) else {
+                    eprintln!(
+                        "unavailable: virtiofsd not found on PATH or in libexec; \
+                         not starting QEMU with dead virtiofs shares"
+                    );
+                    return ExitCode::from(1);
+                };
+                match DaemonSupervisor::spawn_all(&plan.daemons, &binary, Duration::from_secs(10)) {
+                    Ok(sup) => {
+                        println!("started {} virtiofsd daemon(s)", sup.len());
+                        daemons = sup;
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                for d in &plan.daemons {
+                    println!("  daemon (dry run, not spawned): {d:?}");
+                }
+            }
+            let outcome = execute(&cmd, mode);
+            daemons.stop();
+            match outcome {
                 Ok(outcome) => {
                     print_outcome(&outcome);
                     outcome_exit_code(&outcome)

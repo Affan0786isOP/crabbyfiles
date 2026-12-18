@@ -27,6 +27,7 @@
 //!   the machine.
 
 pub mod association;
+pub mod daemon;
 pub mod detection;
 pub mod exec;
 pub mod gaming;
@@ -53,6 +54,7 @@ pub mod vmimage;
 pub use association::{
     decide_open, install_association, parse_lnk_target, AssociationTable, Handler, OpenDecision,
 };
+pub use daemon::{parse_daemon_argv, DaemonSpec, DaemonSupervisor};
 pub use detection::{
     classify_windows_binary, detect_runtimes, parse_version_key, BinaryKind, PeArch, ProbeRoots,
     RuntimeInstall, RuntimeKind, RuntimeSource,
