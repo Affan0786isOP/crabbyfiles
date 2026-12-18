@@ -5,11 +5,10 @@
 //! [`crate::watch_coalesce`] deliberately does no I/O: it diffs
 //! snapshots the caller collected. This module is that collector.
 //! It is the piece that makes the polling fallback real on
-//! platforms without a native watcher yet (Windows until
-//! ReadDirectoryChangesW, macOS until FSEvents — see
-//! [`crate::watch::native_backend`]), and it is equally usable on
-//! Linux when inotify is unavailable (watch-descriptor limits,
-//! exotic filesystems).
+//! platforms without a native watcher (see
+//! [`crate::watch::native_backend`]), and it is equally usable
+//! when a native watcher fails at runtime (inotify descriptor
+//! limits, exotic filesystems, a Windows/macOS stream error).
 //!
 //! Honest bounds, because a snapshot runs on a timer against
 //! folders the user merely has open:
@@ -46,7 +45,10 @@
 //!   delete+create in the differ.
 //! - Anything else: 0 (unknown), same honest degradation.
 //!
-//! No threads, no telemetry, no new dependencies: std only.
+//! No telemetry, no new dependencies: std only. Collection
+//! itself is a pure bounded walk; [`SnapshotWorker`] runs it on
+//! one background thread so polling cycles and recursive
+//! index-root baselines never block the UI tick.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -460,6 +462,227 @@ fn record_error(out: &mut CollectedSnapshot, path: PathBuf, message: String) {
     }
 }
 
+// ---------------------------------------------------------------------
+// Background snapshot worker: one thread, coalescing queue.
+// ---------------------------------------------------------------------
+
+/// One unit of snapshot work. `id` is caller-chosen and echoed
+/// back so stale results (folder closed, superseded request)
+/// can be discarded; `tag` is an opaque caller classification
+/// (baseline vs poll cycle vs index root) carried through.
+#[derive(Debug, Clone)]
+pub struct SnapshotJob {
+    pub id: u64,
+    pub tag: u64,
+    pub root: PathBuf,
+    pub options: SnapshotOptions,
+}
+
+/// A finished [`SnapshotJob`].
+#[derive(Debug, Clone)]
+pub struct SnapshotResult {
+    pub id: u64,
+    pub tag: u64,
+    pub root: PathBuf,
+    pub snapshot: CollectedSnapshot,
+}
+
+/// Counters for honest diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotWorkerStats {
+    pub submitted: u64,
+    /// Submissions that replaced a still-queued job for the
+    /// same root instead of queueing behind it.
+    pub coalesced: u64,
+    pub completed: u64,
+    /// Jobs whose collection panicked and was reported as a
+    /// root error instead of killing the worker thread.
+    pub panicked: u64,
+}
+
+struct WorkerQueue {
+    jobs: std::collections::VecDeque<SnapshotJob>,
+    shutdown: bool,
+    stats: SnapshotWorkerStats,
+}
+
+/// Runs [`collect_snapshot`] jobs on a single background
+/// thread, off the UI tick.
+///
+/// Why one thread with a coalescing queue, not a pool: polling
+/// snapshots are background noise by design — one walker keeps
+/// disk/CPU contention bounded, and coalescing (a queued job
+/// for a root is replaced by a newer submission for the same
+/// root) means a slow walk of a huge folder can never build up
+/// a backlog of stale cycles behind it. Results arrive on a
+/// channel the caller drains with `try_recv` per tick; the
+/// caller decides what is stale via job ids.
+///
+/// Shutdown: [`SnapshotWorker::shutdown`] joins the thread;
+/// plain drop closes the queue and detaches, so window close
+/// never blocks the UI on a walk already in flight (the walk
+/// is entry-capped, so the thread exits promptly after).
+pub struct SnapshotWorker {
+    queue: std::sync::Arc<(std::sync::Mutex<WorkerQueue>, std::sync::Condvar)>,
+    results: std::sync::mpsc::Receiver<SnapshotResult>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SnapshotWorker {
+    /// Spawn the worker thread. Fails only if the OS refuses
+    /// the thread; callers then fall back to synchronous
+    /// collection (correct, just on the UI tick).
+    pub fn spawn() -> std::io::Result<Self> {
+        let queue = std::sync::Arc::new((
+            std::sync::Mutex::new(WorkerQueue {
+                jobs: std::collections::VecDeque::new(),
+                shutdown: false,
+                stats: SnapshotWorkerStats::default(),
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let (tx, rx) = std::sync::mpsc::channel::<SnapshotResult>();
+        let worker_queue = queue.clone();
+        let thread = std::thread::Builder::new()
+            .name("crabby-watch-snapshot".to_string())
+            .spawn(move || snapshot_worker_loop(worker_queue, tx))?;
+        Ok(Self {
+            queue,
+            results: rx,
+            thread: Some(thread),
+        })
+    }
+
+    /// Queue a job, replacing any still-queued job for the
+    /// same root and tag (the replaced job's result will never
+    /// arrive; its id is simply never answered). Same root
+    /// under a different tag (an open folder that is also an
+    /// index root) queues separately. Returns false after
+    /// shutdown.
+    pub fn submit(&self, job: SnapshotJob) -> bool {
+        let (lock, ready) = &*self.queue;
+        let Ok(mut queue) = lock.lock() else {
+            return false;
+        };
+        if queue.shutdown {
+            return false;
+        }
+        queue.stats.submitted += 1;
+        if let Some(existing) = queue
+            .jobs
+            .iter_mut()
+            .find(|j| j.root == job.root && j.tag == job.tag)
+        {
+            *existing = job;
+            queue.stats.coalesced += 1;
+        } else {
+            queue.jobs.push_back(job);
+        }
+        ready.notify_one();
+        true
+    }
+
+    /// Non-blocking result drain for the UI tick.
+    pub fn try_recv(&self) -> Option<SnapshotResult> {
+        self.results.try_recv().ok()
+    }
+
+    /// Jobs queued but not yet started.
+    pub fn queued(&self) -> usize {
+        self.queue.0.lock().map(|q| q.jobs.len()).unwrap_or(0)
+    }
+
+    pub fn stats(&self) -> SnapshotWorkerStats {
+        self.queue.0.lock().map(|q| q.stats).unwrap_or_default()
+    }
+
+    /// Close the queue and join the thread, waiting for any
+    /// walk in flight (entry-capped, so bounded).
+    pub fn shutdown(mut self) {
+        self.close_queue();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    fn close_queue(&self) {
+        let (lock, ready) = &*self.queue;
+        if let Ok(mut queue) = lock.lock() {
+            queue.shutdown = true;
+            queue.jobs.clear();
+            ready.notify_all();
+        }
+    }
+}
+
+impl Drop for SnapshotWorker {
+    fn drop(&mut self) {
+        // Detach, do not join: window close must not block on a
+        // walk in flight. The thread sees the closed queue
+        // after its current job and exits on its own.
+        self.close_queue();
+    }
+}
+
+fn snapshot_worker_loop(
+    queue: std::sync::Arc<(std::sync::Mutex<WorkerQueue>, std::sync::Condvar)>,
+    tx: std::sync::mpsc::Sender<SnapshotResult>,
+) {
+    let (lock, ready) = &*queue;
+    loop {
+        let job = {
+            let mut guard = match lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            loop {
+                if guard.shutdown {
+                    return;
+                }
+                if let Some(job) = guard.jobs.pop_front() {
+                    break job;
+                }
+                guard = match ready.wait(guard) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        };
+        // A panicking walk must not kill the only snapshot
+        // thread and silently stop all polling; report it as a
+        // root error, which the session turns into a rescan.
+        let root = job.root.clone();
+        let options = job.options;
+        let collected = std::panic::catch_unwind(move || collect_snapshot(&root, options));
+        let (snapshot, panicked) = match collected {
+            Ok(snapshot) => (snapshot, false),
+            Err(_) => (
+                CollectedSnapshot {
+                    root: job.root.clone(),
+                    root_error: Some("snapshot collection panicked".to_string()),
+                    ..Default::default()
+                },
+                true,
+            ),
+        };
+        if let Ok(mut guard) = lock.lock() {
+            guard.stats.completed += 1;
+            if panicked {
+                guard.stats.panicked += 1;
+            }
+        }
+        let result = SnapshotResult {
+            id: job.id,
+            tag: job.tag,
+            root: job.root,
+            snapshot,
+        };
+        if tx.send(result).is_err() {
+            return; // receiver gone; nothing left to serve
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,6 +895,116 @@ mod tests {
         assert!(diff_snapshots(&one.entries, &two.entries)
             .changes
             .is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn recv_result(worker: &SnapshotWorker) -> SnapshotResult {
+        for _ in 0..200 {
+            if let Some(result) = worker.try_recv() {
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("snapshot result within 2s");
+    }
+
+    #[test]
+    fn background_worker_collects_off_thread() {
+        let dir = temp_dir("worker");
+        write(&dir.join("a.txt"), b"a");
+        let worker = SnapshotWorker::spawn().unwrap();
+        assert!(worker.submit(SnapshotJob {
+            id: 7,
+            tag: 3,
+            root: dir.clone(),
+            options: SnapshotOptions::listing(),
+        }));
+        let result = recv_result(&worker);
+        assert_eq!(result.id, 7);
+        assert_eq!(result.tag, 3);
+        assert_eq!(result.root, dir);
+        assert!(result
+            .snapshot
+            .entries
+            .iter()
+            .any(|e| e.path == dir.join("a.txt")));
+        let stats = worker.stats();
+        assert_eq!(stats.submitted, 1);
+        assert_eq!(stats.completed, 1);
+        worker.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_worker_coalesces_queued_jobs_per_root() {
+        let dir = temp_dir("worker-coalesce");
+        // Deterministic queue-level test: a worker with no
+        // thread draining it, so submissions stay queued and
+        // coalescing is exact, not a race against the walker.
+        let (_tx, rx) = std::sync::mpsc::channel::<SnapshotResult>();
+        let worker = SnapshotWorker {
+            queue: std::sync::Arc::new((
+                std::sync::Mutex::new(WorkerQueue {
+                    jobs: std::collections::VecDeque::new(),
+                    shutdown: false,
+                    stats: SnapshotWorkerStats::default(),
+                }),
+                std::sync::Condvar::new(),
+            )),
+            results: rx,
+            thread: None,
+        };
+        for id in 1..=3u64 {
+            assert!(worker.submit(SnapshotJob {
+                id,
+                tag: 0,
+                root: dir.clone(),
+                options: SnapshotOptions::listing(),
+            }));
+        }
+        // Same root, different tag: queues separately (an open
+        // folder that is also an index root).
+        assert!(worker.submit(SnapshotJob {
+            id: 4,
+            tag: 1,
+            root: dir.clone(),
+            options: SnapshotOptions::listing(),
+        }));
+        assert_eq!(worker.queued(), 2);
+        let stats = worker.stats();
+        assert_eq!(stats.submitted, 4);
+        assert_eq!(stats.coalesced, 2);
+        {
+            let queue = worker.queue.0.lock().unwrap();
+            let ids: Vec<u64> = queue.jobs.iter().map(|j| j.id).collect();
+            assert_eq!(ids, vec![3, 4], "newest job per root+tag survives");
+        }
+        drop(worker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_worker_reports_missing_root_not_death() {
+        let dir = temp_dir("worker-missing");
+        let worker = SnapshotWorker::spawn().unwrap();
+        assert!(worker.submit(SnapshotJob {
+            id: 1,
+            tag: 0,
+            root: dir.join("nope"),
+            options: SnapshotOptions::listing(),
+        }));
+        let result = recv_result(&worker);
+        assert!(result.snapshot.root_error.is_some());
+        // Thread still alive for the next job.
+        write(&dir.join("b.txt"), b"b");
+        assert!(worker.submit(SnapshotJob {
+            id: 2,
+            tag: 0,
+            root: dir.clone(),
+            options: SnapshotOptions::listing(),
+        }));
+        assert_eq!(recv_result(&worker).id, 2);
+        worker.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -890,10 +890,11 @@ struct App {
     /// Last title pushed to the OS window; dedupes `set_title`
     /// so the main loop can sync it every iteration cheaply.
     last_window_title: Option<String>,
-    /// Per-window filesystem watch session (native inotify on
-    /// Linux, bounded polling fallback elsewhere): open folders
-    /// auto-refresh on external changes via the coalescer +
-    /// refresh plan. See `watch_ui.rs`.
+    /// Per-window filesystem watch session (native watcher per
+    /// platform, bounded background polling fallback): open
+    /// folders auto-refresh on external changes and index roots
+    /// are watched recursively, via the coalescer + refresh
+    /// plan. See `watch_ui.rs`.
     watch: crabby_core::WatchSession,
     /// Monotonic clock origin for watch debounce/poll timing.
     watch_started: Instant,
