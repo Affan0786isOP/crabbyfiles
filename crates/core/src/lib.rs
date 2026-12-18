@@ -69,10 +69,15 @@
 //! - [`preview`]: preview-handler dispatch (image/PDF/audio/video/
 //!   archive/Office/table/structured/text/binary), EXIF/ID3/FLAC/PDF
 //!   metadata, text + hex preview
-//! - [`watch`]: inotify filesystem watcher (Linux)
+//! - [`watch`]: inotify filesystem watcher (Linux), with the
+//!   honest per-platform backend gate (`native_backend`)
 //! - [`watch_coalesce`]: debounced watch-event coalescing into
 //!   semantic changes, Explorer/index refresh planning, and the
 //!   polling snapshot differ for platforms without a native watcher
+//! - [`watch_snapshot`]: bounded snapshot collection for the
+//!   polling fallback, with the per-OS stable file-id source
+//! - [`watch_session`]: per-window watch session wiring watcher
+//!   or polling + coalescer into UI-tick change batches
 //! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
 //! - [`net`]: HTTP/1.1 + HTTPS (own TLS 1.3) + WebDAV + FTP clients
 //! - [`library`]: tags/ratings/comments, collections, session, recents/
@@ -130,6 +135,8 @@ pub mod update;
 pub mod viewport;
 pub mod watch;
 pub mod watch_coalesce;
+pub mod watch_session;
+pub mod watch_snapshot;
 pub mod xz;
 pub mod zipcrypto;
 pub mod zstd;
@@ -321,10 +328,18 @@ pub use transfer_plan::{
     MAX_TRANSFER_CHUNK_BYTES, MIN_TRANSFER_CHUNK_BYTES, TRANSFER_SAMPLE_RANGE_BYTES,
 };
 pub use trash::{Trash, TrashItem};
-pub use watch::{WatchError, WatchEvent, WatchKind, Watcher};
+pub use watch::{native_backend, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher};
 pub use watch_coalesce::{
     diff_snapshots as watch_diff_snapshots, plan_refresh, Change, CoalesceStats, Coalescer,
     RawEvent, RawKind, RefreshPlan, SnapshotDiff as WatchSnapshotDiff, SnapshotEntry,
+};
+pub use watch_session::{
+    merge_changes, WatchMode, WatchSession, WatchSessionOptions, WatchSessionStats,
+    DEFAULT_POLL_INTERVAL_MS, DEFAULT_TRUNCATION_RESCAN_COOLDOWN_MS,
+};
+pub use watch_snapshot::{
+    collect_snapshot, file_id_for_metadata, file_id_for_path, mix_file_id, snapshot_entry,
+    CollectedSnapshot, SnapshotEntryError, SnapshotOptions,
 };
 
 pub use net::{
