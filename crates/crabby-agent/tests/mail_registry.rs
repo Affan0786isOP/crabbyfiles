@@ -50,17 +50,17 @@ fn mail_verbs_registered_with_honest_gating() {
         .into_iter()
         .filter(|(d, _, _)| d.app == "mail")
         .collect();
-    assert_eq!(mail.len(), 28); // +sender_authentication (Leap-8)
+    assert_eq!(mail.len(), 36); // 28 + 4 filter rules (Leap-10) + 4 deferrals (Leap-11)
     let mutating: Vec<_> = mail.iter().filter(|(d, _, _)| d.mutates).collect();
-    assert_eq!(mutating.len(), 14); // +run_vacation_trigger
+    assert_eq!(mutating.len(), 17); // +filter_rules_apply + schedule/cancel_deferral
     assert!(
         mutating.iter().all(|(d, _, _)| d.requires_confirmation),
         "every mail mutation is confirmation-gated"
     );
     assert_eq!(
         mail.iter().filter(|(d, _, _)| d.sensitive).count(),
-        13,
-        "metadata lists, body read, exports, sieve, vacation and sender-authentication verbs are sensitive"
+        17,
+        "metadata lists, body read, exports, sieve, vacation, sender-authentication, filter-rule and deferral-list verbs are sensitive"
     );
     let unavailable: Vec<&str> = mail
         .iter()

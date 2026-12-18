@@ -29,7 +29,9 @@
 //!
 //! Privacy/scope rules enforced here, defense in depth behind
 //! the bus gate:
-//! - `*.status` is a sensitive read: excluded from the
+//! - `*.status`, `login/lock.accessibility_tree` and
+//!   `login/lock.diagnostics` (Remy #457 lane verbs) are
+//!   sensitive reads: excluded from the
 //!   `readonly` grant, audit-redacted, needs an explicit grant
 //!   (`auth.status`, `auth.*`, or `*`) like terminal output or
 //!   document bodies. Catalog/policy reads are non-sensitive.
@@ -201,6 +203,33 @@ pub struct LockStatus {
     pub preview_only: bool,
 }
 
+/// One accessibility/focus-order node from the greeter or lock
+/// surface (mirrors the lane `AccessNode` without depending on
+/// those crates). Provider contract, enforced by validation
+/// below: ids are indexes/stable names (never usernames),
+/// labels/values/details carry no credential material (not
+/// even entry length), no notification/media content, no SSID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthAccessNode {
+    pub id: String,
+    pub role: String,
+    pub label: String,
+    pub value: String,
+    pub detail: String,
+    pub enabled: bool,
+    pub focusable: bool,
+}
+
+/// One validation diagnostic from the greeter or lock surface:
+/// stable code, severity label (`info`/`warning`/`error`), and
+/// a bounded message with no account ids, SSIDs or content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthDiagnostic {
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+}
+
 // ------------------------------------------------------------ provider
 
 /// Host seam for live auth/login/lock status. The process
@@ -218,6 +247,18 @@ pub trait AuthStatusProvider {
     }
     fn lock_status(&mut self, _now_unix: i64) -> Result<LockStatus, String> {
         Err("no lock status provider wired".into())
+    }
+    fn login_accessibility_tree(&mut self, _now_unix: i64) -> Result<Vec<AuthAccessNode>, String> {
+        Err("no login accessibility provider wired".into())
+    }
+    fn login_diagnostics(&mut self, _now_unix: i64) -> Result<Vec<AuthDiagnostic>, String> {
+        Err("no login diagnostics provider wired".into())
+    }
+    fn lock_accessibility_tree(&mut self, _now_unix: i64) -> Result<Vec<AuthAccessNode>, String> {
+        Err("no lock accessibility provider wired".into())
+    }
+    fn lock_diagnostics(&mut self, _now_unix: i64) -> Result<Vec<AuthDiagnostic>, String> {
+        Err("no lock diagnostics provider wired".into())
     }
 }
 
@@ -345,6 +386,16 @@ const LOGIN_VERBS: &[Verb] = &[
                 true,
             ),
             read(
+                "accessibility_tree",
+                "Greeter accessibility/focus-order tree: node ids (indexes, never usernames), roles, labels, enabled/focusable (sensitive: explicit grant, excluded from readonly; no credential material; not_available until the host wires a provider)",
+                true,
+            ),
+            read(
+                "diagnostics",
+                "Greeter validation diagnostics: stable codes and severities, no account ids or content (sensitive: explicit grant, excluded from readonly; not_available until the host wires a provider)",
+                true,
+            ),
+            read(
                 "actions",
                 "Login action catalog with availability and reasons",
                 false,
@@ -370,6 +421,16 @@ const LOCK_VERBS: &[Verb] = &[
             read(
                 "status",
                 "Privacy-filtered lock status: locked flag, notification count, media/battery/network flags, lockout and auto-lock policy (sensitive: explicit grant, excluded from readonly; no notification content or SSID; not_available until the host wires a status provider)",
+                true,
+            ),
+            read(
+                "accessibility_tree",
+                "Lock-screen accessibility/focus-order tree: node ids, roles, labels, enabled/focusable; notification count only, no content or SSID (sensitive: explicit grant, excluded from readonly; no credential material; not_available until the host wires a provider)",
+                true,
+            ),
+            read(
+                "diagnostics",
+                "Lock-screen validation diagnostics: stable codes and severities, no account ids, SSIDs or content (sensitive: explicit grant, excluded from readonly; not_available until the host wires a provider)",
                 true,
             ),
             read(
@@ -654,6 +715,69 @@ fn lock_status_json(status: &LockStatus) -> Result<Json, BusError> {
     ]))
 }
 
+fn check_token(field: &str, value: &str) -> Result<(), BusError> {
+    let ok = !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_:.".contains(c));
+    if !ok {
+        return Err(invalid_provider(field));
+    }
+    Ok(())
+}
+
+fn check_text(field: &str, value: &str, max_chars: usize) -> Result<(), BusError> {
+    if value.chars().count() > max_chars || value.chars().any(|c| c.is_control()) {
+        return Err(invalid_provider(field));
+    }
+    Ok(())
+}
+
+fn accessibility_tree_json(nodes: &[AuthAccessNode]) -> Result<Json, BusError> {
+    if nodes.len() > 256 {
+        return Err(invalid_provider("accessibility_nodes"));
+    }
+    let mut out = Vec::new();
+    for node in nodes {
+        check_token("accessibility_node_id", &node.id)?;
+        check_token("accessibility_node_role", &node.role)?;
+        check_text("accessibility_node_label", &node.label, 128)?;
+        check_text("accessibility_node_value", &node.value, 128)?;
+        check_text("accessibility_node_detail", &node.detail, 256)?;
+        out.push(Json::obj(vec![
+            ("id", Json::s(&node.id)),
+            ("role", Json::s(&node.role)),
+            ("label", Json::s(&node.label)),
+            ("value", Json::s(&node.value)),
+            ("detail", Json::s(&node.detail)),
+            ("enabled", Json::Bool(node.enabled)),
+            ("focusable", Json::Bool(node.focusable)),
+        ]));
+    }
+    Ok(Json::obj(vec![("nodes", Json::Arr(out))]))
+}
+
+fn diagnostics_json(diagnostics: &[AuthDiagnostic]) -> Result<Json, BusError> {
+    if diagnostics.len() > 256 {
+        return Err(invalid_provider("diagnostics"));
+    }
+    let mut out = Vec::new();
+    for diagnostic in diagnostics {
+        if !matches!(diagnostic.severity.as_str(), "info" | "warning" | "error") {
+            return Err(invalid_provider("diagnostic_severity"));
+        }
+        check_token("diagnostic_code", &diagnostic.code)?;
+        check_text("diagnostic_message", &diagnostic.message, 256)?;
+        out.push(Json::obj(vec![
+            ("severity", Json::s(&diagnostic.severity)),
+            ("code", Json::s(&diagnostic.code)),
+            ("message", Json::s(&diagnostic.message)),
+        ]));
+    }
+    Ok(Json::obj(vec![("diagnostics", Json::Arr(out))]))
+}
+
 fn catalog_json(surface: Surface) -> Json {
     let actions: Vec<Json> = verbs(surface)
         .iter()
@@ -753,6 +877,30 @@ fn call_surface(
                 .lock_status(now_unix)
                 .map_err(|_| status_unavailable(surface))?;
             lock_status_json(&status)?
+        }
+        (Surface::Login, "accessibility_tree") => {
+            let nodes = lock_provider(provider)
+                .login_accessibility_tree(now_unix)
+                .map_err(|_| status_unavailable(surface))?;
+            accessibility_tree_json(&nodes)?
+        }
+        (Surface::Login, "diagnostics") => {
+            let diagnostics = lock_provider(provider)
+                .login_diagnostics(now_unix)
+                .map_err(|_| status_unavailable(surface))?;
+            diagnostics_json(&diagnostics)?
+        }
+        (Surface::Lock, "accessibility_tree") => {
+            let nodes = lock_provider(provider)
+                .lock_accessibility_tree(now_unix)
+                .map_err(|_| status_unavailable(surface))?;
+            accessibility_tree_json(&nodes)?
+        }
+        (Surface::Lock, "diagnostics") => {
+            let diagnostics = lock_provider(provider)
+                .lock_diagnostics(now_unix)
+                .map_err(|_| status_unavailable(surface))?;
+            diagnostics_json(&diagnostics)?
         }
         (Surface::Auth, "policy") => policy_json(provider, now_unix),
         (_, "actions") => catalog_json(surface),
@@ -935,8 +1083,9 @@ mod tests {
     fn catalog_shape_and_counts() {
         let registry = registry("*");
         let descriptors = registry.descriptors();
-        // auth 5 + login 6 + lock 7 + bus 4.
-        assert_eq!(descriptors.len(), 22);
+        // auth 5 + login 8 + lock 9 + bus 4 (login/lock gained
+        // accessibility_tree + diagnostics in Remy #457 wiring).
+        assert_eq!(descriptors.len(), 26);
         for (desc, allowed, _) in &descriptors {
             if desc.app == "bus" {
                 continue;
@@ -946,7 +1095,10 @@ mod tests {
                 assert!(!allowed, "{} must never be granted", desc.id);
                 assert!(desc.host_confirmation_only, "{}", desc.id);
             }
-            if desc.name == "status" {
+            if matches!(
+                desc.name.as_str(),
+                "status" | "accessibility_tree" | "diagnostics"
+            ) {
                 assert!(desc.sensitive, "{} must be sensitive", desc.id);
                 assert!(!desc.mutates);
             }

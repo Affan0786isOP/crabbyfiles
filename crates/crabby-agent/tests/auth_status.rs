@@ -24,7 +24,17 @@ fn host_with(grants: &[&str]) -> (crabby_agent::Host, crabby_agent::SessionId) {
 #[test]
 fn default_registry_status_is_not_available_not_fabricated() {
     let (mut host, session) = host_with(&["*"]);
-    for action in ["auth.status", "login.status", "lock.status"] {
+    for action in [
+        "auth.status",
+        "login.status",
+        "lock.status",
+        // Remy #457 depth verbs: provider-injected like status,
+        // honest not_available until the host wires them.
+        "login.accessibility_tree",
+        "login.diagnostics",
+        "lock.accessibility_tree",
+        "lock.diagnostics",
+    ] {
         let err = host
             .request(&session, action, &Json::obj(vec![]), false, 1_000)
             .unwrap_err();
@@ -50,7 +60,7 @@ fn default_registry_status_is_not_available_not_fabricated() {
     {
         RequestOutcome::Completed(catalog) => {
             let actions = catalog.get("actions").unwrap().as_arr().unwrap();
-            assert_eq!(actions.len(), 7);
+            assert_eq!(actions.len(), 9); // + accessibility_tree/diagnostics (#457)
             let unlock = actions
                 .iter()
                 .find(|a| a.get("id").and_then(Json::as_str) == Some("lock.unlock"))
