@@ -1094,6 +1094,24 @@ def test_portable_zips(rows, tmp):
     check(smoke.index("$tempBase = $env:RUNNER_TEMP")
           < smoke.index("Join-Path $tempBase"),
           "windows-smoke.ps1 picks temp base before Join-Path")
+    # Destination guard (macos-smoke.sh twin, package-zip.ps1
+    # naming): a junction/symlink -OutDir, log, screenshot, or
+    # crabby-smoke temp root must throw before any mkdir/write/
+    # launch, not append/write through into its target.
+    for needle in ("[System.IO.FileAttributes]::ReparsePoint",
+                   "Assert-PlainDirectory $OutDir",
+                   "Assert-PlainFile $log",
+                   "Assert-PlainDirectory $root",
+                   "Assert-PlainFile $env:CRABBY_SETTINGS_FILE",
+                   "is a junction/symlink"):
+        check(needle in smoke, f"windows-smoke.ps1 contains {needle!r}")
+    check(smoke.index("Assert-PlainDirectory $OutDir")
+          < smoke.index("New-Item -ItemType Directory -Force $OutDir"),
+          "windows-smoke.ps1 guards OutDir before mkdir")
+    check(smoke.index("Assert-PlainDirectory $root")
+          < smoke.index('New-Item -ItemType Directory -Force '
+                          '(Join-Path $fixture "AlphaFolder")'),
+          "windows-smoke.ps1 guards temp root before fixture mkdir")
 
 
 def test_workflow_wiring():
