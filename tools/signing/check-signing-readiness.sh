@@ -8,7 +8,12 @@
 set -u
 
 strict=0
-[ "${1:-}" = "--strict" ] && strict=1
+case "${1:-}" in
+  "") ;;
+  --strict) strict=1 ;;
+  *) printf 'usage: %s [--strict]\n' "$0" >&2; exit 2 ;;
+esac
+[ "$#" -gt 1 ] && { printf 'usage: %s [--strict]\n' "$0" >&2; exit 2; }
 missing=0
 
 say() { printf '%s\n' "$*"; }
@@ -21,18 +26,20 @@ repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 say "CrabbyFiles signing readiness (docs/SIGNING.md)"
 say ""
 say "1. Ed25519 update/store manifest signing (offline seed)"
-if grep -q "UPDATE_PUBLIC_KEY: Option<\[u8; 32\]> = None" \
-    "$repo_root/crates/core/src/update.rs" 2>/dev/null; then
-  no "crabby_core UPDATE_PUBLIC_KEY is None (no release seed generated/pinned)"
-else
-  ok "crabby_core UPDATE_PUBLIC_KEY is pinned"
-fi
-if grep -q "STORE_PUBLIC_KEY: Option<\[u8; 32\]> = None" \
-    "$repo_root/crates/crabby-store/src/remote.rs" 2>/dev/null; then
-  no "crabby-store STORE_PUBLIC_KEY is None (no store seed generated/pinned)"
-else
-  ok "crabby-store STORE_PUBLIC_KEY is pinned"
-fi
+# A key counts as pinned only when the declaration literally reads
+# Some([...]); None, a missing/renamed file, or any other shape is
+# missing -- never infer "ready" from a failed grep.
+check_key() { # $1=file $2=const $3=label $4=seed-kind
+  if grep -Eq "$2: Option<\[u8; 32\]> = Some\(\[" "$1" 2>/dev/null; then
+    ok "$3 $2 is pinned"
+  elif grep -Eq "$2: Option<\[u8; 32\]> = None;" "$1" 2>/dev/null; then
+    no "$3 $2 is None (no $4 seed generated/pinned)"
+  else
+    no "$3 $2 declaration not found in ${1#"$repo_root"/} (missing/renamed file or unexpected shape; treating as unpinned)"
+  fi
+}
+check_key "$repo_root/crates/core/src/update.rs" UPDATE_PUBLIC_KEY crabby_core release
+check_key "$repo_root/crates/crabby-store/src/remote.rs" STORE_PUBLIC_KEY crabby-store store
 if [ -n "${CRABBY_SIGNING_SEED_FILE:-}" ]; then
   if [ -f "$CRABBY_SIGNING_SEED_FILE" ]; then
     ok "CRABBY_SIGNING_SEED_FILE is set and the file exists (value not read)"
