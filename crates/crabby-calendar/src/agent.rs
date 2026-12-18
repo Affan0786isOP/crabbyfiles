@@ -50,12 +50,14 @@ use crate::conflict_planner::{
     ConflictPlannerConfig, DayLoad, ResolutionSuggestion,
 };
 use crate::datetime::DateTime;
+use crate::exceptions::OccurrenceEdit;
 use crate::ics::{parse_ics, write_ics, write_invitation_ics};
 use crate::journal::{search_journal, sorted_journal, JournalEntry, JournalStatus};
 use crate::model::{Calendar, CalendarStore, Event, EventStatus, Occurrence};
 use crate::scheduling::{
     AttendeeAvailability, FbType, HoldBook, SchedulingRequest, SlotCandidate, TentativeHold,
 };
+use crate::series_split::{plan_series_split, split_series, SeriesSplit, SeriesSplitPlan};
 use crate::transition_planner::{
     plan_transitions, transition_events_from_store, TransitionConfig, TransitionPlan,
 };
@@ -1427,6 +1429,94 @@ impl AgentApi {
         Ok(plan)
     }
 
+    /// Series-split dry run (Leap-14): what splitting a
+    /// recurring series at an occurrence ("this and following")
+    /// would keep, migrate, and truncate. Read-only and
+    /// audited; nothing changes until `split_series`.
+    pub fn plan_series_split(
+        &mut self,
+        event_id: &str,
+        split_at: DateTime,
+        new_id: &str,
+        edit: &OccurrenceEdit,
+        now: i64,
+    ) -> Result<SeriesSplitPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_series_split",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        match plan_series_split(&self.store, event_id, split_at, new_id, edit) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "plan_series_split",
+                    plan.summary(),
+                    true,
+                    "read-only plan",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.log(
+                    now,
+                    "plan_series_split",
+                    format!("refused: {msg}"),
+                    false,
+                    "no state changed",
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    /// Apply a series split (Leap-14): truncate the original
+    /// series before `split_at`, start a new series there
+    /// under the edit, and re-home later exceptions. Control
+    /// action; confirmation follows the host setting. Atomic:
+    /// a refused split leaves the store untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_series(
+        &mut self,
+        event_id: &str,
+        split_at: DateTime,
+        new_id: &str,
+        edit: OccurrenceEdit,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SeriesSplit, String> {
+        self.gate("split_series", confirmed, now)?;
+        match split_series(&mut self.store, event_id, split_at, new_id, edit) {
+            Ok(split) => {
+                self.log(
+                    now,
+                    "split_series",
+                    split.plan.summary(),
+                    true,
+                    "undo by deleting the new series and restoring the original rule",
+                );
+                Ok(split)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.log(
+                    now,
+                    "split_series",
+                    format!("refused: {msg}"),
+                    false,
+                    "no state changed",
+                );
+                Err(msg)
+            }
+        }
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1590,7 +1680,7 @@ impl AgentApi {
                 "Upcoming reminder triggers, capped (titles only with details grant, audited)",
                 p.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
             ),
             info(
                 "get_event",
@@ -1616,6 +1706,20 @@ impl AgentApi {
             info(
                 "create_event",
                 "Create an event (never overwrites)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "plan_series_split",
+                "Dry-run splitting a recurring series at an occurrence (this and following): occurrences kept, exceptions migrated, truncation; nothing changed",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "split_series",
+                "Split a recurring series at an occurrence: truncate the original, start a new series under the edit, re-home later exceptions",
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
@@ -2330,7 +2434,7 @@ mod tests {
         assert!(find("health").allowed && !find("health").requires_confirmation);
         assert!(find("upcoming_reminders").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 27); // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions
+        assert_eq!(actions.len(), 29); // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split
     }
 
     #[test]
@@ -2970,5 +3074,81 @@ mod tests {
         assert!(denied
             .plan_transitions(at(2026, 12, 15, 0, 0), at(2026, 12, 22, 0, 0), &config, now)
             .is_err());
+    }
+
+    #[test]
+    fn leap14_series_split_verbs_are_gated() {
+        use crate::model::{Calendar, Frequency, RecurrenceRule};
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#1E3A5F"));
+        let mut e = Event::new(
+            "standup",
+            "work",
+            "Standup",
+            at(2026, 12, 7, 9, 30),
+            at(2026, 12, 7, 9, 45),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Weekly);
+        r.count = Some(4);
+        e.recurrence = Some(r);
+        store.add_event(e);
+        let now = 1_797_595_200;
+        let edit = OccurrenceEdit::default();
+
+        // Read-only grant: plan works, apply refuses.
+        let mut api = AgentApi::new(store.clone(), AgentPermissions::default());
+        let plan = api
+            .plan_series_split("standup", at(2026, 12, 21, 9, 30), "standup-2", &edit, now)
+            .unwrap();
+        assert_eq!(plan.occurrences_before, 2);
+        assert_eq!(api.store.events.len(), 1, "planning changed nothing");
+        assert!(api
+            .split_series(
+                "standup",
+                at(2026, 12, 21, 9, 30),
+                "standup-2",
+                edit.clone(),
+                true,
+                now
+            )
+            .is_err());
+        for name in ["plan_series_split", "split_series"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+
+        // Control grant: apply works and is atomic on refusal.
+        let mut api = AgentApi::new(
+            store,
+            AgentPermissions {
+                can_control: true,
+                require_confirmation: true,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(api
+            .split_series(
+                "standup",
+                at(2026, 12, 21, 9, 30),
+                "standup-2",
+                edit.clone(),
+                false,
+                now
+            )
+            .is_err());
+        let split = api
+            .split_series(
+                "standup",
+                at(2026, 12, 21, 9, 30),
+                "standup-2",
+                edit,
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(split.plan.new_count, Some(2));
+        assert_eq!(api.store.events.len(), 2);
     }
 }
