@@ -30,6 +30,12 @@ pub mod ics;
 pub mod model;
 pub mod persist;
 pub mod reminders;
+pub mod sharing;
+pub use sharing::{
+    apply_rsvp, attendees_of, build_rsvp_reply, find_conflicts, parse_attendee_line,
+    redact_event, rsvp_tally, write_freebusy, Attendee, AttendeeRole, Conflict, CutType,
+    PartStat, RsvpTally, ShareGrant, ShareList, SharePermission,
+};
 pub mod sync_session;
 pub mod tasks;
 pub use tasks::{

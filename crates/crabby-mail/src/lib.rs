@@ -84,6 +84,18 @@ pub use triage::{
     SenderVerdict,
 };
 pub mod interop;
+pub mod conversation;
+pub mod search_index;
+pub use conversation::{
+    apply_conversation_plan, classify_focus, plan_conversation_action, sender_volume,
+    split_focused, summarize_conversations, thread_key, ConversationAction, ConversationPlan,
+    ConversationSummary, Focus, FocusContext, FocusVerdict, MuteList, MutedThread,
+    SenderVolume,
+};
+pub use search_index::{
+    parse_query, preview_rules, tokenize, Clause, ClauseKind, Filter, IndexField, ParsedQuery,
+    RulePreview, SearchHit, SearchIndex,
+};
 
 pub use i18n::{folder_label, tr, Locale};
 pub use interop::{
