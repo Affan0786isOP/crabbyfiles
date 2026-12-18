@@ -63,11 +63,11 @@ struct App {
 }
 
 impl App {
-    fn new(kind: ThemeKind, mode: GuiMode) -> Self {
+    fn new(kind: ThemeKind, mode: GuiMode, state: InstallerState) -> Self {
         Self {
             kind,
             mode,
-            state: InstallerState::demo(),
+            state,
             fb: FirstBootState::default(),
             hits: Hits::default(),
             hover: Point::new(-10.0, -10.0),
@@ -736,7 +736,14 @@ fn draw_installer(
                 );
             }
             let rx = x + col_w + 24.0;
-            chrome::heading(text, p, "This computer (demo data)", rx, y + 14.0, pal);
+            chrome::heading(
+                text,
+                p,
+                &format!("This computer ({})", app.state.data_source),
+                rx,
+                y + 14.0,
+                pal,
+            );
             let mut cy = y + 34.0;
             for (label, ok, detail) in app.state.requirements.checks() {
                 let c = Point::new(rx + 10.0, cy + 8.0);
@@ -773,6 +780,12 @@ fn draw_installer(
                     );
                 }
                 cy += 62.0;
+            }
+            for note in app.state.probe_notes.iter().take(3) {
+                for line in text.wrap(note, 11.0, cw - col_w - 60.0, 2).iter() {
+                    text.draw(p, line, rx + 28.0, cy + 6.0, 11.0, pal.muted);
+                    cy += 15.0;
+                }
             }
         }
         Step::Location => {
@@ -1310,7 +1323,10 @@ fn draw_partitions(
 ) {
     text.draw(
         p,
-        "Demo disks. The live USB stick is listed but refused as a target.",
+        &format!(
+            "Disks: {}. Refused targets are listed with their reason and cannot be selected.",
+            app.state.data_source
+        ),
         x,
         y + 6.0,
         13.0,
@@ -1352,14 +1368,18 @@ fn draw_partitions(
         app.hits.push(r, id.to_string());
     }
     y += 92.0;
-    // Disk rows.
-    for (i, disk) in app.state.disks.clone().iter().enumerate() {
+    // Disk rows (capped: offerable first, refused/virtual
+    // overflow summarised, never silently dropped).
+    let shown = app.state.disks.len().min(5);
+    for (i, disk) in app.state.disks.clone().iter().take(shown).enumerate() {
         let r = Rect::new(x, y + i as f32 * 44.0, cw, 38.0);
         let detail = format!(
             "{} GiB{}",
             disk.size_gib,
             if disk.is_boot_medium {
-                " · live medium"
+                " · live medium (refused)"
+            } else if disk.refusal.is_some() {
+                " · refused target"
             } else {
                 ""
             }
@@ -1377,7 +1397,21 @@ fn draw_partitions(
             &format!("disk:{i}"),
         );
     }
-    y += app.state.disks.len() as f32 * 44.0 + 14.0;
+    y += shown as f32 * 44.0 + 14.0;
+    if app.state.disks.len() > shown {
+        text.draw(
+            p,
+            &format!(
+                "+ {} more device(s) not shown (refused/virtual; full list: --probe-disks)",
+                app.state.disks.len() - shown
+            ),
+            x,
+            y - 6.0,
+            12.0,
+            pal.muted,
+        );
+        y += 18.0;
+    }
 
     if app.state.mode == PartitionMode::Alongside {
         text.draw_bold(p, "Space for Crabby Linux", x, y + 22.0, 13.0, pal.ink);
@@ -1976,6 +2010,8 @@ struct Args {
     probe_disks: bool,
     probe_requirements: bool,
     probe_hardware: bool,
+    demo: bool,
+    probed: bool,
     help: bool,
 }
 
@@ -1997,6 +2033,8 @@ fn parse_args() -> Result<Args, String> {
         probe_disks: false,
         probe_requirements: false,
         probe_hardware: false,
+        demo: false,
+        probed: false,
         help: false,
     };
     let mut it = std::env::args().skip(1);
@@ -2015,6 +2053,8 @@ fn parse_args() -> Result<Args, String> {
             "--probe-disks" => a.probe_disks = true,
             "--probe-requirements" => a.probe_requirements = true,
             "--probe-hardware" => a.probe_hardware = true,
+            "--demo" => a.demo = true,
+            "--probed" => a.probed = true,
             "--check-persistence" => {
                 // Optional file argument: peek by trying to read
                 // the next arg only if it does not look like a flag.
@@ -2070,6 +2110,8 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --probe-disks [--json]  (read-only disk probe + target verdicts)
        crabby-installer --probe-requirements  (real RAM/firmware/network/power checks)
        crabby-installer --probe-hardware  (PCI storage/network/display driver inventory)
+       crabby-installer --demo            (labelled demo disks/requirements; default GUI probes this machine read-only, screenshots render demo unless --probed)
+       crabby-installer --probed          (force probed state even when rendering)
 
 Steps: welcome location keyboard partitions users summary install finished
 First-boot steps: welcome appearance defaults privacy updates done
@@ -2377,7 +2419,15 @@ fn main() {
     } else {
         GuiMode::Installer
     };
-    let mut app = App::new(kind, mode);
+    // GUI default: probed state. Screenshot renders stay on
+    // labelled demo data for determinism unless --probed.
+    let rendering = args.render.is_some() || std::env::var_os("CRABBY_INSTALLER_RENDER").is_some();
+    let state = if args.demo || (rendering && !args.probed) {
+        InstallerState::demo()
+    } else {
+        crabby_installer::probe::probed_state()
+    };
+    let mut app = App::new(kind, mode, state);
     if let Some(step) = args.step.or_else(|| {
         std::env::var("CRABBY_INSTALLER_STEP")
             .ok()

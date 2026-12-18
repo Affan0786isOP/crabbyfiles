@@ -305,6 +305,17 @@ pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
                     size_gib,
                     removable: f.removable,
                     is_boot_medium: boot_disks.contains(&f.name),
+                    refusal: if refusals.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            refusals
+                                .iter()
+                                .map(|r| r.describe())
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                        )
+                    },
                     partitions: f
                         .partitions
                         .iter()
@@ -458,6 +469,80 @@ pub fn render_json(result: &ProbeResult) -> String {
     out
 }
 
+/// Wire probe verdicts into wizard state. Pure given inputs:
+/// probed disks replace demo disks only when the probe found
+/// at least one disk; otherwise labelled demo data stays and
+/// the reason is surfaced, never silent fiction. Selected
+/// disk defaults to the first offerable disk. Requirements
+/// and hardware notes replace demo verdicts when supplied.
+pub fn apply_probe_to_state(
+    state: &mut crate::model::InstallerState,
+    mut result: ProbeResult,
+    requirements: Option<(crate::model::Requirements, Vec<String>)>,
+    hardware_note: Option<String>,
+) {
+    let mut notes = Vec::new();
+    if result.disks.is_empty() {
+        state.data_source = format!("demo data (probe unavailable: {})", result.note);
+    } else {
+        let offerable = result.disks.iter().filter(|d| d.offerable()).count();
+        // Offerable targets first (largest first), refused
+        // after: a live system can expose a dozen loop/dm
+        // devices that must not bury the real targets.
+        let mut disks = result.disks;
+        disks.sort_by(|a, b| {
+            b.offerable()
+                .cmp(&a.offerable())
+                .then(b.disk.size_gib.cmp(&a.disk.size_gib))
+        });
+        state.disk = disks.iter().position(|d| d.offerable()).unwrap_or(0);
+        result.disks = disks;
+        state.disks = result.disks.into_iter().map(|d| d.disk).collect();
+        state.manual_root = None;
+        state.manual_esp = None;
+        state.data_source =
+            format!("probed from this machine (read-only; {offerable} offerable target(s))");
+        if offerable == 0 {
+            notes.push(
+                "no offerable install target found; every probed disk is refused (see Partitions)"
+                    .into(),
+            );
+        }
+    }
+    if !result.note.is_empty() {
+        notes.push(result.note);
+    }
+    if let Some((req, req_notes)) = requirements {
+        state.requirements = req;
+        notes.extend(req_notes);
+    }
+    if let Some(hw) = hardware_note {
+        notes.push(hw);
+    }
+    state.probe_notes = notes;
+}
+
+/// Live wizard state: demo-shaped defaults (user fields are
+/// still the labelled demo seed; execution is dry-run only)
+/// with disks/requirements/hardware replaced by read-only
+/// probes where available.
+pub fn probed_state() -> crate::model::InstallerState {
+    let mut state = crate::model::InstallerState::demo();
+    let hw = crate::hardware::probe_hardware();
+    let hw_note = format!(
+        "hardware: {}; firmware: {}",
+        hw.note,
+        crate::hardware::firmware_verdict(&hw.firmware)
+    );
+    apply_probe_to_state(
+        &mut state,
+        probe_live_system(),
+        Some(probe_requirements()),
+        Some(hw_note),
+    );
+    state
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +658,78 @@ mod tests {
         let json = render_json(&result);
         assert!(json.contains("\"boot_medium\":true"));
         assert!(json.contains("\"offerable\":false"));
+    }
+    #[test]
+    fn apply_probe_wires_disks_refusals_and_selection() {
+        let mounts = parse_mounts("/dev/sdb1 /run/live/medium iso9660 ro 0 0\n");
+        let disks = classify(
+            &[
+                facts("sdb", 32, true, &["sdb1"]),
+                facts("nvme0n1", 512, false, &["nvme0n1p1"]),
+                facts("loop0", 4, false, &[]),
+            ],
+            &mounts,
+        );
+        let mut state = crate::model::InstallerState::demo();
+        apply_probe_to_state(
+            &mut state,
+            ProbeResult {
+                disks,
+                note: "fixture".into(),
+            },
+            None,
+            Some("hardware: fixture".into()),
+        );
+        assert!(state.data_source.contains("probed from this machine"));
+        assert_eq!(state.selected_disk().unwrap().device, "/dev/nvme0n1");
+        assert_eq!(state.disks[0].device, "/dev/nvme0n1");
+        let boot = state
+            .disks
+            .iter()
+            .position(|d| d.device == "/dev/sdb")
+            .unwrap();
+        assert!(state.disks[boot]
+            .refusal
+            .as_deref()
+            .unwrap()
+            .contains("boot medium"));
+        let virt = state
+            .disks
+            .iter()
+            .position(|d| d.device == "/dev/loop0")
+            .unwrap();
+        assert!(state.disks[virt].refusal.is_some());
+        // Refused selection blocks the Partitions step.
+        state.disk = boot;
+        let errs = state.step_errors(crate::model::Step::Partitions);
+        assert!(
+            errs.iter().any(|e| e.contains("live boot medium")),
+            "{errs:?}"
+        );
+        state.disk = virt;
+        let errs = state.step_errors(crate::model::Step::Partitions);
+        assert!(
+            errs.iter().any(|e| e.contains("refused as target")),
+            "{errs:?}"
+        );
+        assert!(state.probe_notes.iter().any(|n| n.contains("hardware")));
+    }
+
+    #[test]
+    fn apply_probe_empty_keeps_labelled_demo() {
+        let mut state = crate::model::InstallerState::demo();
+        apply_probe_to_state(
+            &mut state,
+            ProbeResult {
+                disks: Vec::new(),
+                note: "no /sys/block".into(),
+            },
+            None,
+            None,
+        );
+        assert!(state.data_source.contains("demo data"));
+        assert!(state.data_source.contains("no /sys/block"));
+        assert_eq!(state.disks.len(), 3);
     }
 }
 

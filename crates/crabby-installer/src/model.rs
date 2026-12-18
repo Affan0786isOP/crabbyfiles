@@ -115,6 +115,11 @@ pub struct Disk {
     /// The live system booted from this device: installing onto
     /// it (or persisting onto its ISO partition) is refused.
     pub is_boot_medium: bool,
+    /// Probe safety verdict: `Some(reason)` refuses this disk
+    /// as an install target (boot medium, running root,
+    /// mounted partitions, virtual device, unknown size).
+    /// `None` = offerable (execution gates still apply).
+    pub refusal: Option<String>,
     pub partitions: Vec<ExistingPartition>,
 }
 
@@ -128,6 +133,7 @@ pub fn demo_disks() -> Vec<Disk> {
             size_gib: 512,
             removable: false,
             is_boot_medium: false,
+            refusal: None,
             partitions: vec![
                 ExistingPartition {
                     name: "/dev/nvme0n1p1".into(),
@@ -155,6 +161,7 @@ pub fn demo_disks() -> Vec<Disk> {
             size_gib: 256,
             removable: false,
             is_boot_medium: false,
+            refusal: None,
             partitions: vec![ExistingPartition {
                 name: "/dev/sda1".into(),
                 size_gib: 256,
@@ -168,6 +175,9 @@ pub fn demo_disks() -> Vec<Disk> {
             size_gib: 32,
             removable: true,
             is_boot_medium: true,
+            refusal: Some(
+                "live boot medium: installing onto the device we booted from is refused".into(),
+            ),
             partitions: vec![ExistingPartition {
                 name: "/dev/sdb1".into(),
                 size_gib: 4,
@@ -479,6 +489,12 @@ pub struct InstallerState {
     /// installed system; see persistence.rs).
     pub persistence: Option<PersistencePlan>,
     pub requirements: Requirements,
+    /// Where disks/requirements came from, shown in the UI:
+    /// probed from this machine, or labelled demo fallback.
+    pub data_source: String,
+    /// Probe notes (unknowns, hardware verdicts) shown on
+    /// Welcome; empty for demo data.
+    pub probe_notes: Vec<String>,
     /// Summary step: user ticked "I understand this erases...".
     pub erase_acknowledged: bool,
 }
@@ -521,6 +537,8 @@ impl InstallerState {
             user,
             persistence: None,
             requirements: Requirements::default(),
+            data_source: "demo data (not probed)".into(),
+            probe_notes: Vec::new(),
             erase_acknowledged: false,
         }
     }
@@ -682,6 +700,8 @@ impl InstallerState {
                 "{} is the live boot medium; choose another disk",
                 disk.device
             ));
+        } else if let Some(refusal) = &disk.refusal {
+            e.push(format!("{} refused as target: {refusal}", disk.device));
         }
         if disk.size_gib < MIN_INSTALL_GIB {
             e.push(format!(
