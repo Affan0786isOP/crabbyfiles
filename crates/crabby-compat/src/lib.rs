@@ -120,8 +120,10 @@ pub use qmp_transport::qmp_exchange;
 pub use qmp_transport::{qmp_exec_unix, render_json, QmpOutcome, MAX_QMP_MESSAGES};
 pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
 pub use vfio::{
-    plan_passthrough, probe_iommu_groups, IommuGroup, PassthroughPlan, PassthroughRequest,
-    PciAddress, PciDevice, VfioStep,
+    execute_vfio_steps, load_prepared_state, parse_prepared_state, plan_passthrough,
+    probe_iommu_groups, render_prepared_state, restore_steps_for, save_prepared_state, IommuGroup,
+    PassthroughPlan, PassthroughRequest, PciAddress, PciDevice, VfioExecError, VfioExecReport,
+    VfioStep,
 };
 pub use virtio_serial::{
     plan_virtio_serial, VirtioSerialPlan, VirtioSerialRequest, GUEST_AGENT_PORT_NAME,
