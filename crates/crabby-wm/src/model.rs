@@ -19,6 +19,11 @@
 
 use std::collections::HashMap;
 
+use crate::shell::{
+    sanitize_display_text, MAX_APP_CHARS, MAX_MONITOR_NAME_CHARS, MAX_TITLE_CHARS,
+    MAX_WORKSPACE_NAME_CHARS,
+};
+
 // ---------- geometry ----------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,16 +39,19 @@ impl Geo {
         Self { x, y, w, h }
     }
     pub fn right(&self) -> i32 {
-        self.x + self.w
+        self.x.saturating_add(self.w)
     }
     pub fn bottom(&self) -> i32 {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
     pub fn area(&self) -> i64 {
         (self.w.max(0) as i64) * (self.h.max(0) as i64)
     }
     pub fn center(&self) -> (i32, i32) {
-        (self.x + self.w / 2, self.y + self.h / 2)
+        (
+            self.x.saturating_add(self.w / 2),
+            self.y.saturating_add(self.h / 2),
+        )
     }
     pub fn contains(&self, px: i32, py: i32) -> bool {
         px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
@@ -57,34 +65,51 @@ impl Geo {
     /// Shrink by `n` on every side (never below 1x1).
     pub fn inset(&self, n: i32) -> Geo {
         Geo::new(
-            self.x + n,
-            self.y + n,
-            (self.w - 2 * n).max(1),
-            (self.h - 2 * n).max(1),
+            self.x.saturating_add(n),
+            self.y.saturating_add(n),
+            self.w.saturating_sub(n.saturating_mul(2)).max(1),
+            self.h.saturating_sub(n.saturating_mul(2)).max(1),
         )
     }
     /// Clamp this rect fully inside `bounds`, shrinking if needed.
     pub fn clamped_inside(&self, bounds: Geo) -> Geo {
+        // Degenerate bounds (zero/negative size, from hostile
+        // restored state) must not invert the clamp range:
+        // `i32::clamp` panics when min > max.
         let w = self.w.min(bounds.w).max(1);
         let h = self.h.min(bounds.h).max(1);
-        let x = self.x.clamp(bounds.x, bounds.right() - w);
-        let y = self.y.clamp(bounds.y, bounds.bottom() - h);
+        let max_x = bounds.right().saturating_sub(w).max(bounds.x);
+        let max_y = bounds.bottom().saturating_sub(h).max(bounds.y);
+        let x = self.x.clamp(bounds.x, max_x);
+        let y = self.y.clamp(bounds.y, max_y);
         Geo::new(x, y, w, h)
     }
     /// Split vertically: left gets `ratio_milli`/1000 of the width,
     /// minus half the gap on each side of the seam.
     pub fn split_vertical(&self, ratio_milli: u32, gap: i32) -> (Geo, Geo) {
-        let left_w = ((self.w as i64 * ratio_milli.min(1000) as i64) / 1000) as i32;
-        let left = Geo::new(self.x, self.y, (left_w - gap / 2).max(1), self.h);
-        let right_x = self.x + left_w + (gap - gap / 2);
-        let right = Geo::new(right_x, self.y, (self.right() - right_x).max(1), self.h);
+        let gap = gap.clamp(0, 4096);
+        let left_w = ((self.w.max(0) as i64 * ratio_milli.min(1000) as i64) / 1000) as i32;
+        let left = Geo::new(self.x, self.y, (left_w - gap / 2).max(1), self.h.max(1));
+        let right_x = self.x.saturating_add(left_w).saturating_add(gap - gap / 2);
+        let right = Geo::new(
+            right_x,
+            self.y,
+            self.right().saturating_sub(right_x).max(1),
+            self.h.max(1),
+        );
         (left, right)
     }
     pub fn split_horizontal(&self, ratio_milli: u32, gap: i32) -> (Geo, Geo) {
-        let top_h = ((self.h as i64 * ratio_milli.min(1000) as i64) / 1000) as i32;
-        let top = Geo::new(self.x, self.y, self.w, (top_h - gap / 2).max(1));
-        let bot_y = self.y + top_h + (gap - gap / 2);
-        let bottom = Geo::new(self.x, bot_y, self.w, (self.bottom() - bot_y).max(1));
+        let gap = gap.clamp(0, 4096);
+        let top_h = ((self.h.max(0) as i64 * ratio_milli.min(1000) as i64) / 1000) as i32;
+        let top = Geo::new(self.x, self.y, self.w.max(1), (top_h - gap / 2).max(1));
+        let bot_y = self.y.saturating_add(top_h).saturating_add(gap - gap / 2);
+        let bottom = Geo::new(
+            self.x,
+            bot_y,
+            self.w.max(1),
+            self.bottom().saturating_sub(bot_y).max(1),
+        );
         (top, bottom)
     }
 }
@@ -95,11 +120,21 @@ pub fn remap_rect(rect: Geo, from: Geo, to: Geo) -> Geo {
     if from.w <= 0 || from.h <= 0 {
         return rect.clamped_inside(to);
     }
-    let fx = (rect.x - from.x) as i64 * to.w as i64 / from.w as i64;
-    let fy = (rect.y - from.y) as i64 * to.h as i64 / from.h as i64;
-    let fw = (rect.w as i64 * to.w as i64 / from.w as i64).max(1) as i32;
-    let fh = (rect.h as i64 * to.h as i64 / from.h as i64).max(1) as i32;
-    Geo::new(to.x + fx as i32, to.y + fy as i32, fw, fh).clamped_inside(to)
+    // i64 throughout, clamped back to i32: hostile rects at
+    // i32 extremes previously overflowed the subtraction (and
+    // truncated the scaled result) before clamping could run.
+    let clamp_i32 = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let fx = (rect.x as i64 - from.x as i64) * to.w as i64 / from.w as i64;
+    let fy = (rect.y as i64 - from.y as i64) * to.h as i64 / from.h as i64;
+    let fw = clamp_i32((rect.w as i64 * to.w as i64 / from.w as i64).max(1));
+    let fh = clamp_i32((rect.h as i64 * to.h as i64 / from.h as i64).max(1));
+    Geo::new(
+        clamp_i32(to.x as i64 + fx),
+        clamp_i32(to.y as i64 + fy),
+        fw,
+        fh,
+    )
+    .clamped_inside(to)
 }
 
 // ---------- layouts ----------
@@ -158,13 +193,34 @@ impl Default for LayoutConfig {
     }
 }
 
+impl LayoutConfig {
+    /// Clamp a config that may have come from persisted or
+    /// agent-supplied state into the supported range, so gap
+    /// arithmetic in the layout functions cannot overflow.
+    pub fn sanitized(self) -> LayoutConfig {
+        LayoutConfig {
+            gap: self.gap.clamp(0, 256),
+            outer_gap: self.outer_gap.clamp(0, 256),
+            master_ratio_milli: self.master_ratio_milli.clamp(100, 900),
+            master_count: self.master_count.clamp(1, 8),
+        }
+    }
+}
+
+/// Most tiles one layout pass will compute. Real desktops
+/// never approach this; the bound keeps a hostile window
+/// count from forcing an unbounded allocation/recursion.
+pub const MAX_TILES: usize = 512;
+
 /// Compute `n` tile rects inside `area`. Floating returns empty:
 /// floating windows keep their own rects (see `cascade_rect`).
 pub fn layout_rects(kind: LayoutKind, area: Geo, n: usize, cfg: &LayoutConfig) -> Vec<Geo> {
     if n == 0 || kind == LayoutKind::Floating {
         return Vec::new();
     }
-    let inner = area.inset(cfg.outer_gap);
+    let n = n.min(MAX_TILES);
+    let cfg = &cfg.sanitized();
+    let inner = area.sanitized().inset(cfg.outer_gap);
     match kind {
         LayoutKind::Bsp => {
             let mut out = Vec::with_capacity(n);
@@ -210,18 +266,22 @@ fn grid(area: Geo, n: usize, gap: i32) -> Vec<Geo> {
         } else {
             cols
         };
-        let cell_w = (area.w - gap * (in_row as i32 - 1)) / in_row as i32;
-        let cell_h = (area.h - gap * (rows as i32 - 1)) / rows as i32;
-        let x = area.x + col as i32 * (cell_w + gap);
-        let y = area.y + row as i32 * (cell_h + gap);
+        let cell_w = ((area.w as i64 - gap as i64 * (in_row as i64 - 1)) / in_row as i64) as i32;
+        let cell_h = ((area.h as i64 - gap as i64 * (rows as i64 - 1)) / rows as i64) as i32;
+        let x = area
+            .x
+            .saturating_add((col as i64 * (cell_w as i64 + gap as i64)) as i32);
+        let y = area
+            .y
+            .saturating_add((row as i64 * (cell_h as i64 + gap as i64)) as i32);
         // Last column/row absorbs rounding remainder.
         let w = if col == in_row - 1 {
-            area.right() - x
+            area.right().saturating_sub(x)
         } else {
             cell_w
         };
         let h = if row == rows - 1 {
-            area.bottom() - y
+            area.bottom().saturating_sub(y)
         } else {
             cell_h
         };
@@ -243,31 +303,37 @@ fn master_stack(area: Geo, n: usize, cfg: &LayoutConfig) -> Vec<Geo> {
 }
 
 fn split_column(area: Geo, n: usize, gap: i32) -> Vec<Geo> {
-    let cell_h = (area.h - gap * (n as i32 - 1)) / n as i32;
+    let cell_h = ((area.h as i64 - gap as i64 * (n as i64 - 1)) / n as i64) as i32;
     (0..n)
         .map(|i| {
-            let y = area.y + i as i32 * (cell_h + gap);
+            let y = area
+                .y
+                .saturating_add((i as i64 * (cell_h as i64 + gap as i64)) as i32);
             let h = if i == n - 1 {
-                area.bottom() - y
+                area.bottom().saturating_sub(y)
             } else {
                 cell_h
             };
-            Geo::new(area.x, y, area.w, h.max(1))
+            Geo::new(area.x, y, area.w.max(1), h.max(1))
         })
         .collect()
 }
 
 /// Default floating placement: centred-ish cascade by index.
 pub fn cascade_rect(area: Geo, index: usize, w: i32, h: i32) -> Geo {
-    let step = 36;
-    let span_x = (area.w - w).max(0);
-    let span_y = (area.h - h).max(0);
-    let off = (index as i32 * step) % (span_x.min(span_y).max(1) + step);
+    let step = 36i64;
+    let w = w.max(1);
+    let h = h.max(1);
+    let span_x = area.w.saturating_sub(w).max(0);
+    let span_y = area.h.saturating_sub(h).max(0);
+    // i64: `index as i32 * step` overflowed for large indexes.
+    let off =
+        ((index as i64).saturating_mul(step) % (span_x.min(span_y).max(1) as i64 + step)) as i32;
     Geo::new(
-        area.x + (span_x / 4 + off).min(span_x),
-        area.y + (span_y / 5 + off).min(span_y),
-        w.min(area.w),
-        h.min(area.h),
+        area.x.saturating_add((span_x / 4 + off).min(span_x)),
+        area.y.saturating_add((span_y / 5 + off).min(span_y)),
+        w.min(area.w).max(1),
+        h.min(area.h).max(1),
     )
 }
 
@@ -332,6 +398,8 @@ impl SnapZone {
 }
 
 pub fn snap_rect(zone: SnapZone, area: Geo, gap: i32) -> Geo {
+    let gap = gap.clamp(0, 256);
+    let area = area.sanitized();
     let a = area.inset(gap);
     let half_w = (a.w - gap) / 2;
     let half_h = (a.h - gap) / 2;
@@ -351,8 +419,8 @@ pub fn snap_rect(zone: SnapZone, area: Geo, gap: i32) -> Geo {
         SnapZone::LeftTwoThirds => (a.x, a.y, a.w - third_w - gap, a.h),
         SnapZone::RightTwoThirds => (a.x + third_w + gap, a.y, a.w - third_w - gap, a.h),
         SnapZone::Center => {
-            let w = a.w * 2 / 3;
-            let h = a.h * 2 / 3;
+            let w = (a.w as i64 * 2 / 3) as i32;
+            let h = (a.h as i64 * 2 / 3) as i32;
             (a.x + (a.w - w) / 2, a.y + (a.h - h) / 2, w, h)
         }
         SnapZone::Maximize => (area.x, area.y, area.w, area.h),
@@ -367,10 +435,11 @@ pub fn snap_zone_at(px: i32, py: i32, area: Geo, edge: i32) -> Option<SnapZone> 
     if !area.contains(px, py) {
         return None;
     }
-    let left = px - area.x < edge;
-    let right = area.right() - 1 - px < edge;
-    let top = py - area.y < edge;
-    let bottom = area.bottom() - 1 - py < edge;
+    let edge = edge.clamp(0, 4096) as i64;
+    let left = (px as i64 - area.x as i64) < edge;
+    let right = (area.right() as i64 - 1 - px as i64) < edge;
+    let top = (py as i64 - area.y as i64) < edge;
+    let bottom = (area.bottom() as i64 - 1 - py as i64) < edge;
     match (left, right, top, bottom) {
         (true, _, true, _) => Some(SnapZone::TopLeft),
         (_, true, true, _) => Some(SnapZone::TopRight),
@@ -597,10 +666,13 @@ impl AltTabSession {
             return;
         }
         let n = self.order.len();
+        // Normalise first: a corrupt/restored cursor at
+        // usize::MAX previously overflowed the addition.
+        let cur = self.index % n;
         self.index = if forward {
-            (self.index + 1) % n
+            (cur + 1) % n
         } else {
-            (self.index + n - 1) % n
+            (cur + n - 1) % n
         };
     }
 }
@@ -657,7 +729,9 @@ impl Wm {
 
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
-        self.next_id += 1;
+        // Saturating: a restored id at u64::MAX must not panic
+        // the allocator (diagnose() flags the resulting state).
+        self.next_id = self.next_id.saturating_add(1);
         id
     }
 
@@ -665,7 +739,7 @@ impl Wm {
     /// cannot collide with restored ids.
     pub fn ensure_next_id_above(&mut self, max_existing: u64) {
         if self.next_id <= max_existing {
-            self.next_id = max_existing + 1;
+            self.next_id = max_existing.saturating_add(1);
         }
     }
 
@@ -732,12 +806,17 @@ impl Wm {
                 m.primary = false;
             }
         }
+        let name = sanitize_display_text(name, MAX_MONITOR_NAME_CHARS);
         self.monitors.push(Monitor {
             id,
-            name: name.to_string(),
-            rect,
-            work_area,
-            scale_milli,
+            name: if name.is_empty() {
+                "Display".into()
+            } else {
+                name
+            },
+            rect: rect.sanitized(),
+            work_area: work_area.sanitized(),
+            scale_milli: scale_milli.clamp(250, 4000),
             primary,
             workspace,
         });
@@ -778,12 +857,13 @@ impl Wm {
             return Err(format!("workspace limit ({MAX_WORKSPACES}) reached"));
         }
         let id = self.alloc_id();
+        let name = sanitize_display_text(name, MAX_WORKSPACE_NAME_CHARS);
         self.workspaces.push(Workspace {
             id,
-            name: if name.trim().is_empty() {
+            name: if name.is_empty() {
                 format!("{}", self.workspaces.len() + 1)
             } else {
-                name.trim().to_string()
+                name
             },
             layout: LayoutKind::Bsp,
         });
@@ -796,10 +876,14 @@ impl Wm {
             .iter_mut()
             .find(|w| w.id == id)
             .ok_or_else(|| format!("no workspace {id}"))?;
-        if name.trim().is_empty() {
+        // Sanitise first: a name of only bidi/zero-width
+        // characters is empty for every practical purpose and
+        // was previously accepted as an invisible label.
+        let name = sanitize_display_text(name, MAX_WORKSPACE_NAME_CHARS);
+        if name.is_empty() {
             return Err("workspace name must not be empty".into());
         }
-        ws.name = name.trim().to_string();
+        ws.name = name;
         Ok(())
     }
 
@@ -902,8 +986,8 @@ impl Wm {
         let rect = cascade_rect(mon.work_area, floating_count, 880, 560);
         self.windows.push(Window {
             id,
-            title: title.to_string(),
-            app: app.to_string(),
+            title: sanitize_display_text(title, MAX_TITLE_CHARS),
+            app: sanitize_display_text(app, MAX_APP_CHARS),
             workspace,
             monitor,
             state: WindowState::Normal,
@@ -947,14 +1031,16 @@ impl Wm {
             WindowState::Normal
         };
         let is_focused = self.focused == Some(ext.id);
+        let title = sanitize_display_text(&ext.title, MAX_TITLE_CHARS);
+        let app = sanitize_display_text(&ext.app, MAX_APP_CHARS);
         if let Some(w) = self.window_mut(ext.id) {
-            w.title = ext.title;
-            w.app = ext.app;
+            w.title = title;
+            w.app = app;
             w.workspace = ext.workspace;
             w.monitor = ext.monitor;
             if let Some(rect) = ext.rect {
-                w.rect = rect;
-                w.restore_rect = rect;
+                w.rect = rect.sanitized();
+                w.restore_rect = rect.sanitized();
             }
             w.sticky = ext.sticky;
             w.urgent = ext.urgent && !is_focused;
@@ -963,15 +1049,15 @@ impl Wm {
             w.placement = Placement::Floating;
             return;
         }
-        let rect = ext.rect.unwrap_or_else(|| {
+        let rect = ext.rect.map(|r| r.sanitized()).unwrap_or_else(|| {
             self.monitor(ext.monitor)
                 .map(|m| cascade_rect(m.work_area, self.windows.len(), 880, 560))
                 .unwrap_or(Geo::new(0, 0, 880, 560))
         });
         self.windows.push(Window {
             id: ext.id,
-            title: ext.title,
-            app: ext.app,
+            title,
+            app,
             workspace: ext.workspace,
             monitor: ext.monitor,
             state,
@@ -1125,7 +1211,7 @@ impl Wm {
                 if w.placement == Placement::Tiled {
                     // Pop out at a sensible size, centred on tile.
                     let (cx, cy) = w.rect.center();
-                    w.rect = Geo::new(cx - 440, cy - 280, 880, 560);
+                    w.rect = Geo::new(cx.saturating_sub(440), cy.saturating_sub(280), 880, 560);
                 }
                 w.placement = Placement::Floating;
                 if w.state == WindowState::Maximized {
@@ -1365,7 +1451,7 @@ impl Wm {
     /// Apply a matured delayed-focus. Returns true if focus moved.
     pub fn tick(&mut self, now_ms: i64, delay_ms: i64) -> bool {
         if let Some((id, since)) = self.pending_focus {
-            if now_ms - since >= delay_ms {
+            if now_ms.saturating_sub(since) >= delay_ms.max(0) {
                 self.pending_focus = None;
                 return self.focus(id);
             }
@@ -1384,7 +1470,8 @@ impl Wm {
                 continue;
             }
             let (x, y) = w.rect.center();
-            let (dx, dy) = (x - cx, y - cy);
+            // i64: centres at opposite i32 extremes overflowed i32.
+            let (dx, dy) = (x as i64 - cx as i64, y as i64 - cy as i64);
             let primary = match dir {
                 Direction::Left => -dx,
                 Direction::Right => dx,
@@ -1399,7 +1486,7 @@ impl Wm {
                 Direction::Up | Direction::Down => dx.abs(),
             };
             // Prefer aligned windows: penalise off-axis distance.
-            let score = primary as i64 + 2 * secondary as i64;
+            let score = primary.saturating_add(2i64.saturating_mul(secondary));
             if best.is_none_or(|(s, _)| score < s) {
                 best = Some((score, w.id));
             }
@@ -1799,6 +1886,91 @@ mod tests {
         assert_eq!(wm.focused, Some(master));
         assert!(!wm.mru.contains(&stack));
         assert!(wm.close_window(stack).is_err());
+    }
+
+    #[test]
+    fn hostile_geometry_never_panics() {
+        // Degenerate bounds used to invert the clamp range and panic.
+        let g = Geo::new(10, 10, 100, 100).clamped_inside(Geo::new(0, 0, 0, -5));
+        assert!(g.w >= 1 && g.h >= 1);
+        let extreme = Geo::new(i32::MAX, i32::MIN, i32::MAX, i32::MAX);
+        assert_eq!(extreme.right(), i32::MAX);
+        let _ = extreme.center();
+        let _ = extreme.inset(i32::MAX);
+        let _ = extreme.split_vertical(1000, i32::MAX);
+        let _ = extreme.split_horizontal(0, i32::MIN);
+        let _ = remap_rect(extreme, Geo::new(i32::MIN, 0, 1, 1), area());
+        let _ = cascade_rect(area(), usize::MAX, -10, i32::MAX);
+        for zone in SnapZone::ALL {
+            let r = snap_rect(zone, extreme, i32::MAX);
+            assert!(r.w >= 1 && r.h >= 1, "{zone:?} {r:?}");
+        }
+        assert_eq!(snap_zone_at(i32::MAX, 0, area(), i32::MAX), None);
+        // Hostile layout config and window count are bounded.
+        let cfg = LayoutConfig {
+            gap: i32::MAX,
+            outer_gap: -100,
+            master_ratio_milli: u32::MAX,
+            master_count: usize::MAX,
+        };
+        for kind in LayoutKind::ALL {
+            let rects = layout_rects(kind, area(), usize::MAX, &cfg);
+            assert!(rects.len() <= MAX_TILES);
+            assert!(rects.iter().all(|r| r.w >= 1 && r.h >= 1));
+        }
+        // Corrupt Alt-Tab cursor normalises instead of overflowing.
+        let mut session = AltTabSession {
+            order: vec![1, 2, 3],
+            index: usize::MAX,
+        };
+        session.cycle(true);
+        assert!(session.index < 3);
+        session.index = usize::MAX;
+        session.cycle(false);
+        assert!(session.index < 3);
+    }
+
+    #[test]
+    fn hostile_names_are_sanitised_at_entry() {
+        let mut wm = Wm::new();
+        let ws = wm.workspaces[0].id;
+        let mon = wm.primary_monitor().unwrap().id;
+        // Invisible-only workspace names are rejected, not stored.
+        assert!(wm.rename_workspace(ws, "\u{202E}\u{200B}").is_err());
+        wm.rename_workspace(ws, "  Code\u{202E}  Room  ").unwrap();
+        assert_eq!(wm.workspace(ws).unwrap().name, "Code Room");
+        let created = wm.create_workspace("\u{FEFF}").unwrap();
+        assert!(!wm.workspace(created).unwrap().name.is_empty());
+        let id = wm
+            .add_window(
+                &format!("title\u{1B}[31m {}", "x".repeat(1000)),
+                "app\u{200B}name",
+                ws,
+                mon,
+            )
+            .unwrap();
+        let w = wm.window(id).unwrap();
+        assert!(w.title.chars().count() <= crate::shell::MAX_TITLE_CHARS);
+        assert!(!w.title.contains('\u{1B}'));
+        assert_eq!(w.app, "appname");
+        // External (host) windows get the same treatment.
+        wm.upsert_external_window(ExternalWindow {
+            id: 4242,
+            title: "host\u{202E}title".into(),
+            app: "host".into(),
+            workspace: ws,
+            monitor: mon,
+            rect: Some(Geo::new(i32::MAX, i32::MIN, -1, i32::MAX)),
+            sticky: false,
+            urgent: false,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+        });
+        let w = wm.window(4242).unwrap();
+        assert_eq!(w.title, "hosttitle");
+        assert!(w.rect.is_plausible());
     }
 
     #[test]

@@ -11,8 +11,26 @@
 //! being a polite request to the window manager. Every control
 //! attempt — allowed or denied — is audited. Library facade
 //! only, not a network service.
+//!
+//! Read verbs include the accessibility/focus-order tree and
+//! validation diagnostics from `crate::shell` (sanitised,
+//! capped titles only — never window contents). The generic
+//! string dispatch, [`AgentApi::attempt_action`], performs no
+//! mutation at all: mutating verbs must go through the typed,
+//! permission-gated methods, and kill/force-close/unknown
+//! verbs are refused and audited. The audit trail is bounded
+//! so refusal-spam cannot grow it without limit, and audit
+//! entries never contain window titles.
 
 use crate::model::{Geo, LayoutKind, SnapZone, WindowState, Wm};
+use crate::shell::{
+    self, sanitize_display_text, AccessNode, Diagnostic, MAX_APP_CHARS, MAX_MONITOR_NAME_CHARS,
+    MAX_TITLE_CHARS, MAX_WORKSPACE_NAME_CHARS,
+};
+
+/// Bound so refusal-spam cannot grow the audit trail without
+/// limit. Oldest entries drop first and the drop is counted.
+pub const MAX_AUDIT_ENTRIES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -100,6 +118,7 @@ pub struct AgentApi {
     pub wm: Wm,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 impl AgentApi {
@@ -108,6 +127,7 @@ impl AgentApi {
             wm,
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
@@ -115,11 +135,22 @@ impl AgentApi {
         &self.audit
     }
 
+    /// Audit entries dropped because the trail hit its bound.
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
+    }
+
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped = self.audit_dropped.saturating_add(1);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
-            action: action.to_string(),
-            detail,
+            // Action names are caller-controlled: cap them so a
+            // refused attempt cannot bloat the audit entry.
+            action: sanitize_display_text(action, 64),
+            detail: sanitize_display_text(&detail, 160),
             ok,
             undo_note: undo.to_string(),
         });
@@ -157,13 +188,16 @@ impl AgentApi {
             .iter()
             .map(|w| WindowView {
                 id: w.id,
-                title: w.title.clone(),
-                app: w.app.clone(),
+                // Defence in depth: model fields are pub, so a
+                // title mutated after entry is re-sanitised here
+                // before it reaches an agent.
+                title: sanitize_display_text(&w.title, MAX_TITLE_CHARS),
+                app: sanitize_display_text(&w.app, MAX_APP_CHARS),
                 workspace: w.workspace,
                 workspace_name: self
                     .wm
                     .workspace(w.workspace)
-                    .map(|s| s.name.clone())
+                    .map(|s| sanitize_display_text(&s.name, MAX_WORKSPACE_NAME_CHARS))
                     .unwrap_or_default(),
                 monitor: w.monitor,
                 state: w.state.label().to_string(),
@@ -183,7 +217,7 @@ impl AgentApi {
             .iter()
             .map(|ws| WorkspaceView {
                 id: ws.id,
-                name: ws.name.clone(),
+                name: sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS),
                 layout: ws.layout.label().to_string(),
                 window_count: self.wm.windows_on(ws.id).len(),
                 shown_on_monitor: self
@@ -204,7 +238,7 @@ impl AgentApi {
             .iter()
             .map(|m| MonitorView {
                 id: m.id,
-                name: m.name.clone(),
+                name: sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS),
                 rect: m.rect,
                 work_area: m.work_area,
                 scale_milli: m.scale_milli,
@@ -251,6 +285,28 @@ impl AgentApi {
             mk(
                 "list_monitors",
                 "List monitors and work areas",
+                read,
+                false,
+                if read {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_read"
+                },
+            ),
+            mk(
+                "accessibility_tree",
+                "Read the workspace/window accessibility and focus-order tree",
+                read,
+                false,
+                if read {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_read"
+                },
+            ),
+            mk(
+                "diagnostics",
+                "Read WM validation diagnostics (stable codes, no titles)",
                 read,
                 false,
                 if read {
@@ -346,6 +402,20 @@ impl AgentApi {
                 } else {
                     "denied by default: needs can_close plus confirmation"
                 },
+            ),
+            mk(
+                "kill_window",
+                "Kill a window's process",
+                false,
+                false,
+                "never allowed: no kill action exists in this API",
+            ),
+            mk(
+                "force_close",
+                "Force-close a window without confirmation",
+                false,
+                false,
+                "never allowed: close is a polite, confirmed request only",
             ),
         ]
     }
@@ -531,6 +601,70 @@ impl AgentApi {
         }
     }
 
+    /// Read-gated accessibility/focus-order tree over
+    /// workspaces, monitors and windows (MRU order). Same
+    /// privacy rules as the list views: sanitised, capped
+    /// titles only, never window contents.
+    pub fn accessibility_tree(&self) -> Result<Vec<AccessNode>, String> {
+        self.require_read()?;
+        Ok(shell::accessibility_tree(&self.wm))
+    }
+
+    /// Read-gated task-switcher tree for an Alt-Tab session.
+    pub fn task_switcher_tree(
+        &self,
+        session: &crate::model::AltTabSession,
+    ) -> Result<Vec<AccessNode>, String> {
+        self.require_read()?;
+        Ok(shell::task_switcher_tree(&self.wm, session))
+    }
+
+    /// Read-gated validation diagnostics (stable codes,
+    /// counts only — no titles, names or raw ids).
+    pub fn diagnostics(&self) -> Result<Vec<Diagnostic>, String> {
+        self.require_read()?;
+        Ok(shell::diagnose(&self.wm))
+    }
+
+    /// Deny-by-default generic dispatch: this entry point
+    /// performs **no** mutation. Read verbs point at their
+    /// dedicated methods; mutating verbs point at the typed,
+    /// permission-gated methods (confirmation here can never
+    /// substitute for those gates); kill/force-close and every
+    /// unknown verb are refused outright. Every attempt is
+    /// audited with the verb sanitised and capped.
+    pub fn attempt_action(
+        &mut self,
+        action: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        let clean = sanitize_display_text(action, 64);
+        let detail = match action {
+            "list_windows" | "list_workspaces" | "list_monitors" | "accessibility_tree"
+            | "diagnostics" => {
+                format!("refused: {clean} is a read verb; use its dedicated method")
+            }
+            "focus" | "switch_workspace" | "move_to_workspace" | "move_to_monitor" | "tile"
+            | "snap" | "set_state" | "close" => format!(
+                "refused: {clean} must go through its typed permission-gated method{}",
+                if confirmed {
+                    "; confirmation here does not authorise it"
+                } else {
+                    ""
+                }
+            ),
+            "kill_window" | "kill" | "force_close" => {
+                format!("refused: {clean} is never allowed; no kill/force-close exists")
+            }
+            _ => format!("refused: unknown verb {clean}"),
+        };
+        self.log(now, action, detail, false, "no state changed");
+        Err(format!(
+            "refused: the agent API cannot perform {clean} via generic dispatch"
+        ))
+    }
+
     /// Close a window. Triple-gated: `can_close`, explicit
     /// `confirmed`, audit either way. No kill/force variant
     /// exists in this API.
@@ -558,11 +692,13 @@ impl AgentApi {
             );
         }
         match self.wm.close_window(id) {
-            Ok(gone) => {
+            Ok(_gone) => {
                 self.log(
                     now,
                     "close",
-                    format!("closed window {id} ({:?}) with confirmation", gone.title),
+                    // No title in the audit trail: titles are
+                    // user content and the id is enough to trace.
+                    format!("closed window {id} with confirmation"),
                     true,
                     "reopen the app; unsaved state is the app's responsibility",
                 );
@@ -631,13 +767,103 @@ mod tests {
         let ws = api.wm.workspaces[0].id;
         api.tile(ws, LayoutKind::Grid, 12).unwrap();
         assert_eq!(api.wm.workspace(ws).unwrap().layout, LayoutKind::Grid);
-        // No kill action is advertised.
-        assert!(!api.actions().iter().any(|a| a.name.contains("kill")));
+        // Kill/force-close are catalogued only as never-allowed.
+        assert!(api
+            .actions()
+            .iter()
+            .filter(|a| a.name.contains("kill") || a.name.contains("force"))
+            .all(|a| !a.allowed));
         let close_info = api
             .actions()
             .into_iter()
             .find(|a| a.name == "close")
             .unwrap();
         assert!(close_info.requires_confirmation);
+    }
+    #[test]
+    fn shell_reads_are_read_gated_and_sanitised() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        wm.window_mut(id).unwrap().title = format!("secret\u{202E}title {}", "x".repeat(500));
+        let denied = AgentApi::new(wm.clone(), AgentPermissions::default());
+        assert!(denied.accessibility_tree().is_err());
+        assert!(denied.diagnostics().is_err());
+        let api = AgentApi::new(wm, AgentPermissions::read_only());
+        let tree = api.accessibility_tree().unwrap();
+        assert!(tree.iter().all(|n| !n.label.contains('\u{202E}')));
+        assert!(tree
+            .iter()
+            .all(|n| n.label.chars().count() <= crate::shell::MAX_LABEL_CHARS));
+        let diags = api.diagnostics().unwrap();
+        assert!(diags.iter().any(|d| d.code == "unsanitised-label"));
+        assert!(!format!("{diags:?}").contains("secret"));
+        // List views re-sanitise a title mutated after entry.
+        let view = api
+            .list_windows()
+            .unwrap()
+            .into_iter()
+            .find(|v| v.id == id)
+            .unwrap();
+        assert!(!view.title.contains('\u{202E}'));
+        assert!(view.title.chars().count() <= MAX_TITLE_CHARS);
+        // Catalogue advertises the new read verbs as allowed.
+        for name in ["accessibility_tree", "diagnostics"] {
+            let info = api.actions().into_iter().find(|a| a.name == name).unwrap();
+            assert!(info.allowed, "{name}");
+        }
+    }
+
+    #[test]
+    fn attempt_action_refuses_everything_and_audits() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            can_close: true,
+        };
+        let mut api = AgentApi::new(demo_wm(), perms);
+        let windows_before = api.wm.windows.len();
+        let focused_before = api.wm.focused;
+        for verb in [
+            "focus",
+            "close",
+            "kill_window",
+            "force_close",
+            "list_windows",
+            "accessibility_tree",
+            "rm_rf",
+            "evil\u{202E}verb",
+        ] {
+            assert!(api.attempt_action(verb, true, 1).is_err(), "{verb}");
+            assert!(api.attempt_action(verb, false, 1).is_err(), "{verb}");
+        }
+        // Even with every permission and confirmation, generic
+        // dispatch changed nothing.
+        assert_eq!(api.wm.windows.len(), windows_before);
+        assert_eq!(api.wm.focused, focused_before);
+        assert_eq!(api.audit().len(), 16);
+        assert!(api.audit().iter().all(|a| !a.ok));
+        assert!(api.audit().iter().all(|a| !a.action.contains('\u{202E}')));
+    }
+
+    #[test]
+    fn audit_trail_is_bounded_and_title_free() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            can_close: true,
+        };
+        let mut api = AgentApi::new(demo_wm(), perms);
+        for i in 0..(MAX_AUDIT_ENTRIES + 10) {
+            let _ = api.attempt_action("kill_window", true, i as i64);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), 10);
+        // A confirmed close audits the id, never the title.
+        let id = api.wm.windows[0].id;
+        let title = api.wm.windows[0].title.clone();
+        api.close(id, true, 99).unwrap();
+        let last = api.audit().last().unwrap();
+        assert!(last.ok);
+        assert!(!last.detail.contains(&title));
     }
 }

@@ -21,8 +21,18 @@ use std::path::Path;
 
 use crate::model::{
     FocusPolicy, Geo, LayoutConfig, LayoutKind, Monitor, Placement, SnapZone, Window, WindowState,
-    Wm, Workspace,
+    Wm, Workspace, MAX_WORKSPACES,
 };
+use crate::shell::{
+    sanitize_display_text, MAX_APP_CHARS, MAX_COORDINATE, MAX_MONITOR_NAME_CHARS, MAX_TITLE_CHARS,
+    MAX_WORKSPACE_NAME_CHARS,
+};
+
+/// Bounds on restored state: a session file is untrusted input,
+/// so entry counts are capped well above any real desktop
+/// rather than letting a hostile file force unbounded memory.
+pub const MAX_RESTORED_MONITORS: usize = 16;
+pub const MAX_RESTORED_WINDOWS: usize = 1024;
 
 pub const WM_SESSION_HEADER: &str = "crabby-wm-session\t1";
 
@@ -41,22 +51,27 @@ fn esc(s: &str) -> String {
 }
 
 fn unesc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    // Byte-based decode: `%XX` is one byte of a UTF-8 sequence.
+    // The previous char-based version pushed the byte as a
+    // `char` (corrupting multi-byte escapes) and sliced
+    // `s[i + 1..i + 3]`, which panics when the bytes after `%`
+    // fall inside a multi-byte character (e.g. "%\u{e9}x" in a
+    // hostile session file).
     let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v as char);
+                out.push(v);
                 i += 3;
                 continue;
             }
         }
-        let len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        out.push_str(&s[i..i + len]);
-        i += len;
+        out.push(bytes[i]);
+        i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn state_tag(s: WindowState) -> &'static str {
@@ -334,13 +349,22 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.dropped_lines += 1;
                     continue;
                 };
+                if wm.workspaces.len() >= MAX_WORKSPACES {
+                    report.dropped_lines += 1;
+                    continue;
+                }
                 if wm.workspaces.iter().any(|w| w.id == id) {
                     report.duplicate_ids += 1;
                     continue;
                 }
+                let name = sanitize_display_text(&unesc(parts[2]), MAX_WORKSPACE_NAME_CHARS);
                 wm.workspaces.push(Workspace {
                     id,
-                    name: unesc(parts[2]),
+                    name: if name.is_empty() {
+                        format!("{}", wm.workspaces.len() + 1)
+                    } else {
+                        name
+                    },
                     layout,
                 });
             }
@@ -356,15 +380,24 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.dropped_lines += 1;
                     continue;
                 };
+                if wm.monitors.len() >= MAX_RESTORED_MONITORS {
+                    report.dropped_lines += 1;
+                    continue;
+                }
                 if wm.monitors.iter().any(|m| m.id == id) {
                     report.duplicate_ids += 1;
                     continue;
                 }
+                let name = sanitize_display_text(&unesc(parts[2]), MAX_MONITOR_NAME_CHARS);
                 wm.monitors.push(Monitor {
                     id,
-                    name: unesc(parts[2]),
-                    rect,
-                    work_area: work,
+                    name: if name.is_empty() {
+                        "Display".into()
+                    } else {
+                        name
+                    },
+                    rect: rect.sanitized(),
+                    work_area: work.sanitized(),
                     scale_milli: scale.clamp(250, 4000),
                     primary: parts[12] == "1",
                     workspace: ws,
@@ -399,23 +432,32 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.dropped_lines += 1;
                     continue;
                 };
+                if wm.windows.len() >= MAX_RESTORED_WINDOWS {
+                    report.dropped_lines += 1;
+                    continue;
+                }
                 if wm.windows.iter().any(|w| w.id == id) {
                     report.duplicate_ids += 1;
                     continue;
                 }
                 wm.windows.push(Window {
                     id,
-                    title: unesc(parts[2]),
-                    app: unesc(parts[3]),
+                    title: sanitize_display_text(&unesc(parts[2]), MAX_TITLE_CHARS),
+                    app: sanitize_display_text(&unesc(parts[3]), MAX_APP_CHARS),
                     workspace: ws,
                     monitor: mon,
                     state,
-                    prev_state: prev,
+                    // Restoring into Minimized is never valid.
+                    prev_state: if prev == WindowState::Minimized {
+                        WindowState::Normal
+                    } else {
+                        prev
+                    },
                     placement,
-                    rect,
-                    restore_rect: restore,
-                    min_w: min_w.max(0),
-                    min_h: min_h.max(0),
+                    rect: rect.sanitized(),
+                    restore_rect: restore.sanitized(),
+                    min_w: min_w.clamp(0, MAX_COORDINATE),
+                    min_h: min_h.clamp(0, MAX_COORDINATE),
                     always_on_top: parts[19] == "1",
                     sticky: parts[20] == "1",
                     urgent: parts[21] == "1",
@@ -437,10 +479,42 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
         }
     }
 
+    // Repair: ids share one allocation space across kinds, so
+    // an id used by two kinds is a collision even when each
+    // kind is internally unique. Keep the first occurrence in
+    // workspace -> monitor -> window order, drop later ones.
+    {
+        let mut seen: Vec<u64> = Vec::new();
+        let mut keep = |id: u64, report: &mut RestoreReport| {
+            if seen.contains(&id) {
+                report.duplicate_ids += 1;
+                false
+            } else {
+                seen.push(id);
+                true
+            }
+        };
+        wm.workspaces.retain(|w| keep(w.id, &mut report));
+        wm.monitors.retain(|m| keep(m.id, &mut report));
+        wm.windows.retain(|w| keep(w.id, &mut report));
+    }
     // Repair: guarantee at least one workspace and monitor.
+    // Fallback ids must not collide with restored ids (the old
+    // fixed 1/2 could).
+    let unused_id = |wm: &Wm| -> u64 {
+        let mut candidate = 1u64;
+        while wm.windows.iter().any(|w| w.id == candidate)
+            || wm.workspaces.iter().any(|w| w.id == candidate)
+            || wm.monitors.iter().any(|m| m.id == candidate)
+        {
+            candidate = candidate.saturating_add(1);
+        }
+        candidate
+    };
     if wm.workspaces.is_empty() {
+        let id = unused_id(&wm);
         wm.workspaces.push(Workspace {
-            id: 1,
+            id,
             name: "1".into(),
             layout: LayoutKind::Floating,
         });
@@ -448,8 +522,9 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     }
     if wm.monitors.is_empty() {
         let ws = wm.workspaces[0].id;
+        let id = unused_id(&wm);
         wm.monitors.push(Monitor {
-            id: 2,
+            id,
             name: "Primary display (model)".into(),
             rect: Geo::new(0, 0, 1920, 1080),
             work_area: Geo::new(0, 0, 1920, 1040),
@@ -475,6 +550,20 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
         if !ws_ids.contains(&m.workspace) {
             m.workspace = ws_ids[0];
             report.dropped_refs += 1;
+        }
+    }
+    // A workspace is never shown on two monitors: later
+    // monitors move to an unshown workspace when one exists.
+    {
+        let mut shown: Vec<u64> = Vec::new();
+        for m in &mut wm.monitors {
+            if shown.contains(&m.workspace) {
+                if let Some(free) = ws_ids.iter().find(|id| !shown.contains(id)) {
+                    m.workspace = *free;
+                    report.dropped_refs += 1;
+                }
+            }
+            shown.push(m.workspace);
         }
     }
     for w in &mut wm.windows {
@@ -511,13 +600,28 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
         }
     }
     wm.focused = match focused {
-        Some(id) if win_ids.contains(&id) => Some(id),
+        Some(id)
+            if wm
+                .window(id)
+                .is_some_and(|w| w.state != WindowState::Minimized) =>
+        {
+            Some(id)
+        }
         Some(_) => {
+            // Missing or minimized: focus cannot rest there.
             report.dropped_refs += 1;
-            wm.mru.first().copied()
+            wm.mru.iter().copied().find(|id| {
+                wm.window(*id)
+                    .is_some_and(|w| w.state != WindowState::Minimized)
+            })
         }
         None => None,
     };
+    if let Some(id) = wm.focused {
+        if let Some(w) = wm.window_mut(id) {
+            w.urgent = false;
+        }
+    }
     let max_id = wm
         .windows
         .iter()
@@ -534,7 +638,11 @@ fn parse_ids(s: &str) -> Vec<u64> {
     if s.is_empty() {
         return Vec::new();
     }
-    s.split(',').filter_map(|p| p.parse::<u64>().ok()).collect()
+    // Bounded: more refs than the window cap can never resolve.
+    s.split(',')
+        .take(MAX_RESTORED_WINDOWS * 2)
+        .filter_map(|p| p.parse::<u64>().ok())
+        .collect()
 }
 
 pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
@@ -575,7 +683,7 @@ pub fn workspace_overview(wm: &Wm) -> Vec<WorkspaceCard> {
             let wins = wm.windows_on(ws.id);
             WorkspaceCard {
                 workspace: ws.id,
-                name: ws.name.clone(),
+                name: sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS),
                 layout: ws.layout,
                 window_count: wins.len(),
                 urgent_count: wins.iter().filter(|w| w.urgent).count(),
@@ -583,7 +691,7 @@ pub fn workspace_overview(wm: &Wm) -> Vec<WorkspaceCard> {
                     .focused
                     .and_then(|id| wm.window(id))
                     .filter(|w| w.workspace == ws.id)
-                    .map(|w| w.title.clone()),
+                    .map(|w| sanitize_display_text(&w.title, crate::shell::MAX_LABEL_CHARS)),
                 active: wm.monitors.iter().any(|m| m.workspace == ws.id),
             }
         })
@@ -594,7 +702,8 @@ pub fn workspace_overview(wm: &Wm) -> Vec<WorkspaceCard> {
 /// substring (case-insensitive), preserving MRU order. An
 /// empty query returns the full MRU list.
 pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
-    let q = query.trim().to_lowercase();
+    // Cap the query: typeahead never needs more than a title.
+    let q: String = sanitize_display_text(query, MAX_TITLE_CHARS).to_lowercase();
     wm.mru
         .iter()
         .copied()
@@ -672,6 +781,57 @@ mod tests {
         let new_id = back.add_window("New", "app", ws, mon).unwrap();
         assert!(new_id > max_before);
         assert_eq!(back.windows.iter().filter(|w| w.id == new_id).count(), 1);
+    }
+
+    #[test]
+    fn restore_hostile_escapes_and_names_never_panic() {
+        // "%\u{e9}x": bytes after % fall inside a multi-byte char;
+        // the old unesc sliced there and panicked. "%C3%A9" is a
+        // UTF-8 escape and must decode to one character.
+        let text = format!(
+            "{WM_SESSION_HEADER}\n\
+             workspace\t10\t%\u{e9}x\u{202E}Code\tGrid\n\
+             workspace\t11\tcaf%C3%A9\tGrid\n\
+             monitor\t20\tMain\u{200B}\t-2147483648\t0\t2147483647\t1080\t0\t0\t-5\t1040\t99999\t1\t10\n\
+             window\t30\tT\u{1B}[31m\tx\t10\t20\tminimized\tminimized\tfloating\t2147483647\t0\t-1\t2147483647\t0\t0\t800\t600\t-9\t99999999\t0\t0\t1\n\
+             focused\t30\n\
+             mru\t30\n\
+             z\t30\n"
+        );
+        let (wm, _report) = deserialize_wm(&text);
+        assert_eq!(wm.workspaces.len(), 2);
+        assert!(!wm.workspaces[0].name.contains('\u{202E}'));
+        assert_eq!(wm.workspaces[1].name, "caf\u{e9}");
+        assert!(wm.monitors[0].rect.is_plausible());
+        assert!(wm.monitors[0].work_area.is_plausible());
+        assert_eq!(wm.monitors[0].scale_milli, 4000);
+        let w = &wm.windows[0];
+        assert!(w.rect.is_plausible());
+        assert_eq!(w.prev_state, WindowState::Normal);
+        assert!(!w.title.contains('\u{1B}'));
+        // Focus cannot rest on the minimized window.
+        assert_eq!(wm.focused, None);
+    }
+
+    #[test]
+    fn restore_caps_counts_and_cross_kind_ids() {
+        let mut text = format!("{WM_SESSION_HEADER}\n");
+        for i in 0..(MAX_WORKSPACES + 5) {
+            text.push_str(&format!("workspace\t{}\tW{i}\tGrid\n", 100 + i));
+        }
+        // Monitor reusing a workspace id, window reusing it too.
+        text.push_str("monitor\t100\tMain\t0\t0\t1920\t1080\t0\t0\t1920\t1040\t1000\t1\t100\n");
+        text.push_str(
+            "window\t100\tT\tx\t100\t100\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t0\t0\t0\n",
+        );
+        let (wm, report) = deserialize_wm(&text);
+        assert_eq!(wm.workspaces.len(), MAX_WORKSPACES);
+        assert!(report.dropped_lines >= 5);
+        assert!(report.duplicate_ids >= 2);
+        // Fallback monitor was created with a non-colliding id.
+        assert_eq!(wm.monitors.len(), 1);
+        assert!(!wm.workspaces.iter().any(|w| w.id == wm.monitors[0].id));
+        assert!(crate::shell::is_healthy(&crate::shell::diagnose(&wm)));
     }
 
     #[test]
