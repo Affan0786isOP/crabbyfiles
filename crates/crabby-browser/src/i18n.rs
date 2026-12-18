@@ -603,6 +603,22 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("perm_reset_all", ["Reset all sites", "Restablecer todos los sitios", "Réinitialiser tous les sites", "Alle Websites zurücksetzen", "إعادة تعيين كل المواقع"]),
     ("perm_saved", ["Site permission saved", "Permiso de sitio guardado", "Autorisation enregistrée", "Website-Berechtigung gespeichert", "تم حفظ إذن الموقع"]),
     ("perm_reset_done", ["Site decisions reset to defaults", "Decisiones de sitios restablecidas", "Décisions des sites réinitialisées", "Website-Entscheidungen zurückgesetzt", "أعيد تعيين قرارات المواقع"]),
+    // Leap-15 chrome editors (reading item + tab group).
+    ("edit", ["Edit", "Editar", "Modifier", "Bearbeiten", "تحرير"]),
+    ("edit_reading_item", ["Edit reading item", "Editar elemento de lectura", "Modifier l'élément de lecture", "Leselisteneintrag bearbeiten", "تحرير عنصر القراءة"]),
+    ("edit_tab_group", ["Edit tab group", "Editar grupo de pestañas", "Modifier le groupe d'onglets", "Tabgruppe bearbeiten", "تحرير مجموعة علامات التبويب"]),
+    ("field_title", ["Title", "Título", "Titre", "Titel", "العنوان"]),
+    ("field_tags", ["Tags (comma separated)", "Etiquetas (separadas por comas)", "Étiquettes (séparées par des virgules)", "Tags (kommagetrennt)", "الوسوم (مفصولة بفواصل)"]),
+    ("field_note", ["Note", "Nota", "Note", "Notiz", "ملاحظة"]),
+    ("field_group_name", ["Group name", "Nombre del grupo", "Nom du groupe", "Gruppenname", "اسم المجموعة"]),
+    ("group_color", ["Group color", "Color del grupo", "Couleur du groupe", "Gruppenfarbe", "لون المجموعة"]),
+    ("save", ["Save", "Guardar", "Enregistrer", "Speichern", "حفظ"]),
+    ("editor_hint", ["Tab moves between fields, Enter saves, Esc cancels", "Tab cambia de campo, Intro guarda, Esc cancela", "Tab change de champ, Entrée enregistre, Échap annule", "Tab wechselt das Feld, Eingabe speichert, Esc bricht ab", "Tab للتنقل بين الحقول، Enter للحفظ، Esc للإلغاء"]),
+    ("sort", ["Sort", "Ordenar", "Trier", "Sortieren", "فرز"]),
+    ("unread_only", ["Unread only", "Solo no leídos", "Non lus uniquement", "Nur ungelesene", "غير المقروء فقط"]),
+    ("all_tags", ["All tags", "Todas las etiquetas", "Toutes les étiquettes", "Alle Tags", "كل الوسوم"]),
+    ("import", ["Import", "Importar", "Importer", "Importieren", "استيراد"]),
+    ("export", ["Export", "Exportar", "Exporter", "Exportieren", "تصدير"]),
 ];
 
 fn catalog() -> MessageCatalog {
@@ -800,6 +816,38 @@ mod tests {
         );
         assert_eq!(tr(&Locale::parse("pt"), "perm_ask"), "Ask");
         for key in ["perm_defaults", "perm_sites", "permissions_note"] {
+            for loc in ["es", "fr", "de", "ar"] {
+                assert_ne!(
+                    tr(&Locale::parse(loc), key),
+                    tr(&Locale::english(), key),
+                    "{key} {loc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leap15_editor_keys_translate() {
+        assert_eq!(
+            tr(&Locale::parse("es"), "edit_tab_group"),
+            "Editar grupo de pestañas"
+        );
+        assert_eq!(tr(&Locale::parse("de"), "save"), "Speichern");
+        assert_eq!(
+            tr(&Locale::english(), "field_tags"),
+            "Tags (comma separated)"
+        );
+        assert_ne!(
+            tr(&Locale::parse("ar"), "edit_reading_item"),
+            "Edit reading item"
+        );
+        assert_eq!(tr(&Locale::parse("pt"), "import"), "Import");
+        for key in [
+            "edit_reading_item",
+            "field_group_name",
+            "editor_hint",
+            "unread_only",
+        ] {
             for loc in ["es", "fr", "de", "ar"] {
                 assert_ne!(
                     tr(&Locale::parse(loc), key),
