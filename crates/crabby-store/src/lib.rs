@@ -159,10 +159,10 @@ pub use update_plan::{
     RolloutWave, UpdatePlan, UpdatePlanRow, UpdatePlanStep, VersionRelation, VersionStep,
 };
 pub use version_range::{
-    plan_optional, ranged_relations_from_manifest, signed_range_blockers, IncludedApp,
-    InclusionAction, OfferedApp, OptionalPlan, OptionalPolicy, RangedRelation, RelationKind,
-    SignedRangeRelation, SkippedApp, VersionRange, MAX_OPTIONAL_APPS, MAX_OPTIONAL_RELATIONS,
-    MAX_RANGE_TEXT_LEN,
+    offered_from_manifest, plan_from_manifest, plan_optional, ranged_relations_from_manifest,
+    signed_range_blockers, IncludedApp, InclusionAction, OfferedApp, OptionalPlan, OptionalPolicy,
+    RangedRelation, RelationKind, SignedRangeRelation, SkippedApp, VersionRange, MAX_OPTIONAL_APPS,
+    MAX_OPTIONAL_RELATIONS, MAX_RANGE_TEXT_LEN,
 };
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};

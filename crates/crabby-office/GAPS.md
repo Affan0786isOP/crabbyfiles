@@ -181,7 +181,7 @@ external dependencies, no telemetry):
   cached values with a warning); slide order, shape geometry/fills/
   strokes/text, backgrounds, speaker notes. Unsupported parts
   (images, charts, SmartArt, headers/footers, footnotes,
-  comments, transitions, embedded objects, conditional formatting, ...) are listed in the import
+  comments, transitions, embedded objects, conditional formatting beyond the Leap-20/21 kinds, ...) are listed in the import
   report's warnings and the UI status line instead of being
   faked; slide pictures become labelled placeholder shapes.
   `crabby-office --open <file>` (or `CRABBY_OFFICE_OPEN`)
@@ -343,6 +343,20 @@ external dependencies, no telemetry):
   details) are still English-only, and document content is
   never translated.
 
+- **Pivot tables** (`src/pivot.rs`, Leap-19): aggregation
+  engine over evaluated cell values — multi-field row
+  groups, optional cross-tab column field, filters,
+  sum/count/count-numbers/average/min/max/median/sample
+  stddev/distinct/product, true-aggregate row/column/grand
+  totals (not averages of averages), percent-of-grand,
+  label/value sorting (numeric-aware, blank last), top-N
+  with the remainder folded into an explicit `(other)` row,
+  non-numeric values counted and reported rather than
+  coerced, text + CSV renderings, and `pivot_from_sheet`
+  over a live rectangle (formulas contribute evaluated
+  values). Still owed: in-window pivot builder GUI,
+  XLSX/ODS pivotTable parts, calculated fields, date
+  grouping.
 - **BOS refill depth (2026-12-18)**: Sheets gained the math/
   trig/text/info family (SIN..ATANH, EXP/LN/LOG/LOG10,
   DEGREES/RADIANS, EVEN/ODD/MROUND/QUOTIENT/CEILING.MATH/
@@ -383,8 +397,28 @@ external dependencies, no telemetry):
   for low-contrast rule styles and rules matching nothing.
   `.ods` writing omits conditional formatting (no ODF
   equivalent in this writer; never approximated), ODS import
-  does not read it, there are no colour-scale/data-bar/icon
-  rules, and agent/bus verbs are still owed.
+  does not read it, and agent/bus verbs are still owed.
+- **Leap-21 visual/time conditional formatting**: 2/3-stop
+  colour scales (min/max/num/percent/percentile/formula
+  CFVO thresholds, interpolated fill in priority cascade),
+  data bars (clamped fraction, colour, show/hide value) and
+  icon sets (17 Excel sets, percent thresholds from the
+  prompt, reverse, show/hide value) evaluated live
+  (`Sheet::cf_visual`, grid bar + bucket glyph in
+  Light/Dark/Glass, semantic label carries the visual), plus
+  time-period rules (today/yesterday/tomorrow/last7Days/
+  this/last/next week/month) against an explicit anchor
+  date — prompt `scale:F8696B-FFEB84-63BE7B`, `bar:638EC6`,
+  `icons:3traffic`, `time:this-month@2026-12-18` (bare
+  `time:today` anchors to real UTC today in the UI, stored
+  in the label). Own-format `cf` scale/bar/icons/time
+  records, `.xlsx` `<colorScale>`/`<dataBar>`/`<iconSet>`/
+  `timePeriod` export and import (priority order; imported
+  time-period rules have no anchor and match nothing until
+  Data > Re-anchor, which now re-anchors them with dynamic
+  filters; lint names unanchored rules). `.ods` still omits
+  all conditional formatting; icon glyphs are bucket
+  shapes, not Excel's artwork; agent/bus verbs still owed.
 
 - **Leap-19 dynamic-filter clock re-anchor**: date-kind
   dynamic filters can be re-anchored to a host-supplied
@@ -470,7 +504,7 @@ What does **not** exist — no compatibility is claimed:
   .xlsx/.ods; no
   charts as
   cell objects (the inspector chart is derived from D2:D7),
-  no pivot tables, data validation,
+  no pivot builder GUI (engine below), data validation,
   array formulas, a date/time cell type
   (imported dates become ISO text).
   Formula range expansion is capped. Range selection exists

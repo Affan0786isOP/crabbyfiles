@@ -52,6 +52,30 @@ pub enum CloneData {
     /// a port nested in data without transfer is a
     /// `DataCloneError` at encode time.
     Port(u64),
+    /// Byte payloads clone by value (spec: ArrayBuffer,
+    /// typed arrays, DataView, Blob/File are serializable).
+    /// A view's bytes are its viewed range only; the clone
+    /// gets a fresh buffer (shared-buffer identity between
+    /// two views is not preserved -- labeled subset).
+    ArrayBuffer(Vec<u8>),
+    TypedArray {
+        kind: String,
+        bytes: Vec<u8>,
+    },
+    DataView(Vec<u8>),
+    Blob {
+        bytes: Vec<u8>,
+        mime: String,
+        /// `Some((name, last_modified_ms))` for File.
+        file: Option<(String, f64)>,
+    },
+    DomException {
+        name: String,
+        message: String,
+    },
+    /// FormData entries (name, value); File values ride as
+    /// their string form in this model (labeled subset).
+    FormData(Vec<(String, String)>),
 }
 
 /// One container in a clone graph. Entries may reference
@@ -103,6 +127,15 @@ impl CloneGraph {
             match data {
                 CloneData::Str(text) => text.len() + 8,
                 CloneData::RegExp { source, flags } => source.len() + flags.len() + 8,
+                CloneData::ArrayBuffer(bytes) | CloneData::DataView(bytes) => bytes.len() + 8,
+                CloneData::TypedArray { kind, bytes } => kind.len() + bytes.len() + 8,
+                CloneData::Blob { bytes, mime, file } => {
+                    bytes.len() + mime.len() + file.as_ref().map_or(0, |(n, _)| n.len()) + 8
+                }
+                CloneData::DomException { name, message } => name.len() + message.len() + 8,
+                CloneData::FormData(entries) => {
+                    entries.iter().map(|(k, v)| k.len() + v.len() + 8).sum()
+                }
                 _ => 16,
             }
         }

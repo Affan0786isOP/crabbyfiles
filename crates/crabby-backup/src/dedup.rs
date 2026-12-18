@@ -480,7 +480,7 @@ impl GcPlan {
 /// interrupted), a symlinked/non-directory entry, or a snapshot
 /// whose manifest is missing/unparseable makes the referenced
 /// set unknowable, so GC planning refuses rather than guess.
-fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<String>)> {
+pub(crate) fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<String>)> {
     let snapshots_dir = job.snapshots_dir();
     let mut referenced = BTreeSet::new();
     let mut scanned = 0usize;
@@ -527,7 +527,7 @@ fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<String>)> {
 }
 
 /// On-disk chunks as hash -> length, plus unrecognized entries.
-fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<String>)> {
+pub(crate) fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<String>)> {
     let mut chunks = BTreeMap::new();
     let mut invalid_entries = Vec::new();
     let fanouts = match fs::read_dir(store) {

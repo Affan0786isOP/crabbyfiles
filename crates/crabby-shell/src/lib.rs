@@ -25,6 +25,7 @@ pub mod search_overlay_model;
 pub mod services;
 pub mod session_restore;
 pub mod session_services;
+pub mod session_services_loop;
 pub mod settings;
 pub mod settings_accessibility;
 pub mod settings_accounts;

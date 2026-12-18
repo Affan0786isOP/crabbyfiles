@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -148,9 +148,43 @@ fn save_harvest_watermark(watermark: &HarvestWatermark) {
     }
 }
 
-/// Where a Calendar iTIP reply handoff is looked for by the
-/// key dialog's iTIP button: `CRABBY_ITIP_HANDOFF` when set,
-/// else `itip-reply.handoff` in the Mail app-data dir.
+/// Leap-18 verification provenance next to the keyring.
+fn load_trust_records() -> TrustRecords {
+    std::fs::read_to_string(app_data_dir().join("pgp-trust-records.txt"))
+        .map(|text| TrustRecords::deserialize(&text))
+        .unwrap_or_default()
+}
+
+fn save_trust_records(records: &TrustRecords) -> Result<(), String> {
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join("pgp-trust-records.txt.tmp");
+    std::fs::write(&tmp, records.serialize()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join("pgp-trust-records.txt")).map_err(|e| e.to_string())
+}
+
+/// Leap-18 shared Calendar -> Mail handoff inbox:
+/// `CRABBY_ITIP_HANDOFF_DIR` when set, else a `crabby-handoff`
+/// sibling of this app's data dir (Calendar computes the
+/// same sibling from its own data dir, so both apps meet
+/// there without sharing a crate or a store format).
+fn itip_handoff_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("CRABBY_ITIP_HANDOFF_DIR") {
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    let data = app_data_dir();
+    match data.parent() {
+        Some(parent) => parent.join("crabby-handoff"),
+        None => data.join("crabby-handoff"),
+    }
+}
+
+/// Legacy single-file handoff (Leap-17): still read so an
+/// older Calendar build's reply is not stranded.
+/// `CRABBY_ITIP_HANDOFF` when set, else `itip-reply.handoff`
+/// in the Mail app-data dir.
 fn itip_handoff_path() -> std::path::PathBuf {
     std::env::var("CRABBY_ITIP_HANDOFF")
         .map(std::path::PathBuf::from)
@@ -254,8 +288,11 @@ fn pgp_cli(args: &[String]) -> Option<i32> {
                     return Ok("OpenPGP keyring is empty. Generate one with:\n  CRABBY_PGP_PASSPHRASE=... crabby-mail --pgp-generate \"Your Name\" you@example.com".into());
                 }
                 let mut out = String::new();
+                let records = load_trust_records();
                 for key in &ring.keys {
                     out.push_str(&key_summary(key, now));
+                    let eff = effective_trust(key, &records, now);
+                    out.push_str(&format!("\n  trust: {} - {}", eff.label, eff.detail));
                     out.push_str(&format!("\n  {}", fingerprint_grouped(&key.primary.fingerprint)));
                     out.push('\n');
                 }
@@ -302,7 +339,7 @@ fn pgp_cli(args: &[String]) -> Option<i32> {
             }
             "--pgp-trust" => {
                 let (Some(want), Some(label)) = (args.get(1), args.get(2)) else {
-                    return Err("usage: --pgp-trust <fingerprint> verified|unverified|revoked".into());
+                    return Err("usage: --pgp-trust <fingerprint> verified --pgp-confirm-fingerprint <full-fingerprint-checked-out-of-band> | unverified | revoked".into());
                 };
                 let trust = match label.as_str() {
                     "verified" => KeyTrust::Verified,
@@ -310,13 +347,53 @@ fn pgp_cli(args: &[String]) -> Option<i32> {
                     "revoked" => KeyTrust::Revoked,
                     other => return Err(format!("unknown trust label {other:?}")),
                 };
-                let key = ring
-                    .by_fingerprint_mut(want)
+                let fingerprint = ring
+                    .by_fingerprint(want)
+                    .map(|k| k.fingerprint_hex())
                     .ok_or_else(|| format!("no OpenPGP key with fingerprint {want}"))?;
-                if key.has_secret() && trust != KeyTrust::Revoked {
+                let has_secret = ring
+                    .by_fingerprint(&fingerprint)
+                    .map(|k| k.has_secret())
+                    .unwrap_or(false);
+                if has_secret && trust != KeyTrust::Revoked {
                     return Err("that is an own key (secret held); trust stays 'own'".into());
                 }
-                key.trust = trust;
+                // Leap-18: the CLI gets the same ceremony gate
+                // as the dialog - verifying requires re-typing
+                // the full fingerprint checked out of band,
+                // and records provenance.
+                let mut records = load_trust_records();
+                if trust == KeyTrust::Verified {
+                    let confirm = args
+                        .iter()
+                        .position(|a| a == "--pgp-confirm-fingerprint")
+                        .and_then(|i| args.get(i + 1))
+                        .ok_or(
+                            "verifying needs --pgp-confirm-fingerprint <full fingerprint you checked out of band>; a key ID is not enough",
+                        )?;
+                    let row = key_rows(&ring, now)
+                        .into_iter()
+                        .find(|r| r.fingerprint == fingerprint)
+                        .ok_or("key vanished")?;
+                    let mut ceremony = VerifyCeremony::open(&row)?;
+                    ceremony.push_text(confirm);
+                    ceremony.acknowledged = true;
+                    ceremony.check(&row)?;
+                    records.upsert(TrustRecord {
+                        fingerprint: row.fingerprint.clone(),
+                        verified_unix: now as i64,
+                        method: VerificationMethod::OtherOutOfBand,
+                        user_id: row.user_id.clone(),
+                        emails: row.emails.clone(),
+                    });
+                } else {
+                    records.remove(&fingerprint);
+                }
+                if let Some(key) = ring.by_fingerprint_mut(&fingerprint) {
+                    key.trust = trust;
+                }
+                save_trust_records(&records)
+                    .map_err(|e| format!("trust records not saved: {e}"))?;
                 let saved = save_keyring(&ring)?;
                 Ok(format!("trust updated; keyring saved to {}", saved.display()))
             }
@@ -324,8 +401,16 @@ fn pgp_cli(args: &[String]) -> Option<i32> {
                 let Some(want) = args.get(1) else {
                     return Err("usage: --pgp-remove <fingerprint>".into());
                 };
+                let fingerprint = ring
+                    .by_fingerprint(want)
+                    .map(|k| k.fingerprint_hex());
                 if !ring.remove(want) {
                     return Err(format!("no OpenPGP key with fingerprint {want}"));
+                }
+                if let Some(fingerprint) = fingerprint {
+                    let mut records = load_trust_records();
+                    records.remove(&fingerprint);
+                    let _ = save_trust_records(&records);
                 }
                 let saved = save_keyring(&ring)?;
                 Ok(format!("key removed; keyring saved to {}", saved.display()))
@@ -615,9 +700,14 @@ struct App {
     /// Leap-17 background WKD/keyserver fetch result:
     /// (report or honest failure, updated keyring clone).
     lookup_rx: Option<Receiver<(Result<KeyLookupFetchReport, String>, Keyring)>>,
-    /// Leap-17 iTIP handoff reviewed in the dialog and
-    /// awaiting the confirming second click to queue.
-    itip_armed: Option<ItipQueueRequest>,
+    /// Leap-18 Scheduling replies dialog (Calendar handoff
+    /// inbox): pending entries, selection, the entry armed
+    /// for the confirming second click, and its notice.
+    handoff_open: bool,
+    handoff_entries: Vec<HandoffEntry>,
+    handoff_selected: usize,
+    handoff_armed: Option<String>,
+    handoff_notice: String,
 }
 
 impl App {
@@ -725,6 +815,7 @@ impl App {
                 mgr.pager.per_page = 4;
                 if persist {
                     mgr.own_prefer_encrypt = load_autocrypt_preference().prefer_encrypt;
+                    mgr.trust_records = load_trust_records();
                 }
                 mgr
             },
@@ -739,7 +830,11 @@ impl App {
                 HarvestWatermark::new()
             },
             lookup_rx: None,
-            itip_armed: None,
+            handoff_open: false,
+            handoff_entries: Vec::new(),
+            handoff_selected: 0,
+            handoff_armed: None,
+            handoff_notice: String::new(),
         }
     }
 
@@ -2411,6 +2506,11 @@ impl App {
         if !self.persist {
             return true;
         }
+        if let Err(e) = save_trust_records(&self.key_manager.trust_records) {
+            self.key_manager.notice = format!("Trust records changed in memory but not saved: {e}");
+            self.status = self.key_manager.notice.clone();
+            return false;
+        }
         match save_keyring(&self.keyring) {
             Ok(_) => true,
             Err(e) => {
@@ -2427,7 +2527,7 @@ impl App {
     fn keys_form_action(&mut self) {
         let now = now_unix().max(0) as u32;
         match self.key_manager.form.mode {
-            KeyFormMode::List => self.itip_dialog_action(),
+            KeyFormMode::List => self.open_handoff_dialog(),
             KeyFormMode::Generate => {
                 // Kept only to unlock the new key for this
                 // session after the protected keyring saves.
@@ -2605,61 +2705,172 @@ impl App {
         }
     }
 
-    /// Leap-17 iTIP reply button: first click reviews the
-    /// Calendar handoff (queues nothing), second click is
-    /// the Mail-side confirmation that queues it into the
-    /// Outbox. Sending still waits for SMTP acceptance.
-    fn itip_dialog_action(&mut self) {
-        if let Some(request) = self.itip_armed.take() {
-            let from = self.from_address();
-            match queue_itip_reply(
-                &mut self.store,
-                &self.account_id.clone(),
-                from,
-                &request,
-                true,
-                now_unix(),
-            ) {
-                Ok(outcome) => {
-                    self.save();
-                    if self.persist {
-                        let path = itip_handoff_path();
-                        let _ = std::fs::rename(&path, path.with_extension("handoff.queued"));
-                    }
-                    self.refresh_session();
-                    self.key_manager.notice = outcome.detail;
-                }
-                Err(e) => self.key_manager.notice = e,
-            }
-            self.status = self.key_manager.notice.clone();
+    /// Leap-18: (re)scan the shared handoff inbox plus the
+    /// legacy single file. Demo/render sessions keep their
+    /// seeded entries and never read the real inbox.
+    fn refresh_handoffs(&mut self) {
+        if !self.persist {
             return;
         }
-        let path = itip_handoff_path();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match parse_itip_handoff(&text) {
-                Ok(request) => match request.validate(&self.from_address().email) {
-                    Ok(()) => {
-                        self.key_manager.notice = format!(
-                            "Review scheduling reply ({}): event {} to {} - subject {:?}. Nothing is queued yet. Click Queue iTIP reply again to queue it in the Outbox; it is sent only when the SMTP server accepts it.",
-                            request.method.to_ascii_uppercase(),
-                            request.uid,
-                            request.to,
-                            request.subject
-                        );
-                        self.itip_armed = Some(request);
-                    }
-                    Err(e) => self.key_manager.notice = e,
-                },
-                Err(e) => self.key_manager.notice = e,
-            },
-            Err(_) => {
-                self.key_manager.notice = format!(
-                    "No Calendar iTIP reply handoff found at {}. Calendar writes one when an imported invitation owes a reply; or run: crabby-mail --queue-itip-reply <handoff-file> --confirm-itip-queue",
-                    path.display()
-                );
+        let mut files: Vec<(String, String)> = Vec::new();
+        if let Ok(read) = std::fs::read_dir(itip_handoff_dir()) {
+            let mut paths: Vec<std::path::PathBuf> = read
+                .flatten()
+                .map(|e| e.path())
+                .filter(|path| path.extension().map(|e| e == "handoff").unwrap_or(false))
+                .collect();
+            paths.sort();
+            for path in paths.into_iter().take(MAX_HANDOFF_INBOX) {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    files.push((name, text));
+                }
             }
         }
-        self.status = self.key_manager.notice.clone();
+        let legacy = itip_handoff_path();
+        if let Ok(text) = std::fs::read_to_string(&legacy) {
+            files.push(("itip-reply.handoff".into(), text));
+        }
+        let queued_ids: Vec<String> = self
+            .store
+            .outbox_queue
+            .iter()
+            .map(|q| q.id.clone())
+            .collect();
+        self.handoff_entries = scan_handoff_inbox(files, &self.from_address().email, &queued_ids);
+        if self.handoff_selected >= self.handoff_entries.len() {
+            self.handoff_selected = self.handoff_entries.len().saturating_sub(1);
+        }
+    }
+
+    /// Leap-18: open the Scheduling replies dialog over the
+    /// Calendar handoff inbox. Opening reviews; it queues
+    /// and sends nothing.
+    fn open_handoff_dialog(&mut self) {
+        self.keys_open = false;
+        self.key_manager.verify = None;
+        self.refresh_handoffs();
+        self.handoff_open = true;
+        self.handoff_armed = None;
+        let (queueable, blocked, queued) = handoff_counts(&self.handoff_entries);
+        self.handoff_notice = if self.handoff_entries.is_empty() {
+            format!(
+                "No scheduling replies are waiting. Calendar writes one here ({}) when an imported invitation owes a reply, or when you invite attendees from an event. Nothing is queued or sent automatically.",
+                itip_handoff_dir().display()
+            )
+        } else {
+            format!(
+                "{queueable} ready to review and queue, {blocked} blocked, {queued} already queued. Queueing is not sending: a reply is sent only when the SMTP server accepts it."
+            )
+        };
+        self.status = self.handoff_notice.clone();
+    }
+
+    /// Leap-18 queue action: first click arms the selected
+    /// entry with its review text, second click is the
+    /// explicit Mail-side confirmation that queues it.
+    fn handoff_queue_action(&mut self) {
+        let Some(entry) = self.handoff_entries.get(self.handoff_selected).cloned() else {
+            self.handoff_notice = "No scheduling reply is selected.".into();
+            self.status = self.handoff_notice.clone();
+            return;
+        };
+        if !entry.queueable() {
+            self.handoff_armed = None;
+            self.handoff_notice = entry
+                .review_lines()
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "This handoff cannot be queued.".into());
+            self.status = self.handoff_notice.clone();
+            return;
+        }
+        if self.handoff_armed.as_deref() != Some(entry.file_name.as_str()) {
+            self.handoff_armed = Some(entry.file_name.clone());
+            self.handoff_notice = format!(
+                "Review: {}. Nothing is queued yet. Click Queue reply again to queue it in the Outbox.",
+                entry.summary()
+            );
+            self.status = self.handoff_notice.clone();
+            return;
+        }
+        self.handoff_armed = None;
+        let Some(request) = entry.request.clone() else {
+            return;
+        };
+        if !account_is_configured(self.account()) {
+            self.handoff_notice = format!(
+                "Scheduling reply is ready but NOT queued: account {} is not configured in Crabby Mail. Configure it via Account, then queue the reply here.",
+                self.from_address().email
+            );
+            self.status = self.handoff_notice.clone();
+            return;
+        }
+        let from = self.from_address();
+        match queue_itip_reply(
+            &mut self.store,
+            &self.account_id.clone(),
+            from,
+            &request,
+            true,
+            now_unix(),
+        ) {
+            Ok(outcome) => {
+                self.save();
+                if self.persist {
+                    // Archive the consumed handoff so it is
+                    // not offered again; a failed rename is
+                    // harmless (already-queued dedupe).
+                    let dir = itip_handoff_dir();
+                    let src = if entry.file_name == "itip-reply.handoff" {
+                        itip_handoff_path()
+                    } else {
+                        dir.join(&entry.file_name)
+                    };
+                    let _ = std::fs::rename(&src, src.with_extension("handoff.queued"));
+                }
+                self.refresh_session();
+                self.refresh_handoffs();
+                self.handoff_notice = outcome.detail;
+            }
+            Err(e) => self.handoff_notice = e,
+        }
+        self.status = self.handoff_notice.clone();
+    }
+
+    /// Leap-18: dismiss a pending handoff without queueing
+    /// (archived as `.dismissed`, never deleted silently).
+    fn handoff_dismiss_action(&mut self) {
+        let Some(entry) = self.handoff_entries.get(self.handoff_selected).cloned() else {
+            return;
+        };
+        self.handoff_armed = None;
+        if self.persist {
+            let src = if entry.file_name == "itip-reply.handoff" {
+                itip_handoff_path()
+            } else {
+                itip_handoff_dir().join(&entry.file_name)
+            };
+            match std::fs::rename(&src, src.with_extension("handoff.dismissed")) {
+                Ok(()) => {
+                    self.handoff_notice = format!(
+                        "Dismissed {} without queueing. The file was archived as .dismissed, not deleted.",
+                        entry.summary()
+                    );
+                }
+                Err(e) => {
+                    self.handoff_notice = format!("Could not dismiss {}: {e}", entry.file_name);
+                }
+            }
+            self.refresh_handoffs();
+        } else {
+            self.handoff_entries.remove(self.handoff_selected);
+            self.handoff_notice = format!("Dismissed {} without queueing (demo).", entry.summary());
+        }
+        self.status = self.handoff_notice.clone();
     }
 
     /// Attach the file named in the compose attach-path field.
@@ -3062,13 +3273,13 @@ fn rules_card_rect(app: &App, l: &Layout) -> Option<Rect> {
         l.sidebar.width() - 28.0,
         34.0 + app.store.rules.len() as f32 * 24.0,
     );
-    (card.bottom() < l.sidebar.bottom() - 188.0).then_some(card)
+    (card.bottom() < l.sidebar.bottom() - 236.0).then_some(card)
 }
 
 fn smart_btn_rect(app: &App, l: &Layout) -> Rect {
     let y = match rules_card_rect(app, l) {
         Some(card) => card.bottom() + 12.0,
-        None => l.sidebar.bottom() - 180.0,
+        None => l.sidebar.bottom() - 228.0,
     };
     Rect::new(l.sidebar.x() + 14.0, y, l.sidebar.width() - 28.0, 40.0)
 }
@@ -3077,6 +3288,14 @@ fn smart_btn_rect(app: &App, l: &Layout) -> Rect {
 fn keys_btn_rect(app: &App, l: &Layout) -> Rect {
     let smart = smart_btn_rect(app, l);
     Rect::new(smart.x(), smart.bottom() + 8.0, smart.width(), 40.0)
+}
+
+/// Leap-18 Scheduling replies entry, below OpenPGP keys:
+/// the Calendar handoff inbox gets a first-class door
+/// instead of hiding inside the key dialog.
+fn handoff_btn_rect(app: &App, l: &Layout) -> Rect {
+    let keys = keys_btn_rect(app, l);
+    Rect::new(keys.x(), keys.bottom() + 8.0, keys.width(), 40.0)
 }
 
 fn attachment_rects(app: &App, l: &Layout) -> Vec<Rect> {
@@ -3555,6 +3774,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.keys_open {
         draw_keys_dialog(app, text, &mut p, w, h);
     }
+    if app.handoff_open {
+        draw_handoff_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -3969,6 +4191,58 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         &format!("{} in keyring", app.keyring.keys.len()),
         keys_btn.right() - 12.0,
         keys_btn.center().y + 4.5,
+        11.5,
+        NAVY_MUTED,
+    );
+
+    // Leap-18: Scheduling replies (Calendar handoff inbox).
+    let handoff_btn = handoff_btn_rect(app, l);
+    p.rounded_rect(
+        handoff_btn,
+        11.0,
+        if handoff_btn.contains(app.hover) {
+            Color::WHITE.with_alpha(30)
+        } else {
+            Color::WHITE.with_alpha(16)
+        },
+    );
+    p.border(handoff_btn, 11.0, 1.0, Color::WHITE.with_alpha(36));
+    // Calendar glyph: page + rings, drawn vector.
+    p.border(
+        Rect::new(
+            handoff_btn.x() + 13.0,
+            handoff_btn.center().y - 8.0,
+            16.0,
+            16.0,
+        ),
+        3.0,
+        1.8,
+        BRAND,
+    );
+    p.line(
+        Point::new(handoff_btn.x() + 13.0, handoff_btn.center().y - 3.0),
+        Point::new(handoff_btn.x() + 29.0, handoff_btn.center().y - 3.0),
+        1.8,
+        BRAND,
+    );
+    text.draw_bold(
+        p,
+        "Scheduling replies",
+        handoff_btn.x() + 38.0,
+        handoff_btn.center().y + 5.0,
+        13.0,
+        NAVY_TEXT,
+    );
+    let (queueable, blocked, _) = handoff_counts(&app.handoff_entries);
+    text.draw_right(
+        p,
+        &if queueable + blocked == 0 {
+            "none".to_string()
+        } else {
+            format!("{}", queueable + blocked)
+        },
+        handoff_btn.right() - 12.0,
+        handoff_btn.center().y + 4.5,
         11.5,
         NAVY_MUTED,
     );
@@ -5185,13 +5459,7 @@ fn keys_source_rect(card: Rect) -> Rect {
 
 fn keys_action_label(app: &App) -> &'static str {
     match app.key_manager.form.mode {
-        KeyFormMode::List => {
-            if app.itip_armed.is_some() {
-                "Queue iTIP reply"
-            } else {
-                "iTIP reply"
-            }
-        }
+        KeyFormMode::List => "Scheduling replies",
         KeyFormMode::Generate => "Generate key",
         KeyFormMode::Import => "Import key",
         KeyFormMode::Lookup => {
@@ -5253,7 +5521,11 @@ fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         t.text_muted,
     );
 
-    let rows = key_rows(&app.keyring, now_unix().max(0) as u32);
+    let rows = key_rows_with_trust(
+        &app.keyring,
+        now_unix().max(0) as u32,
+        &app.key_manager.trust_records,
+    );
     let (start, end) = app.key_manager.pager.range(rows.len());
     let (row_rects, buttons, secondary) = keys_rects(card, end - start);
     if rows.is_empty() {
@@ -5384,6 +5656,7 @@ fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             let lines = [
                 format!("Fingerprint: {}", row.fingerprint_grouped),
                 format!("Key ID: {}   Trust: {}", row.key_id, row.trust_label),
+                row.trust_detail.clone(),
                 format!(
                     "Capabilities: {}{}",
                     if row.can_sign { "sign " } else { "" },
@@ -5550,7 +5823,11 @@ fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
     let labels = [
-        "Verify",
+        if app.key_manager.verify.is_some() {
+            "Verifying..."
+        } else {
+            "Verify"
+        },
         "Unverify",
         "Export public",
         "Lookup",
@@ -5571,6 +5848,409 @@ fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 suite::Btn::Danger
             } else if i == 5 {
                 suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
+    }
+    // Leap-18 ceremony overlays the list while open.
+    draw_verify_ceremony(app, text, p, card);
+}
+
+/// Leap-18 verification ceremony geometry: (panel, typed
+/// field, method button, acknowledgement toggle, confirm,
+/// cancel). The panel overlays the key list so the whole
+/// comparison is visible at once.
+fn verify_rects(card: Rect) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
+    let panel = Rect::new(card.x() + 28.0, card.y() + 92.0, card.width() - 56.0, 372.0);
+    let x = panel.x() + 24.0;
+    let w = panel.width() - 48.0;
+    let field = Rect::new(x, panel.y() + 118.0, w, 40.0);
+    let method = Rect::new(x, panel.y() + 196.0, 300.0, 38.0);
+    let ack = Rect::new(x, panel.y() + 246.0, w, 38.0);
+    let confirm = Rect::new(
+        panel.right() - 24.0 - 190.0,
+        panel.bottom() - 58.0,
+        190.0,
+        40.0,
+    );
+    let cancel = Rect::new(x, panel.bottom() - 58.0, 120.0, 40.0);
+    (panel, field, method, ack, confirm, cancel)
+}
+
+fn draw_verify_ceremony(app: &App, text: &Text, p: &mut Painter, card: Rect) {
+    let Some(ceremony) = &app.key_manager.verify else {
+        return;
+    };
+    let t = &app.theme;
+    let (panel, field, method, ack, confirm, cancel) = verify_rects(card);
+    p.shadow(
+        panel,
+        14.0,
+        Point::new(0.0, 8.0),
+        22.0,
+        Color::BLACK.with_alpha(110),
+    );
+    p.rounded_rect(panel, 14.0, t.dialog_surface());
+    p.border(panel, 14.0, 1.6, BRAND);
+    let x = panel.x() + 24.0;
+    text.draw_bold(
+        p,
+        &text.fit(
+            &format!("Verify fingerprint - {}", ceremony.user_id),
+            16.0,
+            panel.width() - 48.0,
+        ),
+        x,
+        panel.y() + 34.0,
+        16.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        "Compare against the fingerprint from the out-of-band source (in person, a call,",
+        x,
+        panel.y() + 58.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        "their official site). Type or paste that fingerprint; a key ID is not enough.",
+        x,
+        panel.y() + 76.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw_bold(
+        p,
+        &format!(
+            "This key: {}",
+            fingerprint_chunks(&ceremony.fingerprint).join(" ")
+        ),
+        x,
+        panel.y() + 102.0,
+        13.5,
+        t.text,
+    );
+    p.rounded_rect(field, 9.0, t.dialog_card());
+    p.border(field, 9.0, 1.6, BRAND);
+    let shown = if ceremony.typed.is_empty() {
+        "Fingerprint you checked out of band".to_string()
+    } else {
+        ceremony.typed.clone()
+    };
+    text.draw(
+        p,
+        &text.fit(&shown, 13.0, field.width() - 24.0),
+        field.x() + 12.0,
+        field.center().y + 4.5,
+        13.0,
+        if ceremony.typed.is_empty() {
+            t.text_muted
+        } else {
+            t.text
+        },
+    );
+    // Chunk-by-chunk comparison: matched groups in brand,
+    // divergent groups in danger, untyped groups muted.
+    let chunks = fingerprint_chunks(&ceremony.fingerprint);
+    let states = ceremony.chunk_states();
+    let mut cx = x;
+    for (chunk, state) in chunks.iter().zip(states.iter()) {
+        let color = match state {
+            Some(true) => BRAND,
+            Some(false) => t.danger,
+            None => t.text_muted,
+        };
+        text.draw_bold(p, chunk, cx, panel.y() + 182.0, 13.5, color);
+        cx += 52.0;
+    }
+    text.draw(
+        p,
+        &text.fit(&ceremony.guidance(), 12.0, panel.width() - 48.0 - 316.0),
+        method.x() + 316.0,
+        method.center().y + 4.0,
+        12.0,
+        t.text_muted,
+    );
+    button(
+        text,
+        p,
+        method,
+        &format!("Checked: {}", ceremony.method.label()),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    p.rounded_rect(ack, 9.0, t.dialog_card());
+    p.border(
+        ack,
+        9.0,
+        if ceremony.acknowledged { 1.6 } else { 1.0 },
+        if ceremony.acknowledged {
+            BRAND
+        } else {
+            t.border
+        },
+    );
+    // Checkbox: square + tick, drawn vector.
+    let box_rect = Rect::new(ack.x() + 12.0, ack.center().y - 9.0, 18.0, 18.0);
+    p.border(
+        box_rect,
+        4.0,
+        1.6,
+        if ceremony.acknowledged {
+            BRAND
+        } else {
+            t.border
+        },
+    );
+    if ceremony.acknowledged {
+        p.line(
+            Point::new(box_rect.x() + 3.0, box_rect.center().y),
+            Point::new(box_rect.x() + 7.0, box_rect.bottom() - 4.0),
+            2.2,
+            BRAND,
+        );
+        p.line(
+            Point::new(box_rect.x() + 7.0, box_rect.bottom() - 4.0),
+            Point::new(box_rect.right() - 3.0, box_rect.y() + 4.0),
+            2.2,
+            BRAND,
+        );
+    }
+    text.draw(
+        p,
+        "I compared this fingerprint through the channel above, not from this key itself.",
+        ack.x() + 42.0,
+        ack.center().y + 4.5,
+        12.5,
+        t.text,
+    );
+    button(
+        text,
+        p,
+        cancel,
+        "Cancel",
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        confirm,
+        "Verify this key",
+        suite::Btn::Accent,
+        app.hover,
+        app.theme.kind,
+    );
+}
+
+// ---------- Scheduling replies dialog (Leap-18) ----------
+
+fn handoff_card(w: f32, h: f32) -> Rect {
+    let cw = 860.0f32.min(w - 48.0);
+    let ch = 660.0f32.min(h - 48.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+/// (visible row rects, buttons: Queue, Dismiss, Refresh,
+/// Close). Four rows per page, window follows selection.
+fn handoff_rects(card: Rect, visible_rows: usize) -> (Vec<Rect>, [Rect; 4]) {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    let rows = (0..visible_rows.min(4))
+        .map(|i| Rect::new(x, card.y() + 92.0 + i as f32 * 58.0, w, 50.0))
+        .collect();
+    let bw = (w - 3.0 * 10.0) / 4.0;
+    let buttons = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0)
+    });
+    (rows, buttons)
+}
+
+fn handoff_window(app: &App) -> (usize, usize) {
+    let total = app.handoff_entries.len();
+    let start = (app.handoff_selected / 4) * 4;
+    (start, (start + 4).min(total))
+}
+
+fn draw_handoff_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = handoff_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    crab_mark(p, card.x() + 36.0, card.y() + 36.0, 11.0);
+    text.draw_bold(
+        p,
+        "Scheduling replies",
+        card.x() + 58.0,
+        card.y() + 42.0,
+        18.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            "Calendar hands invitations and RSVP replies to Mail here. Review each one; queueing is not sending.",
+            12.5,
+            card.width() - 56.0,
+        ),
+        card.x() + 28.0,
+        card.y() + 70.0,
+        12.5,
+        t.text_muted,
+    );
+    let (queueable, blocked, queued) = handoff_counts(&app.handoff_entries);
+    text.draw_right(
+        p,
+        &format!("{queueable} ready, {blocked} blocked, {queued} queued"),
+        card.right() - 28.0,
+        card.y() + 42.0,
+        12.5,
+        t.text_muted,
+    );
+    let (start, end) = handoff_window(app);
+    let (row_rects, buttons) = handoff_rects(card, end - start);
+    if app.handoff_entries.is_empty() {
+        text.draw(
+            p,
+            "No scheduling replies are waiting.",
+            card.x() + 28.0,
+            card.y() + 128.0,
+            13.5,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            "Calendar writes one when an imported invitation owes a reply, or when you invite attendees from an event.",
+            card.x() + 28.0,
+            card.y() + 154.0,
+            13.5,
+            t.text_muted,
+        );
+    }
+    for (offset, rect) in row_rects.iter().enumerate() {
+        let i = start + offset;
+        let entry = &app.handoff_entries[i];
+        let selected = i == app.handoff_selected;
+        p.rounded_rect(
+            *rect,
+            10.0,
+            if selected { t.control } else { t.dialog_card() },
+        );
+        p.border(
+            *rect,
+            10.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { BRAND } else { t.border },
+        );
+        text.draw_bold(
+            p,
+            &text.fit(&entry.summary(), 13.5, rect.width() - 180.0),
+            rect.x() + 16.0,
+            rect.y() + 21.0,
+            13.5,
+            t.text,
+        );
+        let state = if entry.already_queued {
+            "already queued"
+        } else if entry.queueable() {
+            if app.handoff_armed.as_deref() == Some(entry.file_name.as_str()) {
+                "reviewed - confirm"
+            } else {
+                "ready to review"
+            }
+        } else {
+            "blocked"
+        };
+        text.draw_right(
+            p,
+            state,
+            rect.right() - 16.0,
+            rect.y() + 21.0,
+            12.5,
+            if entry.queueable() {
+                BRAND
+            } else {
+                t.text_muted
+            },
+        );
+        text.draw(
+            p,
+            &text.fit(&entry.file_name, 12.0, rect.width() - 32.0),
+            rect.x() + 16.0,
+            rect.y() + 40.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+    // Review panel for the selected entry.
+    let panel_y = card.y() + 92.0 + 4.0 * 58.0 + 22.0;
+    if let Some(entry) = app.handoff_entries.get(app.handoff_selected) {
+        text.draw_bold(p, "Review", card.x() + 28.0, panel_y + 14.0, 13.5, t.text);
+        let mut ly = panel_y + 38.0;
+        for line in entry.review_lines() {
+            for wrapped in text.wrap(&line, 12.5, card.width() - 56.0).iter().take(2) {
+                text.draw(p, wrapped, card.x() + 28.0, ly, 12.5, t.text_muted);
+                ly += 19.0;
+            }
+        }
+    }
+    if !app.handoff_notice.is_empty() {
+        for (i, line) in text
+            .wrap(&app.handoff_notice, 12.5, card.width() - 56.0)
+            .iter()
+            .take(3)
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                card.x() + 28.0,
+                card.bottom() - 158.0 + i as f32 * 17.0,
+                12.5,
+                t.text,
+            );
+        }
+    }
+    let armed = app
+        .handoff_entries
+        .get(app.handoff_selected)
+        .map(|e| app.handoff_armed.as_deref() == Some(e.file_name.as_str()))
+        .unwrap_or(false);
+    let labels = [
+        if armed {
+            "Confirm queue"
+        } else {
+            "Queue reply"
+        },
+        "Dismiss",
+        "Refresh",
+        "Close",
+    ];
+    for (i, (rect, label)) in buttons.iter().zip(labels).enumerate() {
+        button(
+            text,
+            p,
+            *rect,
+            label,
+            if i == 0 {
+                suite::Btn::Accent
+            } else if i == 1 {
+                suite::Btn::Danger
             } else {
                 suite::Btn::Normal
             },
@@ -6264,9 +6944,87 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         return hits;
     }
+    if app.handoff_open {
+        let card = handoff_card(w, h);
+        let (start, end) = handoff_window(app);
+        let (row_rects, buttons) = handoff_rects(card, end - start);
+        for (offset, r) in row_rects.iter().enumerate() {
+            let i = start + offset;
+            hits.push_semantic(
+                *r,
+                format!("handoff-row-{i}"),
+                HitMeta::button(app.handoff_entries[i].summary())
+                    .role(Role::ListItem)
+                    .selected(i == app.handoff_selected)
+                    .group("scheduling replies"),
+            );
+        }
+        for (i, label) in [
+            "Queue scheduling reply",
+            "Dismiss scheduling reply",
+            "Refresh scheduling replies",
+            "Close scheduling replies",
+        ]
+        .iter()
+        .enumerate()
+        {
+            btn(
+                &mut hits,
+                buttons[i],
+                format!("handoff-btn-{i}"),
+                label.to_string(),
+            );
+        }
+        return hits;
+    }
     if app.keys_open {
         let card = keys_card(w, h);
-        let rows = key_rows(&app.keyring, now_unix().max(0) as u32);
+        if app.key_manager.verify.is_some() {
+            let (_panel, field, method, ack, confirm, cancel) = verify_rects(card);
+            btn(
+                &mut hits,
+                field,
+                "verify-field".into(),
+                "Fingerprint checked out of band".into(),
+            );
+            btn(
+                &mut hits,
+                method,
+                "verify-method".into(),
+                "How the fingerprint was checked".into(),
+            );
+            hits.push_semantic(
+                ack,
+                "verify-ack",
+                HitMeta::button("I compared this fingerprint out of band")
+                    .role(Role::CheckBox)
+                    .checked(
+                        app.key_manager
+                            .verify
+                            .as_ref()
+                            .map(|c| c.acknowledged)
+                            .unwrap_or(false),
+                    ),
+            );
+            btn(
+                &mut hits,
+                confirm,
+                "verify-confirm".into(),
+                "Verify this key".into(),
+            );
+            btn(
+                &mut hits,
+                cancel,
+                "verify-cancel".into(),
+                "Cancel verification".into(),
+            );
+            return hits;
+        }
+        let rows = key_rows_with_trust(
+            &app.keyring,
+            now_unix().max(0) as u32,
+            &app.key_manager.trust_records,
+        );
         let (start, end) = app.key_manager.pager.range(rows.len());
         let (row_rects, buttons, secondary) = keys_rects(card, end - start);
         for (offset, r) in row_rects.iter().enumerate() {
@@ -6578,6 +7336,12 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         "keys".into(),
         "OpenPGP keys".into(),
     );
+    btn(
+        &mut hits,
+        handoff_btn_rect(app, &l),
+        "handoff".into(),
+        "Scheduling replies".into(),
+    );
     if let Some(card) = rules_card_rect(app, &l) {
         for (i, rule) in app.store.rules.iter().enumerate() {
             let row = Rect::new(
@@ -6804,9 +7568,72 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
 
+    if app.handoff_open {
+        let card = handoff_card(w, h);
+        let (start, end) = handoff_window(app);
+        let (row_rects, buttons) = handoff_rects(card, end - start);
+        for (offset, r) in row_rects.iter().enumerate() {
+            if r.contains(pt) {
+                app.handoff_selected = start + offset;
+                app.handoff_armed = None;
+                return;
+            }
+        }
+        for (i, r) in buttons.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 => app.handoff_queue_action(),
+                    1 => app.handoff_dismiss_action(),
+                    2 => {
+                        app.refresh_handoffs();
+                        app.handoff_armed = None;
+                        let (queueable, blocked, queued) = handoff_counts(&app.handoff_entries);
+                        app.handoff_notice = format!(
+                            "Refreshed: {queueable} ready, {blocked} blocked, {queued} already queued."
+                        );
+                        app.status = app.handoff_notice.clone();
+                    }
+                    _ => app.handoff_open = false,
+                }
+                return;
+            }
+        }
+        if !card.contains(pt) {
+            app.handoff_open = false;
+        }
+        return;
+    }
     if app.keys_open {
         let card = keys_card(w, h);
-        let rows = key_rows(&app.keyring, now_unix().max(0) as u32);
+        if app.key_manager.verify.is_some() {
+            let (panel, _field, method, ack, confirm, cancel) = verify_rects(card);
+            if method.contains(pt) {
+                if let Some(ceremony) = &mut app.key_manager.verify {
+                    ceremony.cycle_method();
+                }
+            } else if ack.contains(pt) {
+                if let Some(ceremony) = &mut app.key_manager.verify {
+                    ceremony.toggle_acknowledged();
+                }
+            } else if confirm.contains(pt) {
+                if app
+                    .key_manager
+                    .confirm_verify(&mut app.keyring, now_unix().max(0) as u32)
+                {
+                    app.save_keyring_notice();
+                }
+                app.status = app.key_manager.notice.clone();
+            } else if cancel.contains(pt) || !panel.contains(pt) {
+                app.key_manager.cancel_verify();
+                app.status = app.key_manager.notice.clone();
+            }
+            return;
+        }
+        let rows = key_rows_with_trust(
+            &app.keyring,
+            now_unix().max(0) as u32,
+            &app.key_manager.trust_records,
+        );
         let (start, end) = app.key_manager.pager.range(rows.len());
         let (row_rects, buttons, secondary) = keys_rects(card, end - start);
         for (offset, r) in row_rects.iter().enumerate() {
@@ -6919,7 +7746,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                     }
                     _ => {
                         app.key_manager.form.close();
-                        app.itip_armed = None;
+                        app.handoff_armed = None;
                         app.keys_open = false;
                     }
                 }
@@ -6928,7 +7755,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         if !card.contains(pt) {
             app.key_manager.form.close();
-            app.itip_armed = None;
+            app.handoff_armed = None;
             app.keys_open = false;
         }
         return;
@@ -7099,13 +7926,26 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 &app.autocrypt_peers,
                 now_unix().max(0) as u32,
             );
+            // Leap-18: name unverified recipient keys at
+            // toggle time, not after queueing.
+            let warnings = recipient_trust_warnings(
+                &app.keyring,
+                &recipients,
+                &app.key_manager.trust_records,
+                now_unix().max(0) as u32,
+            );
             if let Some(state) = &mut app.compose {
                 state.pgp_encrypt = !state.pgp_encrypt;
                 state.note = if state.pgp_encrypt {
-                    format!(
+                    let mut note = format!(
                         "OpenPGP encryption on ({}): every recipient needs a key; attachments ride inside the PGP/MIME envelope.",
                         recommendation.label()
-                    )
+                    );
+                    if !warnings.is_empty() {
+                        note.push(' ');
+                        note.push_str(&warnings.join(" "));
+                    }
+                    note
                 } else {
                     "OpenPGP encryption off.".into()
                 };
@@ -7183,6 +8023,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if keys_btn_rect(app, &l).contains(pt) {
         app.keys_open = true;
         app.key_manager.confirm_remove = false;
+        app.key_manager.trust_records.prune_to_keyring(&app.keyring);
+        return;
+    }
+    if handoff_btn_rect(app, &l).contains(pt) {
+        app.open_handoff_dialog();
         return;
     }
     if let Some(card) = rules_card_rect(app, &l) {
@@ -7304,7 +8149,11 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+    if app.keys_open && app.key_manager.verify.is_some() {
+        if let Some(ceremony) = &mut app.key_manager.verify {
+            ceremony.push_text(s);
+        }
+    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
         app.key_manager.form.push_text(s);
     } else if app.smart_open && app.import_focused {
         app.import_path
@@ -7360,7 +8209,11 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+    if app.keys_open && app.key_manager.verify.is_some() {
+        if let Some(ceremony) = &mut app.key_manager.verify {
+            ceremony.backspace();
+        }
+    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
         app.key_manager.form.backspace();
     } else if app.smart_open && app.import_focused {
         app.import_path.pop();
@@ -7639,6 +8492,22 @@ fn main() {
                     via_gossip: false,
                 });
             }
+            // One peer already verified with provenance, so
+            // the badge + detail line render in screenshots.
+            if let Ok(peer) = generate_key("Aisha Rahman", "aisha@example.com", now, 0) {
+                let _ = app.keyring.import(export_public_key(&peer).as_bytes());
+                let fpr = peer.fingerprint_hex();
+                if let Some(key) = app.keyring.by_fingerprint_mut(&fpr) {
+                    key.trust = KeyTrust::Verified;
+                }
+                app.key_manager.trust_records.upsert(TrustRecord {
+                    fingerprint: fpr,
+                    verified_unix: now_unix(),
+                    method: VerificationMethod::VideoCall,
+                    user_id: "Aisha Rahman <aisha@example.com>".into(),
+                    emails: vec!["aisha@example.com".into()],
+                });
+            }
             for (name, email) in [
                 ("Jonas Weber", "jonas@example.com"),
                 ("Priya Nair", "priya@example.com"),
@@ -7662,13 +8531,85 @@ fn main() {
                     .key_manager
                     .form
                     .open(KeyFormMode::Lookup, Some("maya@example.com")),
+                Ok("verify") => {
+                    // Ceremony on the unverified peer, exact
+                    // grouped fingerprint typed + acknowledged
+                    // (render-only; nothing is persisted).
+                    let rows = key_rows(&app.keyring, now);
+                    if let Some(i) = rows
+                        .iter()
+                        .position(|r| r.emails.iter().any(|e| e == "maya@example.com"))
+                    {
+                        app.key_manager.select(i, rows.len());
+                        let _ = app
+                            .key_manager
+                            .apply(KeyAction::Verify, &mut app.keyring, now);
+                        if let Some(ceremony) = &mut app.key_manager.verify {
+                            ceremony.push_text(&rows[i].fingerprint_grouped);
+                            ceremony.method = VerificationMethod::VoiceCall;
+                            ceremony.acknowledged = true;
+                        }
+                    }
+                }
                 _ => {}
             }
             app.keys_open = true;
             app.key_manager.notice =
-                "Demo keyring: own key plus unverified peer keys, mutual preference on (screenshot demo)."
+                "Demo keyring: own key, one verified peer, unverified peers, mutual preference on (screenshot demo)."
                     .into();
             app.status = "OpenPGP key management (screenshot demo, demo keys).".into();
+        }
+        if args.view == ViewChoice::Handoff {
+            // Render-only pending handoffs (one RSVP reply,
+            // one invitation, one blocked), seeded in memory
+            // through the real scan/classify path. Nothing
+            // is read from disk, queued, or contacted.
+            let demo_req = |method: &str, uid: &str, to: &str, subject: &str| {
+                let ics = format!(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:{method}\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{subject}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                );
+                ItipQueueRequest {
+                    state: ItipQueueState::Blocked,
+                    method: method.into(),
+                    uid: uid.into(),
+                    to: to.into(),
+                    subject: subject.into(),
+                    imip_content_type:
+                        "multipart/alternative; boundary=\"crabby-imip-demo\"".into(),
+                    imip_body: format!(
+                        "--crabby-imip-demo\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nScheduling message.\r\n--crabby-imip-demo\r\nContent-Type: text/calendar; method={method}; charset=utf-8\r\n\r\n{ics}--crabby-imip-demo--\r\n"
+                    ),
+                    ics,
+                    gate: "Ready for review in Crabby Mail but NOT queued or sent.".into(),
+                }
+            };
+            let files = vec![
+                (
+                    "a-itip-reply.handoff".into(),
+                    serialize_itip_handoff(&demo_req(
+                        "REPLY",
+                        "design-review-42",
+                        "organizer@example.com",
+                        "Re: Design review",
+                    )),
+                ),
+                (
+                    "b-itip-invite.handoff".into(),
+                    serialize_itip_handoff(&demo_req(
+                        "REQUEST",
+                        "planning-7",
+                        "sam@example.com",
+                        "Invitation: Planning session",
+                    )),
+                ),
+                ("c-itip-broken.handoff".into(), "not a handoff".into()),
+            ];
+            app.handoff_entries = scan_handoff_inbox(files, &app.from_address().email, &[]);
+            app.handoff_open = true;
+            app.handoff_notice =
+                "Demo scheduling replies from Calendar - review, then queue. Nothing is sent until the SMTP server accepts it (screenshot demo)."
+                    .into();
+            app.status = "Scheduling replies (screenshot demo, demo handoffs).".into();
         }
         if args.view == ViewChoice::Compose {
             let mut draft = ComposeDraft::new("demo-compose", &app.account_id, now_unix());
@@ -7696,6 +8637,23 @@ fn main() {
         app.status = note;
     }
     app.refresh_session();
+    app.refresh_handoffs();
+    {
+        let (queueable, blocked, _) = handoff_counts(&app.handoff_entries);
+        if queueable + blocked > 0 && app.status.is_empty() {
+            app.status = format!(
+                "{} scheduling repl{} from Calendar waiting in Scheduling replies - review before queueing; nothing was sent.",
+                queueable + blocked,
+                if queueable + blocked == 1 { "y" } else { "ies" }
+            );
+        }
+    }
+    if args.view == ViewChoice::Keys {
+        app.keys_open = true;
+    }
+    if args.view == ViewChoice::Handoff {
+        app.open_handoff_dialog();
+    }
     if args.view == ViewChoice::Compose {
         app.new_mail();
     }
@@ -7784,10 +8742,15 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+                    if app.handoff_open {
+                        app.handoff_open = false;
+                    } else if app.keys_open && app.key_manager.verify.is_some() {
+                        app.key_manager.cancel_verify();
+                        app.status = app.key_manager.notice.clone();
+                    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
                         app.key_manager.form.close();
                     } else if app.keys_open {
-                        app.itip_armed = None;
+                        app.handoff_armed = None;
                         app.keys_open = false;
                     } else if app.accounts_open {
                         app.accounts_open = false;
@@ -7825,7 +8788,17 @@ fn main() {
                     }
                 }
                 Key::Enter => {
-                    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+                    if app.handoff_open {
+                        app.handoff_queue_action();
+                    } else if app.keys_open && app.key_manager.verify.is_some() {
+                        if app
+                            .key_manager
+                            .confirm_verify(&mut app.keyring, now_unix().max(0) as u32)
+                        {
+                            app.save_keyring_notice();
+                        }
+                        app.status = app.key_manager.notice.clone();
+                    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
                         app.keys_form_action();
                     } else if app.smart_open && app.import_focused {
                         app.import_from_path();
@@ -7849,6 +8822,16 @@ fn main() {
                             state.field = (state.field + 1) % 6;
                         }
                     }
+                }
+                Key::Down if app.handoff_open => {
+                    if app.handoff_selected + 1 < app.handoff_entries.len() {
+                        app.handoff_selected += 1;
+                        app.handoff_armed = None;
+                    }
+                }
+                Key::Up if app.handoff_open => {
+                    app.handoff_selected = app.handoff_selected.saturating_sub(1);
+                    app.handoff_armed = None;
                 }
                 Key::Down if app.keys_open => {
                     let n = app.keyring.keys.len();

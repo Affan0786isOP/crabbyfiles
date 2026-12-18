@@ -48,6 +48,10 @@
 //!   extract, plus magic-based dispatch across ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR
 //!   with `*_with_password` variants for encrypted entries/headers
 //! - [`zipcrypto`]: ZipCrypto + WinZip AES ZIP entry decryption (no writer)
+//! - [`path_input`]: address-bar path resolution (`~`, env vars,
+//!   `file://`, quotes, relative/UNC/drive forms, validation
+//!   issues, breadcrumbs, Tab completion + cycle, existence probe
+//!   with near-miss suggestions, frecency address history)
 //! - [`password_prompt`]: masked one-shot password prompt state machine
 //!   (scrubbed, never retained) shared by Explorer and the Archive app
 //! - [`tar`]: TAR (ustar/pax/GNU, sparse) read/write + gzip
@@ -136,6 +140,7 @@ pub mod opqueue;
 pub mod ops;
 pub mod organize_plan;
 pub mod password_prompt;
+pub mod path_input;
 pub mod permissions;
 pub mod preview;
 pub mod properties;
@@ -454,4 +459,14 @@ pub use links::{
     ScanOptions, ShortcutFile, ShortcutFormat, TargetStyle, DEFAULT_SCAN_MAX_DEPTH,
     DEFAULT_SCAN_MAX_ENTRIES, MAX_BATCH_LINKS, MAX_LINK_CHAIN, MAX_LISTED_PROBLEM_LINKS,
     MAX_REPAIR_CANDIDATES, MAX_SHORTCUT_BYTES, MAX_SHORTCUT_FIELD_CHARS,
+};
+
+pub use path_input::{
+    complete_from_names, complete_path_input, format_resolved_path, levenshtein_capped,
+    natural_cmp, probe_resolved, resolve_path_input, AddressHistory, Breadcrumb,
+    CompletionCandidate, CompletionCycle, CompletionOptions, CompletionResult, ExistingProbe,
+    HistoryEntry, InputKind, PathFlavor, PathInputError, PathIssue, PathIssueKind,
+    ResolveOptions, ResolvedPath, RootKind, TargetKind, UnknownEnvPolicy,
+    DEFAULT_HISTORY_CAP, DEFAULT_MAX_COMPLETIONS, MAX_COMPONENT_CHARS, MAX_PATH_INPUT_CHARS,
+    MAX_SUGGESTIONS, WINDOWS_MAX_PATH_CHARS,
 };

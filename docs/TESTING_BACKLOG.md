@@ -1560,6 +1560,18 @@ app, the testing still owed before the app can be called done.
       min(idle deadline, family cadence, caller cap).
       crabby-shell 892 lib + 16 bin offline (14 new,
       fake executor); model/seam evidence only
+- [x] Complete-OS applet consumers round 7 (2026-12-18,
+      glint): `session_services_loop` runner — bounded
+      sysfs Mains/online AC probe (fail-safe AC),
+      activity seam-file mtime probe (metadata only),
+      civil date/hour from epoch + fixed tz offset
+      (leap/negative tested), wake-capped loop with
+      max-ticks and dry-run executor, `crabby-shell
+      session-services` CLI (strict rc2 args,
+      --once/--max-ticks/--dry-run/--family-child).
+      crabby-shell 925 lib + 18 bin offline (14 new loop
+      tests); fixture/seam evidence only, CLI smoke
+      --once --dry-run in isolated env
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
@@ -1567,8 +1579,9 @@ app, the testing still owed before the app can be called done.
       `family_decision_now` (usage accounting landed round 3,
       `family_usage`), shell file views consuming
       `explorer_view_defaults`, session loop driving
-      `session_services` with real
-      blank/lock/suspend on a live session, family session
+      `session_services` with real input-device activity
+      and blank/lock/suspend on a live session (runner +
+      CLI landed round 7, activity is seam-file only), family session
       watcher observing a real login, policy audit written
       by the real agent facade,
       per-module rendered proof that backend state shows

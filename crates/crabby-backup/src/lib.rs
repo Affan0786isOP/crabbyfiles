@@ -229,9 +229,15 @@ pub use daemon::{
 };
 pub mod integrity;
 pub mod lock;
+pub mod orchestration;
 pub use lock::{
     execute_lock_break, plan_lock_break, JobLock, LockBreakEntry, LockBreakPlan, LockOwner,
     JOB_LOCK_NAME, LEGACY_DAEMON_LOCK_NAME,
+};
+pub use orchestration::{
+    plan_orchestration, simulate_outcomes, DeferredJob, FailurePolicy, JobNode, OrchestrationPlan,
+    OrchestrationPolicy, OutcomeSimulation, PlannedJob, SimulatedOutcome, Wave, MAX_AGING_BONUS,
+    MAX_ORCHESTRATION_EDGES, MAX_ORCHESTRATION_JOBS,
 };
 pub mod planning;
 pub mod retention;
@@ -254,11 +260,12 @@ pub use service::{
     TimeZone,
 };
 pub use shared_store::{
-    execute_shared_store_migration, inventory_from_manifests, plan_shared_store,
-    plan_shared_store_for_jobs, shared_store_for_job_dir, shared_store_marker, JobChunkInventory,
-    JobSharing, SharedStoreJobReport, SharedStoreMarker, SharedStoreMigrationReport,
-    SharedStorePlan, SharedStorePolicy, SharedStoreStep, SharedStoreVerdict, MAX_SHARED_CHUNK_REFS,
-    MAX_SHARED_JOBS, MAX_SHARED_LISTED, SHARED_STORE_MARKER,
+    execute_shared_store_gc, execute_shared_store_migration, inventory_from_manifests,
+    plan_shared_store, plan_shared_store_for_jobs, plan_shared_store_gc, shared_store_for_job_dir,
+    shared_store_marker, JobChunkInventory, JobSharing, SharedGcPlan, SharedGcReport,
+    SharedStoreJobReport, SharedStoreMarker, SharedStoreMigrationReport, SharedStorePlan,
+    SharedStorePolicy, SharedStoreStep, SharedStoreVerdict, MAX_SHARED_CHUNK_REFS, MAX_SHARED_JOBS,
+    MAX_SHARED_LISTED, SHARED_STORE_MARKER,
 };
 pub use timeline::{
     ChainHealth, Churn, ChurnEntry, ChurnKind, DeletedFile, FileVersion, QuotaForecast,
@@ -5517,6 +5524,14 @@ pub struct Args {
     pub shared_store_execute: Option<String>,
     pub shared_jobs: Vec<String>,
     pub shared_retire: bool,
+    /// `--shared-gc-plan <shared-dir> --shared-job <id>...`:
+    /// plan shared-store chunk GC against the union of every
+    /// marker-named job's references (Leap-21); writes nothing.
+    pub shared_gc_plan: Option<String>,
+    /// `--shared-gc-execute <shared-dir>:<fingerprint>`:
+    /// execute exactly the reviewed GC plan under every
+    /// job's lock.
+    pub shared_gc_execute: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5822,7 +5837,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     BackupError::Invalid("--daemon-stop-file needs a path".into())
                 })?);
             }
-            "--shared-store-plan" | "--shared-store-execute" | "--shared-job" => {
+            "--shared-store-plan"
+            | "--shared-store-execute"
+            | "--shared-job"
+            | "--shared-gc-plan"
+            | "--shared-gc-execute" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -5830,6 +5849,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 match flag.as_str() {
                     "--shared-store-plan" => a.shared_store_plan = Some(v),
                     "--shared-store-execute" => a.shared_store_execute = Some(v),
+                    "--shared-gc-plan" => a.shared_gc_plan = Some(v),
+                    "--shared-gc-execute" => a.shared_gc_execute = Some(v),
                     _ => a.shared_jobs.push(v),
                 }
             }
@@ -5966,18 +5987,32 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if let Some(zone) = &a.tz {
         crate::service::TimeZone::parse(zone)?;
     }
-    if a.shared_store_plan.is_some() && a.shared_store_execute.is_some() {
-        return invalid("--shared-store-plan and --shared-store-execute cannot be combined");
+    let shared_cmds = [
+        a.shared_store_plan.is_some(),
+        a.shared_store_execute.is_some(),
+        a.shared_gc_plan.is_some(),
+        a.shared_gc_execute.is_some(),
+    ]
+    .iter()
+    .filter(|x| **x)
+    .count();
+    if shared_cmds > 1 {
+        return invalid("shared-store plan/execute and shared-gc plan/execute cannot be combined");
     }
     if (a.shared_store_plan.is_some() || a.shared_store_execute.is_some())
         && a.shared_jobs.len() < 2
     {
         return invalid("shared store needs at least two --shared-job <id> flags");
     }
-    if a.shared_store_plan.is_none() && a.shared_store_execute.is_none() {
+    if (a.shared_gc_plan.is_some() || a.shared_gc_execute.is_some()) && a.shared_jobs.is_empty() {
+        return invalid(
+            "shared-store GC needs at least one --shared-job <id> flag (every marker-named job)",
+        );
+    }
+    if shared_cmds == 0 {
         if !a.shared_jobs.is_empty() || a.shared_retire {
             return invalid(
-                "--shared-job/--shared-retire need --shared-store-plan or --shared-store-execute",
+                "--shared-job/--shared-retire need a shared-store or shared-gc command",
             );
         }
     }
@@ -6114,6 +6149,19 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    copies last, per job, only after its
                    snapshots verify healthy against the shared
                    store; without it copies are kept
+  --shared-gc-plan <shared-dir> --shared-job <id>...
+                   Plan shared-store chunk GC against the union
+                   of every marker-named job's references:
+                   unreferenced/missing/corrupt chunks and the
+                   confirmation fingerprint. Writes nothing;
+                   omitting a marker-named job refuses
+  --shared-gc-execute <shared-dir>:<fingerprint>
+                   --shared-job <id>...
+                   Execute exactly the reviewed GC plan under
+                   every job's lock (re-planned; a changed
+                   inventory refuses). Only union-unreferenced
+                   chunks are deleted; unknown entries and
+                   referenced/corrupt chunks are kept
   --repair-plan <job-id>:<snapshot-id>
                    Print the snapshot repair plan: files repairable
                    from hash-verified sibling donors, unrecoverable

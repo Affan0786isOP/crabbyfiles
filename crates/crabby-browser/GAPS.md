@@ -6,8 +6,22 @@ what is real today; this file is the owed list.
 ## Engine / JS limits
 - Own HTML/CSS engine slice, not the full web platform:
   complex sites will not render like Chrome/Firefox. No
-  transforms; flex/grid, `@media`/`@supports`/`@layer`/
-  `@container` are subsets/approximations (see README).
+  transforms on main yet; flex/grid, `@media`/`@supports`/
+  `@layer`/`@container` are subsets/approximations (see
+  README).
+- CSS transitions/animations core landed (Leap-20,
+  `src/css_anim.rs`): timing functions (cubic-bezier solver,
+  steps jump terms), `@keyframes` collected by the stylesheet
+  parser, `animation`/`transition` shorthand + longhands in
+  computed style, sampling (phases, fill, direction,
+  fractional/infinite iterations, per-keyframe timing,
+  number/length/angle/color interpolation, discrete
+  fallback) and a transition runtime with spec reversing.
+  Still owed: the paint-loop clock that drives sampled
+  values into layout/paint per frame, so pages do not
+  visibly animate yet; no `animationstart`/`transitionend`
+  events or Web Animations API; `@keyframes` inside
+  conditional group rules collected unconditionally.
 - JavaScript is a subset interpreter (classes/modules/regex/
   async slices); many web apps will not run, heavy JS sites
   may render partially. Not Chrome/Firefox parity, and not

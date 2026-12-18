@@ -382,6 +382,10 @@ sizing -- shrink-to-fit is estimated); floats/positioning are subsets
 (floats as block-container children, sticky without a scroll
 offset, fixed boxes scroll with the document, percentage
 relative top/bottom against container width, no transforms;
+CSS `animation`/`transition` specs and `@keyframes` parse
+into computed style with a tested sampler core
+(`src/css_anim.rs`), but no paint-loop clock drives them
+yet, so pages do not visibly animate;
 dynamic pseudo-classes like `:hover` never match a static
 render; `::before`/`::after` generate string/`attr()` content
 in block and inline flow, counters/`url()` content is not

@@ -1023,6 +1023,46 @@ pub fn plan_optional(
     plan
 }
 
+/// The offered catalog a signature-verified manifest
+/// describes: version, size, whether the offered build
+/// itself is revoked by a signed `revoked:` line, and
+/// signed conflicts. This is the only honest source for
+/// [`plan_optional`]'s `offered` argument; hand-building it
+/// risks forgetting the revocation flag.
+pub fn offered_from_manifest(manifest: &Manifest) -> Vec<OfferedApp> {
+    manifest
+        .entries
+        .iter()
+        .map(|entry| OfferedApp {
+            app_id: entry.app_id.clone(),
+            version: entry.version.clone(),
+            size_bytes: entry.size_bytes,
+            revoked: entry.offered_revoked(),
+            conflicts_with: entry.conflicts_with.clone(),
+        })
+        .collect()
+}
+
+/// Plan requested apps against a signature-verified
+/// manifest in one call: signed ranged relations (plus
+/// Leap-8 `depends:` minimums as required relations, via
+/// [`ranged_relations_from_manifest`]) and the manifest's
+/// own offers, revocations included.
+pub fn plan_from_manifest(
+    requested: &[String],
+    manifest: &Manifest,
+    installed: &[(String, Version)],
+    policy: &OptionalPolicy,
+) -> OptionalPlan {
+    plan_optional(
+        requested,
+        &ranged_relations_from_manifest(manifest),
+        &offered_from_manifest(manifest),
+        installed,
+        policy,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1245,5 +1285,62 @@ mod tests {
             Some(RelationKind::Recommended)
         );
         assert_eq!(RelationKind::from_token("wanted"), None);
+    }
+
+    #[test]
+    fn manifest_adapters_carry_revocation_and_relations() {
+        use crate::{Manifest, ManifestEntry, RevokedVersion};
+        let entry = |app_id: &str, version: &str| ManifestEntry {
+            app_id: app_id.into(),
+            version: v(version),
+            size_bytes: 10,
+            sha256_hex: "0".repeat(64),
+            url: "https://example.invalid/app.zip".into(),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
+        };
+        let mut files = entry("com.example.files", "1.0.0");
+        files.range_relations =
+            vec![
+                SignedRangeRelation::new("com.example.runtime", RelationKind::Required, "^2.0.0")
+                    .unwrap(),
+            ];
+        let mut runtime = entry("com.example.runtime", "2.1.0");
+        runtime.revoked = vec![RevokedVersion {
+            version: v("2.1.0"),
+            reason: "bad build".into(),
+        }];
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-18T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries: vec![files, runtime],
+        };
+        let offered = offered_from_manifest(&manifest);
+        assert_eq!(offered.len(), 2);
+        assert!(!offered[0].revoked);
+        assert!(offered[1].revoked, "signed revocation must ride the offer");
+        // Required relation on a revoked offer blocks the plan
+        // instead of silently including the revoked build.
+        let plan = plan_from_manifest(
+            &["com.example.files".to_string()],
+            &manifest,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(
+            !plan.blockers.is_empty()
+                || plan
+                    .included
+                    .iter()
+                    .all(|a| a.app_id != "com.example.runtime"),
+            "{plan:?}"
+        );
     }
 }

@@ -82,7 +82,19 @@ per-job failure backoff (`daemon-state.txt`, 5m doubling
 to 6h + deterministic jitter, success clears, lock-held
 is not a failure, malformed state fails closed, manual
 runs ignore it), and agent facade `daemon_status`
-(read-only, bounded; bus registration still owed).
+(read-only, bounded; bus registration still owed). Leap-19: multi-job
+orchestration planner (`src/orchestration.rs`, pure):
+dependency DAG waves under parallelism/CPU/IO budgets,
+exclusive groups (same disk/uplink never share a wave),
+priority aging for overdue jobs, byte-budget and
+maintenance-window deferrals with named reasons (dependents
+of deferred/disabled jobs defer transitively), oversized-job
+and cycle blockers, critical path, plan fingerprint for
+confirm-before-run, and failure simulation (skip-dependents
+transitively with root cause, exact rerun set). The daemon
+does not execute waves yet: it still runs due jobs
+sequentially in jobs-file order, and GUI/agent wiring for
+the planner is still owed.
 
 Honest limits / not yet:
 
@@ -129,16 +141,26 @@ Honest limits / not yet:
   bundle export and repair; a malformed marker is refused
   by migration and ignored (loudly missing) elsewhere; a
   job already pointing at a different shared store is
-  refused. Chunk GC refuses on a repointed job (collecting
-  a shared store needs every job's references). Agent
+  refused. Agent
   facade `plan_shared_store` / `execute_shared_store`
   (control + confirmation; retire also needs the prune
-  grant). GUI wiring and bus registration are still owed;
+  grant). Leap-21 shared-store GC
+  (`plan_shared_store_gc` / `execute_shared_store_gc`, CLI
+  `--shared-gc-plan` / `--shared-gc-execute <dir>:<fp>`,
+  agent `plan_shared_gc` / `execute_shared_gc` with prune
+  grant): collects only chunks unreferenced by the union of
+  every marker-named job (omitting one refuses), locks every
+  job, re-plans and refuses a changed fingerprint, reports
+  missing/corrupt referenced chunks without deleting them,
+  and never deletes unrecognized store entries. Per-job GC
+  still refuses on a repointed job. GUI wiring and bus
+  registration are still owed;
   legacy unchunked bytes stay per-snapshot and never count
   toward the saving. Chunk existence is trusted
   by size at ingest; Verify re-hashes every chunk, which is
-  where store bit-rot is caught. GC execute is CLI/GUI only,
-  deliberately not an agent verb.
+  where store bit-rot is caught. Per-job GC execute is
+  CLI/GUI only, deliberately not an agent verb; shared GC
+  execute is CLI + agent (prune grant).
 - **Metadata limits.** Ownership and xattrs are not recorded;
   directory mtimes are not applied on Windows; hard-link
   detection is Unix-only; non-UTF-8 link targets and special

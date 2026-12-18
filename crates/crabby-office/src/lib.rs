@@ -43,6 +43,7 @@ pub mod history;
 pub mod i18n;
 pub mod import;
 pub mod lint;
+pub mod pivot;
 pub mod sheet;
 pub mod slides;
 pub mod ui;
@@ -64,6 +65,10 @@ pub use import::{import_office, import_path, ImportKind, ImportReport, ImportedO
 pub use lint::{
     lint_all, lint_deck, lint_sheets, lint_writer, LintFinding, LintKind, LintPolicy, LintReport,
     LintSeverity, MAX_LINT_BLOCKS, MAX_LINT_CHARS, MAX_LINT_FINDINGS, MAX_LINT_POLICY_TEXT_BYTES,
+};
+pub use pivot::{
+    build_pivot, pivot_from_sheet, PivotAgg, PivotCell, PivotError, PivotRow, PivotSort, PivotSpec,
+    PivotTable, BLANK_LABEL, MAX_PIVOT_COLS, MAX_PIVOT_GROUPS, MAX_PIVOT_ROWS, OTHER_LABEL,
 };
 pub use sheet::{
     unix_to_excel_serial, valid_defined_name, AutoFilter, CellAddr, CellFormat, CellValue, CfKind,

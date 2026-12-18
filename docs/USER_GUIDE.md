@@ -19,6 +19,14 @@ nothing else to install.
   Pictures, Music, Videos, and the system root/drive.
 - **Toolbar** — Back, Forward, Up, Refresh; an editable address bar; and a
   search box that filters the current folder as you type.
+- **Address bar paths** — type or paste a path and press Enter: `~`,
+  environment variables (`%USERPROFILE%`, `$HOME`), `file://` URLs,
+  quoted paths, and paths relative to the current folder all resolve.
+  A file path opens its folder with the file selected; a mistyped
+  path suggests the nearest matching folder. Press Tab to complete
+  the path (repeated Tab cycles through candidates and back to what
+  you typed, Shift+Tab cycles in reverse); with no matching entry,
+  Tab cycles folders from your address history instead.
 - **Breadcrumbs** — click any segment of the path to jump there.
 - **Tabs** — open folders in tabs, pin the ones you live in, reopen closed
   tabs, and pick up your session where you left off.
