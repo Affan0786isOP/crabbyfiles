@@ -122,11 +122,12 @@ pub use entry::{
     Kind, Listing, Place, SortKey, UsageReport,
 };
 pub use grouping::{
-    civil_from_days, date_bucket, days_from_civil, group_entries, is_structured_filter_query,
-    local_day, name_bucket, parse_date, parse_filter_query, parse_size, size_bucket,
-    sort_entries_spec, summarize_selection, weekday_mon0, wildcard_match, CollapsedGroups,
-    EntryFilter, EntryGroup, FilterParseError, FolderPlacement, GroupKey, SelectionSummary,
-    SortLevel, SortSpec,
+    civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,
+    grouped_header_top, grouped_hit, grouped_row_top, grouped_visible_order,
+    is_structured_filter_query, local_day, name_bucket, parse_date, parse_filter_query, parse_size,
+    size_bucket, sort_entries_spec, summarize_selection, weekday_mon0, wildcard_match,
+    CollapsedGroups, EntryFilter, EntryGroup, FilterParseError, FolderPlacement, GroupHeader,
+    GroupKey, GroupedHit, GroupedVisible, SelectionSummary, SortLevel, SortSpec,
 };
 pub use index::{
     CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, RankedHit, SearchHit,

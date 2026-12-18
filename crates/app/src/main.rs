@@ -99,8 +99,10 @@ use crabby_core::ops;
 use crabby_core::thumb_cache::{PendingThumbs, ThumbCache, ThumbKey};
 use crabby_core::viewport::Viewport;
 use crabby_core::{
-    format_size, list_directory, places, sort_entries, spawn_loader, Entry, LoadEvent, Loader,
-    Place, SortKey,
+    format_size, grouped_content_height, grouped_header_top, grouped_hit, grouped_row_top,
+    grouped_visible_order, list_directory, places, sort_entries_spec, spawn_loader,
+    CollapsedGroups, Entry, GroupHeader, GroupKey, GroupedHit, LoadEvent, Loader, Place, SortKey,
+    SortSpec,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect, ScaleFactor};
@@ -175,6 +177,33 @@ fn name_matches(name: &str, query: &str) -> bool {
 const TABS_H: f32 = 38.0;
 const TOOLBAR_H: f32 = 58.0;
 const HEADER_H: f32 = 38.0;
+/// Height of a group-by header band in list view.
+pub(crate) const GROUP_BAND_H: f32 = 26.0;
+
+/// Apply the current group-by key to a tab's filtered indices:
+/// display order, header bands, and collapse accounting land on
+/// the tab together so draw/click/status can never disagree.
+/// Group direction follows the primary sort direction; relative
+/// date buckets use the UTC day (no local-offset source yet, same
+/// limitation as the structured filter).
+fn apply_grouping(
+    tab: &mut TabState,
+    base: Vec<usize>,
+    group_key: GroupKey,
+    ascending: bool,
+    collapsed: &CollapsedGroups,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let grouped =
+        grouped_visible_order(&tab.entries, &base, group_key, ascending, now, 0, collapsed);
+    tab.visible = grouped.order;
+    tab.group_headers = grouped.headers;
+    tab.group_count = grouped.group_count;
+    tab.group_hidden = grouped.hidden_by_collapse;
+}
 const STATUS_H: f32 = 34.0;
 const SIDEBAR_W: f32 = 232.0;
 const CELL_W: f32 = 118.0;
@@ -556,6 +585,11 @@ struct TabState {
     hist_idx: usize,
     entries: Vec<Entry>,
     visible: Vec<usize>,
+    /// Group-by header bands for `visible` (empty when grouping is
+    /// off), recomputed by refilter alongside the visible order.
+    group_headers: Vec<GroupHeader>,
+    group_count: usize,
+    group_hidden: usize,
     selected: HashSet<PathBuf>,
     anchor: Option<usize>, // index into visible
     scroll: f32,
@@ -574,6 +608,9 @@ impl TabState {
             hist_idx: 0,
             entries: Vec::new(),
             visible: Vec::new(),
+            group_headers: Vec::new(),
+            group_count: 0,
+            group_hidden: 0,
             selected: HashSet::new(),
             anchor: None,
             scroll: 0.0,
@@ -714,8 +751,13 @@ struct App {
     gallery_pending: RefCell<Option<PathBuf>>,
     preview_pending: RefCell<Option<PathBuf>>,
     terminal: TerminalPane,
-    sort_key: SortKey,
-    sort_asc: bool,
+    /// Multi-key sort (core SortSpec): header clicks promote a key
+    /// and demote the old primary to tie-breaker, up to 3 levels.
+    sort_spec: SortSpec,
+    /// Group-by key for the listing (None = ungrouped) plus the
+    /// collapsed-group set, toggled from header bands / menu.
+    group_key: GroupKey,
+    collapsed_groups: CollapsedGroups,
     properties: Option<PropertiesDlg>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
@@ -859,8 +901,9 @@ impl App {
             gallery_pending: RefCell::new(None),
             preview_pending: RefCell::new(None),
             terminal: TerminalPane::new(),
-            sort_key: SortKey::Name,
-            sort_asc: true,
+            sort_spec: SortSpec::default(),
+            group_key: GroupKey::None,
+            collapsed_groups: CollapsedGroups::new(),
             properties: None,
             last_click: None,
             hover: Point::ZERO,
@@ -1229,8 +1272,8 @@ impl App {
                         state.entries.clear();
                         self.load_started = true;
                     }
-                    let (key, asc) = (self.sort_key, self.sort_asc);
-                    sort_entries(&mut state.entries, key, asc);
+                    let spec = self.sort_spec.clone();
+                    sort_entries_spec(&mut state.entries, &spec);
                     if !state.selected.is_empty() {
                         let live: HashSet<&Path> =
                             state.entries.iter().map(|e| e.path.as_path()).collect();
@@ -1271,19 +1314,25 @@ impl App {
                 // and tag filters belong to the active pane, so only
                 // the hidden filter applies here.
                 let show_hidden = self.show_hidden;
+                let (group_key, collapsed, ascending) = (
+                    self.group_key,
+                    self.collapsed_groups.clone(),
+                    self.primary_sort().1,
+                );
                 let state = if self.load_pane_b {
                     self.pane_b.as_mut()
                 } else {
                     self.states.get_mut(&self.load_tab_id)
                 };
                 if let Some(state) = state {
-                    state.visible = state
+                    let base: Vec<usize> = state
                         .entries
                         .iter()
                         .enumerate()
                         .filter(|(_, e)| show_hidden || !e.is_hidden)
                         .map(|(i, _)| i)
                         .collect();
+                    apply_grouping(state, base, group_key, ascending, &collapsed);
                 }
             }
         }
@@ -1300,6 +1349,34 @@ impl App {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+
+    /// Primary sort level (key, ascending) for headers/session.
+    pub(crate) fn primary_sort(&self) -> (SortKey, bool) {
+        self.sort_spec
+            .levels
+            .first()
+            .map(|l| (l.key, l.ascending))
+            .unwrap_or((SortKey::Name, true))
+    }
+
+    pub(crate) fn set_group_key(&mut self, key: GroupKey) {
+        self.group_key = key;
+        self.tab().scroll = 0.0;
+        self.refilter();
+        self.announce(
+            if key == GroupKey::None {
+                "Grouping off".to_string()
+            } else {
+                format!("Grouped by {}", key.label())
+            },
+            false,
+        );
+    }
+
+    pub(crate) fn toggle_group_collapsed(&mut self, id: &str) {
+        self.collapsed_groups.toggle(id);
+        self.refilter();
     }
 
     fn refilter(&mut self) {
@@ -1327,6 +1404,11 @@ impl App {
             .tag_filter
             .as_ref()
             .map(|tag| self.library.query_by_tag(tag).into_iter().collect());
+        let (group_key, collapsed, ascending) = (
+            self.group_key,
+            self.collapsed_groups.clone(),
+            self.primary_sort().1,
+        );
         let tab = self.tab();
         // Reuse the visible buffer; search matches case-insensitively
         // without lowercasing every name (ASCII fast path).
@@ -1356,7 +1438,7 @@ impl App {
                 })
                 .map(|(i, _)| i),
         );
-        tab.visible = visible;
+        apply_grouping(tab, visible, group_key, ascending, &collapsed);
         // Selection pruning happens in reload(), where entries
         // actually change; doing it here cloned every path in the
         // folder into a HashSet on each search keystroke.
@@ -2449,7 +2531,6 @@ impl App {
                 t.text_muted,
             );
         } else if self.view == ViewMode::List {
-            let arrow = if self.sort_asc { " ↑" } else { " ↓" };
             let cols = list_columns(list_x, right, rtl);
             let (name_x, type_x, size_x, mod_x) = if rtl {
                 (
@@ -2467,21 +2548,44 @@ impl App {
                 (i18n::t("col.size"), SortKey::Size, size_x),
                 (i18n::t("col.modified"), SortKey::Modified, mod_x),
             ] {
-                let sorted = self.sort_key == key;
-                let s = if sorted {
-                    format!("{label}{arrow}")
-                } else {
-                    label.to_string()
+                // Multi-key sort: every level shows its direction;
+                // secondary levels carry their level number so the
+                // tie-break order is visible, not hidden state.
+                let level = self.sort_spec.levels.iter().position(|l| l.key == key);
+                let s = match level {
+                    Some(0) => format!(
+                        "{label} {}",
+                        if self.sort_spec.levels[0].ascending {
+                            "↑"
+                        } else {
+                            "↓"
+                        }
+                    ),
+                    Some(n) => format!(
+                        "{label} {}{}",
+                        if self.sort_spec.levels[n].ascending {
+                            "↑"
+                        } else {
+                            "↓"
+                        },
+                        n + 1
+                    ),
+                    None => label.to_string(),
                 };
-                // The sorted column reads in the accent, like the
-                // active tab/sidebar row, not just by its arrow.
+                // The primary sorted column reads in the accent,
+                // like the active tab/sidebar row; secondary levels
+                // read in plain text, unsorted columns muted.
                 text.draw(
                     p,
                     &s,
                     x,
                     header_y + 25.0,
                     13.0,
-                    if sorted { t.accent } else { t.text_muted },
+                    match level {
+                        Some(0) => t.accent,
+                        Some(_) => t.text,
+                        None => t.text_muted,
+                    },
                 );
             }
         } else {
@@ -2666,6 +2770,25 @@ impl App {
                 )
             }
         };
+        let left = if self.group_key != GroupKey::None
+            && self.archive.session.is_none()
+            && self.network.session.is_none()
+        {
+            let mut s = format!(
+                "{left}    Grouped by {} · {} groups",
+                self.group_key.label(),
+                i18n::fmt_int(tab.group_count as i64)
+            );
+            if tab.group_hidden > 0 {
+                s.push_str(&format!(
+                    " · {} hidden in collapsed groups",
+                    i18n::fmt_int(tab.group_hidden as i64)
+                ));
+            }
+            s
+        } else {
+            left
+        };
         let left_fit = text.fit(&left, 12.5, w * 0.62);
         let left_x = if rtl {
             w - 16.0 - text.width(&left_fit, 12.5)
@@ -2727,16 +2850,67 @@ impl App {
         let rtl = i18n::is_rtl();
         let list_x = self.content_left(self.win_w);
         let list_w = w - list_x;
-        // Huge-folder virtualization (core viewport): paint only
-        // the intersecting rows plus overscan, O(visible) at any
-        // folder size, with the scroll clamped to legal range.
-        let window =
-            Viewport::new(tab.visible.len(), 1, self.row_h(), content_h).visible_window(tab.scroll);
-        for vi in window.items {
+        // Huge-folder virtualization: paint only intersecting rows
+        // plus overscan. Grouped lists add header bands between
+        // rows (core grouped geometry), so row tops come from
+        // grouped_row_top and the scroll clamps against the
+        // band-inclusive content height; ungrouped lists keep the
+        // plain viewport window.
+        let headers: &[GroupHeader] = if self.dual { &[] } else { &tab.group_headers };
+        let scroll = if headers.is_empty() {
+            Viewport::new(tab.visible.len(), 1, self.row_h(), content_h)
+                .visible_window(tab.scroll)
+                .scroll
+        } else {
+            let max_scroll = (grouped_content_height(
+                tab.visible.len(),
+                headers.len(),
+                self.row_h(),
+                GROUP_BAND_H,
+            ) - content_h)
+                .max(0.0);
+            tab.scroll.clamp(0.0, max_scroll)
+        };
+        // Group header bands: label, count, total size, collapse
+        // chevron. Clicking a band toggles collapse (entry_at /
+        // grouped_hit share this geometry).
+        for (hi, header) in headers.iter().enumerate() {
+            let y = top + grouped_header_top(hi, headers, self.row_h(), GROUP_BAND_H) - scroll;
+            if y + GROUP_BAND_H < top || y > top + content_h {
+                continue;
+            }
+            let band = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, GROUP_BAND_H - 4.0);
+            p.rounded_rect(band, 6.0, t.surface_hover);
+            let mut label = format!(
+                "{} {}  ({})",
+                if header.collapsed { "▸" } else { "▾" },
+                header.label,
+                i18n::fmt_int(header.count as i64)
+            );
+            if header.total_size > 0 {
+                label.push_str(&format!("  ·  {}", i18n::fmt_size(header.total_size)));
+            }
+            let lx = if rtl {
+                w - 18.0 - text.width(&label, 12.5)
+            } else {
+                list_x + 16.0
+            };
+            text.draw(p, &label, lx, y + GROUP_BAND_H / 2.0 + 4.5, 12.5, t.text);
+        }
+        let start_vi = ((scroll / self.row_h()) as usize)
+            .saturating_sub(headers.len() + 1)
+            .min(tab.visible.len());
+        for vi in start_vi..tab.visible.len() {
+            let y = top + grouped_row_top(vi, headers, self.row_h(), GROUP_BAND_H) - scroll;
+            if y > top + content_h {
+                break;
+            }
+            if y + self.row_h() < top {
+                continue;
+            }
             let Some(entry) = self.visible_entry(vi) else {
                 continue;
             };
-            let y = top + vi as f32 * self.row_h() - window.scroll;
             let row = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, self.row_h() - 4.0);
             if tab.selected.contains(&entry.path) {
                 p.rounded_rect(row, 6.0, t.surface_selected);
@@ -3030,10 +3204,48 @@ impl App {
                 return None;
             }
             row as usize * cols + col as usize
+        } else if !self.dual && !tab.group_headers.is_empty() {
+            // Grouped list: header bands occupy real height, so the
+            // inverse mapping goes through core grouped_hit; a band
+            // hit is not a row (collapse toggle handles it).
+            match grouped_hit(
+                y - top + tab.scroll,
+                tab.visible.len(),
+                &tab.group_headers,
+                self.row_h(),
+                GROUP_BAND_H,
+            ) {
+                GroupedHit::Row(vi) => vi,
+                _ => return None,
+            }
         } else {
             ((y - top + tab.scroll) / self.row_h()).floor() as usize
         };
         (vi < tab.visible.len()).then_some(vi)
+    }
+
+    /// Group header band under a content click, if any (list view,
+    /// single pane). Returns the stable group id for collapse
+    /// toggling; geometry matches draw_list via core grouped_hit.
+    fn group_header_at(&self, x: f32, y: f32, w: f32, h: f32) -> Option<String> {
+        if self.dual || self.view != ViewMode::List {
+            return None;
+        }
+        let tab = self.tab_ref();
+        if tab.group_headers.is_empty() || x < self.content_left(w) || x >= self.content_right(w) {
+            return None;
+        }
+        let _ = h;
+        match grouped_hit(
+            y - content_top() + tab.scroll,
+            tab.visible.len(),
+            &tab.group_headers,
+            self.row_h(),
+            GROUP_BAND_H,
+        ) {
+            GroupedHit::Header(hi) => tab.group_headers.get(hi).map(|g| g.id.clone()),
+            _ => None,
+        }
     }
 
     fn select_click(&mut self, vi: usize, mods: Modifiers) {
@@ -3177,6 +3389,39 @@ impl App {
                     i18n::t("menu.gallery_view"),
                     self.view == ViewMode::Gallery,
                 ),
+                header("Group by".to_string()),
+                checked(
+                    "group-none",
+                    "None".to_string(),
+                    self.group_key == GroupKey::None,
+                ),
+                checked(
+                    "group-name",
+                    "Name".to_string(),
+                    self.group_key == GroupKey::Name,
+                ),
+                checked(
+                    "group-type",
+                    "Type".to_string(),
+                    self.group_key == GroupKey::Type,
+                ),
+                checked(
+                    "group-size",
+                    "Size".to_string(),
+                    self.group_key == GroupKey::Size,
+                ),
+                checked(
+                    "group-modified",
+                    "Date modified".to_string(),
+                    self.group_key == GroupKey::Modified,
+                ),
+                checked(
+                    "group-extension",
+                    "Extension".to_string(),
+                    self.group_key == GroupKey::Extension,
+                ),
+                item("group-collapse-all", "Collapse all groups".to_string(), ""),
+                item("group-expand-all", "Expand all groups".to_string(), ""),
                 item("toggle-terminal", i18n::t("menu.terminal"), "Ctrl+`"),
                 MenuEntry::Separator,
                 item("refresh", i18n::t("menu.refresh"), "F5"),
@@ -3254,6 +3499,32 @@ impl App {
             "view-grid" => self.set_view(ViewMode::Grid),
             "view-columns" => self.set_view(ViewMode::Columns),
             "view-gallery" => self.set_view(ViewMode::Gallery),
+            "group-none" => self.set_group_key(GroupKey::None),
+            "group-name" => self.set_group_key(GroupKey::Name),
+            "group-type" => self.set_group_key(GroupKey::Type),
+            "group-size" => self.set_group_key(GroupKey::Size),
+            "group-modified" => self.set_group_key(GroupKey::Modified),
+            "group-extension" => self.set_group_key(GroupKey::Extension),
+            "group-collapse-all" => {
+                let groups: Vec<crabby_core::EntryGroup> = self
+                    .tab_ref()
+                    .group_headers
+                    .iter()
+                    .map(|h| crabby_core::EntryGroup {
+                        id: h.id.clone(),
+                        label: h.label.clone(),
+                        indices: Vec::new(),
+                        total_size: h.total_size,
+                        folder_count: h.folder_count,
+                    })
+                    .collect();
+                self.collapsed_groups.collapse_all(&groups);
+                self.refilter();
+            }
+            "group-expand-all" => {
+                self.collapsed_groups.expand_all();
+                self.refilter();
+            }
             "toggle-terminal" => self.toggle_terminal(),
             "compress-zip" => self.compress_selected(archive_ui::CompressFormat::Zip),
             "compress-targz" => self.compress_selected(archive_ui::CompressFormat::TarGz),
@@ -3529,12 +3800,7 @@ impl App {
                     let list_x = self.content_left(w);
                     let key = sort_key_at(x, list_x, right, i18n::is_rtl());
                     self.kb_focus = Some(FocusTarget::Sort(key));
-                    if self.sort_key == key {
-                        self.sort_asc = !self.sort_asc;
-                    } else {
-                        self.sort_key = key;
-                        self.sort_asc = true;
-                    }
+                    self.sort_spec.click_column(key);
                     self.reload();
                 }
             }
@@ -3585,7 +3851,9 @@ impl App {
                 }
             }
             MouseButton::Left => {
-                if let Some(vi) = self.entry_at(x, y, w, h) {
+                if let Some(id) = self.group_header_at(x, y, w, h) {
+                    self.toggle_group_collapsed(&id);
+                } else if let Some(vi) = self.entry_at(x, y, w, h) {
                     self.kb_focus = Some(FocusTarget::Row(vi));
                     let entry = self.visible_entry(vi).cloned();
                     self.select_click(vi, mods);

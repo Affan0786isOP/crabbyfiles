@@ -342,13 +342,30 @@ pub fn group_entries(
     now_unix: i64,
     offset_minutes: i32,
 ) -> Vec<EntryGroup> {
-    if entries.is_empty() {
-        return Vec::new();
-    }
+    group_indexed(
+        entries.iter().enumerate().map(|(i, e)| (i, e)),
+        key,
+        ascending,
+        now_unix,
+        offset_minutes,
+    )
+}
+
+/// Group a subset of a listing (the filtered visible indices, in
+/// display order) without cloning entries. Returned group indices
+/// are the caller's original indices, so a filtered + grouped view
+/// maps straight back into the full entry list.
+fn group_indexed<'a>(
+    items: impl Iterator<Item = (usize, &'a Entry)>,
+    key: GroupKey,
+    ascending: bool,
+    now_unix: i64,
+    offset_minutes: i32,
+) -> Vec<EntryGroup> {
     let today = local_day(now_unix, offset_minutes);
     // Preserve first-seen bucket order while collecting, then sort.
     let mut buckets: Vec<(Bucket, EntryGroup)> = Vec::new();
-    for (i, e) in entries.iter().enumerate() {
+    for (i, e) in items {
         let b = bucket_for(e, key, today, offset_minutes);
         let pos = match buckets.iter().position(|(existing, _)| existing.id == b.id) {
             Some(p) => p,
@@ -498,6 +515,169 @@ impl CollapsedGroups {
 // ---------------------------------------------------------------------
 // Multi-key sorting
 // ---------------------------------------------------------------------
+
+// ---------------------------------------------------------------------
+// Grouped visible order (app wiring): filtered indices -> display
+// order with header bands and collapsed groups removed.
+// ---------------------------------------------------------------------
+
+/// One group header band in a grouped listing. `at` is the position
+/// in the display order the band renders before; a collapsed group
+/// contributes no rows, so its band sits at the position its first
+/// row would have occupied (several bands may share one `at`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupHeader {
+    pub at: usize,
+    pub id: String,
+    pub label: String,
+    pub count: usize,
+    pub total_size: u64,
+    pub folder_count: usize,
+    pub collapsed: bool,
+}
+
+/// Result of applying group-by to a filtered visible index list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupedVisible {
+    /// Entry indices in display order, collapsed groups excluded.
+    pub order: Vec<usize>,
+    /// Header bands in display order (empty when grouping is off).
+    pub headers: Vec<GroupHeader>,
+    pub group_count: usize,
+    /// Rows hidden because their group is collapsed.
+    pub hidden_by_collapse: usize,
+}
+
+/// Apply group-by to the filtered `visible` indices of `entries`.
+/// Input order is preserved inside each group (callers sort first);
+/// `GroupKey::None` is a passthrough with no headers. Out-of-range
+/// visible indices are skipped rather than panicking, so a stale
+/// filter result can never crash the listing.
+pub fn grouped_visible_order(
+    entries: &[Entry],
+    visible: &[usize],
+    key: GroupKey,
+    ascending: bool,
+    now_unix: i64,
+    offset_minutes: i32,
+    collapsed: &CollapsedGroups,
+) -> GroupedVisible {
+    if key == GroupKey::None {
+        return GroupedVisible {
+            order: visible
+                .iter()
+                .copied()
+                .filter(|&i| i < entries.len())
+                .collect(),
+            headers: Vec::new(),
+            group_count: 0,
+            hidden_by_collapse: 0,
+        };
+    }
+    let groups = group_indexed(
+        visible
+            .iter()
+            .filter_map(|&i| entries.get(i).map(|e| (i, e))),
+        key,
+        ascending,
+        now_unix,
+        offset_minutes,
+    );
+    let mut out = GroupedVisible {
+        group_count: groups.len(),
+        ..Default::default()
+    };
+    for g in groups {
+        let is_collapsed = collapsed.is_collapsed(&g.id);
+        out.headers.push(GroupHeader {
+            at: out.order.len(),
+            id: g.id,
+            label: g.label,
+            count: g.indices.len(),
+            total_size: g.total_size,
+            folder_count: g.folder_count,
+            collapsed: is_collapsed,
+        });
+        if is_collapsed {
+            out.hidden_by_collapse += g.indices.len();
+        } else {
+            out.order.extend(g.indices);
+        }
+    }
+    out
+}
+
+/// What a y offset inside grouped list content hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupedHit {
+    Header(usize),
+    Row(usize),
+    None,
+}
+
+/// Total scrollable height of a grouped list: rows plus header bands.
+pub fn grouped_content_height(
+    visible_len: usize,
+    header_count: usize,
+    row_h: f32,
+    band_h: f32,
+) -> f32 {
+    visible_len as f32 * row_h + header_count as f32 * band_h
+}
+
+/// Y offset (from content top, before scroll) of display row `vi`.
+pub fn grouped_row_top(vi: usize, headers: &[GroupHeader], row_h: f32, band_h: f32) -> f32 {
+    let bands = headers.iter().filter(|h| h.at <= vi).count();
+    vi as f32 * row_h + bands as f32 * band_h
+}
+
+/// Y offset of header band `index` (headers are in display order).
+pub fn grouped_header_top(index: usize, headers: &[GroupHeader], row_h: f32, band_h: f32) -> f32 {
+    match headers.get(index) {
+        Some(h) => h.at as f32 * row_h + index as f32 * band_h,
+        None => 0.0,
+    }
+}
+
+/// Inverse of the row/band layout: map a content y offset (scroll
+/// already added) to the header band or display row under it.
+pub fn grouped_hit(
+    content_y: f32,
+    visible_len: usize,
+    headers: &[GroupHeader],
+    row_h: f32,
+    band_h: f32,
+) -> GroupedHit {
+    if content_y < 0.0 || row_h <= 0.0 {
+        return GroupedHit::None;
+    }
+    let mut pos = 0.0f32;
+    let mut row = 0usize;
+    for (hi, h) in headers.iter().enumerate() {
+        let rows_before = h.at.saturating_sub(row);
+        let rows_h = rows_before as f32 * row_h;
+        if content_y < pos + rows_h {
+            let vi = row + ((content_y - pos) / row_h) as usize;
+            return if vi < visible_len {
+                GroupedHit::Row(vi)
+            } else {
+                GroupedHit::None
+            };
+        }
+        pos += rows_h;
+        row = h.at;
+        if content_y < pos + band_h {
+            return GroupedHit::Header(hi);
+        }
+        pos += band_h;
+    }
+    let vi = row + ((content_y - pos) / row_h) as usize;
+    if vi < visible_len {
+        GroupedHit::Row(vi)
+    } else {
+        GroupedHit::None
+    }
+}
 
 /// Where folders sit relative to files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1535,5 +1715,110 @@ mod tests {
         assert!(!is_structured_filter_query("notes: draft"));
         assert!(!is_structured_filter_query(""));
         assert!(!is_structured_filter_query("12:30 meeting"));
+    }
+    #[test]
+    fn grouped_visible_order_groups_filtered_subset_and_collapse() {
+        let entries = vec![
+            entry("b.txt", false, 10, 0),
+            entry("a.md", false, 20, 0),
+            entry("docs", true, 0, 0),
+            entry("c.txt", false, 30, 0),
+            entry("README", false, 5, 0),
+        ];
+        // Filtered subset (README excluded), input order preserved
+        // inside groups; Folders pinned first, then ext alphabetical.
+        let visible = vec![0, 1, 2, 3];
+        let g = grouped_visible_order(
+            &entries,
+            &visible,
+            GroupKey::Extension,
+            true,
+            0,
+            0,
+            &CollapsedGroups::new(),
+        );
+        assert_eq!(g.group_count, 3);
+        assert_eq!(g.order, vec![2, 1, 0, 3]);
+        assert_eq!(
+            g.headers
+                .iter()
+                .map(|h| (h.at, h.label.as_str(), h.count))
+                .collect::<Vec<_>>(),
+            vec![(0, "Folders", 1), (1, ".md", 1), (2, ".txt", 2)]
+        );
+        assert_eq!(g.headers[2].total_size, 40);
+        assert_eq!(g.hidden_by_collapse, 0);
+
+        // Collapsing .txt hides its rows; its band stays at the
+        // position the rows would have occupied.
+        let mut collapsed = CollapsedGroups::new();
+        collapsed.set("ext:txt", true);
+        let g = grouped_visible_order(
+            &entries,
+            &visible,
+            GroupKey::Extension,
+            true,
+            0,
+            0,
+            &collapsed,
+        );
+        assert_eq!(g.order, vec![2, 1]);
+        assert_eq!(g.hidden_by_collapse, 2);
+        assert_eq!(g.headers[2].at, 2);
+        assert!(g.headers[2].collapsed);
+
+        // None is a passthrough; stale indices are dropped, not fatal.
+        let g = grouped_visible_order(
+            &entries,
+            &[3, 99, 0],
+            GroupKey::None,
+            true,
+            0,
+            0,
+            &CollapsedGroups::new(),
+        );
+        assert_eq!(g.order, vec![3, 0]);
+        assert!(g.headers.is_empty());
+        assert_eq!(g.group_count, 0);
+    }
+
+    #[test]
+    fn grouped_geometry_hit_inverts_row_and_band_layout() {
+        let entries = vec![
+            entry("a.txt", false, 1, 0),
+            entry("b.md", false, 1, 0),
+            entry("c.txt", false, 1, 0),
+        ];
+        let g = grouped_visible_order(
+            &entries,
+            &[0, 1, 2],
+            GroupKey::Extension,
+            true,
+            0,
+            0,
+            &CollapsedGroups::new(),
+        );
+        // order: b.md (1), a.txt (0), c.txt (2); headers at 0 and 1.
+        assert_eq!(g.order, vec![1, 0, 2]);
+        let (row_h, band_h) = (36.0f32, 26.0f32);
+        assert_eq!(grouped_content_height(3, 2, row_h, band_h), 160.0);
+        assert_eq!(grouped_header_top(0, &g.headers, row_h, band_h), 0.0);
+        assert_eq!(grouped_header_top(1, &g.headers, row_h, band_h), 62.0);
+        assert_eq!(grouped_row_top(0, &g.headers, row_h, band_h), 26.0);
+        assert_eq!(grouped_row_top(1, &g.headers, row_h, band_h), 88.0);
+        assert_eq!(grouped_row_top(2, &g.headers, row_h, band_h), 124.0);
+        let hit = |y: f32| grouped_hit(y, g.order.len(), &g.headers, row_h, band_h);
+        assert_eq!(hit(0.0), GroupedHit::Header(0));
+        assert_eq!(hit(25.9), GroupedHit::Header(0));
+        assert_eq!(hit(26.0), GroupedHit::Row(0));
+        assert_eq!(hit(61.9), GroupedHit::Row(0));
+        assert_eq!(hit(62.0), GroupedHit::Header(1));
+        assert_eq!(hit(88.0), GroupedHit::Row(1));
+        assert_eq!(hit(159.9), GroupedHit::Row(2));
+        assert_eq!(hit(160.0), GroupedHit::None);
+        assert_eq!(hit(-1.0), GroupedHit::None);
+        // No headers: plain row math.
+        assert_eq!(grouped_hit(72.0, 3, &[], row_h, band_h), GroupedHit::Row(2));
+        assert_eq!(grouped_row_top(2, &[], row_h, band_h), 72.0);
     }
 }

@@ -185,7 +185,7 @@ impl App {
             } else {
                 match list_directory(dir) {
                     Ok(mut listing) => {
-                        sort_entries(&mut listing.entries, self.sort_key, self.sort_asc);
+                        sort_entries_spec(&mut listing.entries, &self.sort_spec.clone());
                         listing
                             .entries
                             .into_iter()

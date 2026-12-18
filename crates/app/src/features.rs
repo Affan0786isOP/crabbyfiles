@@ -1294,6 +1294,19 @@ impl App {
             return;
         }
         let content_h = h - content_top() - STATUS_H - self.terminal.height();
+        if self.view == ViewMode::List && !self.tab_ref().group_headers.is_empty() {
+            // Grouped list height includes header bands.
+            let max_scroll = (crabby_core::grouped_content_height(
+                self.tab_ref().visible.len(),
+                self.tab_ref().group_headers.len(),
+                self.row_h(),
+                crate::GROUP_BAND_H,
+            ) - content_h)
+                .max(0.0);
+            self.tab().scroll =
+                (self.tab_ref().scroll + delta_y * self.row_h()).clamp(0.0, max_scroll);
+            return;
+        }
         let cols = grid_cols(self.content_right(w) - self.content_left(w));
         let (vp_cols, step) = if self.is_grid() {
             (cols, self.cell_h())
@@ -1376,17 +1389,15 @@ impl App {
                 }
             }
             "sort-name" => {
-                self.sort_key = SortKey::Name;
+                self.sort_spec = crabby_core::SortSpec::single(SortKey::Name, true);
                 self.reload();
             }
             "sort-size" => {
-                self.sort_key = SortKey::Size;
-                self.sort_asc = false;
+                self.sort_spec = crabby_core::SortSpec::single(SortKey::Size, false);
                 self.reload();
             }
             "sort-date" => {
-                self.sort_key = SortKey::Modified;
-                self.sort_asc = false;
+                self.sort_spec = crabby_core::SortSpec::single(SortKey::Modified, false);
                 self.reload();
             }
             "tags" => self.open_tag_dialog(),

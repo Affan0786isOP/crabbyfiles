@@ -580,6 +580,27 @@ impl App {
         } else {
             (1, self.row_h())
         };
+        if cols == 1 && !self.dual && !self.tab_ref().group_headers.is_empty() {
+            // Grouped list: row tops include header bands.
+            let tab = self.tab_ref();
+            let row_top =
+                crabby_core::grouped_row_top(vi, &tab.group_headers, row_h, crate::GROUP_BAND_H);
+            let max_scroll = (crabby_core::grouped_content_height(
+                tab.visible.len(),
+                tab.group_headers.len(),
+                row_h,
+                crate::GROUP_BAND_H,
+            ) - content_h)
+                .max(0.0);
+            let mut scroll = tab.scroll.clamp(0.0, max_scroll);
+            if row_top < scroll {
+                scroll = row_top;
+            } else if row_top + row_h > scroll + content_h {
+                scroll = row_top + row_h - content_h;
+            }
+            self.tab().scroll = scroll.clamp(0.0, max_scroll);
+            return;
+        }
         let vp = Viewport::new(self.tab_ref().visible.len(), cols, row_h, content_h);
         let scroll = vp.ensure_visible(self.tab_ref().scroll, vi);
         self.tab().scroll = scroll;
@@ -632,12 +653,7 @@ impl App {
                 }
             }
             FocusTarget::Sort(key) => {
-                if self.sort_key == key {
-                    self.sort_asc = !self.sort_asc;
-                } else {
-                    self.sort_key = key;
-                    self.sort_asc = true;
-                }
+                self.sort_spec.click_column(key);
                 self.reload();
             }
             FocusTarget::ToggleHidden => self.toggle_show_hidden(),
@@ -1332,14 +1348,14 @@ impl App {
                 ("col.modified", SortKey::Modified),
             ] {
                 let label = i18n::t(label);
-                let name = if self.sort_key == key {
+                let name = if self.primary_sort().0 == key {
                     i18n::tf(
                         "a11y.sort_by_dir",
                         &[
                             ("label", &label),
                             (
                                 "direction",
-                                &i18n::t(if self.sort_asc {
+                                &i18n::t(if self.primary_sort().1 {
                                     "a11y.ascending"
                                 } else {
                                     "a11y.descending"
@@ -1365,7 +1381,7 @@ impl App {
                             }
                         ))
                         .state(A11yState {
-                            selected: self.sort_key == key,
+                            selected: self.primary_sort().0 == key,
                             focused: self.focused(FocusTarget::Sort(key)),
                             ..Default::default()
                         }),

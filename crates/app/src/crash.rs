@@ -182,8 +182,10 @@ impl App {
         };
         let pane = |state: &TabState| crabby_core::PaneState {
             path: state.current.clone(),
-            sort: self.sort_key,
-            ascending: self.sort_asc,
+            // Session stores the primary level only; secondary
+            // tie-break levels are not persisted yet (owed).
+            sort: self.primary_sort().0,
+            ascending: self.primary_sort().1,
             view,
             show_hidden: self.show_hidden,
             selected: state.selected.iter().next().cloned(),
@@ -265,8 +267,7 @@ impl App {
             }
         }
         if let Some(pane) = session.panes.first() {
-            self.sort_key = pane.sort;
-            self.sort_asc = pane.ascending;
+            self.sort_spec = crabby_core::SortSpec::single(pane.sort, pane.ascending);
             self.show_hidden = pane.show_hidden;
             self.settings.show_hidden = pane.show_hidden;
             self.view = match pane.view {

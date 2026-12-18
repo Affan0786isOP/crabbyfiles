@@ -972,3 +972,21 @@ app, the testing still owed before the app can be called done.
       Crabby repo; signing/spending need Roshan
 - [ ] Screen-reader/keyboard pass over installer wizard steps
       with probed (non-demo) data states
+
+## Explorer Leap-5 group-by + multi-key sort (2026-12-18, chief)
+- [x] Core grouped_visible_order + grouped geometry
+      (grouped_row_top/header_top/hit/content_height) unit
+      tested: filtered subset, collapse hides rows, band/row
+      hit inversion (19 grouping tests pass offline)
+- [x] cargo check -p crabbyfiles passes (2 pre-existing
+      warnings); app sort-filter test pass
+- [ ] Screenshot evidence Light/Dark/Glass: grouped list bands,
+      collapsed group, multi-key sort header badges
+- [ ] Real-input proof: band click collapse/expand, wheel and
+      keyboard scroll with bands, dual-pane grouped order
+      (bands render single-pane list only), grid/columns/gallery
+      grouped order without bands
+- [ ] Persist group key + collapsed groups + secondary sort
+      levels per folder/session (session stores primary only);
+      localize group-by menu/status strings; local UTC offset
+      for Modified buckets (UTC day used, as in filter)
