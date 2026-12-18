@@ -1,11 +1,14 @@
 #!/bin/sh
 # Regenerate screenshots/settings/core-<category>-<theme>.png
-# (Light/Dark/Glass for the 16 core settings categories) from
-# the headless shell renderer, deep-link seeded to each
-# category page top. The seed row id "__top" intentionally
-# matches no row: open_settings_link still selects the
-# category and leaves scroll at 0. Requires python3 + Pillow
-# for PPM -> PNG.
+# (Light/Dark/Glass for the 16 core settings categories) and
+# core-search-<theme>.png (Settings search seeded with
+# "system", showing core page hits with bundle + backend
+# status) from the headless shell renderer. Categories are
+# deep-link seeded to each page top: the seed row id "__top"
+# intentionally matches no row, so open_settings_link still
+# selects the category and leaves scroll at 0. The search
+# trio uses the existing CRABBY_SETTINGS_QUERY seed.
+# Requires python3 + Pillow for PPM -> PNG.
 set -eu
 if [ $# -ne 0 ]; then
   echo "usage: render-settings-screenshots.sh (no arguments)" >&2
@@ -38,6 +41,9 @@ for category in $CATEGORIES; do
     guard_out_file "screenshots/settings/core-$category-$theme.png"
   done
 done
+for theme in light dark glass; do
+  guard_out_file "screenshots/settings/core-search-$theme.png"
+done
 cargo build -q -p crabby-shell
 # Isolated preferences so renders never read or write the real
 # profile; the file is removed on exit.
@@ -51,6 +57,13 @@ for category in $CATEGORIES; do
       CRABBY_SHELL_RENDER="/tmp/crabby-core-$category-$theme.ppm" \
       ./target/debug/crabby-shell >/dev/null
   done
+done
+for theme in light dark glass; do
+  CRABBY_SHELL_VIEW=control CRABBY_SHELL_THEME="$theme" \
+    CRABBY_SETTINGS_QUERY=system \
+    CRABBY_SETTINGS_FILE="$SETTINGS_FILE" \
+    CRABBY_SHELL_RENDER="/tmp/crabby-core-search-$theme.ppm" \
+    ./target/debug/crabby-shell >/dev/null
 done
 python3 - <<'PY'
 from PIL import Image
