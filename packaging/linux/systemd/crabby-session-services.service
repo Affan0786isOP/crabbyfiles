@@ -1,0 +1,42 @@
+[Unit]
+Description=CrabbyFiles session services (idle watcher, family session watcher, policy audit)
+Documentation=https://github.com/crabbyfiles/crabbyfiles/blob/main/docs/SETTINGS_BACKENDS.md
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Packaged default is --dry-run: idle deadlines are planned
+# and audited but nothing is executed. The Balanced power
+# defaults are nonzero, so enabling real blank/lock/suspend
+# must be an explicit choice: add a drop-in that replaces
+# ExecStart without --dry-run once the activity seam below is
+# actually being touched, e.g.
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/local/bin/crabby-shell session-services --activity-file %t/crabby-session/activity.seam
+# Activity is an mtime seam file only; no input devices are
+# read. The shell/session touches it on user activity via:
+#   crabby-shell session-services --touch-activity --activity-file %t/crabby-session/activity.seam
+# If nothing touches the seam, idle time accrues from service
+# start, which is exactly why real actions are opt-in.
+# Family watching and timezone are also drop-in choices:
+# append --family-child NAME and/or --tz-offset-secs N (fixed
+# offset, no DST database). A family block is surfaced and
+# audited, not enforced.
+RuntimeDirectory=crabby-session
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/bin/crabby-shell session-services --dry-run --activity-file %t/crabby-session/activity.seam
+Restart=on-failure
+RestartSec=5
+# State lives under the settings/applet config tree
+# (~/.config/crabby, family usage + policy audit) plus the
+# runtime seam dir; keep the sandbox tight.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%t/crabby-session %h/.config/crabby
+
+[Install]
+WantedBy=graphical-session.target

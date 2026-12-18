@@ -7,6 +7,18 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Session-services packaged unit + activity producer (2026-12-18)
+- **Packaged systemd user unit**
+  (`packaging/linux/systemd/crabby-session-services.service`)
+  for the session-services loop, defaulting to `--dry-run`
+  (plans/audits only; real blank/lock/suspend requires an
+  explicit drop-in, since Balanced idle defaults are
+  nonzero), plus a guarded `--touch-activity` producer mode
+  for the activity mtime seam (strict args, symlink/
+  non-regular refusal, 0600 create). Unit pins and mutation
+  fixtures in test-packaging. Fixture evidence only;
+  live-session proof owed.
+
 ### Native X11 window-control apply (2026-12-18)
 - **Guest focus/close without wmctrl on X11 feeds**: new
   `x11_window_control` module sends EWMH

@@ -197,8 +197,18 @@ civil date/hour from epoch + fixed tz offset, wake-capped
 runner, and the `crabby-shell session-services` CLI
 (--once/--max-ticks/--dry-run, strict args; without
 --dry-run idle deadlines run real systemctl/loginctl/xset).
-Input-device activity capture, DST database, family-block
-enforcement, and live proof owed), with lid/button/
+Round 8 packages it: `packaging/linux/systemd/
+crabby-session-services.service` is a systemd user unit that
+defaults to `--dry-run` (plans and audits only) because the
+Balanced idle defaults are nonzero and nothing may execute
+until a drop-in explicitly removes `--dry-run`; the activity
+seam is `%t/crabby-session/activity.seam`, produced by
+`crabby-shell session-services --touch-activity
+--activity-file <seam>` (guarded touch: symlink/non-regular
+refusal, 0600 create). Family child and tz offset are
+drop-in choices. Input-device activity capture, DST
+database, family-block enforcement, and live proof owed),
+with lid/button/
 processor settings reported not-applied (privileged helper);
 explorer-options is read through `explorer_view_defaults`
 (toggles + per-folder memory); charmap's copy buffer goes to a
