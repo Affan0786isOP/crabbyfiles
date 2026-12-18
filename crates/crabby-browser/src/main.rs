@@ -19,7 +19,8 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta]
+//!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -586,6 +587,11 @@ struct App {
     reading_unread_only: bool,
     /// Open modal chrome editor (reading item / tab group).
     editor: Option<ChromeEditor>,
+    /// In-progress tab drag (Leap-16 drag-to-group), if any.
+    tab_drag: Option<TabDrag>,
+    /// Physical drop cells from the last strip paint, for
+    /// drag target resolution between frames.
+    strip_drop_cells: Vec<DropCell>,
     site_permissions: SitePermissions,
     downloads: Downloads,
     privacy: PrivacySettings,
@@ -778,6 +784,8 @@ impl App {
             reading_tag: None,
             reading_unread_only: false,
             editor: None,
+            tab_drag: None,
+            strip_drop_cells: Vec::new(),
             site_permissions: SitePermissions::new(),
             downloads: Downloads::new(),
             privacy: PrivacySettings::default(),
@@ -853,6 +861,101 @@ impl App {
     fn set_language(&mut self, tag: &str) {
         self.locale = foundation::i18n::Locale::parse(tag);
         self.a11y.set_rtl(self.locale.is_rtl());
+    }
+
+    fn rtl(&self) -> bool {
+        self.locale.is_rtl()
+    }
+
+    /// Save the active page for later with Leap-16 metadata:
+    /// reader paragraphs from the loaded page (when it is the
+    /// active tab's page) become site/length tags and an
+    /// excerpt note; an unloaded page saves with the site tag
+    /// only. User-edited tags/notes are never overwritten.
+    fn save_current_reading(&mut self) {
+        let entry = self.session.active().current.clone();
+        let paragraphs: Vec<String> = self
+            .page_for_current()
+            .map(|page| page.doc.reader_paragraphs())
+            .unwrap_or_default();
+        match self.reading_list.save_with_metadata(
+            &entry.url,
+            &entry.title,
+            &paragraphs,
+            now_secs(),
+        ) {
+            Some((_, meta)) => {
+                self.status = if meta.reading_minutes > 0 {
+                    format!(
+                        "{} \u{b7} {} {} \u{b7} {}",
+                        self.tr("saved_with_tags"),
+                        meta.reading_minutes,
+                        self.tr("min_read"),
+                        meta.tags
+                            .iter()
+                            .map(|t| format!("#{t}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                } else if meta.tags.is_empty() {
+                    self.tr("saved_to_reading")
+                } else {
+                    format!(
+                        "{} \u{b7} {}",
+                        self.tr("saved_with_tags"),
+                        meta.tags
+                            .iter()
+                            .map(|t| format!("#{t}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                };
+            }
+            None => {
+                self.status = "This page cannot be saved to the reading list".into();
+            }
+        }
+    }
+
+    /// Finish a tab drag on pointer-up: apply the drop and
+    /// report it in the status line. A click (no threshold
+    /// crossed) leaves the activation from mouse-down alone.
+    fn finish_tab_drag(&mut self) {
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        match apply_drop(&mut self.session, &drag) {
+            DragEffect::Grouped(gid) => {
+                let label = self
+                    .session
+                    .group(gid)
+                    .map(|g| g.label())
+                    .unwrap_or_default();
+                self.status = format!("{}: {label}", self.tr("tab_grouped"));
+            }
+            DragEffect::Reordered(_) => self.status = self.tr("tab_moved"),
+            DragEffect::UngroupedToEnd => self.status = self.tr("group_removed"),
+            DragEffect::Click | DragEffect::NoChange => {}
+        }
+        self.sync_address();
+    }
+
+    /// Ctrl+Shift+Left/Right: move the active tab visually.
+    /// The logical delta flips in RTL so the tab follows the
+    /// arrow key on screen; pinned/group rules match drag.
+    fn move_active_tab_visual(&mut self, visual_delta: isize) {
+        let delta = if self.rtl() {
+            -visual_delta
+        } else {
+            visual_delta
+        };
+        let index = self.session.active_index();
+        if move_tab_keyboard(&mut self.session, index, delta).is_some() {
+            self.status = self.tr("tab_moved");
+            self.sync_address();
+        } else if self.session.active().pinned {
+            self.status = self.tr("pinned_not_grouped");
+        }
     }
 
     /// Deterministic sample data for screenshot QA only (--render /
@@ -2658,18 +2761,7 @@ impl App {
                     "history" => self.navigate_input(InternalPage::History.url()),
                     "bookmarks" => self.navigate_input(InternalPage::Bookmarks.url()),
                     "reading-list" => self.navigate_input(InternalPage::ReadingList.url()),
-                    "save-reading" => {
-                        let entry = self.session.active().current.clone();
-                        match self
-                            .reading_list
-                            .save(&entry.url, &entry.title, &[], "", now_secs())
-                        {
-                            Some(_) => self.status = self.tr("saved_to_reading"),
-                            None => {
-                                self.status = "This page cannot be saved to the reading list".into()
-                            }
-                        }
-                    }
+                    "save-reading" => self.save_current_reading(),
                     "downloads" => self.navigate_input(InternalPage::Downloads.url()),
                     "settings" => self.navigate_input(InternalPage::Settings.url()),
                     "site-permissions" => self.navigate_input(InternalPage::Permissions.url()),
@@ -3149,6 +3241,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         draw_omnibox(app, text, &mut p, w);
     }
     draw_status(app, text, &mut p, w, h);
+    draw_drag_ghost(app, text, &mut p);
     if app.clear_dialog.is_some() {
         draw_clear_dialog(app, text, &mut p, w, h);
     }
@@ -3179,14 +3272,28 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
                 .get(*i)
                 .map(|t| t.title().to_string())
                 .unwrap_or_default();
-            (title, Role::Tab)
+            let label = match app.session.group_of_tab(*i) {
+                Some(group) => format!("{title} ({}: {})", app.tr("tab_group"), group.label()),
+                None => title,
+            };
+            (label, Role::Tab)
         }
         Action::CloseTab(_) => (app.tr("close_tab"), Role::Button),
         Action::GroupChip(id) => {
             let label = app
                 .session
                 .group(*id)
-                .map(|g| format!("{}: {}", app.tr("tab_group"), g.label()))
+                .map(|g| {
+                    format!(
+                        "{}: {} ({} {}, {}). {}",
+                        app.tr("tab_group"),
+                        g.label(),
+                        app.session.group_members(*id).len(),
+                        "tabs",
+                        if g.collapsed { "collapsed" } else { "expanded" },
+                        app.tr("drag_tab_hint")
+                    )
+                })
                 .unwrap_or_else(|| app.tr("tab_group"));
             (label, Role::ToggleButton)
         }
@@ -3734,30 +3841,19 @@ fn chrome_panel(app: &App, p: &mut Painter, rect: Rect) {
 
 fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
+    let rtl = app.rtl();
     chrome_panel(app, p, Rect::new(0.0, 0.0, w, tab_bar_h()));
-    // Crab mark at the left of the tab strip.
-    draw_crab(p, 26.0, tab_bar_h() / 2.0 + 2.0, 11.0, CRAB);
+    // Logical geometry (leading edge = left in LTR, right in
+    // RTL) mapped to physical pixels at paint time (Leap-16).
+    let mx = |x: f32, width: f32| if rtl { mirror_x(x, width, w) } else { x };
+    let mpt = |x: f32| if rtl { w - x } else { x };
+    let mrect = |r: Rect| Rect::new(mx(r.x(), r.width()), r.y(), r.width(), r.height());
+    // Crab mark at the leading edge of the tab strip.
+    draw_crab(p, mpt(26.0), tab_bar_h() / 2.0 + 2.0, 11.0, CRAB);
     let count = app.session.tabs().len();
     // Strip cells (Leap-8): group chips plus visible tabs;
     // collapsed groups hide their members except the active tab.
     let items = app.session.strip_items();
-    let visible_tabs = items
-        .iter()
-        .filter(|i| matches!(i, StripItem::Tab(_)))
-        .count();
-    // Chips take strip width too; tabs shrink to share what is
-    // left instead of pushing the new-tab button off-window.
-    let chip_w: f32 = items
-        .iter()
-        .filter_map(|i| match i {
-            StripItem::Group(id) => app.session.group(*id),
-            StripItem::Tab(_) => None,
-        })
-        .map(|g| (g.label().chars().count() as f32 * 7.0 + 68.0).min(202.0))
-        .sum();
-    let avail = (w - 300.0 - chip_w).max(240.0);
-    let tab_w = (avail / visible_tabs.max(1) as f32).clamp(96.0, 228.0);
-    let mut x = 52.0;
     let active = app.session.active_index();
     // Clone summaries so hits can be registered mutably.
     enum Cell {
@@ -3773,6 +3869,7 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             title: String,
             pinned: bool,
             internal: bool,
+            group_id: Option<u64>,
             group_color: Option<Color>,
         },
     }
@@ -3794,6 +3891,7 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 title: tab.title().to_string(),
                 pinned: tab.pinned,
                 internal: tab.current.url.starts_with("crabby://"),
+                group_id: tab.group_id,
                 group_color: tab.group_id.and_then(|id| app.session.group(id)).map(|g| {
                     let (r, gr, b) = g.color.rgb();
                     Color::rgb(r, gr, b)
@@ -3801,7 +3899,47 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             }),
         })
         .collect();
-    for cell in &cells {
+    // Leap-16 narrow planner: chips and tabs shrink in stages
+    // so the strip and new-tab button always fit the window.
+    let inputs: Vec<StripCellInput> = cells
+        .iter()
+        .map(|cell| match cell {
+            Cell::Chip {
+                label,
+                collapsed,
+                members,
+                ..
+            } => {
+                let shown = if *collapsed {
+                    format!("{label} ({members})")
+                } else {
+                    label.clone()
+                };
+                StripCellInput::Chip {
+                    label_w: text.width(&shown, 12.5),
+                    members: *members,
+                }
+            }
+            Cell::Tab { pinned, .. } => {
+                if *pinned {
+                    StripCellInput::Pinned
+                } else {
+                    StripCellInput::Tab
+                }
+            }
+        })
+        .collect();
+    let plan = plan_strip(w, &inputs);
+    let drag_target = app
+        .tab_drag
+        .as_ref()
+        .filter(|d| d.active && !d.is_cancelled())
+        .map(|d| d.target);
+    let dragged_id = app.tab_drag.as_ref().filter(|d| d.active).map(|d| d.tab_id);
+    let mut drop_cells: Vec<DropCell> = Vec::new();
+    let mut x = LEADING_W;
+    for (cell, cell_w) in cells.iter().zip(plan.widths.iter()) {
+        let cell_w = *cell_w;
         match cell {
             Cell::Chip {
                 id,
@@ -3810,30 +3948,52 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 collapsed,
                 members,
             } => {
-                let shown = if *collapsed {
+                let logical = Rect::new(x, 10.0, cell_w, tab_bar_h() - 13.0);
+                let rect = mrect(logical);
+                p.rounded_rect(rect, 9.0, *color);
+                // Drag hover: a white ring + the drop hint in
+                // the status line (set by the move handler).
+                if drag_target == Some(DropTarget::Group(*id)) {
+                    p.border(rect, 9.0, 2.5, Color::rgb(0xff, 0xff, 0xff));
+                    p.border(
+                        Rect::new(
+                            rect.x() - 2.0,
+                            rect.y() - 2.0,
+                            rect.width() + 4.0,
+                            rect.height() + 4.0,
+                        ),
+                        11.0,
+                        1.5,
+                        CRAB,
+                    );
+                }
+                let shown = if plan.chip_mode == ChipMode::CountOnly {
+                    format!("{members}")
+                } else if *collapsed {
                     format!("{label} ({members})")
                 } else {
                     label.clone()
                 };
-                let label_w = text.width(&shown, 12.5).min(140.0);
-                // +22 for the edit zone (rename/recolor) at the
-                // chip's right edge; the rest toggles collapse.
-                let chip_w = label_w + 56.0;
-                let rect = Rect::new(x, 10.0, chip_w, tab_bar_h() - 13.0);
-                p.rounded_rect(rect, 9.0, *color);
-                let fitted = text.fit(&shown, 12.5, chip_w - 48.0);
+                let fitted = text.fit(&shown, 12.5, (cell_w - 48.0).max(12.0));
+                let fitted_w = text.width(&fitted, 12.5);
                 text.draw(
                     p,
                     &fitted,
-                    rect.x() + 12.0,
+                    mx(logical.x() + 12.0, fitted_w),
                     rect.center().y + 4.5,
                     12.5,
                     Color::rgb(0xff, 0xff, 0xff),
                 );
                 hit(app, rect, Action::GroupChip(*id));
-                // Edit dots, drawn geometry; registered after
-                // the chip hit so this zone wins the click.
-                let edit = Rect::new(rect.right() - 24.0, rect.y(), 24.0, rect.height());
+                // Edit dots at the logical trailing edge;
+                // registered after the chip hit so this zone
+                // wins the click.
+                let edit = mrect(Rect::new(
+                    logical.right() - 24.0,
+                    logical.y(),
+                    24.0,
+                    logical.height(),
+                ));
                 if edit.contains(app.hover) {
                     p.rounded_rect(
                         Rect::new(edit.x() + 2.0, edit.y() + 3.0, 20.0, edit.height() - 6.0),
@@ -3849,18 +4009,25 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                     );
                 }
                 hit(app, edit, Action::GroupEdit(*id));
-                x += chip_w + 6.0;
+                drop_cells.push(DropCell::Chip {
+                    group_id: *id,
+                    rect: StripRect::new(rect.x(), rect.y(), rect.width(), rect.height()),
+                });
+                x += cell_w + CELL_GAP;
             }
             Cell::Tab {
                 index: i,
                 title,
                 pinned,
                 internal,
+                group_id,
                 group_color,
             } => {
-                let tw = if *pinned { 46.0 } else { tab_w };
-                let rect = Rect::new(x, 7.0, tw, tab_bar_h() - 7.0);
+                let logical = Rect::new(x, 7.0, cell_w, tab_bar_h() - 7.0);
+                let rect = mrect(logical);
                 let is_active = *i == active;
+                let is_dragged = dragged_id
+                    .is_some_and(|id| app.session.tabs().get(*i).is_some_and(|tab| tab.id == id));
                 let fill = if is_active {
                     content_bg(app)
                 } else if rect.contains(app.hover) {
@@ -3869,9 +4036,16 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                     t.control
                 };
                 p.rounded_rect(rect, 9.0, fill);
-                if is_active {
+                if is_dragged {
+                    p.border(rect, 9.0, 2.0, CRAB);
+                } else if is_active {
                     p.fill_rect(
-                        Rect::new(rect.x() + 12.0, rect.y(), rect.width() - 24.0, 3.0),
+                        Rect::new(
+                            rect.x() + 12.0,
+                            rect.y(),
+                            (rect.width() - 24.0).max(0.0),
+                            3.0,
+                        ),
                         CRAB,
                     );
                 }
@@ -3881,73 +4055,181 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                         Rect::new(
                             rect.x() + 10.0,
                             rect.bottom() - 4.0,
-                            rect.width() - 20.0,
+                            (rect.width() - 20.0).max(0.0),
                             3.0,
                         ),
                         *color,
                     );
                 }
-                let cy = rect.center().y + 2.0;
-                if *internal {
-                    draw_crab(p, rect.x() + 17.0, cy + 1.0, 7.5, CRAB);
-                } else {
-                    icon_globe(p, Point::new(rect.x() + 17.0, cy), 7.5, t.text_muted);
-                }
-                if *pinned {
-                    icon_pin(p, Point::new(rect.right() - 13.0, cy), t.text_faint);
-                } else {
-                    let label = text.fit(title, 13.0, tw - 62.0);
-                    text.draw(
-                        p,
-                        &label,
-                        rect.x() + 30.0,
-                        cy + 4.5,
-                        13.0,
-                        if is_active { t.text } else { t.text_muted },
-                    );
-                    let close = Rect::new(rect.right() - 28.0, cy - 10.0, 20.0, 20.0);
-                    if close.contains(app.hover) {
-                        p.rounded_rect(close, 5.0, t.surface_hover);
+                // Reorder insertion bar on the logical edge the
+                // dragged tab would land against.
+                if let Some(DropTarget::Reorder { target, before }) = drag_target {
+                    if target == *i {
+                        let bar_logical_x = if before {
+                            logical.x() - 4.0
+                        } else {
+                            logical.right() + 1.0
+                        };
+                        p.fill_rect(
+                            Rect::new(
+                                mx(bar_logical_x, 3.0),
+                                logical.y() + 2.0,
+                                3.0,
+                                logical.height() - 4.0,
+                            ),
+                            CRAB,
+                        );
                     }
-                    icon_x(p, close.center(), 4.5, t.text_muted);
-                    hit(app, close, Action::CloseTab(*i));
                 }
+                let cy = rect.center().y + 2.0;
+                // Icon stays at the leading edge even icon-only,
+                // so it never collides with the close X.
+                let icon_cx = logical.x() + 17.0;
+                if *internal {
+                    draw_crab(p, mpt(icon_cx), cy + 1.0, 7.5, CRAB);
+                } else {
+                    icon_globe(p, Point::new(mpt(icon_cx), cy), 7.5, t.text_muted);
+                }
+                // Tab hit first, close hit after it, so the
+                // close zone wins its own clicks (Leap-16 fix:
+                // the close X was shadowed by the tab hit).
                 hit(app, rect, Action::Tab(*i));
-                x += tw + 6.0;
+                if *pinned {
+                    icon_pin(p, Point::new(mpt(logical.right() - 13.0), cy), t.text_faint);
+                } else {
+                    if cell_w >= 72.0 {
+                        let label = text.fit(title, 13.0, cell_w - 62.0);
+                        let label_w = text.width(&label, 13.0);
+                        text.draw(
+                            p,
+                            &label,
+                            mx(logical.x() + 30.0, label_w),
+                            cy + 4.5,
+                            13.0,
+                            if is_active { t.text } else { t.text_muted },
+                        );
+                    }
+                    if cell_w >= 48.0 {
+                        let close = mrect(Rect::new(logical.right() - 28.0, cy - 10.0, 20.0, 20.0));
+                        if close.contains(app.hover) {
+                            p.rounded_rect(close, 5.0, t.surface_hover);
+                        }
+                        icon_x(p, close.center(), 4.5, t.text_muted);
+                        hit(app, close, Action::CloseTab(*i));
+                    }
+                }
+                drop_cells.push(DropCell::Tab {
+                    index: *i,
+                    group_id: *group_id,
+                    pinned: *pinned,
+                    rect: StripRect::new(rect.x(), rect.y(), rect.width(), rect.height()),
+                });
+                x += cell_w + CELL_GAP;
             }
         }
     }
-    let new_rect = Rect::new(x + 2.0, 9.0, 34.0, 30.0);
-    if new_rect.contains(app.hover) {
+    let new_logical = Rect::new(x + 2.0, 9.0, 34.0, 30.0);
+    let new_rect = mrect(new_logical);
+    if drag_target == Some(DropTarget::UngroupToEnd) {
+        p.rounded_rect(new_rect, 8.0, t.surface_hover);
+        p.border(new_rect, 8.0, 2.0, CRAB);
+    } else if new_rect.contains(app.hover) {
         p.rounded_rect(new_rect, 8.0, t.surface_hover);
     }
     icon_plus(p, new_rect.center(), 7.0, t.text);
     hit(app, new_rect, Action::NewTab);
+    drop_cells.push(DropCell::NewTab {
+        rect: StripRect::new(
+            new_rect.x(),
+            new_rect.y(),
+            new_rect.width(),
+            new_rect.height(),
+        ),
+    });
+    app.strip_drop_cells = drop_cells;
     // Window caption hint (familiar Windows layout; the OS draws
-    // the real caption buttons above this strip in a framed window).
-    let label = format!(
-        "Crabby Browser  \u{b7}  {}",
-        crabby_browser::i18n::tabs_label(&app.locale, count)
-    );
-    text.draw_right(
-        p,
-        &label,
-        w - 16.0,
-        tab_bar_h() / 2.0 + 4.5,
-        12.5,
-        t.text_faint,
-    );
+    // the real caption buttons above this strip in a framed
+    // window). Hidden when the planner says it cannot fit.
+    if plan.caption_visible {
+        let label = format!(
+            "Crabby Browser  \u{b7}  {}",
+            crabby_browser::i18n::tabs_label(&app.locale, count)
+        );
+        if rtl {
+            text.draw(p, &label, 16.0, tab_bar_h() / 2.0 + 4.5, 12.5, t.text_faint);
+        } else {
+            text.draw_right(
+                p,
+                &label,
+                w - 16.0,
+                tab_bar_h() / 2.0 + 4.5,
+                12.5,
+                t.text_faint,
+            );
+        }
+    }
+}
+
+fn draw_drag_ghost(app: &App, text: &Text, p: &mut Painter) {
+    let t = app.theme;
+    // Drag ghost: the dragged tab follows the pointer so the
+    // drop target reads clearly in every theme.
+    if let Some(drag) = app.tab_drag.as_ref().filter(|d| d.active) {
+        if let Some(tab) = app.session.tabs().iter().find(|tab| tab.id == drag.tab_id) {
+            // Ghost hangs below the pointer so the drop target
+            // (chip ring / insertion bar) stays visible.
+            let ghost = Rect::new(app.hover.x - 80.0, app.hover.y + 14.0, 160.0, 32.0);
+            p.shadow(
+                ghost,
+                9.0,
+                Point::new(0.0, 3.0),
+                8.0,
+                Color::rgba(5, 10, 20, 90),
+            );
+            p.rounded_rect(ghost, 9.0, content_bg(app));
+            p.border(ghost, 9.0, 1.5, CRAB);
+            if let Some(gid) = tab.group_id {
+                if let Some(group) = app.session.group(gid) {
+                    let (r, g, b) = group.color.rgb();
+                    p.fill_rect(
+                        Rect::new(
+                            ghost.x() + 10.0,
+                            ghost.bottom() - 4.0,
+                            ghost.width() - 20.0,
+                            3.0,
+                        ),
+                        Color::rgb(r, g, b),
+                    );
+                }
+            }
+            let label = text.fit(tab.title(), 13.0, 128.0);
+            text.draw(
+                p,
+                &label,
+                ghost.x() + 14.0,
+                ghost.center().y + 4.5,
+                13.0,
+                t.text,
+            );
+        }
+    }
 }
 
 fn toolbar_button(
     app: &mut App,
     p: &mut Painter,
-    x: f32,
+    logical_x: f32,
+    w: f32,
     enabled: bool,
     action: Action,
     draw_icon: impl Fn(&mut Painter, Point, Color),
 ) {
     let t = app.theme;
+    let x = if app.rtl() {
+        mirror_x(logical_x, 36.0, w)
+    } else {
+        logical_x
+    };
     let rect = Rect::new(x, tab_bar_h() + 8.0, 36.0, 36.0);
     if enabled && rect.contains(app.hover) {
         p.rounded_rect(rect, 9.0, t.surface_hover);
@@ -3961,30 +4243,42 @@ fn toolbar_button(
 
 fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
+    let rtl = app.rtl();
+    let mx = |x: f32, width: f32| if rtl { mirror_x(x, width, w) } else { x };
+    let mpt = |x: f32| if rtl { w - x } else { x };
     chrome_panel(app, p, Rect::new(0.0, tab_bar_h(), w, toolbar_h()));
     let (can_back, can_fwd) = {
         let tab = app.session.active();
         (tab.can_go_back(), tab.can_go_forward())
     };
-    toolbar_button(app, p, 10.0, can_back, Action::Back, |p, c, col| {
-        icon_chevron(p, c, 8.0, 1.0, col)
+    // Back/forward chevrons point toward the leading/trailing
+    // edge, so they flip in RTL like every desktop browser.
+    let back_dir = if rtl { -1.0 } else { 1.0 };
+    toolbar_button(app, p, 10.0, w, can_back, Action::Back, |p, c, col| {
+        icon_chevron(p, c, 8.0, back_dir, col)
     });
-    toolbar_button(app, p, 50.0, can_fwd, Action::Forward, |p, c, col| {
-        icon_chevron(p, c, 8.0, -1.0, col)
+    toolbar_button(app, p, 50.0, w, can_fwd, Action::Forward, |p, c, col| {
+        icon_chevron(p, c, 8.0, -back_dir, col)
     });
-    toolbar_button(app, p, 90.0, true, Action::Reload, |p, c, col| {
+    toolbar_button(app, p, 90.0, w, true, Action::Reload, |p, c, col| {
         icon_reload(p, c, 8.0, col)
     });
-    toolbar_button(app, p, 130.0, true, Action::Home, |p, c, col| {
+    toolbar_button(app, p, 130.0, w, true, Action::Home, |p, c, col| {
         icon_home(p, c, 9.0, col)
     });
 
-    // Address pill.
-    let addr = Rect::new(
+    // Address pill (logical rect, mirrored for RTL).
+    let addr_logical = Rect::new(
         176.0,
         tab_bar_h() + 8.0,
         (w - 176.0 - 150.0).max(200.0),
         36.0,
+    );
+    let addr = Rect::new(
+        mx(addr_logical.x(), addr_logical.width()),
+        addr_logical.y(),
+        addr_logical.width(),
+        addr_logical.height(),
     );
     let addr_fill = if t.is_glass() {
         Color::rgb(0x10, 0x24, 0x40)
@@ -4002,12 +4296,13 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let url = app.session.active().current.url.clone();
     let secure = url.starts_with("https://");
     let internal = url.starts_with("crabby://");
+    let icon_cx = mpt(addr_logical.x() + 20.0);
     if internal {
-        draw_crab(p, addr.x() + 20.0, cy + 1.0, 7.5, CRAB);
+        draw_crab(p, icon_cx, cy + 1.0, 7.5, CRAB);
     } else if secure {
-        icon_lock(p, Point::new(addr.x() + 20.0, cy), GREEN);
+        icon_lock(p, Point::new(icon_cx, cy), GREEN);
     } else {
-        icon_globe(p, Point::new(addr.x() + 20.0, cy), 8.0, t.text_muted);
+        icon_globe(p, Point::new(icon_cx, cy), 8.0, t.text_muted);
     }
     let (shown, color) = if app.address.is_empty() && !app.address_focused {
         (app.tr("address_placeholder"), t.text_faint)
@@ -4015,21 +4310,37 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         (app.address.clone(), t.text)
     };
     let shown = text.fit(&shown, 14.0, addr.width() - 84.0);
-    text.draw(p, &shown, addr.x() + 38.0, cy + 5.0, 14.0, color);
+    let shown_w = text.width(&shown, 14.0);
+    text.draw(
+        p,
+        &shown,
+        mx(addr_logical.x() + 38.0, shown_w),
+        cy + 5.0,
+        14.0,
+        color,
+    );
     if app.address_focused {
-        let cx = addr.x() + 40.0 + text.width(&shown, 14.0);
+        let cx = addr_logical.x() + 40.0 + shown_w;
         // Ghost-text host completion (Leap-7): faint suffix,
         // caret stays after the typed text; Enter still
         // navigates the typed text unless a row is highlighted.
         if let Some(suffix) = app.omnibox.inline_completion() {
-            let suffix = text.fit(&suffix, 14.0, (addr.right() - 44.0 - cx).max(0.0));
-            text.draw(p, &suffix, cx + 2.0, cy + 5.0, 14.0, t.text_faint);
+            let suffix = text.fit(&suffix, 14.0, (addr_logical.right() - 44.0 - cx).max(0.0));
+            let suffix_w = text.width(&suffix, 14.0);
+            text.draw(
+                p,
+                &suffix,
+                mx(cx + 2.0, suffix_w),
+                cy + 5.0,
+                14.0,
+                t.text_faint,
+            );
         }
-        p.fill_rect(Rect::new(cx, cy - 9.0, 1.6, 18.0), CRAB);
+        p.fill_rect(Rect::new(mpt(cx), cy - 9.0, 1.6, 18.0), CRAB);
     }
     hit(app, addr, Action::AddressFocus);
-    // Star inside the pill's right end.
-    let star_rect = Rect::new(addr.right() - 38.0, cy - 14.0, 28.0, 28.0);
+    // Star inside the pill's trailing end.
+    let star_rect = Rect::new(mx(addr_logical.right() - 38.0, 28.0), cy - 14.0, 28.0, 28.0);
     let bookmarked = app.bookmarks.contains(&url);
     icon_star(
         p,
@@ -4040,25 +4351,36 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     );
     hit(app, star_rect, Action::Star);
 
-    // Right cluster: find, downloads, menu.
+    // Trailing cluster: find, downloads, menu.
     let rx = w - 138.0;
-    toolbar_button(app, p, rx, true, Action::FindToggle, |p, c, col| {
+    toolbar_button(app, p, rx, w, true, Action::FindToggle, |p, c, col| {
         icon_search(p, c, 9.0, col)
     });
     toolbar_button(
         app,
         p,
         rx + 42.0,
+        w,
         true,
         Action::DownloadsPage,
         |p, c, col| icon_download(p, c, 9.0, col),
     );
     if app.downloads.active_count() > 0 {
-        p.circle(Point::new(rx + 42.0 + 28.0, tab_bar_h() + 14.0), 5.0, CRAB);
+        p.circle(
+            Point::new(mpt(rx + 42.0 + 28.0), tab_bar_h() + 14.0),
+            5.0,
+            CRAB,
+        );
     }
-    toolbar_button(app, p, rx + 84.0, true, Action::MenuToggle, |p, c, col| {
-        icon_menu_dots(p, c, col)
-    });
+    toolbar_button(
+        app,
+        p,
+        rx + 84.0,
+        w,
+        true,
+        Action::MenuToggle,
+        |p, c, col| icon_menu_dots(p, c, col),
+    );
 }
 
 /// Address-bar suggestions dropdown (Leap-7): ranked local
@@ -4072,8 +4394,10 @@ fn draw_omnibox(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     if rows.is_empty() {
         return;
     }
-    let x = 176.0;
+    let rtl = app.rtl();
+    let mx = |x: f32, width: f32| if rtl { mirror_x(x, width, w) } else { x };
     let width = (w - 176.0 - 150.0).max(200.0);
+    let x = mx(176.0, width);
     let y = tab_bar_h() + 48.0;
     let row_h = 46.0;
     let panel = Rect::new(x, y, width, row_h * rows.len() as f32 + 8.0);
@@ -4089,13 +4413,16 @@ fn draw_omnibox(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             }
         }
         let cy = rect.center().y;
+        let icon_cx = if rtl {
+            rect.right() - 18.0
+        } else {
+            rect.x() + 18.0
+        };
         match row.source_key() {
-            "bookmark" => icon_star(p, Point::new(rect.x() + 18.0, cy), 8.0, CRAB, true),
-            "unread" | "reading" => {
-                icon_book(p, Point::new(rect.x() + 18.0, cy), 8.0, t.text_muted)
-            }
-            "search" => icon_search(p, Point::new(rect.x() + 18.0, cy), 8.0, t.text_muted),
-            _ => icon_globe(p, Point::new(rect.x() + 18.0, cy), 8.0, t.text_muted),
+            "bookmark" => icon_star(p, Point::new(icon_cx, cy), 8.0, CRAB, true),
+            "unread" | "reading" => icon_book(p, Point::new(icon_cx, cy), 8.0, t.text_muted),
+            "search" => icon_search(p, Point::new(icon_cx, cy), 8.0, t.text_muted),
+            _ => icon_globe(p, Point::new(icon_cx, cy), 8.0, t.text_muted),
         }
         let badge = match row.source_key() {
             "bookmark" => app.tr("bookmark"),
@@ -4105,7 +4432,11 @@ fn draw_omnibox(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             _ => app.tr("history"),
         };
         let badge_w = text.width(&badge, 11.0) + 16.0;
-        let badge_rect = Rect::new(rect.right() - badge_w - 10.0, cy - 11.0, badge_w, 22.0);
+        let badge_rect = if rtl {
+            Rect::new(rect.x() + 10.0, cy - 11.0, badge_w, 22.0)
+        } else {
+            Rect::new(rect.right() - badge_w - 10.0, cy - 11.0, badge_w, 22.0)
+        };
         p.rounded_rect(badge_rect, 11.0, t.control);
         p.border(badge_rect, 11.0, 1.0, t.border);
         text.draw_center(
@@ -4116,9 +4447,14 @@ fn draw_omnibox(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             11.0,
             t.text_muted,
         );
-        let text_w = (badge_rect.x() - rect.x() - 48.0).max(60.0);
+        let text_w = (rect.width() - badge_w - 58.0).max(60.0);
         let title = text.fit(&row.title(), 13.5, text_w);
-        text.draw(p, &title, rect.x() + 36.0, cy - 3.0, 13.5, t.text);
+        let title_x = if rtl {
+            rect.right() - 36.0 - text.width(&title, 13.5)
+        } else {
+            rect.x() + 36.0
+        };
+        text.draw(p, &title, title_x, cy - 3.0, 13.5, t.text);
         let detail = match row {
             OmniboxRow::Search { engine, .. } => {
                 format!("{} {}", app.tr("search_with"), engine.label())
@@ -4126,7 +4462,12 @@ fn draw_omnibox(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             OmniboxRow::Visit(s) => s.url.clone(),
         };
         let detail = text.fit(&detail, 11.5, text_w);
-        text.draw(p, &detail, rect.x() + 36.0, cy + 14.0, 11.5, t.text_muted);
+        let detail_x = if rtl {
+            rect.right() - 36.0 - text.width(&detail, 11.5)
+        } else {
+            rect.x() + 36.0
+        };
+        text.draw(p, &detail, detail_x, cy + 14.0, 11.5, t.text_muted);
         hit(app, rect, Action::SuggestionRow(i));
     }
 }
@@ -4142,6 +4483,8 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         .iter()
         .map(|b| (b.title.clone(), b.url.clone()))
         .collect();
+    let rtl = app.rtl();
+    let mx = |x: f32, width: f32| if rtl { mirror_x(x, width, w) } else { x };
     let mut x = 12.0;
     for (title, url) in items {
         let label = text.fit(&title, 12.5, 150.0);
@@ -4149,20 +4492,21 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         if x + chip_w > w - 300.0 {
             break;
         }
-        let rect = Rect::new(x, y + 5.0, chip_w, 24.0);
+        let rect = Rect::new(mx(x, chip_w), y + 5.0, chip_w, 24.0);
         if rect.contains(app.hover) {
             p.rounded_rect(rect, 7.0, t.surface_hover);
         }
-        icon_globe(
-            p,
-            Point::new(rect.x() + 13.0, rect.center().y),
-            6.5,
-            t.text_muted,
-        );
+        let icon_cx = if rtl {
+            rect.right() - 13.0
+        } else {
+            rect.x() + 13.0
+        };
+        icon_globe(p, Point::new(icon_cx, rect.center().y), 6.5, t.text_muted);
+        let label_w = text.width(&label, 12.5);
         text.draw(
             p,
             &label,
-            rect.x() + 24.0,
+            mx(x + 24.0, label_w),
             rect.center().y + 4.5,
             12.5,
             t.text,
@@ -4170,10 +4514,10 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         hit(app, rect, Action::Bookmark(url));
         x += chip_w + 4.0;
     }
-    // Theme segmented control, right aligned.
+    // Theme segmented control, trailing aligned.
     let seg_w = 64.0;
     let seg_x = w - 12.0 - seg_w * 3.0;
-    let track = Rect::new(seg_x, y + 5.0, seg_w * 3.0, 24.0);
+    let track = Rect::new(mx(seg_x, seg_w * 3.0), y + 5.0, seg_w * 3.0, 24.0);
     p.rounded_rect(track, 8.0, t.control);
     p.border(track, 8.0, 1.0, t.border);
     for (i, (kind, label)) in [
@@ -4184,7 +4528,7 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     .iter()
     .enumerate()
     {
-        let rect = Rect::new(seg_x + i as f32 * seg_w, y + 5.0, seg_w, 24.0);
+        let rect = Rect::new(mx(seg_x + i as f32 * seg_w, seg_w), y + 5.0, seg_w, 24.0);
         if app.theme.kind == *kind {
             suite::button_surface(
                 p,
@@ -4221,7 +4565,11 @@ fn draw_status(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     chrome_panel(app, p, Rect::new(0.0, y, w, status_h()));
     p.fill_rect(Rect::new(0.0, y, w, 1.0), t.border);
     let status = text.fit(&app.status, 12.0, (w - 460.0).max(120.0));
-    text.draw(p, &status, 14.0, y + 18.0, 12.0, t.text_muted);
+    if app.rtl() {
+        text.draw_right(p, &status, w - 14.0, y + 18.0, 12.0, t.text_muted);
+    } else {
+        text.draw(p, &status, 14.0, y + 18.0, 12.0, t.text_muted);
+    }
     let tab = app.session.active();
     let right = format!(
         "Zoom {:.0}%  ·  {} history  ·  {} bookmarks  ·  Tracking: {}",
@@ -4230,7 +4578,11 @@ fn draw_status(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app.bookmarks.len(),
         app.privacy.tracking_protection.label()
     );
-    text.draw_right(p, &right, w - 14.0, y + 18.0, 12.0, t.text_faint);
+    if app.rtl() {
+        text.draw(p, &right, 14.0, y + 18.0, 12.0, t.text_faint);
+    } else {
+        text.draw_right(p, &right, w - 14.0, y + 18.0, 12.0, t.text_faint);
+    }
 }
 
 fn column(content: Rect, max_w: f32) -> Rect {
@@ -6752,8 +7104,11 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         ("site-permissions", "site_permissions", ""),
         ("settings", "settings", ""),
     ];
+    let rtl = app.rtl();
+    // Menu hangs from the trailing edge: right in LTR, left
+    // in RTL (under the mirrored menu button).
     let rect = Rect::new(
-        w - 272.0,
+        if rtl { 16.0 } else { w - 272.0 },
         tab_bar_h() + toolbar_h() - 4.0,
         256.0,
         items.len() as f32 * 38.0 + 16.0 + 46.0,
@@ -6777,7 +7132,14 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         if row.contains(app.hover) {
             p.rounded_rect(row, 8.0, t.surface_hover);
         }
-        let c = Point::new(row.x() + 20.0, row.center().y);
+        let c = Point::new(
+            if rtl {
+                row.right() - 20.0
+            } else {
+                row.x() + 20.0
+            },
+            row.center().y,
+        );
         match *key {
             "history" => icon_clock(p, c, 8.0, t.text_muted),
             "bookmarks" => icon_star(p, c, 8.5, t.text_muted, false),
@@ -6790,23 +7152,46 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             "clear" => icon_shield(p, c, 8.0, t.text_muted),
             _ => icon_globe(p, c, 8.0, t.text_muted),
         }
-        text.draw(
-            p,
-            &app.tr(label),
-            row.x() + 40.0,
-            row.center().y + 4.5,
-            13.5,
-            t.text,
-        );
-        if !shortcut.is_empty() {
+        let menu_label = text.fit(&app.tr(label), 13.5, row.width() - 110.0);
+        if rtl {
             text.draw_right(
                 p,
-                shortcut,
-                row.right() - 12.0,
+                &menu_label,
+                row.right() - 40.0,
                 row.center().y + 4.5,
-                11.5,
-                t.text_faint,
+                13.5,
+                t.text,
             );
+        } else {
+            text.draw(
+                p,
+                &menu_label,
+                row.x() + 40.0,
+                row.center().y + 4.5,
+                13.5,
+                t.text,
+            );
+        }
+        if !shortcut.is_empty() {
+            if rtl {
+                text.draw(
+                    p,
+                    shortcut,
+                    row.x() + 12.0,
+                    row.center().y + 4.5,
+                    11.5,
+                    t.text_faint,
+                );
+            } else {
+                text.draw_right(
+                    p,
+                    shortcut,
+                    row.right() - 12.0,
+                    row.center().y + 4.5,
+                    11.5,
+                    t.text_faint,
+                );
+            }
         }
         hit(app, row, Action::MenuItem(key));
     }
@@ -6816,21 +7201,48 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         Rect::new(rect.x() + 12.0, zy - 2.0, rect.width() - 24.0, 1.0),
         t.border,
     );
-    text.draw(p, &app.tr("zoom"), rect.x() + 18.0, zy + 26.0, 13.5, t.text);
-    let minus = Rect::new(rect.right() - 148.0, zy + 4.0, 36.0, 32.0);
+    if rtl {
+        text.draw_right(
+            p,
+            &app.tr("zoom"),
+            rect.right() - 18.0,
+            zy + 26.0,
+            13.5,
+            t.text,
+        );
+    } else {
+        text.draw(p, &app.tr("zoom"), rect.x() + 18.0, zy + 26.0, 13.5, t.text);
+    }
+    // Zoom controls sit at the trailing side in both layouts.
+    let (minus_x, label_cx, plus_x, reset_x) = if rtl {
+        (
+            rect.x() + 112.0,
+            rect.x() + 88.0,
+            rect.x() + 28.0,
+            rect.x() + 66.0,
+        )
+    } else {
+        (
+            rect.right() - 148.0,
+            rect.right() - 88.0,
+            rect.right() - 64.0,
+            rect.right() - 110.0,
+        )
+    };
+    let minus = Rect::new(minus_x, zy + 4.0, 36.0, 32.0);
     button(app, text, p, minus, "-", false, Action::ZoomStep(-1));
     text.draw_center(
         p,
         &app.session.active().zoom_label(),
-        rect.right() - 88.0,
+        label_cx,
         zy + 26.0,
         13.5,
         t.text,
     );
-    let plus = Rect::new(rect.right() - 64.0, zy + 4.0, 36.0, 32.0);
+    let plus = Rect::new(plus_x, zy + 4.0, 36.0, 32.0);
     button(app, text, p, plus, "+", false, Action::ZoomStep(1));
     // Clicking the percentage resets to 100%.
-    let reset = Rect::new(rect.right() - 110.0, zy + 4.0, 44.0, 32.0);
+    let reset = Rect::new(reset_x, zy + 4.0, 44.0, 32.0);
     hit(app, reset, Action::ZoomReset);
 }
 
@@ -8133,6 +8545,8 @@ struct Args {
     lang: Option<String>,
     render: Option<String>,
     page: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
     demo: bool,
     once: bool,
     help: bool,
@@ -8143,11 +8557,11 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
-      Ctrl+Shift+L reading list,\n\
+      Ctrl+Shift+L reading list, Ctrl+Shift+Left/Right move tab,\n\
       Alt+Left/Right back/forward, Ctrl +/-/0 zoom (per-site), Ctrl+P print/PDF, F5 reload.\n";
 
 fn parse_theme(s: &str) -> Option<ThemeKind> {
@@ -8165,6 +8579,8 @@ fn parse_args() -> Args {
         lang: None,
         render: None,
         page: None,
+        width: None,
+        height: None,
         demo: false,
         once: false,
         help: false,
@@ -8182,6 +8598,8 @@ fn parse_args() -> Args {
             "--theme" => args.theme = it.next().and_then(|v| parse_theme(&v)),
             "--render" => args.render = it.next(),
             "--page" => args.page = it.next(),
+            "--width" => args.width = it.next().and_then(|v| v.parse().ok()),
+            "--height" => args.height = it.next().and_then(|v| v.parse().ok()),
             other if other.starts_with("--theme=") => {
                 args.theme = parse_theme(&other["--theme=".len()..])
             }
@@ -8190,6 +8608,12 @@ fn parse_args() -> Args {
             }
             other if other.starts_with("--page=") => {
                 args.page = Some(other["--page=".len()..].to_string())
+            }
+            other if other.starts_with("--width=") => {
+                args.width = other["--width=".len()..].parse().ok()
+            }
+            other if other.starts_with("--height=") => {
+                args.height = other["--height=".len()..].parse().ok()
             }
             other if !other.starts_with('-') => args.url = Some(other.to_string()),
             _ => {}
@@ -8496,12 +8920,95 @@ fn apply_page(app: &mut App, page: &str) {
                 app.open_group_editor(group.id);
             }
         }
+        "tabdrag" => {
+            // Leap-16 screenshot seed: tab-groups strip with an
+            // active drag of the Guide tab hovering the Rust
+            // chip (ghost + chip ring + drop hint in status).
+            apply_page(app, "tabgroups");
+            if let Some(group) = app
+                .session
+                .groups()
+                .iter()
+                .find(|g| g.name == "Rust")
+                .cloned()
+            {
+                let dragged = app.session.active_index();
+                let tab_id = app.session.tabs()[dragged].id;
+                if let Some(mut drag) = TabDrag::begin(dragged, tab_id, false, 1050.0, 24.0) {
+                    drag.active = true;
+                    drag.current = (338.0, 24.0);
+                    drag.target = DropTarget::Group(group.id);
+                    app.tab_drag = Some(drag);
+                }
+                app.hover = Point::new(338.0, 24.0);
+                app.status = format!("{}: {}", app.tr("drop_to_group"), group.label());
+            }
+        }
+        "tabgroups-narrow" => {
+            // Leap-16 screenshot seed for --width 760: three
+            // groups (one long-named) plus extra tabs, so the
+            // planner's compact/count-only chips and compact
+            // tabs are what the screenshot actually shows.
+            apply_page(app, "tabgroups");
+            for (url, title) in [
+                ("https://docs.example/reference", "Reference"),
+                ("https://docs.example/api", "API docs"),
+                ("https://mail.example/inbox", "Inbox"),
+            ] {
+                let last = app.session.tabs().len() - 1;
+                app.session.activate(last);
+                app.session.open_tab(NavEntry::new(url, title), false);
+            }
+            let docs: Vec<usize> = app
+                .session
+                .tabs()
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.current.url.contains("docs.example"))
+                .map(|(i, _)| i)
+                .collect();
+            app.session
+                .create_group(&docs, "Documentation and reference", GroupColor::Green);
+            let last = app.session.tabs().len() - 1;
+            app.session.activate(last);
+            app.sync_address();
+            app.status = app.tr("drag_tab_hint");
+        }
+        "rtl" => {
+            // Leap-16 screenshot seed: Arabic chrome over the
+            // tab-groups strip -- mirrored strip, toolbar,
+            // bookmarks bar and status bar.
+            app.set_language("ar");
+            apply_page(app, "tabgroups");
+            app.status = app.tr("drag_tab_hint");
+        }
+        "reading-meta" => {
+            // Leap-16 screenshot seed: reading list whose front
+            // item was saved with derived metadata (site/length
+            // tags + excerpt note), exactly as Save for later
+            // now stores it.
+            let paragraphs = vec![
+                "After a quiet winter, the tide pools below the lighthouse are busy again, and every rock pool now holds a small, determined tenant that keeps its neighbours honest.".to_string(),
+                "Biologists credit the mild spring and the new no-take zone along the eastern shore for a recovery they call the best in a decade of counting.".to_string(),
+                "Visitors are asked to look without lifting, because a turned rock is a roof removed and the tenants, however small, notice at once.".to_string(),
+            ];
+            app.reading_list.save_with_metadata(
+                "https://www.rust-lang.org/learn",
+                "Learn Rust - tide pool edition",
+                &paragraphs,
+                now_secs(),
+            );
+            app.navigate_input(InternalPage::ReadingList.url());
+            app.status = app.tr("saved_with_tags");
+        }
         _ => {}
     }
 }
 
-fn render_png(app: &mut App, text: &Text, path: &str) {
-    let (w, h) = (1280u32, 800u32);
+fn render_png(app: &mut App, text: &Text, path: &str, width: u32, height: u32) {
+    // Leap-16: render size is selectable so narrow-window
+    // strip QA (--width 760) is a real screenshot, not a claim.
+    let (w, h) = (width.clamp(320, 3840), height.clamp(320, 2160));
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
@@ -8579,7 +9086,23 @@ fn main() {
         if let Ok(scroll) = std::env::var("CRABBY_BROWSER_SCROLL") {
             app.page_scroll = scroll.parse::<f32>().unwrap_or(0.0).max(0.0);
         }
-        render_png(&mut app, &text, &path);
+        let width = args
+            .width
+            .or_else(|| {
+                std::env::var("CRABBY_BROWSER_WIDTH")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(1280);
+        let height = args
+            .height
+            .or_else(|| {
+                std::env::var("CRABBY_BROWSER_HEIGHT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(800);
+        render_png(&mut app, &text, &path, width, height);
         return;
     }
 
@@ -8613,6 +9136,47 @@ fn main() {
                 if app.scroll_drag.is_some() {
                     app.scrollbar_drag_to(app.hover);
                 }
+                if app.tab_drag.is_some() {
+                    let cells = app.strip_drop_cells.clone();
+                    let first_unpinned = app.session.tabs().iter().take_while(|t| t.pinned).count();
+                    let rtl = app.rtl();
+                    let (dragged_group, was_active) = {
+                        let drag = app.tab_drag.as_ref().unwrap();
+                        (
+                            app.session
+                                .tabs()
+                                .iter()
+                                .find(|t| t.id == drag.tab_id)
+                                .and_then(|t| t.group_id),
+                            drag.active,
+                        )
+                    };
+                    let (active, target) = {
+                        let drag = app.tab_drag.as_mut().unwrap();
+                        let active = drag.move_to(
+                            app.hover.x,
+                            app.hover.y,
+                            dragged_group,
+                            first_unpinned,
+                            rtl,
+                            &cells,
+                        );
+                        (active, drag.target)
+                    };
+                    if active && !was_active {
+                        app.status = app.tr("drag_tab_hint");
+                    }
+                    if active {
+                        if let DropTarget::Group(gid) = target {
+                            let label = app
+                                .session
+                                .group(gid)
+                                .map(|g| g.label())
+                                .unwrap_or_default();
+                            app.status = format!("{}: {label}", app.tr("drop_to_group"));
+                        }
+                    }
+                }
                 dirty = true;
             }
             Some(Event::MouseUp {
@@ -8620,6 +9184,10 @@ fn main() {
                 ..
             }) => {
                 if app.scroll_drag.take().is_some() {
+                    dirty = true;
+                }
+                if app.tab_drag.is_some() {
+                    app.finish_tab_drag();
                     dirty = true;
                 }
             }
@@ -8730,6 +9298,16 @@ fn main() {
                         .map(|(_, a)| a.clone());
                     match action {
                         Some(action) => {
+                            // Leap-16: a tab press may become a
+                            // drag; activation still happens now
+                            // (Chrome behavior), the drop applies
+                            // on pointer-up past the threshold.
+                            if let Action::Tab(i) = action {
+                                if let Some(tab) = app.session.tabs().get(i) {
+                                    app.tab_drag =
+                                        TabDrag::begin(i, tab.id, tab.pinned, pt.x, pt.y);
+                                }
+                            }
                             let was_menu = matches!(
                                 action,
                                 Action::MenuToggle | Action::ZoomStep(_) | Action::ZoomReset
@@ -8873,7 +9451,12 @@ fn main() {
                 } else {
                     match key {
                         Key::Escape => {
-                            if app.autofill_open {
+                            if app.tab_drag.as_ref().is_some_and(|d| d.active) {
+                                if let Some(drag) = app.tab_drag.as_mut() {
+                                    drag.cancel();
+                                }
+                                app.status = app.tr("drag_tab_hint");
+                            } else if app.autofill_open {
                                 app.autofill_open = false;
                             } else if app.print_open {
                                 app.print_open = false;
@@ -8964,6 +9547,8 @@ fn main() {
                             app.restore_scroll();
                             app.sync_address();
                         }
+                        Key::Left if primary && modifiers.shift => app.move_active_tab_visual(-1),
+                        Key::Right if primary && modifiers.shift => app.move_active_tab_visual(1),
                         Key::Left if modifiers.alt => app.go(-1),
                         Key::Right if modifiers.alt => app.go(1),
                         Key::F(5) => app.apply(Action::Reload),
