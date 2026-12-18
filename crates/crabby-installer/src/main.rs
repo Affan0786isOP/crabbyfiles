@@ -100,6 +100,15 @@ struct App {
     /// only here, masked when drawn, consumed by the execute
     /// dispatch, cleared on cancel/back/new run.
     passphrase: PassphraseEntry,
+    /// Full manifest digest as displayed on Summary (the
+    /// short form is rendered; this captures the exact plan
+    /// the user reviewed). Sealing, confirmation and
+    /// dispatch all refuse if the sealed run's digest is not
+    /// this one, so approval can never be a tautology
+    /// re-derived from the run itself. `None` until Summary
+    /// has rendered a sealable plan (and for the demo run,
+    /// which therefore cannot dispatch).
+    summary_digest: Option<String>,
 }
 
 impl App {
@@ -122,6 +131,7 @@ impl App {
             wizard: None,
             typed_device: String::new(),
             passphrase: PassphraseEntry::new(),
+            summary_digest: None,
         }
     }
 
@@ -136,6 +146,11 @@ impl App {
             // shows the LUKS passphrase entry surface.
             self.state.encrypt_root = true;
             if let Ok(mut run) = WizardRun::prepare(&self.state) {
+                // Demo only: no Summary approval exists, so
+                // summary_digest stays None and the dispatch
+                // handler refuses validate/execute for this
+                // run. The confirm below only binds the
+                // rendered Ready view.
                 let device = run.manifest().disk_device.clone();
                 let digest = run.manifest().digest_hex.clone();
                 self.typed_device = device.clone();
@@ -380,6 +395,27 @@ impl App {
             "nav:install" => {
                 match WizardRun::prepare(&self.state) {
                     Ok(run) => {
+                        // The sealed digest must be the one
+                        // Summary displayed for approval. If
+                        // choices changed after that render (or
+                        // Summary never rendered a sealable
+                        // plan), refuse and send the user back
+                        // to review, never silently re-approve.
+                        match &self.summary_digest {
+                            Some(shown) if *shown == run.manifest().digest_hex => {}
+                            Some(_) => {
+                                self.status =
+                                    "Plan changed after Summary showed its digest; review Summary again before installing"
+                                        .into();
+                                return;
+                            }
+                            None => {
+                                self.status =
+                                    "Review Summary so its plan digest is shown before installing"
+                                        .into();
+                                return;
+                            }
+                        }
                         self.wizard = Some(run);
                         self.typed_device.clear();
                         self.passphrase.clear();
@@ -393,7 +429,14 @@ impl App {
             }
             "run:confirm" => {
                 if let Some(run) = &mut self.wizard {
-                    let digest = run.manifest().digest_hex.clone();
+                    // Approved digest is the one captured from
+                    // the Summary display, not re-derived from
+                    // the run (that would approve itself).
+                    let Some(digest) = self.summary_digest.clone() else {
+                        self.status =
+                            "No Summary-approved digest; review Summary before confirming".into();
+                        return;
+                    };
                     match run.confirm(&self.typed_device.clone(), &digest) {
                         Ok(()) => {
                             // Land on the next thing the user
@@ -422,6 +465,16 @@ impl App {
             }
             "run:validate" | "run:execute" => {
                 if let Some(run) = &mut self.wizard {
+                    // Dispatch only the Summary-approved plan:
+                    // a demo run or a digest that drifted from
+                    // the displayed approval never reaches the
+                    // helper.
+                    if self.summary_digest.as_deref() != Some(run.manifest().digest_hex.as_str()) {
+                        self.status =
+                            "Sealed plan does not match the Summary-approved digest; review Summary again"
+                                .into();
+                        return;
+                    }
                     // Encrypting plan: the entry must be ready
                     // before dispatch, so the one-shot run is
                     // never burned on a secret refusal. Taking
@@ -474,6 +527,7 @@ impl App {
             }
             "run:back" => {
                 self.wizard = None;
+                self.summary_digest = None;
                 self.typed_device.clear();
                 self.passphrase.clear();
                 self.state.step = Step::Summary;
@@ -1626,6 +1680,12 @@ fn draw_installer(
                         // and preflight still refuses real execution.
                         match crabby_installer::build_manifest(&app.state) {
                             Ok(m) => {
+                                // Capture exactly what is
+                                // displayed for approval; seal /
+                                // confirm / dispatch compare
+                                // against this, never against a
+                                // digest re-derived later.
+                                app.summary_digest = Some(m.digest_hex.clone());
                                 let gates = crabby_installer::evaluate_preflight(
                                     &m,
                                     &crabby_installer::PreflightFacts::default(),
@@ -1634,6 +1694,7 @@ fn draw_installer(
                                 text.draw(p, &text.fit(&format!("Install manifest sha256:{}...  -  {} destructive job(s), real install refused ({} preflight gate(s) unmet)", m.short_digest(), m.destructive_jobs, gates), 12.0, cw - 32.0), x + 16.0, y + 72.0, 12.0, pal.muted);
                             }
                             Err(errors) => {
+                                app.summary_digest = None;
                                 text.draw(
                                     p,
                                     &text.fit(
@@ -1653,6 +1714,7 @@ fn draw_installer(
                         }
                     }
                     Err(report) => {
+                        app.summary_digest = None;
                         p.border(panel, 12.0, 1.2, pal.danger);
                         text.draw_bold(
                             p,
@@ -4606,6 +4668,48 @@ mod keyboard_nav_tests {
             "sealing focuses typed confirmation"
         );
         assert!(app.status.contains("confirm the target"), "{}", app.status);
+    }
+
+    #[test]
+    fn summary_digest_approval_is_not_a_tautology() {
+        let text = Text::load();
+        // Summary renders and captures the displayed digest.
+        let mut app = installer_at(Step::Summary);
+        app.state.erase_acknowledged = true;
+        frame(&mut app, &text);
+        let shown = app.summary_digest.clone().expect("summary digest captured");
+        assert_eq!(shown.len(), 64);
+        // A digest that drifted from what Summary showed
+        // refuses to seal, staying on Summary.
+        app.summary_digest = Some("0".repeat(64));
+        app.activate("nav:install");
+        assert_eq!(app.state.step, Step::Summary);
+        assert!(app.wizard.is_none());
+        assert!(app.status.contains("digest"), "{}", app.status);
+        // No captured approval at all also refuses.
+        app.summary_digest = None;
+        app.activate("nav:install");
+        assert_eq!(app.state.step, Step::Summary);
+        assert!(app.wizard.is_none());
+        // The displayed digest seals, and confirm binds to it.
+        app.summary_digest = Some(shown);
+        app.activate("nav:install");
+        assert_eq!(app.state.step, Step::Install);
+        let device = app.wizard.as_ref().unwrap().manifest().disk_device.clone();
+        app.typed_device = device;
+        // Tampering with the approval after sealing refuses
+        // confirmation (the run cannot approve itself).
+        app.summary_digest = Some("0".repeat(64));
+        app.activate("run:confirm");
+        assert!(
+            app.status.contains("digest") || app.status.contains("mismatch"),
+            "{}",
+            app.status
+        );
+        assert_eq!(
+            app.wizard.as_ref().unwrap().phase(),
+            &crabby_installer::wizard_run::RunPhase::AwaitingConfirmation
+        );
     }
 
     #[test]
