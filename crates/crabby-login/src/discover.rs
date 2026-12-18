@@ -28,6 +28,10 @@ pub const MAX_PASSWD_BYTES: u64 = 1024 * 1024;
 pub const MAX_PASSWD_USERS: usize = 512;
 pub const MAX_DESKTOP_BYTES: u64 = 64 * 1024;
 pub const MAX_SESSIONS: usize = 128;
+/// Per-directory listing bounds: a planted huge session
+/// directory must not exhaust memory or stall the greeter by
+/// sheer entry count before the session cap applies.
+const MAX_SESSION_ENTRIES_SCANNED: usize = 4096;
 const MAX_LINE_CHARS: usize = 4096;
 
 fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
@@ -277,18 +281,34 @@ pub fn session_dirs() -> Vec<(PathBuf, SessionKind)> {
 /// tests). Duplicate ids keep the first occurrence (so
 /// `/usr/local/share` wins over `/usr/share`). Sorted by name.
 pub fn discover_sessions_in(dirs: &[(PathBuf, SessionKind)]) -> Vec<DesktopSession> {
+    discover_sessions_capped(dirs, MAX_SESSION_ENTRIES_SCANNED, MAX_SESSIONS * 2)
+}
+
+fn discover_sessions_capped(
+    dirs: &[(PathBuf, SessionKind)],
+    max_scanned: usize,
+    max_paths: usize,
+) -> Vec<DesktopSession> {
     let mut sessions: Vec<DesktopSession> = Vec::new();
     for (dir, kind) in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().map(|e| e == "desktop").unwrap_or(false))
-            .collect();
+        // Cap during iteration, not after collecting every
+        // .desktop path: collecting first is exactly the
+        // unbounded allocation being refused.
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in entries.take(max_scanned) {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if path.extension().map(|e| e == "desktop").unwrap_or(false) {
+                paths.push(path);
+                if paths.len() >= max_paths {
+                    break;
+                }
+            }
+        }
         paths.sort();
-        paths.truncate(MAX_SESSIONS * 2);
         for path in paths {
             if sessions.len() >= MAX_SESSIONS {
                 break;
@@ -481,6 +501,35 @@ spoof:x:1006:1006:Evil\u{202e}Name:/home/spoof:/bin/zsh
                 .name,
             "EvilShell"
         );
+    }
+
+    #[test]
+    fn session_listing_is_bounded_during_iteration() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-login-listbounds-{}", std::process::id()));
+        let dir = base.join("wayland-sessions");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..20 {
+            std::fs::write(
+                dir.join(format!("s{i:02}.desktop")),
+                format!("[Desktop Entry]\nName=S{i:02}\nExec=s{i}\n"),
+            )
+            .unwrap();
+        }
+        // Path cap honoured even though 20 valid sessions exist.
+        let capped = discover_sessions_capped(&[(dir.clone(), SessionKind::Wayland)], 4096, 3);
+        assert_eq!(capped.len(), 3);
+        // Scanned cap honoured: scanning 2 entries yields at
+        // most 2 sessions however many files exist.
+        let scanned = discover_sessions_capped(&[(dir.clone(), SessionKind::Wayland)], 2, 256);
+        assert!(scanned.len() <= 2);
+        // Public entry point still finds all 20.
+        assert_eq!(
+            discover_sessions_in(&[(dir, SessionKind::Wayland)]).len(),
+            20
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
