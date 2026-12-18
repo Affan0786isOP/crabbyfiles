@@ -5,8 +5,8 @@ engine: own platform/render/text/ui crates, pure Rust, no C, no
 frameworks, no webview. Page rendering reuses `render::PdfDocument`
 read-only (xref streams, object streams, filters, fonts).
 
-Crabby PDF opens, searches, annotates, fills forms in, signs
-and prints PDFs with Crabby's own pure-Rust engine. It handles
+Crabby PDF opens, searches, annotates, fills forms in, signs,
+organizes pages and prints PDFs with Crabby's own pure-Rust engine. It handles
 encrypted and linearized files, optional-content layers,
 embedded attachments (including inline filespecs) and
 AcroForms, with keyboard/screen-reader semantics and
@@ -29,6 +29,7 @@ page.
 Keys: PageUp/PageDown/arrows navigate, Ctrl+F search (Aa case /
 W whole-word toggles in the search bar), Ctrl+plus / minus / 0
 zoom, Ctrl+P print setup, Ctrl+S save annotations, Ctrl+B bake,
+Ctrl+E organize pages,
 Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate view, Esc close
 dialog/search. The sidebar **Document tools** card wires Forms,
 Files (embedded attachments), Export text, Notes .md, Rotate,
@@ -45,7 +46,10 @@ layered, context-managed-layers, embedded-attachments, or
 navigation (page labels/links/properties) sample instead
 of the plain one; `CRABBY_PDF_RENDER_STATE=links|properties`
 shows those states;
-`CRABBY_PDF_RENDER_STATE=attachments` opens the Files dialog.
+`CRABBY_PDF_RENDER_STATE=attachments` opens the Files dialog;
+`CRABBY_PDF_RENDER_STATE=organize` opens the page organizer
+with a demo plan (last page first, blank inserted, page 1
+rotated in-file).
 
 ## What works (P1)
 
@@ -159,6 +163,16 @@ shows those states;
   page-label range, link/destination counts, encryption,
   and the XMP packet shown under its own heading so
   producer claims keep their provenance.
+- Page organization (Leap-3, Document tools > Organize or
+  Ctrl+E): reorder, delete, duplicate, rotate-in-file
+  (`/Rotate`, not just the view), insert blank pages and
+  extract a subset, saved as `<name>.organized.pdf` via an
+  incremental update (original bytes are a strict prefix,
+  never modified) with a flattened page tree; inherited
+  `/MediaBox`/`/CropBox`/`/Resources`/`/Rotate` are
+  materialized onto each page first. Annotations are
+  remapped into the copy's sidecar (dropped count reported).
+  Encrypted and signed documents are refused loudly.
 - Reading state persistence: recent files restore page,
   zoom, view rotation and sidebar tab per document
   (backward-compatible JSON).
@@ -200,6 +214,14 @@ shows those states;
   does not evaluate Zoom/Language/User `/AS` in `pdftotext`,
   where Crabby follows ISO 32000. Acrobat is not available
   on the QA VM, so no Acrobat layers result is claimed.
+- Page organization drops `/PageLabels` (index-keyed ranges
+  would lie after a reorder; warned), and outline entries,
+  named destinations, links and form widgets that pointed at
+  removed pages stay in the file but no longer resolve.
+  Duplicated pages share annotation objects with their
+  source. Merging pages from another document is not
+  implemented. The plan itself is session state; only the
+  saved copy persists.
 - No text editing. Form write-back appearances are Helvetica
   sized to the widget (document `/DA` font/colour and `/Q`
   alignment not reproduced; comb fields render as plain
@@ -218,6 +240,7 @@ shows those states;
 - `src/scan.rs` — outline/metadata/text scan (scope above)
 - `src/cmap.rs` — ToUnicode CMap parser/decoder (entry-capped)
 - `src/view.rs` — navigation, zoom/fit, rotation
+- `src/pages.rs` — page plan + incremental-update writer
 - `src/search.rs`, `src/annotations.rs`, `src/recent.rs`,
   `src/print.rs` — feature models, all unit-tested
 - `src/sample.rs` — generated sample PDFs (plain + object-stream)
@@ -238,7 +261,12 @@ confirmation for delete/clear/save; attachment metadata is
 read-only, attachment bytes need `can_read_text` and are
 audited by index/size only. Leap-2 verbs: `properties`,
 `list_links`, `follow_link` (internal only; external
-refused + audited), `goto_label`; the bus adapter in
+refused + audited), `goto_label`; Leap-3 verbs:
+`list_pages` (labels/sizes) and `organize_pages`
+(confirmation-gated; writes only to the host-configured
+output path from host-supplied source bytes, audited by
+counts, remapped annotation sidecar included); the bus
+adapter in
 `crates/crabby-agent` mirrors them. A host-reported
 unreadable sidecar is backed up before
 `save_annotations` writes, never clobbered. The PDF itself is never

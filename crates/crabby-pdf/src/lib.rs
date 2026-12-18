@@ -53,6 +53,10 @@
 //!   for encrypted PDFs (masked input, wrong-password retry
 //!   with attempt count, cancel; password used once, scrubbed,
 //!   never retained/logged/persisted)
+//! - [`pages`] — page organization (reorder/delete/duplicate/
+//!   rotate-in-file/insert blank/extract) as an incremental
+//!   update with a flattened page tree, inherited-attribute
+//!   materialization and annotation-sidecar remapping
 //! - [`print`] — print settings + page-range parsing + full
 //!   job planning (odd/even, reverse, collation, booklet
 //!   imposition, N-up; spooler is a later platform slice)
@@ -77,6 +81,7 @@ pub mod linearized;
 pub mod locale;
 pub mod optional_content;
 pub mod outline_nav;
+pub mod pages;
 pub mod password_prompt;
 pub mod print;
 pub mod recent;
@@ -86,7 +91,7 @@ pub mod search;
 pub mod sign;
 pub mod view;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LinkInfo};
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LinkInfo, PageInfo};
 pub use annotations::{
     backup_corrupt_sidecar, Annotation, AnnotationKind, AnnotationStore, EditHistory,
     HighlightColor, PageRect, MAX_ANNOTATIONS, MAX_RECTS_PER_ANNOTATION,
@@ -113,6 +118,10 @@ pub use outline_nav::{
     active_row, breadcrumb, collapse_key, group_hits_by_page, highlight_segments,
     next_section_page, outline_rows, prev_section_page, search_outline, section_progress,
     visible_rows, HitGroup, OutlineRow,
+};
+pub use pages::{
+    normalize_rotation, organize_pages, OrganizeOutcome, PageEntry, PageError, PagePlan,
+    PlanSummary, MAX_PLAN_PAGES,
 };
 pub use password_prompt::{password_rejected, password_required, scrub_password, PasswordPrompt};
 pub use print::{booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide};
