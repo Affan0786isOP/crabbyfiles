@@ -44,7 +44,17 @@
 //! the retained offset; a host resume request for an
 //! outbox file seeks the sender so only the suffix crosses.
 //! Without the granted cap, partials are cleaned up and
-//! transfers start at 0, as before. Evidence is fixture
+//! transfers start at 0, as before. Window control follows
+//! the same seam model in the other direction: with both a
+//! windows feed and a window-control file configured, the
+//! daemon offers `WINDOW_CONTROL`; validated host focus /
+//! close requests for windows in the current feed set are
+//! recorded to that file (a `#session <nonce>` header, then
+//! `seq<TAB>focus|close<TAB>id` lines, at most
+//! [`MAX_WINDOW_CONTROL_REQUESTS`] retained) for an operator
+//! bridge to act on — the daemon itself never focuses or
+//! closes anything. Requests for unknown ids are counted
+//! and refused without ending the session. Evidence is fixture
 //! hosts over real sockets; no live guest channel has been
 //! verified.
 
@@ -54,7 +64,7 @@ use crate::guest_agent::{
     MAX_TITLE_BYTES, MAX_WINDOWS,
 };
 use crate::guest_agent_client::{read_frame, write_frame, ClientSession, FrameReadError};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -97,6 +107,12 @@ pub const MAX_OUTBOX_ENTRIES: usize = 256;
 /// messages stay responsive during a large send.
 pub const FILE_CHUNK_BURST: usize = 16;
 
+/// Cap on host window-control requests retained in the seam
+/// file (and in memory). Older requests are dropped, never
+/// the newest: a bridge that falls behind acts on recent
+/// intent, and the sequence numbers make the gap visible.
+pub const MAX_WINDOW_CONTROL_REQUESTS: usize = 256;
+
 #[derive(Clone, Debug)]
 pub struct GuestAgentConfig {
     pub agent_name: String,
@@ -104,6 +120,12 @@ pub struct GuestAgentConfig {
     /// [`parse_windows_feed`]). `None` = windows cap not
     /// offered.
     pub windows_feed: Option<PathBuf>,
+    /// Window-control seam file: validated host focus/close
+    /// requests are recorded here for an operator bridge.
+    /// The `WINDOW_CONTROL` cap is offered only when this
+    /// and `windows_feed` are both set (requests are checked
+    /// against the feed set). `None` = cap not offered.
+    pub window_control_file: Option<PathBuf>,
     /// Clipboard bridge file. `None` = clipboard cap not
     /// offered.
     pub clipboard_file: Option<PathBuf>,
@@ -140,6 +162,7 @@ impl Default for GuestAgentConfig {
         Self {
             agent_name: "crabby-guest-agent".into(),
             windows_feed: None,
+            window_control_file: None,
             clipboard_file: None,
             drag_drop_dir: None,
             file_inbox_dir: None,
@@ -158,6 +181,9 @@ pub fn offered_caps(config: &GuestAgentConfig) -> u32 {
     let mut offered = caps::HEARTBEAT;
     if config.windows_feed.is_some() {
         offered |= caps::WINDOWS;
+        if config.window_control_file.is_some() {
+            offered |= caps::WINDOW_CONTROL;
+        }
     }
     if config.clipboard_file.is_some() {
         offered |= caps::CLIPBOARD;
@@ -380,6 +406,20 @@ pub struct GuestAgentReport {
     pub clipboard_received: u64,
     pub drag_offers_sent: u64,
     pub drag_offers_received: u64,
+    /// Validated host window-control requests (focus/close
+    /// for a window in the feed set) recorded to the seam
+    /// queue. A request whose seam rewrite failed still
+    /// counts here and in `window_control_errors`; it stays
+    /// queued for the next successful rewrite.
+    pub window_control_requests: u64,
+    /// Host window-control requests refused because the id
+    /// was not in the current feed set. Refusal never ends
+    /// the session and writes nothing to the seam.
+    pub window_control_refused: u64,
+    /// Window-control seam rewrite failures (subset of
+    /// `feed_errors`, like `drag_drop_errors`). The session
+    /// continues; the queue is retained in memory.
+    pub window_control_errors: u64,
     /// Outbox files the host confirmed stored (`FileStored`).
     pub files_sent: usize,
     /// Host->guest files verified and stored in the inbox.
@@ -547,18 +587,38 @@ fn inbound_flood_error() -> String {
     )
 }
 
-/// Atomically replace the clipboard seam file with inbound
-/// host clipboard bytes: temp file in the same directory,
-/// 0600 on Unix, rename over. A symlinked parent component
-/// is refused so a planted link cannot redirect the write;
-/// the seam file itself is replaced by rename, never
-/// followed.
-fn write_clipboard_file(path: &Path, data: &[u8]) -> Result<(), String> {
+/// Atomically replace a seam file: temp file in the same
+/// directory, 0600 on Unix, rename over. A symlinked parent
+/// component is refused so a planted link cannot redirect
+/// the write. When `refuse_symlinked_target` is set, a
+/// symlinked (or non-regular) seam file itself is refused
+/// too, matching the drag-drop seam writer; the clipboard
+/// writer historically replaces the link by rename and
+/// keeps that behavior.
+fn write_seam_file_atomic(
+    path: &Path,
+    data: &[u8],
+    what: &str,
+    refuse_symlinked_target: bool,
+) -> Result<(), String> {
+    if refuse_symlinked_target {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write {what} through symlink {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!("{} exists and is not a file", path.display()));
+            }
+        }
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    crate::detection::refuse_symlinked_dir_components(parent, "clipboard file parent directory")?;
+    crate::detection::refuse_symlinked_dir_components(parent, &format!("{what} parent directory"))?;
     let file_name = path
         .file_name()
         .ok_or_else(|| format!("{} has no file name", path.display()))?
@@ -610,9 +670,80 @@ fn write_clipboard_file(path: &Path, data: &[u8]) -> Result<(), String> {
         });
     }
     Err(format!(
-        "cannot create a unique clipboard temp file next to {}: {last_collision}",
+        "cannot create a unique {what} temp file next to {}: {last_collision}",
         path.display()
     ))
+}
+
+fn write_clipboard_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_seam_file_atomic(path, data, "clipboard file", false)
+}
+
+/// The window-control seam: validated host focus/close
+/// requests queued for an operator bridge, mirrored to the
+/// seam file on every change. The file is a
+/// `#session <nonce>` header (pid + start time, so a bridge
+/// can tell a restarted daemon's queue from the previous
+/// session's) followed by one `seq<TAB>focus|close<TAB>id`
+/// line per retained request, seq starting at 1. At most
+/// [`MAX_WINDOW_CONTROL_REQUESTS`] are retained, oldest
+/// dropped first.
+struct WindowControlSeam {
+    path: PathBuf,
+    nonce: String,
+    queue: VecDeque<(u64, &'static str, u32)>,
+    next_seq: u64,
+}
+
+impl WindowControlSeam {
+    /// Create the seam and atomically write the header-only
+    /// file, replacing whatever a previous session left:
+    /// stale requests must never be acted on as current.
+    fn start(path: &Path) -> Result<Self, String> {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seam = Self {
+            path: path.to_path_buf(),
+            nonce: format!("{}-{nanos}", std::process::id()),
+            queue: VecDeque::new(),
+            next_seq: 1,
+        };
+        seam.rewrite()?;
+        Ok(seam)
+    }
+
+    fn render(&self) -> String {
+        let mut text = format!("#session {}\n", self.nonce);
+        for (seq, action, id) in &self.queue {
+            text.push_str(&format!("{seq}\t{action}\t{id}\n"));
+        }
+        text
+    }
+
+    fn rewrite(&self) -> Result<(), String> {
+        write_seam_file_atomic(
+            &self.path,
+            self.render().as_bytes(),
+            "window-control file",
+            true,
+        )
+    }
+
+    /// Queue one validated request and rewrite the seam. On
+    /// a rewrite failure the request stays queued (the next
+    /// successful rewrite publishes it) and the error is
+    /// returned for the caller to count.
+    fn record(&mut self, action: &'static str, id: u32) -> Result<(), String> {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.queue.push_back((seq, action, id));
+        while self.queue.len() > MAX_WINDOW_CONTROL_REQUESTS {
+            self.queue.pop_front();
+        }
+        self.rewrite()
+    }
 }
 
 enum Inbound {
@@ -903,6 +1034,16 @@ where
         validate_file_dir(dir, "file outbox directory")?;
     }
 
+    // Window-control seam fails fast too: write the
+    // session header (replacing any previous session's
+    // queue) before the handshake, so a symlinked or
+    // unwritable target is an operator error up front, not
+    // a surprise on the first host request.
+    let mut window_control_seam: Option<WindowControlSeam> = match &config.window_control_file {
+        Some(path) => Some(WindowControlSeam::start(path)?),
+        None => None,
+    };
+
     let offered = offered_caps(config);
     let mut session = ClientSession::new(offered);
     let hello = session.hello(&config.agent_name)?;
@@ -989,6 +1130,9 @@ where
         clipboard_received: 0,
         drag_offers_sent: 0,
         drag_offers_received: 0,
+        window_control_requests: 0,
+        window_control_refused: 0,
+        window_control_errors: 0,
         files_sent: 0,
         files_received: 0,
         file_errors: 0,
@@ -1128,8 +1272,50 @@ where
                 Ok(Inbound::Message(msg)) => {
                     let is_shutdown = matches!(msg, AgentMessage::Shutdown { .. });
                     let is_error = matches!(msg, AgentMessage::Error { .. });
-                    session.accept_inbound(&msg)?;
+                    // Window-control requests are validated
+                    // here, against the negotiated cap and the
+                    // daemon's current feed set, rather than
+                    // by `accept_inbound`: a request for an
+                    // unknown id is refused and counted, and
+                    // must not end the session the way a
+                    // protocol violation does. An unnegotiated
+                    // request is still a protocol violation
+                    // and ends it, like every other cap.
+                    let window_control = match &msg {
+                        AgentMessage::WindowFocusRequest { id } => Some(("focus", *id)),
+                        AgentMessage::WindowCloseRequest { id } => Some(("close", *id)),
+                        _ => None,
+                    };
+                    if let Some((action, id)) = window_control {
+                        if negotiated & caps::WINDOW_CONTROL == 0 {
+                            return Err(format!(
+                                "window-{action}-request arrived but that capability \
+                                 was not negotiated"
+                            ));
+                        }
+                        match &mut window_control_seam {
+                            Some(seam) if windows.iter().any(|w| w.id == id) => {
+                                report.window_control_requests += 1;
+                                if seam.record(action, id).is_err() {
+                                    // Counted, never fatal (the
+                                    // drag-drop seam rule); the
+                                    // request stays queued for
+                                    // the next rewrite.
+                                    report.window_control_errors += 1;
+                                    report.feed_errors += 1;
+                                }
+                            }
+                            _ => {
+                                report.window_control_refused += 1;
+                            }
+                        }
+                    } else {
+                        session.accept_inbound(&msg)?;
+                    }
                     match &msg {
+                        // Handled above, before `accept_inbound`.
+                        AgentMessage::WindowFocusRequest { .. }
+                        | AgentMessage::WindowCloseRequest { .. } => {}
                         AgentMessage::Clipboard { data, .. } => {
                             if let Some(file) = &config.clipboard_file {
                                 write_clipboard_file(file, data)?;
@@ -1448,7 +1634,11 @@ where
                 next_heartbeat = Instant::now() + config.heartbeat_interval;
             }
 
-            if negotiated & caps::WINDOWS != 0 {
+            // Poll the feed when either cap needs it:
+            // WINDOWS announces changes, WINDOW_CONTROL
+            // checks requests against the current set even
+            // when the host granted control without windows.
+            if negotiated & (caps::WINDOWS | caps::WINDOW_CONTROL) != 0 {
                 if let Some(feed) = &config.windows_feed {
                     let stamp = seam_stamp(feed);
                     if !seam_unchanged(windows_stamp, stamp, SystemTime::now()) {
@@ -1457,9 +1647,11 @@ where
                                 windows_stamp = stamp;
                                 windows_error_tracker.record_ok();
                                 if current != windows {
-                                    for msg in diff_windows(&windows, &current) {
-                                        send(&mut writer, &mut session, &msg)?;
-                                        report.window_messages_sent += 1;
+                                    if negotiated & caps::WINDOWS != 0 {
+                                        for msg in diff_windows(&windows, &current) {
+                                            send(&mut writer, &mut session, &msg)?;
+                                            report.window_messages_sent += 1;
+                                        }
                                     }
                                     windows = current;
                                 }
@@ -2001,6 +2193,28 @@ mod tests {
             caps::HEARTBEAT | caps::FILE_TRANSFER | caps::FILE_RESUME
         );
         assert_eq!(GuestAgentConfig::default().file_max_bytes, MAX_FILE_BYTES);
+        // Window control needs both seams: feed alone and
+        // control file alone offer no control cap.
+        let feed_only = GuestAgentConfig {
+            windows_feed: Some(PathBuf::from("/tmp/feed")),
+            ..GuestAgentConfig::default()
+        };
+        assert_eq!(offered_caps(&feed_only), caps::HEARTBEAT | caps::WINDOWS);
+        let control_only = GuestAgentConfig {
+            window_control_file: Some(PathBuf::from("/tmp/control")),
+            ..GuestAgentConfig::default()
+        };
+        assert_eq!(offered_caps(&control_only), caps::HEARTBEAT);
+        let both = GuestAgentConfig {
+            windows_feed: Some(PathBuf::from("/tmp/feed")),
+            window_control_file: Some(PathBuf::from("/tmp/control")),
+            ..GuestAgentConfig::default()
+        };
+        assert_eq!(
+            offered_caps(&both),
+            caps::HEARTBEAT | caps::WINDOWS | caps::WINDOW_CONTROL
+        );
+        assert_eq!(GuestAgentConfig::default().window_control_file, None);
     }
 
     #[test]
@@ -2895,6 +3109,208 @@ mod tests {
             outbox.join("payload.bin").exists(),
             "file left in place, never renamed or deleted"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn window_control_seam_header_queue_and_refusals() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = file_test_dir("window-control-seam");
+        let seam_path = dir.join("control.txt");
+        // A previous session's queue is replaced at startup.
+        std::fs::write(&seam_path, "#session old\n1\tclose\t7\n").unwrap();
+        let mut seam = WindowControlSeam::start(&seam_path).unwrap();
+        let text = std::fs::read_to_string(&seam_path).unwrap();
+        let mut lines = text.lines();
+        let header = lines.next().unwrap();
+        assert!(
+            header.starts_with(&format!("#session {}-", std::process::id())),
+            "{header}"
+        );
+        assert_eq!(lines.next(), None, "header only at startup: {text:?}");
+        assert_eq!(
+            std::fs::metadata(&seam_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        seam.record("focus", 7).unwrap();
+        seam.record("close", 8).unwrap();
+        let text = std::fs::read_to_string(&seam_path).unwrap();
+        assert!(text.ends_with("1\tfocus\t7\n2\tclose\t8\n"), "{text:?}");
+
+        // Queue cap: oldest dropped, seq keeps increasing.
+        for _ in 0..MAX_WINDOW_CONTROL_REQUESTS {
+            seam.record("focus", 7).unwrap();
+        }
+        let text = std::fs::read_to_string(&seam_path).unwrap();
+        let request_lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(request_lines.len(), MAX_WINDOW_CONTROL_REQUESTS);
+        assert_eq!(request_lines[0], "3\tfocus\t7");
+        assert_eq!(
+            request_lines[MAX_WINDOW_CONTROL_REQUESTS - 1],
+            format!("{}\tfocus\t7", MAX_WINDOW_CONTROL_REQUESTS + 2)
+        );
+
+        // Symlinked target refused, victim untouched; the
+        // request stays queued for a later rewrite.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "victim").unwrap();
+        std::fs::remove_file(&seam_path).unwrap();
+        std::os::unix::fs::symlink(&victim, &seam_path).unwrap();
+        assert!(seam.record("close", 7).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
+        // Symlinked parent refused at startup too.
+        let dir_link = dir.join("link-dir");
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        assert!(WindowControlSeam::start(&dir_link.join("control.txt")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn window_control_config(dir: &Path) -> (GuestAgentConfig, PathBuf, PathBuf) {
+        let feed = dir.join("windows.txt");
+        let control = dir.join("control.txt");
+        std::fs::write(&feed, "7\tEditor\tfocused\n8\tTerminal\n").unwrap();
+        let config = GuestAgentConfig {
+            windows_feed: Some(feed.clone()),
+            window_control_file: Some(control.clone()),
+            heartbeat_interval: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(10),
+            max_runtime: Some(Duration::from_secs(10)),
+            ..GuestAgentConfig::default()
+        };
+        (config, feed, control)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn window_control_session_against_fake_host() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = file_test_dir("window-control-session");
+        let (config, _feed, control) = window_control_config(&dir);
+        std::fs::write(&control, "#session stale\n9\tclose\t7\n").unwrap();
+        let (host, guest) = UnixStream::pair().unwrap();
+        let guest_reader = guest.try_clone().unwrap();
+        let agent = std::thread::spawn(move || run_guest_agent(guest_reader, guest, &config));
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        // The header replaced the stale queue before hello.
+        host_handshake(
+            &mut host_read,
+            &mut host_write,
+            caps::HEARTBEAT | caps::WINDOWS | caps::WINDOW_CONTROL,
+        );
+        let text = std::fs::read_to_string(&control).unwrap();
+        assert!(text.starts_with("#session "), "{text:?}");
+        assert!(!text.contains("stale"), "{text:?}");
+        assert_eq!(text.lines().count(), 1, "header only: {text:?}");
+
+        host_send_msg(&mut host_write, &AgentMessage::WindowFocusRequest { id: 8 });
+        host_send_msg(&mut host_write, &AgentMessage::WindowCloseRequest { id: 7 });
+        // Unknown id: refused and counted, session survives
+        // (the shutdown after it is still honored).
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::WindowFocusRequest { id: 99 },
+        );
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::Shutdown {
+                reason: "test done".into(),
+            },
+        );
+        let report = agent.join().unwrap().unwrap();
+        assert_eq!(report.end_reason, EndReason::HostShutdown);
+        assert_eq!(report.window_control_requests, 2);
+        assert_eq!(report.window_control_refused, 1);
+        assert_eq!(report.window_control_errors, 0);
+        let text = std::fs::read_to_string(&control).unwrap();
+        let mut lines = text.lines();
+        assert!(lines.next().unwrap().starts_with("#session "));
+        assert_eq!(lines.next(), Some("1\tfocus\t8"));
+        assert_eq!(lines.next(), Some("2\tclose\t7"));
+        assert_eq!(lines.next(), None, "refused request not recorded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn window_control_unnegotiated_request_ends_session() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = file_test_dir("window-control-unnegotiated");
+        let (config, _feed, control) = window_control_config(&dir);
+        let (host, guest) = UnixStream::pair().unwrap();
+        let guest_reader = guest.try_clone().unwrap();
+        let agent = std::thread::spawn(move || run_guest_agent(guest_reader, guest, &config));
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        host_read
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        match host_read_msg(&mut host_read) {
+            AgentMessage::Hello { caps: offered, .. } => assert_eq!(
+                offered,
+                caps::HEARTBEAT | caps::WINDOWS | caps::WINDOW_CONTROL
+            ),
+            other => panic!("expected hello, got {}", other.describe()),
+        }
+        // Host grants windows but not window control.
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::HelloAck {
+                version: PROTOCOL_VERSION,
+                caps: caps::HEARTBEAT | caps::WINDOWS,
+                clipboard_max_bytes: 0,
+            },
+        );
+        host_send_msg(&mut host_write, &AgentMessage::WindowFocusRequest { id: 7 });
+        let err = agent.join().unwrap().unwrap_err();
+        assert!(err.contains("not negotiated"), "{err}");
+        let text = std::fs::read_to_string(&control).unwrap();
+        assert_eq!(text.lines().count(), 1, "nothing recorded: {text:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn window_control_seam_write_failure_is_counted_not_fatal() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = file_test_dir("window-control-write-failure");
+        let (config, _feed, control) = window_control_config(&dir);
+        let (host, guest) = UnixStream::pair().unwrap();
+        let guest_reader = guest.try_clone().unwrap();
+        let agent = std::thread::spawn(move || run_guest_agent(guest_reader, guest, &config));
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        host_handshake(
+            &mut host_read,
+            &mut host_write,
+            caps::HEARTBEAT | caps::WINDOWS | caps::WINDOW_CONTROL,
+        );
+        // Replace the seam with a symlink after startup: the
+        // rewrite is refused, counted, and the session lives.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "victim").unwrap();
+        std::fs::remove_file(&control).unwrap();
+        std::os::unix::fs::symlink(&victim, &control).unwrap();
+        host_send_msg(&mut host_write, &AgentMessage::WindowCloseRequest { id: 7 });
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::Shutdown {
+                reason: "test done".into(),
+            },
+        );
+        let report = agent.join().unwrap().unwrap();
+        assert_eq!(report.end_reason, EndReason::HostShutdown);
+        assert_eq!(report.window_control_requests, 1);
+        assert_eq!(report.window_control_refused, 0);
+        assert_eq!(report.window_control_errors, 1);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

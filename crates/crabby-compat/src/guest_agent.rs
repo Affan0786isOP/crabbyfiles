@@ -30,7 +30,14 @@
 //! arrive strictly in order from the accepted/resumed offset,
 //! and the receiver confirms storage only after the size and
 //! digest verify — contents are never printed by
-//! [`AgentMessage::describe`].
+//! [`AgentMessage::describe`]. Window control (kinds 19-20)
+//! is the one host->guest window direction: under the
+//! separately negotiated `WINDOW_CONTROL` capability the
+//! host may ask the guest to focus or close a window the
+//! guest previously announced open. A request is not an
+//! assertion — the guest's next window announcements remain
+//! the truth about focus and lifetime, and id 0 is refused
+//! structurally on both sides.
 
 use crate::vm::ClipboardPolicy;
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,8 +76,14 @@ pub mod caps {
     /// prefix. Negotiated separately so a peer that cannot seek
     /// its sender never has to.
     pub const FILE_RESUME: u32 = 1 << 5;
+    /// Host may send `WindowFocusRequest` (kind 19) /
+    /// `WindowCloseRequest` (kind 20) for windows the guest
+    /// announced open. Negotiated separately from `WINDOWS`:
+    /// announcing windows never by itself lets the host
+    /// drive them.
+    pub const WINDOW_CONTROL: u32 = 1 << 6;
     pub const KNOWN: u32 =
-        WINDOWS | CLIPBOARD | DRAG_DROP | HEARTBEAT | FILE_TRANSFER | FILE_RESUME;
+        WINDOWS | CLIPBOARD | DRAG_DROP | HEARTBEAT | FILE_TRANSFER | FILE_RESUME | WINDOW_CONTROL;
 }
 
 /// Receiver-side file-transfer policy, mirroring
@@ -190,6 +203,22 @@ pub enum AgentMessage {
     /// Idempotent: clearing when nothing is focused is accepted
     /// as a state assertion, not an error.
     WindowFocusCleared,
+    /// Host -> guest: focus the named window, which the guest
+    /// previously announced open. Only valid when
+    /// `WINDOW_CONTROL` was negotiated; `id` 0 is refused
+    /// structurally. The guest answers by announcing the
+    /// resulting focus (or not, if it cannot comply) — there
+    /// is no acknowledgement kind.
+    WindowFocusRequest {
+        id: u32,
+    },
+    /// Host -> guest: close the named window, which the guest
+    /// previously announced open. Same negotiation and id
+    /// rules as [`AgentMessage::WindowFocusRequest`]; the
+    /// guest answers with `WindowClosed` if it complies.
+    WindowCloseRequest {
+        id: u32,
+    },
     /// Clipboard contents crossing the boundary. `guest_to_host`
     /// picks the direction the policy is checked against.
     Clipboard {
@@ -299,6 +328,8 @@ impl AgentMessage {
             Self::FileAbort { .. } => 16,
             Self::FileStored { .. } => 17,
             Self::FileResume { .. } => 18,
+            Self::WindowFocusRequest { .. } => 19,
+            Self::WindowCloseRequest { .. } => 20,
         }
     }
 
@@ -387,6 +418,8 @@ impl AgentMessage {
                 reason,
             } => format!("file-abort id={transfer_id} reason={reason:?}"),
             Self::FileStored { transfer_id } => format!("file-stored id={transfer_id}"),
+            Self::WindowFocusRequest { id } => format!("window-focus-request id={id}"),
+            Self::WindowCloseRequest { id } => format!("window-close-request id={id}"),
         }
     }
 }
@@ -541,6 +574,17 @@ pub(crate) fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> R
     }
 }
 
+/// Structural window-control rule shared by encode and
+/// decode: id 0 is not a real window (the windows feed
+/// refuses it too), so a request naming it is malformed,
+/// not merely unknown.
+fn check_window_control_id(id: u32) -> Result<(), String> {
+    if id == 0 {
+        return Err("window-control request names window id 0".into());
+    }
+    Ok(())
+}
+
 /// Structural chunk rule shared by encode and decode: a chunk
 /// carries 1..=[`MAX_CHUNK_BYTES`] bytes and ends within the
 /// protocol file-size cap. (A zero-length file is offered with
@@ -615,6 +659,10 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             body.extend_from_slice(&id.to_le_bytes());
         }
         AgentMessage::WindowFocusCleared => {}
+        AgentMessage::WindowFocusRequest { id } | AgentMessage::WindowCloseRequest { id } => {
+            check_window_control_id(*id)?;
+            body.extend_from_slice(&id.to_le_bytes());
+        }
         AgentMessage::Clipboard {
             guest_to_host,
             format,
@@ -913,6 +961,16 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
                 offset,
             }
         }
+        19 => {
+            let id = r.u32()?;
+            check_window_control_id(id)?;
+            AgentMessage::WindowFocusRequest { id }
+        }
+        20 => {
+            let id = r.u32()?;
+            check_window_control_id(id)?;
+            AgentMessage::WindowCloseRequest { id }
+        }
         other => return Err(format!("unknown message kind {other}")),
     };
     r.done()?;
@@ -1152,6 +1210,40 @@ impl AgentSession {
         self.outbound_transfers.remove(&transfer_id).is_some()
     }
 
+    /// Validate one outbound (host -> guest) window-control
+    /// request before the driver sends it: the session must
+    /// be `Ready`, `WINDOW_CONTROL` must have been
+    /// negotiated, and the id must name a window currently
+    /// known open in this session (announced by the guest
+    /// and not yet closed). Structural rules (id 0) are
+    /// re-checked exactly as the wire decoder checks them,
+    /// so a constructed request is held to the same contract
+    /// as a decoded one. Any other message kind is refused:
+    /// this is not a general outbound validator. The driver
+    /// sends the frame itself; a request changes no session
+    /// state (the guest's announcements stay the truth).
+    pub fn check_window_control_request(&self, msg: &AgentMessage) -> Result<(), String> {
+        let (what, id) = match msg {
+            AgentMessage::WindowFocusRequest { id } => ("window-focus-request", *id),
+            AgentMessage::WindowCloseRequest { id } => ("window-close-request", *id),
+            other => {
+                return Err(format!(
+                    "{} is not a window-control request",
+                    other.describe()
+                ))
+            }
+        };
+        encode_message(msg)?;
+        if self.state != SessionState::Ready {
+            return Err(format!("{what} outside a ready session"));
+        }
+        self.require_cap(caps::WINDOW_CONTROL, what)?;
+        if !self.windows.contains(&id) {
+            return Err(format!("{what} for unknown window id {id}"));
+        }
+        Ok(())
+    }
+
     pub fn state(&self) -> SessionState {
         self.state
     }
@@ -1182,7 +1274,10 @@ impl AgentSession {
 
     /// Validate one inbound (guest -> host) message, returning
     /// the ack to send for a hello. Host-originated kinds
-    /// (`HelloAck`, host->guest clipboard) are refused inbound.
+    /// (`HelloAck`, host->guest clipboard, window-control
+    /// requests) are refused inbound; outbound window-control
+    /// requests are validated by
+    /// [`AgentSession::check_window_control_request`].
     /// File-transfer replies (`FileAccept`/`FileResume`/
     /// `FileStored`/`FileAbort`) are validated against outbound transfers
     /// recorded with the `note_file_*` methods.
@@ -1236,6 +1331,12 @@ impl AgentSession {
                     }
                     AgentMessage::HelloAck { .. } => {
                         return Err("hello-ack is host-originated, refused inbound".into())
+                    }
+                    AgentMessage::WindowFocusRequest { .. }
+                    | AgentMessage::WindowCloseRequest { .. } => {
+                        return Err(
+                            "window-control requests are host-originated, refused inbound".into(),
+                        )
                     }
                     AgentMessage::WindowOpened { id, .. } => {
                         self.require_cap(caps::WINDOWS, "window-opened")?;
@@ -1584,6 +1685,8 @@ mod tests {
                 transfer_id: 9,
                 offset: 3,
             },
+            AgentMessage::WindowFocusRequest { id: 7 },
+            AgentMessage::WindowCloseRequest { id: 7 },
         ];
         let mut stream = Vec::new();
         for msg in &messages {
@@ -2299,5 +2402,141 @@ mod tests {
         session
             .accept(&AgentMessage::FileStored { transfer_id: 8 }, &pol, &files)
             .unwrap();
+    }
+
+    #[test]
+    fn window_control_codec_and_validator() {
+        // Kinds 19/20 round-trip and describe stably.
+        for (msg, kind, described) in [
+            (
+                AgentMessage::WindowFocusRequest { id: 7 },
+                19u8,
+                "window-focus-request id=7",
+            ),
+            (
+                AgentMessage::WindowCloseRequest { id: 7 },
+                20u8,
+                "window-close-request id=7",
+            ),
+        ] {
+            let frame = encode_message(&msg).unwrap();
+            assert_eq!(frame[4], kind);
+            assert_eq!(msg.describe(), described);
+            assert_eq!(decode_frame(&frame).unwrap().0, msg);
+        }
+        // Id 0 refused on encode and on the wire.
+        for msg in [
+            AgentMessage::WindowFocusRequest { id: 0 },
+            AgentMessage::WindowCloseRequest { id: 0 },
+        ] {
+            assert!(encode_message(&msg).unwrap_err().contains("id 0"));
+        }
+        for kind in [19u8, 20] {
+            let mut body = vec![kind];
+            body.extend_from_slice(&0u32.to_le_bytes());
+            let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(&body);
+            assert!(decode_frame(&frame).unwrap_err().contains("id 0"));
+            // Trailing bytes after a valid id refused too.
+            let mut body = vec![kind];
+            body.extend_from_slice(&7u32.to_le_bytes());
+            body.push(0);
+            let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(&body);
+            assert!(decode_frame(&frame).unwrap_err().contains("trailing"));
+        }
+
+        let pol = policy();
+        let files = FileTransferPolicy::disabled();
+        let focus = AgentMessage::WindowFocusRequest { id: 1 };
+        let close = AgentMessage::WindowCloseRequest { id: 1 };
+        // Not ready: before hello, and after shutdown.
+        let mut session = AgentSession::new();
+        assert!(session
+            .check_window_control_request(&focus)
+            .unwrap_err()
+            .contains("ready"));
+        session
+            .accept(&hello(caps::WINDOWS | caps::WINDOW_CONTROL), &pol, &files)
+            .unwrap();
+        // Negotiated but the window is not known open yet.
+        assert!(session
+            .check_window_control_request(&focus)
+            .unwrap_err()
+            .contains("unknown window id 1"));
+        session
+            .accept(
+                &AgentMessage::WindowOpened {
+                    id: 1,
+                    title: "App".into(),
+                },
+                &pol,
+                &files,
+            )
+            .unwrap();
+        session.check_window_control_request(&focus).unwrap();
+        session.check_window_control_request(&close).unwrap();
+        // A request changes no state: still known open, and a
+        // non-request kind is refused by this validator.
+        assert_eq!(session.open_windows(), 1);
+        assert!(session
+            .check_window_control_request(&AgentMessage::WindowFocused { id: 1 })
+            .is_err());
+        // Constructed id 0 refused even in a ready session.
+        assert!(session
+            .check_window_control_request(&AgentMessage::WindowFocusRequest { id: 0 })
+            .unwrap_err()
+            .contains("id 0"));
+        // Once the guest closes it, requests are unknown again.
+        session
+            .accept(&AgentMessage::WindowClosed { id: 1 }, &pol, &files)
+            .unwrap();
+        assert!(session.check_window_control_request(&close).is_err());
+        // Inbound requests are host-originated: refused even
+        // with the cap negotiated and the window open.
+        session
+            .accept(
+                &AgentMessage::WindowOpened {
+                    id: 2,
+                    title: "App".into(),
+                },
+                &pol,
+                &files,
+            )
+            .unwrap();
+        assert!(session
+            .accept(&AgentMessage::WindowFocusRequest { id: 2 }, &pol, &files)
+            .unwrap_err()
+            .contains("host-originated"));
+        session
+            .accept(
+                &AgentMessage::Shutdown {
+                    reason: "done".into(),
+                },
+                &pol,
+                &files,
+            )
+            .unwrap();
+        assert!(session
+            .check_window_control_request(&AgentMessage::WindowFocusRequest { id: 2 })
+            .unwrap_err()
+            .contains("ready"));
+
+        // WINDOWS alone does not negotiate window control.
+        let mut bare = AgentSession::new();
+        bare.accept(&hello(caps::WINDOWS), &pol, &files).unwrap();
+        bare.accept(
+            &AgentMessage::WindowOpened {
+                id: 1,
+                title: "App".into(),
+            },
+            &pol,
+            &files,
+        )
+        .unwrap();
+        assert!(bare
+            .check_window_control_request(&focus)
+            .unwrap_err()
+            .contains("not negotiated"));
     }
 }
