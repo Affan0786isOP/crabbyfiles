@@ -228,13 +228,21 @@ real partitioning, or booting; the QEMU install harness
   validates and audits; `--execute` refuses, and only the
   sandbox backend runs jobs, against a file-backed image and
   target-root directory. `execute_real`
-  still refuses unconditionally, and GUI preflight still
-  reports `helper-missing` until the GUI invokes the helper
-  under polkit authorisation (owed wiring).
-- Peer-credential checking on the socket is owed (no libc
-  binding in this pure-std build); the current boundary is the
-  0600 socket in a caller-owned directory plus polkit, and
-  validation trusts nothing from the caller either way.
+  still refuses unconditionally. The GUI side is wired:
+  `helper_client` invokes the helper under polkit, and
+  `wizard_run::WizardRun` bridges the wizard model to it
+  (seal, typed-device/digest confirmation binding checked
+  through the helper's own parser, validate/execute
+  dispatch, helper events mapped onto Install progress,
+  refusal explanations, cancel only before dispatch — the
+  one-shot helper cannot be recalled). The rendered Install
+  step consuming `WizardRun` is still owed.
+- Peer-credential checking on the socket is implemented
+  (SO_PEERCRED via direct `getsockopt`, exact-match
+  `--allow-uid`/`PKEXEC_UID` policy checked before the
+  request is read, peer recorded in the audit log;
+  platforms without SO_PEERCRED fail closed), on top of the
+  0600 socket in a private directory plus polkit.
 - This implementation has not been security-reviewed. The
   polkit action is shipped in the live image but has never
   been exercised against a real polkit daemon.
