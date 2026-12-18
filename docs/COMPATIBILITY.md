@@ -160,8 +160,10 @@ gaming import <settings.txt> [--program <exe>]`.
   foreign/missing/shallow targets are refused, and symlinks
   inside the tree are unlinked, never followed. Evidence is
   fixture trees only; no real user prefix has been deleted.
-- No disk-image creation, ISO download, Windows licensing, or
-  guest-agent communication. A user-supplied ISO can be checked
+- Disk-image creation is planning only (`image create`, dry-run:
+  qcow2/raw, size bounds, no-overwrite/mislabelled-extension
+  refusals; nothing is created). No ISO download or Windows
+  licensing. A user-supplied ISO can be checked
   read-only (`media inspect`): ISO9660 volume label, declared
   vs actual size (truncation named), El Torito boot record,
   bounded root listing with Windows install-media markers
