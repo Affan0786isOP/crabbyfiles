@@ -1022,8 +1022,14 @@ app, the testing still owed before the app can be called done.
       PCI hardware (current evidence is VM + fixtures only)
 - [ ] Update channel design + proof (gate 6): Debian +
       Crabby repo; signing/spending need Roshan
-- [ ] Screen-reader/keyboard pass over installer wizard steps
-      with probed (non-demo) data states
+- [x] Screen-reader/keyboard model over installer wizard
+      steps with probed (non-demo) data states (2026-12-18,
+      glint): `a11y.rs` per-step roles/labels/focus order/
+      shortcuts/live-region announcements, `--a11y-tree`
+      dump over demo and probed state; installer 148 tests
+- [ ] Rendered screen-reader pass (Orca/AT-SPI) over the
+      installer wizard on a live session; platform
+      accessibility bridge for the Crabby UI engine
 
 ## Explorer Leap-5 group-by + multi-key sort (2026-12-18, chief)
 - [x] Core grouped_visible_order + grouped geometry

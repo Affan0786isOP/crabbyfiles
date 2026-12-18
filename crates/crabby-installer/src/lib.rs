@@ -24,6 +24,7 @@
 //! Rust, no new dependencies, no emojis (icons are drawn
 //! vector shapes).
 
+pub mod a11y;
 pub mod app_install;
 pub mod configgen;
 pub mod firstboot;
