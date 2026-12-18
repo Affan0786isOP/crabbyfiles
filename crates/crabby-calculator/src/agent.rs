@@ -529,6 +529,150 @@ impl AgentApi {
         result
     }
 
+    /// Exact rational parse/normalise (Leap-4): `"22/7"`,
+    /// `"-1.25"` (exact  -5/4), `"3e-2"`. Returns the
+    /// normalised rational; overflow/hostile input errors.
+    pub fn rational(&mut self, text: &str, now: i64) -> Result<crate::numeric::Rational, String> {
+        self.read_gate("rational", now)?;
+        let result = crate::numeric::Rational::parse(text).ok_or_else(|| {
+            "not an exact rational literal (p/q, integer, or finite decimal)".to_string()
+        });
+        self.log(
+            now,
+            "rational",
+            match &result {
+                Ok(r) => format!("{text} = {r}"),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Solve a small linear system typed as rows separated by
+    /// `;` with the right-hand side after `|`, e.g.
+    /// `"2,1; 1,3 | 5,10"`. Singular systems error honestly.
+    pub fn matrix_solve(&mut self, text: &str, now: i64) -> Result<Vec<f64>, String> {
+        self.read_gate("matrix_solve", now)?;
+        if text.len() > 64 * 1024 {
+            self.log(
+                now,
+                "matrix_solve",
+                "refused: input too long".into(),
+                false,
+                "no state changed",
+            );
+            return Err("input too long".into());
+        }
+        let result = (|| {
+            let (matrix_part, rhs_part) = text.split_once('|').ok_or_else(|| {
+                "matrix_solve needs rows ';'-separated and rhs after '|'".to_string()
+            })?;
+            let rows: Vec<Vec<f64>> = matrix_part
+                .split(';')
+                .map(|r| parse_dataset(r.trim()))
+                .collect::<Result<_, _>>()?;
+            let refs: Vec<&[f64]> = rows.iter().map(|r| r.as_slice()).collect();
+            let matrix = crate::numeric::Matrix::from_rows(&refs)
+                .ok_or_else(|| "invalid matrix (ragged, non-finite, or over 32x32)".to_string())?;
+            let rhs = parse_dataset(rhs_part.trim())?;
+            matrix
+                .solve(&rhs)
+                .ok_or_else(|| "system is singular or ill-conditioned".to_string())
+        })();
+        self.log(
+            now,
+            "matrix_solve",
+            match &result {
+                Ok(x) => format!("solution {x:?}"),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Least-squares polynomial fit: xs and ys as typed
+    /// datasets, degree capped at 10.
+    pub fn poly_fit(
+        &mut self,
+        xs_text: &str,
+        ys_text: &str,
+        degree: usize,
+        now: i64,
+    ) -> Result<crate::numeric::PolyFit, String> {
+        self.read_gate("poly_fit", now)?;
+        if xs_text.len() > 64 * 1024 || ys_text.len() > 64 * 1024 {
+            self.log(
+                now,
+                "poly_fit",
+                "refused: input too long".into(),
+                false,
+                "no state changed",
+            );
+            return Err("input too long".into());
+        }
+        let result = (|| {
+            let xs = parse_dataset(xs_text)?;
+            let ys = parse_dataset(ys_text)?;
+            crate::numeric::polynomial_regression(&xs, &ys, degree).ok_or_else(|| {
+                "poly_fit undefined (mismatched/short data, degree over 10, or singular)"
+                    .to_string()
+            })
+        })();
+        self.log(
+            now,
+            "poly_fit",
+            match &result {
+                Ok(f) => format!(
+                    "degree {degree} fit R^2 = {} rmse = {}",
+                    f.r_squared, f.rmse
+                ),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Safeguarded (Illinois) root of an expression in x on a
+    /// sign-changing bracket.
+    pub fn root_bracket(
+        &mut self,
+        expr: &str,
+        lo: f64,
+        hi: f64,
+        now: i64,
+    ) -> Result<crate::numeric::RootResult, String> {
+        self.read_gate("root_bracket", now)?;
+        if expr.len() > MAX_EXPRESSION_BYTES || recursion_depth(expr) > MAX_EXPRESSION_DEPTH {
+            self.log(
+                now,
+                "root_bracket",
+                "expression too large/deep".into(),
+                false,
+                "no state changed",
+            );
+            return Err("expression too large or too deeply nested".into());
+        }
+        let result = crate::numeric::illinois_root(expr, lo, hi, 1e-12)
+            .ok_or_else(|| "no sign-changing bracket or evaluation failed".to_string());
+        self.log(
+            now,
+            "root_bracket",
+            match &result {
+                Ok(r) => format!("{expr} root {} residual {}", r.root, r.residual),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -730,6 +874,50 @@ impl AgentApi {
             ActionInfo::new(
                 "quadratic",
                 "Roots of a*x^2 + b*x + c (complex pair included)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "rational",
+                "Parse/normalise an exact rational literal",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "matrix_solve",
+                "Solve a small linear system (';' rows, rhs after '|')",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "poly_fit",
+                "Least-squares polynomial fit (degree <= 10)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "root_bracket",
+                "Safeguarded root of an expression in x on a bracket",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -1247,5 +1435,32 @@ mod tests {
         assert!(denied.factor(360, 1).is_err());
         assert!(denied.anova("1,2; 3,4", 1).is_err());
         assert!(denied.quadratic(1.0, 0.0, -1.0, 1).is_err());
+    }
+
+    #[test]
+    fn leap4_numeric_actions() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(api.rational("22/7", 1).unwrap().to_string(), "22/7");
+        assert_eq!(api.rational("-1.25", 2).unwrap().to_string(), "-5/4");
+        assert!(api.rational("1/0", 3).is_err());
+        let x = api.matrix_solve("2,1; 1,3 | 5,10", 4).unwrap();
+        assert!((x[0] - 1.0).abs() < 1e-12 && (x[1] - 3.0).abs() < 1e-12);
+        assert!(api.matrix_solve("1,2; 2,4 | 1,2", 5).is_err());
+        assert!(api.matrix_solve("1,2", 6).is_err());
+        let fit = api.poly_fit("0,1,2,3", "1,3,7,13", 2, 7).unwrap();
+        assert!(fit.r_squared > 0.999999);
+        assert!(api.poly_fit("0,1", "1", 1, 8).is_err());
+        let root = api.root_bracket("x^2 - 2", 0.0, 2.0, 9).unwrap();
+        assert!((root.root - 2.0f64.sqrt()).abs() < 1e-9);
+        assert!(api.root_bracket("x^2 + 1", -1.0, 1.0, 10).is_err());
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for want in ["rational", "matrix_solve", "poly_fit", "root_bracket"] {
+            assert!(names.contains(&want), "{want} in {names:?}");
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.rational("1/2", 1).is_err());
+        assert!(denied.matrix_solve("1 | 1", 1).is_err());
+        assert!(denied.poly_fit("1,2", "1,2", 1, 1).is_err());
+        assert!(denied.root_bracket("x", -1.0, 1.0, 1).is_err());
     }
 }
