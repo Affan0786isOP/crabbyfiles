@@ -142,6 +142,7 @@ impl<R> BoundedLineReader<R> {
 
 impl<R: std::io::BufRead> std::io::Read for BoundedLineReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::BufRead as _;
         let available = self.fill_buf()?;
         let n = available.len().min(buf.len());
         buf[..n].copy_from_slice(&available[..n]);
