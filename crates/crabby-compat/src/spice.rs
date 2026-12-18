@@ -299,7 +299,7 @@ pub fn read_ticket_file(path: &Path) -> Result<String, String> {
         ));
     }
     let mut buf = Vec::new();
-    std::fs::File::open(path)
+    open_no_follow(path)
         .and_then(|f| f.take(4097).read_to_end(&mut buf))
         .map_err(|e| format!("cannot read ticket file {}: {e}", path.display()))?;
     if buf.len() > 4096 {
@@ -322,6 +322,35 @@ pub fn read_ticket_file(path: &Path) -> Result<String, String> {
         ));
     }
     Ok(ticket.to_string())
+}
+
+/// Open without following a final symlink, closing the
+/// stat-then-open swap window (Remy, #400). O_NOFOLLOW values:
+/// Linux 0o400000, macOS/BSD 0x0100; other platforms fall back
+/// to the symlink_metadata check above.
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    // The opened object itself must be a regular file (a FIFO
+    // swapped in after the stat would otherwise block the read;
+    // O_NOFOLLOW already refuses a swapped-in symlink).
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ticket file is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(test)]

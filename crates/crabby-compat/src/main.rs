@@ -41,7 +41,10 @@ use crabby_compat::qmp::{
 };
 use crabby_compat::qmp_transport::qmp_exec_unix;
 use crabby_compat::spice::{plan_spice, read_ticket_file, SpiceDisplay, SpiceListen, SpiceRequest};
-use crabby_compat::vfio::{plan_passthrough, probe_iommu_groups, PassthroughRequest, PciAddress, execute_vfio_steps, load_prepared_state, restore_steps_for, save_prepared_state};
+use crabby_compat::vfio::{
+    execute_vfio_steps, load_prepared_state, plan_passthrough, probe_iommu_groups,
+    restore_steps_for, save_prepared_state, PassthroughRequest, PciAddress,
+};
 use crabby_compat::virtio_serial::{plan_virtio_serial, VirtioSerialRequest};
 use crabby_compat::vm::{
     build_vm_plan, detect_qemu, detect_virtiofsd, ClipboardPolicy, GuestOs, HostCaps,
