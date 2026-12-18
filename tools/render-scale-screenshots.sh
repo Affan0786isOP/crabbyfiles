@@ -11,6 +11,10 @@
 # reproducible. Requires the debug binary and python3 with
 # Pillow for palette quantization, like the suite script.
 set -eu
+if [ $# -ne 0 ]; then
+  echo "usage: render-scale-screenshots.sh (no arguments)" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build -q -p crabby-notes

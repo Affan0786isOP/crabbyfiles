@@ -12,6 +12,14 @@ Output: screenshots/compatibility/depth-{light,dark,glass}.png
 """
 import os
 import subprocess
+import sys
+
+# Strict args before the Pillow import / any cargo build or PNG
+# write: argv was ignored entirely, so --bogus rendered anyway.
+if len(sys.argv) != 1:
+    print("usage: render-depth-screenshots.py (no arguments)",
+          file=sys.stderr)
+    sys.exit(2)
 
 from PIL import Image, ImageDraw, ImageFont
 
