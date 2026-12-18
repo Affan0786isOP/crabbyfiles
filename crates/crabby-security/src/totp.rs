@@ -1,6 +1,8 @@
 //! HOTP (RFC 4226) and TOTP (RFC 6238) one-time codes.
 //!
-//! Algorithms: HMAC-SHA-256 and HMAC-SHA-512. HMAC-SHA-256 is
+//! Algorithms: HMAC-SHA-1 (the otpauth default most services
+//! issue; HMAC use is not affected by SHA-1 collision attacks),
+//! HMAC-SHA-256 and HMAC-SHA-512. HMAC-SHA-256 is
 //! `foundation::crypto::hmac_sha256` (RustCrypto `hmac` + `sha2`,
 //! ADR 0002). HMAC-SHA-512 is the standard RFC 2104 construction
 //! over `foundation::crypto::sha512` (the same audited `sha2`
@@ -9,25 +11,15 @@
 //! the generator is verified against the RFC 6238 Appendix B
 //! SHA-256 and SHA-512 test vectors (8 digits).
 //!
-//! Honest limit: **HMAC-SHA-1 TOTP is not supported yet.** Most
-//! consumer services still issue SHA-1 TOTP secrets.
-//! `otpauth://` URIs naming SHA1 are refused with a clear error
-//! (never silently downgraded or miscomputed). The RustCrypto
-//! `sha1` crate entered the tree on 2026-12-16 for WinZip AES
-//! decryption (`foundation::crypto::hmac_sha1`), so wiring
-//! SHA-1 TOTP over it is now a small follow-up, not a
-//! dependency decision; SHA-1's collision weakness does not
-//! break HMAC, so this is unfinished work, not a claim that
-//! SHA-1 TOTP is insecure.
-//!
 //! Verification uses constant-time comparison, a configurable
 //! ±window for clock drift, and a replay guard: a counter that
 //! has already been accepted is never accepted again.
 
-use foundation::crypto::{hmac_sha256, sha512};
+use foundation::crypto::{hmac_sha1, hmac_sha256, sha512};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TotpAlgorithm {
+    Sha1,
     Sha256,
     Sha512,
 }
@@ -35,6 +27,7 @@ pub enum TotpAlgorithm {
 impl TotpAlgorithm {
     pub fn label(self) -> &'static str {
         match self {
+            TotpAlgorithm::Sha1 => "SHA-1",
             TotpAlgorithm::Sha256 => "SHA-256",
             TotpAlgorithm::Sha512 => "SHA-512",
         }
@@ -42,6 +35,7 @@ impl TotpAlgorithm {
     /// Name used in `otpauth://` URIs.
     pub fn otpauth_name(self) -> &'static str {
         match self {
+            TotpAlgorithm::Sha1 => "SHA1",
             TotpAlgorithm::Sha256 => "SHA256",
             TotpAlgorithm::Sha512 => "SHA512",
         }
@@ -87,8 +81,20 @@ pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
     let mut outer = Vec::with_capacity(BLOCK + 64);
     outer.extend(key_block.iter().map(|b| b ^ 0x5c));
     outer.extend_from_slice(&inner_hash);
-    sha512(&outer)
+    let result = sha512(&outer);
+    // Key-derived pads must not linger in freed heap.
+    for buf in [&mut key_block[..], &mut inner[..], &mut outer[..]] {
+        for b in buf.iter_mut() {
+            // SAFETY: uniquely borrowed byte.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+    }
+    result
 }
+
+pub const MAX_SECRET_LEN: usize = 256;
+pub const MAX_VERIFY_WINDOW: u64 = 10;
+pub const MAX_URI_LEN: usize = 4096;
 
 fn validate_digits(digits: u32) -> TotpResult<()> {
     if !(6..=8).contains(&digits) {
@@ -108,13 +114,19 @@ pub fn hotp(
     algorithm: TotpAlgorithm,
 ) -> TotpResult<String> {
     validate_digits(digits)?;
-    if secret.is_empty() {
-        return Err(TotpError::InvalidSecret("secret is empty".into()));
+    if secret.is_empty() || secret.len() > MAX_SECRET_LEN {
+        return Err(TotpError::InvalidSecret(
+            "secret length out of range".into(),
+        ));
     }
     let counter_bytes = counter.to_be_bytes();
     // Dynamic truncation needs the last nibble + 4 bytes; both
     // digests are >= 32 bytes, so index math is identical.
     let truncated: u32 = match algorithm {
+        TotpAlgorithm::Sha1 => {
+            let mac = hmac_sha1(secret, &counter_bytes);
+            truncate(&mac)
+        }
         TotpAlgorithm::Sha256 => {
             let mac = hmac_sha256(secret, &counter_bytes);
             truncate(&mac)
@@ -205,11 +217,31 @@ pub fn base32_encode(data: &[u8]) -> String {
 /// missing padding (the shapes services actually print). Invalid
 /// characters and impossible lengths are errors, never guesses.
 pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
-    let cleaned: Vec<u8> = text
+    if text.len() > 1024 {
+        return Err(TotpError::InvalidSecret("base32 secret too long".into()));
+    }
+    // Padding only as a canonical suffix: '=' in the middle (or
+    // an all-padding string) must not silently decode.
+    let trimmed = text.trim();
+    let body = trimmed.trim_end_matches('=');
+    if body.contains('=') || (!body.is_empty() && trimmed.len() - body.len() > 6) {
+        return Err(TotpError::InvalidSecret(
+            "base32 padding is not canonical".into(),
+        ));
+    }
+    let cleaned: Vec<u8> = body
         .bytes()
-        .filter(|b| !matches!(b, b' ' | b'-' | b'='))
+        .filter(|b| !matches!(b, b' ' | b'-' | b'\t'))
         .map(|b| b.to_ascii_uppercase())
         .collect();
+    if cleaned.is_empty() {
+        // Empty input decodes to empty (callers enforce minimum
+        // secret length); all-padding input is malformed.
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(TotpError::InvalidSecret("base32 secret is empty".into()));
+    }
     // Valid unpadded lengths mod 8: 0, 2, 4, 5, 7.
     match cleaned.len() % 8 {
         0 | 2 | 4 | 5 | 7 => {}
@@ -226,12 +258,7 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
             let value = match c {
                 b'A'..=b'Z' => c - b'A',
                 b'2'..=b'7' => c - b'2' + 26,
-                _ => {
-                    return Err(TotpError::InvalidSecret(format!(
-                        "character {:?} is not base32",
-                        c as char
-                    )))
-                }
+                _ => return Err(TotpError::InvalidSecret("character is not base32".into())),
             };
             acc = (acc << 5) | value as u64;
         }
@@ -242,6 +269,15 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
         for i in 0..bytes {
             out.push((acc >> (32 - 8 * i)) as u8);
         }
+    }
+    // Re-encoding must reproduce the input (modulo case/spacing):
+    // catches non-canonical trailing bits that would let two
+    // printed secrets decode to the same bytes.
+    let canonical: Vec<u8> = base32_encode(&out).bytes().filter(|b| *b != b'=').collect();
+    if canonical != cleaned {
+        return Err(TotpError::InvalidSecret(
+            "base32 encoding is not canonical".into(),
+        ));
     }
     Ok(out)
 }
@@ -262,6 +298,10 @@ fn percent_encode(text: &str) -> String {
 }
 
 fn percent_decode(text: &str) -> TotpResult<String> {
+    percent_decode_plus(text, true)
+}
+
+fn percent_decode_plus(text: &str, plus_is_space: bool) -> TotpResult<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -278,7 +318,7 @@ fn percent_decode(text: &str) -> TotpResult<String> {
                 out.push(value);
                 i += 3;
             }
-            b'+' => {
+            b'+' if plus_is_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -289,6 +329,16 @@ fn percent_decode(text: &str) -> TotpResult<String> {
         }
     }
     String::from_utf8(out).map_err(|_| TotpError::InvalidUri("not valid UTF-8".into()))
+}
+
+fn parse_canonical_u64(value: &str) -> Option<u64> {
+    if value.is_empty()
+        || (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    value.parse().ok()
 }
 
 /// One enrolled TOTP account. The secret is wiped on drop
@@ -322,6 +372,9 @@ impl Drop for TotpAccount {
         for b in self.secret.iter_mut() {
             unsafe { std::ptr::write_volatile(b, 0) };
         }
+        for slot in self.secret.spare_capacity_mut() {
+            unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+        }
     }
 }
 
@@ -348,9 +401,22 @@ impl TotpAccount {
         period_secs: u64,
     ) -> TotpResult<Self> {
         validate_digits(digits)?;
-        if secret.len() < 10 {
+        for (what, value) in [("issuer", issuer), ("account", account)] {
+            if value.len() > 256 || value.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}')
+            }) {
+                return Err(TotpError::Validation(format!(
+                    "{what} is oversized or contains control/format characters"
+                )));
+            }
+        }
+        if account.trim().is_empty() {
+            return Err(TotpError::Validation("account must not be empty".into()));
+        }
+        if secret.len() < 10 || secret.len() > MAX_SECRET_LEN {
             return Err(TotpError::InvalidSecret(
-                "secret is shorter than 80 bits; refusing weak enrollment".into(),
+                "secret must be 80..=2048 bits; refusing weak/oversized enrollment".into(),
             ));
         }
         if period_secs == 0 || period_secs > 3600 {
@@ -370,9 +436,14 @@ impl TotpAccount {
     }
 
     /// Parse an `otpauth://totp/...` URI (the QR-code payload
-    /// shape). `algorithm=SHA1` is refused explicitly; see the
-    /// module docs for why.
+    /// shape). `algorithm=SHA1` (the otpauth default) is supported
+    /// via HMAC-SHA-1; see the module docs.
     pub fn from_otpauth_uri(uri: &str) -> TotpResult<Self> {
+        if uri.len() > MAX_URI_LEN || uri.contains('#') {
+            return Err(TotpError::InvalidUri(
+                "URI is oversized or carries a fragment".into(),
+            ));
+        }
         let rest = uri
             .strip_prefix("otpauth://totp/")
             .ok_or_else(|| TotpError::InvalidUri("must start with otpauth://totp/".into()))?;
@@ -380,7 +451,12 @@ impl TotpAccount {
             Some((label, query)) => (label, query),
             None => (rest, ""),
         };
-        let label = percent_decode(label)?;
+        // Label is a path segment: '+' is a literal plus there,
+        // not a space (that rule is for query values only).
+        let label = percent_decode_plus(label, false)?;
+        if label.starts_with(':') {
+            return Err(TotpError::InvalidUri("label issuer is empty".into()));
+        }
         let (label_issuer, account) = match label.split_once(':') {
             Some((issuer, account)) => {
                 (Some(issuer.trim().to_string()), account.trim().to_string())
@@ -388,14 +464,21 @@ impl TotpAccount {
             None => (None, label.trim().to_string()),
         };
         let mut secret_b32: Option<String> = None;
+        let mut seen_keys: Vec<&str> = Vec::new();
         let mut issuer: Option<String> = None;
         let mut algorithm = TotpAlgorithm::Sha256;
         let mut digits = 6u32;
         let mut period_secs = 30u64;
         for pair in query.split('&').filter(|p| !p.is_empty()) {
+            // Never echo the pair: a malformed secret parameter
+            // would leak the secret into logs via this error.
             let (key, value) = pair
                 .split_once('=')
-                .ok_or_else(|| TotpError::InvalidUri(format!("bad parameter {pair}")))?;
+                .ok_or_else(|| TotpError::InvalidUri("bad parameter".into()))?;
+            if seen_keys.contains(&key) {
+                return Err(TotpError::InvalidUri("duplicate otpauth parameter".into()));
+            }
+            seen_keys.push(key);
             let value = percent_decode(value)?;
             match key {
                 "secret" => secret_b32 = Some(value),
@@ -404,27 +487,36 @@ impl TotpAccount {
                     algorithm = match value.to_ascii_uppercase().as_str() {
                         "SHA256" => TotpAlgorithm::Sha256,
                         "SHA512" => TotpAlgorithm::Sha512,
-                        "SHA1" => {
+                        "SHA1" => TotpAlgorithm::Sha1,
+                        _ => {
                             return Err(TotpError::UnsupportedAlgorithm(
-                                "SHA1 (not yet wired; see docs/SECURITY_CENTER.md)".into(),
+                                "not SHA1/SHA256/SHA512".into(),
                             ))
                         }
-                        other => return Err(TotpError::UnsupportedAlgorithm(other.to_string())),
                     }
                 }
                 "digits" => {
-                    digits = value
-                        .parse()
-                        .map_err(|_| TotpError::InvalidUri("digits is not a number".into()))?
+                    digits = parse_canonical_u64(&value)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| TotpError::InvalidUri("digits is not a number".into()))?
                 }
                 "period" => {
-                    period_secs = value
-                        .parse()
-                        .map_err(|_| TotpError::InvalidUri("period is not a number".into()))?
+                    period_secs = parse_canonical_u64(&value)
+                        .ok_or_else(|| TotpError::InvalidUri("period is not a number".into()))?
                 }
                 // Unknown parameters (image, etc.) are ignored,
                 // matching mainstream authenticator behavior.
                 _ => {}
+            }
+        }
+        // Label issuer and issuer parameter must agree when both
+        // are present (Key URI Format): a mismatch is how a QR
+        // code shows one service while enrolling another.
+        if let (Some(label_iss), Some(param_iss)) = (&label_issuer, &issuer) {
+            if !label_iss.is_empty() && label_iss != param_iss {
+                return Err(TotpError::InvalidUri(
+                    "label issuer and issuer parameter disagree".into(),
+                ));
             }
         }
         let secret_b32 =
@@ -483,6 +575,12 @@ impl TotpAccount {
     /// was already accepted yields [`VerifyOutcome::Replay`] and
     /// is never accepted twice.
     pub fn verify(&mut self, code: &str, unix_secs: u64, window: u64) -> VerifyOutcome {
+        if code.len() > 64 {
+            return VerifyOutcome::Rejected;
+        }
+        // An unbounded window is a CPU denial of service and a
+        // guessing oracle; clamp to the documented maximum.
+        let window = window.min(MAX_VERIFY_WINDOW);
         let cleaned: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         if cleaned.len() != self.digits as usize || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
             return VerifyOutcome::Rejected;
@@ -629,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn otpauth_uri_round_trip_and_sha1_refusal() {
+    fn otpauth_uri_round_trip_and_sha1_support() {
         let uri = "otpauth://totp/Example%20Bank:roshan%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&issuer=Example%20Bank&algorithm=SHA256&digits=8&period=30";
         let account = TotpAccount::from_otpauth_uri(uri).unwrap();
         assert_eq!(account.issuer, "Example Bank");
@@ -638,17 +736,96 @@ mod tests {
         assert_eq!(account.code_at(59).unwrap(), "46119246");
         let reparsed = TotpAccount::from_otpauth_uri(&account.to_otpauth_uri()).unwrap();
         assert_eq!(reparsed.code_at(59).unwrap(), "46119246");
-        // SHA1 is refused explicitly, never miscomputed.
+        // SHA1 (the otpauth default) computes the RFC 6238
+        // Appendix B value: secret "12345678901234567890",
+        // t=59, 8 digits -> 94287082.
         let sha1_uri =
-            "otpauth://totp/Issuer:acct?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1";
+            "otpauth://totp/Issuer:acct?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1&digits=8";
+        let sha1 = TotpAccount::from_otpauth_uri(sha1_uri).unwrap();
+        assert_eq!(sha1.code_at(59).unwrap(), "94287082");
+        assert_eq!(
+            totp_at(
+                b"12345678901234567890",
+                1111111109,
+                30,
+                8,
+                TotpAlgorithm::Sha1
+            )
+            .unwrap(),
+            "07081804"
+        );
         assert!(matches!(
-            TotpAccount::from_otpauth_uri(sha1_uri),
+            TotpAccount::from_otpauth_uri(
+                "otpauth://totp/I:a?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=MD5"
+            ),
             Err(TotpError::UnsupportedAlgorithm(_))
         ));
         assert!(TotpAccount::from_otpauth_uri("https://example.com").is_err());
         assert!(TotpAccount::from_otpauth_uri("otpauth://totp/x?issuer=Y").is_err());
         // Weak secrets are refused at enrollment.
         assert!(TotpAccount::new("I", "a", vec![1, 2, 3], TotpAlgorithm::Sha256, 6, 30).is_err());
+    }
+
+    #[test]
+    fn hostile_uri_and_base32_rejected_without_leaking_secret() {
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        for uri in [
+            format!("otpauth://totp/I:a?secret={secret}&secret={secret}"),
+            format!("otpauth://totp/Evil:a?secret={secret}&issuer=Good"),
+            format!("otpauth://totp/I:a?secret={secret}#fragment"),
+            format!("otpauth://totp/I:a?secret={secret}&digits=06"),
+            format!("otpauth://totp/I:a?secret={secret}&digits=+6"),
+            format!("otpauth://totp/:a?secret={secret}"),
+            format!("otpauth://totp/I:?secret={secret}"),
+            "otpauth://totp/I:a?".to_string() + &"x".repeat(MAX_URI_LEN),
+        ] {
+            assert!(TotpAccount::from_otpauth_uri(&uri).is_err(), "{uri}");
+        }
+        // A malformed secret parameter must not echo the secret.
+        let err = TotpAccount::from_otpauth_uri(&format!("otpauth://totp/I:a?secret{secret}"))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(secret), "{err}");
+        // '+' in the label is literal, in the query it is a space.
+        let acct = TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/I:a+b?secret={secret}&issuer=I"
+        ))
+        .unwrap();
+        assert_eq!(acct.account, "a+b");
+        for bad in [
+            "GE==ZDGN",
+            "========",
+            "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJ 1",
+            "MY======",
+        ] {
+            // Last one is canonical "f"; check separately below.
+            if bad != "MY======" {
+                assert!(base32_decode(bad).is_err(), "{bad}");
+            }
+        }
+        assert_eq!(base32_decode("MY======").unwrap(), b"f");
+        assert!(
+            base32_decode("MZ======").is_err(),
+            "non-canonical trailing bits"
+        );
+        // Unbounded verify window is clamped, not a hang.
+        let mut account = TotpAccount::new(
+            "I",
+            "a",
+            SECRET_SHA256.to_vec(),
+            TotpAlgorithm::Sha256,
+            8,
+            30,
+        )
+        .unwrap();
+        assert_eq!(
+            account.verify("46119246", 59, u64::MAX),
+            VerifyOutcome::Accepted { counter: 1 }
+        );
+        assert_eq!(
+            account.verify(&"1".repeat(10_000), 59, 1),
+            VerifyOutcome::Rejected
+        );
     }
 
     #[test]

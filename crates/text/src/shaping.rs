@@ -25,6 +25,13 @@ fn i16be(data: &[u8], off: usize) -> Option<i16> {
 }
 
 /// Coverage table -> glyphs in coverage order.
+/// Caps against hostile GSUB/GPOS expansion (coverage ranges and
+/// class-pair products can otherwise allocate gigabytes from a
+/// small table). Real fonts stay far below these.
+const MAX_COVERAGE: usize = 65_536;
+const MAX_KERN_PAIRS: usize = 262_144;
+const MAX_LIGATURES: usize = 65_536;
+
 fn parse_coverage(data: &[u8], off: usize) -> Vec<GlyphId> {
     let mut glyphs = Vec::new();
     match u16be(data, off) {
@@ -43,6 +50,9 @@ fn parse_coverage(data: &[u8], off: usize) -> Vec<GlyphId> {
                     let rec = off + 4 + i * 6;
                     if let (Some(start), Some(end)) = (u16be(data, rec), u16be(data, rec + 2)) {
                         for g in start..=end {
+                            if glyphs.len() >= MAX_COVERAGE {
+                                return glyphs;
+                            }
                             glyphs.push(g);
                         }
                     }
@@ -64,7 +74,7 @@ fn feature_lookups(table: &[u8], wanted: &[[u8; 4]]) -> Vec<usize> {
     let Some(count) = u16be(table, feature_list) else {
         return out;
     };
-    for i in 0..count as usize {
+    for i in 0..(count as usize).min(4096) {
         let rec = feature_list + 2 + i * 6;
         let Some(tag) = table.get(rec..rec + 4) else {
             continue;
@@ -77,7 +87,7 @@ fn feature_lookups(table: &[u8], wanted: &[[u8; 4]]) -> Vec<usize> {
         };
         // Feature: params(2) lookupIndexCount(2) indices...
         if let Some(n) = u16be(table, feature_off + 2) {
-            for j in 0..n as usize {
+            for j in 0..(n as usize).min(4096) {
                 if let Some(idx) = u16be(table, feature_off + 4 + j * 2) {
                     if !out.contains(&(idx as usize)) {
                         out.push(idx as usize);
@@ -104,7 +114,7 @@ fn lookup_subtables(table: &[u8], lookup_index: usize, wanted_type: u16) -> Vec<
         return out;
     }
     if let Some(n) = u16be(table, lookup_off + 4) {
-        for i in 0..n as usize {
+        for i in 0..(n as usize).min(4096) {
             if let Some(off) = u16be(table, lookup_off + 6 + i * 2) {
                 out.push(lookup_off + off as usize);
             }
@@ -152,7 +162,7 @@ fn parse_gsub_ligatures(font: &Font) -> HashMap<Vec<GlyphId>, GlyphId> {
                     else {
                         continue;
                     };
-                    if comp_count < 2 {
+                    if comp_count < 2 || comp_count > 32 || map.len() >= MAX_LIGATURES {
                         continue;
                     }
                     let mut seq = vec![first];
@@ -213,6 +223,7 @@ fn parse_gsub_single(font: &Font, feature: [u8; 4]) -> HashMap<GlyphId, GlyphId>
 
 /// Legacy kern table, format 0 subtables.
 fn parse_kern_table(font: &Font, map: &mut HashMap<(GlyphId, GlyphId), i16>) {
+    // (length validation inside)
     let Some(kern) = font.table_data(b"kern") else {
         return;
     };
@@ -228,15 +239,21 @@ fn parse_kern_table(font: &Font, map: &mut HashMap<(GlyphId, GlyphId), i16>) {
         let (Some(length), Some(coverage)) = (u16be(kern, pos + 2), u16be(kern, pos + 4)) else {
             return;
         };
+        if length < 6 || pos + length as usize > kern.len() {
+            return;
+        }
         let format = coverage >> 8;
         if format == 0 {
             if let Some(n_pairs) = u16be(kern, pos + 6) {
-                for i in 0..n_pairs as usize {
+                let fits = (length as usize).saturating_sub(14) / 6;
+                for i in 0..(n_pairs as usize).min(fits) {
                     let rec = pos + 14 + i * 6;
                     if let (Some(l), Some(r), Some(v)) =
                         (u16be(kern, rec), u16be(kern, rec + 2), i16be(kern, rec + 4))
                     {
-                        map.entry((l, r)).or_insert(v);
+                        if map.len() < MAX_KERN_PAIRS {
+                            map.entry((l, r)).or_insert(v);
+                        }
                     }
                 }
             }
@@ -296,7 +313,7 @@ fn parse_gpos_kerning(font: &Font, map: &mut HashMap<(GlyphId, GlyphId), i16>) {
                             let rec = set_off + 2 + j * (2 + size1 + size2);
                             if let Some(second) = u16be(gpos, rec) {
                                 let adj = value_x_advance(gpos, rec + 2, vf1);
-                                if adj != 0 {
+                                if adj != 0 && map.len() < MAX_KERN_PAIRS {
                                     map.entry((first, second)).or_insert(adj);
                                 }
                             }
@@ -316,6 +333,12 @@ fn parse_gpos_kerning(font: &Font, map: &mut HashMap<(GlyphId, GlyphId), i16>) {
                     else {
                         continue;
                     };
+                    if (c1_count as usize)
+                        .checked_mul(c2_count as usize)
+                        .map_or(true, |n| n > 4_194_304)
+                    {
+                        continue;
+                    }
                     let class1 = parse_class_def(gpos, cd1);
                     let class2 = parse_class_def(gpos, cd2);
                     let records = sub + 16;
@@ -338,6 +361,9 @@ fn parse_gpos_kerning(font: &Font, map: &mut HashMap<(GlyphId, GlyphId), i16>) {
                             }
                             if let Some(seconds) = by_class2.get(&(c2 as u16)) {
                                 for &second in seconds {
+                                    if map.len() >= MAX_KERN_PAIRS {
+                                        return;
+                                    }
                                     map.entry((first, second)).or_insert(adj);
                                 }
                             }
@@ -359,7 +385,9 @@ fn parse_class_def(data: &[u8], off: usize) -> HashMap<GlyphId, u16> {
                 for i in 0..count as usize {
                     if let Some(class) = u16be(data, off + 6 + i * 2) {
                         if class != 0 {
-                            map.insert(start + i as u16, class);
+                            if let Some(g) = start.checked_add(i as u16) {
+                                map.insert(g, class);
+                            }
                         }
                     }
                 }
@@ -374,6 +402,9 @@ fn parse_class_def(data: &[u8], off: usize) -> HashMap<GlyphId, u16> {
                     {
                         if class != 0 {
                             for g in start..=end {
+                                if map.len() >= MAX_COVERAGE {
+                                    return map;
+                                }
                                 map.insert(g, class);
                             }
                         }
@@ -416,7 +447,26 @@ impl Shaper {
         parse_gpos_kerning(font, &mut kerning);
         parse_kern_table(font, &mut kerning);
         let mut forms = HashMap::new();
-        for feature in [*b"isol", *b"init", *b"medi", *b"fina"] {
+        // Arabic positional forms plus every other single-subst
+        // feature the font advertises (smcp, tnum, onum, salt...),
+        // discoverable via features()/apply_single()/shape_with_features().
+        let mut wanted: Vec<[u8; 4]> = vec![*b"isol", *b"init", *b"medi", *b"fina"];
+        if let Some(gsub) = font.table_data(b"GSUB") {
+            if let Some(feature_list) = u16be(gsub, 6).map(|v| v as usize) {
+                if let Some(count) = u16be(gsub, feature_list) {
+                    for i in 0..(count as usize).min(512) {
+                        let rec = feature_list + 2 + i * 6;
+                        if let Some(tag) = gsub.get(rec..rec + 4) {
+                            let tag: [u8; 4] = tag.try_into().unwrap();
+                            if !wanted.contains(&tag) {
+                                wanted.push(tag);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for feature in wanted {
             let map = parse_gsub_single(font, feature);
             if !map.is_empty() {
                 forms.insert(feature, map);
@@ -451,13 +501,50 @@ impl Shaper {
 
     /// True if the font has Arabic positional-form substitutions.
     pub fn has_arabic_forms(&self) -> bool {
-        !self.forms.is_empty()
+        self.forms
+            .keys()
+            .any(|f| matches!(f, b"isol" | b"init" | b"medi" | b"fina"))
+    }
+    /// Single-substitution features available, sorted.
+    pub fn features(&self) -> Vec<[u8; 4]> {
+        let mut tags: Vec<[u8; 4]> = self.forms.keys().copied().collect();
+        tags.sort_unstable();
+        tags
+    }
+    /// Apply a single-substitution feature to glyph ids in place;
+    /// returns how many glyphs changed.
+    pub fn apply_single(&self, feature: [u8; 4], glyphs: &mut [GlyphId]) -> usize {
+        let Some(map) = self.forms.get(&feature) else {
+            return 0;
+        };
+        let mut changed = 0;
+        for g in glyphs.iter_mut() {
+            if let Some(repl) = map.get(g) {
+                *g = *repl;
+                changed += 1;
+            }
+        }
+        changed
     }
 
     /// Shape text: complex-script preprocessing (Arabic positional forms,
     /// Indic reordering) -> cmap -> ligature substitution (longest match)
     /// -> kerning. Clusters are byte indices into `text`.
     pub fn shape(&self, font: &Font, text: &str) -> Vec<ShapedGlyph> {
+        self.shape_with_features(font, text, &[])
+    }
+
+    /// Like [`Shaper::shape`], additionally applying the named
+    /// single-substitution features (e.g. `*b"smcp"`, `*b"tnum"`)
+    /// before ligature substitution. Unknown features are ignored;
+    /// Arabic positional features are always applied as needed and
+    /// need not be listed.
+    pub fn shape_with_features(
+        &self,
+        font: &Font,
+        text: &str,
+        features: &[[u8; 4]],
+    ) -> Vec<ShapedGlyph> {
         let chars: Vec<(char, usize)> = text.char_indices().map(|(i, c)| (c, i)).collect();
         // Indic visual reordering (i-matra / reph) at character level.
         let chars = if chars.iter().any(|(c, _)| is_indic(*c)) {
@@ -474,6 +561,17 @@ impl Shaper {
                 if let Some(form) = form {
                     if let Some(repl) = self.single_subst(form.feature(), glyphs[idx].0) {
                         glyphs[idx].0 = repl;
+                    }
+                }
+            }
+        }
+        for feature in features {
+            if !matches!(feature, b"isol" | b"init" | b"medi" | b"fina") {
+                if let Some(map) = self.forms.get(feature) {
+                    for g in glyphs.iter_mut() {
+                        if let Some(repl) = map.get(&g.0) {
+                            g.0 = *repl;
+                        }
                     }
                 }
             }
@@ -521,6 +619,9 @@ impl Shaper {
 
     /// Shaped width in pixels at `pixel_size`.
     pub fn measure_shaped(&self, font: &Font, text: &str, pixel_size: f32) -> f32 {
+        if !pixel_size.is_finite() || pixel_size <= 0.0 {
+            return 0.0;
+        }
         let scale = pixel_size / font.units_per_em() as f32;
         self.shape(font, text)
             .iter()
@@ -638,5 +739,31 @@ mod tests {
         assert_eq!(value_x_advance(&rec, 0, 0x0005), -80);
         assert_eq!(value_x_advance(&rec, 0, 0x0001), 0);
         assert_eq!(value_record_size(0x0005), 4);
+    }
+    #[test]
+    fn hostile_shaping_tables_bounded() {
+        // Coverage format 2 with many full ranges: capped.
+        let mut cov = Vec::new();
+        cov.extend_from_slice(&2u16.to_be_bytes());
+        cov.extend_from_slice(&100u16.to_be_bytes());
+        for _ in 0..100 {
+            cov.extend_from_slice(&0u16.to_be_bytes());
+            cov.extend_from_slice(&u16::MAX.to_be_bytes());
+            cov.extend_from_slice(&0u16.to_be_bytes());
+        }
+        assert!(parse_coverage(&cov, 0).len() <= MAX_COVERAGE);
+        // Random table soup never panics the parsers.
+        let mut state = 3u32;
+        for _ in 0..100 {
+            let data: Vec<u8> = (0..512)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 24) as u8
+                })
+                .collect();
+            let _ = parse_coverage(&data, 0);
+            let _ = parse_class_def(&data, 0);
+            let _ = feature_lookups(&data, &[*b"liga"]);
+        }
     }
 }

@@ -42,7 +42,8 @@ use crabby_agent::{
 };
 use crabby_agent_host::{
     demo_audit_entries, demo_descriptors, demo_requests, encode_png_argb, format_hhmm_utc,
-    wrap_text, AuditViewState, OutcomeFilter, RequestView, GRANT_PRESETS,
+    fully_shown, sanitize_display, sanitize_display_bounded, wrap_text, AuditViewState,
+    OutcomeFilter, RequestView, GRANT_PRESETS,
 };
 use crabby_suite_ui::chrome;
 use foundation::{Color, Point, Rect};
@@ -78,6 +79,11 @@ struct App {
     action_count: usize,
     requests: Vec<RequestView>,
     selected: usize,
+    /// Set by the last detail-panel draw: every approvable field
+    /// was actually on screen at the current window size.
+    /// `decide` refuses approval when false (fail closed before
+    /// the first draw and after a shrink-resize).
+    detail_fully_visible: bool,
     audit: Vec<String>,
     shared: Option<SharedHost>,
 }
@@ -91,15 +97,27 @@ impl App {
                 .iter()
                 .map(RequestView::from_request)
                 .collect();
-            self.audit = shared.audit_tail(4);
+            // Audit tail lines embed agent-influenced text; sanitize
+            // before they reach the window like every other field.
+            self.audit = shared
+                .audit_tail(4)
+                .iter()
+                .map(|line| sanitize_display_bounded(line, 512).0)
+                .collect();
             self.action_count = shared.action_count();
             self.audit_entries = shared.audit_snapshot();
-            if self.descriptors.is_empty() {
-                self.descriptors = shared.descriptors_snapshot();
-                if let Some(i) = self.descriptors.iter().position(|d| d.id == "files.copy") {
-                    self.policy_selected = i;
-                }
-            }
+            // Keep descriptors fresh (registry content can change
+            // under the same ids: availability, sensitivity,
+            // confirmation flags), preserving selection by id.
+            let selected_id = self
+                .descriptors
+                .get(self.policy_selected)
+                .map(|d| d.id.clone());
+            self.descriptors = shared.descriptors_snapshot();
+            self.policy_selected = selected_id
+                .and_then(|id| self.descriptors.iter().position(|d| d.id == id))
+                .or_else(|| self.descriptors.iter().position(|d| d.id == "files.copy"))
+                .unwrap_or(0);
         }
         if self.selected >= self.requests.len() {
             self.selected = self.requests.len().saturating_sub(1);
@@ -110,13 +128,22 @@ impl App {
         let Some(request) = self.requests.get(self.selected).cloned() else {
             return;
         };
-        if approve && !request.approvable() {
-            // Never approve arguments the panel cannot show in
-            // full (truncated or below the fold). Deny remains
-            // available; the token simply stays unapproved.
+        let decide_now = now_unix();
+        if approve && !self.detail_fully_visible {
             self.status = format!(
-                "Approval unavailable for {}: arguments are too long to verify in full here. Deny it, or decide via host policy.",
+                "Approval unavailable for {}: not everything is visible at this window size. Enlarge the window, or deny it.",
                 request.action_id
+            );
+            return;
+        }
+        if approve && !request.approvable_at(decide_now) {
+            // Never approve what the panel cannot show in full,
+            // an expired token, or a malformed plan binding.
+            // Deny remains available; the token stays unapproved.
+            self.status = format!(
+                "Approval unavailable for {}: {}. Deny it, or decide via host policy.",
+                request.action_id,
+                request.approval_blockers(decide_now).join("; ")
             );
             return;
         }
@@ -170,18 +197,61 @@ impl App {
             &options,
             now_unix(),
         );
-        let name = format!("crabby-agent-audit-export.{}", format.extension());
-        let path = std::env::current_dir()
-            .map(|d| d.join(&name))
-            .unwrap_or_else(|_| PathBuf::from(&name));
-        self.status = match std::fs::write(&path, &text) {
-            Ok(()) => format!(
-                "Exported {} filtered entries to {} (secrets and home paths redacted{})",
-                self.audit_state.rows(&self.audit_entries).len(),
+        // Exclusive-create a fresh file: never follow a planted
+        // symlink in the cwd and never silently overwrite an
+        // earlier export. Owner-only permissions on Unix.
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let filtered = self.audit_state.summary(&self.audit_entries).total;
+        let mut attempt = 0u32;
+        let result = loop {
+            let name = if attempt == 0 {
+                format!(
+                    "crabby-agent-audit-export-{}.{}",
+                    now_unix(),
+                    format.extension()
+                )
+            } else {
+                format!(
+                    "crabby-agent-audit-export-{}-{attempt}.{}",
+                    now_unix(),
+                    format.extension()
+                )
+            };
+            let path = dir.join(name);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    break match file.write_all(text.as_bytes()) {
+                        Ok(()) => Ok(path),
+                        Err(e) => {
+                            // Do not leave a partial audit export
+                            // behind to be mistaken for a complete one.
+                            drop(file);
+                            let _ = std::fs::remove_file(&path);
+                            Err((path, e))
+                        }
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                    attempt += 1;
+                }
+                Err(e) => break Err((path, e)),
+            }
+        };
+        self.status = match result {
+            Ok(path) => format!(
+                "Exported {filtered} filtered entries to {} (secrets and home paths redacted{})",
                 path.display(),
                 if self.demo { "; DEMO DATA" } else { "" }
             ),
-            Err(e) => format!("Export to {} failed: {e}", path.display()),
+            Err((path, e)) => format!("Export to {} failed: {e}", path.display()),
         };
     }
 
@@ -366,7 +436,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         format!(
             "{} actions - actor {} - {} - grants {}",
             app.action_count,
-            app.actor,
+            sanitize_display_bounded(&app.actor, 64).0,
             if app.live {
                 "live app state"
             } else {
@@ -375,7 +445,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
             if app.grants.is_empty() {
                 "none (deny by default)".to_string()
             } else {
-                app.grants.join(", ")
+                sanitize_display_bounded(&app.grants.join(", "), 256).0
             }
         )
     };
@@ -511,6 +581,7 @@ fn draw_detail(
     }
 
     let Some(request) = app.requests.get(app.selected).cloned() else {
+        app.detail_fully_visible = false;
         chrome::heading(text, p, "Nothing to approve", x + 20.0, y + 34.0, pal);
         let lines = text.wrap(
             "When an agent asks for a confirmation-gated mutation, this panel shows the exact actor, action, plan and arguments. Approving here does not execute anything by itself: it arms the agent's single-use, plan-bound token, and the agent must re-present it before expiry. Denying kills the token.",
@@ -565,6 +636,8 @@ fn draw_detail(
             text.draw(p, &shown, x + 130.0, cy, 14.0, pal.ink);
         }
     };
+    let mut fully_visible = text.fit(&request.actor, 14.0, w - 150.0) == request.actor
+        && text.fit(&request.action_id, 14.0, w - 150.0) == request.action_id;
     field(p, "ACTOR", &request.actor, cy, false);
     cy += 26.0;
     field(p, "ACTION", &request.action_id, cy, true);
@@ -580,15 +653,19 @@ fn draw_detail(
 
     text.draw(p, "WHAT WILL HAPPEN", x + 20.0, cy, 11.5, pal.faint);
     cy += 22.0;
-    for line in text.wrap(&request.description, 14.0, w - 40.0, 3) {
-        text.draw(p, &line, x + 20.0, cy, 14.0, pal.ink);
+    let description_lines = text.wrap(&request.description, 14.0, w - 40.0, 3);
+    fully_visible &= fully_shown(&request.description, &description_lines);
+    for line in &description_lines {
+        text.draw(p, line, x + 20.0, cy, 14.0, pal.ink);
         cy += 21.0;
     }
     cy += 8.0;
     text.draw(p, "PLAN", x + 20.0, cy, 11.5, pal.faint);
     cy += 22.0;
-    for line in text.wrap(&request.plan, 13.5, w - 40.0, 3) {
-        text.draw(p, &line, x + 20.0, cy, 13.5, pal.ink);
+    let plan_lines = text.wrap(&request.plan, 13.5, w - 40.0, 3);
+    fully_visible &= fully_shown(&request.plan, &plan_lines);
+    for line in &plan_lines {
+        text.draw(p, line, x + 20.0, cy, 13.5, pal.ink);
         cy += 20.0;
     }
     cy += 10.0;
@@ -618,6 +695,8 @@ fn draw_detail(
     let cols = ((w - 64.0) / 7.4) as usize;
     let max_lines = ((box_h - 20.0) / 19.0) as usize;
     let lines = wrap_text(&request.arguments, cols, max_lines);
+    fully_visible &= fully_shown(&request.arguments, &lines);
+    app.detail_fully_visible = fully_visible;
     let shown_chars: usize = lines.iter().map(|l| l.chars().count()).sum();
     for (i, line) in lines.iter().enumerate() {
         text.draw(
@@ -656,7 +735,7 @@ fn draw_detail(
         deny_r.contains(app.hover),
         15.0,
     );
-    let approvable = request.approvable();
+    let approvable = request.approvable_at(now) && fully_visible;
     chrome::button(
         text,
         p,
@@ -664,7 +743,7 @@ fn draw_detail(
         if approvable {
             "Approve  (A)"
         } else {
-            "Approve unavailable - args too long"
+            "Approve unavailable - not fully visible"
         },
         if approvable {
             Btn::Accent
@@ -971,7 +1050,7 @@ fn draw_audit_view(
     let query_label = if app.audit_state.query.is_empty() {
         "Search actor, action, detail...".to_string()
     } else {
-        format!("{}|", app.audit_state.query)
+        format!("{}|", sanitize_display(&app.audit_state.query))
     };
     let shown = text.fit(&query_label, 13.0, search_w - 28.0);
     text.draw(
@@ -1123,7 +1202,23 @@ fn draw_audit_view(
         text.draw(p, &detail, col_detail, ry + 21.0, 12.5, pal.muted);
         app.hits.push(rr, format!("audit-row:{i}"));
     }
-    if rows.len() > visible {
+    if summary.total > rows.len() {
+        // Row rendering is capped; say so instead of silently
+        // omitting older filtered entries (export covers all).
+        text.draw_right(
+            p,
+            &format!(
+                "showing latest {} of {} filtered rows; export covers all",
+                rows.len(),
+                summary.total
+            ),
+            x + table_w - 16.0,
+            table_y + table_h - 10.0,
+            11.5,
+            pal.faint,
+            false,
+        );
+    } else if rows.len() > visible {
         text.draw_right(
             p,
             &format!("{} of {} rows", visible.min(rows.len()), rows.len()),
@@ -1192,7 +1287,14 @@ fn draw_audit_view(
         text.draw(p, "TOP APPS (FILTERED)", dx + 18.0, cy, 11.0, pal.faint);
         cy += 22.0;
         for (app_name, count) in summary.by_app.iter().take(5) {
-            text.draw(p, app_name, dx + 18.0, cy, 13.0, pal.ink);
+            text.draw(
+                p,
+                &sanitize_display_bounded(app_name, 64).0,
+                dx + 18.0,
+                cy,
+                13.0,
+                pal.ink,
+            );
             text.draw_right(
                 p,
                 &count.to_string(),
@@ -1215,7 +1317,11 @@ fn draw_audit_view(
         text.draw(p, "ACTORS (FILTERED)", dx + 18.0, cy, 11.0, pal.faint);
         cy += 22.0;
         for (actor, count) in summary.by_actor.iter().take(3) {
-            let shown = text.fit(actor, 13.0, detail_w - 90.0);
+            let shown = text.fit(
+                &sanitize_display_bounded(actor, 64).0,
+                13.0,
+                detail_w - 90.0,
+            );
             text.draw(p, &shown, dx + 18.0, cy, 13.0, pal.ink);
             text.draw_right(
                 p,
@@ -1328,7 +1434,11 @@ fn draw_policy_view(
         } else if rr.contains(app.hover) {
             p.rounded_rect(rr, 8.0, pal.hover);
         }
-        let title = text.fit(&desc.id, 13.5, list_w - 48.0);
+        let title = text.fit(
+            &sanitize_display_bounded(&desc.id, 128).0,
+            13.5,
+            list_w - 48.0,
+        );
         text.draw_bold(
             p,
             &title,
@@ -1549,7 +1659,12 @@ fn draw_policy_view(
         decision_color,
     );
     let reason_x = dx + 80.0 + text.width(decision_label, 24.0) + 22.0;
-    let reason_lines = text.wrap(&sim.reason, 13.5, dx + dw - 36.0 - reason_x, 3);
+    let reason_lines = text.wrap(
+        &sanitize_display_bounded(&sim.reason, 512).0,
+        13.5,
+        dx + dw - 36.0 - reason_x,
+        3,
+    );
     for (i, line) in reason_lines.iter().enumerate() {
         text.draw(
             p,
@@ -1600,7 +1715,12 @@ fn draw_policy_view(
             11.5,
             dot,
         );
-        let lines = text.wrap(&check.detail, 12.5, dw - 88.0, 2);
+        let lines = text.wrap(
+            &sanitize_display_bounded(&check.detail, 512).0,
+            12.5,
+            dw - 88.0,
+            2,
+        );
         let mut ly = cy + 33.0;
         for line in &lines {
             text.draw(p, line, dx + 44.0, ly, 12.5, pal.muted);
@@ -1641,10 +1761,21 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        if arg == "--" {
+            // Everything after `--` is a host option verbatim,
+            // even if it spells a GUI flag.
+            out.host_args.extend_from_slice(&args[i + 1..]);
+            break;
+        }
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
             _ => (arg.clone(), None),
         };
+        // Boolean GUI flags take no value: `--demo=false` must
+        // not silently mean demo (fail closed on operator intent).
+        if inline.is_some() && matches!(key.as_str(), "--help" | "-h" | "--demo" | "--no-live") {
+            return Err(format!("{key} takes no value"));
+        }
         match key.as_str() {
             "--help" | "-h" => out.help = true,
             "--demo" => out.demo = true,
@@ -1693,6 +1824,17 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
             }
         }
         i += 1;
+    }
+    // Fail closed on combinations that would silently ignore
+    // operator intent: demo/render seed their own state, so host
+    // grants/roots passed alongside must not look applied.
+    if (out.demo || out.render.is_some()) && !out.host_args.is_empty() {
+        return Err(
+            "host options are not accepted with --demo/--render (nothing would apply them)".into(),
+        );
+    }
+    if out.demo && out.no_live {
+        return Err("--no-live is meaningless with --demo".into());
     }
     Ok(out)
 }
@@ -1783,6 +1925,7 @@ fn main() {
             Vec::new()
         },
         selected: 0,
+        detail_fully_visible: false,
         audit: Vec::new(),
         shared: None,
     };
@@ -1865,7 +2008,12 @@ fn main() {
         app.action_count = shared.action_count();
         let mcp_host = shared.clone();
         std::thread::spawn(move || {
-            let input = BufReader::new(stdin());
+            // Bound one MCP frame before read_line can buffer an
+            // unbounded hostile line (JSON cap + framing slack).
+            let input = crabby_agent_host::BoundedLineReader::new(
+                BufReader::new(stdin()),
+                crabby_agent::json::MAX_JSON_BYTES + 4096,
+            );
             if let Err(e) = mcp_host.serve_mcp_stdio(&session, input, stdout(), &now_unix) {
                 eprintln!("crabby-agent-host: MCP stdio ended: {e}");
             }
@@ -1940,11 +2088,11 @@ fn main() {
                     PKey::F(2) => app.view = View::Audit,
                     PKey::F(3) => app.view = View::Policy,
                     PKey::Char(c) if app.view == View::Audit && !c.is_control() => {
-                        app.audit_state.query.push(c);
+                        app.audit_state.push_query_char(c);
                         app.audit_state.selected = 0;
                     }
                     PKey::Space if app.view == View::Audit => {
-                        app.audit_state.query.push(' ');
+                        app.audit_state.push_query_char(' ');
                         app.audit_state.selected = 0;
                     }
                     PKey::Backspace if app.view == View::Audit => {

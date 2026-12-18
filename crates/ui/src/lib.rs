@@ -39,7 +39,7 @@ pub use animation::{Easing, HoverFade, HoverMap, Spring, Tween};
 pub use density::{Density, DensityMetrics, UiScaleSettings};
 pub use dialog::{Dialog, DialogButton, DialogKey, DialogOutcome, DialogStack};
 pub use focus::{FocusManager, WidgetId};
-pub use layout::{Direction, Edges, LayoutNode};
+pub use layout::{Align, Direction, Edges, Justify, LayoutNode};
 pub use list::VirtualList;
 pub use menu::{ContextMenu, MenuEntry, MenuIcon, MenuItem, MenuKey, MenuOutcome, TextDraw};
 pub use plugin::{
@@ -50,7 +50,7 @@ pub use plugin_wasm::{
     discover_plugins, save_plugin_grant, PendingPluginConsent, PluginLoadReport, PluginRun,
     WasmPlugin,
 };
-pub use tabs::{Tab, TabBar};
+pub use tabs::{Tab, TabBar, MAX_TABS, MAX_TAB_TITLE_CHARS};
 pub use theme::{Theme, ThemeKind};
 pub use widgets::{Button, ButtonState, Label, Node, TextField, Widget};
 

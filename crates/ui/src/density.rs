@@ -211,35 +211,53 @@ impl UiScaleSettings {
     pub fn with_text_scale_pct(self, pct: i64) -> Self {
         Self::new(self.density, self.ui_scale_pct as i64, pct)
     }
-    /// Slider position 0.0..=1.0 for each knob (for drawing).
+    /// Re-validate after possible public-field corruption
+    /// (hand-edited config assigned directly, etc.).
+    pub fn normalized(self) -> Self {
+        Self::new(
+            self.density,
+            i64::from(self.ui_scale_pct),
+            i64::from(self.text_scale_pct),
+        )
+    }
+    /// Slider position 0.0..=1.0 for the UI-scale knob (for drawing).
     pub fn ui_scale_frac(self) -> f32 {
-        (self.ui_scale_pct - UI_SCALE_MIN) as f32 / (UI_SCALE_MAX - UI_SCALE_MIN) as f32
+        let pct = self.normalized().ui_scale_pct;
+        (pct - UI_SCALE_MIN) as f32 / (UI_SCALE_MAX - UI_SCALE_MIN) as f32
     }
     pub fn text_scale_frac(self) -> f32 {
-        (self.text_scale_pct - TEXT_SCALE_MIN) as f32 / (TEXT_SCALE_MAX - TEXT_SCALE_MIN) as f32
+        let pct = self.normalized().text_scale_pct;
+        (pct - TEXT_SCALE_MIN) as f32 / (TEXT_SCALE_MAX - TEXT_SCALE_MIN) as f32
     }
     /// Inverse of the frac helpers: a click/drag at `frac` along
     /// the slider track.
     pub fn ui_scale_from_frac(self, frac: f32) -> Self {
+        let frac = if frac.is_finite() { frac } else { 0.0 };
         let pct = UI_SCALE_MIN as f32 + frac.clamp(0.0, 1.0) * (UI_SCALE_MAX - UI_SCALE_MIN) as f32;
         self.with_ui_scale_pct(pct.round() as i64)
     }
     pub fn text_scale_from_frac(self, frac: f32) -> Self {
+        let frac = if frac.is_finite() { frac } else { 0.0 };
         let pct =
             TEXT_SCALE_MIN as f32 + frac.clamp(0.0, 1.0) * (TEXT_SCALE_MAX - TEXT_SCALE_MIN) as f32;
         self.with_text_scale_pct(pct.round() as i64)
     }
 
     pub fn ui_scale(self) -> f32 {
-        self.ui_scale_pct as f32 / 100.0
+        self.normalized().ui_scale_pct as f32 / 100.0
     }
     pub fn text_scale(self) -> f32 {
-        self.text_scale_pct as f32 / 100.0
+        self.normalized().text_scale_pct as f32 / 100.0
     }
     /// Effective body font size for a given unscaled base size:
     /// text grows with both sliders (display scale enlarges
     /// everything; the text slider enlarges text further).
     pub fn font_size(self, base: f32) -> f32 {
+        let base = if base.is_finite() {
+            base.clamp(6.0, 96.0)
+        } else {
+            BASE_FONT_SIZE
+        };
         base * self.ui_scale() * self.text_scale()
     }
     pub fn body_font_size(self) -> f32 {
@@ -247,7 +265,11 @@ impl UiScaleSettings {
     }
     /// Scale a geometry length by the UI slider only.
     pub fn scale(self, v: f32) -> f32 {
-        v * self.ui_scale()
+        if v.is_finite() {
+            v * self.ui_scale()
+        } else {
+            0.0
+        }
     }
 
     /// Full geometry: density base scaled by UI scale, with row /
@@ -384,5 +406,23 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn corrupted_public_fields_never_underflow_or_explode() {
+        // Direct field assignment bypasses `new` validation.
+        let s = UiScaleSettings {
+            density: Density::Compact,
+            ui_scale_pct: 0,
+            text_scale_pct: u16::MAX,
+        };
+        assert_eq!(s.normalized().ui_scale_pct, UI_SCALE_MIN);
+        assert_eq!(s.normalized().text_scale_pct, TEXT_SCALE_MAX);
+        assert_eq!(s.ui_scale_frac(), 0.0);
+        assert_eq!(s.text_scale_frac(), 1.0);
+        assert!(s.metrics().row_height.is_finite());
+        assert!(s.font_size(f32::NAN).is_finite());
+        assert!(s.font_size(1e30) < 1000.0);
+        assert_eq!(s.scale(f32::INFINITY), 0.0);
+        assert_eq!(s.ui_scale_from_frac(f32::NAN).ui_scale_pct, UI_SCALE_MIN);
     }
 }

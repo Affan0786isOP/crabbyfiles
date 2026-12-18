@@ -46,6 +46,11 @@ pub const MONTHS: [&str; 12] = [
 
 /// Days since 1970-01-01 for a civil date (Hinnant).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    // Clamp hostile inputs into a range the arithmetic cannot
+    // overflow (civil dates in any real UI are far inside it).
+    let y = y.clamp(-1_000_000, 1_000_000);
+    let m = m.clamp(1, 12);
+    let d = d.clamp(1, 31);
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
@@ -57,7 +62,7 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 /// Civil date for days since 1970-01-01 (Hinnant inverse).
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
+    let z = z.clamp(-365_000_000, 365_000_000) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -71,12 +76,15 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 pub fn weekday_from_days(days: i64) -> u32 {
     // 1970-01-01 was a Thursday (4).
-    (days + 4).rem_euclid(7) as u32
+    days.saturating_add(4).rem_euclid(7) as u32
 }
 
 /// Civil time at a fixed offset (minutes east of UTC).
 pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
-    let local = unix_secs + offset_min as i64 * 60;
+    // Offsets outside the real-world range are clamped rather
+    // than overflowing the conversion.
+    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
+    let local = unix_secs.saturating_add(offset_min as i64 * 60);
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -93,6 +101,14 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
 
 /// `17:05`, `17:05:30`, `5:05 PM` or `5:05:30 PM`.
 pub fn format_time(c: &Civil, hour12: bool, seconds: bool) -> String {
+    // Civil fields are public; a hand-built value must not print
+    // impossible times (or underflow the 12-hour conversion).
+    let c = &Civil {
+        hour: c.hour.min(23),
+        minute: c.minute.min(59),
+        second: c.second.min(60),
+        ..*c
+    };
     if hour12 {
         let (h, suffix) = match c.hour {
             0 => (12, "AM"),
@@ -116,9 +132,9 @@ pub fn format_time(c: &Civil, hour12: bool, seconds: bool) -> String {
 pub fn format_date_long(c: &Civil) -> String {
     format!(
         "{}, {} {} {}",
-        WEEKDAYS[c.weekday as usize],
-        c.day,
-        MONTHS[(c.month - 1) as usize],
+        WEEKDAYS[(c.weekday % 7) as usize],
+        c.day.clamp(1, 31),
+        MONTHS[(c.month.clamp(1, 12) - 1) as usize],
         c.year
     )
 }
@@ -135,7 +151,8 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     }
     let hh: i32 = rest[..2].parse().ok()?;
     let mm: i32 = rest[2..].parse().ok()?;
-    if hh > 14 || mm > 59 {
+    // Real offsets run -12:00..=+14:00; +14:30 is not a zone.
+    if hh > 14 || mm > 59 || (hh == 14 && mm > 0) || (sign < 0 && hh > 12) {
         return None;
     }
     Some(sign * (hh * 60 + mm))
@@ -165,12 +182,16 @@ impl OffsetSource {
 pub fn discover_offset_min() -> (i32, OffsetSource) {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
         if let Ok(secs) = v.trim().parse::<i64>() {
-            return ((secs / 60) as i32, OffsetSource::Env);
+            // Reject absurd env offsets instead of truncating a
+            // huge value into a plausible-looking one.
+            if (-14 * 3600..=14 * 3600).contains(&secs) {
+                return ((secs / 60) as i32, OffsetSource::Env);
+            }
         }
     }
     #[cfg(unix)]
     {
-        if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
+        if let Ok(out) = std::process::Command::new("/bin/date").arg("+%z").output() {
             if let Ok(s) = String::from_utf8(out.stdout) {
                 if let Some(min) = parse_offset_hhmm(&s) {
                     return (min, OffsetSource::SystemDate);
@@ -223,5 +244,47 @@ mod tests {
         assert_eq!(format_countdown(45), "45 s");
         assert_eq!(format_countdown(125), "2 min 5 s");
         assert_eq!(format_countdown(0), "0 s");
+    }
+
+    #[test]
+    fn hostile_inputs_never_panic() {
+        for v in [i64::MIN, i64::MAX, -1, 0] {
+            let _ = civil_from_unix(v, i32::MAX);
+            let _ = civil_from_unix(v, i32::MIN);
+            let _ = civil_from_days(v);
+            let _ = weekday_from_days(v);
+            let _ = days_from_civil(v, u32::MAX, u32::MAX);
+            let _ = format_countdown(v);
+        }
+        let bad = Civil {
+            year: 2026,
+            month: 0,
+            day: 0,
+            hour: 99,
+            minute: 99,
+            second: 99,
+            weekday: 99,
+        };
+        assert_eq!(format_time(&bad, true, true), "11:59:60 PM");
+        assert!(format_date_long(&bad).contains("January"));
+        let bad2 = Civil { month: 13, ..bad };
+        assert!(format_date_long(&bad2).contains("December"));
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+        assert_eq!(parse_offset_hhmm("+1401"), None);
+        assert_eq!(parse_offset_hhmm("-1200"), Some(-720));
+        assert_eq!(parse_offset_hhmm("-1300"), None);
+        // Round-trip across a wide range incl. leap rules.
+        for days in (-200_000..=200_000).step_by(977) {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y, m, d), days, "{y}-{m}-{d}");
+        }
+        assert_eq!(
+            days_from_civil(2000, 2, 29) + 1,
+            days_from_civil(2000, 3, 1)
+        );
+        assert_eq!(
+            days_from_civil(1900, 2, 28) + 1,
+            days_from_civil(1900, 3, 1)
+        );
     }
 }

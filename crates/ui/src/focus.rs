@@ -6,6 +6,10 @@ pub struct WidgetId(pub u32);
 #[derive(Clone, Debug, Default)]
 pub struct FocusManager {
     order: Vec<WidgetId>,
+    /// Membership index so register() is O(1) instead of a
+    /// linear scan (a 100k-row surface registering focusables
+    /// was quadratic).
+    registered: std::collections::HashSet<WidgetId>,
     focused: Option<WidgetId>,
 }
 
@@ -15,9 +19,21 @@ impl FocusManager {
     }
 
     pub fn register(&mut self, id: WidgetId) {
-        if !self.order.contains(&id) {
+        const MAX_FOCUSABLE: usize = 100_000;
+        if self.order.len() >= MAX_FOCUSABLE {
+            return;
+        }
+        if self.registered.insert(id) {
             self.order.push(id);
         }
+    }
+    pub fn is_registered(&self, id: WidgetId) -> bool {
+        self.registered.contains(&id)
+    }
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.registered.clear();
+        self.focused = None;
     }
 
     pub fn unregister(&mut self, id: WidgetId) {
@@ -26,6 +42,7 @@ impl FocusManager {
         // dropped (which stranded keyboard users at the top of
         // the tab order on the next Tab press).
         let pos = self.order.iter().position(|&x| x == id);
+        self.registered.remove(&id);
         self.order.retain(|&x| x != id);
         if self.focused == Some(id) {
             self.focused = match pos {
@@ -169,5 +186,22 @@ mod tests {
         assert_eq!(fm.order(), &[WidgetId(1)]);
         assert_eq!(fm.len(), 1);
         assert_eq!(fm.diagnose().duplicates, 0);
+    }
+    #[test]
+    fn register_is_idempotent_at_scale_and_clearable() {
+        let mut fm = FocusManager::new();
+        for i in 0..50_000u32 {
+            fm.register(WidgetId(i));
+            fm.register(WidgetId(i)); // duplicate: no growth
+        }
+        assert_eq!(fm.len(), 50_000);
+        assert!(fm.is_registered(WidgetId(49_999)));
+        fm.focus(WidgetId(25_000));
+        fm.unregister(WidgetId(25_000));
+        assert_eq!(fm.focused(), Some(WidgetId(25_001)));
+        assert!(!fm.is_registered(WidgetId(25_000)));
+        fm.clear();
+        assert!(fm.is_empty() && fm.focused().is_none());
+        assert!(fm.diagnose().is_healthy());
     }
 }

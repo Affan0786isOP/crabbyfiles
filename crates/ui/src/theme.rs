@@ -246,7 +246,9 @@ impl Theme {
                 sel.blend_over(self.background),
                 sel.blend_over(self.content.blend_over(self.background)),
             ];
-            let ok = [self.text, self.text_muted, self.text_faint]
+            // Accent is itself small text on selected rows, so it
+            // must clear AA on the tint too, not just body text.
+            let ok = [self.text, self.text_muted, self.text_faint, accent]
                 .iter()
                 .all(|fg| backdrops.iter().all(|eff| fg.contrast_ratio(*eff) >= 4.5));
             if ok || tint_alpha <= 12 {
@@ -267,13 +269,113 @@ impl Theme {
     /// Apply density/font metrics: row height, base font size, and a
     /// spacing scale applied to the spacing tokens.
     pub fn with_metrics(mut self, row_height: f32, font_size: f32, spacing_scale: f32) -> Self {
-        self.row_height = row_height;
-        self.font_size = font_size;
-        self.spacing_xs *= spacing_scale;
-        self.spacing_sm *= spacing_scale;
-        self.spacing_md *= spacing_scale;
-        self.spacing_lg *= spacing_scale;
+        let sane = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        self.row_height = sane(row_height, 16.0, 160.0, self.row_height);
+        self.font_size = sane(font_size, 8.0, 64.0, self.font_size);
+        let scale = sane(spacing_scale, 0.25, 4.0, 1.0);
+        self.spacing_xs = sane(self.spacing_xs * scale, 0.0, 128.0, 4.0);
+        self.spacing_sm = sane(self.spacing_sm * scale, 0.0, 128.0, 8.0);
+        self.spacing_md = sane(self.spacing_md * scale, 0.0, 128.0, 12.0);
+        self.spacing_lg = sane(self.spacing_lg * scale, 0.0, 128.0, 16.0);
         self
+    }
+
+    pub fn for_kind(kind: ThemeKind) -> Self {
+        match kind {
+            ThemeKind::Light => Self::light(),
+            ThemeKind::Dark => Self::dark(),
+            ThemeKind::Glass => Self::glass(),
+        }
+    }
+
+    /// Repair non-finite / out-of-range metric tokens after
+    /// public-field mutation; colours are left untouched.
+    pub fn sanitized(mut self) -> Self {
+        let fix = |v: &mut f32, lo: f32, hi: f32, fallback: f32| {
+            *v = if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            };
+        };
+        fix(&mut self.spacing_xs, 0.0, 128.0, 4.0);
+        fix(&mut self.spacing_sm, 0.0, 128.0, 8.0);
+        fix(&mut self.spacing_md, 0.0, 128.0, 12.0);
+        fix(&mut self.spacing_lg, 0.0, 128.0, 16.0);
+        fix(&mut self.radius_sm, 0.0, 64.0, 4.0);
+        fix(&mut self.radius_md, 0.0, 64.0, 6.0);
+        fix(&mut self.radius_lg, 0.0, 64.0, 8.0);
+        fix(&mut self.row_height, 16.0, 160.0, 40.0);
+        fix(&mut self.font_size, 8.0, 64.0, 14.0);
+        fix(&mut self.button_pad_x, 0.0, 128.0, 16.0);
+        fix(&mut self.button_pad_y, 0.0, 64.0, 8.0);
+        fix(&mut self.control_height, 16.0, 160.0, 36.0);
+        fix(&mut self.settings_row_height, 24.0, 320.0, 64.0);
+        fix(&mut self.icon_size, 8.0, 128.0, 20.0);
+        let settings = self.density_settings();
+        self.ui_scale_pct = settings.ui_scale_pct;
+        self.text_scale_pct = settings.text_scale_pct;
+        self
+    }
+
+    /// WCAG contrast audit of the text tokens against the
+    /// surfaces they are drawn on (composited over the theme
+    /// background, so Glass translucency is measured as seen).
+    /// Returns (token, surface, ratio) for every pair below
+    /// `min_ratio` (4.5 = WCAG AA for normal text).
+    pub fn contrast_failures(&self, min_ratio: f32) -> Vec<(&'static str, &'static str, f32)> {
+        let min_ratio = if min_ratio.is_finite() {
+            min_ratio.clamp(1.0, 21.0)
+        } else {
+            4.5
+        };
+        let bg = self.background.with_alpha(255);
+        let surfaces: [(&'static str, Color); 5] = [
+            ("background", bg),
+            ("surface", self.surface.blend_over(bg)),
+            ("content", self.content.blend_over(bg)),
+            (
+                "surface_hover",
+                self.surface_hover.blend_over(self.content.blend_over(bg)),
+            ),
+            (
+                "surface_selected",
+                self.surface_selected
+                    .blend_over(self.content.blend_over(bg)),
+            ),
+        ];
+        let tokens: [(&'static str, Color); 4] = [
+            ("text", self.text),
+            ("text_muted", self.text_muted),
+            ("text_faint", self.text_faint),
+            ("accent", self.accent),
+        ];
+        let mut failures = Vec::new();
+        for (token_name, fg) in tokens {
+            for (surface_name, surface) in surfaces {
+                let ratio = fg.contrast_ratio(surface);
+                if ratio < min_ratio {
+                    failures.push((token_name, surface_name, ratio));
+                }
+            }
+        }
+        // Text-on-fill pairs.
+        for (token_name, fg, surface_name, surface) in [
+            ("accent_text", self.accent_text, "accent", self.accent),
+            ("danger_text", self.danger_text, "danger", self.danger),
+        ] {
+            let ratio = fg.contrast_ratio(surface);
+            if ratio < min_ratio {
+                failures.push((token_name, surface_name, ratio));
+            }
+        }
+        failures
     }
 
     /// Apply the shared density/UI-scale/text-scale settings
@@ -458,6 +560,46 @@ mod tests {
                 t.kind,
                 t.danger_text.contrast_ratio(t.danger)
             );
+        }
+    }
+    #[test]
+    fn hostile_metrics_are_sanitized() {
+        let t = Theme::dark().with_metrics(f32::NAN, f32::INFINITY, f32::NAN);
+        assert!(t.row_height.is_finite() && t.font_size.is_finite());
+        assert!(t.spacing_md.is_finite() && t.spacing_md > 0.0);
+        let mut t = Theme::glass();
+        t.row_height = f32::NAN;
+        t.radius_md = -100.0;
+        t.ui_scale_pct = 0;
+        let t = t.sanitized();
+        assert_eq!(t.row_height, 40.0);
+        assert_eq!(t.radius_md, 0.0);
+        assert!(t.ui_scale_pct >= 75);
+        assert_eq!(Theme::for_kind(ThemeKind::Glass).kind, ThemeKind::Glass);
+    }
+
+    #[test]
+    fn all_themes_pass_wcag_aa_text_contrast() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let theme = Theme::for_kind(kind);
+            let failures = theme.contrast_failures(4.5);
+            assert!(
+                failures.is_empty(),
+                "{kind:?} contrast failures: {failures:?}"
+            );
+            // A user accent must keep the guarantee too.
+            for accent in [
+                Color::rgb(255, 0, 0),
+                Color::rgb(0, 200, 0),
+                Color::rgb(255, 200, 0),
+                Color::rgb(128, 0, 255),
+            ] {
+                let failures = theme.with_accent(accent).contrast_failures(4.5);
+                assert!(
+                    failures.is_empty(),
+                    "{kind:?} accent {accent:?}: {failures:?}"
+                );
+            }
         }
     }
 }
