@@ -18,7 +18,7 @@ use crate::{
     plan_restore, ConflictPolicy, RestoreActionKind, RestoreDirActionKind, RestoreDirMetaKind,
     RestoreLinkActionKind, RestorePlan, Result, SnapshotManifest,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
 use std::fs;
 use std::path::Path;
@@ -137,11 +137,30 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
         to_id: to.snapshot_id.clone(),
         ..Default::default()
     };
+    // Index both sides once: per-file linear `get` made compare
+    // quadratic, which a multi-million-file snapshot (the
+    // manifest cap allows 16M records) turns into a hang.
+    let from_files: HashMap<&str, &crate::FileEntry> = from
+        .files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), f))
+        .collect();
+    let to_files: HashSet<&str> = to.files.iter().map(|f| f.rel_path.as_str()).collect();
+    let from_links: HashMap<&str, &crate::SymlinkEntry> = from
+        .symlinks
+        .iter()
+        .map(|l| (l.rel_path.as_str(), l))
+        .collect();
+    let to_links: HashSet<&str> = to.symlinks.iter().map(|l| l.rel_path.as_str()).collect();
+    let from_empty: HashSet<&str> = from.empty_dirs.iter().map(String::as_str).collect();
+    let to_empty: HashSet<&str> = to.empty_dirs.iter().map(String::as_str).collect();
+    let from_dirs: HashMap<&str, &crate::DirEntry> =
+        from.dirs.iter().map(|d| (d.rel_path.as_str(), d)).collect();
     for f in &to.files {
-        match from.get(&f.rel_path) {
+        match from_files.get(f.rel_path.as_str()).copied() {
             None => {
                 diff.added.push(f.rel_path.clone());
-                diff.added_bytes += f.size;
+                diff.added_bytes = diff.added_bytes.saturating_add(f.size);
             }
             // Mode-only changes count too (both sides known);
             // legacy manifests without modes invent no diff.
@@ -152,29 +171,29 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
                     || (old.mode.is_some() && f.mode.is_some() && old.mode != f.mode) =>
             {
                 diff.changed.push(f.rel_path.clone());
-                diff.changed_bytes += f.size;
+                diff.changed_bytes = diff.changed_bytes.saturating_add(f.size);
             }
             Some(_) => diff.unchanged += 1,
         }
     }
     for f in &from.files {
-        if to.get(&f.rel_path).is_none() {
+        if !to_files.contains(f.rel_path.as_str()) {
             diff.deleted.push(f.rel_path.clone());
-            diff.deleted_bytes += f.size;
+            diff.deleted_bytes = diff.deleted_bytes.saturating_add(f.size);
         }
     }
     for dir in &to.empty_dirs {
-        if !from.empty_dirs.contains(dir) {
+        if !from_empty.contains(dir.as_str()) {
             diff.added_empty_dirs.push(dir.clone());
         }
     }
     for dir in &from.empty_dirs {
-        if !to.empty_dirs.contains(dir) {
+        if !to_empty.contains(dir.as_str()) {
             diff.deleted_empty_dirs.push(dir.clone());
         }
     }
     for link in &to.symlinks {
-        match from.get_link(&link.rel_path) {
+        match from_links.get(link.rel_path.as_str()).copied() {
             None => diff.added_links.push(link.rel_path.clone()),
             Some(old) if old.target != link.target || old.target_kind != link.target_kind => {
                 diff.changed_links.push(link.rel_path.clone())
@@ -183,7 +202,7 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
         }
     }
     for link in &from.symlinks {
-        if to.get_link(&link.rel_path).is_none() {
+        if !to_links.contains(link.rel_path.as_str()) {
             diff.deleted_links.push(link.rel_path.clone());
         }
     }
@@ -193,7 +212,7 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
     diff.added_empty_dirs.sort();
     diff.deleted_empty_dirs.sort();
     for dir in &to.dirs {
-        if let Some(old) = from.get_dir(&dir.rel_path) {
+        if let Some(old) = from_dirs.get(dir.rel_path.as_str()).copied() {
             if old.mode.is_some() && dir.mode.is_some() && old.mode != dir.mode {
                 diff.changed_dirs.push(dir.rel_path.clone());
             }
@@ -203,7 +222,10 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
     diff.changed_links.sort();
     diff.deleted_links.sort();
     diff.changed_dirs.sort();
-    diff.net_bytes = to.total_bytes() as i64 - from.total_bytes() as i64;
+    // i128 intermediate, clamped: hostile declared sizes must
+    // not wrap the net figure into the opposite sign.
+    diff.net_bytes = (to.total_bytes() as i128 - from.total_bytes() as i128)
+        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
     diff
 }
 
@@ -723,5 +745,21 @@ mod tests {
             Some("a.txt")
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leap2_compare_saturates_hostile_sizes() {
+        let from = manifest("a", &[("0-docs/big", 1, "aa")]);
+        let to = manifest(
+            "b",
+            &[
+                ("0-docs/big", u64::MAX, "bb"),
+                ("0-docs/more", u64::MAX, "cc"),
+            ],
+        );
+        let diff = compare_manifests(&from, &to);
+        assert_eq!(diff.added_bytes, u64::MAX);
+        assert_eq!(diff.changed_bytes, u64::MAX);
+        assert_eq!(diff.net_bytes, i64::MAX);
     }
 }

@@ -403,6 +403,17 @@ impl Default for Retention {
     }
 }
 
+/// Upper bounds a validated job may declare. Retention numbers
+/// come from a jobs file / editor text, so an absurd value is a
+/// typo or a hostile file, not a policy: `keep_days` near
+/// `u64::MAX` would overflow the age math, and a `keep_last` in
+/// the millions only ever means "never prune" spelled wrong.
+pub const MAX_KEEP_LAST: usize = 10_000;
+pub const MAX_KEEP_DAYS: u64 = 36_500; // 100 years
+pub const MAX_JOB_SOURCES: usize = 256;
+pub const MAX_JOB_EXCLUDES: usize = 1_024;
+pub const MAX_JOB_NAME_CHARS: usize = 256;
+
 impl Retention {
     pub fn label(&self) -> String {
         match self.keep_days {
@@ -417,14 +428,27 @@ impl Retention {
     pub fn prune_candidates(&self, snapshots: &[(String, u64)], now_unix: u64) -> Vec<String> {
         let keep_last = self.keep_last.max(1);
         let n = snapshots.len();
-        let mut out = Vec::new();
+        // Decide keeps first, by id: if a duplicated id appears
+        // both inside and outside the keep window (corrupt
+        // listing), the keep wins and the id is never emitted
+        // twice. Future-dated snapshots are kept, matching GFS:
+        // clock skew must not make the newest restore point
+        // look ancient.
+        let mut keep_ids: HashSet<&str> = HashSet::new();
         for (i, (id, created)) in snapshots.iter().enumerate() {
             let among_newest = n - i <= keep_last;
-            let young = self
-                .keep_days
-                .map(|d| now_unix.saturating_sub(*created) <= d * 86_400)
-                .unwrap_or(false);
-            if !among_newest && !young {
+            let young = *created > now_unix
+                || self
+                    .keep_days
+                    .map(|d| now_unix.saturating_sub(*created) <= d.saturating_mul(86_400))
+                    .unwrap_or(false);
+            if among_newest || young {
+                keep_ids.insert(id.as_str());
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (id, _) in snapshots {
+            if !keep_ids.contains(id.as_str()) && !out.contains(id) {
                 out.push(id.clone());
             }
         }
@@ -486,6 +510,25 @@ impl BackupJob {
         if self.name.trim().is_empty() {
             return invalid("job name is empty");
         }
+        if self.name.chars().count() > MAX_JOB_NAME_CHARS {
+            return invalid(format!(
+                "job name is longer than {MAX_JOB_NAME_CHARS} characters"
+            ));
+        }
+        if self.sources.len() > MAX_JOB_SOURCES {
+            return invalid(format!("job has more than {MAX_JOB_SOURCES} sources"));
+        }
+        if self.excludes.len() > MAX_JOB_EXCLUDES {
+            return invalid(format!(
+                "job has more than {MAX_JOB_EXCLUDES} exclude patterns"
+            ));
+        }
+        if self.retention.keep_last > MAX_KEEP_LAST {
+            return invalid(format!("retention keep_last exceeds {MAX_KEEP_LAST}"));
+        }
+        if self.retention.keep_days.is_some_and(|d| d > MAX_KEEP_DAYS) {
+            return invalid(format!("retention keep_days exceeds {MAX_KEEP_DAYS}"));
+        }
         if self.id.is_empty() || self.id != slugify(&self.id) {
             return invalid(format!("job id {:?} is not a safe slug", self.id));
         }
@@ -519,6 +562,21 @@ impl BackupJob {
                     src_abs.display(),
                     dest.display()
                 ));
+            }
+        }
+        // Overlapping sources would back the same files up twice
+        // under two rel-path prefixes and make restore land them
+        // twice; a duplicate is the same mistake spelled twice.
+        let absolutes: Vec<PathBuf> = self.sources.iter().map(|s| absolute_lexical(s)).collect();
+        for (i, a) in absolutes.iter().enumerate() {
+            for b in &absolutes[i + 1..] {
+                if a == b || a.starts_with(b) || b.starts_with(a) {
+                    return invalid(format!(
+                        "sources {} and {} overlap; list each tree once",
+                        a.display(),
+                        b.display()
+                    ));
+                }
             }
         }
         Ok(())
@@ -719,7 +777,12 @@ pub struct SnapshotManifest {
 
 impl SnapshotManifest {
     pub fn total_bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.size).sum()
+        // Saturating: a hostile legacy manifest can declare file
+        // sizes whose sum overflows u64; the total is a display /
+        // estimate number and must clamp, never wrap or panic.
+        self.files
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size))
     }
     /// SHA-256 of this manifest's canonical text form.
     pub fn digest(&self) -> String {
@@ -1083,6 +1146,17 @@ impl SnapshotManifest {
         if m.version == 0 || m.snapshot_id.is_empty() || m.job_id.is_empty() {
             return invalid("manifest is missing its header");
         }
+        if m.parent_id.as_deref() == Some(m.snapshot_id.as_str()) {
+            return invalid("manifest parent is itself; the chain is spliced");
+        }
+        {
+            let mut seen_sources: HashSet<&str> = HashSet::new();
+            for src in &m.sources {
+                if src.is_empty() || !seen_sources.insert(src.as_str()) {
+                    return invalid("manifest sources are empty or duplicated");
+                }
+            }
+        }
         if m.snapshot_id.len() > 256
             || m.job_id.len() > 256
             || m.job_name.len() > 1024
@@ -1273,6 +1347,14 @@ impl SnapshotManifest {
                 ));
             }
         }
+        check_case_collisions(
+            m.files
+                .iter()
+                .map(|f| f.rel_path.as_str())
+                .chain(m.symlinks.iter().map(|l| l.rel_path.as_str()))
+                .chain(m.empty_dirs.iter().map(String::as_str))
+                .chain(m.dirs.iter().map(|d| d.rel_path.as_str())),
+        )?;
         m.empty_dirs.sort();
         m.symlinks.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         m.dirs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -1298,6 +1380,67 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
         .any(|c| c.is_empty() || c == "." || c == ".." || c.len() > 1024)
     {
         return invalid(format!("unsafe relative path {rel:?}"));
+    }
+    // Windows restore safety: a component ending in a dot or
+    // space is silently stripped by Win32 (`file.` lands as
+    // `file`, colliding with a real `file`), and the reserved
+    // device names (CON/PRN/AUX/NUL/COM1-9/LPT1-9, with any
+    // extension) do not name files at all. A snapshot holding
+    // one could never restore identically on Windows, so the
+    // path is refused everywhere, at scan and at parse alike.
+    for component in rel.split('/') {
+        if component.ends_with('.') || component.ends_with(' ') {
+            return invalid(format!(
+                "relative path {rel:?} has a component ending in a dot or space"
+            ));
+        }
+        let stem = component
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit()
+                && stem.as_bytes()[3] != b'0');
+        if reserved {
+            return invalid(format!("relative path {rel:?} uses a reserved device name"));
+        }
+    }
+    Ok(())
+}
+
+/// Case-insensitive namespace check: no two recorded paths (or
+/// path prefixes) may differ only by letter case. `Docs/a` and
+/// `docs/b` are distinct on Linux but one folder on Windows and
+/// default macOS, so a snapshot holding both cannot restore
+/// identically everywhere — the second tree would silently merge
+/// into the first. Folding is ASCII plus Unicode lowercase of
+/// each component, which covers the common collision spellings;
+/// it is not a full NTFS/APFS case table (honest limit).
+pub fn check_case_collisions<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    for path in paths {
+        let mut prefix = String::new();
+        for component in path.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            let folded = prefix.to_lowercase();
+            match seen.get(&folded) {
+                Some(existing) if existing != &prefix => {
+                    return invalid(format!(
+                        "paths {existing:?} and {prefix:?} collide on a case-insensitive filesystem"
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(folded, prefix.clone());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2333,8 +2476,23 @@ pub fn run_backup_with_progress(
         return invalid(format!("backup of {:?} cancelled", job.name));
     }
     let scan = scan_sources(job)?;
+    // Refuse before ingest, not after: a snapshot whose paths
+    // collide on a case-insensitive filesystem could not restore
+    // identically everywhere, and writing it would produce a
+    // manifest this same build then refuses to parse.
+    check_case_collisions(
+        scan.files
+            .iter()
+            .map(|(f, _)| f.rel_path.as_str())
+            .chain(scan.symlinks.iter().map(|l| l.rel_path.as_str()))
+            .chain(scan.empty_dirs.iter().map(String::as_str))
+            .chain(scan.dirs.iter().map(|d| d.rel_path.as_str())),
+    )?;
     let files_total = scan.files.len();
-    let bytes_total: u64 = scan.files.iter().map(|(f, _)| f.size).sum();
+    let bytes_total: u64 = scan
+        .files
+        .iter()
+        .fold(0u64, |acc, (f, _)| acc.saturating_add(f.size));
     let previous = list_snapshots(job).into_iter().last();
     let current: Vec<FileEntry> = scan.files.iter().map(|(f, _)| f.clone()).collect();
     let diff = diff_against_with_dirs(
@@ -7992,5 +8150,91 @@ mod hardlink_tests {
             plan_restore(&report.snapshot_dir, &target, ConflictPolicy::SkipExisting).unwrap();
         plan.snapshot_id = "19990101-000000".into();
         assert!(execute_restore(&plan).is_err());
+    }
+
+    #[test]
+    fn leap2_reserved_and_trailing_dot_paths_refused() {
+        for bad in [
+            "0-docs/CON",
+            "0-docs/con.txt",
+            "0-docs/NUL",
+            "0-docs/com1.log",
+            "0-docs/LPT9",
+            "0-docs/file.",
+            "0-docs/file ",
+            "0-docs/dir./a.txt",
+        ] {
+            assert!(check_rel_path(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            "0-docs/console.txt",
+            "0-docs/com10",
+            "0-docs/a.b",
+            "0-docs/COM0",
+        ] {
+            assert!(check_rel_path(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn leap2_case_collisions_refused_at_parse_and_scan_check() {
+        assert!(check_case_collisions(["0-docs/A.txt", "0-docs/a.txt"].into_iter()).is_err());
+        assert!(check_case_collisions(["0-Docs/a.txt", "0-docs/b.txt"].into_iter()).is_err());
+        assert!(check_case_collisions(["0-docs/a.txt", "0-docs/b.txt"].into_iter()).is_ok());
+        // Manifest-level: two files differing only by case.
+        let hash = "a".repeat(64);
+        let text = format!(
+            "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tdocs\tDocs\ncreated\t1\nparent\t-\nsource\t/src\nfile\t0-docs/A.txt\t1\t1\t{hash}\nfile\t0-docs/a.txt\t1\t1\t{hash}\n"
+        );
+        assert!(SnapshotManifest::from_text(&text).is_err());
+        // Self-parent and duplicated sources are splicing.
+        let text = format!(
+            "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tdocs\tDocs\ncreated\t1\nparent\ts1\nsource\t/src\n"
+        );
+        assert!(SnapshotManifest::from_text(&text).is_err());
+        let text = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tdocs\tDocs\ncreated\t1\nparent\t-\nsource\t/src\nsource\t/src\n";
+        assert!(SnapshotManifest::from_text(text).is_err());
+    }
+
+    #[test]
+    fn leap2_retention_bounds_and_prune_safety() {
+        let r = Retention {
+            keep_last: 1,
+            keep_days: Some(u64::MAX),
+        };
+        let snaps = vec![
+            ("old".to_string(), 0u64),
+            ("new".to_string(), 1_700_000_000u64),
+        ];
+        // Saturating age math: no overflow panic, nothing pruned
+        // while keep_days is effectively forever.
+        assert!(r.prune_candidates(&snaps, 1_700_000_100).is_empty());
+        // Future-dated newest-by-position duplicate: keep wins,
+        // id emitted at most once.
+        let r = Retention {
+            keep_last: 1,
+            keep_days: None,
+        };
+        let snaps = vec![
+            ("dup".to_string(), 0u64),
+            ("mid".to_string(), 10u64),
+            ("dup".to_string(), 20u64),
+        ];
+        assert_eq!(r.prune_candidates(&snaps, 100), vec!["mid".to_string()]);
+        // Job validation caps.
+        let mut job = BackupJob::new(
+            "Docs",
+            vec![PathBuf::from("/src"), PathBuf::from("/src/sub")],
+            PathBuf::from("/dst"),
+        );
+        assert!(job.validate().is_err(), "overlapping sources");
+        job.sources = vec![PathBuf::from("/src")];
+        job.retention.keep_days = Some(MAX_KEEP_DAYS + 1);
+        assert!(job.validate().is_err());
+        job.retention.keep_days = Some(30);
+        job.retention.keep_last = MAX_KEEP_LAST + 1;
+        assert!(job.validate().is_err());
+        job.retention.keep_last = 7;
+        assert!(job.validate().is_ok());
     }
 }

@@ -116,6 +116,9 @@ pub struct RestorePlanSummary {
     pub writable_bytes: u64,
 }
 
+/// Most rows any single agent list verb returns.
+pub const MAX_AGENT_LIST: usize = 1_000;
+
 /// Read-only health summary for one job: schedule due state,
 /// snapshot count/latest, and parent-chain soundness. No paths.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,6 +157,19 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        // Bounded audit (suite pattern, matches crabby-store):
+        // keep the newest 512 entries, and cap each detail so a
+        // hostile job name / path cannot bloat the log. Truncation
+        // is marked, never silent.
+        if self.audit.len() >= 512 {
+            self.audit.drain(..self.audit.len() - 511);
+        }
+        let detail = if detail.chars().count() > 512 {
+            let kept: String = detail.chars().take(512).collect();
+            format!("{kept}... [truncated]")
+        } else {
+            detail
+        };
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -177,6 +193,7 @@ impl AgentApi {
         Ok(self
             .jobs
             .iter()
+            .take(MAX_AGENT_LIST)
             .map(|j| JobView {
                 id: j.id.clone(),
                 name: j.name.clone(),
@@ -192,8 +209,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read backup jobs".into());
         }
-        Ok(list_snapshots(self.job(job_id)?)
+        let snapshots = list_snapshots(self.job(job_id)?);
+        // Newest MAX_AGENT_LIST, still oldest-first within the
+        // window: an agent listing a decade of hourly snapshots
+        // gets the recent restore points, not an unbounded vec.
+        let skip = snapshots.len().saturating_sub(MAX_AGENT_LIST);
+        Ok(snapshots
             .iter()
+            .skip(skip)
             .map(|s| SnapshotView {
                 id: s.id.clone(),
                 created_unix: s.manifest.created_unix,
@@ -211,7 +234,11 @@ impl AgentApi {
             return Err("permission denied: agent may not read backup jobs".into());
         }
         let mut entries = load_history(&self.job(job_id)?.job_dir());
-        entries.truncate(500);
+        // Newest 500: truncating the front kept the oldest
+        // entries and hid every recent failure.
+        if entries.len() > 500 {
+            entries.drain(..entries.len() - 500);
+        }
         Ok(entries)
     }
 
@@ -267,6 +294,25 @@ impl AgentApi {
             "no state changed",
         );
         Ok(view)
+    }
+
+    /// Health for every job (bounded to [`MAX_AGENT_LIST`]
+    /// jobs), for a host dashboard / overnight check that would
+    /// otherwise call `health` per job and guess at the rest.
+    /// Read-only; each job is audited like `health`.
+    pub fn health_all(&mut self, now: i64) -> Result<Vec<HealthView>, String> {
+        self.read_gate("health_all", now)?;
+        let ids: Vec<String> = self
+            .jobs
+            .iter()
+            .take(MAX_AGENT_LIST)
+            .map(|j| j.id.clone())
+            .collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in &ids {
+            out.push(self.health(id, now)?);
+        }
+        Ok(out)
     }
 
     /// Manifest-deep diff of two snapshots of one job (Verify is
@@ -540,6 +586,13 @@ impl AgentApi {
             mk(
                 "health",
                 "Schedule due state, latest snapshot, chain soundness",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "health_all",
+                "Health summary for every job (bounded)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -1139,6 +1192,25 @@ mod tests {
         assert!(api.execute_restore(true, 1_700_000_014).is_err());
         // Prune needs its own grant.
         assert!(api.apply_retention(&id, true, 1_700_000_020).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leap2_health_all_and_bounded_audit() {
+        let (root, job) = setup("health-all");
+        let mut api = AgentApi::new(vec![job], AgentPermissions::default());
+        let all = api.health_all(1_700_000_000).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].snapshots, 0);
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "health_all" && a.allowed));
+        // Audit stays bounded under repeated refused calls.
+        for i in 0..600 {
+            let _ = api.health("nope", i);
+        }
+        assert!(api.audit().len() <= 512);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

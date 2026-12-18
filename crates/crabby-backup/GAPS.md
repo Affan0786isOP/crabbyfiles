@@ -10,7 +10,7 @@ manifest cross-checked execution, selective restore, compare,
 GFS retention planning, plan-first chunk GC, scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
-editor, progress/cancel, en/es/fr/de chrome (161 labels),
+editor, progress/cancel, en/es/fr/de chrome (181 labels),
 strict `--locale`, `--version`, and confirmation-gated agent
 verbs (`backup.*`, 17 on the bus) with separate overwrite /
 prune / job-management grants.
@@ -49,7 +49,16 @@ Honest limits / not yet:
 - **Agent limits.** Library facade + in-process bus adapter
   only, not a network endpoint; job management is deny-by-
   default on the bus until a host opts in; compare returns
-  counts/summary, not full path lists.
+  counts/summary, not full path lists. Leap-2 added the
+  `health_all` facade verb (bounded lists/audit); bus wiring
+  for it is chief-batch shared work, not yet on the bus.
+- **Case collisions (Leap-2).** Paths differing only by case,
+  Windows reserved device names, and trailing-dot/space
+  components are refused at scan and manifest parse, so a
+  snapshot restores identically on case-insensitive
+  filesystems. Folding is Unicode lowercase, not a full
+  NTFS/APFS case table; a pre-Leap-2 snapshot holding such
+  paths now fails to parse instead of restoring merged.
 - **Not released standalone.** Manifest/listing are generated
   (`apps/backup/`), accent and `.crabenc` association are
   proposals pending owner confirmation, signing/store steps

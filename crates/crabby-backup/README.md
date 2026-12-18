@@ -193,7 +193,7 @@ temp directories:
   byte counts; the callback returning `false` cancels between
   files, removes the `.partial-` folder, records the failure in
   history, and leaves written chunks for plan-first GC.
-- **i18n** (`src/i18n.rs`) — 161-label message catalog
+- **i18n** (`src/i18n.rs`) — 181-label message catalog
   (en/es/fr/de) over foundation locale fallback + CLDR plurals
   for the window chrome, panels, detail/stat cards, restore
   and health dialogs, editor, status lines and AT labels.
