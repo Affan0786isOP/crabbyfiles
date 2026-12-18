@@ -496,8 +496,13 @@ refuse to launch, and `assoc decide` stays decision-only.
   file (0600, session header plus seq-numbered
   `focus`/`close` lines, capped retained queue, symlinked
   target/parent refused); the packaged sync loop applies
-  new requests with `wmctrl -i -a/-c` (wmctrl/x11 feeds,
-  where the id is the X window id) or `swaymsg
+  new requests natively via the agent for the x11 feed
+  (`crabby-guest-agent window-control --apply x11
+  --request focus:ID|close:ID --execute`, EWMH client
+  messages, no `wmctrl` needed; an unknown window id is
+  refused inside the agent, still exit 0), with
+  `wmctrl -i -a/-c` for the wmctrl feed (both ids are
+  the X window id), or `swaymsg
   [con_id=...] focus/kill` (sway feed), validating the
   whole seam before applying anything and advancing its
   applied-seq state past failed/unapplied requests

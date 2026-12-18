@@ -1663,6 +1663,122 @@ pub fn build_reply_handoff(
     serialize_reply_handoff(&plan, &outcome.uid)
 }
 
+// ------------------------------------------------------------ invite handoffs (Leap-18)
+
+fn fnv1a_hex(text: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in text.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Deterministic handoff inbox file name, mirrored by
+/// Crabby Mail's `handoff_file_name` (same FNV-1a over
+/// method/uid/recipient/document): writing the same reply
+/// or invitation twice lands on the same file instead of
+/// piling up duplicates, and a different one never
+/// overwrites a pending handoff.
+pub fn handoff_file_name(method: &str, uid: &str, to: &str, ics: &str) -> String {
+    format!(
+        "itip-{}.handoff",
+        fnv1a_hex(&format!(
+            "{}\n{}\n{}\n{}",
+            method.to_ascii_uppercase(),
+            uid,
+            to.to_ascii_lowercase(),
+            ics
+        ))
+    )
+}
+
+/// File name for a serialized reply handoff document's
+/// plan, for hosts writing it into the shared inbox.
+pub fn reply_handoff_file_name(plan: &ReplyTransportPlan, uid: &str) -> Option<String> {
+    Some(handoff_file_name(
+        plan.method?.ics_name(),
+        uid,
+        plan.to.as_deref()?,
+        plan.ics.as_deref()?,
+    ))
+}
+
+/// Build one `METHOD:REQUEST` invitation handoff per
+/// attendee for Crabby Mail's Scheduling replies inbox
+/// (Leap-18 in-app Calendar -> Mail). Returns
+/// `(file_name, document)` pairs plus human notes for
+/// attendees that were skipped (unusable address, the
+/// organizer themselves, duplicates). Writing the files
+/// sends nothing: Mail reviews and queues each invitation
+/// explicitly, and it is sent only when the SMTP server
+/// accepts it. `organizer` must be a usable address (the
+/// event's ORGANIZER or the user's own mail address);
+/// without one there is nobody for attendees to reply to,
+/// so no handoffs are built.
+pub fn build_invite_handoffs(
+    calendar: &Calendar,
+    event: &Event,
+    organizer: &str,
+    dtstamp_utc: DateTime,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut notes = Vec::new();
+    let organizer = normalize_addr(organizer);
+    if !valid_reply_addr(&organizer) {
+        notes.push(
+            "No usable organizer address: set CRABBY_CAL_EMAIL to your mail address so attendees can reply. Nothing was handed to Mail."
+                .into(),
+        );
+        return (Vec::new(), notes);
+    }
+    if event.attendees.is_empty() {
+        notes.push("This event has no attendees, so there is nobody to invite.".into());
+        return (Vec::new(), notes);
+    }
+    let mut invite_event = event.clone();
+    invite_event.organizer = organizer.clone();
+    let ics = build_request(calendar, &invite_event, dtstamp_utc);
+    let subject = if event.title.trim().is_empty() {
+        "Invitation".to_string()
+    } else {
+        format!("Invitation: {}", event.title.trim())
+    };
+    let summary = format!("Invitation to {}.", event.title.trim());
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for attendee in &event.attendees {
+        let to = normalize_addr(attendee);
+        if !valid_reply_addr(&to) {
+            notes.push(format!(
+                "Skipped attendee {attendee:?}: not a usable address."
+            ));
+            continue;
+        }
+        if same_person(&to, &organizer) {
+            notes.push(format!("Skipped {to}: that is the organizer."));
+            continue;
+        }
+        if seen.contains(&to) {
+            notes.push(format!("Skipped duplicate attendee {to}."));
+            continue;
+        }
+        seen.push(to.clone());
+        let plan = ReplyTransportPlan {
+            state: ReplyTransportState::Blocked,
+            method: Some(ItipMethod::Request),
+            to: Some(to.clone()),
+            subject: subject.clone(),
+            imip: Some(build_imip_body(ItipMethod::Request, &ics, &summary, 0)),
+            ics: Some(ics.clone()),
+            gate: "Invitation is ready for review in Crabby Mail but NOT queued or sent: queue it there explicitly.".into(),
+        };
+        if let Some(doc) = serialize_reply_handoff(&plan, event.uid()) {
+            out.push((handoff_file_name("REQUEST", event.uid(), &to, &ics), doc));
+        }
+    }
+    (out, notes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2090,5 +2206,53 @@ mod tests {
         bare.reply_to = None;
         let none = plan_reply_transport(&bare, "me@example.com", true, true, 7);
         assert!(serialize_reply_handoff(&none, &outcome.uid).is_none());
+    }
+
+    #[test]
+    fn invite_handoffs_per_attendee_with_skips() {
+        let cal = Calendar::new("personal", "Personal", "#F06423");
+        let mut event = Event::new("evt-9", "personal", "Design review", dt(20, 10), dt(20, 11));
+        event.attendees = vec![
+            "sam@example.com".into(),
+            "SAM@example.com".into(),
+            "not-an-address".into(),
+            "me@example.com".into(),
+            "lee@example.com".into(),
+        ];
+        let (handoffs, notes) = build_invite_handoffs(&cal, &event, "me@example.com", dt(18, 9));
+        assert_eq!(handoffs.len(), 2, "{notes:?}");
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        for (name, doc) in &handoffs {
+            assert!(
+                name.starts_with("itip-") && name.ends_with(".handoff"),
+                "{name}"
+            );
+            assert!(doc.starts_with("crabby-itip-handoff v1\n"));
+            assert!(
+                doc.contains("state=blocked\n"),
+                "Calendar must not mint ready"
+            );
+            assert!(doc.contains("method=REQUEST\n"));
+            assert!(doc.contains("METHOD:REQUEST"));
+            assert!(doc.contains("subject=Invitation: Design review\n"));
+            assert!(doc.contains("NOT queued or sent"));
+        }
+        assert_ne!(handoffs[0].0, handoffs[1].0, "per-attendee files");
+        // Deterministic: rebuilding lands on the same names.
+        let (again, _) = build_invite_handoffs(&cal, &event, "me@example.com", dt(18, 9));
+        assert_eq!(handoffs, again);
+        // No organizer address: nothing built, honest note.
+        let (none, notes) = build_invite_handoffs(&cal, &event, "", dt(18, 9));
+        assert!(none.is_empty());
+        assert!(notes[0].contains("CRABBY_CAL_EMAIL"), "{notes:?}");
+        // No attendees.
+        event.attendees.clear();
+        let (none, notes) = build_invite_handoffs(&cal, &event, "me@example.com", dt(18, 9));
+        assert!(none.is_empty() && notes[0].contains("no attendees"));
+        // Naming mirror: stable for identical inputs.
+        assert_eq!(
+            handoff_file_name("REPLY", "u1", "A@Example.com", "ICS"),
+            handoff_file_name("reply", "u1", "a@example.com", "ICS")
+        );
     }
 }
