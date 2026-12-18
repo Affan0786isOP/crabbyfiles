@@ -14,14 +14,20 @@ library) asserts:
   -WxH = exact);
 - the README social table's Size column matches the actual
   dimensions of the file it names;
-- the README inventory and the files on disk agree (backticked
-  names, including the `-512.png` / `.png` shorthand rows,
-  expand to real files; every asset on disk is listed);
-- every SVG is well-formed XML with a viewBox, carries no
-  <script> and no external references (href/src to http/https/
-  file/data), so the vector source stays self-contained;
-- each lockup PNG is exactly 2x its SVG viewBox, so the raster
-  and vector lockups cannot drift apart in aspect.
+- the README inventory tables and the files on disk agree
+  (backticked names in table rows only -- a prose mention does
+  not count -- including the `-512.png` / `.png` shorthand
+  rows, expand to real files; every asset on disk is listed;
+  a basename shared by two subdirectories is ambiguous and
+  must be listed by brand-relative path instead);
+- every SVG is well-formed XML with a numeric viewBox, carries
+  no <script> and no external references (href/src in either
+  quote style, CSS url(...) and @import, to http/https/file/
+  data), so the vector source stays self-contained;
+- each *lockup* PNG is exactly 2x its SVG viewBox, so the
+  raster and vector lockups cannot drift apart in aspect
+  (scoped to lockups: a future 1x raster/vector pair elsewhere
+  is not forced to 2x).
 
 What this cannot prove: that the artwork itself is unchanged or
 on-brand (colors/clear space are BRAND_GUIDELINES.md, human
@@ -60,12 +66,16 @@ def readme_inventory(readme):
     """
     names = []
     prev = None
-    for tok in re.findall(r"`([^`]+)`", readme):
+    # Table rows only: a prose mention must not mask a missing
+    # inventory row.
+    rows = "\n".join(line for line in readme.splitlines()
+                      if line.lstrip().startswith("|"))
+    for tok in re.findall(r"`([^`]+)`", rows):
         tok = tok.strip()
         if re.fullmatch(r"-[\w.-]+\.(?:png|svg)", tok) and prev:
             stem = re.sub(r"-[^-.]+(\.\w+)$", "", prev)
             names.append(stem + tok)
-        elif re.fullmatch(r"[\w.-]+\.(?:png|svg)", tok):
+        elif re.fullmatch(r"[\w./-]+\.(?:png|svg)", tok):
             names.append(tok)
             prev = tok
         elif re.fullmatch(r"\.(?:png|svg)", tok) and prev:
@@ -91,7 +101,7 @@ def check(root):
             if d is None:
                 problems.append(f"{rel}: not a valid PNG (IHDR)")
                 continue
-            dims[p.name] = d
+            dims[p.relative_to(brand).as_posix()] = d
             m = re.search(r"-(\d+)x(\d+)\.png$", p.name)
             if m and d != (int(m.group(1)), int(m.group(2))):
                 problems.append(
@@ -116,21 +126,36 @@ def check(root):
             text = p.read_text(errors="replace")
             if "<script" in text.lower():
                 problems.append(f"{rel}: SVG contains <script>")
-            for ref in re.findall(r'(?:href|src)\s*=\s*"([^"]+)"', text):
-                if re.match(r"(?:https?|file|data):", ref):
+            refs = re.findall(
+                r"""(?:href|src)\s*=\s*["']([^"']+)["']""", text)
+            refs += re.findall(
+                r"""url\(\s*["']?([^"')]+)["']?\s*\)""", text)
+            refs += re.findall(
+                r"""@import\s+(?:url\()?\s*["']([^"']+)["']""", text)
+            for ref in refs:
+                if re.match(r"(?:https?|file|data):", ref.strip()):
                     problems.append(
                         f"{rel}: SVG external reference {ref!r}")
             # Lockup raster must stay 2x the vector viewBox.
             png = p.with_suffix(".png")
-            if view_box and png.name in dims:
+            png_rel = png.relative_to(brand).as_posix()
+            if view_box:
                 parts = view_box.replace(",", " ").split()
-                if len(parts) == 4:
+                try:
+                    if len(parts) != 4:
+                        raise ValueError("not four numbers")
                     vw, vh = float(parts[2]), float(parts[3])
-                    if dims[png.name] != (2 * vw, 2 * vh):
+                except ValueError:
+                    problems.append(
+                        f"{rel}: viewBox {view_box!r} is not four "
+                        f"numbers")
+                else:
+                    if "lockup" in p.stem and png_rel in dims and \
+                            dims[png_rel] != (2 * vw, 2 * vh):
                         problems.append(
                             f"{rel}: viewBox {vw:g}x{vh:g} but "
-                            f"{png.name} is {dims[png.name][0]}x"
-                            f"{dims[png.name][1]} (expected 2x)")
+                            f"{png.name} is {dims[png_rel][0]}x"
+                            f"{dims[png_rel][1]} (expected 2x)")
 
     readme_path = brand / "README.md"
     if not readme_path.is_file():
@@ -138,28 +163,53 @@ def check(root):
         return problems
     readme = readme_path.read_text()
     listed = readme_inventory(readme)
-    on_disk = {p.name for p in assets}
+    on_disk = {p.relative_to(brand).as_posix() for p in assets}
+    by_base = {}
+    for rel in on_disk:
+        by_base.setdefault(pathlib.PurePosixPath(rel).name,
+                           []).append(rel)
+    resolved = set()
     for name in listed:
-        if name not in on_disk:
+        if name in on_disk:
+            resolved.add(name)
+        elif len(by_base.get(name, [])) == 1:
+            resolved.add(by_base[name][0])
+        elif by_base.get(name):
+            problems.append(
+                f"brand/README.md: {name} is ambiguous "
+                f"({', '.join(sorted(by_base[name]))}); list the "
+                f"brand-relative path")
+        else:
             problems.append(
                 f"brand/README.md: lists {name} but it is not on disk")
-    for name in sorted(on_disk - set(listed)):
+    for rel in sorted(on_disk - resolved):
         problems.append(
-            f"brand/README.md: {name} on disk but not listed")
+            f"brand/README.md: {rel} on disk but not listed")
     # Social table Size column: | `file.png` | WxH | ... |
     for name, w, h in re.findall(
-            r"\|\s*`([\w.-]+\.png)`\s*\|\s*(\d+)[x×](\d+)\s*\|", readme):
-        if name in dims and dims[name] != (int(w), int(h)):
+            r"\|\s*`([\w./-]+\.png)`\s*\|\s*(\d+)[x×](\d+)\s*\|",
+            readme):
+        rel = name if name in dims else \
+            (by_base[name][0] if len(by_base.get(name, [])) == 1
+             else None)
+        if rel in dims and dims[rel] != (int(w), int(h)):
             problems.append(
                 f"brand/README.md: {name} size claim {w}x{h} but PNG"
-                f" is {dims[name][0]}x{dims[name][1]}")
+                f" is {dims[rel][0]}x{dims[rel][1]}")
     return problems
 
 
 def main(argv):
     root = pathlib.Path(__file__).resolve().parent.parent
-    if "--root" in argv:
-        root = pathlib.Path(argv[argv.index("--root") + 1])
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--root" and i + 1 < len(argv):
+            root = pathlib.Path(argv[i + 1])
+            i += 2
+        else:
+            print(f"check-brand: unknown or incomplete argument "
+                  f"{argv[i]!r} (usage: check-brand.py [--root DIR])")
+            return 2
     problems = check(root)
     if problems:
         print("check-brand: FAIL")

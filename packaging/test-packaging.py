@@ -260,6 +260,26 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1
           and "github-social-preview-1280x640" in proc.stdout,
           "brand asset check fails on wrong-size social preview")
+    # Restore, then a non-numeric viewBox and a CSS external ref
+    # must be listed problems (exit 1), not a traceback / silent pass.
+    shutil.copy(ROOT / "brand/social/github-social-preview-1280x640.png",
+                brand_fixture
+                / "brand/social/github-social-preview-1280x640.png")
+    lockup = brand_fixture / "brand/logo/crabbyfiles-lockup-dark.svg"
+    orig = lockup.read_text()
+    lockup.write_text(orig.replace('viewBox="', 'viewBox="wide ', 1)
+                      .replace("</svg>",
+                               "<style>@import 'https://example.invalid/x.css';"
+                               "</style></svg>"))
+    proc = brand_on_fixture()
+    check(proc.returncode == 1
+          and "is not four numbers" in proc.stdout
+          and "external reference" in proc.stdout
+          and "Traceback" not in proc.stdout + proc.stderr,
+          "brand asset check lists bad viewBox + CSS external ref")
+    lockup.write_text(orig)
+    check(brand_on_fixture().returncode == 0,
+          "brand asset check passes again after fixture restore")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
