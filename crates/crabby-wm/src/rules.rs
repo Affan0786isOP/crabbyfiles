@@ -1,0 +1,894 @@
+//! Window rules: declarative "when a window like this appears,
+//! put it there, like that" matching, in the tradition of
+//! KWin window rules, sway `assign`/`for_window`, Hyprland
+//! `windowrulev2` and i3 `assign`.
+//!
+//! A rule matches on the app identifier and/or the title with
+//! exact / contains / prefix / suffix / glob patterns, and
+//! contributes actions: target workspace (by name or 1-based
+//! index), monitor preference, floating vs tiled, sticky,
+//! always-on-top, a snap zone, an initial state, minimum
+//! size, opacity, stacking layer, and whether the window
+//! takes focus (and whether the user follows it to its
+//! workspace) when it opens.
+//!
+//! Resolution is a pure planner: [`resolve_rules`] folds every
+//! matching rule in priority order into one
+//! [`ResolvedPlacement`] plus an explanation trace naming
+//! which rule supplied each field, so a settings UI can show
+//! *why* a window landed where it did. Later (higher
+//! priority) rules win per-field; fields no rule sets stay
+//! `None` and the caller keeps its defaults.
+//!
+//! Honest limits: this module only *decides*. Applying the
+//! decision to a model window is [`apply_to_window`]; applying
+//! it to a real compositor window still needs the EWMH /
+//! Wayland / Win32 / macOS control paths documented in
+//! `probe`. There is no regex engine here on purpose: glob
+//! (`*`, `?`) covers the rule use-cases without a dependency,
+//! and matching is linear-time, so a hostile pattern cannot
+//! cause backtracking blowups. Patterns and subjects are
+//! length-capped for the same reason.
+
+use crate::model::{Geo, Placement, SnapZone, Window, WindowState, Wm};
+use crate::placement::StackLayer;
+
+/// Longest pattern a rule may carry; longer patterns are
+/// truncated at validation time rather than matched.
+pub const MAX_PATTERN_CHARS: usize = 256;
+/// Longest app/title subject considered when matching.
+pub const MAX_SUBJECT_CHARS: usize = 1024;
+/// Most rules one resolution pass will consider.
+pub const MAX_RULES: usize = 512;
+
+/// How a pattern is compared against a subject string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchKind {
+    /// Whole subject equals the pattern.
+    Exact,
+    /// Subject contains the pattern as a substring.
+    Contains,
+    /// Subject starts with the pattern.
+    Prefix,
+    /// Subject ends with the pattern.
+    Suffix,
+    /// Glob: `*` matches any run (including empty), `?`
+    /// matches exactly one character. No character classes,
+    /// no escaping: a literal `*`/`?` cannot be matched, which
+    /// is acceptable for app ids and titles.
+    Glob,
+}
+
+impl MatchKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            MatchKind::Exact => "exact",
+            MatchKind::Contains => "contains",
+            MatchKind::Prefix => "prefix",
+            MatchKind::Suffix => "suffix",
+            MatchKind::Glob => "glob",
+        }
+    }
+    pub const ALL: [MatchKind; 5] = [
+        MatchKind::Exact,
+        MatchKind::Contains,
+        MatchKind::Prefix,
+        MatchKind::Suffix,
+        MatchKind::Glob,
+    ];
+    pub fn from_label(s: &str) -> Option<MatchKind> {
+        MatchKind::ALL
+            .iter()
+            .find(|k| k.label().eq_ignore_ascii_case(s))
+            .copied()
+    }
+}
+
+/// One pattern tested against one field of a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pattern {
+    pub kind: MatchKind,
+    pub text: String,
+    pub case_sensitive: bool,
+}
+
+impl Pattern {
+    pub fn new(kind: MatchKind, text: &str) -> Pattern {
+        Pattern {
+            kind,
+            text: text.chars().take(MAX_PATTERN_CHARS).collect(),
+            case_sensitive: false,
+        }
+    }
+    pub fn exact(text: &str) -> Pattern {
+        Pattern::new(MatchKind::Exact, text)
+    }
+    pub fn contains(text: &str) -> Pattern {
+        Pattern::new(MatchKind::Contains, text)
+    }
+    pub fn glob(text: &str) -> Pattern {
+        Pattern::new(MatchKind::Glob, text)
+    }
+    pub fn case_sensitive(mut self, yes: bool) -> Pattern {
+        self.case_sensitive = yes;
+        self
+    }
+
+    /// Test this pattern against `subject`. An empty pattern
+    /// never matches (a rule with an empty pattern is a
+    /// configuration error, reported by [`validate_rule`],
+    /// not a match-everything wildcard; use glob `*` for
+    /// that, explicitly).
+    pub fn matches(&self, subject: &str) -> bool {
+        if self.text.is_empty() {
+            return false;
+        }
+        let subject: String = subject.chars().take(MAX_SUBJECT_CHARS).collect();
+        let (pat, sub) = if self.case_sensitive {
+            (self.text.clone(), subject)
+        } else {
+            (self.text.to_lowercase(), subject.to_lowercase())
+        };
+        match self.kind {
+            MatchKind::Exact => pat == sub,
+            MatchKind::Contains => sub.contains(&pat),
+            MatchKind::Prefix => sub.starts_with(&pat),
+            MatchKind::Suffix => sub.ends_with(&pat),
+            MatchKind::Glob => glob_match(&pat, &sub),
+        }
+    }
+}
+
+/// Iterative glob matcher with single-star backtracking.
+/// Worst case O(pattern * subject) with both capped, and no
+/// recursion, so hostile input cannot blow the stack.
+pub fn glob_match(pattern: &str, subject: &str) -> bool {
+    let p: Vec<char> = pattern.chars().take(MAX_PATTERN_CHARS).collect();
+    let s: Vec<char> = subject.chars().take(MAX_SUBJECT_CHARS).collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    // Position of the last '*' seen and the subject index it
+    // had consumed up to; on mismatch we let it eat one more.
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, si));
+            pi += 1;
+        } else if let Some((sp, ss)) = star {
+            // Let the star consume one more character.
+            pi = sp + 1;
+            si = ss + 1;
+            star = Some((sp, ss + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Which workspace a rule sends a window to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkspaceTarget {
+    /// Workspace display name (exact, case-insensitive).
+    Name(String),
+    /// 1-based index into the workspace list, as users count.
+    Index(usize),
+    /// The workspace currently shown on the target monitor.
+    Current,
+}
+
+/// Which monitor a rule prefers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorTarget {
+    Primary,
+    /// 0-based index into the monitor list.
+    Index(usize),
+    /// The monitor the pointer is on (caller supplies it;
+    /// resolution falls back to primary when unknown).
+    Pointer,
+    /// The monitor showing the target workspace, if any.
+    WorkspaceMonitor,
+}
+
+/// What a matching rule asks for. Every field is optional;
+/// `None` means "this rule has no opinion", which is what
+/// makes per-field merging across rules work.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RuleActions {
+    pub workspace: Option<WorkspaceTarget>,
+    pub monitor: Option<MonitorTarget>,
+    /// `true` float, `false` force tiled.
+    pub floating: Option<bool>,
+    pub sticky: Option<bool>,
+    pub always_on_top: Option<bool>,
+    pub snap: Option<SnapZone>,
+    pub initial_state: Option<WindowState>,
+    /// Minimum size floor (logical px), merged by taking the
+    /// largest floor any matching rule demands.
+    pub min_w: Option<i32>,
+    pub min_h: Option<i32>,
+    /// Opacity per-mille, 100..=1000 after sanitising.
+    pub opacity_milli: Option<u32>,
+    pub layer: Option<StackLayer>,
+    /// Take keyboard focus when the window opens.
+    pub focus_on_open: Option<bool>,
+    /// Switch the user to the window's workspace on open.
+    /// Only meaningful with a workspace target; implies
+    /// focus in most window managers, modelled explicitly
+    /// here so the trace can say which rule asked.
+    pub follow_on_open: Option<bool>,
+    /// Explicit starting rect (floating windows). Sanitised
+    /// and clamped into the work area at apply time.
+    pub rect: Option<Geo>,
+}
+
+/// One window rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowRule {
+    pub name: String,
+    /// Higher wins per-field. Ties keep list order (later in
+    /// the list wins, matching "last rule in the file wins"
+    /// conventions).
+    pub priority: i32,
+    pub enabled: bool,
+    /// Match on app identifier; `None` = any app.
+    pub app: Option<Pattern>,
+    /// Match on window title; `None` = any title.
+    pub title: Option<Pattern>,
+    /// When true the rule fires only for the first matching
+    /// window after it is (re)armed; the caller tracks which
+    /// once-rules have fired via [`RuleSet::mark_fired`].
+    pub once: bool,
+    pub actions: RuleActions,
+}
+
+impl WindowRule {
+    pub fn new(name: &str) -> WindowRule {
+        WindowRule {
+            name: name.chars().take(128).collect(),
+            priority: 0,
+            enabled: true,
+            app: None,
+            title: None,
+            once: false,
+            actions: RuleActions::default(),
+        }
+    }
+    pub fn app(mut self, p: Pattern) -> WindowRule {
+        self.app = Some(p);
+        self
+    }
+    pub fn title(mut self, p: Pattern) -> WindowRule {
+        self.title = Some(p);
+        self
+    }
+    pub fn priority(mut self, p: i32) -> WindowRule {
+        self.priority = p;
+        self
+    }
+    pub fn once(mut self, yes: bool) -> WindowRule {
+        self.once = yes;
+        self
+    }
+    pub fn actions(mut self, a: RuleActions) -> WindowRule {
+        self.actions = a;
+        self
+    }
+
+    /// Both present patterns must match (AND semantics, like
+    /// KWin/sway). A rule with no patterns matches everything;
+    /// that is allowed but flagged by validation.
+    pub fn matches(&self, app: &str, title: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if let Some(p) = &self.app {
+            if !p.matches(app) {
+                return false;
+            }
+        }
+        if let Some(p) = &self.title {
+            if !p.matches(title) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A problem found in a rule, for a settings UI to surface.
+/// Identifier-free: messages name fields, never user data
+/// beyond the rule's own name (which the user wrote).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleDiagnostic {
+    pub rule_index: usize,
+    pub message: String,
+}
+
+/// Validate one rule; returns every problem found (empty =
+/// clean). Validation never mutates the rule.
+pub fn validate_rule(index: usize, rule: &WindowRule) -> Vec<RuleDiagnostic> {
+    let mut out = Vec::new();
+    let mut push = |m: &str| {
+        out.push(RuleDiagnostic {
+            rule_index: index,
+            message: m.to_string(),
+        })
+    };
+    if rule.name.trim().is_empty() {
+        push("rule has no name");
+    }
+    if rule.app.is_none() && rule.title.is_none() {
+        push("rule matches every window (no app or title pattern)");
+    }
+    for (field, pat) in [("app", &rule.app), ("title", &rule.title)] {
+        if let Some(p) = pat {
+            if p.text.is_empty() {
+                push(match field {
+                    "app" => "app pattern is empty and will never match",
+                    _ => "title pattern is empty and will never match",
+                });
+            }
+            if p.kind != MatchKind::Glob && (p.text.contains('*') || p.text.contains('?')) {
+                push("pattern contains glob characters but kind is not glob");
+            }
+        }
+    }
+    let a = &rule.actions;
+    if let Some(WorkspaceTarget::Index(0)) = a.workspace {
+        push("workspace index is 1-based; 0 is invalid");
+    }
+    if let Some(WorkspaceTarget::Name(n)) = &a.workspace {
+        if n.trim().is_empty() {
+            push("workspace name is empty");
+        }
+    }
+    if let Some(o) = a.opacity_milli {
+        if !(100..=1000).contains(&o) {
+            push("opacity per-mille outside 100..=1000 will be clamped");
+        }
+    }
+    if a.min_w.is_some_and(|v| v < 1) || a.min_h.is_some_and(|v| v < 1) {
+        push("minimum size below 1px will be clamped");
+    }
+    if a.snap.is_some() && a.floating == Some(true) {
+        push("snap zone and floating conflict; snap wins at apply time");
+    }
+    if a.follow_on_open == Some(true) && a.workspace.is_none() {
+        push("follow_on_open without a workspace target has no effect");
+    }
+    if a.initial_state == Some(WindowState::Minimized) && a.focus_on_open == Some(true) {
+        push("window cannot both start minimized and take focus");
+    }
+    out
+}
+
+/// The merged decision for one new window, plus the trace.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedPlacement {
+    pub workspace: Option<WorkspaceTarget>,
+    pub monitor: Option<MonitorTarget>,
+    pub floating: Option<bool>,
+    pub sticky: Option<bool>,
+    pub always_on_top: Option<bool>,
+    pub snap: Option<SnapZone>,
+    pub initial_state: Option<WindowState>,
+    pub min_w: Option<i32>,
+    pub min_h: Option<i32>,
+    pub opacity_milli: Option<u32>,
+    pub layer: Option<StackLayer>,
+    pub focus_on_open: Option<bool>,
+    pub follow_on_open: Option<bool>,
+    pub rect: Option<Geo>,
+    /// Names of rules that matched, in application order.
+    pub matched_rules: Vec<String>,
+    /// Human-readable per-field provenance, e.g.
+    /// "workspace <- rule 'Chat to 3'".
+    pub trace: Vec<String>,
+}
+
+impl ResolvedPlacement {
+    /// True when no rule matched (caller uses plain defaults).
+    pub fn is_empty(&self) -> bool {
+        self.matched_rules.is_empty()
+    }
+}
+
+/// A set of rules plus once-rule firing state.
+#[derive(Clone, Debug, Default)]
+pub struct RuleSet {
+    pub rules: Vec<WindowRule>,
+    fired_once: Vec<String>,
+}
+
+impl RuleSet {
+    pub fn new(rules: Vec<WindowRule>) -> RuleSet {
+        let mut rules = rules;
+        rules.truncate(MAX_RULES);
+        RuleSet {
+            rules,
+            fired_once: Vec::new(),
+        }
+    }
+
+    pub fn validate_all(&self) -> Vec<RuleDiagnostic> {
+        self.rules
+            .iter()
+            .enumerate()
+            .flat_map(|(i, r)| validate_rule(i, r))
+            .collect()
+    }
+
+    /// Resolve rules for a window that is about to open.
+    /// Once-rules that already fired are skipped. This does
+    /// not mark anything fired; call [`RuleSet::mark_fired`]
+    /// with the result after actually placing the window, so
+    /// a preview resolution cannot consume a once-rule.
+    pub fn resolve(&self, app: &str, title: &str) -> ResolvedPlacement {
+        let mut matching: Vec<&WindowRule> = self
+            .rules
+            .iter()
+            .filter(|r| r.matches(app, title))
+            .filter(|r| !(r.once && self.fired_once.contains(&r.name)))
+            .collect();
+        // Stable sort by priority: equal priorities keep list
+        // order, and later application wins per-field.
+        matching.sort_by_key(|r| r.priority);
+        let mut out = ResolvedPlacement::default();
+        for rule in matching {
+            out.matched_rules.push(rule.name.clone());
+            merge_rule(&mut out, rule);
+        }
+        out
+    }
+
+    /// Record that the once-rules in a resolution have fired.
+    pub fn mark_fired(&mut self, resolved: &ResolvedPlacement) {
+        for name in &resolved.matched_rules {
+            if self.rules.iter().any(|r| &r.name == name && r.once)
+                && !self.fired_once.contains(name)
+            {
+                self.fired_once.push(name.clone());
+            }
+        }
+    }
+
+    /// Re-arm every once-rule (e.g. at session start).
+    pub fn rearm_once(&mut self) {
+        self.fired_once.clear();
+    }
+
+    pub fn fired_once(&self) -> &[String] {
+        &self.fired_once
+    }
+}
+
+fn merge_rule(out: &mut ResolvedPlacement, rule: &WindowRule) {
+    let a = &rule.actions;
+    macro_rules! take {
+        ($field:ident) => {
+            if let Some(v) = &a.$field {
+                out.$field = Some(v.clone());
+                out.trace
+                    .push(format!("{} <- rule '{}'", stringify!($field), rule.name));
+            }
+        };
+    }
+    take!(workspace);
+    take!(monitor);
+    take!(floating);
+    take!(sticky);
+    take!(always_on_top);
+    take!(snap);
+    take!(initial_state);
+    take!(layer);
+    take!(focus_on_open);
+    take!(follow_on_open);
+    take!(rect);
+    // Minimum sizes merge by maximum floor, not last-wins:
+    // a rule demanding at least 800px wide is a constraint,
+    // and a later rule asking 400 must not silently shrink it.
+    if let Some(v) = a.min_w {
+        let v = v.clamp(1, 16384);
+        if out.min_w.is_none_or(|cur| v > cur) {
+            out.min_w = Some(v);
+            out.trace.push(format!("min_w <- rule '{}'", rule.name));
+        }
+    }
+    if let Some(v) = a.min_h {
+        let v = v.clamp(1, 16384);
+        if out.min_h.is_none_or(|cur| v > cur) {
+            out.min_h = Some(v);
+            out.trace.push(format!("min_h <- rule '{}'", rule.name));
+        }
+    }
+    if let Some(v) = a.opacity_milli {
+        out.opacity_milli = Some(v.clamp(100, 1000));
+        out.trace
+            .push(format!("opacity_milli <- rule '{}'", rule.name));
+    }
+}
+
+/// Resolve a workspace target against the live model.
+/// Returns `None` when the named/indexed workspace does not
+/// exist (caller keeps the current workspace and should
+/// surface the miss, not invent a workspace silently).
+pub fn resolve_workspace(wm: &Wm, target: &WorkspaceTarget, monitor: u64) -> Option<u64> {
+    match target {
+        WorkspaceTarget::Name(name) => wm
+            .workspaces
+            .iter()
+            .find(|w| w.name.eq_ignore_ascii_case(name.trim()))
+            .map(|w| w.id),
+        WorkspaceTarget::Index(n) => {
+            if *n == 0 {
+                None
+            } else {
+                wm.workspaces.get(n - 1).map(|w| w.id)
+            }
+        }
+        WorkspaceTarget::Current => wm.monitor(monitor).map(|m| m.workspace),
+    }
+}
+
+/// Resolve a monitor target. `pointer_monitor` is the monitor
+/// under the pointer if the caller knows it.
+pub fn resolve_monitor(
+    wm: &Wm,
+    target: MonitorTarget,
+    pointer_monitor: Option<u64>,
+    workspace: Option<u64>,
+) -> Option<u64> {
+    match target {
+        MonitorTarget::Primary => wm.primary_monitor().map(|m| m.id),
+        MonitorTarget::Index(n) => wm.monitors.get(n).map(|m| m.id),
+        MonitorTarget::Pointer => pointer_monitor
+            .filter(|id| wm.monitor(*id).is_some())
+            .or_else(|| wm.primary_monitor().map(|m| m.id)),
+        MonitorTarget::WorkspaceMonitor => workspace
+            .and_then(|ws| wm.monitors.iter().find(|m| m.workspace == ws))
+            .map(|m| m.id)
+            .or_else(|| wm.primary_monitor().map(|m| m.id)),
+    }
+}
+
+/// What applying a resolution actually changed, for logging
+/// and for the caller to act on focus/follow requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApplyReport {
+    pub workspace: Option<u64>,
+    pub monitor: Option<u64>,
+    pub workspace_missing: bool,
+    pub monitor_missing: bool,
+    pub want_focus: bool,
+    pub want_follow: bool,
+    pub opacity_milli: Option<u32>,
+    pub layer: Option<StackLayer>,
+}
+
+/// Apply a resolved placement to a model window. Workspace /
+/// monitor moves go through the model's own methods so
+/// retile and MRU invariants hold. Snap beats floating (see
+/// validation). Focus/follow are *reported*, not performed:
+/// only the caller knows whether stealing focus is right
+/// right now (see `placement::focus_decision`).
+pub fn apply_to_window(
+    wm: &mut Wm,
+    window_id: u64,
+    resolved: &ResolvedPlacement,
+    pointer_monitor: Option<u64>,
+) -> ApplyReport {
+    let mut report = ApplyReport {
+        want_focus: resolved.focus_on_open.unwrap_or(false),
+        want_follow: resolved.follow_on_open.unwrap_or(false),
+        opacity_milli: resolved.opacity_milli,
+        layer: resolved.layer,
+        ..Default::default()
+    };
+    if wm.window(window_id).is_none() {
+        return report;
+    }
+    // Monitor first, so a workspace-current target reads the
+    // right monitor and rect clamping uses the right area.
+    let mut monitor_id = wm.window(window_id).map(|w| w.monitor);
+    if let Some(mt) = resolved.monitor {
+        let ws_hint = resolved
+            .workspace
+            .as_ref()
+            .and_then(|t| resolve_workspace(wm, t, monitor_id.unwrap_or(0)));
+        match resolve_monitor(wm, mt, pointer_monitor, ws_hint) {
+            Some(mid) => {
+                if wm.move_window_to_monitor(window_id, mid).is_ok() {
+                    report.monitor = Some(mid);
+                    monitor_id = Some(mid);
+                }
+            }
+            None => report.monitor_missing = true,
+        }
+    }
+    if let Some(wt) = &resolved.workspace {
+        match resolve_workspace(wm, wt, monitor_id.unwrap_or(0)) {
+            Some(wsid) => {
+                if wm.move_window_to_workspace(window_id, wsid).is_ok() {
+                    report.workspace = Some(wsid);
+                }
+            }
+            None => report.workspace_missing = true,
+        }
+    }
+    if let Some(w) = wm.window_mut(window_id) {
+        if let Some(v) = resolved.sticky {
+            w.sticky = v;
+        }
+        if let Some(v) = resolved.always_on_top {
+            w.always_on_top = v;
+        }
+        if let Some(v) = resolved.min_w {
+            w.min_w = w.min_w.max(v);
+        }
+        if let Some(v) = resolved.min_h {
+            w.min_h = w.min_h.max(v);
+        }
+        if let Some(rect) = resolved.rect {
+            w.rect = rect.sanitized();
+            w.placement = Placement::Floating;
+        }
+    }
+    if let Some(zone) = resolved.snap {
+        let _ = wm.snap(window_id, zone);
+    } else if let Some(floating) = resolved.floating {
+        let _ = wm.set_floating(window_id, floating);
+    }
+    if let Some(state) = resolved.initial_state {
+        // Minimized + focus is contradictory; validation flags
+        // it, apply drops the focus request in that case.
+        if state == WindowState::Minimized {
+            report.want_focus = false;
+        }
+        let _ = wm.set_state(window_id, state);
+    }
+    // Clamp an explicit rect into the final monitor work area.
+    if resolved.rect.is_some() {
+        if let Some(mid) = monitor_id {
+            if let Some(area) = wm.monitor(mid).map(|m| m.work_area) {
+                if let Some(w) = wm.window_mut(window_id) {
+                    w.rect = w.rect.clamped_inside(area);
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Convenience: does this window (already open) match a rule?
+/// Used by "apply rules to existing windows" sweeps.
+pub fn window_matches(rule: &WindowRule, window: &Window) -> bool {
+    rule.matches(&window.app, &window.title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn glob_basics() {
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("a*c", "abc"));
+        assert!(glob_match("a*c", "ac"));
+        assert!(!glob_match("a*c", "ab"));
+        assert!(glob_match("?.rs", "a.rs"));
+        assert!(!glob_match("?.rs", "ab.rs"));
+        assert!(glob_match("*Terminal*", "Crabby Terminal"));
+        assert!(!glob_match("*terminal*", "Crabby Terminal")); // case-sensitive here
+        assert!(glob_match("a**b", "ab"));
+        assert!(glob_match("", ""));
+        assert!(!glob_match("", "x"));
+        assert!(glob_match("*a*a*a*b", "aaaaaaaaaaaaaaaaaaaab"));
+        assert!(!glob_match("*a*a*a*b", "aaaaaaaaaaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn pattern_kinds_and_case() {
+        assert!(Pattern::exact("firefox").matches("Firefox"));
+        assert!(!Pattern::exact("firefox")
+            .case_sensitive(true)
+            .matches("Firefox"));
+        assert!(Pattern::contains("term").matches("Crabby Terminal"));
+        assert!(Pattern::new(MatchKind::Prefix, "crabby").matches("Crabby Mail"));
+        assert!(Pattern::new(MatchKind::Suffix, ".rs").matches("main.rs"));
+        assert!(!Pattern::contains("").matches("anything"));
+        assert!(Pattern::glob("*.rs").matches("MAIN.RS"));
+    }
+
+    #[test]
+    fn hostile_pattern_is_bounded() {
+        let p = Pattern::glob(&"*a".repeat(5000));
+        assert!(p.text.chars().count() <= MAX_PATTERN_CHARS);
+        let subject = "a".repeat(100_000);
+        // Must terminate quickly; result may be either way.
+        let _ = p.matches(&subject);
+    }
+
+    fn chat_rule() -> WindowRule {
+        WindowRule::new("Chat to 3")
+            .app(Pattern::contains("chat"))
+            .actions(RuleActions {
+                workspace: Some(WorkspaceTarget::Index(3)),
+                floating: Some(false),
+                ..Default::default()
+            })
+    }
+
+    #[test]
+    fn resolve_merges_per_field_by_priority() {
+        let low = WindowRule::new("low")
+            .app(Pattern::glob("*"))
+            .priority(1)
+            .actions(RuleActions {
+                floating: Some(true),
+                opacity_milli: Some(900),
+                min_w: Some(800),
+                ..Default::default()
+            });
+        let high = chat_rule().priority(10);
+        let set = RuleSet::new(vec![high, low]);
+        let r = set.resolve("Crabby Chat", "general");
+        assert_eq!(r.matched_rules, vec!["low", "Chat to 3"]);
+        assert_eq!(r.workspace, Some(WorkspaceTarget::Index(3)));
+        assert_eq!(r.floating, Some(false)); // high priority wins
+        assert_eq!(r.opacity_milli, Some(900)); // untouched field survives
+        assert_eq!(r.min_w, Some(800));
+        assert!(r.trace.iter().any(|t| t.contains("workspace")));
+    }
+
+    #[test]
+    fn min_size_merges_by_maximum() {
+        let a = WindowRule::new("a").actions(RuleActions {
+            min_w: Some(800),
+            ..Default::default()
+        });
+        let b = WindowRule::new("b").priority(5).actions(RuleActions {
+            min_w: Some(400),
+            ..Default::default()
+        });
+        let r = RuleSet::new(vec![a, b]).resolve("x", "y");
+        assert_eq!(r.min_w, Some(800));
+    }
+
+    #[test]
+    fn no_match_is_empty() {
+        let set = RuleSet::new(vec![chat_rule()]);
+        assert!(set.resolve("editor", "main.rs").is_empty());
+    }
+
+    #[test]
+    fn disabled_rule_never_matches() {
+        let mut r = chat_rule();
+        r.enabled = false;
+        assert!(RuleSet::new(vec![r]).resolve("chat", "x").is_empty());
+    }
+
+    #[test]
+    fn once_rule_fires_once() {
+        let rule = WindowRule::new("once").once(true).actions(RuleActions {
+            floating: Some(true),
+            ..Default::default()
+        });
+        let mut set = RuleSet::new(vec![rule]);
+        let first = set.resolve("a", "b");
+        assert_eq!(first.matched_rules.len(), 1);
+        // Preview resolve does not consume it.
+        assert_eq!(set.resolve("a", "b").matched_rules.len(), 1);
+        set.mark_fired(&first);
+        assert!(set.resolve("a", "b").is_empty());
+        set.rearm_once();
+        assert_eq!(set.resolve("a", "b").matched_rules.len(), 1);
+    }
+
+    #[test]
+    fn validation_flags_problems() {
+        let bad = WindowRule::new("").actions(RuleActions {
+            workspace: Some(WorkspaceTarget::Index(0)),
+            opacity_milli: Some(50),
+            snap: Some(SnapZone::LeftHalf),
+            floating: Some(true),
+            follow_on_open: Some(true),
+            ..Default::default()
+        });
+        let diags = validate_rule(0, &bad);
+        assert!(diags.len() >= 5, "{diags:?}");
+        assert!(validate_rule(0, &chat_rule()).is_empty());
+    }
+
+    #[test]
+    fn apply_moves_window_and_reports_focus() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let resolved = RuleSet::new(vec![WindowRule::new("r").app(Pattern::glob("*")).actions(
+            RuleActions {
+                workspace: Some(WorkspaceTarget::Index(2)),
+                sticky: Some(true),
+                always_on_top: Some(true),
+                focus_on_open: Some(true),
+                min_w: Some(640),
+                ..Default::default()
+            },
+        )])
+        .resolve("anything", "t");
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(report.want_focus);
+        assert!(!report.workspace_missing);
+        let w = wm.window(id).unwrap();
+        assert_eq!(Some(w.workspace), report.workspace);
+        assert!(w.sticky && w.always_on_top);
+        assert!(w.min_w >= 640);
+    }
+
+    #[test]
+    fn apply_missing_workspace_is_reported_not_invented() {
+        let mut wm = demo_wm();
+        let before = wm.workspaces.len();
+        let id = wm.windows[0].id;
+        let resolved = ResolvedPlacement {
+            workspace: Some(WorkspaceTarget::Name("no such place".into())),
+            ..Default::default()
+        };
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(report.workspace_missing);
+        assert_eq!(wm.workspaces.len(), before);
+    }
+
+    #[test]
+    fn workspace_by_name_case_insensitive() {
+        let wm = demo_wm();
+        let name = wm.workspaces[1].name.clone();
+        let got = resolve_workspace(
+            &wm,
+            &WorkspaceTarget::Name(name.to_uppercase()),
+            wm.monitors[0].id,
+        );
+        assert_eq!(got, Some(wm.workspaces[1].id));
+    }
+
+    #[test]
+    fn monitor_targets_resolve() {
+        let wm = demo_wm();
+        let primary = wm.primary_monitor().unwrap().id;
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Primary, None, None),
+            Some(primary)
+        );
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Index(99), None, None),
+            None
+        );
+        // Pointer fallback to primary when unknown/stale.
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Pointer, Some(999_999), None),
+            Some(primary)
+        );
+    }
+
+    #[test]
+    fn snap_beats_floating_at_apply() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let resolved = ResolvedPlacement {
+            snap: Some(SnapZone::LeftHalf),
+            floating: Some(true),
+            ..Default::default()
+        };
+        apply_to_window(&mut wm, id, &resolved, None);
+        assert_eq!(
+            wm.window(id).unwrap().placement,
+            Placement::Snapped(SnapZone::LeftHalf)
+        );
+    }
+}
