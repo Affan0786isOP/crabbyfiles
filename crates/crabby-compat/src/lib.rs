@@ -36,6 +36,7 @@ pub mod prefix;
 pub mod probe;
 pub mod profile;
 mod textfmt;
+pub mod vfio;
 pub mod vm;
 pub mod vmimage;
 
@@ -75,6 +76,10 @@ pub use probe::{
 pub use profile::{
     apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode, DllOverride,
     ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
+};
+pub use vfio::{
+    plan_passthrough, probe_iommu_groups, IommuGroup, PassthroughPlan, PassthroughRequest,
+    PciAddress, PciDevice, VfioStep,
 };
 pub use vm::{
     build_vm_plan, detect_qemu, hypervisor_caps, preferred_hypervisor, snapshot_plan_allowed,

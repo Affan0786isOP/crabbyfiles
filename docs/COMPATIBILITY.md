@@ -152,7 +152,12 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   drag-and-drop need SPICE guest tools (Windows) or spice-vdagent
   (Linux) installed inside the guest.
 - Shared folders use 9p in this subset; virtiofs (needs
-  virtiofsd) is a later step. No GPU passthrough/VFIO, no
+  virtiofsd) is a later step. GPU passthrough is planning only
+  (`vfio.rs`, CLI `vfio groups|plan`): IOMMU groups are probed
+  from sysfs, whole-group and boot-VGA rules are enforced, and
+  the plan carries `vfio-pci` QEMU fragments plus
+  prepare/restore steps — but nothing unbinds a host driver or
+  writes sysfs, and no real passthrough run is verified. No
   Looking Glass, snapshot execution.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
