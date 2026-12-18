@@ -138,7 +138,7 @@ impl VmRegistry {
         let mut out = String::from("# crabby-compat VM registry v1\n");
         for vm in &self.vms {
             out.push_str(&format!(
-                "vm\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}\t{}\n",
+                "vm\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}\n",
                 esc(&vm.name),
                 guest_word(vm.guest),
                 vm.vcpus,
@@ -150,13 +150,17 @@ impl VmRegistry {
                 flag(vm.drag_and_drop),
                 flag(vm.want_kvm),
                 esc(&vm.disk_path.to_string_lossy()),
-                // QMP socket path; empty field = no monitor.
-                // Older 9-field lines parse with None.
-                vm.qmp_socket
-                    .as_ref()
-                    .map(|p| esc(&p.to_string_lossy()))
-                    .unwrap_or_default(),
             ));
+            // Named line, not a 10th vm field: #399's guest-agent
+            // socket claimed that position too, and a positional
+            // union would make field 10 ambiguous (Remy, #399).
+            if let Some(socket) = &vm.qmp_socket {
+                out.push_str(&format!(
+                    "qmp-socket\t{}\t{}\n",
+                    esc(&vm.name),
+                    esc(&socket.to_string_lossy()),
+                ));
+            }
             for folder in &vm.shared_folders {
                 out.push_str(&format!(
                     "share\t{}\t{}\t{}\t{}\t{}\n",
@@ -193,6 +197,11 @@ impl VmRegistry {
                     }
                     _ => skipped += 1,
                 },
+                Some("qmp-socket") => {
+                    if !parse_qmp_socket_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
                 Some("share") => {
                     if !parse_share_line(&fields, &mut registry) {
                         skipped += 1;
@@ -216,7 +225,7 @@ impl VmRegistry {
 fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
     // 9 fields = pre-QMP-socket registry; 10th field is the
     // optional QMP socket path (empty = none).
-    if fields.len() != 9 && fields.len() != 10 {
+    if fields.len() != 9 {
         return None;
     }
     let guest = match fields[2] {
@@ -248,11 +257,23 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         network,
         want_kvm: flag_at(3)?,
         disk_path: PathBuf::from(unesc(fields[8])),
-        qmp_socket: match fields.get(9) {
-            Some(raw) if !raw.is_empty() => Some(PathBuf::from(unesc(raw))),
-            _ => None,
-        },
+        qmp_socket: None,
     })
+}
+
+fn parse_qmp_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    if vm.qmp_socket.is_some() || fields[2].is_empty() {
+        return false;
+    }
+    vm.qmp_socket = Some(PathBuf::from(unesc(fields[2])));
+    true
 }
 
 fn parse_share_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
@@ -435,12 +456,25 @@ mod tests {
         assert_eq!(skipped, 0);
         assert_eq!(loaded.get("old").unwrap().qmp_socket, None);
 
-        // A hand-edited relative QMP path is structurally
-        // invalid and skipped on load, like other bad specs.
-        let hostile = "vm\tbad\twindows\t4\t8192\t64\tnat\t1111\t/vm/b.qcow2\trelative.sock\n";
-        let (loaded, skipped) = VmRegistry::parse(hostile);
-        assert!(loaded.vms.is_empty());
-        assert_eq!(skipped, 1);
+        // Named line, never a 10th vm field (#399 claimed it too).
+        let text = registry.to_text();
+        assert!(text
+            .lines()
+            .any(|l| l.starts_with("qmp-socket\tmonitored\t/run/user/1000/qmp.sock")));
+        assert!(text
+            .lines()
+            .filter(|l| l.starts_with("vm\t"))
+            .all(|l| l.split('\t').count() == 9));
+        // Hand-edited hostile lines skipped: relative path
+        // (structural), duplicate line, ghost VM.
+        let hostile = format!(
+            "{text}qmp-socket\tplain\trelative.sock\n\
+             qmp-socket\tmonitored\t/run/user/1000/other.sock\n\
+             qmp-socket\tghost\t/run/user/1000/g.sock\n"
+        );
+        let (loaded, skipped) = VmRegistry::parse(&hostile);
+        assert_eq!(loaded.vms.len(), 1);
+        assert_eq!(skipped, 3);
     }
 
     #[test]

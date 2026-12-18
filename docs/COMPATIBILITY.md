@@ -380,11 +380,13 @@ refuse to launch, and `assoc decide` stays decision-only.
   `system_powerdown` is an ACPI request the guest may ignore,
   and `quit` is a hard stop. A VM spec can now carry the
   monitor endpoint (`--qmp-socket /abs/path.sock` on
-  `vm-plan`/`vm-run`/`vm registry add`, persisted in the VM
-  registry): the plan then emits `-chardev
+  `vm-plan`/`vm-run`/`vm registry add`, persisted as a named
+  `qmp-socket` registry line): the plan then emits `-chardev
   socket,id=qmp,path=...,server=on,wait=off` plus `-mon
   chardev=qmp,mode=control`, validated absolute/argv-safe/
-  within the 107-byte Unix socket path limit. No socket is
+  within the 107-byte Unix socket path limit, non-UTF-8 paths
+  refused, with a warning when the parent directory is
+  group/world accessible. No socket is
   planned by default; QEMU creates the file at start (parent
   directory must exist) and its filesystem permissions are
   the only access control, since QMP has no authentication.
