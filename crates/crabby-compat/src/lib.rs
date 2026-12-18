@@ -76,8 +76,8 @@ pub use launch::{
     RuntimeChoice,
 };
 pub use learning::{
-    classify_failure, FailureKind, FailureRecord, FailureStore, LearningConsent, Recommendation,
-    Suggestion,
+    classify_failure, load_store_file, program_key, save_store_file, FailureKind, FailureRecord,
+    FailureStore, LearningConsent, Recommendation, Suggestion, MAX_STORE_BYTES,
 };
 pub use lifecycle::{
     observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,
