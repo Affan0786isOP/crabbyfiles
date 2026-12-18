@@ -14,6 +14,7 @@
 //! 2 successes" is the whole reasoning, shown to the user.
 
 use crate::detection::{RuntimeInstall, RuntimeKind};
+use crate::textfmt::refuse_symlinked_store_parent;
 
 pub const MAX_RECORDS: usize = 512;
 
@@ -749,6 +750,7 @@ pub fn load_store_file(path: &std::path::Path) -> std::io::Result<(FailureStore,
 /// unrelated file), and the result is owner-only (0600) on Unix
 /// because it records which programs the user runs.
 pub fn save_store_file(path: &std::path::Path, store: &FailureStore) -> std::io::Result<()> {
+    refuse_symlinked_store_parent(path, "failure-learning store")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(

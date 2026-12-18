@@ -15,7 +15,7 @@
 //! action that needs explicit user confirmation at execution time.
 
 use crate::detection::RuntimeInstall;
-use crate::textfmt::{esc, unesc};
+use crate::textfmt::{esc, refuse_symlinked_store_parent, unesc};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -567,6 +567,7 @@ pub fn load_registry_file(path: &Path) -> std::io::Result<(PrefixRegistry, usize
 /// failure-learning store: writing through a symlink could clobber
 /// an unrelated file, and the registry records local paths.
 pub fn save_registry_file(path: &Path, registry: &PrefixRegistry) -> std::io::Result<()> {
+    refuse_symlinked_store_parent(path, "prefix registry")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(

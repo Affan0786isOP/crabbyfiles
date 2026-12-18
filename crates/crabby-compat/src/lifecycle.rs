@@ -25,7 +25,7 @@
 //! gate the *plans* in [`crate::prefix`] and [`crate::launch`].
 
 use crate::prefix::{inspect_prefix, PrefixHealth, PrefixInspection, PrefixRegistry};
-use crate::textfmt::{esc, unesc};
+use crate::textfmt::{esc, refuse_symlinked_store_parent, unesc};
 
 /// Where a managed prefix is in its life, as recorded by Crabby.
 /// Distinct from [`PrefixHealth`], which is what one inspection of
@@ -456,6 +456,7 @@ pub fn load_ledger_file(path: &std::path::Path) -> std::io::Result<(LifecycleLed
 /// Save a ledger atomically (temp + rename, 0600 on Unix); a
 /// symlinked or non-file target is refused, like the registries.
 pub fn save_ledger_file(path: &std::path::Path, ledger: &LifecycleLedger) -> std::io::Result<()> {
+    refuse_symlinked_store_parent(path, "lifecycle ledger")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(

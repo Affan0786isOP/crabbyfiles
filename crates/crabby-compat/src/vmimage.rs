@@ -21,7 +21,7 @@
 use crate::exec::{
     execute, CommandPlan, ExecError, ExecMode, ExecOutcome, PlanKind, DEFAULT_CAPTURE_CAP,
 };
-use crate::textfmt::{esc, unesc};
+use crate::textfmt::{esc, refuse_symlinked_store_parent, unesc};
 use crate::vm::{GuestOs, VmState};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -649,6 +649,7 @@ pub fn load_image_registry_file(path: &Path) -> std::io::Result<(VmImageRegistry
 /// could clobber an unrelated file, and the registry records
 /// local paths.
 pub fn save_image_registry_file(path: &Path, registry: &VmImageRegistry) -> std::io::Result<()> {
+    refuse_symlinked_store_parent(path, "image registry")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(
