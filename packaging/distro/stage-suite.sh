@@ -71,6 +71,8 @@ install -m644 "$INC/etc/skel/.config/mimeapps.list" \
   chmod 755 "$INC/usr/local/bin/crabby-first-boot"
 [ -f "$INC/usr/local/bin/crabby-persistence-setup" ] && \
   chmod 755 "$INC/usr/local/bin/crabby-persistence-setup"
+[ -f "$INC/usr/local/bin/crabby-update-check" ] && \
+  chmod 755 "$INC/usr/local/bin/crabby-update-check"
 [ -f "$INC/etc/skel/.config/openbox/autostart" ] && \
   chmod 755 "$INC/etc/skel/.config/openbox/autostart"
 exit 0

@@ -1,0 +1,36 @@
+#!/bin/sh
+# Crabby Linux update status (prototype, user-initiated only).
+# Design: docs/UPDATES.md — Debian base channel via stock trixie
+# security/updates suites; Crabby suite channel does not exist yet
+# (signing key + hosting are Roshan-gated) and is reported honestly
+# instead of pointing at a placeholder repo.
+# This wrapper never downloads or applies anything: check, download
+# and apply stay separate explicit steps, and apply is refused in
+# this prototype. Live-ISO users update by replacing the ISO and
+# keeping the persistence partition.
+set -u
+SOURCES="${CRABBY_APT_SOURCES:-/etc/apt/sources.list.d/crabby-debian.sources}"
+case "${1:---status}" in
+  --status)
+    if [ -r "$SOURCES" ] && grep -q 'trixie-security' "$SOURCES"; then
+      echo "debian base channel: configured (trixie, trixie-updates, trixie-security)"
+    else
+      echo "debian base channel: NOT configured ($SOURCES missing trixie-security)"
+    fi
+    echo "crabby suite channel: none (no signing key/hosting yet; Roshan-gated)"
+    echo "updates are user-initiated; nothing was downloaded or applied"
+    exit 0
+    ;;
+  --check)
+    # Read-only package-list refresh is still a network action, so it
+    # needs the explicit flag the user just gave; never run it from
+    # autostart/cron. Refuse without apt-get rather than fake a check.
+    command -v apt-get >/dev/null 2>&1 || { echo "apt-get not found; cannot check" >&2; exit 1; }
+    exec apt-get update
+    ;;
+  *)
+    echo "usage: crabby-update-check [--status | --check]" >&2
+    echo "applying updates is refused in this prototype; live users replace the ISO" >&2
+    exit 2
+    ;;
+esac
