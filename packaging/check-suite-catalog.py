@@ -26,10 +26,50 @@ Usage: check-suite-catalog.py [--root DIR]  (--root exists so
 packaging/test-packaging.py can run negative tests against a
 mutated fixture tree.)
 """
+import os
+import stat
 import argparse
 import pathlib
 import re
 import sys
+
+
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded(path, limit, head=False):
+    """Read at most limit bytes from a regular file, refusing
+    non-regular files (a fifo in the checked tree must not hang the
+    checker) and files over the limit (proven by reading limit+1
+    bytes, not by trusting metadata)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        chunks, total = [], 0
+        while total < limit + (0 if head else 1):
+            chunk = os.read(fd, min(65536, limit + (0 if head else 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not head and total > limit:
+            raise OSError(f"file exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text_bounded(path, errors="strict"):
+    return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
+
+
+def read_bytes_bounded(path):
+    return _read_bounded(path, MAX_READ_BYTES)
+
+
+def read_head_bounded(path, count):
+    return _read_bounded(path, count, head=True)
 
 GROUPS = {"core", "apps", "tools", "shell"}
 
@@ -70,7 +110,7 @@ def workspace_binaries(root):
     binaries = {}
     for manifest in sorted(root.glob("crates/*/Cargo.toml")):
         crate = manifest.parent
-        text = manifest.read_text()
+        text = read_text_bounded(manifest)
         pkg = re.search(r'\[package\][^\[]*?^name\s*=\s*"([^"]+)"',
                         text, re.M | re.S)
         names = re.findall(r'\[\[bin\]\][^\[]*?^name\s*=\s*"([^"]+)"',
@@ -103,7 +143,7 @@ def main() -> int:
     rows = []
     tsv = root / "packaging" / "suite-apps.tsv"
     try:
-        tsv_text = tsv.read_text()
+        tsv_text = read_text_bounded(tsv)
     except (OSError, UnicodeDecodeError) as exc:
         print(f"suite catalog check FAILED:\n  - cannot read {tsv}: {exc}")
         return 1
@@ -173,7 +213,7 @@ def main() -> int:
                 "in check-suite-catalog.py (installer drift)")
 
     # Inno script.
-    iss = (root / "packaging/windows/crabbyfiles.iss").read_text()
+    iss = read_text_bounded((root / "packaging/windows/crabbyfiles.iss"))
     for (app_id, binary, display, group, _cat, _comment,
          nodisplay, *_rest) in rows:
         if group == "core":
@@ -234,7 +274,7 @@ def main() -> int:
         err("crabbyfiles.iss header: build list misses -p crabby-shell-dll")
 
     # Version strings packaging repeats.
-    app_manifest = (root / "crates/app/Cargo.toml").read_text()
+    app_manifest = read_text_bounded((root / "crates/app/Cargo.toml"))
     match = re.search(r'^version\s*=\s*"([^"]+)"', app_manifest, re.M)
     version = match.group(1) if match else None
     if not version:
@@ -245,13 +285,13 @@ def main() -> int:
              re.search(r'#define AppVersion "([^"]+)"', iss)),
             ("packaging/aur/PKGBUILD pkgver", re.search(
                 r"^pkgver=(\S+)",
-                (root / "packaging/aur/PKGBUILD").read_text(), re.M)),
+                read_text_bounded((root / "packaging/aur/PKGBUILD")), re.M)),
             ("packaging/aur/.SRCINFO pkgver", re.search(
                 r"^\s*pkgver = (\S+)",
-                (root / "packaging/aur/.SRCINFO").read_text(), re.M)),
+                read_text_bounded((root / "packaging/aur/.SRCINFO")), re.M)),
             ("packaging/nix/package.nix version", re.search(
                 r'^\s*version = "([^"]+)";',
-                (root / "packaging/nix/package.nix").read_text(), re.M)),
+                read_text_bounded((root / "packaging/nix/package.nix")), re.M)),
         ]
         for label, found in checks:
             if not found:
@@ -263,7 +303,7 @@ def main() -> int:
         # release QA) because only packaging strings were checked.
         for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
             found = re.search(r'^version\s*=\s*"([^"]+)"',
-                              manifest.read_text(), re.M)
+                              read_text_bounded(manifest), re.M)
             if not found:
                 err(f"{manifest.relative_to(root)}: no version found")
             elif found.group(1) != version:
@@ -279,7 +319,7 @@ def main() -> int:
                 "packaging/distro/validate-distro.sh",
                 "packaging/linux/install.sh",
                 "packaging/macos/make-app.sh"):
-        text = (root / rel).read_text()
+        text = read_text_bounded((root / rel))
         if "suite-apps.tsv" not in text:
             err(f"{rel}: does not reference suite-apps.tsv")
         if "distro/suite-apps" in text:
@@ -339,4 +379,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read checked tree: {exc}", file=sys.stderr)
+        sys.exit(1)

@@ -1703,6 +1703,58 @@ def test_repeat_root():
     r = run(["python3", str(ROOT / "packaging/windows/validate-iss.py"),
              "--iss", "a", "--iss", "b"])
     check(r.returncode == 2, "validate-iss refuses repeated --iss rc2")
+def test_checker_bounded_reads(tmp):
+    # A fifo or oversized file in the checked tree must refuse
+    # cleanly (rc1, no traceback), never hang the checker or load
+    # whole: every --root checker reads through a bounded
+    # regular-file helper.
+    root = tmp / "bounded-root"
+    (root / "packaging/aur").mkdir(parents=True)
+    os.mkfifo(root / "packaging/aur/PKGBUILD")
+    try:
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "packaging/aur/check-aur.py"),
+             "--root", str(root)],
+            capture_output=True, text=True, timeout=10)
+        check(r.returncode == 1 and "non-regular" in r.stdout
+              and "Traceback" not in r.stderr,
+              "check-aur refuses fifo PKGBUILD rc1 without hanging "
+              f"(got {r.returncode})")
+    except subprocess.TimeoutExpired:
+        check(False, "check-aur refuses fifo PKGBUILD rc1 without hanging")
+    (root / "packaging/aur/PKGBUILD").unlink()
+    (root / "packaging/aur/PKGBUILD").write_bytes(b"x" * (8 * 1024 * 1024 + 1))
+    r = run([sys.executable, str(ROOT / "packaging/aur/check-aur.py"),
+             "--root", str(root)])
+    check(r.returncode == 1 and "exceeds" in r.stdout
+          and "Traceback" not in r.stderr,
+          f"check-aur refuses oversized PKGBUILD rc1 (got {r.returncode})")
+    (root / "packaging/aur/PKGBUILD").write_bytes(b"\xff\xfe")
+    r = run([sys.executable, str(ROOT / "packaging/aur/check-aur.py"),
+             "--root", str(root)])
+    check(r.returncode == 1 and "Traceback" not in r.stderr,
+          f"check-aur refuses non-UTF8 PKGBUILD rc1 (got {r.returncode})")
+    # The helper is present in every standalone checker.
+    for rel in ("android/check-android.py", "assets/check-icons.py",
+                "brand/check-brand.py", "examples/check-examples.py",
+                "packaging/aur/check-aur.py",
+                "packaging/check-dependencies.py",
+                "packaging/check-release-facts.py",
+                "packaging/check-suite-catalog.py",
+                "packaging/check-workspace.py",
+                "packaging/linux/check-shell-integration.py",
+                "packaging/macos/check-macos.py",
+                "packaging/nix/check-nix.py",
+                "packaging/windows/store-listing/validate-store-listing.py",
+                "packaging/windows/validate-iss.py",
+                "packaging/windows/winget/check-winget.py",
+                "tools/check-i18n-parity.py"):
+        text = (ROOT / rel).read_text()
+        check("def read_text_bounded" in text
+              and ".read_text()" not in text
+              and ".read_bytes()" not in text,
+              f"{rel} reads through the bounded helper only")
+
 def test_app_manifest_args():
     # Exact argv shapes: extra/unknown args refuse rc2 before any
     # manifest load, and `generate <slug> extra` writes nothing.
@@ -1985,6 +2037,7 @@ def main():
         test_gitattributes(tmp)
         test_smoke_scripts()
         test_repeat_root()
+        test_checker_bounded_reads(tmp)
         test_app_manifest_args()
         test_render_tools_strict(tmp)
         test_linux(rows, tmp)

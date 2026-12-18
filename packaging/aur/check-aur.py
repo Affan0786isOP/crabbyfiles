@@ -23,10 +23,50 @@ Still owed on real Arch before any AUR submission: `makepkg -si`
 in a clean chroot and `namcap PKGBUILD` + `namcap *.pkg.tar.zst`.
 This script never claims that proof. Stdlib only; exit 1 on drift.
 """
+import os
+import stat
 import argparse
 import pathlib
 import re
 import sys
+
+
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded(path, limit, head=False):
+    """Read at most limit bytes from a regular file, refusing
+    non-regular files (a fifo in the checked tree must not hang the
+    checker) and files over the limit (proven by reading limit+1
+    bytes, not by trusting metadata)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        chunks, total = [], 0
+        while total < limit + (0 if head else 1):
+            chunk = os.read(fd, min(65536, limit + (0 if head else 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not head and total > limit:
+            raise OSError(f"file exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text_bounded(path, errors="strict"):
+    return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
+
+
+def read_bytes_bounded(path):
+    return _read_bounded(path, MAX_READ_BYTES)
+
+
+def read_head_bounded(path, count):
+    return _read_bounded(path, count, head=True)
 
 SCALARS = ["pkgname", "pkgver", "pkgrel", "pkgdesc", "url"]
 ARRAYS = ["arch", "license", "depends", "optdepends", "makedepends",
@@ -86,10 +126,10 @@ def main():
         errors.append(msg)
 
     try:
-        pkgbuild = (root / "packaging/aur/PKGBUILD").read_text()
-        srcinfo = (root / "packaging/aur/.SRCINFO").read_text()
-        app_toml = (root / "crates/app/Cargo.toml").read_text()
-        license_head = (root / "LICENSE").read_text().splitlines()[0]
+        pkgbuild = read_text_bounded((root / "packaging/aur/PKGBUILD"))
+        srcinfo = read_text_bounded((root / "packaging/aur/.SRCINFO"))
+        app_toml = read_text_bounded((root / "crates/app/Cargo.toml"))
+        license_head = read_text_bounded((root / "LICENSE")).splitlines()[0]
     except (OSError, UnicodeDecodeError, IndexError) as exc:
         print(f"check-aur: cannot read packaging tree under {root}: {exc}")
         return 1
@@ -173,4 +213,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read checked tree: {exc}", file=sys.stderr)
+        sys.exit(1)
