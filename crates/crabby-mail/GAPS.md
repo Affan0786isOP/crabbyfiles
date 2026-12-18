@@ -26,8 +26,10 @@ Known gaps / not proven:
   symbols). Vacation replies plan with RFC 5230/3834
   suppression (incoming `Auto-Submitted` modelled since
   Leap-6), queue as real Outbox drafts, and record a
-  persistent per-sender ledger — but no automatic trigger
-  fires them, and there is still no real-server
+  persistent per-sender ledger; Leap-7 adds the automatic
+  trigger (`VacationConfig` + `run_vacation_trigger`, bounded
+  idempotent passes queueing Outbox drafts; host calls it on
+  arrival, GUI surface owed) — but there is still no real-server
   (4190/STARTTLS socket) proof. PGP still absent.
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,

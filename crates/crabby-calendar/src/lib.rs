@@ -37,16 +37,18 @@ pub mod persist;
 pub mod reminders;
 pub mod sharing;
 pub use sharing::{
-    apply_rsvp, attendees_of, build_rsvp_reply, find_conflicts, parse_attendee_line,
-    redact_event, rsvp_tally, write_freebusy, Attendee, AttendeeRole, Conflict, CutType,
-    PartStat, RsvpTally, ShareGrant, ShareList, SharePermission,
+    apply_rsvp, attendees_of, build_rsvp_reply, find_conflicts, parse_attendee_line, redact_event,
+    rsvp_tally, write_freebusy, Attendee, AttendeeRole, Conflict, CutType, PartStat, RsvpTally,
+    ShareGrant, ShareList, SharePermission,
 };
 pub mod sync_session;
 pub mod tasks;
 pub use tasks::{
-    busy_minutes_in_working_hours, find_free_slots, overdue_tasks, parse_tasks, sorted_tasks,
-    tasks_due_between, tasks_due_on, write_tasks_ics, FreeSlot, Task, TaskStatus, WorkingHours,
-    MAX_TASK_RECURRENCE_DATES,
+    busy_minutes_in_working_hours, find_free_slots, overdue_tasks, parse_tasks, plan_task_sync,
+    ready_tasks, sorted_tasks, task_blocked_by, task_content_hash, task_dependency_cycles,
+    task_resource_href, tasks_due_between, tasks_due_on, write_tasks_ics, FreeSlot,
+    RemoteTaskResource, Task, TaskRelType, TaskRelation, TaskStatus, TaskSyncAction, WorkingHours,
+    MAX_TASK_RECURRENCE_DATES, MAX_TASK_RELATIONS,
 };
 pub mod tz;
 pub mod vtimezone;
@@ -55,7 +57,7 @@ pub mod views;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    EventSummary, Invitation, JournalSummary, TaskOccurrenceSummary,
+    EventSummary, Invitation, JournalSummary, TaskDependencySummary, TaskOccurrenceSummary,
 };
 pub use caldav::{
     calendar_list_request, calendar_multiget_request, calendar_query_request,

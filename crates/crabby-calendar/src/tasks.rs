@@ -24,9 +24,18 @@
 //! occurrence expansion and complete-and-advance, with
 //! skip/add-occurrence helpers for a GUI surface; a line
 //! with any unparseable value stays verbatim in `extra`
-//! (never half-modelled). Honest limits: library model
-//! only, like the rest of this module — no GUI surface and
-//! no CalDAV task-collection wiring yet.
+//! (never half-modelled).
+//!
+//! Leap-7: `RELATED-TO` relations modelled (RFC 5545
+//! `PARENT` default, RFC 9253 `CHILD`/`DEPENDS-ON`) with
+//! blocked-by / ready queries and dependency-cycle
+//! detection, plus a CalDAV task-collection sync planner
+//! ([`plan_task_sync`]: conditional PUT/DELETE/download/
+//! conflict decisions from local tasks, remote resources,
+//! and last-synced content hashes). Honest limits: library
+//! model + planner only — no GUI surface, and no live
+//! CalDAV transport round for tasks yet (the planner's
+//! decisions are what a transport would execute).
 //!
 //! Free-slot planning answers "when can we meet for N minutes
 //! inside working hours?" from the store's merged free/busy
@@ -77,6 +86,43 @@ impl TaskStatus {
     }
 }
 
+/// RFC 5545 `RELATED-TO` relation type (RFC 9253 adds
+/// `CHILD`/`DEPENDS-ON`; absent `RELTYPE` means `PARENT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskRelType {
+    Parent,
+    Child,
+    DependsOn,
+}
+
+impl TaskRelType {
+    pub fn ics_name(self) -> &'static str {
+        match self {
+            TaskRelType::Parent => "PARENT",
+            TaskRelType::Child => "CHILD",
+            TaskRelType::DependsOn => "DEPENDS-ON",
+        }
+    }
+    pub fn from_ics_name(s: &str) -> Option<TaskRelType> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "PARENT" => Some(TaskRelType::Parent),
+            "CHILD" => Some(TaskRelType::Child),
+            "DEPENDS-ON" => Some(TaskRelType::DependsOn),
+            _ => None,
+        }
+    }
+}
+
+/// One modelled `RELATED-TO` line: this task relates to the
+/// task with `uid` in the named way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskRelation {
+    pub reltype: TaskRelType,
+    pub uid: String,
+}
+
+pub const MAX_TASK_RELATIONS: usize = 64;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
     pub uid: String,
@@ -106,6 +152,8 @@ pub struct Task {
     /// Leap-6); an RDATE-only task's set is DTSTART/DUE
     /// anchor plus these, minus EXDATEs.
     pub rdates: Vec<DateTime>,
+    /// Modelled `RELATED-TO` relations (Leap-7).
+    pub relations: Vec<TaskRelation>,
     /// Unknown properties / nested components, verbatim lines,
     /// re-emitted on write (bounded).
     pub extra: Vec<String>,
@@ -134,6 +182,7 @@ impl Task {
             recurrence: None,
             exdates: Vec::new(),
             rdates: Vec::new(),
+            relations: Vec::new(),
             extra: Vec::new(),
         }
     }
@@ -189,6 +238,15 @@ impl Task {
             && self.recurrence_anchor().is_none()
         {
             problems.push("task EXDATE/RDATE needs a DTSTART or DUE anchor".into());
+        }
+        if self.relations.len() > MAX_TASK_RELATIONS {
+            problems.push(format!("task has more than {MAX_TASK_RELATIONS} relations"));
+        }
+        if self.relations.iter().any(|r| r.uid == self.uid) {
+            problems.push("task relates to itself".into());
+        }
+        if self.relations.iter().any(|r| r.uid.trim().is_empty()) {
+            problems.push("task relation has an empty uid".into());
         }
         problems
     }
@@ -626,6 +684,42 @@ pub fn parse_tasks(text: &str, calendar_id: &str) -> Vec<Task> {
                     _ => push_extra(task, &line),
                 }
             }
+            // Leap-7: modelled RELATED-TO. Unknown RELTYPE
+            // values stay verbatim in `extra` (never guessed).
+            "RELATED-TO" => {
+                let reltype = name_params.split(';').skip(1).find_map(|param| {
+                    let (k, v) = param.split_once('=')?;
+                    if k.trim().eq_ignore_ascii_case("RELTYPE") {
+                        TaskRelType::from_ics_name(v)
+                    } else {
+                        None
+                    }
+                });
+                let has_reltype = name_params.to_ascii_uppercase().contains("RELTYPE=");
+                match reltype {
+                    Some(reltype) if task.relations.len() < MAX_TASK_RELATIONS => {
+                        let uid = bounded(value);
+                        if !uid.is_empty()
+                            && !task
+                                .relations
+                                .iter()
+                                .any(|r| r.reltype == reltype && r.uid == uid)
+                        {
+                            task.relations.push(TaskRelation { reltype, uid });
+                        }
+                    }
+                    None if !has_reltype && task.relations.len() < MAX_TASK_RELATIONS => {
+                        let uid = bounded(value);
+                        if !uid.is_empty() {
+                            task.relations.push(TaskRelation {
+                                reltype: TaskRelType::Parent,
+                                uid,
+                            });
+                        }
+                    }
+                    _ => push_extra(task, &line),
+                }
+            }
             _ => push_extra(task, &line),
         }
     }
@@ -722,6 +816,21 @@ pub fn write_tasks_ics(tasks: &[Task]) -> String {
                 } else {
                     out.push_str(&format!("{name}:{}\r\n", values.join(",")));
                 }
+            }
+        }
+        for rel in task.relations.iter().take(MAX_TASK_RELATIONS) {
+            let uid: String = rel
+                .uid
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n'))
+                .collect();
+            if rel.reltype == TaskRelType::Parent {
+                out.push_str(&format!("RELATED-TO:{uid}\r\n"));
+            } else {
+                out.push_str(&format!(
+                    "RELATED-TO;RELTYPE={}:{uid}\r\n",
+                    rel.reltype.ics_name()
+                ));
             }
         }
         for line in task.extra.iter().take(MAX_TASK_EXTRA_LINES) {
@@ -903,6 +1012,282 @@ pub fn busy_minutes_in_working_hours(
         date = date.add_days(1);
     }
     total
+}
+
+// ---------------- dependencies (Leap-7) ----------------
+
+/// UIDs this task is blocked by: its `DEPENDS-ON` relations
+/// whose target is missing or still open. A completed or
+/// cancelled dependency no longer blocks.
+pub fn task_blocked_by(tasks: &[Task], task: &Task) -> Vec<String> {
+    task.relations
+        .iter()
+        .filter(|r| r.reltype == TaskRelType::DependsOn)
+        .filter(|r| match tasks.iter().find(|t| t.uid == r.uid) {
+            Some(dep) => dep.status.is_open(),
+            None => true, // missing dependency blocks, named
+        })
+        .map(|r| r.uid.clone())
+        .collect()
+}
+
+/// Open tasks with no unmet dependency, in due order
+/// ([`sorted_tasks`] order) — the "what can I start now" list.
+pub fn ready_tasks<'a>(tasks: &'a [Task], now: DateTime) -> Vec<&'a Task> {
+    sorted_tasks(tasks, now)
+        .into_iter()
+        .filter(|t| t.status.is_open() && task_blocked_by(tasks, t).is_empty())
+        .collect()
+}
+
+/// Dependency cycles among `DEPENDS-ON` edges (each returned
+/// cycle is the uid path that loops, first == last). Bounded
+/// DFS; a self-dependency is a one-node cycle. Empty means
+/// the dependency graph is a DAG.
+pub fn task_dependency_cycles(tasks: &[Task]) -> Vec<Vec<String>> {
+    use std::collections::BTreeMap;
+    let edges: BTreeMap<&str, Vec<&str>> = tasks
+        .iter()
+        .map(|t| {
+            (
+                t.uid.as_str(),
+                t.relations
+                    .iter()
+                    .filter(|r| r.reltype == TaskRelType::DependsOn)
+                    .map(|r| r.uid.as_str())
+                    .collect(),
+            )
+        })
+        .collect();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        Visiting,
+        Done,
+    }
+    let mut marks: BTreeMap<&str, Mark> = BTreeMap::new();
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+    fn dfs<'a>(
+        node: &'a str,
+        edges: &std::collections::BTreeMap<&'a str, Vec<&'a str>>,
+        marks: &mut std::collections::BTreeMap<&'a str, Mark>,
+        stack: &mut Vec<&'a str>,
+        cycles: &mut Vec<Vec<String>>,
+    ) {
+        marks.insert(node, Mark::Visiting);
+        stack.push(node);
+        if let Some(nexts) = edges.get(node) {
+            for next in nexts {
+                if !edges.contains_key(next) {
+                    continue; // missing target: blocked, not a cycle
+                }
+                match marks.get(next) {
+                    Some(Mark::Visiting) => {
+                        if let Some(pos) = stack.iter().position(|n| n == next) {
+                            let mut cycle: Vec<String> =
+                                stack[pos..].iter().map(|n| n.to_string()).collect();
+                            cycle.push(next.to_string());
+                            if cycles.len() < 64 && !cycles.contains(&cycle) {
+                                cycles.push(cycle);
+                            }
+                        }
+                    }
+                    Some(Mark::Done) => {}
+                    None => dfs(next, edges, marks, stack, cycles),
+                }
+            }
+        }
+        stack.pop();
+        marks.insert(node, Mark::Done);
+    }
+    for uid in edges.keys() {
+        if !marks.contains_key(uid) {
+            dfs(uid, &edges, &mut marks, &mut Vec::new(), &mut cycles);
+        }
+    }
+    cycles
+}
+
+// ---------------- CalDAV task sync planner (Leap-7) ----------------
+
+/// Deterministic content hash of one task's ICS form
+/// (FNV-1a 64, hex). Change detection only — not a security
+/// hash, and never sent to a server as one.
+pub fn task_content_hash(task: &Task) -> String {
+    let body = write_tasks_ics(std::slice::from_ref(task));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in body.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// One resource in a remote CalDAV task collection, as a
+/// `PROPFIND`/sync-collection round would report it. `uid`
+/// and `content_hash` are known once the resource body has
+/// been fetched/parsed; `None` means not yet fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTaskResource {
+    pub href: String,
+    pub etag: Option<String>,
+    pub uid: Option<String>,
+    pub content_hash: Option<String>,
+}
+
+/// One planned sync step for a task collection. A transport
+/// executes these; the planner itself performs no I/O and
+/// never plans a destructive step it cannot justify:
+/// unknown remote resources download, deletes happen only
+/// for uids the caller proves were synced before
+/// (`known_hashes`) and are now gone locally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskSyncAction {
+    /// Conditional PUT of `body` (single-VTODO ICS) to
+    /// `href`; `if_match` is the ETag to require, or `None`
+    /// for create-only (`If-None-Match: *`).
+    Upload {
+        uid: String,
+        href: String,
+        body: String,
+        if_match: Option<String>,
+    },
+    /// Fetch and import this remote resource.
+    Download {
+        href: String,
+        uid: Option<String>,
+    },
+    /// Conditional DELETE of a previously-synced task that
+    /// was deleted locally.
+    Delete {
+        href: String,
+        uid: String,
+        if_match: Option<String>,
+    },
+    /// Both sides changed since the last synced hash (or
+    /// identity is ambiguous): a human/host must choose.
+    Conflict {
+        uid: String,
+        href: String,
+        reason: String,
+    },
+    Unchanged {
+        uid: String,
+    },
+}
+
+/// Percent-encode a task uid into a collection member name.
+/// Anything outside unreserved characters is encoded, so a
+/// hostile uid cannot traverse or inject path segments.
+pub fn task_resource_href(collection_href: &str, uid: &str) -> String {
+    let mut name = String::new();
+    for byte in uid.bytes().take(200) {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            name.push(byte as char);
+        } else {
+            name.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        name = "task".to_string();
+    }
+    format!("{}/{name}.ics", collection_href.trim_end_matches('/'))
+}
+
+/// Plan one CalDAV task-collection sync round. `known_hashes`
+/// is the caller's last-synced `(uid, content_hash)` record;
+/// comparing local/remote hashes against it distinguishes
+/// "I changed" (upload) from "they changed" (download) from
+/// "both changed" (conflict). With no known hash and both
+/// sides present but different, that is honestly a conflict.
+pub fn plan_task_sync(
+    collection_href: &str,
+    local: &[Task],
+    remote: &[RemoteTaskResource],
+    known_hashes: &[(String, String)],
+) -> Vec<TaskSyncAction> {
+    use std::collections::BTreeMap;
+    let known: BTreeMap<&str, &str> = known_hashes
+        .iter()
+        .map(|(u, h)| (u.as_str(), h.as_str()))
+        .collect();
+    let mut actions = Vec::new();
+    let mut matched_remote: Vec<bool> = vec![false; remote.len()];
+    for task in local.iter().take(MAX_TASKS) {
+        let local_hash = task_content_hash(task);
+        let found = remote
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.uid.as_deref() == Some(task.uid.as_str()));
+        match found {
+            None => actions.push(TaskSyncAction::Upload {
+                uid: task.uid.clone(),
+                href: task_resource_href(collection_href, &task.uid),
+                body: write_tasks_ics(std::slice::from_ref(task)),
+                if_match: None,
+            }),
+            Some((idx, res)) => {
+                matched_remote[idx] = true;
+                match (&res.content_hash, known.get(task.uid.as_str())) {
+                    (Some(remote_hash), _) if *remote_hash == local_hash => {
+                        actions.push(TaskSyncAction::Unchanged { uid: task.uid.clone() });
+                    }
+                    (Some(remote_hash), Some(known_hash)) => {
+                        let local_changed = local_hash != *known_hash;
+                        let remote_changed = remote_hash.as_str() != *known_hash;
+                        if local_changed && remote_changed {
+                            actions.push(TaskSyncAction::Conflict {
+                                uid: task.uid.clone(),
+                                href: res.href.clone(),
+                                reason: "task changed locally and remotely since last sync".into(),
+                            });
+                        } else if local_changed {
+                            actions.push(TaskSyncAction::Upload {
+                                uid: task.uid.clone(),
+                                href: res.href.clone(),
+                                body: write_tasks_ics(std::slice::from_ref(task)),
+                                if_match: res.etag.clone(),
+                            });
+                        } else {
+                            actions.push(TaskSyncAction::Download {
+                                href: res.href.clone(),
+                                uid: Some(task.uid.clone()),
+                            });
+                        }
+                    }
+                    (Some(_), None) => actions.push(TaskSyncAction::Conflict {
+                        uid: task.uid.clone(),
+                        href: res.href.clone(),
+                        reason: "task exists locally and remotely with different content and no sync record".into(),
+                    }),
+                    (None, _) => actions.push(TaskSyncAction::Download {
+                        href: res.href.clone(),
+                        uid: Some(task.uid.clone()),
+                    }),
+                }
+            }
+        }
+    }
+    for (idx, res) in remote.iter().enumerate() {
+        if matched_remote[idx] {
+            continue;
+        }
+        match &res.uid {
+            // Previously synced, now deleted locally: delete.
+            Some(uid) if known.contains_key(uid.as_str()) => {
+                actions.push(TaskSyncAction::Delete {
+                    href: res.href.clone(),
+                    uid: uid.clone(),
+                    if_match: res.etag.clone(),
+                });
+            }
+            // Unknown remote task: download, never delete.
+            other => actions.push(TaskSyncAction::Download {
+                href: res.href.clone(),
+                uid: other.clone(),
+            }),
+        }
+    }
+    actions
 }
 
 #[cfg(test)]
@@ -1162,5 +1547,104 @@ mod tests {
             t4.extra
         );
         assert!(write_tasks_ics(std::slice::from_ref(t4)).contains("not-a-date"));
+    }
+
+    #[test]
+    fn leap7_related_to_roundtrip_blocked_ready_cycles() {
+        let doc = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:parent\r\nSUMMARY:Parent\r\nEND:VTODO\r\n\
+            BEGIN:VTODO\r\nUID:child\r\nSUMMARY:Child\r\nRELATED-TO:parent\r\n\
+            RELATED-TO;RELTYPE=DEPENDS-ON:parent\r\nRELATED-TO;RELTYPE=DEPENDS-ON:ghost\r\n\
+            RELATED-TO;RELTYPE=SIBLING:parent\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+        let tasks = parse_tasks(doc, "cal-1");
+        assert_eq!(tasks.len(), 2);
+        let child = &tasks[1];
+        assert_eq!(child.relations.len(), 3, "{:?}", child.relations);
+        assert!(
+            child.extra.iter().any(|l| l.contains("SIBLING")),
+            "unknown reltype verbatim"
+        );
+        let written = write_tasks_ics(&tasks);
+        assert!(written.contains("RELATED-TO:parent"));
+        assert!(written.contains("RELATED-TO;RELTYPE=DEPENDS-ON:ghost"));
+        // Blocked by open parent + missing ghost; parent ready.
+        let now = dt(2026, 12, 1, 0, 0);
+        assert_eq!(
+            task_blocked_by(&tasks, child),
+            vec!["parent".to_string(), "ghost".to_string()]
+        );
+        assert_eq!(
+            ready_tasks(&tasks, now)
+                .iter()
+                .map(|t| t.uid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["parent"]
+        );
+        // Completing the parent unblocks that edge only.
+        let mut done = tasks.clone();
+        done[0].status = TaskStatus::Completed;
+        assert_eq!(task_blocked_by(&done, &done[1]), vec!["ghost".to_string()]);
+        assert!(task_dependency_cycles(&tasks).is_empty());
+        // Cycle a -> b -> a is reported, self-loop too.
+        let cyc =
+            "BEGIN:VTODO\r\nUID:a\r\nSUMMARY:A\r\nRELATED-TO;RELTYPE=DEPENDS-ON:b\r\nEND:VTODO\r\n\
+            BEGIN:VTODO\r\nUID:b\r\nSUMMARY:B\r\nRELATED-TO;RELTYPE=DEPENDS-ON:a\r\nEND:VTODO\r\n";
+        let cycles = task_dependency_cycles(&parse_tasks(cyc, "c"));
+        assert_eq!(cycles.len(), 1, "{cycles:?}");
+        assert_eq!(cycles[0].first(), cycles[0].last());
+    }
+
+    #[test]
+    fn leap7_task_sync_planner_decisions() {
+        let mut local = Task::new("t1", "cal", "One");
+        let known = vec![("t1".to_string(), task_content_hash(&local))];
+        let remote = vec![RemoteTaskResource {
+            href: "/cal/t1.ics".into(),
+            etag: Some("\"e1\"".into()),
+            uid: Some("t1".into()),
+            content_hash: Some(task_content_hash(&local)),
+        }];
+        // Unchanged both sides.
+        assert_eq!(
+            plan_task_sync("/cal", &[local.clone()], &remote, &known),
+            vec![TaskSyncAction::Unchanged { uid: "t1".into() }]
+        );
+        // Local edit only: conditional upload to existing href.
+        local.summary = "One edited".into();
+        let plan = plan_task_sync("/cal", &[local.clone()], &remote, &known);
+        assert!(
+            matches!(&plan[0], TaskSyncAction::Upload { href, if_match: Some(e), .. } if href == "/cal/t1.ics" && e == "\"e1\"")
+        );
+        // Both changed: conflict, no destructive plan.
+        let mut remote2 = remote.clone();
+        remote2[0].content_hash = Some("deadbeef".into());
+        assert!(matches!(
+            plan_task_sync("/cal", &[local.clone()], &remote2, &known)[0],
+            TaskSyncAction::Conflict { .. }
+        ));
+        // Remote-only unknown downloads; known-but-deleted deletes;
+        // local-only uploads create-only with sanitized href.
+        let new_local = Task::new("../evil uid", "cal", "New");
+        let remote3 = vec![
+            RemoteTaskResource {
+                href: "/cal/x.ics".into(),
+                etag: None,
+                uid: Some("x".into()),
+                content_hash: None,
+            },
+            RemoteTaskResource {
+                href: "/cal/gone.ics".into(),
+                etag: Some("\"e9\"".into()),
+                uid: Some("gone".into()),
+                content_hash: Some("h".into()),
+            },
+        ];
+        let known3 = vec![("gone".to_string(), "h".to_string())];
+        let plan = plan_task_sync("/cal/", &[new_local], &remote3, &known3);
+        assert!(
+            matches!(&plan[0], TaskSyncAction::Upload { href, if_match: None, .. } if href == "/cal/..%2Fevil%20uid.ics"),
+            "{plan:?}"
+        );
+        assert!(matches!(plan[1], TaskSyncAction::Download { .. }));
+        assert!(matches!(&plan[2], TaskSyncAction::Delete { uid, .. } if uid == "gone"));
     }
 }

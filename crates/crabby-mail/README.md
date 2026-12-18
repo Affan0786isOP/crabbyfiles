@@ -331,3 +331,21 @@ per-sender suppression ledger in the store. Agent verbs
 limits: no real ManageSieve server proof (4190/TLS socket,
 server-side execution), no automatic vacation trigger, and
 Shift_JIS/GB18030/EUC charset tables remain owed.
+
+## Leap-7: automatic vacation trigger (2026-12-18)
+
+Stored `VacationConfig` in the mail store (disabled by
+default, active window, `:days`, `:addresses` filter,
+hostile-input-safe persistence) plus `run_vacation_trigger`:
+bounded (100/pass), idempotent passes over newly arrived
+Inbox mail that queue Outbox drafts and record the
+suppression ledger immediately, skipping backlog dated
+before the window and future-dated mail, with a report
+naming every queued/suppressed/skipped decision. Agent verb
+`run_vacation_trigger` added in-crate (can_send + always
+confirmation; bus catalog wiring owed outside this crate).
+Honest limits: the host must call the trigger on arrival
+(no background daemon in this crate; GUI surface and
+Light/Dark/Glass screenshots owed), replies still send via
+the normal Outbox/SMTP path, no real ManageSieve server
+proof, Shift_JIS/GB18030/EUC charset tables remain owed.
