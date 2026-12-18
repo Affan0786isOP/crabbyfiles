@@ -297,6 +297,67 @@ fn valid_tag(tag: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
+/// True when `path` names a sensitive host root that must never
+/// be shared with a guest whole (`/`, `/etc`, a user home, kernel
+/// filesystems, ...). The check runs on the lexically normalized
+/// spelling (doubled slashes, `.` and `..` components collapsed,
+/// so `//etc`, `/etc/.` and `/tmp/../etc` cannot spell past it)
+/// and, when the path exists, on its canonical form too — QEMU's
+/// 9p `-virtfs local,path=...` follows symlinks at runtime, so a
+/// share symlinked to `/etc` or a home directory is the same
+/// exposure as spelling it directly. Shared with the virtiofsd
+/// daemon guard, which canonicalizes before calling.
+pub(crate) fn sensitive_share_root(path: &std::path::Path) -> bool {
+    fn normalized(shown: &str) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in shown.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                _ => parts.push(part),
+            }
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    }
+    fn is_sensitive(normalized: &str) -> bool {
+        matches!(
+            normalized,
+            "" | "/home"
+                | "/Users"
+                | "/root"
+                | "/etc"
+                | "/private/etc"
+                | "/usr"
+                | "/var"
+                | "/private/var"
+                | "/proc"
+                | "/sys"
+                | "/dev"
+                | "/boot"
+                | "/private"
+                | "/System"
+                | "/Library"
+        ) || ["/home/", "/Users/"].iter().any(|prefix| {
+            normalized
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.contains('/'))
+        })
+    }
+    if is_sensitive(&normalized(&path.to_string_lossy())) {
+        return true;
+    }
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => is_sensitive(&normalized(&canonical.to_string_lossy())),
+        Err(_) => false,
+    }
+}
+
 /// Path rules for firmware/TPM paths that land inside a
 /// comma-separated QEMU fragment (`file=...`, `path=...`) and in
 /// printed steps: absolute, argv-safe, no whitespace/control
@@ -527,25 +588,7 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
                 folder.tag
             ));
         }
-        let normalized = shown.trim_end_matches('/');
-        let sensitive = matches!(
-            normalized,
-            "" | "/home"
-                | "/root"
-                | "/etc"
-                | "/usr"
-                | "/var"
-                | "/proc"
-                | "/sys"
-                | "/dev"
-                | "/boot"
-                | "/private"
-                | "/System"
-                | "/Library"
-        ) || normalized
-            .strip_prefix("/home/")
-            .is_some_and(|rest| !rest.contains('/'));
-        if sensitive {
+        if sensitive_share_root(p) {
             v.errors.push(format!(
                 "shared folder {:?} path {shown:?} is a sensitive host root; \
                  share a specific subdirectory instead",
@@ -1921,7 +1964,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sensitive_shared_roots_rejected_subdir_allowed() {
-        for bad in ["/", "/etc", "/home", "/home/u", "/root", "relative/dir"] {
+        for bad in [
+            "/",
+            "/etc",
+            "/home",
+            "/home/u",
+            "/root",
+            "relative/dir",
+            // Spelled-around forms must not bypass the root list.
+            "//etc",
+            "/etc/.",
+            "/etc/",
+            "/tmp/../etc",
+            "/home//u",
+            "/home/u/..",
+            "/Users/u",
+        ] {
             let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
             spec.shared_folders.push(SharedFolder {
                 host_path: PathBuf::from(bad),
@@ -1939,6 +1997,30 @@ mod tests {
             backend: SharedFolderBackend::NineP,
         });
         assert!(validate_vm_spec(&spec, &host()).is_ok());
+        // A share symlinked to a sensitive root is the same
+        // exposure: 9p follows the link at runtime. A symlink to
+        // a specific subdirectory stays allowed.
+        let base = std::env::temp_dir().join(format!("crabby-shareguard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("docs")).unwrap();
+        std::os::unix::fs::symlink("/etc", base.join("etclink")).unwrap();
+        std::os::unix::fs::symlink(base.join("docs"), base.join("docslink")).unwrap();
+        for (path, ok) in [(base.join("etclink"), false), (base.join("docslink"), true)] {
+            let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+            spec.shared_folders.push(SharedFolder {
+                host_path: path.clone(),
+                tag: "share".into(),
+                read_only: true,
+                backend: SharedFolderBackend::NineP,
+            });
+            assert_eq!(
+                validate_vm_spec(&spec, &host()).is_ok(),
+                ok,
+                "{}",
+                path.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

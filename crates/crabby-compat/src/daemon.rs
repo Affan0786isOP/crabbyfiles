@@ -39,28 +39,6 @@ fn argv_safe_path(p: &Path) -> bool {
     p.is_absolute() && !s.contains([',', '\n', '\r']) && !s.chars().any(|c| c.is_control())
 }
 
-fn sensitive_root(p: &Path) -> bool {
-    let shown = p.to_string_lossy();
-    let normalized = shown.trim_end_matches('/');
-    matches!(
-        normalized,
-        "" | "/home"
-            | "/root"
-            | "/etc"
-            | "/usr"
-            | "/var"
-            | "/proc"
-            | "/sys"
-            | "/dev"
-            | "/boot"
-            | "/private"
-            | "/System"
-            | "/Library"
-    ) || normalized
-        .strip_prefix("/home/")
-        .is_some_and(|rest| !rest.contains('/'))
-}
-
 /// Parse and validate one planned daemon argv. Only the exact
 /// shape `build_vm_plan` emits is accepted:
 /// `virtiofsd --socket-path=<abs> --shared-dir=<abs>
@@ -129,7 +107,7 @@ pub fn parse_daemon_argv(argv: &[String]) -> Result<DaemonSpec, String> {
             shared_dir.display()
         ));
     }
-    if sensitive_root(&canonical) {
+    if crate::vm::sensitive_share_root(&canonical) {
         return Err(format!(
             "daemon shared dir {:?} is a sensitive host root; \
              share a specific subdirectory instead",
