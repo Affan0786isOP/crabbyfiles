@@ -101,6 +101,28 @@ def test_checker(rows, tmp):
     proc = aur_on_fixture()
     check(proc.returncode == 1 and "desync" in proc.stdout,
           "AUR check fails on desynced .SRCINFO (drift guard)")
+    proc = run([sys.executable, "packaging/windows/winget/check-winget.py"])
+    check(proc.returncode == 0,
+          f"winget static check passes ({proc.stdout.strip()})")
+    winget = tmp / "winget-fixture"
+    shutil.copytree(ROOT / "packaging/windows/winget",
+                    winget / "packaging/windows/winget")
+    (winget / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml",
+                winget / "crates/app/Cargo.toml")
+    def winget_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "packaging/windows/winget/check-winget.py"),
+                    "--root", str(winget)])
+    check(winget_on_fixture().returncode == 0,
+          "winget check passes on unmutated fixture")
+    draft = next((winget / "packaging/windows/winget").glob(
+        "draft-*/*.installer.yaml"))
+    draft.write_text(draft.read_text().replace(
+        "REPLACE_WITH_SHA256_OF_PUBLISHED_SETUP_EXE", "abc123"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "placeholder" in proc.stdout,
+          "winget check fails on fake draft hash (drift guard)")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
