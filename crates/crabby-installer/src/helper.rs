@@ -1063,6 +1063,14 @@ impl Secret {
         self.0.len()
     }
 
+    /// Raw bytes for the one legitimate consumer: the GUI
+    /// client writing them to the helper's inherited secret
+    /// pipe. Crate-internal so no other surface can read a
+    /// secret back out.
+    pub(crate) fn expose(&self) -> &[u8] {
+        &self.0
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
