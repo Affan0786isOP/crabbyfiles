@@ -18,6 +18,14 @@
 //! [`datetime::TimeZone`]). Reminder delivery state lives in
 //! [`reminders`]; CalDAV sync-session bookkeeping in
 //! [`sync_session`].
+//!
+//! Real-server proof is still owed and is not claimed here:
+//! CalDAV is exercised against scripted transports and
+//! fixtures, not a live server account, and scheduling mail
+//! is handed to Crabby Mail for review/queueing (Calendar
+//! itself sends nothing). Provider quirks remain unverified
+//! until a real CalDAV account and a real SMTP acceptance
+//! are run end to end.
 
 pub mod agent;
 pub mod availability;
@@ -46,12 +54,12 @@ pub mod ics;
 pub mod itip;
 pub use itip::{
     accept_counter, apply_itip, apply_proposal, build_add, build_cancel, build_cancel_document,
-    build_counter, build_decline_counter, build_imip_body, build_publish, build_refresh,
-    build_refresh_request, build_reply_handoff, build_request, event_changes, extract_imip,
-    extract_method, imip_subject, outcome_status_line, parse_itip, plan_itip, plan_reply_transport,
-    serialize_reply_handoff, ItipAction, ItipMessage, ItipMethod, ItipOutcome, ItipProposal,
-    ProposalKind as ItipProposalKind, ReplyTransportPlan, ReplyTransportState,
-    ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
+    build_counter, build_decline_counter, build_imip_body, build_invite_handoffs, build_publish,
+    build_refresh, build_refresh_request, build_reply_handoff, build_request, event_changes,
+    extract_imip, extract_method, handoff_file_name, imip_subject, outcome_status_line, parse_itip,
+    plan_itip, plan_reply_transport, reply_handoff_file_name, serialize_reply_handoff, ItipAction,
+    ItipMessage, ItipMethod, ItipOutcome, ItipProposal, ProposalKind as ItipProposalKind,
+    ReplyTransportPlan, ReplyTransportState, ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
 pub mod journal;
 pub use journal::{

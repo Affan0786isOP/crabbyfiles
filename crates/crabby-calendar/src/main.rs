@@ -2562,6 +2562,12 @@ impl App {
                     }
                 }
             }
+            "detail:mail-invite" => {
+                if let Some(Dialog::Detail { event_id, .. }) = &self.dialog {
+                    let event_id = event_id.clone();
+                    self.invite_via_mail_action(&event_id);
+                }
+            }
             "detail:restore" => {
                 if let Some(Dialog::Detail { event_id, .. }) = &self.dialog {
                     let event_id = event_id.clone();
@@ -2813,6 +2819,7 @@ fn detail_button_rects(
     r: Rect,
     recurring: bool,
     has_excluded: bool,
+    has_attendees: bool,
     locale: LocaleNames,
 ) -> Vec<(Rect, &'static str, String)> {
     let y = r.bottom() - 58.0;
@@ -2837,8 +2844,16 @@ fn detail_button_rects(
             locale.close.to_string(),
         ),
     ];
+    if has_attendees {
+        // Leap-18: invite attendees through Crabby Mail.
+        out.push((
+            Rect::new(r.x() + 24.0, y - 48.0, 230.0, 38.0),
+            "mail-invite",
+            "Invite via Crabby Mail".to_string(),
+        ));
+    }
     if recurring || has_excluded {
-        let y2 = y - 48.0;
+        let y2 = y - if has_attendees { 96.0 } else { 48.0 };
         let mut x = r.x() + 24.0;
         if recurring {
             out.push((
@@ -5618,6 +5633,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 r,
                 event.recurrence.is_some(),
                 !event.exdates.is_empty(),
+                !event.attendees.is_empty(),
                 app.locale,
             ) {
                 let mut meta = HitMeta::button(label.clone())
@@ -6088,6 +6104,97 @@ fn click(app: &mut App, x: f32, y: f32, _w: f32, _h: f32) {
     app.activate(&id);
 }
 
+// ---------- Calendar -> Mail handoff inbox (Leap-18) ----------
+
+/// Shared handoff inbox: `CRABBY_ITIP_HANDOFF_DIR` when
+/// set, else a `crabby-handoff` sibling of this app's data
+/// dir (Crabby Mail computes the same sibling from its own
+/// data dir). One deterministically named file per
+/// reply/invitation, so a second handoff never overwrites
+/// a pending first one.
+fn itip_handoff_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("CRABBY_ITIP_HANDOFF_DIR") {
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    let data = crabby_calendar::persist::app_data_dir();
+    match data.parent() {
+        Some(parent) => parent.join("crabby-handoff"),
+        None => data.join("crabby-handoff"),
+    }
+}
+
+/// Write one handoff file into the inbox atomically.
+/// Writing sends nothing; Mail reviews and queues it.
+fn write_handoff_file(file_name: &str, document: &str) -> Result<std::path::PathBuf, String> {
+    let dir = itip_handoff_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(file_name);
+    let tmp = dir.join(format!("{file_name}.tmp"));
+    std::fs::write(&tmp, document).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+impl App {
+    /// Leap-18 in-app Calendar -> Mail: hand one invitation
+    /// per attendee to Mail's Scheduling replies inbox from
+    /// the event detail dialog. Nothing is sent here.
+    fn invite_via_mail_action(&mut self, event_id: &str) {
+        let Some(event) = self.store.event(event_id).cloned() else {
+            self.status = self.locale.event_no_longer_exists.into();
+            return;
+        };
+        let calendar = self
+            .store
+            .calendar(&event.calendar_id)
+            .cloned()
+            .unwrap_or_else(|| Calendar::new(&event.calendar_id, "Calendar", "#F06423"));
+        let organizer = if event.organizer.contains('@') {
+            event.organizer.clone()
+        } else {
+            std::env::var("CRABBY_CAL_EMAIL").unwrap_or_default()
+        };
+        let (handoffs, notes) = build_invite_handoffs(&calendar, &event, &organizer, now_utc());
+        if handoffs.is_empty() {
+            self.status = notes.join(" ");
+            return;
+        }
+        if self.demo {
+            self.status = format!(
+                "Demo data: {} invitation(s) would be handed to Crabby Mail's Scheduling replies for review. Nothing was written or sent.",
+                handoffs.len()
+            );
+            return;
+        }
+        let mut written = 0usize;
+        let mut errors = Vec::new();
+        for (name, document) in &handoffs {
+            match write_handoff_file(name, document) {
+                Ok(_) => written += 1,
+                Err(e) => errors.push(e),
+            }
+        }
+        self.status = if errors.is_empty() {
+            format!(
+                "{written} invitation(s) handed to Crabby Mail - open Mail, Scheduling replies, to review and queue. Nothing has been sent.{}",
+                if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", notes.join(" "))
+                }
+            )
+        } else {
+            format!(
+                "{written} invitation(s) handed to Crabby Mail; {} failed: {}",
+                errors.len(),
+                errors.join("; ")
+            )
+        };
+    }
+}
+
 // ---------- CLI ----------
 const HELP: &str = "\
 Crabby Calendar — month/week/day/agenda/year calendar on the Crabby UI engine
@@ -6118,8 +6225,11 @@ for the session only, or read from CRABBY_CALDAV_PASSWORD.
 Multiple calendars export as out-<calendar-id>.ics files.
 Env: CRABBY_CAL_THEME, CRABBY_CAL_RENDER, CRABBY_CAL_VIEW,
 CRABBY_LOCALE (UI language, --locale overrides it).
-CRABBY_CAL_RENDER_STATE=a11y-focus renders keyboard focus
-for screenshots.
+CRABBY_CAL_RENDER_STATE=a11y-focus renders keyboard focus;
+detail-invite renders an event with attendees (Invite via
+Crabby Mail) for screenshots. Scheduling replies and
+invitations are handed to Crabby Mail (Scheduling replies
+dialog) for review; Calendar itself sends nothing.
 Keys: Tab/Shift+Tab move focus through every control,
 arrows move within roving groups (theme/view, day grids,
 calendars, events, dialog fields) and otherwise move the
@@ -6349,35 +6459,47 @@ fn build_app(args: &Args) -> Result<App, String> {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            // Leap-17: write the reply handoff for Crabby
+            // Leap-17/18: write the reply handoff for Crabby
             // Mail to consume into its Outbox (review +
-            // confirm there, or --queue-itip-reply). Writing
-            // the handoff sends nothing; the plan above is
-            // unconfirmed, so Mail re-validates and asks for
-            // its own confirmation before queueing.
+            // confirm there). Leap-18 writes one
+            // deterministically named file per reply into
+            // the shared handoff inbox, so a second reply
+            // never overwrites a pending first one;
+            // CRABBY_ITIP_HANDOFF still pins a single file.
+            // Writing the handoff sends nothing.
             for outcome in &outcomes {
                 if let Some(handoff) = crabby_calendar::build_reply_handoff(outcome, &my_address, 0)
                 {
-                    let handoff_path = std::env::var("CRABBY_ITIP_HANDOFF")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|_| {
-                            store_path
-                                .as_ref()
-                                .and_then(|p| p.parent().map(|d| d.join("itip-reply.handoff")))
-                                .unwrap_or_else(|| std::path::PathBuf::from("itip-reply.handoff"))
-                        });
-                    match std::fs::write(&handoff_path, handoff) {
-                        Ok(()) => {
+                    let written = if let Ok(path) = std::env::var("CRABBY_ITIP_HANDOFF") {
+                        let path = std::path::PathBuf::from(path);
+                        std::fs::write(&path, &handoff)
+                            .map(|()| path)
+                            .map_err(|e| e.to_string())
+                    } else {
+                        // Name from the payload identity, the
+                        // same FNV Mail dedupes on.
+                        let method = crabby_calendar::extract_method(
+                            outcome.reply_ics.as_deref().unwrap_or(""),
+                        )
+                        .map(|m| m.ics_name())
+                        .unwrap_or("REPLY");
+                        let name = crabby_calendar::handoff_file_name(
+                            method,
+                            &outcome.uid,
+                            outcome.reply_to.as_deref().unwrap_or(""),
+                            outcome.reply_ics.as_deref().unwrap_or(""),
+                        );
+                        write_handoff_file(&name, &handoff)
+                    };
+                    match written {
+                        Ok(path) => {
                             status = format!(
-                                "{status}; reply handoff written to {} for Crabby Mail to review and queue (nothing sent)",
-                                handoff_path.display()
+                                "{status}; reply handoff written to {} - open Crabby Mail, Scheduling replies, to review and queue (nothing sent)",
+                                path.display()
                             );
                         }
                         Err(e) => {
-                            status = format!(
-                                "{status}; could not write reply handoff {}: {e}",
-                                handoff_path.display()
-                            );
+                            status = format!("{status}; could not write reply handoff: {e}");
                         }
                     }
                 }
@@ -6779,6 +6901,24 @@ fn export_ics(app: &App, path: &str) -> Result<(), String> {
 fn render_png(app: &mut App, text: &Text, path: &str) {
     let (w, h) = (1280u32, 800u32);
     let mut fb = Framebuffer::new(w, h);
+    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("detail-invite") {
+        // Open the demo event with attendees so the Invite
+        // via Crabby Mail action renders. Demo data only.
+        if let Some(event) = app
+            .store
+            .events
+            .iter()
+            .find(|e| !e.attendees.is_empty())
+            .cloned()
+        {
+            app.dialog = Some(Dialog::Detail {
+                event_id: event.id.clone(),
+                occurrence_start: event.start,
+            });
+            app.status =
+                "Invite attendees via Crabby Mail (screenshot demo, nothing is sent).".into();
+        }
+    }
     if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
         app.status = "Focus: New event (Tab moves)".into();
         // Warm draw registers the controls; Tab through to
