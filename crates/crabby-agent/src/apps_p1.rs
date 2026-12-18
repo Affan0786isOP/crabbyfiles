@@ -42,8 +42,8 @@
 use std::path::PathBuf;
 
 use crate::bus::{
-    arg_str, arg_u64, classify, opt_bool, opt_str, opt_u64, schema, ActionDescriptor, BusError,
-    CallOutcome, SemanticApp, UndoToken,
+    arg_f64, arg_str, arg_u64, classify, opt_bool, opt_str, opt_u64, schema, ActionDescriptor,
+    BusError, CallOutcome, SemanticApp, UndoToken,
 };
 use crate::json::Json;
 
@@ -450,6 +450,13 @@ impl BrowserApp {
     /// bookmarks, downloads, privacy, session) to this profile
     /// directory after every mutation/undo — the same
     /// `profile.txt` Crabby Browser itself loads.
+    /// Seed the facade reading list from the loaded profile so
+    /// agent verbs see (and persist) the user's saved pages.
+    pub fn with_reading_list(mut self, reading_list: crabby_browser::ReadingList) -> BrowserApp {
+        self.api.reading_list = reading_list;
+        self
+    }
+
     pub fn with_profile_dir(mut self, dir: PathBuf) -> BrowserApp {
         self.store = Some(dir);
         self
@@ -488,6 +495,7 @@ impl SemanticApp for BrowserApp {
             &[
                 verb("list_tabs", false, &[]),
                 verb("list_bookmarks", false, &[("query", "string", false)]),
+                verb("list_reading_list", false, &[("query", "string", false)]),
                 verb("list_downloads", false, &[]),
                 verb("privacy_settings", false, &[]),
                 verb("search_history", false, &[("query", "string", true)]),
@@ -510,6 +518,22 @@ impl SemanticApp for BrowserApp {
                         ("folder", "string", false),
                     ],
                 ),
+                verb(
+                    "save_reading_item",
+                    true,
+                    &[
+                        ("title", "string", false),
+                        ("url", "string", true),
+                        ("tags", "string", false),
+                    ],
+                ),
+                verb(
+                    "set_reading_item_read",
+                    true,
+                    &[("id", "integer", true), ("read", "boolean", true)],
+                ),
+                destructive("remove_reading_item", &[("id", "integer", true)]),
+                destructive("clear_read_reading_items", &[]),
                 destructive("remove_bookmark", &[("id", "integer", true)]),
                 verb("cancel_download", true, &[("id", "integer", true)]),
                 verb("retry_download", true, &[("id", "integer", true)]),
@@ -565,6 +589,30 @@ impl SemanticApp for BrowserApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("bookmarks", Json::Arr(items))]))
+            }
+            "list_reading_list" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_reading_list(opt_str(args, "query").unwrap_or(""))
+                    .map_err(classify)?
+                    .iter()
+                    .map(|i| {
+                        Json::obj(vec![
+                            ("id", Json::Num(i.id as f64)),
+                            ("url", Json::s(&i.url)),
+                            ("title", Json::s(&i.title)),
+                            ("tags", Json::Arr(i.tags.iter().map(Json::s).collect())),
+                            ("added_unix", Json::Num(i.added_unix as f64)),
+                            (
+                                "read_unix",
+                                i.read_unix
+                                    .map(|n| Json::Num(n as f64))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("items", Json::Arr(items))]))
             }
             "list_downloads" => {
                 let items: Vec<Json> = self
@@ -638,6 +686,8 @@ impl SemanticApp for BrowserApp {
                     ("active_index", Json::Num(h.active_index as f64)),
                     ("recently_closed", Json::Num(h.recently_closed as f64)),
                     ("bookmarks", Json::Num(h.bookmarks as f64)),
+                    ("reading_items", Json::Num(h.reading_items as f64)),
+                    ("reading_unread", Json::Num(h.reading_unread as f64)),
                     ("downloads_total", Json::Num(h.downloads_total as f64)),
                     ("downloads_active", Json::Num(h.downloads_active as f64)),
                     ("downloads_complete", Json::Num(h.downloads_complete as f64)),
@@ -813,6 +863,88 @@ impl SemanticApp for BrowserApp {
                     payload,
                 )
             }
+            "save_reading_item" => {
+                let url = arg_str(args, "url")?.to_string();
+                let tags: Vec<&str> = opt_str(args, "tags")
+                    .unwrap_or("")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let id = self
+                    .api
+                    .save_reading_item(
+                        opt_str(args, "title").unwrap_or(""),
+                        &url,
+                        &tags,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    format!("Remove reading-list item {id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("remove_reading_item_id")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
+                )
+            }
+            "set_reading_item_read" => {
+                let id = arg_u64(args, "id")?;
+                let read = opt_bool(args, "read", true);
+                self.api
+                    .set_reading_item_read(id, read, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("read", Json::Bool(read)),
+                    ]),
+                    format!("Restore reading-list item {id} read={}", !read),
+                    Json::obj(vec![
+                        ("op", Json::s("set_reading_item_read_id")),
+                        ("id", Json::Num(id as f64)),
+                        ("read", Json::Bool(!read)),
+                    ]),
+                )
+            }
+            "remove_reading_item" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .reading_list
+                    .items()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| (i.title.clone(), i.url.clone(), i.tags.join(",")));
+                self.api
+                    .remove_reading_item(id, confirmed, now)
+                    .map_err(classify)?;
+                match snapshot {
+                    Some((title, url, tags)) => ok_undoable(
+                        Json::obj(vec![]),
+                        format!("Re-save reading-list item {title:?} ({url})"),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_reading_item")),
+                            ("title", Json::s(title)),
+                            ("url", Json::s(url)),
+                            ("tags", Json::s(tags)),
+                        ]),
+                    ),
+                    None => ok_mutated(Json::obj(vec![]), "reading-list item was already gone"),
+                }
+            }
+            "clear_read_reading_items" => {
+                let removed = self
+                    .api
+                    .clear_read_reading_items(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("removed", Json::Num(removed as f64))]),
+                    "cleared read items cannot be restored",
+                )
+            }
             "remove_bookmark" => {
                 let id = arg_u64(args, "id")?;
                 let snapshot = self
@@ -976,6 +1108,7 @@ impl SemanticApp for BrowserApp {
                     language: existing.language,
                     reader_prefs: existing.reader_prefs,
                     site_zoom: existing.site_zoom,
+                    reading_list: self.api.reading_list.clone(),
                     skipped_lines: 0,
                 }
                 .save_to(dir)
@@ -1109,6 +1242,37 @@ impl SemanticApp for BrowserApp {
                     )
                     .map_err(classify)?;
                 Ok(Json::obj(vec![("url", Json::s(str_arg("url")))]))
+            }
+            Some("remove_reading_item_id") => {
+                let id = arg_u64(payload, "id")?;
+                self.api
+                    .remove_reading_item(id, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("removed_id", Json::Num(id as f64))]))
+            }
+            Some("set_reading_item_read_id") => {
+                let id = arg_u64(payload, "id")?;
+                let read = opt_bool(payload, "read", false);
+                self.api
+                    .set_reading_item_read(id, read, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("id", Json::Num(id as f64)),
+                    ("read", Json::Bool(read)),
+                ]))
+            }
+            Some("restore_reading_item") => {
+                let tags_owned = str_arg("tags");
+                let tags: Vec<&str> = tags_owned
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let id = self
+                    .api
+                    .save_reading_item(&str_arg("title"), &str_arg("url"), &tags, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
             }
             Some("restore_history_entry") => {
                 let url = str_arg("url");
@@ -1289,6 +1453,12 @@ impl SemanticApp for MailApp {
                     true,
                     &[("id", "string", true), ("rsvp", "string", true)],
                 ),
+                verb(
+                    "sieve_preview",
+                    false,
+                    &[("script", "string", true), ("id", "string", true)],
+                ),
+                verb("generate_sieve_from_rules", false, &[]),
                 destructive("send_message", &[("draft_id", "string", true)]),
                 destructive("delete_permanently", &[("id", "string", true)]),
                 destructive("sync_account", &[("account_id", "string", false)]),
@@ -1717,6 +1887,35 @@ impl SemanticApp for MailApp {
                     Json::obj(vec![("op", Json::s("discard_draft")), ("id", Json::s(id))]),
                 )
             }
+            "sieve_preview" => {
+                let preview = self
+                    .api
+                    .sieve_preview(arg_str(args, "script")?, arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    (
+                        "diagnostics",
+                        Json::Arr(preview.diagnostics.iter().map(Json::s).collect()),
+                    ),
+                    (
+                        "outcome_lines",
+                        Json::Arr(preview.outcome_lines.iter().map(Json::s).collect()),
+                    ),
+                    ("implicit_keep", Json::Bool(preview.implicit_keep)),
+                    ("stopped", Json::Bool(preview.stopped)),
+                ]))
+            }
+            "generate_sieve_from_rules" => {
+                let generated = self.api.generate_sieve_from_rules(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("script", Json::s(&generated.script)),
+                    (
+                        "unmapped",
+                        Json::Arr(generated.unmapped.iter().map(Json::s).collect()),
+                    ),
+                    ("equivalent", Json::Bool(generated.unmapped.is_empty())),
+                ]))
+            }
             // Always refuses in the facade (no SMTP transport);
             // dispatch anyway so the refusal is facade-audited.
             "send_message" => {
@@ -1968,6 +2167,7 @@ impl SemanticApp for CalendarApp {
                     false,
                     &[("query", "string", true), ("from_unix", "integer", false)],
                 ),
+                verb("search_journal", false, &[("query", "string", false)]),
                 verb(
                     "upcoming_reminders",
                     false,
@@ -2166,6 +2366,32 @@ impl SemanticApp for CalendarApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("events", Json::Arr(items))]))
+            }
+            "search_journal" => {
+                let items: Vec<Json> = self
+                    .api
+                    .search_journal(opt_str(args, "query").unwrap_or(""), now)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|j| {
+                        Json::obj(vec![
+                            ("uid", Json::s(&j.uid)),
+                            ("calendar_id", Json::s(&j.calendar_id)),
+                            ("summary", Json::s(&j.summary)),
+                            ("status", Json::s(j.status.ics_name())),
+                            ("starts", j.starts.map(dt_json).unwrap_or(Json::Null)),
+                            (
+                                "categories",
+                                Json::Arr(j.categories.iter().map(Json::s).collect()),
+                            ),
+                            (
+                                "excerpt",
+                                j.excerpt.as_ref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("entries", Json::Arr(items))]))
             }
             "upcoming_reminders" => {
                 let from = match opt_i64(args, "from_unix") {
@@ -3751,6 +3977,26 @@ impl SemanticApp for MediaApp {
                 destructive("clear_queue", &[]),
                 destructive("clear_playlist", &[("name", "string", true)]),
                 destructive("remove_from_library", &[("id", "integer", true)]),
+                verb("settings", false, &[]),
+                verb(
+                    "set_setting",
+                    true,
+                    &[("key", "string", true), ("value", "string", true)],
+                ),
+                verb(
+                    "ab_loop",
+                    true,
+                    &[("a_secs", "number", false), ("b_secs", "number", false)],
+                ),
+                verb(
+                    "bookmark",
+                    true,
+                    &[
+                        ("id", "integer", true),
+                        ("position_secs", "number", true),
+                        ("label", "string", false),
+                    ],
+                ),
                 destructive("scan", &[("roots", "array", true)]),
             ],
             vec![],
@@ -3997,6 +4243,76 @@ impl SemanticApp for MediaApp {
                     ),
                 }
             }
+            "settings" => {
+                let pairs: Vec<Json> = self
+                    .api
+                    .settings()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|(k, v)| Json::obj(vec![("key", Json::s(*k)), ("value", Json::s(v))]))
+                    .collect();
+                ok_read(Json::obj(vec![("settings", Json::Arr(pairs))]))
+            }
+            "set_setting" => {
+                let key = arg_str(args, "key")?.to_string();
+                let previous =
+                    self.api.settings().ok().and_then(|pairs| {
+                        pairs.into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+                    });
+                self.api
+                    .set_setting(&key, arg_str(args, "value")?, now)
+                    .map_err(classify)?;
+                match previous {
+                    Some(old) => ok_undoable(
+                        Json::obj(vec![("key", Json::s(&key))]),
+                        format!("Restore media setting {key}={old}"),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_setting")),
+                            ("key", Json::s(key)),
+                            ("value", Json::s(old)),
+                        ]),
+                    ),
+                    None => ok_mutated(
+                        Json::obj(vec![("key", Json::s(&key))]),
+                        "previous value was not readable",
+                    ),
+                }
+            }
+            "ab_loop" => {
+                let a = args.get("a_secs").and_then(Json::as_f64);
+                let b = args.get("b_secs").and_then(Json::as_f64);
+                let set = self.api.set_ab_loop(a, b, now).map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("set", Json::Bool(set))]),
+                    "Clear the A-B loop".to_string(),
+                    Json::obj(vec![("op", Json::s("clear_ab_loop"))]),
+                )
+            }
+            "bookmark" => {
+                let bookmarks = self
+                    .api
+                    .add_bookmark(
+                        arg_u64(args, "id")?,
+                        arg_f64(args, "position_secs")?,
+                        opt_str(args, "label").unwrap_or(""),
+                        now,
+                    )
+                    .map_err(classify)?;
+                let items: Vec<Json> = bookmarks
+                    .iter()
+                    .map(|(id, pos, label)| {
+                        Json::obj(vec![
+                            ("track_id", Json::Num(*id as f64)),
+                            ("position_secs", Json::Num(*pos)),
+                            ("label", Json::s(label)),
+                        ])
+                    })
+                    .collect();
+                ok_mutated(
+                    Json::obj(vec![("bookmarks", Json::Arr(items))]),
+                    "bookmarks are additive; no remove verb in the facade",
+                )
+            }
             "scan" => {
                 let roots: Vec<PathBuf> = str_arr(args, "roots")?
                     .into_iter()
@@ -4025,6 +4341,26 @@ impl SemanticApp for MediaApp {
     }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
         match token.payload.get("op").and_then(Json::as_str) {
+            Some("restore_setting") => {
+                let key = token
+                    .payload
+                    .get("key")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let value = token
+                    .payload
+                    .get("value")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                self.api.set_setting(&key, &value, _now).map_err(classify)?;
+                Ok(Json::obj(vec![("key", Json::s(key))]))
+            }
+            Some("clear_ab_loop") => {
+                self.api.set_ab_loop(None, None, _now).map_err(classify)?;
+                Ok(Json::obj(vec![("set", Json::Bool(false))]))
+            }
             Some("restore_queue") => {
                 let queue: Vec<u64> = opt_u64_arr(&token.payload, "queue")
                     .unwrap_or_default()
@@ -4660,6 +4996,15 @@ impl SemanticApp for ArchiveApp {
                         ("level", "string", false),
                     ],
                 ),
+                destructive(
+                    "convert",
+                    &[
+                        ("out", "string", true),
+                        ("indices", "array", false),
+                        ("format", "string", false),
+                        ("level", "string", false),
+                    ],
+                ),
             ],
             vec![],
         )
@@ -4966,6 +5311,65 @@ impl SemanticApp for ArchiveApp {
                         ]),
                     )
                 }
+            }
+            "convert" => {
+                let format = match opt_str(args, "format").unwrap_or("zip") {
+                    "zip" => crabby_archive::CreateFormat::Zip,
+                    "tar" => crabby_archive::CreateFormat::Tar,
+                    "tar_gz" | "targz" => crabby_archive::CreateFormat::TarGz,
+                    "tar_xz" | "tarxz" => crabby_archive::CreateFormat::TarXz,
+                    "7z" | "sevenzip" => crabby_archive::CreateFormat::SevenZip,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "format must be zip|tar|tar_gz|tar_xz|7z, got {other:?}"
+                            ),
+                        })
+                    }
+                };
+                let level = match opt_str(args, "level").unwrap_or("normal") {
+                    "store" => crabby_archive::CompressionLevel::Store,
+                    "fast" => crabby_archive::CompressionLevel::Fast,
+                    "normal" => crabby_archive::CompressionLevel::Normal,
+                    "maximum" => crabby_archive::CompressionLevel::Maximum,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "level must be store|fast|normal|maximum, got {other:?}"
+                            ),
+                        })
+                    }
+                };
+                let indices = opt_u64_arr(args, "indices");
+                let out = PathBuf::from(arg_str(args, "out")?);
+                let report = self
+                    .api
+                    .convert(
+                        indices.as_deref(),
+                        &out,
+                        crabby_archive::CreateSpec { format, level },
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![
+                        ("out", Json::s(out.to_string_lossy())),
+                        ("files", Json::Num(report.files as f64)),
+                        ("directories", Json::Num(report.directories as f64)),
+                        ("bytes_in", Json::Num(report.bytes_in as f64)),
+                        ("bytes_out", Json::Num(report.bytes_out as f64)),
+                        (
+                            "verified_entries",
+                            Json::Num(report.verified_entries as f64),
+                        ),
+                    ]),
+                    format!("Delete converted archive {}", out.display()),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_created_archive")),
+                        ("out", Json::s(out.to_string_lossy())),
+                    ]),
+                )
             }
             other => Err(BusError::UnknownAction {
                 id: format!("archive.{other}"),
@@ -5705,6 +6109,7 @@ impl SemanticApp for StoreApp {
                 verb("installed", false, &[]),
                 verb("update_offers", false, &[]),
                 verb("revoked_installed", false, &[]),
+                verb("history", false, &[("limit", "integer", false)]),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
@@ -5938,6 +6343,37 @@ impl SemanticApp for StoreApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("installed", Json::Arr(items))]))
+            }
+            "history" => {
+                let limit = opt_u64(args, "limit").unwrap_or(50) as usize;
+                let items: Vec<Json> = self
+                    .api
+                    .history(limit)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("epoch", Json::Num(e.epoch as f64)),
+                            ("kind", Json::s(format!("{:?}", e.kind))),
+                            ("app_id", Json::s(&e.app_id)),
+                            (
+                                "from_version",
+                                e.from_version
+                                    .as_ref()
+                                    .map(|v| Json::s(v.to_string()))
+                                    .unwrap_or(Json::Null),
+                            ),
+                            (
+                                "to_version",
+                                e.to_version
+                                    .as_ref()
+                                    .map(|v| Json::s(v.to_string()))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("history", Json::Arr(items))]))
             }
             "update_offers" => {
                 let items: Vec<Json> = self
