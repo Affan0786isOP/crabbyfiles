@@ -738,7 +738,7 @@ pub struct IndexHost {
     dirty_since: Option<i64>,
     pub last_summary: String,
     watcher: Option<Watcher>,
-    watched: HashMap<PathBuf, i32>,
+    watched: HashMap<PathBuf, u32>,
     watch_mode: WatchMode,
 }
 
@@ -811,7 +811,7 @@ impl IndexHost {
                 return;
             }
         };
-        let mut watched: HashMap<PathBuf, i32> = HashMap::new();
+        let mut watched: HashMap<PathBuf, u32> = HashMap::new();
         for dir in &dirs {
             match watcher.watch(dir.clone()) {
                 Ok(wd) => {

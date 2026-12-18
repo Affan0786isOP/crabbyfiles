@@ -57,12 +57,12 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // Full catalog is 645 host-side (631 + 14 Leap-13);
+    // Full catalog is 691 host-side (645 + 18 Leap-14/Paint);
     // bus.actions under `*`
     // lists every granted (available) action and hides the
     // unavailable honest stubs.
-    assert_eq!(reg.descriptors().len(), 652);
-    assert!(list.len() < 652);
+    assert_eq!(reg.descriptors().len(), 691);
+    assert!(list.len() < 691);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -513,8 +513,8 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         .unwrap();
     // Granted tools only: unavailable stubs are not listed,
     // even under `*`.
-    assert_eq!(host.registry().descriptors().len(), 652);
-    assert!(tools.len() < 652);
+    assert_eq!(host.registry().descriptors().len(), 691);
+    assert!(tools.len() < 691);
     assert!(!tools
         .iter()
         .any(|t| t.get("name").and_then(Json::as_str) == Some("terminal__send_input")));
@@ -1061,7 +1061,7 @@ fn editor_whole_app_verbs_are_dispatched_with_gates() {
     let mut reg = opts.build_registry().unwrap();
     reg.set_prompt(Box::new(|_| true));
     // Catalog: available, honest classification, totals unchanged.
-    assert_eq!(reg.descriptors().len(), 652);
+    assert_eq!(reg.descriptors().len(), 691);
     for (id, mutates, sensitive) in [
         ("text_editor.replace_all_regex", true, false),
         ("text_editor.sort_lines", true, false),

@@ -389,7 +389,13 @@ refuse to launch, and `assoc decide` stays decision-only.
   resume is negotiated instead of being lost. The
   multi-session sequence is proven over fixture sockets;
   no live guest reconnect across a snapshot revert has
-  been verified yet. The guest-side client also exists
+  been verified yet. The codec and session validator carry a
+  deterministic malformed-frame/hostile-sequence audit
+  (`tests/guest_protocol_audit.rs`,
+  `tests/guest_session_audit.rs`): mutations never panic and
+  accepted frames re-encode canonically; `accept` re-runs
+  the codec's structural validation so constructed messages
+  are held to the same rules as wire frames. The guest-side client also exists
   (`guest_agent_client.rs`, CLI `guest-agent client <socket>`,
   dry-run unless `--execute`): the hello-ack is pinned to the
   offered caps/version, outbound messages are held to the

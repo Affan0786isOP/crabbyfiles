@@ -23,12 +23,16 @@
 //! negatable with `-`. Unknown `key:value` tokens degrade to
 //! plain terms, never to a guessed filter.
 //! An unterminated quote treats the rest of the query as the
-//! phrase. Ranking weights title hits highest, then tags, then
+//! phrase. Case folding is Unicode lowercase plus the common
+//! full-fold extras `ß` -> `ss` and final sigma `ς` -> `σ`, so
+//! `strasse` finds `Straße` and `οδοσ` finds `ΟΔΟΣ`; accents are
+//! not stripped (`cafe` does not find `café`). Ranking weights
+//! title hits highest, then tags, then
 //! body, with pinned and recently-updated notes breaking ties.
 //! Trashed notes are never indexed; archived notes are indexed
 //! but flagged so the UI can show them separately.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::markdown;
 use crate::model::{Id, Note, Store};
@@ -51,7 +55,10 @@ struct FieldCounts {
 
 #[derive(Default)]
 pub struct SearchIndex {
-    postings: HashMap<String, HashMap<Id, FieldCounts>>,
+    /// Ordered by token so a term's exact + prefix matches are
+    /// one contiguous range, not a scan of the whole vocabulary
+    /// (which made every term/exclusion O(vocabulary)).
+    postings: BTreeMap<String, HashMap<Id, FieldCounts>>,
     /// Note metadata needed for ranking/snippets without borrowing
     /// the store during a query.
     meta: HashMap<Id, Meta>,
@@ -175,10 +182,32 @@ pub struct FilterContext<'a> {
     pub reminder_done: bool,
 }
 
+/// Append `ch` case-folded to `out`: Unicode lowercase, plus
+/// the full-fold extras lowercase alone misses (`ß`/`ẞ` -> `ss`,
+/// final sigma `ς` -> `σ`). Shared by tokenising and notebook
+/// matching so index and query sides always agree.
+pub(crate) fn push_folded(out: &mut String, ch: char) {
+    for lower in ch.to_lowercase() {
+        match lower {
+            'ß' => out.push_str("ss"),
+            'ς' => out.push('σ'),
+            other => out.push(other),
+        }
+    }
+}
+
+/// Case-fold a whole string (see [`push_folded`]).
+pub(crate) fn fold_case(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        push_folded(&mut out, ch);
+    }
+    out
+}
+
 /// Normalise a notebook name for `notebook:` matching.
 pub fn normalize_notebook_name(name: &str) -> String {
-    name.trim()
-        .to_lowercase()
+    fold_case(name.trim())
         .split_whitespace()
         .collect::<Vec<_>>()
         .join("-")
@@ -262,6 +291,13 @@ fn parse_day(s: &str) -> Option<i64> {
 fn parse_field_filter(raw: &str) -> Option<FieldFilter> {
     let (key, value) = raw.split_once(':')?;
     let key = key.to_ascii_lowercase();
+    // Notebook names fold Unicode-wide like the names they match
+    // (`notebook:CAFÉ`, `notebook:STRASSE`); the other filters'
+    // values are ASCII keywords/dates/digits.
+    if key == "notebook" {
+        let folded = fold_case(value);
+        return (!folded.is_empty()).then_some(FieldFilter::Notebook(folded));
+    }
     let value_lc = value.to_ascii_lowercase();
     match (key.as_str(), value_lc.as_str()) {
         ("is", "pinned") => Some(FieldFilter::Pinned),
@@ -280,7 +316,6 @@ fn parse_field_filter(raw: &str) -> Option<FieldFilter> {
         ("after", v) => parse_day(v).map(FieldFilter::After),
         ("created-before", v) => parse_day(v).map(FieldFilter::CreatedBefore),
         ("created-after", v) => parse_day(v).map(FieldFilter::CreatedAfter),
-        ("notebook", v) if !v.is_empty() => Some(FieldFilter::Notebook(v.to_string())),
         ("words", v) => {
             let (cmp, digits): (fn(usize) -> WordCmp, &str) = if let Some(d) = v.strip_prefix(">=")
             {
@@ -442,24 +477,51 @@ pub fn parse_query(query: &str) -> ParsedQuery {
 
 /// Count adjacent, in-order occurrences of `phrase` in `tokens`
 /// (exact token match; overlapping occurrences each count).
+/// Knuth-Morris-Pratt over the token stream: linear in the
+/// token count even for a repetitive phrase over a repetitive
+/// body, where comparing every window is O(tokens x phrase).
 pub fn phrase_occurrences(tokens: &[String], phrase: &[String]) -> usize {
     if phrase.is_empty() || tokens.len() < phrase.len() {
         return 0;
     }
-    tokens
-        .windows(phrase.len())
-        .filter(|window| *window == phrase)
-        .count()
+    // Prefix function: longest proper prefix of phrase[..=i]
+    // that is also a suffix of it.
+    let mut pi = vec![0usize; phrase.len()];
+    let mut len = 0usize;
+    for i in 1..phrase.len() {
+        while len > 0 && phrase[i] != phrase[len] {
+            len = pi[len - 1];
+        }
+        if phrase[i] == phrase[len] {
+            len += 1;
+        }
+        pi[i] = len;
+    }
+    let mut count = 0usize;
+    let mut matched = 0usize;
+    for token in tokens {
+        while matched > 0 && *token != phrase[matched] {
+            matched = pi[matched - 1];
+        }
+        if *token == phrase[matched] {
+            matched += 1;
+        }
+        if matched == phrase.len() {
+            count += 1;
+            matched = pi[matched - 1];
+        }
+    }
+    count
 }
 
-/// Lowercase alphanumeric tokens (Unicode-aware); `#tag` in body
-/// text tokenises to `tag`.
+/// Case-folded alphanumeric tokens (Unicode-aware, see
+/// [`push_folded`]); `#tag` in body text tokenises to `tag`.
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
         if ch.is_alphanumeric() {
-            cur.extend(ch.to_lowercase());
+            push_folded(&mut cur, ch);
         } else if !cur.is_empty() {
             tokens.push(std::mem::take(&mut cur));
         }
@@ -488,7 +550,17 @@ impl SearchIndex {
     }
 
     /// Insert or replace one note (trashed notes are removed).
+    /// A notebook name learned at `build` time survives an
+    /// upsert of the same note in the same notebook (an edit
+    /// must not silently break `notebook:<name>`); moving the
+    /// note to another notebook clears it until the next build,
+    /// since `upsert` alone cannot know the new name.
     pub fn upsert(&mut self, note: &Note) {
+        let kept_notebook_name = self
+            .meta
+            .get(&note.id)
+            .filter(|meta| meta.notebook_id == note.notebook_id)
+            .and_then(|meta| meta.notebook_name.clone());
         self.remove(note.id);
         if note.trashed {
             return;
@@ -541,7 +613,7 @@ impl SearchIndex {
                 word_count: note.word_count(),
                 reminder_at: note.reminder.map(|r| r.at),
                 reminder_done: note.reminder.is_some_and(|r| r.done),
-                notebook_name: None,
+                notebook_name: kept_notebook_name,
                 body_plain,
                 tags: note.tags.clone(),
                 title_tokens,
@@ -551,13 +623,40 @@ impl SearchIndex {
     }
 
     pub fn remove(&mut self, note_id: Id) {
-        if self.meta.remove(&note_id).is_none() {
+        let Some(meta) = self.meta.remove(&note_id) else {
             return;
+        };
+        // Drop only this note's own tokens. Retaining over the
+        // whole vocabulary made `build` (one upsert per note)
+        // and every edit quadratic in vocabulary size.
+        let mut own: HashSet<&str> = HashSet::new();
+        own.extend(meta.title_tokens.iter().map(String::as_str));
+        own.extend(meta.body_tokens.iter().map(String::as_str));
+        let tag_tokens: Vec<Vec<String>> = meta.tags.iter().map(|t| tokenize(t)).collect();
+        own.extend(
+            tag_tokens
+                .iter()
+                .flat_map(|tokens| tokens.iter().map(String::as_str)),
+        );
+        for token in own {
+            if let Some(notes) = self.postings.get_mut(token) {
+                notes.remove(&note_id);
+                if notes.is_empty() {
+                    self.postings.remove(token);
+                }
+            }
         }
-        self.postings.retain(|_, notes| {
-            notes.remove(&note_id);
-            !notes.is_empty()
-        });
+    }
+
+    /// Postings for `term` exactly and by prefix: one contiguous
+    /// range of the ordered token map.
+    fn prefix_postings<'a>(
+        &'a self,
+        term: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a HashMap<Id, FieldCounts>)> + 'a {
+        self.postings
+            .range(term.to_string()..)
+            .take_while(move |(token, _)| token.starts_with(term))
     }
 
     pub fn len(&self) -> usize {
@@ -584,11 +683,8 @@ impl SearchIndex {
         let mut matched_terms: HashMap<Id, usize> = HashMap::new();
         for term in terms {
             let mut per_note: HashMap<Id, f64> = HashMap::new();
-            for (token, notes) in &self.postings {
+            for (token, notes) in self.prefix_postings(term) {
                 let exact = token == term;
-                if !exact && !token.starts_with(term.as_str()) {
-                    continue;
-                }
                 // Prefix matches count for less than exact ones.
                 let factor = if exact { 1.0 } else { 0.5 };
                 for (id, counts) in notes {
@@ -606,16 +702,42 @@ impl SearchIndex {
 
         // Notes an excluded term touches (exact or prefix, any
         // field) are out, however well they otherwise score.
-        let mut excluded_ids: std::collections::HashSet<Id> = Default::default();
+        let mut excluded_ids: HashSet<Id> = Default::default();
         for term in &parsed.excluded_terms {
-            for (token, notes) in &self.postings {
-                if token == term || token.starts_with(term.as_str()) {
-                    excluded_ids.extend(notes.keys().copied());
-                }
+            for (_, notes) in self.prefix_postings(term) {
+                excluded_ids.extend(notes.keys().copied());
             }
         }
 
-        let candidates: Vec<Id> = if terms.is_empty() {
+        let candidates: Vec<Id> = if terms.is_empty() && !parsed.phrases.is_empty() {
+            // Phrase-only query: a matching note carries every
+            // phrase token in its title/tags/body postings, so
+            // intersect those instead of phrase-scanning every
+            // indexed note. (Tags make this a superset; the
+            // adjacency check below still decides.)
+            let phrase = &parsed.phrases[0];
+            let mut sets: Vec<&HashMap<Id, FieldCounts>> = Vec::with_capacity(phrase.len());
+            for token in phrase {
+                match self.postings.get(token) {
+                    Some(notes) => sets.push(notes),
+                    None => {
+                        sets.clear();
+                        break;
+                    }
+                }
+            }
+            if sets.len() < phrase.len() {
+                Vec::new()
+            } else {
+                sets.sort_by_key(|notes| notes.len());
+                let (smallest, rest) = sets.split_first().expect("phrase is non-empty");
+                smallest
+                    .keys()
+                    .copied()
+                    .filter(|id| rest.iter().all(|notes| notes.contains_key(id)))
+                    .collect()
+            }
+        } else if terms.is_empty() {
             self.meta.keys().copied().collect()
         } else {
             matched_terms
@@ -705,39 +827,72 @@ impl SearchIndex {
                         .updated_at
                         .cmp(&self.meta[&a.note_id].updated_at),
                 )
+                // Equal score and timestamp must not inherit
+                // hash-map iteration order.
+                .then(a.note_id.cmp(&b.note_id))
         });
         hits
     }
 }
 
-/// Excerpt of `body` around the first term occurrence.
+/// Excerpt of `body` around the first term occurrence. The
+/// match is a case-folded token-prefix match in the original
+/// text (the same semantics as the index: `art` centres on
+/// `article`, not on the middle of `party`), and only the
+/// excerpt window is flattened — copying and lowercasing the
+/// whole body per hit made a many-hit search over large notes
+/// allocate O(total body) and mis-centred excerpts wherever
+/// lowercasing changed byte lengths (e.g. `İ`).
 fn snippet(body: &str, terms: &[String]) -> String {
-    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.is_empty() {
-        return String::new();
-    }
-    let lower = flat.to_lowercase();
-    let mut start = 0usize;
-    for term in terms {
-        if let Some(pos) = lower.find(term.as_str()) {
-            start = pos.saturating_sub(40);
-            break;
+    let mut match_at: Option<usize> = None;
+    if !terms.is_empty() {
+        // Only a folded prefix as long as the longest term can
+        // decide a prefix match; a hostile mega-token must not
+        // be folded whole for every hit.
+        let max_term_len = terms.iter().map(String::len).max().unwrap_or(0);
+        let mut token_start: Option<usize> = None;
+        let mut folded = String::new();
+        for (at, ch) in body.char_indices().chain([(body.len(), ' ')]) {
+            if ch.is_alphanumeric() {
+                if token_start.is_none() {
+                    token_start = Some(at);
+                    folded.clear();
+                }
+                if folded.len() < max_term_len {
+                    push_folded(&mut folded, ch);
+                }
+            } else if let Some(start) = token_start.take() {
+                if terms.iter().any(|term| folded.starts_with(term.as_str())) {
+                    match_at = Some(start);
+                    break;
+                }
+            }
         }
     }
-    // Snap to char boundaries.
-    while start > 0 && !flat.is_char_boundary(start) {
+    // Window of ~140 bytes ending/starting around the match,
+    // snapped to char boundaries, whitespace flattened.
+    let centre = match_at.unwrap_or(0);
+    let mut start = centre.saturating_sub(40);
+    while start > 0 && !body.is_char_boundary(start) {
         start -= 1;
     }
-    let mut end = (start + 140).min(flat.len());
-    while end < flat.len() && !flat.is_char_boundary(end) {
+    let mut end = (start + 140).min(body.len());
+    while end < body.len() && !body.is_char_boundary(end) {
         end += 1;
+    }
+    let flat = body[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flat.is_empty() {
+        return String::new();
     }
     let mut out = String::new();
     if start > 0 {
         out.push('…');
     }
-    out.push_str(flat[start..end].trim());
-    if end < flat.len() {
+    out.push_str(&flat);
+    if end < body.len() {
         out.push('…');
     }
     out
@@ -764,7 +919,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn hostile_query_is_bounded() {
         let q = "term ".repeat(10_000);
         let parsed = parse_query(&q);
@@ -780,6 +934,7 @@ mod tests {
         let _ = parse_query(&q);
     }
 
+    #[test]
     fn title_beats_body_and_prefix_matches() {
         let (s, a, b, _) = seeded();
         let index = SearchIndex::build(&s);
@@ -1037,5 +1192,143 @@ mod tests {
         assert!(parse_query("due-before:not-a-date")
             .field_filters
             .is_empty());
+    }
+
+    #[test]
+    fn unicode_case_folding_and_notebook_filter() {
+        let mut s = Store::new();
+        let nb = s.create_notebook("Café Straße", 1);
+        let a = s.create_note("ΟΔΟΣ", "Die Straße ist lang", Some(nb), 100);
+        let _b = s.create_note("Other", "plain", None, 200);
+        let idx = SearchIndex::build(&s);
+        // Full-fold extras: ß -> ss, final sigma -> σ, both ways.
+        assert_eq!(
+            tokenize("Straße ΟΔΟΣ οδος"),
+            vec!["strasse", "οδοσ", "οδοσ"]
+        );
+        assert_eq!(idx.search("strasse")[0].note_id, a);
+        assert_eq!(idx.search("straße")[0].note_id, a);
+        assert_eq!(idx.search("οδος")[0].note_id, a);
+        // Notebook filter folds Unicode on both sides.
+        assert_eq!(idx.search("notebook:café-strasse")[0].note_id, a);
+        assert_eq!(idx.search("notebook:CAFÉ-STRASSE")[0].note_id, a);
+        // Accents are not stripped (documented limit).
+        assert!(idx.search("cafe").is_empty());
+    }
+
+    #[test]
+    fn snippet_centres_on_token_prefix_not_substring() {
+        let mut s = Store::new();
+        let body = format!(
+            "{} party artichoke {}",
+            "filler ".repeat(30),
+            "tail ".repeat(30)
+        );
+        let a = s.create_note("T", &body, None, 100);
+        // İ lowercases to two chars; byte offsets from a
+        // lowercased copy would mis-centre this excerpt.
+        let b = s.create_note(
+            "U",
+            &format!("{} İstanbul needle {}", "İ ".repeat(40), "x ".repeat(40)),
+            None,
+            200,
+        );
+        let idx = SearchIndex::build(&s);
+        let hits = idx.search("art");
+        assert_eq!(hits[0].note_id, a);
+        assert!(
+            hits[0].snippet.contains("artichoke"),
+            "centred on the token match, not inside `party`: {}",
+            hits[0].snippet
+        );
+        let hits = idx.search("needle");
+        assert_eq!(hits[0].note_id, b);
+        assert!(hits[0].snippet.contains("needle"), "{}", hits[0].snippet);
+    }
+
+    #[test]
+    fn upsert_keeps_notebook_name_and_remove_is_exact() {
+        let mut s = Store::new();
+        let nb = s.create_notebook("My Work", 1);
+        let a = s.create_note("Alpha", "shared uniquetoken", Some(nb), 100);
+        let b = s.create_note("Beta", "shared other", Some(nb), 200);
+        s.add_tag(a, "deep-work", 100);
+        let mut idx = SearchIndex::build(&s);
+        assert_eq!(idx.search("notebook:my-work").len(), 2);
+        // Edit + upsert in the same notebook: name survives.
+        s.set_body(a, "shared edited", 300);
+        idx.upsert(s.note(a).unwrap());
+        assert_eq!(idx.search("notebook:my-work").len(), 2);
+        assert!(idx.search("uniquetoken").is_empty(), "stale token dropped");
+        assert_eq!(idx.search("shared").len(), 2, "shared token kept");
+        // Tag tokens are removed with the note too.
+        idx.remove(a);
+        assert!(idx.search("deep").is_empty());
+        assert_eq!(idx.search("shared")[0].note_id, b);
+        // Moving notebooks clears the stale name until rebuild.
+        let nb2 = s.create_notebook("Home", 2);
+        s.set_notebook(b, Some(nb2), 400);
+        idx.upsert(s.note(b).unwrap());
+        assert!(idx.search("notebook:my-work").is_empty());
+        assert!(idx.search(&format!("notebook:{nb2}")).len() == 1);
+    }
+
+    #[test]
+    fn phrase_occurrences_repetitive_streams() {
+        let tokens = vec!["a".to_string(); 100_000];
+        let phrase = vec!["a".to_string(); 32];
+        assert_eq!(phrase_occurrences(&tokens, &phrase), 100_000 - 31);
+        let tokens = tokenize(&"a b ".repeat(10_000));
+        assert_eq!(
+            phrase_occurrences(&tokens, &tokenize("a b a")),
+            9_999,
+            "overlapping KMP matches"
+        );
+        assert_eq!(phrase_occurrences(&tokens, &tokenize("b b")), 0);
+    }
+
+    #[test]
+    fn large_corpus_prefix_exclusion_only_and_determinism() {
+        // 4,000 notes, each with a unique token, a common token,
+        // and (every 10th) an adjacent phrase; expected counts
+        // are computed from the fixture rule, not the index.
+        let mut s = Store::new();
+        for i in 0..4_000i64 {
+            let mut body = format!("common tok{i} filler");
+            if i % 10 == 0 {
+                body.push_str(" red fox runs");
+            }
+            if i % 10 == 5 {
+                body.push_str(" red dog fox"); // scattered, not a phrase
+            }
+            s.create_note(&format!("Note {i}"), &body, None, 1_700_000_000);
+        }
+        // Phrase tokens only in tags must not satisfy a phrase.
+        let tagged = s.create_note("Tagged", "nothing here", None, 1_700_000_000);
+        s.add_tag(tagged, "red", 1);
+        s.add_tag(tagged, "fox", 1);
+        let idx = SearchIndex::build(&s);
+        assert_eq!(idx.len(), 4_001);
+        // Prefix: tok123 plus tok1230..=tok1239.
+        let expected_prefix = (0..4_000)
+            .filter(|i| format!("tok{i}").starts_with("tok123"))
+            .count();
+        assert_eq!(expected_prefix, 11);
+        assert_eq!(idx.search("tok123").len(), expected_prefix);
+        // Exclusion-only starts from the whole corpus.
+        assert_eq!(idx.search("-tok123").len(), 4_001 - expected_prefix);
+        assert_eq!(idx.search("-common").len(), 1, "only the tagged note");
+        // Phrase-only (postings-prefiltered) still requires
+        // adjacency in title/body, not tags or scattered tokens.
+        assert_eq!(idx.search(r#""red fox""#).len(), 400);
+        assert_eq!(idx.search(r#"-"red fox" common"#).len(), 3_600);
+        // Duplicate terms behave like one term for matching.
+        assert_eq!(idx.search("common common").len(), 4_000);
+        // Equal score + timestamp: deterministic id order.
+        let hits = idx.search("common");
+        let ids: Vec<Id> = hits.iter().map(|h| h.note_id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted);
     }
 }

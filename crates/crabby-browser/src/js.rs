@@ -19086,10 +19086,23 @@ mod tests {
         ));
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         let text = doc.plain_text();
+        assert!(text.contains("instance=true/true"), "{text}");
+        assert!(text.contains("sync-after-post"), "{text}");
+        assert!(text.contains("p1:1:true:NaN:0:true"), "{text}");
+        assert!(text.contains("second:queued"), "{text}");
+        assert!(!text.contains("dropped-once"), "{text}");
+        assert!(!text.contains("third-got"), "{text}");
         assert!(
             text.contains(
-                "78 | 8 | 8 | true | true | false | 0,2,2,255,0 | 1/-2/3 | 10/-20/30 | 1/3 | 2 | 99,30 | 1 | true | 8 | 1+2 | 0,1 | {\"0\":7,\"1\":8} | 7,8 | true | false | 1234 | 3412 | -5 | 4 | RangeError | RangeError | 1,2,3 | 6 | true | -1"
+                "self:DataCloneError,dup:DataCloneError,bad:DataCloneError,\
+                 closed:DataCloneError,ctor:TypeError,new:TypeError"
             ),
+            "{text}"
+        );
+        // Delivery is a task, not synchronous: the sync log
+        // line precedes the port delivery in the final text.
+        assert!(
+            text.find("sync-after-post").unwrap() < text.find("p1:1").unwrap(),
             "{text}"
         );
     }
@@ -19144,24 +19157,48 @@ mod tests {
               .then(d => out.push("sha:" + Array.from(new Uint8Array(d))
                 .map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 16)));
             document.getElementById("h").textContent = out.join(" | ");
-        assert!(text.contains("instance=true/true"), "{text}");
-        assert!(text.contains("sync-after-post"), "{text}");
-        assert!(text.contains("p1:1:true:NaN:0:true"), "{text}");
-        assert!(text.contains("second:queued"), "{text}");
-        assert!(!text.contains("dropped-once"), "{text}");
-        assert!(!text.contains("third-got"), "{text}");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
         assert!(
             text.contains(
-                "self:DataCloneError,dup:DataCloneError,bad:DataCloneError,\
-                 closed:DataCloneError,ctor:TypeError,new:TypeError"
+                "11 | text/plain | true | a.txt | 4 | 42 | true | true | false | abort:abort | true | AbortError | 2 | threw:AbortError | true | custom reason | true | custom reason | true | 2 | true | 9 | true | DataCloneError | 16 | 36 | 4 | TypeError | QuotaExceededError"
             ),
             "{text}"
         );
-        // Delivery is a task, not synchronous: the sync log
-        // line precedes the port delivery in the final text.
+        // Promise continuations drain after the script; the
+        // synchronous textContent write above captured only
+        // synchronous entries, so check the console-free
+        // report instead for async completion via a second run.
+        let (doc2, report2) = run(&page(
+            r#"
+            const blob = new Blob(["hello world"], {type: "text/plain"});
+            Promise.all([blob.text(), blob.slice(6).text(),
+                         crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc"))])
+              .then(([t, s, d]) => {
+                document.getElementById("h").textContent = t + "|" + s + "|" +
+                  Array.from(new Uint8Array(d)).map(b => b.toString(16).padStart(2, "0"))
+                    .join("").slice(0, 16);
+              });
+            fetch("data:text/plain,hi", {signal: AbortSignal.abort("nope")})
+              .catch(e => console.log("rejected", e));
+            "#,
+        ));
+        assert_eq!(report2.failed, 0, "{:?}", report2.errors);
         assert!(
-            text.find("sync-after-post").unwrap() < text.find("p1:1").unwrap(),
-            "{text}"
+            doc2.plain_text()
+                .contains("hello world|world|ba7816bf8f01cfea"),
+            "{}",
+            doc2.plain_text()
+        );
+        assert!(
+            report2
+                .console
+                .iter()
+                .any(|line| line.contains("rejected nope")),
+            "{:?}",
+            report2.console
         );
     }
 
@@ -19229,44 +19266,6 @@ mod tests {
         ));
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         let text = doc.plain_text();
-        assert!(
-            text.contains(
-                "11 | text/plain | true | a.txt | 4 | 42 | true | true | false | abort:abort | true | AbortError | 2 | threw:AbortError | true | custom reason | true | custom reason | true | 2 | true | 9 | true | DataCloneError | 16 | 36 | 4 | TypeError | QuotaExceededError"
-            ),
-            "{text}"
-        );
-        // Promise continuations drain after the script; the
-        // synchronous textContent write above captured only
-        // synchronous entries, so check the console-free
-        // report instead for async completion via a second run.
-        let (doc2, report2) = run(&page(
-            r#"
-            const blob = new Blob(["hello world"], {type: "text/plain"});
-            Promise.all([blob.text(), blob.slice(6).text(),
-                         crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc"))])
-              .then(([t, s, d]) => {
-                document.getElementById("h").textContent = t + "|" + s + "|" +
-                  Array.from(new Uint8Array(d)).map(b => b.toString(16).padStart(2, "0"))
-                    .join("").slice(0, 16);
-              });
-            fetch("data:text/plain,hi", {signal: AbortSignal.abort("nope")})
-              .catch(e => console.log("rejected", e));
-            "#,
-        ));
-        assert_eq!(report2.failed, 0, "{:?}", report2.errors);
-        assert!(
-            doc2.plain_text()
-                .contains("hello world|world|ba7816bf8f01cfea"),
-            "{}",
-            doc2.plain_text()
-        );
-        assert!(
-            report2
-                .console
-                .iter()
-                .any(|line| line.contains("rejected nope")),
-            "{:?}",
-            report2.console
         for expected in [
             "shared=true",
             "cycle=true",
@@ -19535,6 +19534,9 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
     fn service_worker_client_port_and_broadcast_channel() {
         let _guard = crate::service_worker::SW_TEST_LOCK
             .lock()
