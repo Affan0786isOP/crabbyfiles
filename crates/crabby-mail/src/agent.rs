@@ -610,6 +610,113 @@ impl AgentApi {
         Ok(generated)
     }
 
+    /// Plan a vacation reply for one stored message (Leap-6).
+    /// Read-only: applies RFC 5230/3834 suppression (incoming
+    /// `Auto-Submitted`, list mail, automated/own sender,
+    /// `:days` window from the store ledger). `Err` carries
+    /// the suppression reason. Nothing is queued or sent.
+    pub fn vacation_plan(
+        &mut self,
+        message_id: &str,
+        days: Option<u32>,
+        subject: Option<&str>,
+        text: &str,
+        now: i64,
+    ) -> Result<crate::sieve::VacationReplyDraft, String> {
+        self.read_gate()?;
+        let Some(msg) = self.store.message(message_id).cloned() else {
+            return Err(format!("no message with id {message_id}"));
+        };
+        let own: Vec<&str> = self
+            .store
+            .accounts
+            .iter()
+            .map(|a| a.email.as_str())
+            .collect();
+        let last = self.store.vacation_replies.last_reply_unix(&msg.from.email);
+        match crate::sieve::plan_vacation_reply(days, subject, text, &msg, &own, last, now) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "vacation_plan",
+                    format!("vacation reply to {:?} planned (not queued)", plan.to),
+                    true,
+                    "read-only plan; nothing queued or sent",
+                );
+                Ok(plan)
+            }
+            Err(suppressed) => {
+                self.log(
+                    now,
+                    "vacation_plan",
+                    format!("vacation reply suppressed: {suppressed}"),
+                    false,
+                    "no state changed",
+                );
+                Err(suppressed.to_string())
+            }
+        }
+    }
+
+    /// Queue a vacation reply to the Outbox (Leap-6). Needs
+    /// `can_send` and always explicit confirmation, like
+    /// `queue_draft`; the reply is queued, never sent by this
+    /// facade. On success the sender is recorded in the
+    /// suppression ledger so the `:days` window holds.
+    pub fn queue_vacation_reply(
+        &mut self,
+        message_id: &str,
+        days: Option<u32>,
+        subject: Option<&str>,
+        text: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<OutboxEntry, String> {
+        if !self.permissions.can_send {
+            self.log(
+                now,
+                "queue_vacation_reply",
+                "refused: no send permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not send or queue mail".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                "queue_vacation_reply",
+                "refused: confirmation required (always for sending)".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        let plan = self.vacation_plan(message_id, days, subject, text, now)?;
+        let account_id = self
+            .store
+            .message(message_id)
+            .map(|m| m.account_id.clone())
+            .ok_or_else(|| format!("no message with id {message_id}"))?;
+        let id = format!("agent-vacation-{}", self.next_draft);
+        self.next_draft += 1;
+        let draft = crate::sieve::vacation_reply_draft(&plan, &id, &account_id, now);
+        self.store.drafts.push(draft);
+        let entry = self.queue_draft(&id, true, now)?;
+        self.store.vacation_replies.record(&plan.to, now);
+        self.log(
+            now,
+            "queue_vacation_reply",
+            format!(
+                "vacation reply to {:?} queued in Outbox (not sent); suppression ledger updated",
+                plan.to
+            ),
+            true,
+            "trash the queued Outbox message to undo",
+        );
+        Ok(entry)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -717,7 +824,7 @@ impl AgentApi {
                 "Queue a draft to the Outbox (queued, not sent by this facade)",
                 p.can_send,
                 true,
-                send_reason,
+                send_reason.clone(),
             ),
             info(
                 "list_accounts",
@@ -788,6 +895,20 @@ impl AgentApi {
                 p.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            info(
+                "vacation_plan",
+                "Plan a vacation reply for a message with RFC 5230/3834 suppression (read-only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "queue_vacation_reply",
+                "Queue a vacation reply to the Outbox and record the suppression ledger (queued, not sent)",
+                p.can_send,
+                true,
+                send_reason,
             ),
             info(
                 "send_message",
@@ -1771,5 +1892,52 @@ mod tests {
         assert!(api
             .search_messages(&"x".repeat(2000), None, false, 1)
             .is_err());
+    }
+    #[test]
+    fn leap6_vacation_agent_verbs_gate_and_queue() {
+        let mut store = MailStore::new();
+        let acc = store.add_account("Me", "me@example.com");
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let raw = "From: alice@example.com\r\nSubject: Hi\r\nMessage-ID: <a1@example.com>\r\n\r\nhello\r\n";
+        let mut msg = crate::parse_mime_message(raw).into_message(&acc, &inbox, 1_800_000_000);
+        msg.id = "m1".into();
+        store.messages.push(msg);
+        let raw2 = "From: bot@example.com\r\nSubject: Report\r\nAuto-Submitted: auto-generated\r\n\r\nx\r\n";
+        let mut msg2 = crate::parse_mime_message(raw2).into_message(&acc, &inbox, 1_800_000_000);
+        msg2.id = "m2".into();
+        store.messages.push(msg2);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_body: false,
+            can_control: true,
+            can_send: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(store, perms);
+        let now = 1_800_000_000i64;
+        // Automated mail suppressed through the facade too.
+        assert!(api.vacation_plan("m2", None, None, "Away.", now).is_err());
+        let plan = api.vacation_plan("m1", None, None, "Away.", now).unwrap();
+        assert_eq!(plan.to, "alice@example.com");
+        // Confirmation always required for queueing.
+        assert!(api
+            .queue_vacation_reply("m1", None, None, "Away.", false, now)
+            .is_err());
+        let entry = api
+            .queue_vacation_reply("m1", None, None, "Away.", true, now)
+            .unwrap();
+        assert_eq!(entry.state, crate::OutboxState::QueuedOffline);
+        // Ledger now suppresses a second reply inside :days.
+        assert!(api
+            .vacation_plan("m1", None, None, "Away.", now + 3600)
+            .is_err());
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "queue_vacation_reply" && a.allowed));
     }
 }

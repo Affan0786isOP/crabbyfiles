@@ -2205,6 +2205,8 @@ mod tests {
             subject: "Hi".into(),
             body: "Body".into(),
             in_reply_to: None,
+            references: Vec::new(),
+            extra_headers: Vec::new(),
             message_id: Some("q-1@example.com".into()),
             date_unix: NOW,
             attachments: Vec::new(),

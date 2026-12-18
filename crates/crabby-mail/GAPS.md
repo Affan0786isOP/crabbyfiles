@@ -16,15 +16,19 @@ Detail: `README.md`, `docs/CRABBY_MAIL.md`.
 
 Known gaps / not proven:
 
-- Sieve (Leap-4/5): parser/validator/evaluator,
-  rules-to-Sieve generation and ManageSieve framing are in
-  (`src/sieve.rs`, offline tests); `:regex` is implemented
-  locally since Leap-5 (`src/regex.rs`, POSIX-ERE subset,
-  bounded; no backreferences/collating symbols) and vacation
-  reply drafting/suppression is planned offline
-  (`plan_vacation_reply`), but no ManageSieve transport is
-  wired, no real-server (4190/STARTTLS) proof, and vacation
-  replies are still not sent. PGP still absent.
+- Sieve (Leap-4/5/6): parser/validator/evaluator,
+  rules-to-Sieve generation, ManageSieve framing and a
+  transport session over any stream (`ManageSieveSession`,
+  SASL PLAIN refused on plaintext, bounded replies) are in
+  (`src/sieve.rs`, offline mock tests); `:regex` is
+  implemented locally since Leap-5 (`src/regex.rs`,
+  POSIX-ERE subset, bounded; no backreferences/collating
+  symbols). Vacation replies plan with RFC 5230/3834
+  suppression (incoming `Auto-Submitted` modelled since
+  Leap-6), queue as real Outbox drafts, and record a
+  persistent per-sender ledger — but no automatic trigger
+  fires them, and there is still no real-server
+  (4190/STARTTLS socket) proof. PGP still absent.
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
   PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see

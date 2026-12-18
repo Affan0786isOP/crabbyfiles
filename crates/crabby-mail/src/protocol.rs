@@ -3459,6 +3459,11 @@ pub struct OutgoingMessage {
     pub subject: String,
     pub body: String,
     pub in_reply_to: Option<String>,
+    /// `References` chain, bare ids (Leap-6).
+    pub references: Vec<String>,
+    /// Extra headers emitted verbatim after validation
+    /// (Leap-6; reserved names refused, see `build_raw`).
+    pub extra_headers: Vec<(String, String)>,
     pub message_id: Option<String>,
     pub date_unix: i64,
     /// Attachments with their bytes; sent as multipart/mixed.
@@ -3633,6 +3638,8 @@ impl OutgoingMessage {
             subject: draft.subject.clone(),
             body: draft.body.clone(),
             in_reply_to: draft.in_reply_to.clone(),
+            references: draft.references.clone(),
+            extra_headers: draft.extra_headers.clone(),
             message_id: None,
             date_unix: now_unix,
             attachments: draft.attachments.clone(),
@@ -3722,6 +3729,55 @@ impl OutgoingMessage {
             let irt = valid_message_id(irt)
                 .ok_or_else(|| MailError::InvalidInput(format!("bad In-Reply-To {irt:?}")))?;
             out.push_str(&format!("In-Reply-To: <{irt}>\r\n"));
+        }
+        if !self.references.is_empty() {
+            if self.references.len() > 64 {
+                return invalid("too many References ids");
+            }
+            let mut refs = Vec::new();
+            for r in &self.references {
+                let id = valid_message_id(r)
+                    .ok_or_else(|| MailError::InvalidInput(format!("bad References id {r:?}")))?;
+                refs.push(format!("<{id}>"));
+            }
+            out.push_str(&fold_header(&format!("References: {}", refs.join(" "))));
+            out.push_str("\r\n");
+        }
+        // Leap-6 extra headers: token name, no controls, and
+        // never a reserved header the builder owns (a draft
+        // must not spoof From/Date/Content-* or duplicate
+        // threading headers).
+        if self.extra_headers.len() > 8 {
+            return invalid("too many extra headers");
+        }
+        const RESERVED: &[&str] = &[
+            "from",
+            "to",
+            "cc",
+            "bcc",
+            "subject",
+            "date",
+            "message-id",
+            "in-reply-to",
+            "references",
+            "mime-version",
+        ];
+        for (name, value) in &self.extra_headers {
+            let lower = name.to_ascii_lowercase();
+            if name.is_empty()
+                || name.len() > 64
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || RESERVED.contains(&lower.as_str())
+                || lower.starts_with("content-")
+            {
+                return invalid(format!("extra header name {name:?} is not allowed"));
+            }
+            check_no_injection("extra header value", value)?;
+            if value.chars().count() > 998 {
+                return invalid("extra header value too long");
+            }
+            out.push_str(&fold_header(&format!("{name}: {}", value.trim())));
+            out.push_str("\r\n");
         }
         out.push_str("MIME-Version: 1.0\r\n");
         let body = self.body.replace("\r\n", "\n").replace('\r', "\n");
@@ -7464,6 +7520,8 @@ mod tests {
             subject: "Report ready".into(),
             body: "Hi Maya,\n.hidden dot line\nDone.".into(),
             in_reply_to: Some("msg-42@example.com".into()),
+            references: Vec::new(),
+            extra_headers: Vec::new(),
             message_id: Some("out-1@crabby.local".into()),
             date_unix: 1_765_000_000,
             attachments: Vec::new(),
@@ -10302,6 +10360,8 @@ mod tests {
             subject: "Grüße".into(),
             body: "Hallo!\n".into(),
             in_reply_to: None,
+            references: Vec::new(),
+            extra_headers: Vec::new(),
             message_id: None,
             date_unix: 1_700_000_000,
             attachments: vec![],
@@ -10598,6 +10658,7 @@ mod tests {
             list_unsubscribe: None,
             list_unsubscribe_post: false,
             list_id: None,
+            auto_submitted: None,
         })
     }
 
@@ -11711,6 +11772,8 @@ mod tests {
             subject: long_subject.clone(),
             body: "hello".into(),
             in_reply_to: Some("<abc@example.com>".into()),
+            references: Vec::new(),
+            extra_headers: Vec::new(),
             message_id: Some("xyz@example.com".into()),
             date_unix: 1_700_000_000,
             attachments: vec![Attachment::with_data(
@@ -11765,5 +11828,31 @@ mod tests {
         assert_eq!(report.failed_ids, vec!["q1".to_string()]);
         assert_eq!(queue[0].state, QueueState::Failed);
         assert!(queue[0].last_error.is_some());
+    }
+    #[test]
+    fn leap6_outgoing_references_and_extra_headers() {
+        let mut msg = outgoing();
+        msg.references = vec!["a@example.com".into(), "msg-42@example.com".into()];
+        msg.extra_headers = vec![("Auto-Submitted".into(), "auto-replied".into())];
+        let raw = msg.build_raw().unwrap();
+        assert!(
+            raw.contains("References: <a@example.com> <msg-42@example.com>\r\n"),
+            "{raw}"
+        );
+        assert!(raw.contains("Auto-Submitted: auto-replied\r\n"), "{raw}");
+        // Reserved / injection extra headers refused, never emitted.
+        for bad in [
+            ("From", "evil@example.com"),
+            ("Content-Type", "text/html"),
+            ("X-Test", "ok\r\nBcc: evil@example.com"),
+            ("Bad Name", "x"),
+        ] {
+            let mut m = outgoing();
+            m.extra_headers = vec![(bad.0.into(), bad.1.into())];
+            assert!(m.build_raw().is_err(), "{bad:?} must be refused");
+        }
+        let mut m = outgoing();
+        m.references = vec!["not a valid id".into()];
+        assert!(m.build_raw().is_err());
     }
 }
