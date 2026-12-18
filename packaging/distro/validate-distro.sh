@@ -594,7 +594,7 @@ python3 "$DISTRO/check-install-plan.py" \
   "$DISTRO/fixtures/install/plan.conf" \
   "$DISTRO/fixtures/install/plan-luks.conf" >/dev/null \
   || err "install plan checker rejected good fixtures"
-for bad in device-target tiny-disk bad-layout bad-token unknown-key; do
+for bad in device-target tiny-disk bad-layout bad-token unknown-key negative-size path-name underscore-int; do
   if python3 "$DISTRO/check-install-plan.py" \
       "$DISTRO/fixtures/install/$bad.conf" >/dev/null 2>&1; then
     err "install plan checker accepted fixtures/install/$bad.conf"
