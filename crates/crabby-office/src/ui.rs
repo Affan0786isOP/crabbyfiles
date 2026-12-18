@@ -4052,8 +4052,19 @@ fn draw_sheets(
     let fn_y = ty + 16.0;
     chrome::heading(text, p, "Functions", insp.x() + 16.0, fn_y, pal);
     let fns = [
-        "SUM", "AVERAGE", "IF", "COUNTIF", "COUNTIFS", "SUMIFS", "VLOOKUP", "MEDIAN", "INDEX",
-        "ROUND", "MAX",
+        "SUM",
+        "AVERAGE",
+        "IF",
+        "COUNTIF",
+        "COUNTIFS",
+        "SUMIFS",
+        "VLOOKUP",
+        "MEDIAN",
+        "INDEX",
+        "ROUND",
+        "MAX",
+        "SUMPRODUCT",
+        "PERCENTILE.INC",
     ];
     let mut fx = insp.x() + 16.0;
     let mut fy = fn_y + 14.0;

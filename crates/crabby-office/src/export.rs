@@ -994,6 +994,13 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "DAYS"
                         | "NETWORKDAYS.INTL"
                         | "WORKDAY.INTL"
+                        | "MODE.SNGL"
+                        | "PERCENTILE.INC"
+                        | "PERCENTILE.EXC"
+                        | "QUARTILE.INC"
+                        | "QUARTILE.EXC"
+                        | "RANK.EQ"
+                        | "RANK.AVG"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -1276,6 +1283,17 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "AVG" => "AVERAGE",
                         "MAXIFS" => "COM.MICROSOFT.MAXIFS",
                         "MINIFS" => "COM.MICROSOFT.MINIFS",
+                        // 2010 statistics renames are likewise
+                        // outside OpenFormula 1.2; LibreOffice
+                        // spells them COM.MICROSOFT.* (unverified
+                        // headless for this family, see GAPS.md).
+                        "MODE.SNGL" => "COM.MICROSOFT.MODE.SNGL",
+                        "PERCENTILE.INC" => "COM.MICROSOFT.PERCENTILE.INC",
+                        "PERCENTILE.EXC" => "COM.MICROSOFT.PERCENTILE.EXC",
+                        "QUARTILE.INC" => "COM.MICROSOFT.QUARTILE.INC",
+                        "QUARTILE.EXC" => "COM.MICROSOFT.QUARTILE.EXC",
+                        "RANK.EQ" => "COM.MICROSOFT.RANK.EQ",
+                        "RANK.AVG" => "COM.MICROSOFT.RANK.AVG",
                         _ => &upper,
                     });
                     i = next;
@@ -5082,6 +5100,16 @@ mod tests {
             "COUNTIFS(A1:A3,\"x\")+SUMIFS(B1:B3,A1:A3,\"x\")"
         );
         assert_eq!(xlsx_formula_text("MYMAXIFS(A1)"), "MYMAXIFS(A1)");
+        // Leap-5 statistics renames are 2010 functions: _xlfn.
+        // in XLSX, COM.MICROSOFT. in ODS; legacy spellings bare.
+        assert_eq!(
+            xlsx_formula_text("PERCENTILE.INC(A1:A5,0.5)+RANK.EQ(A1,A1:A5)+MODE(A1:A5)"),
+            "_xlfn.PERCENTILE.INC(A1:A5,0.5)+_xlfn.RANK.EQ(A1,A1:A5)+MODE(A1:A5)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("QUARTILE.EXC(A1:A5,1)+SUMPRODUCT(A1:A5,B1:B5)"),
+            "COM.MICROSOFT.QUARTILE.EXC([.A1:.A5];1)+SUMPRODUCT([.A1:.A5];[.B1:.B5])"
+        );
 
         let mut sheet = Sheet::from_csv("t", "apple,10\npear,4\napple,6\n");
         for (addr, formula) in [

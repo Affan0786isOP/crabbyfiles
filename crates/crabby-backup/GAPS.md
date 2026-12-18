@@ -14,8 +14,11 @@ plan-first, lock-serialized; Leap-3), cross-snapshot
 timeline (file version history, deleted-file recovery
 candidates, point-in-time listing and restore-to-time
 planning, churn, unique-chunk growth and quota forecast,
-parent-chain health; library only, no GUI/agent wiring yet;
-Leap-4), scheduling due
+parent-chain health; Leap-4, wired into the agent facade in
+Leap-5 as read-only audited verbs `file_history` /
+`deleted_files` / `timeline_search` / `most_changed` /
+`storage_forecast`, bounded to 1,000 rows; GUI wiring and
+bus registration are still owed), scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
 editor, progress/cancel, en/es/fr/de chrome (185 labels),
@@ -61,8 +64,9 @@ Honest limits / not yet:
   only, not a network endpoint; job management is deny-by-
   default on the bus until a host opts in; compare returns
   counts/summary, not full path lists. Leap-2 added the
-  `health_all` facade verb (bounded lists/audit); bus wiring
-  for it is chief-batch shared work, not yet on the bus.
+  `health_all` facade verb and Leap-5 the five timeline
+  verbs (bounded lists/audit); bus wiring for them is
+  chief-batch shared work, not yet on the bus.
 - **Case collisions (Leap-2).** Paths differing only by case,
   Windows reserved device names, and trailing-dot/space
   components are refused at scan and manifest parse, so a
