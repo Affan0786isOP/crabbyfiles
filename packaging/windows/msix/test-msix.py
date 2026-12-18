@@ -66,6 +66,37 @@ check(re.fullmatch(r"[1-9]\d*\.\d+\.\d+\.0", msix_version) is not None,
       f"derived MSIX version {msix_version} satisfies Store rules")
 check("Placeholder" in script, "placeholder identity is clearly marked")
 
+# Identity values are substituted raw into manifest XML attributes,
+# so build-msix.ps1 must shape-validate them (and the version and
+# stub/binary conflict) BEFORE deleting the stage dir. No pwsh on
+# this VM: pin the script text and mirror its regexes in Python.
+for needle in (
+    "-StubBinary and -BinaryPath conflict",
+    r"'^[A-Za-z0-9][A-Za-z0-9.\-]{2,49}$'",
+    r"'^CN=[A-Za-z0-9][A-Za-z0-9 .,\-_]{0,254}$'",
+    r"""'["<>&\p{Cc}]'""",
+    "-gt 65535",
+    "OutDir '$OutDir' refused",
+):
+    check(needle in script, f"build-msix.ps1 validates {needle!r}")
+check(script.index("IdentityName '$IdentityName' invalid")
+      < script.index("Remove-Item $stage"),
+      "identity validation runs before stage deletion")
+check(script.index("MSIX version '$Version' invalid")
+      < script.index("Remove-Item $stage"),
+      "version validation runs before stage deletion")
+ident = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]{2,49}$")
+for good in ("CrabbyFiles.Placeholder", "12345Publisher.CrabbyFiles"):
+    check(ident.match(good) is not None, f"identity {good!r} accepted")
+for bad in ('x" ProcessorArchitecture="arm64', "a<b", "ab", "-lead", "has space"):
+    check(ident.match(bad) is None, f"identity {bad!r} refused")
+pub = re.compile(r"^CN=[A-Za-z0-9][A-Za-z0-9 .,\-_]{0,254}$")
+for good in ("CN=CrabbyFiles Placeholder",
+             "CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"):
+    check(pub.match(good) is not None, f"publisher {good!r} accepted")
+for bad in ('CN=x" Name="evil', "CN=a&b", "Publisher", "CN="):
+    check(pub.match(bad) is None, f"publisher {bad!r} refused")
+
 wf = (ROOT / ".github/workflows/msix.yml").read_text()
 check("windows-latest" in wf and "build-msix.ps1" in wf, "CI packs MSIX on Windows")
 
