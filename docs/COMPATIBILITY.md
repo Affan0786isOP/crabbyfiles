@@ -469,7 +469,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   agent never spawns a clipboard tool in either direction.
   Evidence is fixture intake bytes and apply-plan strings;
   no real `xclip`/`xsel`/`wl-clipboard` run has been
-  verified. What
+  verified. The seam operator is now packaged
+  (`packaging/guest-agent/`): `crabby-guest-sync.sh` pipes
+  real enumerator/clipboard-reader output into the two
+  producers and applies host-originated seam changes with
+  the matching writer (fixed argv only; the printed apply
+  plan is validated, never executed as a shell string; a
+  private last-applied copy prevents echo loops; state dir
+  0700, seams 0600, symlinked state refused), with systemd
+  user units for the agent and the sync loop
+  (`graphical-session.target`, never root). Evidence is
+  fake-tool fixture cycles in `test-packaging.py`; a live
+  guest run stays owed. What
   remains owed: a native display-protocol enumerator/clipboard
   inside the guest (replacing the seams) and live verification
   — no live guest channel has been verified; evidence is the

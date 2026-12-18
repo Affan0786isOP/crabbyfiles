@@ -1411,9 +1411,15 @@ app, the testing still owed before the app can be called done.
       malformed/duplicate/multiple-focus/fold-collision inputs
       refuse; atomic 0600 write + symlink refusals tested;
       compat 214 lib tests
+- [x] Guest seam sync loop + systemd user units
+      (`packaging/guest-agent/crabby-guest-sync.sh`,
+      2026-12-18, glint): enumerator/clipboard-reader output
+      piped into the bounded producers, host seam applied
+      with fixed writer argv, last-applied echo suppression,
+      0700/0600 state, symlinked-state refusal; fake-tool
+      fixture cycles in test-packaging.py
 - [ ] Feed producer against real `wmctrl`/`swaymsg`/`hyprctl`
-      output inside a guest (fixture text only so far);
-      service-unit loop that re-runs the producer on change
+      output inside a guest (fixture text only so far)
 - [x] Clipboard-seam bridge (`clipboard_bridge.rs` +
       `crabby-guest-agent clipboard --from/--apply
       xclip|xsel|wl`, 2026-12-18, glint): intake validation
@@ -1425,8 +1431,7 @@ app, the testing still owed before the app can be called done.
       quoting); bounded regular-only intake read
 - [ ] Clipboard bridge against real `xclip`/`xsel`/
       `wl-clipboard` inside a guest (fixture bytes only so
-      far); service-unit loop syncing both directions
-      without echo loops
+      far); sync loop above is fixture-proven only
 - [x] Drag-drop seam (`drag_drop.rs` + daemon
       `--drag-drop-dir` + `crabby-guest-agent drag-drop
       --offer/--clear/--show-inbox`, 2026-12-18, glint):
