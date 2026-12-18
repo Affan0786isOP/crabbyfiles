@@ -33,11 +33,17 @@ use std::path::{Component, Path, PathBuf};
 use crate::probe::ArchiveProbe;
 use crate::{
     ArchiveDoc, ConvertReport, CreateSpec, DropQueue, EntryPreview, EntryView, ExtractReport,
-    IntegrityReport, Overwrite, SortKey,
+    IntegrityReport, Overwrite,
 };
 
 /// Cap for `read_entry` through the agent facade.
 pub const MAX_AGENT_ENTRY_BYTES: u64 = 1024 * 1024;
+/// Cap for one `list`/`list_page` result. Truncation is reported
+/// by `list_page` (`total_matched`/`truncated`), never silent.
+pub const MAX_AGENT_LIST_ENTRIES: usize = 1000;
+/// Audit ring bound: oldest entries drop past this, counted by
+/// `audit_dropped`, so a long-lived facade cannot grow unbounded.
+pub const MAX_AUDIT_ENTRIES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -81,6 +87,15 @@ pub struct ActionInfo {
     pub reason: String,
 }
 
+/// One page of `list_page`: the capped entries plus honest
+/// truncation accounting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListPage {
+    pub entries: Vec<EntryView>,
+    pub total_matched: usize,
+    pub truncated: bool,
+}
+
 pub struct AgentApi {
     pub doc: ArchiveDoc,
     pub queue: DropQueue,
@@ -88,6 +103,7 @@ pub struct AgentApi {
     allowed_root: Option<PathBuf>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 /// Lexically absolutize (fold `.`/`..` without touching the
@@ -166,26 +182,72 @@ impl AgentApi {
             allowed_root,
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        // Audit detail carries archive-controlled entry names:
+        // strip control characters (log-line injection) and cap
+        // length, marking truncation instead of hiding it.
+        let mut clean: String = detail
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .take(512)
+            .collect();
+        if detail.chars().count() > 512 {
+            clean.push_str("...[truncated]");
+        }
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped += 1;
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
-            detail,
+            detail: clean,
             ok,
             undo_note: undo.to_string(),
         });
     }
 
+    /// Audit entries dropped by the ring bound (0 normally).
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
+    }
+
+    /// Capped listing. Compatibility wrapper: truncation at
+    /// [`MAX_AGENT_LIST_ENTRIES`] is silent here, so new callers
+    /// should use [`AgentApi::list_page`], which reports it.
     pub fn list(&self, query: &str) -> Result<Vec<EntryView>, String> {
+        Ok(self.list_page(query)?.entries)
+    }
+
+    /// Listing with truncation reporting. Filters without
+    /// cloning the whole matched set: only the returned page is
+    /// cloned, however many entries match.
+    pub fn list_page(&self, query: &str) -> Result<ListPage, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the archive".into());
         }
-        let mut entries = self.doc.visible_entries(query, SortKey::ArchiveOrder);
-        entries.truncate(1000);
-        Ok(entries)
+        if query.len() > 4096 {
+            return Err("query too long (4096 byte cap)".into());
+        }
+        let mut entries = Vec::new();
+        let mut total_matched = 0usize;
+        for entry in &self.doc.entries {
+            if crate::entry_matches_query(entry, query) {
+                total_matched += 1;
+                if entries.len() < MAX_AGENT_LIST_ENTRIES {
+                    entries.push(entry.clone());
+                }
+            }
+        }
+        Ok(ListPage {
+            truncated: total_matched > entries.len(),
+            entries,
+            total_matched,
+        })
     }
 
     /// Structural probe of the opened archive (ZIP64, split
@@ -295,6 +357,24 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: entry contents need can_read_content".into());
+        }
+        // Preview decodes the whole entry in the model, so the
+        // agent cap bounds the declared size too, not just the
+        // returned head: a 50 MiB entry must not be inflated into
+        // RAM to show a 1 KiB head through this facade.
+        if let Some(size) = self.doc.entries.get(index).map(|e| e.size) {
+            if size > MAX_AGENT_ENTRY_BYTES {
+                self.log(
+                    now,
+                    "preview",
+                    format!("entry {index} is {size} bytes, over agent cap"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "entry is {size} bytes; agent preview cap is {MAX_AGENT_ENTRY_BYTES}"
+                ));
+            }
         }
         let capped = max_bytes.min(MAX_AGENT_ENTRY_BYTES as usize);
         match self.doc.preview_entry(index, capped) {
@@ -636,6 +716,16 @@ impl AgentApi {
             );
             return Err("permission denied: replacing files needs can_overwrite".into());
         }
+        if indices.is_some_and(|idxs| idxs.len() > crate::MAX_LISTED_ENTRIES) {
+            self.log(
+                now,
+                action,
+                "refused: too many indices".into(),
+                false,
+                "no state changed",
+            );
+            return Err("too many entry indices".into());
+        }
         // Entry names are agent/archive-controlled: extracting
         // `.ssh/authorized_keys` or `.env` under a benign dest
         // plants a credential the dest check cannot see.
@@ -777,6 +867,16 @@ impl AgentApi {
         now: i64,
     ) -> Result<ConvertReport, String> {
         let out = self.gate_dest("convert", out, confirmed, now)?;
+        if indices.is_some_and(|idxs| idxs.len() > crate::MAX_LISTED_ENTRIES) {
+            self.log(
+                now,
+                "convert",
+                "refused: too many indices".into(),
+                false,
+                "no state changed",
+            );
+            return Err("too many entry indices".into());
+        }
         let selected: Vec<usize> = match indices {
             Some(idxs) => idxs.to_vec(),
             None => (0..self.doc.entries.len()).collect(),
@@ -1134,5 +1234,36 @@ mod tests {
         assert!(err.contains("never strips encryption"), "{err}");
         assert!(!enc_out.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_page_reports_truncation_and_audit_is_bounded() {
+        // 1005 tiny entries: list_page must say it truncated.
+        let items: Vec<crate::CreateItem> = (0..1005)
+            .map(|i| crate::CreateItem {
+                archive_name: format!("f{i:04}.txt"),
+                data: b"x".to_vec(),
+                is_dir: false,
+                modified_unix: None,
+            })
+            .collect();
+        let bytes = crate::create_archive(CreateSpec::default(), &items).unwrap();
+        let doc = ArchiveDoc::open_bytes("many.zip".into(), bytes).unwrap();
+        let mut api = AgentApi::new(doc, None, AgentPermissions::default());
+        let page = api.list_page("").unwrap();
+        assert_eq!(page.entries.len(), MAX_AGENT_LIST_ENTRIES);
+        assert_eq!(page.total_matched, 1005);
+        assert!(page.truncated);
+        let page = api.list_page("f0001").unwrap();
+        assert_eq!((page.total_matched, page.truncated), (1, false));
+        assert!(api.list_page(&"x".repeat(5000)).is_err());
+        // Audit ring: bounded, drops counted, control chars in
+        // archive-controlled names cannot inject log lines.
+        for i in 0..(MAX_AUDIT_ENTRIES + 5) {
+            api.log(i as i64, "test", format!("line\nbreak {i}"), true, "none");
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), 5);
+        assert!(api.audit().iter().all(|e| !e.detail.contains('\n')));
     }
 }
