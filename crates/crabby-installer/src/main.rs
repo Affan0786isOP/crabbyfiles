@@ -2509,6 +2509,64 @@ fn run_app_install_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Refuse a render destination that would be written through a symlink:
+/// the destination file itself and every existing parent component must
+/// be plain (macOS canonical /tmp, /var, /etc links exempt).
+fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if matches!(
@@ -2788,12 +2846,10 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Some(parent) = PathBuf::from(&path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        if let Err(e) = write_render_png(&path, &png) {
+            eprintln!("crabby-installer: {e}");
+            std::process::exit(2);
         }
-        std::fs::write(&path, png).expect("write screenshot png");
         println!("rendered {path} ({w}x{h})");
         return;
     }
@@ -2878,5 +2934,32 @@ fn main() {
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod render_dest_tests {
+    use super::check_render_destination;
+    #[test]
+    fn symlinked_destination_and_parent_refused() {
+        let base = std::env::temp_dir().join(format!("crabby-render-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(check_render_destination(&base.join("link.png")).is_err());
+            assert!(check_render_destination(&base.join("linkdir/new.png")).is_err());
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+        }
+        assert!(check_render_destination(&base.join("real/new.png")).is_ok());
+        assert!(check_render_destination(&base.join("real/victim.png")).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
