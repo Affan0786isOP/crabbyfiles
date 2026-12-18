@@ -291,6 +291,63 @@ impl InstallJournal {
         })
     }
 
+    /// Start a `Planned` journal from the helper's parsed
+    /// form of a sealed manifest (the executor's view).
+    /// Same validation as [`InstallJournal::new`]: a journal
+    /// that exists always renders to text
+    /// [`InstallJournal::parse`] accepts.
+    pub fn from_parsed(manifest: &crate::helper::ParsedManifest) -> Result<Self, String> {
+        if !valid_digest(&manifest.digest_hex) {
+            return Err("journal-new: manifest digest is not 64 lowercase hex characters".into());
+        }
+        if !valid_disk_device(&manifest.disk_device) {
+            return Err(format!(
+                "journal-new: manifest disk device {:?} is not a plain /dev node",
+                manifest.disk_device
+            ));
+        }
+        if !manifest.disk_serial.is_empty() && !valid_disk_serial(&manifest.disk_serial) {
+            return Err(
+                "journal-new: manifest disk serial is not the probe-normalised form".into(),
+            );
+        }
+        if !MODES.contains(&manifest.mode.as_str()) {
+            return Err(format!(
+                "journal-new: unknown partition mode {:?}",
+                manifest.mode
+            ));
+        }
+        if manifest.jobs.is_empty() || manifest.jobs.len() > MAX_JOBS {
+            return Err(format!(
+                "journal-new: manifest has {} jobs; a journal records 1..={MAX_JOBS}",
+                manifest.jobs.len()
+            ));
+        }
+        let mut jobs = Vec::with_capacity(manifest.jobs.len());
+        for job in &manifest.jobs {
+            if !valid_module(&job.module) {
+                return Err(format!(
+                    "journal-new: job module {:?} is not [a-z]+ (max 32)",
+                    job.module
+                ));
+            }
+            jobs.push(JournalJob {
+                module: job.module.clone(),
+                destructive: job.destructive,
+                phase: JobPhase::Pending,
+            });
+        }
+        Ok(InstallJournal {
+            manifest_digest: manifest.digest_hex.clone(),
+            disk_device: manifest.disk_device.clone(),
+            disk_serial: manifest.disk_serial.clone(),
+            mode: manifest.mode.clone(),
+            phase: JournalPhase::Planned,
+            jobs,
+            failure_code: None,
+        })
+    }
+
     /// Canonical text form: header, identity fields in fixed
     /// order, one `job=` line per job, exactly one trailing
     /// newline. `failure_code=` is empty when `None`, as is
