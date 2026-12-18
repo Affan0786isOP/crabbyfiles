@@ -18,13 +18,29 @@
 //! no DOM, and the engine fetch choke point offers controlled
 //! navigations/subresources/`fetch()` to the worker first.
 //!
-//! Honest limits: dispatch is synchronous on the navigation
-//! thread (the engine fetch is synchronous), a worker realm is
-//! re-created per event so top-level state does not survive
-//! (the spec's killable-worker contract), `clients` is a
-//! minimal matchAll/claim surface, and there is no push,
-//! background sync, navigation preload, or
-//! `postMessage` channel yet -- those APIs are absent, so
+//! Leap-18 adds the clients/messaging surface: a live client
+//! registry (open/navigate/close/focus, in-memory only --
+//! clients do not survive a restart, per spec),
+//! `clients.matchAll/get/claim`, `postMessage` both ways over
+//! a bounded per-client mailbox (structured-clone subset:
+//! JSON-shaped data), `controllerchange`/`updatefound`
+//! queueing, background-sync tags (persisted, dispatched on
+//! the next online opportunity in this synchronous subset),
+//! and navigation preload (persisted per registration; the
+//! preload fetch runs before dispatch and its response is
+//! used when the worker does not `respondWith`).
+//!
+//! Honest limits: dispatch is synchronous on the calling
+//! (navigation) thread -- the engine fetch is synchronous and
+//! the JS interpreter's values are `Rc`-based, so a worker
+//! thread needs a `Send` value model first; that is labeled,
+//! not faked. A worker realm is retained per scope on the
+//! dispatching thread (top-level state survives between
+//! events) but is killable: script updates, unregister,
+//! clear-data and a bounded retained-realm cache evict it,
+//! matching the spec's killable-worker contract. There is no
+//! push service, periodic sync, or notification surface --
+//! `PushManager`/`registration.pushManager` are absent, so
 //! pages feature-detect and degrade honestly.
 
 use std::collections::BTreeMap;
@@ -189,6 +205,13 @@ pub struct Registration {
     pub installing: Option<Worker>,
     pub waiting: Option<Worker>,
     pub active: Option<Worker>,
+    /// Navigation preload (Leap-18): persisted per
+    /// registration, default disabled with header `true`.
+    pub navigation_preload_enabled: bool,
+    pub navigation_preload_header: String,
+    /// Background-sync tags awaiting dispatch (Leap-18),
+    /// persisted, de-duplicated, registration order.
+    pub sync_tags: Vec<String>,
 }
 
 impl Registration {
@@ -264,6 +287,9 @@ impl Registry {
                     installing: Some(worker),
                     waiting: None,
                     active: None,
+                    navigation_preload_enabled: false,
+                    navigation_preload_header: "true".into(),
+                    sync_tags: Vec::new(),
                 });
                 RegisterOutcome::New
             }
@@ -656,6 +682,16 @@ pub const MAX_CACHES_PER_ORIGIN: usize = 64;
 pub const MAX_CACHE_ENTRIES_PER_ORIGIN: usize = 4096;
 pub const MAX_CACHE_BYTES_PER_ORIGIN: usize = 64 * 1024 * 1024;
 pub const MAX_WORKER_SCRIPT_BYTES: usize = 512 * 1024;
+/// Live-client registry bound (hostile-page / leak bound).
+pub const MAX_CLIENTS: usize = 512;
+/// Per-client queued worker->page messages bound; oldest
+/// drops first (a page that never drains cannot grow memory).
+pub const MAX_QUEUED_MESSAGES_PER_CLIENT: usize = 256;
+/// One postMessage payload bound (JSON-shaped clone subset).
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+/// Background-sync tags per registration bound.
+pub const MAX_SYNC_TAGS: usize = 64;
+pub const MAX_SYNC_TAG_CHARS: usize = 256;
 pub const SERVICE_WORKERS_FILE: &str = "service-workers.txt";
 const MAX_SW_FILE_BYTES: u64 = 96 * 1024 * 1024;
 
@@ -665,6 +701,30 @@ const MAX_SW_FILE_BYTES: u64 = 96 * 1024 * 1024;
 // dir only after `open_service_workers` (the cookie/cache/
 // web-storage rule: demo/render runs never touch disk).
 
+/// One live window client (Leap-18): a document the shell or
+/// the JS layer reported open. In-memory only; ids are opaque
+/// to pages and never persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientRecord {
+    pub id: String,
+    pub url: String,
+    /// Most recently opened/navigated/focused client is the
+    /// focused one (single-window shell model, labeled).
+    pub focused: bool,
+}
+
+/// One queued worker->page delivery (Leap-18 mailbox).
+/// `kind` is `message`, `controllerchange` or `updatefound`;
+/// `data_json` is the structured-clone-subset payload for
+/// `message`, empty otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedMessage {
+    pub client_id: String,
+    pub scope: String,
+    pub kind: String,
+    pub data_json: String,
+}
+
 #[derive(Default)]
 struct SwStore {
     registry: Registry,
@@ -672,6 +732,9 @@ struct SwStore {
     /// Scopes whose active worker called `clients.claim()`:
     /// already-open pages under them count as controlled.
     claimed: Vec<String>,
+    clients: Vec<ClientRecord>,
+    next_client_id: u64,
+    messages: Vec<QueuedMessage>,
     dir: Option<std::path::PathBuf>,
 }
 
@@ -770,6 +833,23 @@ impl SwStore {
         }
         for scope in &self.claimed {
             text.push_str(&format!("CLAIM\t{}\n", escape_field(scope)));
+        }
+        for reg in self.registry.registrations() {
+            if reg.navigation_preload_enabled || reg.navigation_preload_header != "true" {
+                text.push_str(&format!(
+                    "PRELOAD\t{}\t{}\t{}\n",
+                    escape_field(&reg.scope),
+                    u8::from(reg.navigation_preload_enabled),
+                    escape_field(&reg.navigation_preload_header),
+                ));
+            }
+            for tag in &reg.sync_tags {
+                text.push_str(&format!(
+                    "SYNC\t{}\t{}\n",
+                    escape_field(&reg.scope),
+                    escape_field(tag),
+                ));
+            }
         }
         for (origin, storage) in &self.caches {
             for cache in storage.caches_snapshot() {
@@ -894,6 +974,9 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
                                     installing: None,
                                     waiting: None,
                                     active: None,
+                                    navigation_preload_enabled: false,
+                                    navigation_preload_header: "true".into(),
+                                    sync_tags: Vec::new(),
                                 });
                                 loaded.registry.registrations.last_mut().expect("pushed")
                             }
@@ -910,6 +993,38 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
                         let scope = unescape_field(fields[1]);
                         if !loaded.claimed.contains(&scope) {
                             loaded.claimed.push(scope);
+                        }
+                    }
+                    Some("PRELOAD") if fields.len() == 4 => {
+                        let scope = unescape_field(fields[1]);
+                        if let Some(reg) = loaded
+                            .registry
+                            .registrations
+                            .iter_mut()
+                            .find(|r| r.scope == scope)
+                        {
+                            reg.navigation_preload_enabled = fields[2] == "1";
+                            let header = unescape_field(fields[3]);
+                            if !header.is_empty() && header.len() <= 256 {
+                                reg.navigation_preload_header = header;
+                            }
+                        }
+                    }
+                    Some("SYNC") if fields.len() == 3 => {
+                        let scope = unescape_field(fields[1]);
+                        let tag = unescape_field(fields[2]);
+                        if let Some(reg) = loaded
+                            .registry
+                            .registrations
+                            .iter_mut()
+                            .find(|r| r.scope == scope)
+                        {
+                            if tag.chars().count() <= MAX_SYNC_TAG_CHARS
+                                && reg.sync_tags.len() < MAX_SYNC_TAGS
+                                && !reg.sync_tags.contains(&tag)
+                            {
+                                reg.sync_tags.push(tag);
+                            }
                         }
                     }
                     Some("CACHE") if fields.len() == 3 => {
@@ -1033,6 +1148,7 @@ pub fn sw_unregister(scope: &str) -> bool {
     let removed = store.registry.unregister(scope);
     if removed {
         store.claimed.retain(|s| s != scope);
+        store.messages.retain(|m| m.scope != scope);
         store.save();
     }
     removed
@@ -1074,6 +1190,18 @@ pub fn sw_claim(scope: &str) {
         store.claimed.push(scope.to_string());
         store.save();
     }
+    // Already-open clients under the scope gain a controller:
+    // queue `controllerchange` for each (drained by the page
+    // realm at its next synchronous checkpoint, labeled).
+    let client_ids: Vec<String> = store
+        .clients
+        .iter()
+        .filter(|c| url_under_scope(&c.url, scope))
+        .map(|c| c.id.clone())
+        .collect();
+    for client_id in client_ids {
+        queue_message_locked(&mut store, &client_id, scope, "controllerchange", "");
+    }
 }
 
 pub fn sw_is_claimed(scope: &str) -> bool {
@@ -1101,6 +1229,7 @@ pub fn clear_service_workers() -> (usize, usize) {
     store.registry = Registry::new();
     store.caches.clear();
     store.claimed.clear();
+    store.messages.clear();
     store.save();
     (registrations, entries)
 }
@@ -1123,6 +1252,12 @@ pub fn clear_service_workers_for_origin(origin: &str) -> (usize, usize) {
     store
         .claimed
         .retain(|scope| parse_absolute(scope).is_none_or(|s| s.origin() != origin));
+    store
+        .clients
+        .retain(|c| parse_absolute(&c.url).is_none_or(|u| u.origin() != origin));
+    store
+        .messages
+        .retain(|m| parse_absolute(&m.scope).is_none_or(|s| s.origin() != origin));
     store.save();
     (registrations, entries)
 }
@@ -1257,6 +1392,348 @@ pub fn cache_keys(origin: &str, name: &str) -> Vec<String> {
         .and_then(|s| s.get(name))
         .map(|c| c.keys())
         .unwrap_or_default()
+}
+
+// ---- Live clients + mailbox + sync/preload (Leap-18) ----
+
+fn url_under_scope(url: &str, scope: &str) -> bool {
+    match (parse_absolute(url), parse_absolute(scope)) {
+        (Some(url), Some(scope)) => {
+            url.origin() == scope.origin() && url.path.starts_with(&scope.path)
+        }
+        _ => false,
+    }
+}
+
+fn queue_message_locked(
+    store: &mut SwStore,
+    client_id: &str,
+    scope: &str,
+    kind: &str,
+    data_json: &str,
+) {
+    // Bound per client: oldest drops first.
+    while store
+        .messages
+        .iter()
+        .filter(|m| m.client_id == client_id)
+        .count()
+        >= MAX_QUEUED_MESSAGES_PER_CLIENT
+    {
+        if let Some(index) = store.messages.iter().position(|m| m.client_id == client_id) {
+            store.messages.remove(index);
+        } else {
+            break;
+        }
+    }
+    store.messages.push(QueuedMessage {
+        client_id: client_id.to_string(),
+        scope: scope.to_string(),
+        kind: kind.to_string(),
+        data_json: data_json.to_string(),
+    });
+}
+
+/// Report a document open; returns its opaque client id.
+/// The newest client is focused (single-window model). At
+/// the cap the oldest client is evicted (its mailbox drops).
+pub fn sw_client_open(url: &str) -> String {
+    let mut store = lock_sw();
+    store.next_client_id += 1;
+    let id = format!("crabby-client-{}", store.next_client_id);
+    for client in &mut store.clients {
+        client.focused = false;
+    }
+    store.clients.push(ClientRecord {
+        id: id.clone(),
+        url: url.to_string(),
+        focused: true,
+    });
+    while store.clients.len() > MAX_CLIENTS {
+        let evicted = store.clients.remove(0);
+        store.messages.retain(|m| m.client_id != evicted.id);
+    }
+    id
+}
+
+/// Navigate an existing client (same document slot, new URL).
+/// Returns false when the id is unknown (already closed).
+pub fn sw_client_navigate(id: &str, url: &str) -> bool {
+    let mut store = lock_sw();
+    for client in &mut store.clients {
+        client.focused = client.id == id;
+    }
+    match store.clients.iter_mut().find(|c| c.id == id) {
+        Some(client) => {
+            client.url = url.to_string();
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn sw_client_close(id: &str) -> bool {
+    let mut store = lock_sw();
+    let before = store.clients.len();
+    store.clients.retain(|c| c.id != id);
+    store.messages.retain(|m| m.client_id != id);
+    if !store.clients.iter().any(|c| c.focused) {
+        if let Some(last) = store.clients.last_mut() {
+            last.focused = true;
+        }
+    }
+    store.clients.len() != before
+}
+
+pub fn sw_client_focus(id: &str) -> bool {
+    let mut store = lock_sw();
+    if !store.clients.iter().any(|c| c.id == id) {
+        return false;
+    }
+    for client in &mut store.clients {
+        client.focused = client.id == id;
+    }
+    true
+}
+
+pub fn sw_client_get(id: &str) -> Option<ClientRecord> {
+    lock_sw().clients.iter().find(|c| c.id == id).cloned()
+}
+
+pub fn sw_clients() -> Vec<ClientRecord> {
+    lock_sw().clients.clone()
+}
+
+/// Clients a worker for `scope` may see: documents under the
+/// scope; controlled-only unless `include_uncontrolled` (a
+/// client is controlled when this registration is its longest
+/// scope match or the scope was claimed).
+pub fn sw_clients_for_scope(scope: &str, include_uncontrolled: bool) -> Vec<ClientRecord> {
+    let store = lock_sw();
+    store
+        .clients
+        .iter()
+        .filter(|client| url_under_scope(&client.url, scope))
+        .filter(|client| {
+            include_uncontrolled
+                || store.claimed.iter().any(|s| s == scope)
+                || store
+                    .registry
+                    .registration_for_url(&client.url)
+                    .is_some_and(|reg| reg.scope == scope)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether any live client sits under `scope` (waiting-worker
+/// promotion input; replaces the had-active proxy).
+pub fn sw_has_clients(scope: &str) -> bool {
+    lock_sw()
+        .clients
+        .iter()
+        .any(|client| url_under_scope(&client.url, scope))
+}
+
+/// Scopes with a waiting worker and no live clients left:
+/// ready to promote (the JS layer dispatches `activate`).
+pub fn sw_scopes_ready_to_promote() -> Vec<String> {
+    let store = lock_sw();
+    store
+        .registry
+        .registrations()
+        .iter()
+        .filter(|reg| reg.waiting.is_some())
+        .filter(|reg| {
+            !store
+                .clients
+                .iter()
+                .any(|client| url_under_scope(&client.url, &reg.scope))
+        })
+        .map(|reg| reg.scope.clone())
+        .collect()
+}
+
+/// Queue one worker->page delivery. Err when the client is
+/// gone or the payload exceeds the bound.
+pub fn sw_queue_message(
+    client_id: &str,
+    scope: &str,
+    kind: &str,
+    data_json: &str,
+) -> Result<(), String> {
+    if data_json.len() > MAX_MESSAGE_BYTES {
+        return Err(format!(
+            "postMessage payload exceeds the {MAX_MESSAGE_BYTES}-byte bound"
+        ));
+    }
+    let mut store = lock_sw();
+    if !store.clients.iter().any(|c| c.id == client_id) {
+        return Err("postMessage target client is closed".into());
+    }
+    queue_message_locked(&mut store, client_id, scope, kind, data_json);
+    Ok(())
+}
+
+/// Drain every queued delivery for one client (page realm
+/// checkpoint: register/postMessage/startMessages return).
+pub fn sw_take_messages(client_id: &str) -> Vec<QueuedMessage> {
+    let mut store = lock_sw();
+    let (taken, kept): (Vec<_>, Vec<_>) = store
+        .messages
+        .drain(..)
+        .partition(|m| m.client_id == client_id);
+    store.messages = kept;
+    taken
+}
+
+/// Queue `updatefound` for clients under a scope (a new
+/// worker started installing over an active one).
+pub fn sw_queue_updatefound(scope: &str) {
+    let mut store = lock_sw();
+    let client_ids: Vec<String> = store
+        .clients
+        .iter()
+        .filter(|c| url_under_scope(&c.url, scope))
+        .map(|c| c.id.clone())
+        .collect();
+    for client_id in client_ids {
+        queue_message_locked(&mut store, &client_id, scope, "updatefound", "");
+    }
+}
+
+pub fn sw_registration_by_scope(scope: &str) -> Option<Registration> {
+    lock_sw()
+        .registry
+        .registrations()
+        .iter()
+        .find(|r| r.scope == scope)
+        .cloned()
+}
+
+/// Background sync: register a tag (de-duplicated). Err on an
+/// unknown scope, an over-long tag, or the tag cap.
+pub fn sw_sync_register(scope: &str, tag: &str) -> Result<(), String> {
+    if tag.chars().count() > MAX_SYNC_TAG_CHARS {
+        return Err("background sync tag is too long".into());
+    }
+    let mut store = lock_sw();
+    let Some(reg) = store
+        .registry
+        .registrations
+        .iter_mut()
+        .find(|r| r.scope == scope)
+    else {
+        return Err("background sync: no such registration".into());
+    };
+    if !reg.sync_tags.iter().any(|t| t == tag) {
+        if reg.sync_tags.len() >= MAX_SYNC_TAGS {
+            return Err(format!(
+                "background sync tag limit reached ({MAX_SYNC_TAGS})"
+            ));
+        }
+        reg.sync_tags.push(tag.to_string());
+    }
+    store.save();
+    Ok(())
+}
+
+pub fn sw_sync_tags(scope: &str) -> Vec<String> {
+    lock_sw()
+        .registry
+        .registrations()
+        .iter()
+        .find(|r| r.scope == scope)
+        .map(|r| r.sync_tags.clone())
+        .unwrap_or_default()
+}
+
+pub fn sw_sync_remove(scope: &str, tag: &str) -> bool {
+    let mut store = lock_sw();
+    let removed = store
+        .registry
+        .registrations
+        .iter_mut()
+        .find(|r| r.scope == scope)
+        .is_some_and(|reg| {
+            let before = reg.sync_tags.len();
+            reg.sync_tags.retain(|t| t != tag);
+            reg.sync_tags.len() != before
+        });
+    if removed {
+        store.save();
+    }
+    removed
+}
+
+/// Navigation preload state for one scope: (enabled, header).
+pub fn sw_preload_state(scope: &str) -> Option<(bool, String)> {
+    lock_sw()
+        .registry
+        .registrations()
+        .iter()
+        .find(|r| r.scope == scope)
+        .map(|r| {
+            (
+                r.navigation_preload_enabled,
+                r.navigation_preload_header.clone(),
+            )
+        })
+}
+
+pub fn sw_preload_set(
+    scope: &str,
+    enabled: Option<bool>,
+    header: Option<&str>,
+) -> Result<(), String> {
+    if let Some(header) = header {
+        if header.is_empty() || header.len() > 256 || header.chars().any(|c| c.is_control()) {
+            return Err("navigation preload header value is invalid".into());
+        }
+    }
+    let mut store = lock_sw();
+    let Some(reg) = store
+        .registry
+        .registrations
+        .iter_mut()
+        .find(|r| r.scope == scope)
+    else {
+        return Err("navigation preload: no such registration".into());
+    };
+    if let Some(enabled) = enabled {
+        reg.navigation_preload_enabled = enabled;
+    }
+    if let Some(header) = header {
+        reg.navigation_preload_header = header.to_string();
+    }
+    store.save();
+    Ok(())
+}
+
+/// (live clients, queued messages, pending sync tags) for
+/// settings/agent counts.
+pub fn sw_live_counts() -> (usize, usize, usize) {
+    let store = lock_sw();
+    (
+        store.clients.len(),
+        store.messages.len(),
+        store
+            .registry
+            .registrations()
+            .iter()
+            .map(|r| r.sync_tags.len())
+            .sum(),
+    )
+}
+
+/// Cache names/entries/bytes for one origin (agent listing;
+/// contents are never exposed).
+pub fn sw_cache_summary(origin: &str) -> (Vec<String>, usize, usize) {
+    let store = lock_sw();
+    match store.caches.get(origin) {
+        Some(storage) => (storage.names(), storage.entry_count(), storage.bytes()),
+        None => (Vec::new(), 0, 0),
+    }
 }
 
 /// Serializes tests that touch the process-wide store
@@ -1601,6 +2078,87 @@ mod tests {
         let (regs, entries) = clear_service_workers_for_origin("https://sw-store.example");
         assert_eq!((regs, entries), (1, 1));
         assert!(sw_registration_for_url("https://sw-store.example/app/x").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn clients_mailbox_sync_and_preload_roundtrip() {
+        let _guard = SW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-sw-leap18-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        open_service_workers(&dir).unwrap();
+        let request = RegistrationRequest {
+            scope: "https://clients.example/app/".into(),
+            script_url: "https://clients.example/app/sw.js".into(),
+        };
+        sw_register(&request, "self.addEventListener('fetch',e=>{});".into()).unwrap();
+        sw_install_succeeded(&request.scope, false, false);
+        sw_activate_succeeded(&request.scope);
+
+        // Live clients: controlled under scope, uncontrolled
+        // sibling scope client only with includeUncontrolled.
+        let a = sw_client_open("https://clients.example/app/page.html");
+        let b = sw_client_open("https://clients.example/other/page.html");
+        assert!(sw_has_clients(&request.scope));
+        let controlled = sw_clients_for_scope(&request.scope, false);
+        assert_eq!(controlled.len(), 1);
+        assert_eq!(controlled[0].id, a);
+        assert_eq!(sw_clients_for_scope(&request.scope, true).len(), 1);
+        assert!(sw_client_get(&b).unwrap().focused);
+        assert!(sw_client_focus(&a));
+        assert!(sw_client_get(&a).unwrap().focused);
+        // Claim queues controllerchange for the in-scope client.
+        sw_claim(&request.scope);
+        let drained = sw_take_messages(&a);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].kind, "controllerchange");
+        assert!(sw_take_messages(&b).is_empty());
+        // Mailbox bound + closed-client refusal.
+        sw_queue_message(&a, &request.scope, "message", "{\"n\":1}").unwrap();
+        assert_eq!(sw_take_messages(&a)[0].data_json, "{\"n\":1}");
+        assert!(sw_queue_message("nope", &request.scope, "message", "1").is_err());
+        assert!(sw_queue_message(
+            &a,
+            &request.scope,
+            "message",
+            &"x".repeat(MAX_MESSAGE_BYTES + 1)
+        )
+        .is_err());
+        // Navigate away: no longer under scope.
+        assert!(sw_client_navigate(&a, "https://clients.example/away.html"));
+        assert!(!sw_has_clients(&request.scope));
+        assert!(sw_client_close(&a));
+        assert!(sw_client_get(&b).unwrap().focused);
+
+        // Sync tags dedupe + preload state persist across reopen;
+        // clients/messages do not (in-memory by spec).
+        sw_sync_register(&request.scope, "outbox").unwrap();
+        sw_sync_register(&request.scope, "outbox").unwrap();
+        sw_sync_register(&request.scope, "inbox").unwrap();
+        assert_eq!(sw_sync_tags(&request.scope), vec!["outbox", "inbox"]);
+        sw_preload_set(&request.scope, Some(true), Some("crabby-preload")).unwrap();
+        assert_eq!(
+            sw_preload_state(&request.scope),
+            Some((true, "crabby-preload".to_string()))
+        );
+        assert!(sw_preload_set(&request.scope, None, Some("bad\nheader")).is_err());
+        open_service_workers(&dir).unwrap();
+        assert_eq!(sw_sync_tags(&request.scope), vec!["outbox", "inbox"]);
+        assert_eq!(
+            sw_preload_state(&request.scope),
+            Some((true, "crabby-preload".to_string()))
+        );
+        assert!(sw_clients().is_empty());
+        assert!(sw_sync_remove(&request.scope, "outbox"));
+        assert_eq!(sw_sync_tags(&request.scope), vec!["inbox"]);
+        let (clients, queued, tags) = sw_live_counts();
+        assert_eq!((clients, queued, tags), (0, 0, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

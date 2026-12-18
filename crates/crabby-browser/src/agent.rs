@@ -61,6 +61,13 @@
 //! confirmation. Agent restore merges tabs into the live
 //! session, dedupes against already-open tabs, and never
 //! restores private, `file:`/`data:`/script, or form state.
+//! Service workers (Leap-18): registration listing is behind
+//! the history grant (scopes/script URLs are browsing-history
+//! adjacent) and audited; script source and cache contents
+//! are never exposed, only state/counts. Unregistering one
+//! registration is a confirmed destructive control action,
+//! audited like `clear_data`; page script can never act with
+//! agent permissions through a worker.
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
 
@@ -149,6 +156,13 @@ pub struct BrowserHealth {
     pub downloads_active: usize,
     pub downloads_complete: usize,
     pub downloads_failed: usize,
+    /// Service workers (Leap-18), counts only.
+    pub service_worker_registrations: usize,
+    pub cache_storage_entries: usize,
+    pub service_worker_clients: usize,
+    pub service_worker_sync_tags: usize,
+    /// Retained worker realms on the calling thread (killable).
+    pub service_worker_retained_realms: usize,
     pub history_entries: Option<usize>,
     pub audit_entries: usize,
     pub audit_dropped: usize,
@@ -428,6 +442,26 @@ pub struct SiteDataWriteView {
     pub bytes_to_evict: u64,
 }
 
+/// One service-worker registration as an agent sees it
+/// (Leap-18): scope/script URL (query stripped), worker
+/// states, and counts. Script source and cache contents are
+/// never exposed. Listing needs the history grant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServiceWorkerView {
+    pub scope: String,
+    pub script_url: String,
+    pub installing_state: Option<&'static str>,
+    pub waiting_state: Option<&'static str>,
+    pub active_state: Option<&'static str>,
+    pub claimed: bool,
+    pub live_clients: usize,
+    pub cache_names: Vec<String>,
+    pub cache_entries: usize,
+    pub cache_bytes: usize,
+    pub sync_tags: Vec<String>,
+    pub navigation_preload_enabled: bool,
+}
+
 pub struct AgentApi {
     pub session: Session,
     pub history: History,
@@ -555,6 +589,11 @@ impl AgentApi {
             downloads_active: count(DownloadState::Active),
             downloads_complete: count(DownloadState::Complete),
             downloads_failed: count(DownloadState::Failed),
+            service_worker_registrations: crate::service_worker::sw_counts().0,
+            cache_storage_entries: crate::service_worker::sw_counts().2,
+            service_worker_clients: crate::service_worker::sw_live_counts().0,
+            service_worker_sync_tags: crate::service_worker::sw_live_counts().2,
+            service_worker_retained_realms: crate::js::sw_retained_realm_count(),
             history_entries: self
                 .permissions
                 .can_read_history
@@ -889,6 +928,20 @@ impl AgentApi {
                 p.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            info(
+                "list_service_workers",
+                "List service-worker registrations with state/counts (history grant; audited; no script source or cache contents)",
+                p.can_read_history,
+                false,
+                history_reason.clone(),
+            ),
+            info(
+                "unregister_service_worker",
+                "Unregister one service worker by scope (always confirmation-gated)",
+                p.can_control,
+                true,
+                destructive_reason.clone(),
             ),
             info(
                 "open_tab",
@@ -2761,6 +2814,7 @@ impl AgentApi {
         }
         if selection.service_workers {
             crate::service_worker::clear_service_workers();
+            crate::js::sw_drop_all_worker_realms();
         }
         let report = apply_clear(
             selection,
@@ -2783,6 +2837,97 @@ impl AgentApi {
             "clearing browsing data cannot be undone",
         );
         Ok(report)
+    }
+
+    // ---- service workers (Leap-18) ----
+    // Listing is history-gated and audited (scopes reveal
+    // visited origins); unregister is destructive control.
+
+    pub fn list_service_workers(&mut self, now: i64) -> Result<Vec<ServiceWorkerView>, String> {
+        if !self.permissions.can_read_history {
+            self.log(
+                now,
+                "list_service_workers",
+                "refused: no history permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: service-worker listing needs the history grant".into());
+        }
+        fn state_name(state: crate::service_worker::WorkerState) -> &'static str {
+            use crate::service_worker::WorkerState;
+            match state {
+                WorkerState::Installing => "installing",
+                WorkerState::Waiting => "installed",
+                WorkerState::Activating => "activating",
+                WorkerState::Activated => "activated",
+                WorkerState::Redundant => "redundant",
+            }
+        }
+        let views: Vec<ServiceWorkerView> = crate::service_worker::sw_registrations()
+            .into_iter()
+            .take(MAX_RESULTS)
+            .map(|reg| {
+                let origin = crate::storage::origin_for_url(&reg.scope).unwrap_or_default();
+                let (cache_names, cache_entries, cache_bytes) =
+                    crate::service_worker::sw_cache_summary(&origin);
+                ServiceWorkerView {
+                    live_clients: crate::service_worker::sw_clients_for_scope(&reg.scope, true)
+                        .len(),
+                    claimed: crate::service_worker::sw_is_claimed(&reg.scope),
+                    installing_state: reg.installing.as_ref().map(|w| state_name(w.state)),
+                    waiting_state: reg.waiting.as_ref().map(|w| state_name(w.state)),
+                    active_state: reg.active.as_ref().map(|w| state_name(w.state)),
+                    cache_names,
+                    cache_entries,
+                    cache_bytes,
+                    sync_tags: reg.sync_tags.clone(),
+                    navigation_preload_enabled: reg.navigation_preload_enabled,
+                    scope: redact_url_for_audit(&reg.scope),
+                    script_url: redact_url_for_audit(&reg.script_url),
+                }
+            })
+            .collect();
+        self.log(
+            now,
+            "list_service_workers",
+            format!("{} registrations returned", views.len()),
+            true,
+            "read-only",
+        );
+        Ok(views)
+    }
+
+    /// Unregister one registration by exact scope. Always
+    /// confirmation-gated (destructive), audited either way;
+    /// the retained worker realm is dropped with it.
+    pub fn unregister_service_worker(
+        &mut self,
+        scope: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate_destructive("unregister_service_worker", confirmed, now)?;
+        let removed = crate::service_worker::sw_unregister(scope);
+        if removed {
+            crate::js::sw_drop_worker_realm(scope);
+        }
+        self.log(
+            now,
+            "unregister_service_worker",
+            format!(
+                "{} {}",
+                if removed {
+                    "unregistered"
+                } else {
+                    "no registration at"
+                },
+                redact_url_for_audit(scope)
+            ),
+            removed,
+            "the site may re-register on next visit; cache storage is kept",
+        );
+        Ok(removed)
     }
 
     // ---- site permissions (Leap-9) ----
@@ -4822,5 +4967,64 @@ mod tests {
             .is_err());
         assert_eq!(api.audit().len(), 3);
         assert!(api.audit().iter().all(|e| !e.ok));
+    }
+    #[test]
+    fn service_worker_listing_history_gated_and_unregister_confirmed() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let request = crate::service_worker::RegistrationRequest {
+            scope: "https://agent-sw.example/app/".into(),
+            script_url: "https://agent-sw.example/app/sw.js".into(),
+        };
+        crate::service_worker::sw_register(
+            &request,
+            "self.addEventListener('fetch',e=>{});".into(),
+        )
+        .unwrap();
+        crate::service_worker::sw_install_succeeded(&request.scope, false, false);
+        crate::service_worker::sw_activate_succeeded(&request.scope);
+        let now = 1_700_000_200;
+        // Default grant: listing refused and audited.
+        let mut api = demo_api(AgentPermissions::default());
+        assert!(api.list_service_workers(now).is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "list_service_workers" && !e.ok));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "list_service_workers" && !a.allowed));
+        // History grant: listing shows state/counts, no source.
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_history: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = demo_api(perms);
+        let views = api.list_service_workers(now).unwrap();
+        let view = views
+            .iter()
+            .find(|v| v.scope == "https://agent-sw.example/app/")
+            .expect("seeded registration listed");
+        assert_eq!(view.active_state, Some("activated"));
+        assert_eq!(
+            api.health().unwrap().service_worker_registrations,
+            views.len()
+        );
+        // Unregister needs explicit confirmation, then works.
+        assert!(api
+            .unregister_service_worker(&request.scope, false, now)
+            .is_err());
+        assert!(api
+            .unregister_service_worker(&request.scope, true, now)
+            .unwrap());
+        assert!(api
+            .list_service_workers(now)
+            .unwrap()
+            .iter()
+            .all(|v| v.scope != "https://agent-sw.example/app/"));
     }
 }

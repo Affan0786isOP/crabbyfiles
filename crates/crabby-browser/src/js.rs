@@ -27,10 +27,14 @@
 //! `addEventListener` with `DOMContentLoaded`/`load` fired),
 //! and service workers in secure contexts
 //! (`navigator.serviceWorker.register`, worker realm with no
-//! DOM, install/activate/fetch events, Cache Storage via
-//! `caches`, fetch interception at the engine choke point;
-//! synchronous dispatch, realm re-created per event -- see
-//! SERVICE_WORKER.md). Scripts (inline and external `src=`)
+//! DOM, install/activate/fetch/message/sync events, Cache
+//! Storage via `caches`, live `clients.matchAll/get/claim`,
+//! `postMessage` both ways, navigation preload, fetch
+//! interception at the engine choke point; synchronous
+//! dispatch on the calling thread, worker realm retained per
+//! scope but killable -- see SERVICE_WORKER.md). Push and
+//! periodic sync are absent (no push service), so pages
+//! feature-detect and degrade honestly. Scripts (inline and external `src=`)
 //! run in document order
 //! against the parsed DOM; one script failing does not stop the
 //! next, matching browser behavior.
@@ -3105,6 +3109,128 @@ impl PageRuntime {
     }
 }
 
+/// Retained service-worker realm (Leap-18): globals and
+/// listeners survive between events on the dispatching
+/// thread, so top-level worker state persists. Killable per
+/// spec: script update, unregister, clear-data, or eviction
+/// from the bounded retained cache drops it and the next
+/// event re-evaluates the script in a fresh realm.
+struct WorkerRuntime {
+    globals: EnvRef,
+    listeners: Vec<Listener>,
+    detached: Vec<Element>,
+    modules: HashMap<String, Value>,
+    session_storage: Rc<RefCell<std::collections::BTreeMap<String, String>>>,
+    rng_state: u64,
+    script_hash: u64,
+}
+
+/// Retained-realm cache bound (killable-worker contract: the
+/// oldest realm is evicted, losing top-level state, exactly
+/// as a real browser may kill an idle worker).
+const MAX_RETAINED_WORKER_REALMS: usize = 16;
+/// Nested worker-event dispatch bound (message ping-pong).
+const MAX_SW_DISPATCH_DEPTH: usize = 8;
+
+thread_local! {
+    static RETAINED_WORKERS: RefCell<Vec<(String, WorkerRuntime)>> =
+        const { RefCell::new(Vec::new()) };
+    /// This thread's current page document as a service-worker
+    /// client: (client id, url). One document per thread is
+    /// the synchronous-subset model (the shell may also report
+    /// clients through `crate::service_worker` directly);
+    /// navigating the thread's document navigates the client.
+    static PAGE_CLIENT: RefCell<Option<(String, String)>> =
+        const { RefCell::new(None) };
+}
+
+/// Drop a scope's retained worker realm (unregister, update,
+/// clear-data). Next dispatch re-evaluates the script.
+pub(crate) fn sw_drop_worker_realm(scope: &str) {
+    RETAINED_WORKERS.with(|retained| {
+        retained.borrow_mut().retain(|(s, _)| s != scope);
+    });
+}
+
+/// Drop every retained worker realm (clear-data).
+pub(crate) fn sw_drop_all_worker_realms() {
+    RETAINED_WORKERS.with(|retained| retained.borrow_mut().clear());
+}
+
+/// Retained worker realms on this thread (agent/settings
+/// counts; labeled thread-local in SERVICE_WORKER.md).
+pub(crate) fn sw_retained_realm_count() -> usize {
+    RETAINED_WORKERS.with(|retained| retained.borrow().len())
+}
+
+/// Ensure this thread's page document is a registered client
+/// for `url` (secure contexts only create clients; navigating
+/// away to an insecure page still moves the client so waiting
+/// workers can promote). Returns the client id, if any.
+fn ensure_page_client(url: &str) -> Option<String> {
+    let existing = PAGE_CLIENT.with(|client| client.borrow().clone());
+    match existing {
+        Some((id, current)) if current == url => Some(id),
+        Some((id, _)) => {
+            if sw::sw_client_navigate(&id, url) {
+                PAGE_CLIENT.with(|client| {
+                    *client.borrow_mut() = Some((id.clone(), url.to_string()));
+                });
+                promote_ready_workers();
+                Some(id)
+            } else {
+                PAGE_CLIENT.with(|client| *client.borrow_mut() = None);
+                ensure_page_client(url)
+            }
+        }
+        None => {
+            if !sw::is_secure_context(url) {
+                return None;
+            }
+            let id = sw::sw_client_open(url);
+            PAGE_CLIENT.with(|client| {
+                *client.borrow_mut() = Some((id.clone(), url.to_string()));
+            });
+            Some(id)
+        }
+    }
+}
+
+fn current_page_client_id() -> Option<String> {
+    PAGE_CLIENT.with(|client| client.borrow().as_ref().map(|(id, _)| id.clone()))
+}
+
+/// Promote waiting workers whose scope has no live clients
+/// left, dispatching `activate` for each. Called after client
+/// navigation/close checkpoints.
+pub(crate) fn promote_ready_workers() {
+    if SW_DISPATCH_DEPTH.with(|depth| depth.get()) > 0 {
+        return;
+    }
+    for scope in sw::sw_scopes_ready_to_promote() {
+        let Some(reg) = sw::sw_registration_by_scope(&scope) else {
+            continue;
+        };
+        let Some(waiting) = reg.waiting.clone() else {
+            continue;
+        };
+        if !sw::sw_promote_waiting(&scope) {
+            continue;
+        }
+        sw_drop_worker_realm(&scope);
+        let outcome = dispatch_worker_event(
+            &scope,
+            &waiting.script_url,
+            &waiting.script_source,
+            "activate",
+            Vec::new(),
+        );
+        if outcome.wait_until.is_ok() {
+            sw::sw_activate_succeeded(&scope);
+        }
+    }
+}
+
 /// Outcome of one shell-dispatched page event.
 #[derive(Clone, Debug, Default)]
 pub struct DispatchOutcome {
@@ -3165,6 +3291,11 @@ impl<'d> Interp<'d> {
         // The engine fetch choke point offers controlled
         // requests to the worker fetch handler (installed once).
         set_fetch_interceptor(sw_fetch_interceptor);
+        if matches!(realm, Realm::Page) {
+            // Live-client registry (Leap-18): this document is
+            // a client while it sits in a secure context.
+            ensure_page_client(&doc.source_url.clone());
+        }
         let mut interp = Interp {
             doc,
             realm,
@@ -3217,6 +3348,52 @@ impl<'d> Interp<'d> {
             modules: self.modules,
             session_storage: self.session_storage,
             rng_state: self.rng_state,
+        }
+    }
+
+    /// Rebuild a worker interpreter from its retained realm
+    /// (Leap-18): globals/listeners carry over, so top-level
+    /// state and `addEventListener` registrations persist
+    /// between events without re-evaluating the script.
+    fn with_worker_runtime(
+        doc: &'d mut Document,
+        scope: String,
+        script_url: String,
+        runtime: WorkerRuntime,
+    ) -> Interp<'d> {
+        set_fetch_interceptor(sw_fetch_interceptor);
+        Interp {
+            doc,
+            realm: Realm::Worker { scope, script_url },
+            sw_skip_waiting: false,
+            globals: runtime.globals,
+            console: Vec::new(),
+            alerts: Vec::new(),
+            navigation: None,
+            steps: 0,
+            depth: 0,
+            this_stack: vec![Value::Window],
+            detached: runtime.detached,
+            listeners: runtime.listeners,
+            session_storage: runtime.session_storage,
+            timers: Vec::new(),
+            microtasks: Vec::new(),
+            rng_state: runtime.rng_state,
+            home_stack: Vec::new(),
+            modules: runtime.modules,
+            current_module_url: None,
+        }
+    }
+
+    fn into_worker_runtime(self, script_hash: u64) -> WorkerRuntime {
+        WorkerRuntime {
+            globals: self.globals,
+            listeners: self.listeners,
+            detached: self.detached,
+            modules: self.modules,
+            session_storage: self.session_storage,
+            rng_state: self.rng_state,
+            script_hash,
         }
     }
 
@@ -9065,12 +9242,18 @@ fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value
 //
 // Leap-17 wiring over `crate::service_worker`: page realm
 // `navigator.serviceWorker` + `caches` (secure contexts only),
-// worker realm with no DOM, install/activate/fetch dispatch
-// (realm re-created per event, synchronous drain), and the
-// engine fetch interceptor. Honest limits are in
-// SERVICE_WORKER.md: no push/sync/preload/postMessage, minimal
-// `clients`, register() settles after install/activate in this
-// synchronous subset.
+// worker realm with no DOM, install/activate/fetch dispatch,
+// and the engine fetch interceptor. Leap-18: live clients
+// (`clients.matchAll/get/claim`), `postMessage` both ways
+// over the per-client mailbox, `controllerchange`/
+// `updatefound` delivery at synchronous checkpoints,
+// background-sync tags dispatched on the next online
+// opportunity, navigation preload, and a retained (killable)
+// worker realm so top-level state survives between events.
+// Honest limits are in SERVICE_WORKER.md: synchronous
+// dispatch on the calling thread, no push/periodic-sync
+// (absent APIs), register() settles after install/activate
+// in this synchronous subset.
 
 thread_local! {
     /// >0 while a worker event (or a cache.add fetch) is being
@@ -9192,7 +9375,143 @@ fn cached_response_value(resp: &sw::CachedResponse, url: &str) -> Value {
     )
 }
 
-fn worker_object(worker: &sw::Worker) -> Value {
+/// Structured-clone subset for postMessage: JSON-shaped data
+/// (null/bool/number/string/array/plain object). Functions,
+/// undefined and host objects are a DataCloneError, honestly,
+/// instead of silently dropping like JSON.stringify would at
+/// the top level.
+fn clone_for_message(value: &Value) -> Result<String, String> {
+    match json_stringify(value, 0) {
+        Some(json) if json.len() <= sw::MAX_MESSAGE_BYTES => Ok(json),
+        Some(_) => Err(format!(
+            "postMessage payload exceeds the {}-byte bound",
+            sw::MAX_MESSAGE_BYTES
+        )),
+        None => Err(
+            "postMessage data is not cloneable in the Crabby subset (JSON-shaped data only)".into(),
+        ),
+    }
+}
+
+fn message_data_value(json: &str) -> Value {
+    if json.is_empty() {
+        return Value::Null;
+    }
+    json_parse(json).unwrap_or(Value::Null)
+}
+
+/// A `Client` / `WindowClient` object as the worker sees it.
+/// `postMessage` queues into the client's mailbox; delivery
+/// to the page realm happens at its next synchronous
+/// checkpoint (register/postMessage/startMessages return),
+/// labeled in SERVICE_WORKER.md.
+fn client_object(client: &sw::ClientRecord, scope: &str) -> Value {
+    let (id, scope_owned) = (client.id.clone(), scope.to_string());
+    let scope_focus = scope.to_string();
+    let focus_id = client.id.clone();
+    Value::obj(vec![
+        ("id".into(), Value::Str(client.id.clone())),
+        ("url".into(), Value::Str(client.url.clone())),
+        ("type".into(), Value::Str("window".into())),
+        ("frameType".into(), Value::Str("top-level".into())),
+        ("focused".into(), Value::Bool(client.focused)),
+        (
+            "visibilityState".into(),
+            Value::Str(if client.focused { "visible" } else { "hidden" }.into()),
+        ),
+        (
+            "postMessage".into(),
+            Value::native("postMessage", move |_i, _t, args| {
+                let data = args.first().cloned().unwrap_or(Value::Null);
+                let json =
+                    clone_for_message(&data).map_err(|e| throw_error("DataCloneError", e))?;
+                sw::sw_queue_message(&id, &scope_owned, "message", &json)
+                    .map_err(|e| throw_error("InvalidStateError", e))?;
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "focus".into(),
+            Value::native("focus", move |_i, _t, _a| {
+                // Focus is registry state in the single-window
+                // shell; no OS window raise is claimed.
+                if sw::sw_client_focus(&focus_id) {
+                    match sw::sw_client_get(&focus_id) {
+                        Some(client) => Ok(resolved_promise(client_object(&client, &scope_focus))),
+                        None => Ok(rejected_named(
+                            "InvalidStateError",
+                            "client is closed".into(),
+                        )),
+                    }
+                } else {
+                    Ok(rejected_named(
+                        "InvalidStateError",
+                        "client is closed".into(),
+                    ))
+                }
+            }),
+        ),
+        (
+            "navigate".into(),
+            Value::native("navigate", |_i, _t, _a| {
+                Ok(rejected_named(
+                    "NotSupportedError",
+                    "client.navigate is not wired yet (SERVICE_WORKER.md)".into(),
+                ))
+            }),
+        ),
+    ])
+}
+
+/// Deliver queued worker->page messages to this page realm's
+/// `navigator.serviceWorker` listeners (`message`,
+/// `controllerchange`, `updatefound`). Called at synchronous
+/// checkpoints where a page interpreter is in hand; a page
+/// that never reaches one keeps its mailbox (bounded).
+fn deliver_pending_page_messages(interp: &mut Interp) {
+    let Some(client_id) = current_page_client_id() else {
+        return;
+    };
+    for queued in sw::sw_take_messages(&client_id) {
+        let mut pairs: Vec<(String, Value)> = vec![
+            ("type".into(), Value::Str(queued.kind.clone())),
+            ("target".into(), Value::Window),
+            ("currentTarget".into(), Value::Window),
+            (
+                "preventDefault".into(),
+                Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+            ),
+        ];
+        if queued.kind == "message" {
+            pairs.push(("data".into(), message_data_value(&queued.data_json)));
+            pairs.push((
+                "origin".into(),
+                Value::Str(crate::storage::origin_for_url(&queued.scope).unwrap_or_default()),
+            ));
+            // Source is the sending worker, so pages can reply
+            // with event.source.postMessage(...).
+            let source = sw::sw_registration_by_scope(&queued.scope)
+                .and_then(|reg| reg.active.clone())
+                .map(|worker| worker_object(&worker, &queued.scope))
+                .unwrap_or(Value::Null);
+            pairs.push(("source".into(), source));
+            pairs.push(("ports".into(), Value::arr(Vec::new())));
+        }
+        let event = Value::obj(pairs);
+        let handlers: Vec<Value> = interp
+            .listeners
+            .iter()
+            .filter(|l| l.target.is_none() && l.event == queued.kind)
+            .map(|l| l.handler.clone())
+            .collect();
+        for handler in handlers {
+            let _ = interp.call_value(&handler, Value::Window, &[event.clone()]);
+        }
+        let _ = interp.drain_all();
+    }
+}
+
+fn worker_object(worker: &sw::Worker, scope: &str) -> Value {
     let state = match worker.state {
         sw::WorkerState::Installing => "installing",
         sw::WorkerState::Waiting => "installed",
@@ -9200,20 +9519,70 @@ fn worker_object(worker: &sw::Worker) -> Value {
         sw::WorkerState::Activated => "activated",
         sw::WorkerState::Redundant => "redundant",
     };
+    let (scope_owned, script_owned) = (scope.to_string(), worker.script_url.clone());
     Value::obj(vec![
         ("scriptURL".into(), Value::Str(worker.script_url.clone())),
         ("state".into(), Value::Str(state.into())),
         (
             "addEventListener".into(),
+            // `statechange` listeners are accepted but not
+            // fired in this subset (labeled); state is readable
+            // synchronously on every fresh registration object.
             Value::native("addEventListener", |_i, _t, _a| Ok(Value::Undefined)),
         ),
         (
             "postMessage".into(),
-            Value::native("postMessage", |_i, _t, _a| {
-                Err(throw_error(
-                    "NotSupportedError",
-                    "service worker postMessage is not wired yet (SERVICE_WORKER.md)".into(),
-                ))
+            Value::native("postMessage", move |interp, _t, args| {
+                let data = args.first().cloned().unwrap_or(Value::Null);
+                let json =
+                    clone_for_message(&data).map_err(|e| throw_error("DataCloneError", e))?;
+                let Some(reg) = sw::sw_registration_by_scope(&scope_owned) else {
+                    return Err(throw_error(
+                        "InvalidStateError",
+                        "service worker is redundant (registration gone)".into(),
+                    ));
+                };
+                let Some(target) = [&reg.active, &reg.waiting, &reg.installing]
+                    .into_iter()
+                    .flatten()
+                    .find(|w| w.script_url == script_owned)
+                    .cloned()
+                else {
+                    return Err(throw_error(
+                        "InvalidStateError",
+                        "service worker is redundant".into(),
+                    ));
+                };
+                let page_url = interp.doc.source_url.clone();
+                let client_id = ensure_page_client(&page_url).unwrap_or_default();
+                let source = sw::sw_client_get(&client_id)
+                    .map(|client| client_object(&client, &scope_owned))
+                    .unwrap_or(Value::Null);
+                let outcome = dispatch_worker_event(
+                    &scope_owned,
+                    &target.script_url,
+                    &target.script_source,
+                    "message",
+                    vec![
+                        ("data".into(), message_data_value(&json)),
+                        (
+                            "origin".into(),
+                            Value::Str(
+                                crate::storage::origin_for_url(&page_url).unwrap_or_default(),
+                            ),
+                        ),
+                        ("source".into(), source),
+                        ("ports".into(), Value::arr(Vec::new())),
+                    ],
+                );
+                if let Err(message) = outcome.wait_until {
+                    return Err(throw_error("Error", message));
+                }
+                // Worker replies queued during the handler are
+                // delivered to this page before postMessage
+                // returns (synchronous checkpoint, labeled).
+                deliver_pending_page_messages(interp);
+                Ok(Value::Undefined)
             }),
         ),
     ])
@@ -9227,15 +9596,15 @@ fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
         Some(reg) => (
             reg.installing
                 .as_ref()
-                .map(worker_object)
+                .map(|w| worker_object(w, scope))
                 .unwrap_or(Value::Null),
             reg.waiting
                 .as_ref()
-                .map(worker_object)
+                .map(|w| worker_object(w, scope))
                 .unwrap_or(Value::Null),
             reg.active
                 .as_ref()
-                .map(worker_object)
+                .map(|w| worker_object(w, scope))
                 .unwrap_or(Value::Null),
             reg.script_url.clone(),
         ),
@@ -9243,13 +9612,104 @@ fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
     };
     let scope_owned = scope.to_string();
     let scope_unregister = scope.to_string();
+    let scope_sync = scope.to_string();
+    let scope_sync_tags = scope.to_string();
+    let scope_preload = scope.to_string();
+    let scope_preload_disable = scope.to_string();
+    let scope_preload_header = scope.to_string();
+    let scope_preload_state = scope.to_string();
     let (page_owned, base_owned) = (page_url.to_string(), base_url.to_string());
+    // No `pushManager` / `periodicSync` properties: there is
+    // no push service or periodic-sync permission surface, so
+    // feature detection sees them absent (honest stub rule).
     Value::obj(vec![
         ("scope".into(), Value::Str(scope.to_string())),
         ("installing".into(), installing),
         ("waiting".into(), waiting),
         ("active".into(), active),
         ("updateViaCache".into(), Value::Str("imports".into())),
+        (
+            "sync".into(),
+            Value::obj(vec![
+                (
+                    "register".into(),
+                    Value::native("register", move |_i, _t, args| {
+                        let tag = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        match sw::sw_sync_register(&scope_sync, &tag) {
+                            Ok(()) => {
+                                // Online opportunity in this
+                                // synchronous subset: dispatch
+                                // pending tags now (the device
+                                // is online; offline queueing
+                                // persists tags until the next
+                                // controlled fetch/navigation).
+                                dispatch_pending_sync(&scope_sync);
+                                Ok(resolved_promise(Value::Undefined))
+                            }
+                            Err(message) => Ok(rejected_named("NotAllowedError", message)),
+                        }
+                    }),
+                ),
+                (
+                    "getTags".into(),
+                    Value::native("getTags", move |_i, _t, _a| {
+                        let tags: Vec<Value> = sw::sw_sync_tags(&scope_sync_tags)
+                            .into_iter()
+                            .map(Value::Str)
+                            .collect();
+                        Ok(resolved_promise(Value::arr(tags)))
+                    }),
+                ),
+            ]),
+        ),
+        (
+            "navigationPreload".into(),
+            Value::obj(vec![
+                (
+                    "enable".into(),
+                    Value::native("enable", move |_i, _t, _a| {
+                        match sw::sw_preload_set(&scope_preload, Some(true), None) {
+                            Ok(()) => Ok(resolved_promise(Value::Undefined)),
+                            Err(m) => Ok(rejected_named("InvalidStateError", m)),
+                        }
+                    }),
+                ),
+                (
+                    "disable".into(),
+                    Value::native("disable", move |_i, _t, _a| {
+                        match sw::sw_preload_set(&scope_preload_disable, Some(false), None) {
+                            Ok(()) => Ok(resolved_promise(Value::Undefined)),
+                            Err(m) => Ok(rejected_named("InvalidStateError", m)),
+                        }
+                    }),
+                ),
+                (
+                    "setHeaderValue".into(),
+                    Value::native("setHeaderValue", move |_i, _t, args| {
+                        let header = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        match sw::sw_preload_set(&scope_preload_header, None, Some(&header)) {
+                            Ok(()) => Ok(resolved_promise(Value::Undefined)),
+                            Err(m) => Ok(rejected_named("TypeError", m)),
+                        }
+                    }),
+                ),
+                (
+                    "getState".into(),
+                    Value::native("getState", move |_i, _t, _a| {
+                        match sw::sw_preload_state(&scope_preload_state) {
+                            Some((enabled, header)) => Ok(resolved_promise(Value::obj(vec![
+                                ("enabled".into(), Value::Bool(enabled)),
+                                ("headerValue".into(), Value::Str(header)),
+                            ]))),
+                            None => Ok(rejected_named(
+                                "InvalidStateError",
+                                "no such registration".into(),
+                            )),
+                        }
+                    }),
+                ),
+            ]),
+        ),
         (
             "update".into(),
             Value::native("update", move |_i, _t, _a| {
@@ -9264,9 +9724,11 @@ fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
         (
             "unregister".into(),
             Value::native("unregister", move |_i, _t, _a| {
-                Ok(resolved_promise(Value::Bool(sw::sw_unregister(
-                    &scope_unregister,
-                ))))
+                let removed = sw::sw_unregister(&scope_unregister);
+                if removed {
+                    sw_drop_worker_realm(&scope_unregister);
+                }
+                Ok(resolved_promise(Value::Bool(removed)))
             }),
         ),
         (
@@ -9286,27 +9748,72 @@ struct WorkerEventOutcome {
     skip_waiting: bool,
 }
 
-/// Run the worker script in a fresh realm and dispatch one
-/// event (`install`/`activate`/`fetch`/`message`) to its
-/// listeners (`addEventListener` + `on<type>` property).
+/// Dispatch one event (`install`/`activate`/`fetch`/
+/// `message`/`sync`) to the worker's listeners
+/// (`addEventListener` + `on<type>` property). The realm is
+/// retained per scope on this thread (Leap-18): the script
+/// is evaluated once, top-level state and listeners survive
+/// between events, and eviction/update/unregister drops it
+/// (killable-worker contract). Dispatch is synchronous on
+/// the calling thread -- labeled in SERVICE_WORKER.md; a
+/// worker thread needs a `Send` value model first.
 fn dispatch_worker_event(
     scope: &str,
     script_url: &str,
     source: &str,
     event_type: &str,
-    request: Option<Value>,
+    extra_pairs: Vec<(String, Value)>,
 ) -> WorkerEventOutcome {
-    let _guard = sw_bypass_guard();
-    let mut doc = parse_html("", script_url);
-    let mut interp = Interp::new_worker(&mut doc, scope.to_string(), script_url.to_string());
-    let mut errors = Vec::new();
-    if let Err(error) = interp.run_source(source) {
-        errors.push(format!("service worker script: {error}"));
+    if SW_DISPATCH_DEPTH.with(|depth| depth.get()) >= MAX_SW_DISPATCH_DEPTH {
         return WorkerEventOutcome {
-            wait_until: Err(errors.join("; ")),
+            wait_until: Err("service worker dispatch depth exceeded".into()),
             response: None,
             skip_waiting: false,
         };
+    }
+    let _guard = sw_bypass_guard();
+    let script_hash = sw::hash_script(source.as_bytes());
+    let retained = RETAINED_WORKERS.with(|retained| {
+        let mut retained = retained.borrow_mut();
+        match retained.iter().position(|(s, _)| s == scope) {
+            Some(index) if retained[index].1.script_hash == script_hash => {
+                Some(retained.remove(index).1)
+            }
+            Some(index) => {
+                // Script updated under the same scope: the old
+                // realm is killed, per spec.
+                retained.remove(index);
+                None
+            }
+            None => None,
+        }
+    });
+    let mut doc = parse_html("", script_url);
+    let (mut interp, fresh) = match retained {
+        Some(runtime) => (
+            Interp::with_worker_runtime(
+                &mut doc,
+                scope.to_string(),
+                script_url.to_string(),
+                runtime,
+            ),
+            false,
+        ),
+        None => (
+            Interp::new_worker(&mut doc, scope.to_string(), script_url.to_string()),
+            true,
+        ),
+    };
+    let mut errors = Vec::new();
+    if fresh {
+        if let Err(error) = interp.run_source(source) {
+            errors.push(format!("service worker script: {error}"));
+            return WorkerEventOutcome {
+                wait_until: Err(errors.join("; ")),
+                response: None,
+                skip_waiting: false,
+            };
+        }
     }
     let wait_promises: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
     let respond_value: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
@@ -9344,12 +9851,7 @@ fn dispatch_worker_event(
             Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
         ),
     ];
-    if let Some(request) = request {
-        pairs.push(("request".into(), request));
-        pairs.push(("clientId".into(), Value::Str(String::new())));
-        pairs.push(("resultingClientId".into(), Value::Str(String::new())));
-        pairs.push(("preloadResponse".into(), resolved_promise(Value::Undefined)));
-    }
+    pairs.extend(extra_pairs);
     let event = Value::obj(pairs);
     let mut handlers: Vec<Value> = interp
         .listeners
@@ -9400,10 +9902,54 @@ fn dispatch_worker_event(
         wait_until = Err(errors.join("; "));
     }
     let response = respond_value.borrow().clone();
+    let skip_waiting = interp.sw_skip_waiting;
+    // Retain the realm for the next event (bounded, oldest
+    // evicted -- the killable-worker contract).
+    let runtime = interp.into_worker_runtime(script_hash);
+    RETAINED_WORKERS.with(|retained| {
+        let mut retained = retained.borrow_mut();
+        retained.retain(|(s, _)| s != scope);
+        retained.push((scope.to_string(), runtime));
+        while retained.len() > MAX_RETAINED_WORKER_REALMS {
+            retained.remove(0);
+        }
+    });
     WorkerEventOutcome {
         wait_until,
         response,
-        skip_waiting: interp.sw_skip_waiting,
+        skip_waiting,
+    }
+}
+
+/// Dispatch pending background-sync tags for one scope to
+/// its active worker. A tag is removed only when its `sync`
+/// event's waitUntil settles fulfilled; a rejection keeps it
+/// for the next online opportunity (persisted). No active
+/// worker or no `sync` listener leaves tags queued, honestly.
+fn dispatch_pending_sync(scope: &str) {
+    if SW_DISPATCH_DEPTH.with(|depth| depth.get()) > 0 {
+        return;
+    }
+    let Some(reg) = sw::sw_registration_by_scope(scope) else {
+        return;
+    };
+    let Some(active) = reg.active.clone() else {
+        return;
+    };
+    for tag in sw::sw_sync_tags(scope) {
+        let outcome = dispatch_worker_event(
+            scope,
+            &active.script_url,
+            &active.script_source,
+            "sync",
+            vec![
+                ("tag".into(), Value::Str(tag.clone())),
+                ("lastChance".into(), Value::Bool(false)),
+            ],
+        );
+        if outcome.wait_until.is_ok() {
+            sw::sw_sync_remove(scope, &tag);
+        }
     }
 }
 
@@ -9483,25 +10029,33 @@ fn register_service_worker(
     if outcome == sw::RegisterOutcome::Unchanged {
         return resolved_promise(registration_object(&request.scope, page_url, base_url));
     }
+    if outcome == sw::RegisterOutcome::Updated {
+        // New worker installing over an active one.
+        sw::sw_queue_updatefound(&request.scope);
+        sw_drop_worker_realm(&request.scope);
+    }
     let install = dispatch_worker_event(
         &request.scope,
         &request.script_url,
         &fetched.body,
         "install",
-        None,
+        Vec::new(),
     );
     if let Err(message) = install.wait_until {
         sw::sw_install_failed(&request.scope);
         return reject(format!("service worker install failed: {message}"));
     }
-    let state = sw::sw_install_succeeded(&request.scope, install.skip_waiting, had_active);
+    // Live clients under the scope decide waiting vs immediate
+    // activation (Leap-18 registry, not the had-active proxy).
+    let has_clients = sw::sw_has_clients(&request.scope);
+    let state = sw::sw_install_succeeded(&request.scope, install.skip_waiting, has_clients);
     if state == Some(sw::WorkerState::Activating) {
         let activate = dispatch_worker_event(
             &request.scope,
             &request.script_url,
             &fetched.body,
             "activate",
-            None,
+            Vec::new(),
         );
         if let Err(message) = activate.wait_until {
             // Activation failure: a first registration is
@@ -9513,6 +10067,8 @@ fn register_service_worker(
             return reject(format!("service worker activate failed: {message}"));
         }
         sw::sw_activate_succeeded(&request.scope);
+        // Online opportunity: flush persisted sync tags.
+        dispatch_pending_sync(&request.scope);
     }
     resolved_promise(registration_object(&request.scope, page_url, base_url))
 }
@@ -9549,14 +10105,85 @@ fn sw_fetch_interceptor(
         if is_navigation { "navigate" } else { "cors" },
         if is_navigation { "document" } else { "" },
     );
+    // Navigation preload (Leap-18): when enabled, the preload
+    // fetch runs before dispatch (synchronous engine, so no
+    // parallelism is claimed) carrying the
+    // Service-Worker-Navigation-Preload header; its response
+    // resolves `preloadResponse` and is used directly when
+    // the worker does not respondWith, saving the refetch.
+    let preload = if is_navigation {
+        match sw::sw_preload_state(&scope) {
+            Some((true, header_value)) => {
+                let _guard = sw_bypass_guard();
+                let mut preload_request = HttpRequest::get();
+                preload_request
+                    .headers
+                    .push(("service-worker-navigation-preload".into(), header_value));
+                fetch_api(url, client_url.unwrap_or(url), &preload_request).ok()
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let preload_value = match &preload {
+        Some(fetched) => resolved_promise(response_object(
+            fetched.status,
+            fetched.status_text.clone(),
+            fetched.final_url.clone(),
+            fetched.final_url != url,
+            fetched.headers.clone(),
+            fetched.body.clone(),
+        )),
+        None => resolved_promise(Value::Undefined),
+    };
+    let client_id = client_url
+        .and_then(|client| {
+            sw::sw_clients()
+                .into_iter()
+                .find(|c| c.url == client)
+                .map(|c| c.id)
+        })
+        .unwrap_or_default();
     let outcome = dispatch_worker_event(
         &scope,
         &worker.script_url,
         &worker.script_source,
         "fetch",
-        Some(request_value),
+        vec![
+            ("request".into(), request_value),
+            ("clientId".into(), Value::Str(client_id.clone())),
+            (
+                "resultingClientId".into(),
+                Value::Str(if is_navigation {
+                    client_id
+                } else {
+                    String::new()
+                }),
+            ),
+            ("preloadResponse".into(), preload_value),
+            ("handled".into(), resolved_promise(Value::Undefined)),
+        ],
     );
-    let response = outcome.response?;
+    // Online opportunity: flush persisted sync tags after the
+    // fetch event (guard depth is back to zero here).
+    dispatch_pending_sync(&scope);
+    let Some(response) = outcome.response else {
+        // No respondWith: a preload response, when present, is
+        // the navigation response (no second fetch).
+        return preload.map(|fetched| {
+            Ok(InterceptedResponse {
+                status: fetched.status,
+                status_text: fetched.status_text,
+                headers: fetched
+                    .headers
+                    .into_iter()
+                    .filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))
+                    .collect(),
+                body: fetched.bytes,
+            })
+        });
+    };
     // respondWith(promiseOrResponse): settle after the drain
     // that dispatch already ran.
     let settled = match &response {
@@ -9596,7 +10223,7 @@ fn service_worker_container(page_url: &str, base_url: &str) -> Value {
     let (page_get, base_get) = (page_url.to_string(), base_url.to_string());
     let (page_all, base_all) = (page_url.to_string(), base_url.to_string());
     let controller = sw::sw_controller(page_url, Some(page_url))
-        .map(|(_, worker)| worker_object(&worker))
+        .map(|(scope, worker)| worker_object(&worker, &scope))
         .unwrap_or(Value::Null);
     let ready = match sw::sw_registration_for_url(page_url) {
         Some(reg) => resolved_promise(registration_object(&reg.scope, page_url, base_url)),
@@ -9608,18 +10235,19 @@ fn service_worker_container(page_url: &str, base_url: &str) -> Value {
         ("ready".into(), ready),
         (
             "register".into(),
-            Value::native("register", move |_i, _t, args| {
+            Value::native("register", move |interp, _t, args| {
                 let script = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                 let scope = args
                     .get(1)
                     .and_then(|options| object_get_own(options, "scope"))
                     .map(|v| v.to_js_string());
-                Ok(register_service_worker(
-                    &page_reg,
-                    &base_reg,
-                    &script,
-                    scope.as_deref(),
-                ))
+                let promise =
+                    register_service_worker(&page_reg, &base_reg, &script, scope.as_deref());
+                // Synchronous checkpoint: controllerchange /
+                // updatefound / worker messages queued during
+                // install/activate reach page listeners now.
+                deliver_pending_page_messages(interp);
+                Ok(promise)
             }),
         ),
         (
@@ -9671,7 +10299,10 @@ fn service_worker_container(page_url: &str, base_url: &str) -> Value {
         ),
         (
             "startMessages".into(),
-            Value::native("startMessages", |_i, _t, _a| Ok(Value::Undefined)),
+            Value::native("startMessages", |interp, _t, _a| {
+                deliver_pending_page_messages(interp);
+                Ok(Value::Undefined)
+            }),
         ),
     ])
 }
@@ -11008,21 +11639,49 @@ impl<'d> Interp<'d> {
                 registration_object(&scope, &script_url, &script_url),
             );
             let claim_scope = scope.clone();
+            let match_scope = scope.clone();
+            let get_scope = scope.clone();
             set(
                 "clients",
                 Value::obj(vec![
                     (
                         "matchAll".into(),
-                        Value::native("matchAll", |_i, _t, _a| {
-                            // No live client registry yet: an
-                            // empty list, honestly (not fake
-                            // clients). claim() is real.
-                            Ok(resolved_promise(Value::arr(Vec::new())))
+                        Value::native("matchAll", move |_i, _t, args| {
+                            // Live registry (Leap-18): real
+                            // documents under this scope.
+                            let options = args.first();
+                            let include_uncontrolled = options
+                                .and_then(|o| object_get_own(o, "includeUncontrolled"))
+                                .map(|v| v.truthy())
+                                .unwrap_or(false);
+                            let type_filter = options
+                                .and_then(|o| object_get_own(o, "type"))
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_else(|| "window".into());
+                            if type_filter != "window" && type_filter != "all" {
+                                // No worker/sharedworker clients
+                                // exist in this subset.
+                                return Ok(resolved_promise(Value::arr(Vec::new())));
+                            }
+                            let clients: Vec<Value> =
+                                sw::sw_clients_for_scope(&match_scope, include_uncontrolled)
+                                    .iter()
+                                    .map(|client| client_object(client, &match_scope))
+                                    .collect();
+                            Ok(resolved_promise(Value::arr(clients)))
                         }),
                     ),
                     (
                         "get".into(),
-                        Value::native("get", |_i, _t, _a| Ok(resolved_promise(Value::Undefined))),
+                        Value::native("get", move |_i, _t, args| {
+                            let id = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                            let found = sw::sw_clients_for_scope(&get_scope, true)
+                                .into_iter()
+                                .find(|client| client.id == id)
+                                .map(|client| client_object(&client, &get_scope))
+                                .unwrap_or(Value::Undefined);
+                            Ok(resolved_promise(found))
+                        }),
                     ),
                     (
                         "claim".into(),
@@ -11036,7 +11695,7 @@ impl<'d> Interp<'d> {
                         Value::native("openWindow", |_i, _t, _a| {
                             Ok(rejected_named(
                                 "NotSupportedError",
-                                "clients.openWindow is not wired yet".into(),
+                                "clients.openWindow is not wired yet (SERVICE_WORKER.md)".into(),
                             ))
                         }),
                     ),
@@ -13257,5 +13916,159 @@ mod tests {
             "{}",
             doc.plain_text()
         );
+    }
+    #[test]
+    fn service_worker_clients_postmessage_and_retained_state() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Top-level `count` must survive between message events
+        // (retained realm, Leap-18); clients.matchAll must see
+        // the live page client; replies travel source.postMessage.
+        let worker = r#"
+            let count = 0;
+            self.addEventListener('activate', (e) => {
+              e.waitUntil(clients.claim());
+            });
+            self.addEventListener('message', (e) => {
+              count += 1;
+              e.source.postMessage({ count: count, got: e.data.n });
+            });
+            self.addEventListener('fetch', (e) => {
+              e.respondWith(clients.matchAll().then((cs) =>
+                new Response('clients=' + cs.length +
+                  ' url=' + (cs[0] && cs[0].url) +
+                  ' focused=' + (cs[0] && cs[0].focused) +
+                  ' count=' + count + ' clientId=' + (e.clientId !== ''),
+                  { headers: { 'Content-Type': 'text/plain' } })));
+            });
+        "#;
+        let (port, _hits) =
+            sw_fixture_server(vec![("/sw.js", "text/javascript", worker.to_string())]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, report) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            const out = document.getElementById('out');
+            let log = '';
+            navigator.serviceWorker.addEventListener('controllerchange', () => {
+              log += 'controllerchange ';
+            });
+            navigator.serviceWorker.addEventListener('message', (e) => {
+              log += 'reply' + e.data.count + ':' + e.data.got + ' ';
+              out.textContent = log;
+            });
+            navigator.serviceWorker.register('/sw.js').then((reg) => {
+              const target = navigator.serviceWorker.controller || reg.active;
+              target.postMessage({ n: 1 });
+              target.postMessage({ n: 2 });
+              out.textContent = log + 'done';
+            });
+            "#,
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("controllerchange"), "{text}");
+        assert!(text.contains("reply1:1"), "{text}");
+        assert!(text.contains("reply2:2"), "{text}");
+        // Fetch event sees the live client and retained count=2.
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            "fetch('/api').then((r) => r.text()).then((t) => { \
+               document.getElementById('out').textContent = t; });",
+        );
+        let text = doc.plain_text();
+        assert!(text.contains("clients=1"), "{text}");
+        assert!(text.contains(&format!("url={base}/index.html")), "{text}");
+        assert!(text.contains("focused=true"), "{text}");
+        assert!(text.contains("count=2"), "{text}");
+        assert!(text.contains("clientId=true"), "{text}");
+        // Uncloneable payload is a DataCloneError, not a drop.
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            try {
+              navigator.serviceWorker.controller.postMessage(() => 1);
+              document.getElementById('out').textContent = 'clone-ok';
+            } catch (e) {
+              document.getElementById('out').textContent = 'clone-' + e.name;
+            }
+            "#,
+        );
+        assert!(
+            doc.plain_text().contains("clone-DataCloneError"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn service_worker_sync_preload_and_push_absent() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let worker = r#"
+            self.addEventListener('sync', (e) => {
+              e.waitUntil(caches.open('sync').then((c) =>
+                c.put('/tag', new Response(e.tag))));
+            });
+            self.addEventListener('fetch', (e) => {
+              if (e.request.url.indexOf('plain') !== -1) { return; }
+              e.respondWith(e.preloadResponse.then((pre) =>
+                pre ? pre.text().then((t) =>
+                        new Response('preload:' + t,
+                          { headers: { 'Content-Type': 'text/plain' } }))
+                    : new Response('no-preload',
+                        { headers: { 'Content-Type': 'text/plain' } })));
+            });
+        "#;
+        let (port, hits) = sw_fixture_server(vec![
+            ("/sw.js", "text/javascript", worker.to_string()),
+            ("/page.html", "text/html", "network-page".to_string()),
+            ("/plain.html", "text/html", "plain-network".to_string()),
+        ]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, report) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            const out = document.getElementById('out');
+            navigator.serviceWorker.register('/sw.js').then((reg) => {
+              out.textContent = 'push=' + (typeof PushManager) +
+                '/' + ('pushManager' in reg) +
+                ' periodic=' + ('periodicSync' in reg);
+              return reg.navigationPreload.enable()
+                .then(() => reg.navigationPreload.setHeaderValue('crabby'))
+                .then(() => reg.navigationPreload.getState())
+                .then((state) => {
+                  out.textContent += ' preload=' + state.enabled + '/' + state.headerValue;
+                  return reg.sync.register('outbox');
+                })
+                .then(() => reg.sync.getTags())
+                .then((tags) => {
+                  out.textContent += ' tags=' + tags.length;
+                  return caches.match('/tag');
+                })
+                .then((hit) => hit.text())
+                .then((t) => { out.textContent += ' synced=' + t; });
+            }).catch((e) => { out.textContent = 'err:' + e.message; });
+            "#,
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains("push=undefined/false periodic=false"),
+            "{text}"
+        );
+        assert!(text.contains("preload=true/crabby"), "{text}");
+        assert!(text.contains("tags=0 synced=outbox"), "{text}");
+        // Navigation preload: worker answers from preloadResponse.
+        let fetched = crate::engine::fetch(&format!("{base}/page.html")).unwrap();
+        assert_eq!(fetched.body, "preload:network-page");
+        // No respondWith: the preload response serves directly,
+        // exactly one network hit for the navigation.
+        let before = hits.lock().unwrap().len();
+        let fetched = crate::engine::fetch(&format!("{base}/plain.html")).unwrap();
+        assert_eq!(fetched.body, "plain-network");
+        assert_eq!(hits.lock().unwrap().len(), before + 1);
     }
 }
