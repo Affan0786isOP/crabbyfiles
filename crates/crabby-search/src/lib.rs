@@ -28,6 +28,7 @@ pub mod calc;
 pub mod explain;
 pub mod federation;
 pub mod file_search;
+pub mod index_executor;
 pub mod index_maintenance;
 pub mod installed_apps;
 pub mod model;
