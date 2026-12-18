@@ -4,11 +4,12 @@
 //! - Files can be a **live scan** of a bounded home subset
 //!   (real names/sizes/mtimes) or a labelled demo fixture.
 //! - Suite apps/settings/actions are **catalogs**: the entries
-//!   are real Crabby suite destinations, but launching them
-//!   needs the shell integration that does not exist yet, so
-//!   executing explains that instead of pretending. OS
+//!   are real Crabby suite destinations; executing returns a
+//!   validated host plan the overlay spawns/opens (sibling or
+//!   PATH binary, crabby-shell settings page, system argv
+//!   chains), reporting honestly when nothing is installed. OS
 //!   installed apps are enumerated read-only beside the
-//!   catalog (`crate::installed_apps`).
+//!   catalog (`crate::installed_apps`) and launched by the host.
 //! - Calculator is fully real (own evaluator, copy works).
 //! - Clipboard reads the real Crabby Clipboard store when
 //!   one is supplied (`--clipboard-store`); without it, it is
@@ -187,7 +188,7 @@ impl Provider for AppsProvider {
         SourceStatus::Catalog
     }
     fn note(&self) -> String {
-        "Crabby suite catalog; launching needs shell integration (OS installed apps are enumerated separately)".into()
+        "Crabby suite catalog; Enter launches the sibling/PATH crabby-<app> binary (OS installed apps are enumerated separately)".into()
     }
     fn items(&self, _query: &str) -> Vec<SearchItem> {
         APPS.iter()
@@ -203,7 +204,7 @@ impl Provider for AppsProvider {
                     ItemAction::LaunchApp(id.to_string()),
                     preview(
                         name,
-                        &[desc, "Launching from the overlay needs the Crabby Shell integration; this catalog entry does not start the app yet."],
+                        &[desc, "Enter launches this app (sibling binary next to crabby-search, else PATH); if it is not installed the overlay says so."],
                         &[("Category", "App".into()), ("Source", "Catalog only".into()), ("Binary", format!("crabby-{id}"))],
                     ),
                 )
@@ -359,7 +360,7 @@ impl Provider for SettingsProvider {
         SourceStatus::Catalog
     }
     fn note(&self) -> String {
-        "Settings catalog with crabby-settings:// deep links; overlay Enter explains until the shell hosts it".into()
+        "Settings catalog with crabby-settings:// deep links; Enter spawns crabby-shell on that page".into()
     }
     fn items(&self, _query: &str) -> Vec<SearchItem> {
         SETTINGS.iter()
@@ -375,7 +376,7 @@ impl Provider for SettingsProvider {
                     ItemAction::OpenSetting(id.to_string()),
                     preview(
                         name,
-                        &[desc, "Deep link: crabby-settings://PAGE (the shell resolves it to this settings page; see crabby-shell settings_deeplink). Enter in this overlay still explains instead of opening until the shell hosts the overlay."],
+                        &[desc, "Deep link: crabby-settings://PAGE (the shell resolves it to this settings page; see crabby-shell settings_deeplink). Enter spawns crabby-shell --settings-page=PAGE."],
                         &[("Category", "Setting".into()), ("Source", "Catalog only".into()), ("Deep link", format!("crabby-settings://{id}"))],
                     ),
                 )
@@ -421,58 +422,58 @@ const ACTIONS: &[(&str, &str, &str, &[&str], bool)] = &[
     (
         "lock-screen",
         "Lock screen",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["lock", "sign out"],
-        false,
+        true,
     ),
     (
         "sleep",
         "Sleep",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["suspend", "power"],
-        false,
+        true,
     ),
     (
         "restart",
         "Restart",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["reboot", "power"],
-        false,
+        true,
     ),
     (
         "shut-down",
         "Shut down",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["power off"],
-        false,
+        true,
     ),
     (
         "empty-trash",
         "Empty trash",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["recycle bin", "delete"],
-        false,
+        true,
     ),
     (
         "screenshot",
         "Take a screenshot",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["capture", "snip"],
-        false,
+        true,
     ),
     (
         "new-folder",
         "New folder in CrabbyFiles",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["create", "directory"],
-        false,
+        true,
     ),
     (
         "open-terminal-here",
         "Open terminal in home folder",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["shell", "console"],
-        false,
+        true,
     ),
 ];
 
@@ -490,7 +491,7 @@ impl Provider for ActionsProvider {
         SourceStatus::Catalog
     }
     fn note(&self) -> String {
-        "Theme and clear-recents work now; system actions need shell integration".into()
+        "Theme/clear-recents run in the overlay; system actions run via the host backend (loginctl/systemctl, confirmed when destructive)".into()
     }
     fn items(&self, _query: &str) -> Vec<SearchItem> {
         ACTIONS.iter()
@@ -498,7 +499,7 @@ impl Provider for ActionsProvider {
                 let body = if *wired {
                     "This action runs inside the overlay right away."
                 } else {
-                    "Catalog entry only: the shell/OS hookup for this action does not exist yet, so Enter explains instead of acting."
+                    "Enter runs this via the host backend (allowlisted argv chain); a missing tool is reported, never faked."
                 };
                 item(
                     format!("actions:{id}"),

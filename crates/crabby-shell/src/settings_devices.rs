@@ -13,15 +13,16 @@
 //!   tests run against a fixture tree.
 //! - Preferences only persist to config until a backend applies
 //!   them; their rows/outcomes say "stored".
-//! - Pairing, connecting, adding a printer, scanning, camera
-//!   preview, pen calibration and USB eject need BlueZ / CUPS /
-//!   SANE / V4L2 / udisks wiring that does not exist yet. Those
-//!   actions return [`OutcomeStatus::BackendRequired`] with an
-//!   [`Effect`] describing the request for the shell/backend to
-//!   perform. They never fake success: a pair request does not
-//!   mark a device paired, an add-printer request does not invent
-//!   a queue. Real state changes arrive later through
-//!   [`PairingList::apply_backend_event`] once BlueZ is wired.
+//! - Pairing, connecting, printer discovery, scanning, camera
+//!   probe, pen enumeration and USB eject return an [`Effect`]
+//!   that [`execute_effect`] runs through allowlisted
+//!   unprivileged tools (bluetoothctl / lpinfo / lpadmin / lp /
+//!   scanimage / v4l2-ctl / libinput / udisksctl) with parsed,
+//!   honest outcomes: discovery/probe results are labelled as
+//!   such, a missing tool is `Unavailable`, and bluetoothctl's
+//!   exit-0 failures are caught from its output. The model
+//!   itself never fakes success: a pair request does not mark a
+//!   device paired until the executor confirms it.
 //! - Agent-initiated actions go through [`Policy`] permissions;
 //!   sensitive ones (pair/forget, printer management, camera,
 //!   eject) additionally need explicit user confirmation. Every
@@ -157,7 +158,8 @@ pub enum Support {
     LiveReadOnly,
     /// Persisted to config; nothing applies it yet.
     StoredPreference,
-    /// Needs a backend (BlueZ/CUPS/SANE/V4L2/udisks) not wired yet.
+    /// Runs through the allowlisted device backend executor
+    /// (BlueZ/CUPS/SANE/V4L2/udisks) on confirm.
     BackendRequired,
     /// Not available on this system at all.
     Unsupported,
@@ -168,7 +170,7 @@ impl Support {
         match self {
             Support::LiveReadOnly => "live, read-only",
             Support::StoredPreference => "stored preference",
-            Support::BackendRequired => "backend not wired yet",
+            Support::BackendRequired => "backend executor",
             Support::Unsupported => "not supported here",
         }
     }
@@ -1574,9 +1576,9 @@ pub fn rows(
                     "bluetooth.enabled",
                     "Bluetooth",
                     if snap.bluetooth_blocked() {
-                        "Radio is rfkill-blocked; preference stored, BlueZ not wired"
+                        "Radio is rfkill-blocked; unblock it to power the adapter"
                     } else {
-                        "Stored preference; BlueZ power control not wired"
+                        "Shares the core Bluetooth backend (bluetoothctl/rfkill)"
                     },
                     RowKind::Toggle {
                         on: cfg.bluetooth_enabled,
@@ -1588,7 +1590,7 @@ pub fn rows(
                     section,
                     "bluetooth.discoverable",
                     "Discoverable",
-                    "Stored preference; off by default for privacy",
+                    "Applied via bluetoothctl discoverable; off by default for privacy",
                     RowKind::Toggle {
                         on: cfg.bluetooth_discoverable,
                         locked: !cfg.bluetooth_enabled,
@@ -1600,8 +1602,8 @@ pub fn rows(
                     "bluetooth.scan",
                     "Add device",
                     format!(
-                        "Scan for {}s; needs BlueZ backend",
-                        cfg.bluetooth_scan_timeout_secs
+                        "Runs bluetoothctl scan for up to {}s and lists discovered devices",
+                        cfg.bluetooth_scan_timeout_secs.min(30)
                     ),
                     RowKind::Action {
                         button: "Scan".into(),
@@ -1614,7 +1616,7 @@ pub fn rows(
                     section,
                     "bluetooth.none",
                     "No paired or discovered devices",
-                    "Pairing list fills in once the BlueZ backend is wired",
+                    "Run Scan to discover nearby Bluetooth devices (bluetoothctl backend)",
                     RowKind::Info("—".into()),
                     Support::BackendRequired,
                 ));
@@ -1650,7 +1652,7 @@ pub fn rows(
                 section,
                 "usb.eject",
                 "Safely remove",
-                "Eject needs udisks backend",
+                "Powers off the USB storage device via udisksctl",
                 RowKind::Action {
                     button: "Eject…".into(),
                 },
@@ -1665,7 +1667,7 @@ pub fn rows(
                     section,
                     "printers.let_system_manage",
                     "Let the system manage my default printer",
-                    "Stored preference; CUPS default not read yet",
+                    "Stored preference; CUPS queue default is read by the core Printers page",
                     RowKind::Toggle {
                         on: cfg.let_system_manage_printer,
                         locked: false,
@@ -1678,7 +1680,7 @@ pub fn rows(
                 section,
                 "printers.add",
                 "Add a printer",
-                "Needs CUPS backend",
+                "Discovers printer devices via CUPS (lpinfo -v); queue creation needs a driver choice",
                 RowKind::Action {
                     button: "Add printer…".into(),
                 },
@@ -1690,7 +1692,7 @@ pub fn rows(
                 section,
                 "scanners.scan",
                 "Scan a document",
-                "Needs SANE backend",
+                "Discovers SANE scanners (scanimage -L), then scans to a PNG",
                 RowKind::Action {
                     button: "Scan…".into(),
                 },
@@ -1718,7 +1720,7 @@ pub fn rows(
                 section,
                 "cameras.preview",
                 "Camera preview",
-                "Needs V4L2 capture backend",
+                "Probes the camera formats via v4l2-ctl (no frames captured yet)",
                 RowKind::Action {
                     button: "Preview…".into(),
                 },
@@ -1761,7 +1763,7 @@ pub fn rows(
                 section,
                 "pens.calibrate",
                 "Calibrate pen",
-                "Needs libinput/compositor backend",
+                "Enumerates pen devices via libinput; calibration is compositor work",
                 RowKind::Action {
                     button: "Calibrate…".into(),
                 },
@@ -1847,7 +1849,7 @@ pub fn rows(
                 section,
                 "defaults.bluetooth_audio",
                 "Default Bluetooth audio",
-                "From the pairing list; audio routing backend not wired",
+                "From the pairing list; audio routing follows the Sound page",
                 RowKind::Info(
                     bt_audio
                         .map(|d| d.name.clone())
@@ -2152,6 +2154,468 @@ impl OutcomeStatus {
     }
 }
 
+// ------------------------------------------------------------------
+// Effect executor: real unprivileged backends
+// ------------------------------------------------------------------
+
+/// Programs the executor may spawn. Seat-user tools only;
+/// sudo/doas/pkexec are deliberately absent.
+pub const DEVICE_BACKEND_PROGRAMS: &[&str] = &[
+    "bluetoothctl",
+    "lpinfo",
+    "lpadmin",
+    "lp",
+    "scanimage",
+    "v4l2-ctl",
+    "libinput",
+    "udisksctl",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectStatus {
+    /// Backend ran and its output confirms the effect (or a
+    /// discovery/probe completed and is reported as such).
+    Applied,
+    /// Tool missing or backend absent; nothing changed.
+    Unavailable,
+    /// Tool ran and reported failure.
+    Failed,
+    /// Refused before spawning (bad id, no honest mapping).
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectOutcome {
+    pub status: EffectStatus,
+    pub message: String,
+    pub argv: Vec<String>,
+    /// Bluetooth devices a scan discovered: (MAC, name).
+    pub discovered: Vec<(String, String)>,
+}
+
+impl EffectOutcome {
+    fn new(status: EffectStatus, message: String, argv: Vec<String>) -> Self {
+        Self {
+            status,
+            message,
+            argv,
+            discovered: Vec::new(),
+        }
+    }
+    pub fn applied(&self) -> bool {
+        self.status == EffectStatus::Applied
+    }
+}
+
+fn valid_queue_name(id: &str) -> bool {
+    // CUPS queue names: no spaces/slashes, and sysfs ids
+    // (lp0, 1-2) are not queue names.
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && !(id.starts_with("lp") && id.len() > 2 && id[2..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn valid_sane_device(id: &str) -> bool {
+    // SANE device names look like `epson2:libusb:001:002` or
+    // `airscan:e0:Scanner`; a bare sysfs USB id is not one.
+    id.contains(':')
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+}
+
+fn valid_block_name(id: &str) -> bool {
+    (id.starts_with("sd")
+        || id.starts_with("nvme")
+        || id.starts_with("mmcblk")
+        || id.starts_with("vd"))
+        && id.len() <= 32
+        && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Exact argv for an effect, or a refusal reason. Pure:
+/// validation happens here so a crafted id never reaches a
+/// command line. `scan_output` is where a SANE scan writes
+/// (required for a real scan; without it the effect degrades
+/// to SANE device discovery, labelled as such).
+/// `sysfs_root` resolves a USB sysfs id to its block device
+/// for eject.
+pub fn effect_argv(
+    effect: &Effect,
+    sysfs_root: &Path,
+    scan_output: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match effect {
+        Effect::None | Effect::PersistConfig => Err("no backend effect to execute".into()),
+        Effect::RequestBluetoothScan { timeout_secs } => Ok(vec![
+            "bluetoothctl".into(),
+            "--timeout".into(),
+            timeout_secs.clamp(&1, &30).to_string(),
+            "scan".into(),
+            "on".into(),
+        ]),
+        Effect::BluezPair { address } => {
+            let mac = normalize_mac_address(address)
+                .ok_or_else(|| format!("bad Bluetooth address: {address}"))?;
+            Ok(argv(&["bluetoothctl", "pair", &mac]))
+        }
+        Effect::BluezConnect { address } => {
+            let mac = normalize_mac_address(address)
+                .ok_or_else(|| format!("bad Bluetooth address: {address}"))?;
+            Ok(argv(&["bluetoothctl", "connect", &mac]))
+        }
+        Effect::BluezDisconnect { address } => {
+            let mac = normalize_mac_address(address)
+                .ok_or_else(|| format!("bad Bluetooth address: {address}"))?;
+            Ok(argv(&["bluetoothctl", "disconnect", &mac]))
+        }
+        Effect::BluezForget { address } => {
+            let mac = normalize_mac_address(address)
+                .ok_or_else(|| format!("bad Bluetooth address: {address}"))?;
+            Ok(argv(&["bluetoothctl", "remove", &mac]))
+        }
+        // Discovery only: creating a queue needs a device URI
+        // plus a driver choice, which this effect does not
+        // carry; the outcome lists what CUPS can see.
+        Effect::CupsAddPrinter => Ok(argv(&["lpinfo", "-v"])),
+        Effect::CupsRemovePrinter { id } => {
+            if !valid_queue_name(id) {
+                return Err(format!(
+                    "{id} is a hardware id, not a CUPS queue name; refusing lpadmin"
+                ));
+            }
+            Ok(argv(&["lpadmin", "-x", id]))
+        }
+        Effect::CupsTestPage { id } => {
+            if !valid_queue_name(id) {
+                return Err(format!(
+                    "{id} is a hardware id, not a CUPS queue name; refusing lp"
+                ));
+            }
+            let testprint = "/usr/share/cups/data/testprint";
+            if !Path::new(testprint).is_file() {
+                return Err(format!(
+                    "CUPS test page {testprint} not installed; nothing printed"
+                ));
+            }
+            Ok(argv(&["lp", "-d", id, testprint]))
+        }
+        Effect::SaneScan { id } => match scan_output {
+            Some(out) if valid_sane_device(id) => Ok(vec![
+                "scanimage".into(),
+                "-d".into(),
+                id.clone(),
+                "--format=png".into(),
+                format!("--output-file={}", out.display()),
+            ]),
+            _ => Ok(argv(&["scanimage", "-L"])),
+        },
+        Effect::CameraPreview { id } => {
+            if !(id.starts_with("video")
+                && id[5..].bytes().all(|b| b.is_ascii_digit())
+                && id.len() > 5)
+            {
+                return Err(format!(
+                    "{id} is not a V4L2 node (videoN); camera not probed"
+                ));
+            }
+            Ok(vec![
+                "v4l2-ctl".into(),
+                "-d".into(),
+                format!("/dev/{id}"),
+                "--list-formats-ext".into(),
+            ])
+        }
+        // Calibration itself is compositor work; libinput
+        // enumeration is the honest probe available here.
+        Effect::PenCalibrate { .. } => Ok(argv(&["libinput", "list-devices"])),
+        Effect::EjectUsb { id } => {
+            let block = if valid_block_name(id) {
+                Some(id.clone())
+            } else {
+                find_usb_block_device(sysfs_root, id)
+            };
+            match block {
+                Some(name) => Ok(vec![
+                    "udisksctl".into(),
+                    "power-off".into(),
+                    "-b".into(),
+                    format!("/dev/{name}"),
+                ]),
+                None => Err(format!(
+                    "no block device under USB {id}; nothing ejected (unmount it from Storage first if it is mounted)"
+                )),
+            }
+        }
+    }
+}
+
+/// Find the first block device name (`sdb`, `nvme0n1`, ...)
+/// under a USB sysfs device, bounded walk. Partitions
+/// (`sdb1`) are skipped in favour of the whole disk.
+pub fn find_usb_block_device(sysfs_root: &Path, usb_id: &str) -> Option<String> {
+    if usb_id.is_empty()
+        || usb_id.contains('/')
+        || usb_id.contains("..")
+        || !usb_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return None;
+    }
+    let root = sysfs_root.join("bus/usb/devices").join(usb_id);
+    let mut stack = vec![(root, 0usize)];
+    let mut found: Vec<String> = Vec::new();
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 6 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = file_name(&path);
+            if name == "block" {
+                for child in sorted_children(&path) {
+                    let dev = file_name(&child);
+                    if valid_block_name(&dev) {
+                        found.push(dev);
+                    }
+                }
+            } else if path.is_dir() && !path.is_symlink() {
+                stack.push((path, depth + 1));
+            }
+        }
+        if found.len() > 16 {
+            break;
+        }
+    }
+    found.sort();
+    // Whole disks sort before their partitions (sdb < sdb1).
+    found.into_iter().next()
+}
+
+/// Parse `bluetoothctl scan on` output: `[NEW] Device
+/// AA:BB:.. Name` and plain `Device AA:BB:.. Name` lines,
+/// deduped by MAC, bounded.
+pub fn parse_bluetooth_scan(stdout: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in stdout.lines() {
+        let clean: String = line.chars().filter(|c| !c.is_control()).collect();
+        let Some(rest) = clean.split("Device ").nth(1) else {
+            continue;
+        };
+        let mut parts = rest.splitn(2, ' ');
+        let Some(mac) = parts.next().and_then(normalize_mac_address) else {
+            continue;
+        };
+        let name = parts.next().unwrap_or("").trim().to_string();
+        if let Some(existing) = out.iter_mut().find(|(m, _)| *m == mac) {
+            if existing.1.is_empty() && !name.is_empty() {
+                existing.1 = name;
+            }
+        } else if out.len() < 64 {
+            out.push((mac, name));
+        }
+    }
+    out
+}
+
+/// Parse `lpinfo -v` device URIs (`network ipp://...`,
+/// `direct usb://...`).
+pub fn parse_lpinfo_devices(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .filter(|uri| uri.contains("://"))
+        .take(64)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parse `scanimage -L`: ``device `name' is a description``.
+pub fn parse_scanimage_devices(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|l| {
+            let start = l.find('`')? + 1;
+            let end = l[start..].find('\'')? + start;
+            Some(l[start..end].to_string())
+        })
+        .filter(|d| valid_sane_device(d))
+        .take(32)
+        .collect()
+}
+
+/// Execute one effect through the allowlisted backend.
+/// `runner` is `settings_backends::CommandRunner` (argv only,
+/// timeout-capped); tests inject `MockRunner`.
+pub fn execute_effect(
+    effect: &Effect,
+    runner: &dyn crate::settings_backends::CommandRunner,
+    sysfs_root: &Path,
+    scan_output: Option<&Path>,
+) -> EffectOutcome {
+    let argv = match effect_argv(effect, sysfs_root, scan_output) {
+        Ok(argv) => argv,
+        Err(reason) => return EffectOutcome::new(EffectStatus::Refused, reason, Vec::new()),
+    };
+    if !DEVICE_BACKEND_PROGRAMS.contains(&argv[0].as_str()) {
+        return EffectOutcome::new(
+            EffectStatus::Refused,
+            format!("{} is not an allowlisted device backend", argv[0]),
+            argv,
+        );
+    }
+    let out = match runner.run(&argv) {
+        Ok(out) => out,
+        Err(e) => {
+            return EffectOutcome::new(
+                EffectStatus::Unavailable,
+                format!("{} unavailable: {e}; nothing changed", argv[0]),
+                argv,
+            )
+        }
+    };
+    let stdout = out.stdout.trim();
+    let stderr = out.stderr.trim();
+    // bluetoothctl exits 0 on many failures; its words decide.
+    let bt_failed = stdout.contains("Failed to")
+        || stdout.contains("not available")
+        || stdout.contains("No default controller");
+    if !out.success || bt_failed {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout.lines().last().unwrap_or(stdout)
+        } else {
+            "no output"
+        };
+        return EffectOutcome::new(
+            EffectStatus::Failed,
+            format!("{} failed: {}", argv.join(" "), detail),
+            argv,
+        );
+    }
+    let message = match effect {
+        Effect::RequestBluetoothScan { .. } => {
+            let discovered = parse_bluetooth_scan(stdout);
+            let mut outcome = EffectOutcome::new(
+                EffectStatus::Applied,
+                if discovered.is_empty() {
+                    "Bluetooth scan finished; no devices discovered".into()
+                } else {
+                    format!(
+                        "Bluetooth scan found {} device(s): {}",
+                        discovered.len(),
+                        discovered
+                            .iter()
+                            .take(6)
+                            .map(|(mac, name)| {
+                                if name.is_empty() {
+                                    mac.clone()
+                                } else {
+                                    format!("{name} ({mac})")
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                },
+                argv,
+            );
+            outcome.discovered = discovered;
+            return outcome;
+        }
+        Effect::BluezPair { address } => {
+            if stdout.contains("Pairing successful") {
+                format!("Paired with {address} (bluetoothctl)")
+            } else {
+                format!("bluetoothctl pair {address} ran; pairing not confirmed in output")
+            }
+        }
+        Effect::BluezConnect { address } => {
+            if stdout.contains("Connection successful") {
+                format!("Connected to {address} (bluetoothctl)")
+            } else {
+                format!("bluetoothctl connect {address} ran; connection not confirmed in output")
+            }
+        }
+        Effect::BluezDisconnect { address } => {
+            format!("Disconnected {address} (bluetoothctl)")
+        }
+        Effect::BluezForget { address } => {
+            format!("Forgot {address} (bluetoothctl remove)")
+        }
+        Effect::CupsAddPrinter => {
+            let devices = parse_lpinfo_devices(stdout);
+            if devices.is_empty() {
+                "CUPS discovery (lpinfo -v) found no printer devices; no queue created".into()
+            } else {
+                format!(
+                    "CUPS discovery found {} device(s): {}; no queue created yet (driver choice still needed)",
+                    devices.len(),
+                    devices.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+                )
+            }
+        }
+        Effect::CupsRemovePrinter { id } => format!("Removed CUPS queue {id} (lpadmin -x)"),
+        Effect::CupsTestPage { id } => {
+            format!(
+                "Test page queued on {id} ({})",
+                stdout.lines().next().unwrap_or("lp")
+            )
+        }
+        Effect::SaneScan { id } => {
+            if argv.iter().any(|a| a == "-L") {
+                let devices = parse_scanimage_devices(stdout);
+                if devices.is_empty() {
+                    "SANE discovery (scanimage -L) found no scanners; nothing scanned".into()
+                } else {
+                    format!(
+                        "SANE found {} scanner(s): {}; scan again with a SANE device to write a PNG",
+                        devices.len(),
+                        devices.join(", ")
+                    )
+                }
+            } else {
+                format!(
+                    "Scanned with {id} to {}",
+                    scan_output
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                )
+            }
+        }
+        Effect::CameraPreview { id } => {
+            let formats = stdout.matches("Pixel Format").count();
+            format!(
+                "Camera /dev/{id} probed via v4l2-ctl: {formats} format(s) listed (probe only, no preview frames captured)"
+            )
+        }
+        Effect::PenCalibrate { id } => {
+            let devices = stdout.matches("Device:").count();
+            format!(
+                "libinput lists {devices} input device(s); pen {id} calibration itself is compositor work and was not run"
+            )
+        }
+        Effect::EjectUsb { id } => {
+            format!(
+                "Ejected USB {id} via udisksctl power-off ({})",
+                argv.join(" ")
+            )
+        }
+        Effect::None | Effect::PersistConfig => "nothing to execute".into(),
+    };
+    EffectOutcome::new(EffectStatus::Applied, message, argv)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionOutcome {
     pub status: OutcomeStatus,
@@ -2400,7 +2864,7 @@ impl DevicesState {
                     &action,
                     now_unix,
                     format!(
-                        "Bluetooth {} (stored; BlueZ power control not wired)",
+                        "Bluetooth {} (core backend applies it)",
                         if *on { "on" } else { "off" }
                     ),
                 )
@@ -2420,7 +2884,7 @@ impl DevicesState {
                     &action,
                     now_unix,
                     format!(
-                        "Discoverable {} (stored; BlueZ not wired)",
+                        "Discoverable {} (bluetoothctl applies it on confirm)",
                         if *on { "on" } else { "off" }
                     ),
                 )
@@ -2439,7 +2903,7 @@ impl DevicesState {
                     actor,
                     &action,
                     now_unix,
-                    "Scan requested; BlueZ backend not wired, no devices discovered yet".into(),
+                    "Scan queued for the bluetoothctl backend executor".into(),
                     Effect::RequestBluetoothScan {
                         timeout_secs: timeout,
                     },
@@ -2480,7 +2944,7 @@ impl DevicesState {
                             actor,
                             &action,
                             now_unix,
-                            format!("Pairing with {name} requested; BlueZ backend not wired, not paired yet"),
+                            format!("Pairing with {name} queued for bluetoothctl; not paired until it confirms"),
                             Effect::BluezPair { address: addr },
                         )
                     }
@@ -2497,7 +2961,7 @@ impl DevicesState {
                             actor,
                             &action,
                             now_unix,
-                            format!("Connect to {name} requested; BlueZ backend not wired"),
+                            format!("Connect to {name} queued for bluetoothctl"),
                             Effect::BluezConnect { address: addr },
                         )
                     }
@@ -2514,7 +2978,7 @@ impl DevicesState {
                             actor,
                             &action,
                             now_unix,
-                            format!("Disconnect {name} requested; BlueZ backend not wired"),
+                            format!("Disconnect {name} queued for bluetoothctl"),
                             Effect::BluezDisconnect { address: addr },
                         )
                     }
@@ -2523,7 +2987,7 @@ impl DevicesState {
                         &action,
                         now_unix,
                         format!(
-                            "Forget {name} requested; BlueZ backend not wired, still in pairing list"
+                            "Forget {name} queued for bluetoothctl; still in pairing list until it confirms"
                         ),
                         Effect::BluezForget { address: addr },
                     ),
@@ -2623,7 +3087,8 @@ impl DevicesState {
                 actor,
                 &action,
                 now_unix,
-                "Add printer requested; CUPS backend not wired, no queue created".into(),
+                "Printer discovery queued for CUPS (lpinfo -v); no queue created by discovery"
+                    .into(),
                 Effect::CupsAddPrinter,
             ),
             Action::RemovePrinter { id } | Action::TestPrint { id } => {
@@ -2640,14 +3105,14 @@ impl DevicesState {
                         actor,
                         &action,
                         now_unix,
-                        "Remove printer requested; CUPS backend not wired".into(),
+                        "Remove printer queued for CUPS (lpadmin -x)".into(),
                         Effect::CupsRemovePrinter { id: id.clone() },
                     ),
                     _ => self.backend(
                         actor,
                         &action,
                         now_unix,
-                        "Test page requested; CUPS backend not wired, nothing printed".into(),
+                        "Test page queued for CUPS (lp)".into(),
                         Effect::CupsTestPage { id: id.clone() },
                     ),
                 }
@@ -2665,7 +3130,7 @@ impl DevicesState {
                     actor,
                     &action,
                     now_unix,
-                    "Scan requested; SANE backend not wired, nothing scanned".into(),
+                    "Scan queued for SANE (scanimage)".into(),
                     Effect::SaneScan { id: id.clone() },
                 )
             }
@@ -2682,7 +3147,7 @@ impl DevicesState {
                     actor,
                     &action,
                     now_unix,
-                    "Camera preview requested; V4L2 backend not wired, camera not opened".into(),
+                    "Camera probe queued for v4l2-ctl; camera not opened for preview".into(),
                     Effect::CameraPreview { id: id.clone() },
                 )
             }
@@ -2699,7 +3164,7 @@ impl DevicesState {
                     actor,
                     &action,
                     now_unix,
-                    "Pen calibration requested; libinput backend not wired".into(),
+                    "Pen enumeration queued for libinput; calibration is compositor work".into(),
                     Effect::PenCalibrate { id: id.clone() },
                 )
             }
@@ -2716,7 +3181,7 @@ impl DevicesState {
                     actor,
                     &action,
                     now_unix,
-                    "Eject requested; udisks backend not wired, device not ejected".into(),
+                    "Eject queued for udisksctl power-off".into(),
                     Effect::EjectUsb { id: id.clone() },
                 )
             }
@@ -3022,8 +3487,13 @@ mod tests {
                 if row.support == Support::BackendRequired {
                     assert!(
                         row.desc.contains("backend")
-                            || row.desc.contains("not wired")
-                            || row.desc.contains("pending"),
+                            || row.desc.contains("bluetoothctl")
+                            || row.desc.contains("CUPS")
+                            || row.desc.contains("SANE")
+                            || row.desc.contains("v4l2")
+                            || row.desc.contains("libinput")
+                            || row.desc.contains("udisksctl")
+                            || row.desc.contains("pairing list"),
                         "{}: {}",
                         row.id,
                         row.desc
@@ -3213,5 +3683,151 @@ mod tests {
         }
         assert_eq!(state.audit.entries().len(), 3);
         assert_eq!(state.audit.entries()[0].seq, 3);
+    }
+
+    #[test]
+    fn effect_executor_runs_allowlisted_backends() {
+        use crate::settings_backends::{CommandOutput, MockRunner};
+        let sysfs = Path::new("/nonexistent-sysfs");
+        // Scan: parses + dedupes discovered devices.
+        let runner = MockRunner::new().on(
+            &["bluetoothctl", "--timeout", "30", "scan", "on"],
+            CommandOutput::ok(
+                "[NEW] Device AA:BB:CC:DD:EE:01 Buds\nDevice AA:BB:CC:DD:EE:01 Buds\n[NEW] Device 11:22:33:44:55:66 Keyboard\n",
+            ),
+        );
+        let out = execute_effect(
+            &Effect::RequestBluetoothScan { timeout_secs: 30 },
+            &runner,
+            sysfs,
+            None,
+        );
+        assert!(out.applied(), "{}", out.message);
+        assert_eq!(out.discovered.len(), 2);
+        assert!(out.message.contains("Buds"));
+        // bluetoothctl exit-0 failure is caught from its words.
+        let runner = MockRunner::new().on(
+            &["bluetoothctl", "pair", "AA:BB:CC:DD:EE:01"],
+            CommandOutput::ok("Failed to pair: org.bluez.Error.AuthenticationFailed"),
+        );
+        let out = execute_effect(
+            &Effect::BluezPair {
+                address: "aa-bb-cc-dd-ee-01".into(),
+            },
+            &runner,
+            sysfs,
+            None,
+        );
+        assert_eq!(out.status, EffectStatus::Failed);
+        // Missing tool: unavailable, nothing changed.
+        let runner = MockRunner::new();
+        let out = execute_effect(&Effect::CupsAddPrinter, &runner, sysfs, None);
+        assert_eq!(out.status, EffectStatus::Unavailable);
+        // CUPS discovery lists URIs, creates no queue.
+        let runner = MockRunner::new().on(
+            &["lpinfo", "-v"],
+            CommandOutput::ok("network ipp://printer.local/ipp/print\ndirect usb://HP/OfficeJet\n"),
+        );
+        let out = execute_effect(&Effect::CupsAddPrinter, &runner, sysfs, None);
+        assert!(out.applied() && out.message.contains("2 device(s)"));
+        assert!(out.message.contains("no queue created"));
+        // Hardware ids are refused as queue names before spawning.
+        let runner = MockRunner::new();
+        let out = execute_effect(
+            &Effect::CupsRemovePrinter { id: "lp0".into() },
+            &runner,
+            sysfs,
+            None,
+        );
+        assert_eq!(out.status, EffectStatus::Refused);
+        assert!(runner.calls().is_empty());
+        // SANE: discovery without a SANE id, real scan with one.
+        let runner = MockRunner::new().on(
+            &["scanimage", "-L"],
+            CommandOutput::ok("device `epson2:libusb:001:002' is a Epson scanner\n"),
+        );
+        let out = execute_effect(
+            &Effect::SaneScan { id: "1-2".into() },
+            &runner,
+            sysfs,
+            Some(Path::new("/tmp/scan.png")),
+        );
+        assert!(out.applied() && out.message.contains("epson2:libusb:001:002"));
+        let runner = MockRunner::new().on(
+            &[
+                "scanimage",
+                "-d",
+                "epson2:libusb:001:002",
+                "--format=png",
+                "--output-file=/tmp/scan.png",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = execute_effect(
+            &Effect::SaneScan {
+                id: "epson2:libusb:001:002".into(),
+            },
+            &runner,
+            sysfs,
+            Some(Path::new("/tmp/scan.png")),
+        );
+        assert!(out.applied() && out.message.contains("/tmp/scan.png"));
+        // Camera probe counts formats; non-video ids refused.
+        let runner = MockRunner::new().on(
+            &["v4l2-ctl", "-d", "/dev/video0", "--list-formats-ext"],
+            CommandOutput::ok("\t[0]: 'MJPG'\n\t\tPixel Format: 'MJPG'\n\t[1]: 'YUYV'\n\t\tPixel Format: 'YUYV'\n"),
+        );
+        let out = execute_effect(
+            &Effect::CameraPreview {
+                id: "video0".into(),
+            },
+            &runner,
+            sysfs,
+            None,
+        );
+        assert!(out.applied() && out.message.contains("2 format(s)"));
+        let out = execute_effect(
+            &Effect::CameraPreview { id: "1-2".into() },
+            &MockRunner::new(),
+            sysfs,
+            None,
+        );
+        assert_eq!(out.status, EffectStatus::Refused);
+        // Crafted MAC never reaches argv.
+        assert!(effect_argv(
+            &Effect::BluezPair {
+                address: "AA:BB; rm -rf /".into()
+            },
+            sysfs,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn eject_resolves_usb_block_device_from_sysfs() {
+        use crate::settings_backends::{CommandOutput, MockRunner};
+        let root = std::env::temp_dir().join(format!("crabby-devices-{}", std::process::id()));
+        let block = root.join("bus/usb/devices/1-2/1-2:1.0/host0/target0/block/sdb");
+        std::fs::create_dir_all(&block).unwrap();
+        std::fs::create_dir_all(block.parent().unwrap().join("sdb1")).unwrap();
+        assert_eq!(
+            find_usb_block_device(&root, "1-2").as_deref(),
+            Some("sdb"),
+            "whole disk wins over partition"
+        );
+        assert_eq!(find_usb_block_device(&root, "../etc"), None);
+        let runner = MockRunner::new().on(
+            &["udisksctl", "power-off", "-b", "/dev/sdb"],
+            CommandOutput::ok("Powering off /dev/sdb"),
+        );
+        let out = execute_effect(&Effect::EjectUsb { id: "1-2".into() }, &runner, &root, None);
+        assert!(out.applied(), "{}", out.message);
+        // No block device: refused, nothing spawned.
+        let runner = MockRunner::new();
+        let out = execute_effect(&Effect::EjectUsb { id: "9-9".into() }, &runner, &root, None);
+        assert_eq!(out.status, EffectStatus::Refused);
+        assert!(runner.calls().is_empty());
+        std::fs::remove_dir_all(&root).ok();
     }
 }
