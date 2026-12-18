@@ -242,12 +242,18 @@ fn check_drag_name(name: &str) -> Result<(), String> {
             "drag-drop file name {name:?} ends with a dot or space"
         ));
     }
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    // Win32 strips trailing spaces/dots from each component, so
+    // `con .txt` is CON; COM0/LPT0 are reserved on modern Win32.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0');
+            && stem.as_bytes()[3].is_ascii_digit());
     if reserved {
         return Err(format!(
             "drag-drop file name {name:?} is a reserved device name"
@@ -260,7 +266,13 @@ fn check_drag_name(name: &str) -> Result<(), String> {
 /// boundary, not passed through as opaque bytes: text must be
 /// UTF-8 without terminal escapes, a file list is one base name
 /// per line (same rule as drag-drop), and PNG must carry the PNG
-/// signature. Anything else is refused before a consumer sees it.
+/// signature plus a sane IHDR. Anything else is refused before a
+/// consumer sees it. Clipboard text is user content, so bidi/
+/// format characters are deliberately allowed there (legitimate
+/// RTL text uses them; refusing would corrupt pastes) — unlike
+/// titles/names, which are chrome and refuse them. A consumer
+/// rendering clipboard text must treat it as untrusted plain
+/// text, never as markup or a terminal stream.
 fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> Result<(), String> {
     match format {
         ClipboardFormat::Text => {
@@ -287,11 +299,24 @@ fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> Result<(), S
         }
         ClipboardFormat::Png => {
             const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-            if data.starts_with(PNG_SIGNATURE) {
-                Ok(())
-            } else {
-                Err("clipboard PNG payload lacks the PNG signature".into())
+            if !data.starts_with(PNG_SIGNATURE) {
+                return Err("clipboard PNG payload lacks the PNG signature".into());
             }
+            // Signature alone lets a truncated/hostile header
+            // through: require the IHDR chunk (13-byte body) with
+            // bounded dimensions. Chunk CRCs and IDAT are the
+            // decoder's job; it must still decode defensively.
+            if data.len() < 33 || &data[8..12] != 13u32.to_be_bytes() || &data[12..16] != b"IHDR" {
+                return Err("clipboard PNG payload lacks a well-formed IHDR chunk".into());
+            }
+            let width = u32::from_be_bytes(data[16..20].try_into().unwrap());
+            let height = u32::from_be_bytes(data[20..24].try_into().unwrap());
+            if width == 0 || height == 0 || width > 16384 || height > 16384 {
+                return Err(format!(
+                    "clipboard PNG dimensions {width}x{height} are out of bounds"
+                ));
+            }
+            Ok(())
         }
     }
 }
@@ -945,8 +970,27 @@ mod tests {
         assert!(check_clipboard_payload(ClipboardFormat::FileList, b"a.txt\nb.pdf").is_ok());
         assert!(check_clipboard_payload(ClipboardFormat::FileList, b"/etc/passwd").is_err());
         assert!(check_clipboard_payload(ClipboardFormat::FileList, b"").is_err());
-        assert!(check_clipboard_payload(ClipboardFormat::Png, b"\x89PNG\r\n\x1a\nrest").is_ok());
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&3u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(check_clipboard_payload(ClipboardFormat::Png, &png).is_ok());
         assert!(check_clipboard_payload(ClipboardFormat::Png, b"not a png").is_err());
+        // Signature-only and absurd dimensions refused.
+        assert!(check_clipboard_payload(ClipboardFormat::Png, b"\x89PNG\r\n\x1a\nrest").is_err());
+        let mut huge = png.clone();
+        huge[16..20].copy_from_slice(&99999u32.to_be_bytes());
+        assert!(check_clipboard_payload(ClipboardFormat::Png, &huge).is_err());
+        // Clipboard text is user content: bidi marks allowed
+        // (documented decision), control chars still refused.
+        assert!(check_clipboard_payload(ClipboardFormat::Text, "a\u{202e}b".as_bytes()).is_ok());
+        assert!(check_clipboard_payload(ClipboardFormat::Text, b"a\x1b[31mb").is_err());
+        // COM0/LPT0 and stem-with-trailing-space reserved forms.
+        for bad in ["COM0", "lpt0.txt", "con .txt", "aux .log"] {
+            assert!(check_drag_name(bad).is_err(), "{bad}");
+        }
         // Encode refuses what decode would.
         let bad = AgentMessage::Clipboard {
             guest_to_host: true,

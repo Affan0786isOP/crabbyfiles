@@ -590,7 +590,7 @@ pub struct QmpSession {
     negotiated: bool,
     negotiation_pending: bool,
     pending: BTreeSet<u64>,
-    pub events_seen: Vec<String>,
+    pub events_seen: std::collections::VecDeque<String>,
 }
 
 impl QmpSession {
@@ -695,9 +695,9 @@ impl QmpSession {
                     return Err("QMP event before the greeting".into());
                 }
                 if self.events_seen.len() >= MAX_QMP_EVENTS_KEPT {
-                    self.events_seen.remove(0);
+                    self.events_seen.pop_front();
                 }
-                self.events_seen.push(name.clone());
+                self.events_seen.push_back(name.clone());
                 Ok(format!("event {name}"))
             }
         }
@@ -909,7 +909,10 @@ mod tests {
             .unwrap();
         assert!(summary.contains("guest refused"), "{summary}");
         assert_eq!(s.pending_count(), 0);
-        assert_eq!(s.events_seen, vec!["RESET"]);
+        assert_eq!(
+            s.events_seen,
+            std::collections::VecDeque::from(["RESET".to_string()])
+        );
     }
 
     #[test]
