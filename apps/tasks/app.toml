@@ -31,7 +31,7 @@ status = "not-yet-standalone-released"
 [listing]
 short_description = "CPU, memory and process management in one small pure-Rust task manager."
 long_description_status = "hand-written"
-long_description = "Crabby Tasks shows live CPU, memory, swap, network and disk activity with per-process search, sorting, tree view, details and CSV/JSON export. End, force-kill, suspend/resume and priority changes are confirmation-gated and refuse PID 1, itself and its ancestors. The Startup tab lists login autostart apps per platform and toggles only the user's own entries. Pure Rust on the Crabby UI engine, no frameworks."
+long_description = "Crabby Tasks shows live CPU, memory, swap, network and disk activity with per-process search, sorting, tree view, details and CSV/JSON export. End, force-kill, suspend/resume and priority changes are confirmation-gated and refuse PID 1, itself and its ancestors. The Startup tab lists login autostart apps per platform and toggles only the user's own entries. The Insights tab reports threshold health findings (CPU/memory/swap/load, hot processes, zombies), process-state census and per-user/per-app rollups; findings name processes but nothing is ended automatically. Pure Rust on the Crabby UI engine, no frameworks."
 keywords = ["task manager", "process manager", "system monitor"]
 license = "MIT"
 homepage = "https://crabbyfiles.com"
@@ -56,6 +56,7 @@ honest_limits = [
   "Windows sampler/startup implemented and compile-checked with synthetic-buffer parser tests; not yet verified on real Windows hardware. Registry Run keys and StartupApproved are not read; .lnk targets are not resolved.",
   "macOS sampler/startup compile-checked only; not yet verified on a real Mac.",
   "UI labels, actions, confirmations, headers and search prompts are translated En/Fr/De/Es; longer status sentences and OS error text remain English.",
+  "Insights findings are snapshot heuristics at user thresholds, not a diagnosis; pressure-stall findings need Linux PSI, and health cannot be assessed when the sampler is unavailable (reported as such, never as healthy).",
 ]
 
 [owner]
