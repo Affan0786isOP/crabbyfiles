@@ -28,6 +28,8 @@ Checked against the tree, not against other prose:
   implemented but green ISO run still owed, and
   real-USB proof still owed, manual-only CI with the
   persistence boot test behind an explicit dispatch input;
+- no stale workflow draft (*.yml.draft) survives under
+  packaging/ beside the landed workflow;
 - mechanism strings agree across hook/probe/harness/docs
   (persistence-encryption=luks, the CRABBY_PERSIST_* markers,
   first-boot-done), and the package list really carries
@@ -200,6 +202,16 @@ def check(root):
     if fixture is not None and fixture != "/home/crabby union\n":
         fail("persistence fixture conf is not exactly the home-only line")
 
+    # A workflow draft beside the real workflow drifts silently
+    # (the removed ci-distro-iso.yml.draft still pinned
+    # checkout@v4, no read-only permissions, and the obsolete
+    # host build path). Drafts are not a surface: delete or land.
+    packaging = root / "packaging"
+    if packaging.is_dir():
+        for draft in sorted(packaging.rglob("*.y*ml.draft")):
+            fail(f"{draft.relative_to(root)}: stale workflow draft; "
+                 f"the landed workflow is the only copy")
+
     workflow = read(root, ".github/workflows/distro-iso.yml") or ""
     if "workflow_dispatch" not in workflow:
         fail("distro-iso.yml is no longer manual-dispatch (docs say it is)")
@@ -279,8 +291,15 @@ def self_test(root):
         caught = check(tree)
         assert any("stale claim" in p for p in caught), \
             f"self-test missed a stale claim: {caught}"
-    print("doc-drift self-test: clean tree passes, wrong count "
-          "and stale claim both caught")
+
+        readme.write_text(original)
+        draft = tree / "packaging/distro/ci-distro-iso.yml.draft"
+        draft.write_text("name: stale draft\n")
+        caught = check(tree)
+        assert any("stale workflow draft" in p for p in caught), \
+            f"self-test missed a workflow draft: {caught}"
+    print("doc-drift self-test: clean tree passes, wrong count, "
+          "stale claim and workflow draft all caught")
     return 0
 
 
