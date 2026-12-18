@@ -210,6 +210,23 @@ facts panel shows the same plan state (verified-manifest
 pinned or honestly blocked); bus registration is still
 owed. Nothing is downloaded, copied or installed.
 
+## Install transaction journal + recovery (Leap-16)
+
+`src/txn.rs`: `begin_install` durably journals a pending
+install (`install-txn.txt`: app, from/to versions, pinned
+SHA-256/size from the signature-verified entry) before any
+artifact moves; `commit_install` clears it after state is
+recorded+saved. A journal surviving to next launch means an
+interrupted install: `recover_installs` (CLI
+`--recover-installs [--home <dir>]`) rolls forward when the
+installed artifact verifies against the pinned hash (records
+state), rolls back only the partial to-version when it is
+missing/corrupt, clears an already-recorded journal, and
+refuses (journal kept) on a malformed journal or a third
+recorded version. One transaction at a time. GUI install
+path wiring to begin/commit is still owed; nothing downloads
+or executes.
+
 ## Tests
 
 ```sh

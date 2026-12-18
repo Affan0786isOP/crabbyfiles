@@ -4221,6 +4221,11 @@ Usage:
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
                changes from the persisted state; read-only)
+  crabby-store --recover-installs [--home <dir>]
+               (Leap-16: reconcile a pending install-transaction
+               journal after an interrupted install: roll forward
+               when the artifact verifies, roll back when it does
+               not, refuse on a malformed journal or third version)
   crabby-store --audit-library [--home <dir>] [--reclaim]
                [--manifest-file <signed manifest> --pubkey <64 hex>]
                (re-hash installed/staged artifacts, classify vs
@@ -5132,6 +5137,21 @@ fn run_cli(args: &[String]) -> Option<i32> {
             );
             return Ok(());
         }
+        if has("--recover-installs") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let (report, _state) = recover_installs(&home, now)?;
+            println!("install recovery: {}", report.summary());
+            if matches!(report.outcome, RecoveryOutcome::Refused(_)) {
+                return Err(report.summary());
+            }
+            return Ok(());
+        }
         if has("--audit-library") {
             let home = arg_value(args, "--home")
                 .map(std::path::PathBuf::from)
@@ -5635,6 +5655,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--make-delta",
         "--apply-delta",
         "--audit-library",
+        "--recover-installs",
         "--history",
         "--plan-updates",
         "--resolve-install",
