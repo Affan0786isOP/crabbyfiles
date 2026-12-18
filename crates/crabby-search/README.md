@@ -41,10 +41,10 @@ pretends to be wired when it is not.
 
 | Provider | Status today |
 |---|---|
-| Apps | Catalog of Crabby suite apps. No OS installed-apps scan; launching needs Crabby Shell integration (Enter explains). |
-| Files | **Live bounded scan** of home document folders (depth 3, 4000 entries, names + metadata only) or `--scan-root` by default; with `--index` / `--index-cache PATH` the **persistent CrabbyFiles index** (crawl once, mtime-pruned incremental update, operator + content search: `ext:` `size:` `modified:` `path:` `kind:` `content:`, ranked by name/content/recency, capped at 60k entries / 2k content docs for the overlay, truncation reported). Demo mode uses a labelled fixture. Opening needs shell/CrabbyFiles integration. |
-| Settings | Catalog of 21 settings pages with `crabby-settings://` deep links (shell resolves; overlay Enter explains until shell-hosted). |
-| Actions | Theme switching and clear-recents work now (clear is undoable). System actions (lock, sleep, empty trash…) are catalog-only. |
+| Apps | Catalog of Crabby suite apps plus OS installed-apps enumeration. Enter launches via the validated host plan (allowlisted suite binary; `gio launch`/bare program for installed apps). |
+| Files | **Live bounded scan** of home document folders (depth 3, 4000 entries, names + metadata only) or `--scan-root` by default; with `--index` / `--index-cache PATH` the **persistent CrabbyFiles index** (crawl once, mtime-pruned incremental update, operator + content search: `ext:` `size:` `modified:` `path:` `kind:` `content:`, ranked by name/content/recency, capped at 60k entries / 2k content docs for the overlay, truncation reported). Demo mode uses a labelled fixture. Enter opens folders in CrabbyFiles and files in their default app via the host plan. |
+| Settings | Catalog of 21 settings pages; Enter opens the page in Crabby Shell Settings via its `crabby-settings://` deep link (host plan). |
+| Actions | Theme switching and clear-recents work in-overlay (clear is undoable); lock/sleep/restart/shut down/screenshot/terminal/empty-trash/new-folder run via the validated host plan (destructive ones behind confirmation; demo dry-runs). |
 | Calculator | Fully real: own evaluator, Enter copies the result. |
 | Clipboard | **Live Crabby Clipboard store** with `--clipboard-store PATH` (loaded once at startup, read-only, never rewritten; body-text matching; copy-back works). Sensitive-looking entries are excluded entirely — never shown, searchable, or copyable from Search. Crabby Clipboard has no default store path, so without the flag the provider is honestly not wired and shows no entries; `--demo` uses labelled demo entries. Restart the overlay to refresh after copying new entries. |
 
@@ -78,8 +78,8 @@ audit, and undo — not a network endpoint.
   percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/trig).
 - `agent` — semantic facade: query/execute/undo behind
   permissions, clipboard withholding + sensitive masking,
-  destructive confirmation, audit; catalog executes report
-  `wired: false` instead of claiming success.
+  destructive confirmation, audit; catalog executes return a
+  validated host plan with `wired: false` until the host spawns it.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

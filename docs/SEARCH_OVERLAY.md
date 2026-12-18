@@ -42,19 +42,23 @@ only, the preview pane stays opaque paper in every theme.
 
 | Provider | Status | Reality |
 |---|---|---|
-| Apps | Catalog only | 20 Crabby suite apps with keywords; launching needs Crabby Shell integration. |
-| Installed apps | Live / Not wired yet | OS enumeration (`src/installed_apps.rs`): Linux `.desktop` (XDG dirs incl. Flatpak/Snap exports, `NoDisplay`/`Hidden`/`OnlyShowIn` honored, `Exec=` reduced to the bare program name — arguments never stored), macOS `.app` bundles (`Info.plist` display name/bundle id, background `LSUIElement` skipped, binary-plist fallback to bundle name), Windows Start Menu `.lnk`/`.url` name-only (targets/URLs never read). Bounded (2,000 apps / 512 dirs / depth 4 / 256 KiB per entry), first-root-wins dedupe, control-char sanitized, truncation reported in the note. Enumeration never executes anything; launching still needs shell integration (`wired: false`). |
-| Files | Live scan / Live index / Demo data | Default: real bounded walk at startup: home `Documents`/`Downloads`/`Desktop` (or `--scan-root`), depth 3, 4000-entry cap, names + size + mtime only. With `--index` / `--index-cache PATH`: the persistent CrabbyFiles index (`src/file_search.rs` over `crabby-core`) — crawl once, cache validated against roots, mtime-pruned incremental update on reopen (full refresh also sees in-place edits), operator search (`ext:` `size:` `modified:`/`dm:` `path:` `name:` `kind:` `content:"phrase"`), ranked by name quality + content occurrences + recency with score breakdown, fuzzy fallback for plain typing, overlay caps 60k entries / 2k content docs with truncation reported in the provider note, progress + cooperative cancellation in the library API (cancelled refresh keeps the previous index). Saved searches (named queries) persist via `SavedSearchStore`. `--demo` swaps in a labelled fixture. Opening a file needs shell/CrabbyFiles integration. |
-| Settings | Catalog only | 21 settings pages with keywords (`wifi` → Network), each with a `crabby-settings://` deep link the shell resolves; overlay Enter explains until shell-hosted. |
-| Actions | Mixed | Theme switching and clear-recents are real inside the overlay (clear is undoable). Lock/sleep/restart/shut down/empty trash/screenshot/new folder/terminal-here are catalog-only. |
+| Apps | Catalog + host plan | 20 Crabby suite apps with keywords; Enter launches the installed suite binary via the validated host plan (`agent::host_plan`, allowlisted id-to-binary map, sibling/`PATH` resolution; missing binary is an honest error, demo dry-runs). |
+| Installed apps | Live / Not wired yet | OS enumeration (`src/installed_apps.rs`): Linux `.desktop` (XDG dirs incl. Flatpak/Snap exports, `NoDisplay`/`Hidden`/`OnlyShowIn` honored, `Exec=` reduced to the bare program name — arguments never stored), macOS `.app` bundles (`Info.plist` display name/bundle id, background `LSUIElement` skipped, binary-plist fallback to bundle name), Windows Start Menu `.lnk`/`.url` name-only (targets/URLs never read). Bounded (2,000 apps / 512 dirs / depth 4 / 256 KiB per entry), first-root-wins dedupe, control-char sanitized, truncation reported in the note. Enumeration never executes anything; Enter launches via the host plan (`gio launch` of the absolute `.desktop` entry, else the bare enumerated program with no arguments). |
+| Files | Live scan / Live index / Demo data | Default: real bounded walk at startup: home `Documents`/`Downloads`/`Desktop` (or `--scan-root`), depth 3, 4000-entry cap, names + size + mtime only. With `--index` / `--index-cache PATH`: the persistent CrabbyFiles index (`src/file_search.rs` over `crabby-core`) — crawl once, cache validated against roots, mtime-pruned incremental update on reopen (full refresh also sees in-place edits), operator search (`ext:` `size:` `modified:`/`dm:` `path:` `name:` `kind:` `content:"phrase"`), ranked by name quality + content occurrences + recency with score breakdown, fuzzy fallback for plain typing, overlay caps 60k entries / 2k content docs with truncation reported in the provider note, progress + cooperative cancellation in the library API (cancelled refresh keeps the previous index). Saved searches (named queries) persist via `SavedSearchStore`. `--demo` swaps in a labelled fixture. Enter opens via the host plan: folders in CrabbyFiles, files in their default app (`xdg-open`/`gio open`/`open`, CrabbyFiles `--select=` fallback); relative/`~` paths never plan. |
+| Settings | Catalog + host plan | 21 settings pages with keywords (`wifi` → Network); Enter spawns `crabby-shell --open-settings=crabby-settings://<slug>` (allowlisted slugs only) and closes the overlay on success. |
+| Actions | Mixed | Theme switching and clear-recents are real inside the overlay (clear is undoable). Lock/sleep/restart/shut down/screenshot/terminal-here run fixed allowlisted argv chains via the host plan; empty trash and new folder are host filesystem plans behind the destructive confirmation. Demo dry-runs everything. |
 | Calculator | Live | Own evaluator (`+ - * / % ^`, parens, postfix percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/sin/cos/tan); Enter copies the result via the platform clipboard. No units/variables — that is Crabby Calculator's job. |
 | Clipboard | Live store / Demo data / Not wired yet | With `--clipboard-store PATH`, real Crabby Clipboard history loaded once at startup via `crabby-clipboard`'s public load API (read-only, never saved back; corrupt/sensitive/duplicate drops reported by count in the provider note). Sensitive-looking entries are excluded at the provider boundary — no result field carries them and a secret-substring query matches nothing. Body-text token matching with provider rank hints; caps 50 (empty query) / 100 (query). Crabby Clipboard has no canonical default store path, so without the flag: no entries, labelled not wired. Demo entries under `--demo`; injected entries still accepted for host integration. No watcher: restart to refresh. |
 
 The bounded file scan skips credential-named entries
 (`credentials.json`, `*.pem`, ...) and never lists or descends
-symlinks, so a planted link cannot widen the scan. Executing a catalog item never pretends: the GUI status bar
-and the agent `Execution { wired: false, message }` name the
-missing hookup. There is **no global hotkey, no background
+symlinks, so a planted link cannot widen the scan. Executing
+never pretends: catalog items become a validated host plan
+(allowlisted programs/args, nothing from query text); the GUI
+spawns it and closes on success or stays open with the honest
+failure, demo dry-runs, and the agent
+`Execution { wired: false, host_plan }` hands the plan to its
+host. There is **no global hotkey, no background
 indexer/filesystem watcher (indexing is synchronous at
 startup/refresh), and no window translucency beyond the
 Glass theme's painted chrome** yet.
@@ -84,8 +88,8 @@ following the suite pattern (crabby-clipboard/crabby-services):
 - `execute(id, confirmed, now)` — destructive actions need
   confirmation; copy/theme/clear-recents really act (host
   applies `copy_text`/`theme`); catalog items return
-  `wired: false`. Every attempt is audited; frecency records
-  intent.
+  `wired: false` plus the validated `host_plan` for the host
+  to perform. Every attempt is audited; frecency records intent.
 - `undo(now)` — restores recents after clear-recents.
 - `actions()` / `providers()` — capability and honest-status
   discovery. Not a network endpoint; needs the suite agent
@@ -112,8 +116,9 @@ files).
 
 1. Add `crates/crabby-search` to root workspace members; drop
    the crate's empty `[workspace]` table and its `Cargo.lock`.
-2. Crabby Shell: global hotkey + overlay window placement,
-   app launching, settings deep links, system actions.
+2. Crabby Shell: global hotkey + overlay window placement
+   (app launching, settings deep links and system actions now
+   run from the standalone overlay via the host plan).
 3. CrabbyFiles indexer: done as opt-in (`--index` /
    `--index-cache`); remaining: background indexing + watch
    updates so it can become the default without blocking
@@ -150,5 +155,7 @@ aligned with the shell's 16 categories, each carrying a
 `--open-settings=<link>` / `--settings-page=<slug>` opens
 Settings on that category; row-focus segment validated and
 scrolls that row into view via the registry deep link;
-unknown rows land on the category with an honest status). Overlay Enter for
-settings still explains until the shell hosts the overlay.
+unknown rows land on the category with an honest status).
+Overlay Enter performs that handoff itself via the host plan
+(allowlisted slugs, `crabby-settings://` deep link, close on
+success, demo dry-run).

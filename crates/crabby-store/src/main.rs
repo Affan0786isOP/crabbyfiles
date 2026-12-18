@@ -4513,6 +4513,20 @@ Usage:
                warn; signed relations from the verified
                manifest always apply; plan only, exits
                nonzero when blocked)
+  crabby-store --uninstall-execute --request <app-id> ...
+               [--cascade-dependents] [--remove-orphans]
+               [--depends ...] [--range-depends ...]
+               [--manifest-file <signed manifest> --pubkey <64 hex>]
+               [--home <dir>]
+               (Leap-23: execute the batch on disk —
+               journaled, dependents first, artifacts +
+               records removed, state saved once; unknown
+               files/symlinks refuse the whole batch;
+               superseded/staged copies kept for library
+               reclaim)
+  crabby-store --recover-uninstalls [--home <dir>]
+               (roll a pending uninstall journal forward;
+               refuses, journal kept, on version drift)
   crabby-store --offline-bundle --request <app-id> ...
                --manifest-file <signed manifest> --pubkey <64 hex>
                [--depends <app>:<dependency>[@<min-version>] ...]
@@ -5289,7 +5303,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
-        if has("--uninstall-plan") {
+        if has("--uninstall-plan") || has("--uninstall-execute") {
             // Leap-22: dependency-aware removal plan. Signed
             // relations from the verified manifest (when
             // given) always apply; caller --depends/
@@ -5343,6 +5357,32 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 cascade_dependents: has("--cascade-dependents"),
                 remove_orphans: has("--remove-orphans"),
             };
+            if has("--uninstall-execute") {
+                // Leap-23 on-disk execution: the executor
+                // re-plans from the persisted state at --home,
+                // journals, removes dependents-first, saves
+                // state once. Caller --installed overrides are
+                // refused: execution acts on real records only.
+                if has("--installed") {
+                    return Err(
+                        "--uninstall-execute acts on persisted state; --installed overrides are plan-only"
+                            .into(),
+                    );
+                }
+                let home = arg_value(args, "--home")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(store_home);
+                let report = execute_uninstall_batch(
+                    &home,
+                    &requested,
+                    &relations,
+                    &ranged,
+                    &policy,
+                    now_unix(),
+                )?;
+                print!("{}", report.report_text());
+                return Ok(());
+            }
             let plan = plan_uninstall(
                 &requested,
                 &installed_set(args)?,
@@ -5354,6 +5394,18 @@ fn run_cli(args: &[String]) -> Option<i32> {
             println!("plan only: nothing was removed");
             if !plan.can_proceed() {
                 return Err(format!("uninstall blocked: {}", plan.summary()));
+            }
+            return Ok(());
+        }
+        if has("--recover-uninstalls") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let report = recover_uninstalls(&home, now_unix())?;
+            if report.removed.is_empty() {
+                println!("uninstall recovery: no pending journal");
+            } else {
+                print!("{}", report.report_text());
             }
             return Ok(());
         }
@@ -6088,6 +6140,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--apply-delta",
         "--audit-library",
         "--recover-installs",
+        "--uninstall-plan",
+        "--uninstall-execute",
+        "--recover-uninstalls",
         "--history",
         "--plan-updates",
         "--resolve-install",

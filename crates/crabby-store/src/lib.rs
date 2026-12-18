@@ -137,6 +137,11 @@ pub use channels::{
     ChannelSwitch, OfferDecision, RollbackPlan, RollbackRefusal, UpdatePolicy, VersionHistory,
 };
 pub mod txn;
+pub mod uninstall_exec;
+pub use uninstall_exec::{
+    execute_uninstall_batch, recover_uninstalls, uninstall_txn_path, RemovedApp,
+    UninstallExecReport, UninstallTxn, MAX_UNINSTALL_BATCH, UNINSTALL_TXN_FILE,
+};
 pub mod update_plan;
 pub mod version_range;
 pub use library::{

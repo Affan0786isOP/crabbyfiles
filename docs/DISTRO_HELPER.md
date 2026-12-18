@@ -272,11 +272,155 @@ real partitioning, or booting; the QEMU install harness
   0600 socket in a private directory plus polkit.
 - The polkit action is shipped in the live image but has
   never been exercised against a real polkit daemon.
-- Secure Boot, dual-boot shrink safety, LUKS recovery, and
-  interrupted-install recovery are out of scope here and
-  remain gates 4–5 work.
+- Secure Boot, dual-boot shrink safety and LUKS recovery
+  are out of scope here and remain gates 4–5 work.
+  Interrupted-install recovery has a journal and classifier
+  (next section), but no execution or recovery proof yet;
+  that proof is likewise gates 4–5 work.
 - Nothing here is a hardware claim: probing verdicts are
   fixture- and VM-proven only until gate 5.
+
+## Interrupted-install recovery journal
+
+`crates/crabby-installer/src/install_journal.rs` is the
+record an interrupted install is judged from, plus the
+classifier that judges it. It exists so that a power loss,
+crash or cancelled run never has to be reconstructed from
+guesswork about how far the helper got: either the journal
+proves a safe resume point, or recovery refuses and a human
+decides. Nothing here resumes anything by itself.
+
+What the journal records, and nothing else (no secrets, no
+passphrases, no generated-file contents):
+
+- the sealed manifest digest the run was approved under;
+- the target binding: disk device plus the sealed disk
+  serial/WWN (empty when the probe exposed none, matching
+  the manifest's `disk_serial` rule above);
+- the install mode and the journal phase (`Planned`,
+  `Validated`, `Dispatched`, `Running`, `Completed`,
+  `Failed`, `Aborted`);
+- one entry per job, in plan order: module, the helper
+  table's destructive flag, and the job phase (`Pending`,
+  `Started`, `Done`, `Failed`);
+- a stable failure code when the run failed, if one was
+  recorded.
+
+Storage is guarded the same way as the audit log: writes
+are atomic (same-directory temp file created owner-only
+`0600`, synced, then renamed over the target, so a reader
+sees the old journal or the new one, never a torn half),
+symlinked parent components and symlinked or non-regular
+targets (fifo, device, directory) refuse on both save and
+load, the read is size-bounded, and corrupt, truncated or
+unknown content refuses at parse. A journal that cannot
+be parsed exactly is evidence of nothing; it is refused,
+never repaired by guessing.
+
+The classifier (`classify`) takes the journal plus freshly
+established recovery facts (the digest and serial the
+recovery flow re-probed, and whether the target is still
+present) and returns exactly one verdict:
+
+- `NotStarted` — the journal is still `Planned` or
+  `Validated`, or the run aborted/failed before any
+  destructive-flagged or destructive-class job started
+  or finished; the install can
+  simply be planned and approved afresh.
+- `Resume { from_job }` — resume at the first job not
+  `Done`; earlier jobs, destructive ones included, are
+  recorded done and skipped, and a started or failed job
+  at the resume point is one the idempotency table below
+  proves safe to re-run. Resume still means full
+  re-validation, target re-probing and a fresh
+  authorisation for the same digest and device; the
+  journal is not a standing approval.
+- `Completed` — the journal phase is `Completed`; there
+  is nothing to resume. (Every job `Done` under any other
+  phase is `journal-inconsistent` manual intervention,
+  not silently completed.)
+- `ManualIntervention { reason }` — the recorded state
+  cannot be proven safe to continue (below), including
+  the target no longer being present.
+- `IdentityMismatch { reason }` — a presented manifest
+  digest differs from the sealed one, or the present
+  target does not report the sealed serial. Recovery
+  refuses: the disk now attached does not inherit the
+  interrupted run, however similar it looks.
+
+The never-guess rule governs everything between those
+verdicts. A job recorded `Started` or `Failed` may have
+done none, some or all of its work, and the journal
+cannot tell which. So a started/failed job whose module
+is in the destructive idempotency class (`partition`,
+`luks`), a started/failed job whose module this build
+does not know, and an inconsistent journal (above) all
+classify as `ManualIntervention`, with a stable reason
+code naming the module. The class is a property of the
+module, decided in the classifier, not read off the
+journal's sealed destructive flag — a manifest that
+mislabels `partition` as non-destructive cannot talk
+recovery into resuming past it. Conversely `grub` and
+`persistence` carry the destructive flag in the helper's
+authorisation table yet are idempotent-class here:
+re-running them converges to the sealed state, so an
+interrupted one resumes by re-running, still under the
+fresh authorisation above. The classifier never invents
+a resume point past an unknown outcome, and never treats
+"probably finished" as `Done`.
+
+Idempotency by module (`job_idempotency`) — what a
+`Started`/`Failed` (interrupted) job may do on resume.
+`Done` jobs are never re-run; a `Pending` destructive
+job may still run on resume, but only after the
+re-validation and fresh authorisation above.
+
+| Module | Destructive flag | Class | Interrupted (`Started`/`Failed`) |
+| --- | --- | --- | --- |
+| `partition` | yes | destructive | manual intervention |
+| `luks` | yes | destructive | manual intervention |
+| `mount` | no | transient | resume: re-establish mounts from the sealed plan (runtime state only, nothing persistent to corrupt) |
+| `unpackfs` | no | restartable | resume: re-unpack from the start; the copy overwrites its own output |
+| `machineid` | no | idempotent | resume: re-run converges (no identity is established before first boot) |
+| `fstab` | no | idempotent | resume: rewrite generated config from the sealed plan |
+| `locale` | no | idempotent | resume: rewrite generated config from the sealed plan |
+| `keyboard` | no | idempotent | resume: rewrite generated config from the sealed plan |
+| `users` | no | idempotent | resume: recreate the locked account from the sealed plan (no secret is in the journal) |
+| `displaymanager` | no | idempotent | resume: rewrite generated config from the sealed plan |
+| `grub` | yes | idempotent | resume: re-running converges to the sealed bootloader state |
+| `persistence` | yes | idempotent | resume: re-running converges to the sealed persistence config |
+| `umount` | no | transient | resume: unmount what the recovery flow mounted and verify nothing is left mounted |
+| anything else | unknown | unknown | manual intervention |
+
+`crabby-installer --journal-status PATH` is the read-only
+window onto this: it loads a journal (refusing exactly as
+above, exit 1, file untouched), prints the recorded
+digest, device, serial (or `unprobed`), mode, journal and
+per-job phases and any failure code, then prints the
+classifier's verdict. It does not re-probe the target, so
+when the journal sealed a serial it classifies against
+that recorded value and says so (`identity: not re-probed
+(journal values trusted for classification)`) — the
+printed verdict is about recorded progress, not proof
+that the same disk is still attached. Exit 0 means the
+journal was read, whatever the verdict; the mode writes
+and resumes nothing.
+
+Honest limits: the helper does not yet write this journal
+during a real run — destructive execution is still
+gate-refused, so today the journal, classifier and CLI are
+fixture-proven only. Where the journal lives is unresolved
+design work for gates 3/5: it must survive the
+interruption it describes, yet the target root does not
+exist until after the first destructive jobs, and the
+live medium may be read-only or gone at recovery time;
+placement on the target versus the live medium (and how
+the earliest phases are recorded before either is
+writable) must be settled before any resume is real.
+Power-loss proof — especially mid-destructive-job
+classifying as manual intervention on QEMU (gate 3) and
+real hardware (gate 5) — is owed, and until then no
+interrupted install should be resumed on this evidence.
 
 ## Security review (2026-12-18, glint)
 

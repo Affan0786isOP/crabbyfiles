@@ -12,7 +12,9 @@ pub mod agent;
 pub mod announce;
 pub mod bookmarks;
 pub mod capabilities;
+pub mod charset;
 pub mod color_scheme;
+pub mod command_analytics;
 pub mod compose;
 pub mod drop_quote;
 pub mod env_model;
@@ -24,6 +26,8 @@ pub mod input;
 pub mod keybindings;
 pub mod keyboard;
 pub mod links;
+pub mod macro_plan;
+pub mod mode_report;
 pub mod osc52;
 pub mod panes;
 pub mod paste_guard;
@@ -41,6 +45,7 @@ pub mod tabs;
 pub mod triggers;
 pub mod vt;
 pub mod width;
+pub mod window_ops;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,

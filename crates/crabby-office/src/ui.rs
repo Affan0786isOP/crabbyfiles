@@ -15,7 +15,8 @@ use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
 use crate::sheet::{
-    unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet, SheetClipboard,
+    recalc_workbook, unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet,
+    SheetClipboard,
 };
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
@@ -383,6 +384,7 @@ impl OfficeApp {
         self.sheet_index = index;
         self.sheet_edit = None;
         self.sheet_anchor = None;
+        self.recalc_workbook_ui();
         self.status = format!(
             "Sheet {} of {}: {}. Save writes all sheets (.crabworkbook); Export writes .xlsx and .ods.",
             index + 1,
@@ -406,6 +408,7 @@ impl OfficeApp {
         self.extra_sheets.sort_by_key(|(i, _)| *i);
         self.sheet_index = index;
         self.sheet_edit = None;
+        self.recalc_workbook_ui();
         self.status = format!("Added {}.", self.sheet.name);
     }
 
@@ -447,6 +450,36 @@ impl OfficeApp {
             .position(|(i, _)| *i == self.sheet_index)
             .unwrap_or(0);
         (ordered.into_iter().map(|(_, sh)| sh).collect(), active)
+    }
+
+    /// Workbook recalc (Leap-23 cross-sheet formulas): assemble
+    /// every tab in order, recalculate, write back. Called
+    /// after every Sheets edit so `Sheet2!A1` dependents on
+    /// other tabs refresh immediately.
+    pub fn recalc_workbook_ui(&mut self) {
+        if self.extra_sheets.is_empty() {
+            // Still link self so qualified self-refs and 3-D
+            // single-sheet spans resolve.
+            let mut one = vec![self.sheet.clone()];
+            recalc_workbook(&mut one);
+            self.sheet = one.into_iter().next().unwrap();
+            return;
+        }
+        let mut ordered: Vec<(usize, Sheet)> = self.extra_sheets.clone();
+        ordered.push((self.sheet_index, self.sheet.clone()));
+        ordered.sort_by_key(|(i, _)| *i);
+        let indices: Vec<usize> = ordered.iter().map(|(i, _)| *i).collect();
+        let mut sheets: Vec<Sheet> = ordered.into_iter().map(|(_, sh)| sh).collect();
+        recalc_workbook(&mut sheets);
+        self.extra_sheets.clear();
+        for (index, sheet) in indices.into_iter().zip(sheets) {
+            if index == self.sheet_index {
+                self.sheet = sheet;
+            } else {
+                self.extra_sheets.push((index, sheet));
+            }
+        }
+        self.extra_sheets.sort_by_key(|(i, _)| *i);
     }
 
     pub fn export_payload(&self) -> (String, Vec<u8>) {
@@ -1402,6 +1435,7 @@ impl OfficeApp {
             self.status = "Paste refused: the destination partly overlaps a merged cell.".into();
             return false;
         }
+        self.recalc_workbook_ui();
         let end = CellAddr::new(dest.col + clip.width - 1, dest.row + clip.height - 1);
         self.sheet_anchor = (dest != end).then_some(dest);
         self.sheet.selected = end;
@@ -1430,6 +1464,7 @@ impl OfficeApp {
             self.sheet.fill_right(lo, hi)
         };
         if done {
+            self.recalc_workbook_ui();
             self.sheet_edit = None;
             self.status = format!(
                 "Filled {} {}:{} from its {} {}. Undo reverts.",
@@ -1648,6 +1683,9 @@ impl OfficeApp {
                     AppMode::Sheets => self.sheet.undo(),
                     AppMode::Slides => self.deck.undo(),
                 };
+                if self.mode == AppMode::Sheets {
+                    self.recalc_workbook_ui();
+                }
                 self.status = if done {
                     "Undone.".into()
                 } else {
@@ -1660,6 +1698,9 @@ impl OfficeApp {
                     AppMode::Sheets => self.sheet.redo(),
                     AppMode::Slides => self.deck.redo(),
                 };
+                if self.mode == AppMode::Sheets {
+                    self.recalc_workbook_ui();
+                }
                 self.status = if done {
                     "Redone.".into()
                 } else {
@@ -1781,16 +1822,19 @@ impl OfficeApp {
                     }
                 };
                 self.sheet.set(sel, formula.clone());
+                self.recalc_workbook_ui();
                 self.status = format!("{} {formula} = {}", sel.name(), self.sheet.display(sel));
             }
             (AppMode::Sheets, "insert-row") => {
                 let row = self.sheet.selected.row;
                 self.sheet.insert_row(row);
+                self.recalc_workbook_ui();
                 self.status = format!("Inserted a row at {}. Formula refs shifted.", row + 1);
             }
             (AppMode::Sheets, "delete-row") => {
                 let row = self.sheet.selected.row;
                 self.sheet.delete_row(row);
+                self.recalc_workbook_ui();
                 self.status = format!(
                     "Deleted row {}. Formula refs shifted; refs to it show #REF!.",
                     row + 1
@@ -1799,6 +1843,7 @@ impl OfficeApp {
             (AppMode::Sheets, "delete-col") => {
                 let col = self.sheet.selected.col;
                 self.sheet.delete_col(col);
+                self.recalc_workbook_ui();
                 self.status = format!(
                     "Deleted column {}. Formula refs shifted; refs to it show #REF!.",
                     CellAddr::col_letters(col)
@@ -1807,6 +1852,7 @@ impl OfficeApp {
             (AppMode::Sheets, "clear-cell") => {
                 let sel = self.sheet.selected;
                 self.sheet.set(sel, "");
+                self.recalc_workbook_ui();
                 self.sheet_edit = None;
                 self.status = format!("Cleared {}.", sel.name());
             }
@@ -2337,6 +2383,7 @@ impl OfficeApp {
                         }
                         Some(v) => {
                             self.sheet.set(sel, edit);
+                            self.recalc_workbook_ui();
                             self.status = format!(
                                 "{} = {} (validation {}: {})",
                                 sel.name(),
@@ -2347,6 +2394,7 @@ impl OfficeApp {
                         }
                         None => {
                             self.sheet.set(sel, edit);
+                            self.recalc_workbook_ui();
                             self.status = format!("{} = {}", sel.name(), self.sheet.display(sel));
                         }
                     }

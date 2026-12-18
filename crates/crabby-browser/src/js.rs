@@ -3359,6 +3359,18 @@ pub struct DispatchOutcome {
     pub errors: Vec<String>,
 }
 
+/// One extra field for a dispatched event object
+/// (`animationName`, `elapsedTime`, `propertyName`, ...),
+/// supplied by the shell for Leap-21 animation/transition
+/// events so handlers see the AnimationEvent/TransitionEvent
+/// shape.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventDetailValue {
+    Str(String),
+    Num(f64),
+    Bool(bool),
+}
+
 /// Which global scope an interpreter runs in. A service
 /// worker realm has no DOM: `document`/`window` are absent
 /// (scripts feature-detect on this), `self` is the worker
@@ -3563,6 +3575,19 @@ impl<'d> Interp<'d> {
         key: Option<&str>,
         value: Option<&str>,
     ) -> DispatchOutcome {
+        self.dispatch_event_detailed(target, event_type, key, value, &[])
+    }
+
+    /// [`Interp::dispatch_event`] with extra event-object
+    /// fields (Leap-21 animation/transition events).
+    pub fn dispatch_event_detailed(
+        &mut self,
+        target: Option<&[usize]>,
+        event_type: &str,
+        key: Option<&str>,
+        value: Option<&str>,
+        detail: &[(String, EventDetailValue)],
+    ) -> DispatchOutcome {
         let mut outcome = DispatchOutcome::default();
         if let (Some(path), Some(value)) = (target, value) {
             if let Some(el) = element_at_mut(&mut self.doc.root, path) {
@@ -3678,6 +3703,16 @@ impl<'d> Interp<'d> {
                 if let Some(key) = key {
                     pairs.push(("key".into(), Value::Str(key.to_string())));
                     pairs.push(("code".into(), Value::Str(key.to_string())));
+                }
+                for (name, field) in detail {
+                    pairs.push((
+                        name.clone(),
+                        match field {
+                            EventDetailValue::Str(v) => Value::Str(v.clone()),
+                            EventDetailValue::Num(n) => Value::Num(*n),
+                            EventDetailValue::Bool(b) => Value::Bool(*b),
+                        },
+                    ));
                 }
                 let event = Value::obj(pairs);
                 let this = current
@@ -15623,8 +15658,23 @@ pub fn dispatch_page_event(
     key: Option<&str>,
     value: Option<&str>,
 ) -> (DispatchOutcome, PageRuntime) {
+    dispatch_page_event_detailed(doc, runtime, target, event_type, key, value, &[])
+}
+
+/// [`dispatch_page_event`] with extra event-object fields
+/// (Leap-21: `animationName`/`propertyName`/`elapsedTime`/
+/// `pseudoElement` for animation/transition events).
+pub fn dispatch_page_event_detailed(
+    doc: &mut Document,
+    runtime: PageRuntime,
+    target: Option<&[usize]>,
+    event_type: &str,
+    key: Option<&str>,
+    value: Option<&str>,
+    detail: &[(String, EventDetailValue)],
+) -> (DispatchOutcome, PageRuntime) {
     let mut interp = Interp::with_runtime(doc, runtime);
-    let outcome = interp.dispatch_event(target, event_type, key, value);
+    let outcome = interp.dispatch_event_detailed(target, event_type, key, value, detail);
     // Reflect script effects on title/styles like load does.
     if let Some(title_el) = interp.doc.root.find_first("title") {
         let title = collapse_ws(&title_el.text_content());

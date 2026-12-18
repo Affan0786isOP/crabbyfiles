@@ -43,6 +43,7 @@ use crate::orchestration::{OrchestrationPlan, OrchestrationPolicy};
 use crate::planning::CatchUpPolicy;
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::retention::{plan_prune, PrunePlan, PrunePolicy, SnapshotMeta};
+use crate::signing::{parse_hex_32, verify_job_signatures, SignatureReport, MAX_TRUSTED_KEYS};
 use crate::verify_plan::{
     plan_verification, prune_guard, PruneGuardReport, RestorePointKind, RestorePointMeta,
     VerificationPlan, VerifyEntry, VerifyPolicy,
@@ -554,6 +555,45 @@ impl AgentApi {
             "no state changed",
         );
         Ok(out)
+    }
+
+    /// Manifest signature verification (Leap-23): sidecars +
+    /// parent chain against caller-supplied trusted public
+    /// keys (64 hex each, bounded). Read-only; audited. There
+    /// is deliberately no signing verb: a seed must never pass
+    /// through the facade into audit trails — signing is CLI
+    /// with a seed file. Bus registration is chief-batch work.
+    pub fn verify_signatures(
+        &mut self,
+        job_id: &str,
+        trusted_keys_hex: &[String],
+        now: i64,
+    ) -> Result<SignatureReport, String> {
+        self.read_gate("verify_signatures", now)?;
+        if trusted_keys_hex.len() > MAX_TRUSTED_KEYS {
+            return Err(format!("more than {MAX_TRUSTED_KEYS} trusted keys"));
+        }
+        let mut trusted = Vec::new();
+        for k in trusted_keys_hex {
+            trusted.push(parse_hex_32(k, "trusted key").map_err(|e| e.to_string())?);
+        }
+        let job = self.job(job_id)?.clone();
+        let mut report = verify_job_signatures(&job, &trusted);
+        // Exact counts stay; listed rows are bounded.
+        if report.rows.len() > MAX_AGENT_LIST {
+            report.rows.drain(..report.rows.len() - MAX_AGENT_LIST);
+        }
+        if report.chain_breaks.len() > MAX_AGENT_LIST {
+            report.chain_breaks.truncate(MAX_AGENT_LIST);
+        }
+        self.log(
+            now,
+            "verify_signatures",
+            format!("{job_id}: {}", report.summary()),
+            report.invalid == 0 && report.chain_breaks.is_empty(),
+            "no state changed",
+        );
+        Ok(report)
     }
 
     /// Orchestration wave plan for jobs due now (Leap-22):

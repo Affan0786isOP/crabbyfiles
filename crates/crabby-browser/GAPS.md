@@ -10,18 +10,32 @@ what is real today; this file is the owed list.
   `@layer`/`@container` are subsets/approximations (see
   README).
 - CSS transitions/animations core landed (Leap-20,
-  `src/css_anim.rs`): timing functions (cubic-bezier solver,
-  steps jump terms), `@keyframes` collected by the stylesheet
-  parser, `animation`/`transition` shorthand + longhands in
-  computed style, sampling (phases, fill, direction,
-  fractional/infinite iterations, per-keyframe timing,
-  number/length/angle/color interpolation, discrete
-  fallback) and a transition runtime with spec reversing.
-  Still owed: the paint-loop clock that drives sampled
-  values into layout/paint per frame, so pages do not
-  visibly animate yet; no `animationstart`/`transitionend`
-  events or Web Animations API; `@keyframes` inside
-  conditional group rules collected unconditionally.
+  `src/css_anim.rs`) and the paint-loop clock landed
+  (Leap-21, `src/anim_clock.rs`): the shell ticks a retained
+  runtime before each page layout at a 16ms cadence while
+  anything is active (single wake at a long delay's end,
+  idle pages cost no frames), sampled values drive real
+  layout/paint (width/height/min/max/margin/padding/
+  offsets/font-size/line-height/opacity/color/background/
+  border-width/color/gap/flex-grow/z-index/visibility),
+  transitions trigger on base computed-value changes with
+  spec reversing and cancellation, pause freezes/resumes,
+  spec changes restart, `display: none` cancels, and
+  animation/transition events dispatch into the page realm
+  (`--page cssanim` fixture, `CRABBY_BROWSER_ANIM_MS` pins
+  a frame). Still owed: Web Animations API
+  (`element.animate`/`getAnimations`); `transform` is not
+  modeled on main yet so transform keyframes sample but do
+  not move boxes; `::before`/`::after` animations are not
+  clocked; percentage-vs-px interpolation is same-unit
+  only (no reference box at sample time); element identity
+  is the child-index path, so sibling-shifting DOM
+  mutations can hand an animation to another element;
+  iteration events coalesce to one per tick; a backgrounded
+  page freezes and reconciles in one tick on return;
+  `@keyframes` inside conditional group rules collected
+  unconditionally. Light/Dark/Glass screenshot trio for
+  `--page cssanim` owed (no screenshot sweep in bundle).
 - JavaScript is a subset interpreter (classes/modules/regex/
   async slices); many web apps will not run, heavy JS sites
   may render partially. Not Chrome/Firefox parity, and not

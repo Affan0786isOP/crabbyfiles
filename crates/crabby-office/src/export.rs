@@ -36,8 +36,8 @@ use std::collections::HashMap;
 use crabby_core::ZipWriter;
 
 use crate::sheet::{
-    CellAddr, CellFormat, CellValue, CfKind, CfOp, CfStyle, CfTextOp, CfThreshold, DvKind,
-    DynamicFilterKind, NumFmt, Sheet,
+    recalc_workbook, CellAddr, CellFormat, CellValue, CfKind, CfOp, CfStyle, CfTextOp, CfThreshold,
+    DvKind, DynamicFilterKind, NumFmt, Sheet,
 };
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Table};
 
@@ -1570,6 +1570,11 @@ pub fn export_xlsx(sheets: &[Sheet], active: usize) -> Vec<u8> {
     } else {
         sheets
     };
+    // Workbook recalc on clones so cross-sheet cached values
+    // are correct even if the caller never linked the sheets.
+    let mut owned: Vec<Sheet> = sheets.to_vec();
+    recalc_workbook(&mut owned);
+    let sheets: &[Sheet] = &owned;
     let names = sheet_names(sheets);
     let active = active.min(sheets.len() - 1);
 
@@ -1777,9 +1782,72 @@ fn crabby_formula_to_odf(body: &str) -> String {
         (chars[start..j].iter().collect(), j)
     };
     let is_ref = |s: &str| !s.contains(['_', '.']) && CellAddr::parse(s).is_some();
+    // ODF sheet qualifier for a Crabby sheet name.
+    let odf_sheet = |name: &str| -> String {
+        let bare = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+            && !name.chars().next().unwrap().is_ascii_digit();
+        if bare {
+            format!("${name}")
+        } else {
+            format!("$'{}'", name.replace('\'', "''"))
+        }
+    };
     while i < chars.len() {
         let c = chars[i];
         match c {
+            '\'' => {
+                // 'My Sheet'!A1[:B2] -> [$'My Sheet'.A1:.B2]
+                let mut name = String::new();
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if chars.get(i + 1) == Some(&'\'') {
+                            name.push('\'');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    name.push(chars[i]);
+                    i += 1;
+                }
+                if chars.get(i) == Some(&'!') {
+                    let (cell, next) = read_ident(&chars, i + 1);
+                    if is_ref(&cell) {
+                        if chars.get(next) == Some(&':') {
+                            let (end, after) = read_ident(&chars, next + 1);
+                            if is_ref(&end) {
+                                out.push_str(&format!(
+                                    "[{}.{}:.{}]",
+                                    odf_sheet(&name),
+                                    cell.to_ascii_uppercase(),
+                                    end.to_ascii_uppercase()
+                                ));
+                                i = after;
+                                continue;
+                            }
+                        }
+                        out.push_str(&format!(
+                            "[{}.{}]",
+                            odf_sheet(&name),
+                            cell.to_ascii_uppercase()
+                        ));
+                        i = next;
+                        continue;
+                    }
+                    // Sheet-qualified defined name: ODF named
+                    // ranges are document-scoped; emit the bare
+                    // name (documented in GAPS).
+                    out.push_str(&cell);
+                    i = next;
+                    continue;
+                }
+                out.push_str(&format!("'{name}'"));
+            }
             '"' => {
                 out.push('"');
                 i += 1;
@@ -1804,6 +1872,68 @@ fn crabby_formula_to_odf(body: &str) -> String {
             c if c.is_ascii_alphabetic() || c == '_' || c == '$' => {
                 let (ident, next) = read_ident(&chars, i);
                 let upper = ident.to_ascii_uppercase();
+                if chars.get(next) == Some(&'!') {
+                    // Sheet!A1[:B2] / Sheet!Name
+                    let (cell, after) = read_ident(&chars, next + 1);
+                    if is_ref(&cell) {
+                        if chars.get(after) == Some(&':') {
+                            // A1:B2 or A1:Sheet!B2
+                            let (mut end, mut end_after) = read_ident(&chars, after + 1);
+                            if chars.get(end_after) == Some(&'!') {
+                                let (e2, a2) = read_ident(&chars, end_after + 1);
+                                end = e2;
+                                end_after = a2;
+                            }
+                            if is_ref(&end) {
+                                out.push_str(&format!(
+                                    "[{}.{}:.{}]",
+                                    odf_sheet(&ident),
+                                    cell.to_ascii_uppercase(),
+                                    end.to_ascii_uppercase()
+                                ));
+                                i = end_after;
+                                continue;
+                            }
+                        }
+                        out.push_str(&format!(
+                            "[{}.{}]",
+                            odf_sheet(&ident),
+                            cell.to_ascii_uppercase()
+                        ));
+                        i = after;
+                        continue;
+                    }
+                    out.push_str(&cell);
+                    i = after;
+                    continue;
+                }
+                if chars.get(next) == Some(&':') {
+                    // 3-D Sheet1:Sheet3!A1[:B2]
+                    let (second, after_second) = read_ident(&chars, next + 1);
+                    if !second.is_empty() && chars.get(after_second) == Some(&'!') {
+                        let (cell, after) = read_ident(&chars, after_second + 1);
+                        if is_ref(&cell) {
+                            let mut end = cell.clone();
+                            let mut end_after = after;
+                            if chars.get(after) == Some(&':') {
+                                let (e, a) = read_ident(&chars, after + 1);
+                                if is_ref(&e) {
+                                    end = e;
+                                    end_after = a;
+                                }
+                            }
+                            out.push_str(&format!(
+                                "[{}.{}:{}.{}]",
+                                odf_sheet(&ident),
+                                cell.to_ascii_uppercase(),
+                                odf_sheet(&second),
+                                end.to_ascii_uppercase()
+                            ));
+                            i = end_after;
+                            continue;
+                        }
+                    }
+                }
                 if is_ref(&ident) {
                     // Range `A1:B3` is one bracketed reference.
                     if chars.get(next) == Some(&':') {
@@ -2508,6 +2638,9 @@ pub fn export_ods(sheets: &[Sheet], active: usize) -> Vec<u8> {
     } else {
         sheets
     };
+    let mut owned: Vec<Sheet> = sheets.to_vec();
+    recalc_workbook(&mut owned);
+    let sheets: &[Sheet] = &owned;
     let names = ods_sheet_names(sheets);
     let active = active.min(sheets.len() - 1);
     let title = names.first().cloned().unwrap_or_default();
@@ -5753,6 +5886,19 @@ mod tests {
         assert_eq!(crabby_formula_to_odf("AVG(A1,A2)"), "AVERAGE([.A1];[.A2])");
         assert_eq!(crabby_formula_to_odf("A1&\" \"&B1"), "[.A1]&\" \"&[.B1]");
         assert_eq!(crabby_formula_to_odf("50%+1"), "50%+1");
+        // Leap-23 cross-sheet / 3-D / quoted-sheet refs.
+        assert_eq!(
+            crabby_formula_to_odf("SUM(Data!A1:A3)"),
+            "SUM([$Data.A1:.A3])"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("'My Sheet'!B2+1"),
+            "[$'My Sheet'.B2]+1"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("SUM(Jan:Feb!A1)"),
+            "SUM([$Jan.A1:$Feb.A1])"
+        );
         assert_eq!(
             crabby_formula_to_odf("CONCAT(\"say \"\"hi\"\"\",A1)"),
             "CONCAT(\"say \"\"hi\"\"\";[.A1])"

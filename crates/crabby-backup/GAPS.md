@@ -137,11 +137,25 @@ Honest limits / not yet:
   evaluation is a stated-zone rule engine (fixed/US/EU
   DST), not a tz database and not host-zone detection, and
   due assessment still runs on the UTC template.
-- **Unsigned manifests.** Digest-chained (tamper-evident), not
-  signed: a writer who rewrites every manifest defeats the
-  chain. Snapshot folders are plain; encryption is the
-  `.crabenc` export layer only (PBKDF2-HMAC-SHA256, not
-  memory-hard; no recovery key).
+- **Signed manifests (Leap-23), explicit only.** Ed25519
+  `manifest.sig` sidecars (`src/signing.rs`, CLI
+  `--sign-manifest <job>:<snapshot>` / `--sign-all-manifests
+  <job>` with `--signing-key-file <64-hex seed>`,
+  `--verify-signatures <job> [--trusted-key <hex>...]
+  [--trusted-key-file ...] [--require-signed]`, agent
+  read-only `verify_signatures`): signature binds job +
+  snapshot + manifest SHA-256; verification distinguishes
+  trusted / untrusted-key / unsigned / invalid (tampered
+  manifest, spliced sidecar, forged signature) and checks
+  the parent-digest chain. With no trusted key configured a
+  valid signature reports untrusted, never trusted. Still
+  owed: backups do not auto-sign (no daemon/GUI key custody
+  yet — signing is a deliberate CLI act, seed never passes
+  through the agent), no key generation/rotation UI, bundle
+  export does not carry the sidecar, bus registration owed.
+  Snapshot folders are plain; encryption is the `.crabenc`
+  export layer only (PBKDF2-HMAC-SHA256, not memory-hard;
+  no recovery key).
 - **Cross-job shared store (Leap-20).** Dedup was per job;
   `src/shared_store.rs` now also executes the migration its
   planner describes: CLI `--shared-store-plan <dir>
