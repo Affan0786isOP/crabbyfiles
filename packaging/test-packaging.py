@@ -143,6 +143,17 @@ def test_checker(rows, tmp):
     proc = aur_on_fixture()
     check(proc.returncode == 1 and "desync" in proc.stdout,
           "AUR check fails on desynced .SRCINFO (drift guard)")
+    for script in ("packaging/aur/check-aur.py",
+                   "packaging/check-suite-catalog.py"):
+        for bad in (["--root", ".", "--root", "."],
+                    ["--root=.", "--root=."],
+                    ["--ro", "."]):
+            proc = run([sys.executable, script, *bad])
+            check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+                  f"{script} refuses {bad} rc2")
+        proc = run([sys.executable, script, "--root", str(tmp / "nope")])
+        check(proc.returncode == 1 and "Traceback" not in proc.stderr,
+              f"{script} missing --root tree is clean rc1")
     proc = run([sys.executable, "packaging/check-workspace.py"])
     check(proc.returncode == 0,
           f"workspace metadata pin passes ({proc.stdout.strip()})")
@@ -619,14 +630,32 @@ def test_linux(rows, tmp):
                 ["--uninstall", str(bins / "crabbyfiles")],
                 ["--list-apps", "--uninstall"],
                 ["--uninstall", "--context-menus"],
-                ["--uninstall", f"--bin-dir={bins}"]):
+                ["--uninstall", f"--bin-dir={bins}"],
+                # --help alone only; repeated flags/selections
+                # refuse instead of last-won/union.
+                ["--help", "--uninstall"],
+                ["--uninstall", "--help"],
+                ["--list-apps", "--list-apps"],
+                ["--uninstall", "--uninstall"],
+                ["--context-menus", "--context-menus"],
+                ["--suite", "--suite=all"],
+                ["--suite", "--apps=terminal"],
+                ["--apps=terminal", "--apps=widgets"],
+                [f"--bin-dir={bins}", f"--bin-dir={bins}"],
+                ["--list-apps", "--suite"],
+                ["--list-apps", "--apps=terminal"]):
         proc = run(install + bad, env=env2)
         check(proc.returncode != 0,
               f"linux: rejects {' '.join(bad)}")
 
     # Prefix safety: uninstall rm's under CRABBY_PREFIX, so
     # system/relative prefixes are refused before anything runs.
-    for bad_prefix in ("/", "/usr", "relative/prefix"):
+    for bad_prefix in ("/", "/usr", "relative/prefix",
+                       # System-dir children and spellings that
+                       # would dodge the exact-match check.
+                       "/usr/local", "/etc/crabby", "/usr/",
+                       "//usr/local", "/tmp/../usr/local",
+                       "/tmp/./prefix"):
         bad_env = dict(os.environ, CRABBY_PREFIX=bad_prefix)
         proc = run(install + ["--uninstall"], env=bad_env)
         check(proc.returncode != 0 and
@@ -1372,6 +1401,39 @@ def test_smoke_scripts():
           f"(got {len(fixture)} problems)")
 
 
+def test_app_manifest_args():
+    # Exact argv shapes: extra/unknown args refuse rc2 before any
+    # manifest load, and `generate <slug> extra` writes nothing.
+    script = [sys.executable, "tools/app-manifest/app_manifest.py"]
+    for args in (["check", "extra"], ["summary", "extra"],
+                 ["generate", "files", "extra"], ["generate"],
+                 ["--bogus"], ["check", "check"]):
+        proc = run(script + args)
+        check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+              f"app_manifest {' '.join(args)} refuses rc2 "
+              f"(got {proc.returncode})")
+    proc = run(script + ["check"])
+    check(proc.returncode == 0,
+          f"app_manifest check still passes (got {proc.returncode})")
+def test_render_tools_strict():
+    # Screenshot render tools take no arguments (suite takes app
+    # names); a typoed flag must refuse rc2 before any cargo build
+    # or render, and an unknown suite app must not silently
+    # render nothing and exit 0.
+    cases = [
+        ["python3", "tools/render-compat-screenshots.py", "--bogus"],
+        ["sh", "tools/render-density-screenshots.sh", "--bogus"],
+        ["sh", "tools/render-os-screenshots.sh", "--bogus"],
+        ["bash", "tools/render-scale-screenshots.sh", "--bogus"],
+        ["bash", "tools/render-suite-screenshots.sh", "--bogus"],
+        ["bash", "tools/render-suite-screenshots.sh", "nosuchapp"],
+    ]
+    for argv in cases:
+        r = subprocess.run(argv, cwd=ROOT, capture_output=True,
+                           text=True, timeout=60)
+        check(r.returncode == 2 and "Traceback" not in r.stderr,
+              f"{' '.join(argv[1:])} refuses rc2 "
+              f"(got rc={r.returncode})")
 def test_checker_strict_args(tmp):
     # Bogus/repeated flags are usage errors (rc2), never silently
     # ignored -- a typoed flag must not run the default check,
@@ -1393,6 +1455,22 @@ def test_checker_strict_args(tmp):
               f"strict args rc2: {' '.join(cmd)}")
     check(not (ROOT / "--bogus").exists(),
           "make-icon created no --bogus output directory")
+    # Render/smoke tools: argv was ignored entirely (render-depth
+    # wrote PNGs on --bogus; macos-smoke dropped args past $2 and
+    # empty/flag-shaped values fell through to defaults).
+    proc = run([sys.executable,
+                "crates/crabby-compat/tools/"
+                "render-depth-screenshots.py", "--bogus"])
+    check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+          "strict args rc2: render-depth-screenshots.py --bogus")
+    for args in (["exe", "out", "extra"], [""], ["--bogus"],
+                 ["exe", ""]):
+        proc = run(["bash", str(ROOT / ".github/scripts/"
+                                 "macos-smoke.sh")] + args, cwd=tmp)
+        check(proc.returncode == 2,
+              f"strict args rc2: macos-smoke.sh {args}")
+    check(not (tmp / "out").exists() and not (tmp / "smoke-out").exists(),
+          "macos-smoke refusals created no output directory")
     proc = run([sys.executable, "tools/make-icon.py",
                 str(tmp / "icons"), "16"])
     check(proc.returncode == 0
@@ -1428,6 +1506,8 @@ def main():
         test_gitignore_secrets()
         test_gitattributes(tmp)
         test_smoke_scripts()
+        test_app_manifest_args()
+        test_render_tools_strict()
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)

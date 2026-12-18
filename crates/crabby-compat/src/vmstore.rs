@@ -161,6 +161,16 @@ impl VmRegistry {
                     esc(&lg.shm_path.to_string_lossy()),
                 ));
             }
+            // Named line, not a 10th vm field: #399's guest-agent
+            // socket claimed that position too, and a positional
+            // union would make field 10 ambiguous (Remy, #399).
+            if let Some(socket) = &vm.qmp_socket {
+                out.push_str(&format!(
+                    "qmp-socket\t{}\t{}\n",
+                    esc(&vm.name),
+                    esc(&socket.to_string_lossy()),
+                ));
+            }
             if let Some(fw) = &vm.firmware {
                 out.push_str(&format!(
                     "firmware\t{}\t{}\t{}\t{}\n",
@@ -218,6 +228,11 @@ impl VmRegistry {
                         skipped += 1;
                     }
                 }
+                Some("qmp-socket") => {
+                    if !parse_qmp_socket_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
                 Some("firmware") => {
                     if !parse_firmware_line(&fields, &mut registry) {
                         skipped += 1;
@@ -249,6 +264,8 @@ impl VmRegistry {
 }
 
 fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
+    // 9 fields = pre-QMP-socket registry; 10th field is the
+    // optional QMP socket path (empty = none).
     if fields.len() != 9 {
         return None;
     }
@@ -284,6 +301,7 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         tpm_socket: None,
         disk_path: PathBuf::from(unesc(fields[8])),
         looking_glass: None,
+        qmp_socket: None,
     })
 }
 
@@ -309,6 +327,21 @@ fn parse_looking_glass_line(fields: &[&str], registry: &mut VmRegistry) -> bool 
         width,
         height,
     });
+    true
+}
+
+fn parse_qmp_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    if vm.qmp_socket.is_some() || fields[2].is_empty() {
+        return false;
+    }
+    vm.qmp_socket = Some(PathBuf::from(unesc(fields[2])));
     true
 }
 /// Named `firmware` line (not a vm-line field, so it unions
@@ -558,6 +591,48 @@ mod tests {
                 .width,
             2560
         );
+    }
+
+    #[test]
+    fn qmp_socket_round_trips_and_legacy_lines_parse() {
+        let mut registry = VmRegistry::new();
+        let mut with_qmp = spec("monitored");
+        with_qmp.qmp_socket = Some(PathBuf::from("/run/user/1000/qmp.sock"));
+        registry.add(with_qmp).unwrap();
+        registry.add(spec("plain")).unwrap();
+        let (loaded, skipped) = VmRegistry::parse(&registry.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            loaded.get("monitored").unwrap().qmp_socket,
+            Some(PathBuf::from("/run/user/1000/qmp.sock"))
+        );
+        assert_eq!(loaded.get("plain").unwrap().qmp_socket, None);
+
+        // Pre-QMP 9-field line still loads, with no monitor.
+        let legacy = "vm\told\twindows\t4\t8192\t64\tnat\t1111\t/vm/old.qcow2\n";
+        let (loaded, skipped) = VmRegistry::parse(legacy);
+        assert_eq!(skipped, 0);
+        assert_eq!(loaded.get("old").unwrap().qmp_socket, None);
+
+        // Named line, never a 10th vm field (#399 claimed it too).
+        let text = registry.to_text();
+        assert!(text
+            .lines()
+            .any(|l| l.starts_with("qmp-socket\tmonitored\t/run/user/1000/qmp.sock")));
+        assert!(text
+            .lines()
+            .filter(|l| l.starts_with("vm\t"))
+            .all(|l| l.split('\t').count() == 9));
+        // Hand-edited hostile lines skipped: relative path
+        // (structural), duplicate line, ghost VM.
+        let hostile = format!(
+            "{text}qmp-socket\tplain\trelative.sock\n\
+             qmp-socket\tmonitored\t/run/user/1000/other.sock\n\
+             qmp-socket\tghost\t/run/user/1000/g.sock\n"
+        );
+        let (loaded, skipped) = VmRegistry::parse(&hostile);
+        assert_eq!(loaded.vms.len(), 1);
+        assert_eq!(skipped, 3);
     }
 
     #[test]

@@ -82,10 +82,19 @@ def workspace_binaries(root):
             binaries.setdefault(name, (crate, pkg.group(1) if pkg else None))
     return binaries
 
+class _Once(argparse.Action):
+    """Refuse a repeated flag instead of silently last-winning."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest + "_seen", False):
+            parser.error(f"{option_string} given more than once")
+        setattr(namespace, self.dest + "_seen", True)
+        setattr(namespace, self.dest, values)
+
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=pathlib.Path, default=None)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--root", action=_Once, type=pathlib.Path, default=None)
     args = parser.parse_args()
     root = args.root or pathlib.Path(__file__).resolve().parent.parent
     problems = []
@@ -93,7 +102,12 @@ def main() -> int:
 
     rows = []
     tsv = root / "packaging" / "suite-apps.tsv"
-    for lineno, line in enumerate(tsv.read_text().splitlines(), 1):
+    try:
+        tsv_text = tsv.read_text()
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"suite catalog check FAILED:\n  - cannot read {tsv}: {exc}")
+        return 1
+    for lineno, line in enumerate(tsv_text.splitlines(), 1):
         if not line or line.startswith("#"):
             continue
         fields = line.split("\t")
