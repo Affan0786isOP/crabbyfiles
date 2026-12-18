@@ -72,7 +72,9 @@ pub use guest_agent::{
     decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
     SessionState, MAX_STREAM_MESSAGES,
 };
-pub use guest_agent_client::{run_client, ClientReport, ClientSession, MAX_RECEIVED_MESSAGES};
+pub use guest_agent_client::{
+    run_client, ClientReport, ClientSession, MAX_INBOUND_CLIPBOARD_BYTES, MAX_RECEIVED_MESSAGES,
+};
 pub use guest_transport::{serve_session, TransportReport, DEFAULT_MAX_MESSAGES};
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
