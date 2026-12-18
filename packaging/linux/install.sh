@@ -81,7 +81,10 @@ while [[ ! -d "$probe" ]]; do
     probe="${probe%/*}"
     [[ -n "$probe" ]] || probe="/"
 done
-resolved="$(cd "$probe" && pwd -P)"
+resolved="$(cd "$probe" 2>/dev/null && pwd -P)" || resolved=""
+if [[ -z "$resolved" ]]; then
+    echo "error: cannot resolve CRABBY_PREFIX '$PREFIX'" >&2; exit 1
+fi
 [[ "$resolved" == / ]] && resolved=""
 refuse_system_prefix "$resolved$suffix"
 BIN_DIR="$PREFIX/bin"
@@ -365,6 +368,39 @@ if [[ "${#missing[@]}" -gt 0 ]]; then
     echo "Or point at prebuilt binaries with --bin-dir=DIR." >&2
     exit 1
 fi
+
+# Destination files: the component guard above covers the
+# directories, but a planted symlink at a destination file
+# itself (e.g. share/applications/crabby-terminal.desktop)
+# would be written through by the generated-desktop redirect
+# and the sed -i rewrites. Preflight every file this install
+# writes and refuse a symlinked or non-regular destination
+# before anything is installed. (Uninstall needs no such
+# guard: rm removes the link itself, never its target.)
+DESTS=("$BIN_DIR/crabbyfiles" "$APP_DIR/crabbyfiles.desktop"
+       "$ICON_BASE/scalable/apps/crabbyfiles.svg")
+for size in $SIZES; do
+    [[ -f "$REPO_ROOT/assets/icons/crabbyfiles-${size}.png" ]] &&
+        DESTS+=("$ICON_BASE/${size}x${size}/apps/crabbyfiles.png")
+done
+for id in "${SELECTED[@]:-}"; do
+    [[ -n "$id" && "$id" != files ]] || continue
+    i="$(index_of "$id")"
+    DESTS+=("$BIN_DIR/${BINARIES[$i]}" "$APP_DIR/${BINARIES[$i]}.desktop")
+    [[ -n "$(icon_asset_for "${BINARIES[$i]}")" ]] &&
+        DESTS+=("$ICON_BASE/scalable/apps/${BINARIES[$i]}.svg")
+done
+if [[ "$CONTEXT_MENUS" == 1 ]]; then
+    DESTS+=("$PREFIX/share/nautilus/scripts/Open in CrabbyFiles"
+            "$PREFIX/share/kio/servicemenus/crabbyfiles.desktop"
+            "$PREFIX/share/nemo/actions/crabbyfiles.nemo_action")
+fi
+for dest in "${DESTS[@]}"; do
+    if [[ -L "$dest" || ( -e "$dest" && ! -f "$dest" ) ]]; then
+        echo "error: refusing install destination '$dest' (symlink or not a regular file)" >&2
+        exit 1
+    fi
+done
 
 # Generate PNG icons if they are missing (stdlib-only script).
 if [[ ! -f "$REPO_ROOT/assets/icons/crabbyfiles-256.png" ]]; then
