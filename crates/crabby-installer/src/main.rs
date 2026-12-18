@@ -2079,6 +2079,16 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+/// Strict parsing: a repeated flag, a value flag swallowing the
+/// next flag, or conflicting mode/GUI flags are refused (rc2 in
+/// main) instead of silently overwriting or winning by dispatch
+/// order — `--sandbox-image A --sandbox-image B` must never
+/// quietly retarget the write, and `--probe-disks --theme dark`
+/// must not pretend the theme applied.
+fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut a = Args {
         theme: None,
         render: None,
@@ -2105,9 +2115,47 @@ fn parse_args() -> Result<Args, String> {
         probed: false,
         help: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut it = args.peekable();
     while let Some(arg) = it.next() {
-        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        // Canonical name for repeat detection (aliases share one).
+        let canon: Option<&'static str> = match arg.as_str() {
+            "--help" | "-h" => Some("--help"),
+            "--first-boot" => Some("--first-boot"),
+            "--dry-run-plan" => Some("--dry-run-plan"),
+            "--json" => Some("--json"),
+            "--persistence-plan" => Some("--persistence-plan"),
+            "--persistence-status" => Some("--persistence-status"),
+            "--first-boot-plan" => Some("--first-boot-plan"),
+            "--config-bundle" | "--bootloader-config" => Some("--config-bundle"),
+            "--install-manifest" => Some("--install-manifest"),
+            "--preflight" => Some("--preflight"),
+            "--probe-disks" => Some("--probe-disks"),
+            "--probe-requirements" => Some("--probe-requirements"),
+            "--probe-hardware" => Some("--probe-hardware"),
+            "--sandbox-image" => Some("--sandbox-image"),
+            "--sandbox-digest" => Some("--sandbox-digest"),
+            "--write-install-probe-token" => Some("--write-install-probe-token"),
+            "--demo" => Some("--demo"),
+            "--probed" => Some("--probed"),
+            "--check-persistence" => Some("--check-persistence"),
+            "--theme" => Some("--theme"),
+            "--render" => Some("--render"),
+            "--step" => Some("--step"),
+            "--fb-step" => Some("--fb-step"),
+            _ => None,
+        };
+        if let Some(name) = canon {
+            if seen.contains(&name) {
+                return Err(format!("repeated argument {name} (try --help)"));
+            }
+            seen.push(name);
+        }
+        let mut value = |it: &mut std::iter::Peekable<I>, name: &str| match it.next() {
+            None => Err(format!("{name} needs a value")),
+            Some(v) if v.starts_with("--") => Err(format!("{name} needs a value, got flag {v:?}")),
+            Some(v) => Ok(v),
+        };
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
             "--first-boot" => a.first_boot = true,
@@ -2122,33 +2170,31 @@ fn parse_args() -> Result<Args, String> {
             "--probe-disks" => a.probe_disks = true,
             "--probe-requirements" => a.probe_requirements = true,
             "--probe-hardware" => a.probe_hardware = true,
-            "--sandbox-image" => a.sandbox_image = Some(value("--sandbox-image")?),
-            "--sandbox-digest" => a.sandbox_digest = Some(value("--sandbox-digest")?),
+            "--sandbox-image" => a.sandbox_image = Some(value(&mut it, "--sandbox-image")?),
+            "--sandbox-digest" => a.sandbox_digest = Some(value(&mut it, "--sandbox-digest")?),
             "--write-install-probe-token" => {
-                a.install_probe_root = Some(value("--write-install-probe-token")?);
-                a.install_probe_token = Some(value("--write-install-probe-token TOKEN")?);
+                a.install_probe_root = Some(value(&mut it, "--write-install-probe-token")?);
+                a.install_probe_token = Some(value(&mut it, "--write-install-probe-token")?);
             }
             "--demo" => a.demo = true,
             "--probed" => a.probed = true,
             "--check-persistence" => {
-                // Optional file argument: peek by trying to read
-                // the next arg only if it does not look like a flag.
                 a.check_persistence = Some(None);
             }
             "--theme" => {
-                let v = value("--theme")?;
+                let v = value(&mut it, "--theme")?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
                         .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
                 );
             }
-            "--render" => a.render = Some(value("--render")?),
+            "--render" => a.render = Some(value(&mut it, "--render")?),
             "--step" => {
-                let v = value("--step")?;
+                let v = value(&mut it, "--step")?;
                 a.step = Some(Step::from_name(&v).ok_or_else(|| format!("unknown step {v:?}"))?);
             }
             "--fb-step" => {
-                let v = value("--fb-step")?;
+                let v = value(&mut it, "--fb-step")?;
                 a.first_boot = true;
                 a.fb_step = Some(
                     FirstBootStep::from_name(&v)
@@ -2161,7 +2207,149 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    // One CLI mode at a time; GUI flags do not combine with one.
+    let modes: Vec<&str> = [
+        ("--dry-run-plan", a.dry_run_plan),
+        ("--persistence-plan", a.persistence_plan),
+        ("--persistence-status", a.persistence_status),
+        ("--check-persistence", a.check_persistence.is_some()),
+        ("--config-bundle", a.config_bundle),
+        ("--install-manifest", a.install_manifest),
+        ("--preflight", a.preflight),
+        ("--probe-disks", a.probe_disks),
+        ("--probe-requirements", a.probe_requirements),
+        ("--probe-hardware", a.probe_hardware),
+        ("--sandbox-image", a.sandbox_image.is_some()),
+        (
+            "--write-install-probe-token",
+            a.install_probe_root.is_some(),
+        ),
+        ("--first-boot-plan", a.first_boot_plan),
+    ]
+    .into_iter()
+    .filter(|(_, on)| *on)
+    .map(|(name, _)| name)
+    .collect();
+    if modes.len() > 1 {
+        return Err(format!(
+            "conflicting modes {} (pick one, try --help)",
+            modes.join(" + ")
+        ));
+    }
+    if a.help && seen.len() > 1 {
+        return Err("--help takes no other arguments".to_string());
+    }
+    if a.demo && a.probed {
+        return Err("--demo and --probed conflict (pick one data source)".to_string());
+    }
+    if a.sandbox_digest.is_some() && a.sandbox_image.is_none() {
+        return Err("--sandbox-digest needs --sandbox-image".to_string());
+    }
+    if a.json && !(a.dry_run_plan || a.install_manifest || a.probe_disks) {
+        return Err(
+            "--json only applies to --dry-run-plan, --install-manifest, --probe-disks".to_string(),
+        );
+    }
+    if !modes.is_empty() {
+        let gui: Vec<&str> = [
+            ("--theme", a.theme.is_some()),
+            ("--render", a.render.is_some()),
+            ("--step", a.step.is_some()),
+            ("--fb-step", a.fb_step.is_some()),
+            ("--first-boot", a.first_boot),
+            ("--demo", a.demo),
+            ("--probed", a.probed),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| name)
+        .collect();
+        if !gui.is_empty() {
+            return Err(format!(
+                "{} cannot combine with {} (GUI-only)",
+                modes[0],
+                gui.join(" + ")
+            ));
+        }
+    }
+    if a.step.is_some() && a.first_boot {
+        return Err("--step is the installer wizard; use --fb-step with --first-boot".to_string());
+    }
     Ok(a)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::parse_args_from;
+
+    fn parse(v: &[&str]) -> Result<super::Args, String> {
+        parse_args_from(v.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn valid_invocations_still_parse() {
+        assert!(parse(&[]).is_ok());
+        assert!(parse(&["--probe-disks", "--json"]).is_ok());
+        assert!(parse(&["--check-persistence", "persistence.conf"]).is_ok());
+        assert!(parse(&["--check-persistence"]).is_ok());
+        assert!(parse(&["--sandbox-image", "img", "--sandbox-digest", "abc"]).is_ok());
+        assert!(parse(&["--write-install-probe-token", "/mnt/root", "tok-1"]).is_ok());
+        assert!(parse(&[
+            "--step",
+            "partitions",
+            "--theme",
+            "glass",
+            "--render",
+            "o.png"
+        ])
+        .is_ok());
+        assert!(parse(&["--first-boot", "--fb-step", "appearance"]).is_ok());
+        assert!(parse(&["--demo"]).is_ok());
+    }
+
+    #[test]
+    fn repeated_and_flag_swallowing_refused() {
+        for v in [
+            vec!["--sandbox-image", "a", "--sandbox-image", "b"],
+            vec![
+                "--write-install-probe-token",
+                "/r",
+                "t",
+                "--write-install-probe-token",
+                "/r2",
+                "t2",
+            ],
+            vec!["--theme", "dark", "--theme", "light"],
+            vec![
+                "--check-persistence",
+                "a.conf",
+                "--check-persistence",
+                "b.conf",
+            ],
+            vec!["--config-bundle", "--bootloader-config"],
+            vec!["--sandbox-image", "--sandbox-digest", "abc"],
+            vec!["--theme"],
+            vec!["--bogus"],
+        ] {
+            assert!(parse(&v).is_err(), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn conflicting_modes_and_gui_flags_refused() {
+        for v in [
+            vec!["--probe-disks", "--probe-hardware"],
+            vec!["--install-manifest", "--preflight"],
+            vec!["--probe-disks", "--theme", "dark"],
+            vec!["--preflight", "--json"],
+            vec!["--sandbox-digest", "abc"],
+            vec!["--demo", "--probed"],
+            vec!["--first-boot", "--step", "welcome"],
+            vec!["--help", "--probe-disks"],
+        ] {
+            assert!(parse(&v).is_err(), "{v:?}");
+        }
+    }
 }
 
 const HELP: &str = "\
