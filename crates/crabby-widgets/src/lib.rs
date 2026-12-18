@@ -1,6 +1,7 @@
 //! Crabby Widgets core: the widget board model (clock,
 //! calendar, weather, system, notes/to-do, media, battery,
-//! network), grid packing, JSON persistence, real Linux
+//! network), grid packing, shell focus/accessibility/layout
+//! diagnostics, JSON persistence, real Linux
 //! `/proc` + `/sys` readouts, honest stub providers for
 //! weather and media, and a semantic agent API with
 //! deny-by-default permissions, confirmation and audit.
@@ -20,26 +21,35 @@ pub mod media;
 pub mod model;
 pub mod persist;
 pub mod scheduler;
+pub mod shell;
 pub use crabby_suite_ui::png;
 pub mod suite_data;
 pub mod system;
 pub mod time;
 pub mod weather;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, ConfigPatch};
+pub use agent::{
+    ActionInfo, AgentApi, AgentPermissions, AuditEntry, ConfigPatch, MAX_AUDIT_ENTRIES,
+};
 pub use media::{
     format_track_time, MediaProvider, MediaSession, MediaState, PlaybackState, StubMediaProvider,
 };
 pub use model::{
     Board, Placement, RefreshState, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize,
-    BOARD_COLUMNS, MAX_WIDGETS,
+    BOARD_COLUMNS, MAX_BOARD_COLUMNS, MAX_LOCATION_CHARS, MAX_NOTE_CHARS, MAX_TITLE_CHARS,
+    MAX_TODOS, MAX_TODO_CHARS, MAX_WIDGETS, MAX_WIDGET_ID,
 };
 pub use persist::{
     default_store_path, default_store_path_from, deserialize_board, load_board,
     load_board_or_recover, save_board, serialize_board, BoardLoad, MAX_STORE_BYTES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
-pub use scheduler::{Freshness, RefreshScheduler};
+pub use scheduler::{Freshness, RefreshScheduler, MAX_ERROR_CHARS};
+pub use shell::{
+    access_descriptors, board_health, compaction_suggestion, focus_order, layout_report,
+    move_focus, repair_selection, scroll_offset_for_row, validate_placements, BoardHealth,
+    FocusDirection, LayoutReport, WidgetAccess,
+};
 pub use suite_data::{
     load_suite_data, parse_calendar_ics, parse_clock_alarms, parse_notes_store, CalendarSummary,
     ClockSummary, NextAlarm, NotesSummary, Source, SuiteData, SuitePaths, UpcomingEvent,

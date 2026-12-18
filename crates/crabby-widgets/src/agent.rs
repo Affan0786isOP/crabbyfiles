@@ -10,7 +10,21 @@
 //! A future suite agent bus must authenticate callers before
 //! granting any permission bit.
 
-use crate::model::{Board, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize};
+use crate::model::{
+    Board, Placement, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize, BOARD_COLUMNS,
+};
+use crate::shell::{
+    access_descriptors, board_health, focus_order, layout_report, BoardHealth, LayoutReport,
+    WidgetAccess,
+};
+
+/// Audit entries kept in memory. The log is evidence, not a
+/// growth vector: a caller looping refused actions must not
+/// be able to grow the host process without bound. Oldest
+/// entries drop first; the drop count stays visible.
+pub const MAX_AUDIT_ENTRIES: usize = 512;
+/// Longest audit detail kept (titles are already capped).
+const MAX_AUDIT_DETAIL_CHARS: usize = 300;
 
 /// Deny-by-default: a fresh `AgentPermissions::default()`
 /// grants nothing. The host application opts a caller in
@@ -124,6 +138,7 @@ pub struct AgentApi {
     pub board: Board,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    dropped_audit: usize,
 }
 
 impl AgentApi {
@@ -132,10 +147,12 @@ impl AgentApi {
             board,
             permissions,
             audit: Vec::new(),
+            dropped_audit: 0,
         }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        let detail: String = detail.chars().take(MAX_AUDIT_DETAIL_CHARS).collect();
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -143,6 +160,16 @@ impl AgentApi {
             ok,
             undo_note: undo.to_string(),
         });
+        if self.audit.len() > MAX_AUDIT_ENTRIES {
+            let excess = self.audit.len() - MAX_AUDIT_ENTRIES;
+            self.audit.drain(..excess);
+            self.dropped_audit += excess;
+        }
+    }
+
+    /// Audit entries dropped to keep the log bounded.
+    pub fn dropped_audit_entries(&self) -> usize {
+        self.dropped_audit
     }
 
     /// Discoverability: what this caller may do, and why not.
@@ -185,11 +212,30 @@ impl AgentApi {
                 "list_catalog",
                 "List widget kinds that can be added, with data sources",
             ),
+            read(
+                "board_summary",
+                "Board health and layout diagnostics (holes, overflow, provider-less widgets)",
+            ),
+            read(
+                "get_layout",
+                "Grid placements and reading/focus order for the board",
+            ),
+            read(
+                "get_accessibility",
+                "Screen-reader descriptors for every card in reading order",
+            ),
             control("add_widget", "Add a widget of a catalog kind to the board"),
             control("remove_widget", "Remove a widget from the board by id"),
             control("move_widget", "Move a widget to a new board-order index"),
             control("resize_widget", "Resize a widget (small/medium/large/wide)"),
             control("configure_widget", "Patch a widget's configuration fields"),
+            control("duplicate_widget", "Duplicate a widget beside the original"),
+            control("add_todo", "Append a to-do to a notes widget"),
+            control("toggle_todo", "Flip a to-do's done flag by index"),
+            control(
+                "clear_done_todos",
+                "Remove completed to-dos from a notes widget",
+            ),
         ]
     }
 
@@ -440,6 +486,166 @@ impl AgentApi {
         }
     }
 
+    /// Health + layout diagnostics in one read, so an agent
+    /// can decide what to fix without scraping every card.
+    pub fn board_summary(&mut self, now: i64) -> Result<(BoardHealth, LayoutReport), String> {
+        self.gate_read("board_summary", now)?;
+        let health = board_health(&self.board);
+        let layout = layout_report(&self.board, BOARD_COLUMNS, None);
+        self.log(
+            now,
+            "board_summary",
+            format!(
+                "{} widgets, {} rows, {} holes, {} provider-less",
+                health.widget_count,
+                layout.rows,
+                layout.holes.len(),
+                health.providerless_ids.len()
+            ),
+            true,
+            "read only",
+        );
+        Ok((health, layout))
+    }
+
+    /// Placements (board order) plus reading/focus order.
+    pub fn get_layout(&mut self, now: i64) -> Result<(Vec<Placement>, Vec<u64>), String> {
+        self.gate_read("get_layout", now)?;
+        let placements = self.board.layout(BOARD_COLUMNS);
+        let order = focus_order(&self.board, BOARD_COLUMNS);
+        self.log(
+            now,
+            "get_layout",
+            format!("layout for {} widgets read", placements.len()),
+            true,
+            "read only",
+        );
+        Ok((placements, order))
+    }
+
+    /// Accessibility descriptors in reading order.
+    pub fn get_accessibility(&mut self, now: i64) -> Result<Vec<WidgetAccess>, String> {
+        self.gate_read("get_accessibility", now)?;
+        let descriptors = access_descriptors(&self.board, BOARD_COLUMNS);
+        self.log(
+            now,
+            "get_accessibility",
+            format!("{} descriptors read", descriptors.len()),
+            true,
+            "read only",
+        );
+        Ok(descriptors)
+    }
+
+    pub fn duplicate_widget(&mut self, id: u64, confirmed: bool, now: i64) -> Result<u64, String> {
+        self.gate_control("duplicate_widget", confirmed, now)?;
+        match self.board.duplicate(id) {
+            Ok(new_id) => {
+                self.log(
+                    now,
+                    "duplicate_widget",
+                    format!("widget {id} duplicated as {new_id}"),
+                    true,
+                    &format!("remove widget {new_id} to undo"),
+                );
+                Ok(new_id)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "duplicate_widget",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn add_todo(
+        &mut self,
+        id: u64,
+        text: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate_control("add_todo", confirmed, now)?;
+        match self.board.add_todo(id, text) {
+            Ok(len) => {
+                self.log(
+                    now,
+                    "add_todo",
+                    format!("to-do added to widget {id} ({len} items)"),
+                    true,
+                    &format!("remove to-do {} from widget {id} to undo", len - 1),
+                );
+                Ok(len)
+            }
+            Err(e) => {
+                self.log(now, "add_todo", e.clone(), false, "no state changed");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn toggle_todo(
+        &mut self,
+        id: u64,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate_control("toggle_todo", confirmed, now)?;
+        match self.board.toggle_todo(id, index) {
+            Ok(done) => {
+                self.log(
+                    now,
+                    "toggle_todo",
+                    format!("widget {id} to-do {index} done={done}"),
+                    true,
+                    &format!("toggle widget {id} to-do {index} again to undo"),
+                );
+                Ok(done)
+            }
+            Err(e) => {
+                self.log(now, "toggle_todo", e.clone(), false, "no state changed");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn clear_done_todos(
+        &mut self,
+        id: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate_control("clear_done_todos", confirmed, now)?;
+        match self.board.clear_done_todos(id) {
+            Ok(removed) => {
+                self.log(
+                    now,
+                    "clear_done_todos",
+                    format!("{removed} completed to-dos cleared from widget {id}"),
+                    true,
+                    "re-add the completed to-dos to undo",
+                );
+                Ok(removed)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "clear_done_todos",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -470,7 +676,7 @@ mod tests {
         assert!(api.audit().iter().all(|e| !e.ok));
         // Discoverability still works and explains the denial.
         let actions = api.actions();
-        assert_eq!(actions.len(), 8);
+        assert_eq!(actions.len(), 15);
         assert!(actions.iter().all(|a| !a.allowed));
         assert!(actions[0].reason.contains("deny by default"));
     }
@@ -548,5 +754,75 @@ mod tests {
         assert!(api.audit().iter().all(|e| !e.undo_note.is_empty()));
         assert!(api.audit().iter().filter(|e| e.ok).count() >= 7);
         assert!(api.audit().iter().any(|e| !e.ok));
+    }
+    #[test]
+    fn new_verbs_are_gated_like_the_rest() {
+        let mut api = AgentApi::new(Board::starter(), AgentPermissions::default());
+        assert!(api.board_summary(NOW).is_err());
+        assert!(api.get_layout(NOW).is_err());
+        assert!(api.get_accessibility(NOW).is_err());
+        assert!(api.duplicate_widget(1, true, NOW).is_err());
+        assert!(api.add_todo(1, "x", true, NOW).is_err());
+        assert!(api.toggle_todo(1, 0, true, NOW).is_err());
+        assert!(api.clear_done_todos(1, true, NOW).is_err());
+        assert_eq!(api.board.widgets.len(), 8);
+        assert_eq!(api.audit().len(), 7);
+        assert!(api.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn summary_layout_accessibility_and_todo_flow() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(Board::starter(), perms);
+        let (health, layout) = api.board_summary(NOW).unwrap();
+        assert_eq!(health.widget_count, 8);
+        assert_eq!(health.providerless_ids.len(), 2);
+        assert_eq!(layout.rows, 4);
+        let (placements, order) = api.get_layout(NOW).unwrap();
+        assert_eq!(placements.len(), 8);
+        assert_eq!(order.len(), 8);
+        let descriptors = api.get_accessibility(NOW).unwrap();
+        assert_eq!(descriptors[0].position, 1);
+        // Duplicate + to-do verbs, confirmation enforced.
+        let clock = api.board.widgets[0].id;
+        assert!(api.duplicate_widget(clock, false, NOW).is_err());
+        let copy = api.duplicate_widget(clock, true, NOW).unwrap();
+        assert_eq!(api.board.count_kind(WidgetKind::Clock), 2);
+        api.remove_widget(copy, true, NOW).unwrap();
+        let notes = api
+            .board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Notes)
+            .unwrap()
+            .id;
+        assert_eq!(
+            api.add_todo(notes, "  write tests  ", true, NOW).unwrap(),
+            1
+        );
+        assert!(api.add_todo(notes, "   ", true, NOW).is_err());
+        assert!(api.toggle_todo(notes, 0, true, NOW).unwrap());
+        assert!(api.toggle_todo(notes, 9, true, NOW).is_err());
+        assert_eq!(api.clear_done_todos(notes, true, NOW).unwrap(), 1);
+        assert_eq!(api.board.get(notes).unwrap().config.todos.len(), 0);
+    }
+
+    #[test]
+    fn audit_log_is_bounded_under_refusal_flood() {
+        let mut api = AgentApi::new(Board::starter(), AgentPermissions::default());
+        for i in 0..(MAX_AUDIT_ENTRIES + 100) {
+            let _ = api.list_widgets(NOW + i as i64);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.dropped_audit_entries(), 100);
+        // Newest entries survive.
+        assert_eq!(
+            api.audit().last().unwrap().at_unix,
+            NOW + (MAX_AUDIT_ENTRIES + 99) as i64
+        );
     }
 }

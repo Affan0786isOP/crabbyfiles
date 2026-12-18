@@ -92,13 +92,26 @@ unavailable (Linux backend only) instead of showing numbers.
 - `weather` / `media` — provider seams with honest stub
   providers; readings/sessions require attribution.
 - `persist` — hand-written JSON serializer + strict parser
-  (no serde), hardened atomic save, corrupt-store quarantine
-  and recovery, default config-directory path.
+  (no serde; duplicate keys, non-JSON numbers, wrong-typed
+  known fields and out-of-range ids are rejected, never
+  reinterpreted), hardened atomic save (refuses a board the
+  loader would reject), capped TOCTOU-safe load,
+  corrupt-store quarantine and recovery, default
+  config-directory path.
 - `suite_data` — read-only parsers for the Crabby Notes
   store, Crabby Clock alarms and calendar ICS exports.
-- `agent` — semantic facade: list/get/catalog reads,
-  add/remove/move/resize/configure behind permissions +
-  confirmation, audit trail for every attempt.
+- `agent` — semantic facade: list/get/catalog/summary/
+  layout/accessibility reads, add/remove/move/resize/
+  configure/duplicate and to-do verbs behind permissions +
+  confirmation, bounded audit trail for every attempt.
+- `shell` — shell-facing depth: reading/focus order and
+  spatial arrow navigation over the packed grid, per-card
+  accessibility descriptors, layout diagnostics (holes,
+  utilisation, viewport overflow), placement validation,
+  compaction suggestions, board health, scroll-follow math.
+- `scheduler` — per-widget refresh scheduling with error
+  backoff, visibility pausing, manual force-due and honest
+  freshness counts.
 - `time` — civil date/time conversion (Hinnant algorithms),
   fixed-offset formatting, offset discovery.
 - `png` — dependency-free PNG writer for screenshot QA.

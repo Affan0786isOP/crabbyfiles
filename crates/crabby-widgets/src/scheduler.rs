@@ -63,8 +63,28 @@ impl Entry {
         let interval = self.effective_interval()? as i64;
         match self.last_attempt {
             None => Some(i64::MIN),
-            Some(at) => Some(at + interval),
+            // Saturating: a clock near i64::MAX must not wrap
+            // a far-future due time into the distant past.
+            Some(at) => Some(at.saturating_add(interval)),
         }
+    }
+}
+
+/// Longest provider error kept for display.
+pub const MAX_ERROR_CHARS: usize = 200;
+
+fn cap_error(error: &str) -> String {
+    let cleaned: String = error
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= MAX_ERROR_CHARS {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(MAX_ERROR_CHARS - 1).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -92,26 +112,29 @@ impl RefreshScheduler {
 
     /// Sync with the board: new widgets enter due immediately,
     /// removed widgets drop out, kind changes reset state.
+    /// Entries are kept in board order, so `due()` really is
+    /// board order even after the user reorders the board
+    /// (previously entries kept their first-seen order).
     pub fn sync_board(&mut self, board: &Board) {
-        self.entries.retain(|e| {
-            board
-                .widgets
-                .iter()
-                .any(|w| w.id == e.widget_id && w.kind == e.kind)
-        });
-        for w in &board.widgets {
-            if !self.entries.iter().any(|e| e.widget_id == w.id) {
-                self.entries.push(Entry {
-                    widget_id: w.id,
-                    kind: w.kind,
-                    interval_secs: w.kind.refresh_interval_secs(),
-                    last_success: None,
-                    last_attempt: None,
-                    consecutive_failures: 0,
-                    last_error: None,
-                });
-            }
-        }
+        let old = std::mem::take(&mut self.entries);
+        self.entries = board
+            .widgets
+            .iter()
+            .map(|w| {
+                old.iter()
+                    .find(|e| e.widget_id == w.id && e.kind == w.kind)
+                    .cloned()
+                    .unwrap_or(Entry {
+                        widget_id: w.id,
+                        kind: w.kind,
+                        interval_secs: w.kind.refresh_interval_secs(),
+                        last_success: None,
+                        last_attempt: None,
+                        consecutive_failures: 0,
+                        last_error: None,
+                    })
+            })
+            .collect();
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -145,21 +168,74 @@ impl RefreshScheduler {
         out
     }
 
-    pub fn record_success(&mut self, widget_id: u64, now: i64) {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.widget_id == widget_id) {
-            e.last_success = Some(now);
-            e.last_attempt = Some(now);
-            e.consecutive_failures = 0;
-            e.last_error = None;
+    /// Record a successful refresh. Returns false when the
+    /// widget is not tracked (removed since the attempt), so
+    /// callers can tell a dropped result from a recorded one.
+    pub fn record_success(&mut self, widget_id: u64, now: i64) -> bool {
+        match self.entries.iter_mut().find(|e| e.widget_id == widget_id) {
+            Some(e) => {
+                e.last_success = Some(now);
+                e.last_attempt = Some(now);
+                e.consecutive_failures = 0;
+                e.last_error = None;
+                true
+            }
+            None => false,
         }
     }
 
-    pub fn record_failure(&mut self, widget_id: u64, now: i64, error: &str) {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.widget_id == widget_id) {
-            e.last_attempt = Some(now);
-            e.consecutive_failures = e.consecutive_failures.saturating_add(1);
-            e.last_error = Some(error.to_string());
+    /// Record a failed refresh. The error text is capped and
+    /// stripped of control characters: provider errors can be
+    /// arbitrarily long and end up on cards and in logs.
+    pub fn record_failure(&mut self, widget_id: u64, now: i64, error: &str) -> bool {
+        match self.entries.iter_mut().find(|e| e.widget_id == widget_id) {
+            Some(e) => {
+                e.last_attempt = Some(now);
+                e.consecutive_failures = e.consecutive_failures.saturating_add(1);
+                e.last_error = Some(cap_error(error));
+                true
+            }
+            None => false,
         }
+    }
+
+    /// Manual refresh request (user pressed refresh / widget
+    /// became visible): make the widget due now and clear the
+    /// failure backoff, without pretending the last attempt
+    /// succeeded — freshness stays Error until a real success.
+    pub fn force_due(&mut self, widget_id: u64) -> bool {
+        match self.entries.iter_mut().find(|e| e.widget_id == widget_id) {
+            Some(e) if e.interval_secs.is_some() => {
+                e.last_attempt = None;
+                e.consecutive_failures = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Consecutive failure count (0 when untracked/healthy).
+    pub fn consecutive_failures(&self, widget_id: u64) -> u32 {
+        self.entries
+            .iter()
+            .find(|e| e.widget_id == widget_id)
+            .map(|e| e.consecutive_failures)
+            .unwrap_or(0)
+    }
+
+    /// Board-wide freshness counts for a status line:
+    /// (fresh, stale, error, static).
+    pub fn summary(&self, now: i64) -> (usize, usize, usize, usize) {
+        let mut counts = (0, 0, 0, 0);
+        for e in &self.entries {
+            match self.freshness(e.widget_id, now) {
+                Freshness::Fresh => counts.0 += 1,
+                Freshness::Stale => counts.1 += 1,
+                Freshness::Error => counts.2 += 1,
+                Freshness::Static => counts.3 += 1,
+            }
+        }
+        counts
     }
 
     pub fn freshness(&self, widget_id: u64, now: i64) -> Freshness {
@@ -173,7 +249,11 @@ impl RefreshScheduler {
             return Freshness::Error;
         }
         match (e.last_success, e.interval_secs) {
-            (Some(at), Some(interval)) if now - at <= interval as i64 * 2 => Freshness::Fresh,
+            (Some(at), Some(interval))
+                if now.saturating_sub(at) <= (interval as i64).saturating_mul(2) =>
+            {
+                Freshness::Fresh
+            }
             (Some(_), _) => Freshness::Stale,
             _ => Freshness::Stale,
         }
@@ -193,7 +273,7 @@ impl RefreshScheduler {
             .iter()
             .filter(|e| self.visible || Self::always_on(e.kind))
             .filter_map(|e| e.due_at())
-            .map(|due_at| (due_at - now).max(0))
+            .map(|due_at| due_at.saturating_sub(now).max(0))
             .min()
     }
 }
@@ -267,5 +347,85 @@ mod tests {
         sched.sync_board(&board);
         assert_eq!(sched.freshness(id, 0), Freshness::Static);
         assert!(!sched.due(100_000).contains(&id));
+    }
+    #[test]
+    fn due_order_follows_board_reorder() {
+        let (mut board, mut sched) = scheduler();
+        sched.max_per_tick = 64;
+        let before = sched.due(0);
+        // Reverse the board; due order must follow it.
+        board.widgets.reverse();
+        sched.sync_board(&board);
+        let after = sched.due(0);
+        let mut expect = before.clone();
+        expect.reverse();
+        // Provider-less widgets are never due, so compare the
+        // due subset in board order directly.
+        let board_order: Vec<u64> = board
+            .widgets
+            .iter()
+            .map(|w| w.id)
+            .filter(|id| after.contains(id))
+            .collect();
+        assert_eq!(after, board_order);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn force_due_clears_backoff_but_not_error_label() {
+        let (_board, mut sched) = scheduler();
+        let id = sched.due(0)[0];
+        sched.record_failure(id, 0, "boom");
+        sched.record_failure(id, 1, "boom again");
+        assert_eq!(sched.consecutive_failures(id), 2);
+        assert!(!sched.due(2).contains(&id));
+        assert!(sched.force_due(id));
+        assert!(sched.due(2).contains(&id));
+        assert_eq!(sched.consecutive_failures(id), 0);
+        assert_eq!(
+            sched.last_error(id),
+            Some("boom again"),
+            "error kept until success"
+        );
+        assert!(!sched.force_due(999_999));
+        // Provider-less widgets cannot be forced.
+        let weather = _board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Weather)
+            .unwrap()
+            .id;
+        assert!(!sched.force_due(weather));
+    }
+
+    #[test]
+    fn record_results_report_untracked_and_cap_errors() {
+        let (_board, mut sched) = scheduler();
+        assert!(!sched.record_success(999_999, 0));
+        assert!(!sched.record_failure(999_999, 0, "x"));
+        let id = sched.due(0)[0];
+        let long = format!("bad\u{1b}[31m {}", "x".repeat(500));
+        assert!(sched.record_failure(id, 0, &long));
+        let kept = sched.last_error(id).unwrap();
+        assert!(kept.chars().count() <= MAX_ERROR_CHARS);
+        assert!(!kept.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn extreme_timestamps_saturate() {
+        let (_board, mut sched) = scheduler();
+        sched.max_per_tick = 64;
+        let id = sched.due(0)[0];
+        sched.record_success(id, i64::MAX - 1);
+        assert_eq!(sched.freshness(id, i64::MAX), Freshness::Fresh);
+        assert!(!sched.due(i64::MAX).contains(&id) || sched.next_due_in(i64::MAX).is_some());
+        // Never-attempted widgets: next_due_in must not overflow.
+        let (_b2, sched2) = scheduler();
+        assert_eq!(sched2.next_due_in(i64::MAX), Some(0));
+        assert_eq!(sched2.next_due_in(i64::MIN), Some(0));
+        let (fresh, stale, error, statik) = sched2.summary(0);
+        assert_eq!(fresh + stale + error + statik, 8);
+        assert_eq!(statik, 2, "weather + media");
+        assert_eq!(error, 0);
     }
 }
