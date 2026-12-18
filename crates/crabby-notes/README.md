@@ -36,9 +36,24 @@ not an image or emoji.
 - Click views, notebooks, tags and notes; tick checkboxes in the
   editor to update checklist state in the markdown source.
 - Search is full-text (title/tags/body, prefix matching,
-  `#tag` filters, AND semantics).
+  `#tag` / `tag:` filters, `"phrases"`, `-exclusions`, field
+  filters `is:pinned|archived|unfiled`, `has:attachment|image|
+  checklist|incomplete-checklist|link`, `notebook:<name-or-id>`,
+  `before:`/`after:` and `created-before:`/`created-after:`
+  dates, `words:>N` comparisons, AND semantics).
 - Search results are ranked and show the match snippet and
   score on each card.
+- Organize chip (Ctrl+O) opens the organize inspector: list
+  sort order (recently edited/created, title A-Z, longest;
+  pinned always first, current order shown in the list header),
+  new note from a template (meeting, daily journal, project,
+  reading — ordinary markdown notes with a template tag), move
+  the selected note to Unfiled or a notebook, rename/delete
+  the busiest tags store-wide (delete is two-click; renaming
+  onto an existing tag merges), delete the viewed notebook
+  (two-click; its notes become Unfiled, never deleted), and a
+  library-health line (live notes, words, broken links,
+  orphans).
 - History / Links / Library chips (Ctrl+H/L/E) open inspector
   panels: revision history with restore / restore-as-copy /
   pin / snapshot (restoring a revision whose title differs
@@ -70,19 +85,24 @@ not an image or emoji.
   `crabby-notes-import/` beside the store), and any sync
   folder path (empty = `crabby-notes-sync/` beside the
   store). Enter in either field runs it. `--locale
-  en|fr|de|es` localizes the chrome (sidebar, search,
-  Library panel); note content is never translated.
+  en|fr|de|es` localizes the chrome (70-key catalog: sidebar,
+  search, editor actions, all inspector panels including
+  Organize); note content is never translated.
 
 ## Core (`src/lib.rs`)
 
 - `model` — `Store`, `Note`, `Notebook`, `Attachment` metadata,
-  views, lifecycle, tag normalisation, checklist progress,
-  revision history (auto-snapshot before each edit session,
-  coalesced over 120 s so typing mints one revision, capped at
-  50 unpinned per note; labelled + pinned revisions, restore
-  snapshots the pre-restore state so it is itself undoable,
-  restore-as-new-note; LCS line diff), seeded `demo_store`
-  (every note labelled demo).
+  views, lifecycle, tag normalisation plus store-wide tag
+  rename (merge-aware) / delete, sort orders, note templates,
+  library stats, checklist progress, revision history
+  (auto-snapshot before each edit session, coalesced over
+  120 s so typing mints one revision, capped at 50 unpinned
+  per note; labelled + pinned revisions, snapshots carry
+  attachment records and restore brings them back,
+  restore-as-new-note re-allocates attachment ids, restore
+  snapshots the pre-restore state so it is itself undoable;
+  LCS line diff with an attachments-changed flag), seeded
+  `demo_store` (every note labelled demo).
 - `markdown` — subset parser to structured `Block`/`Span`
   (ATX + setext headings, paragraphs, bullet/ordered/checkbox
   lists, fenced code, quotes, rules, GFM tables with alignment,
@@ -96,8 +116,9 @@ not an image or emoji.
 - `search` — inverted index with field-weighted ranking and
   snippets; trashed notes excluded, archived flagged.
 - `persist` — strict line-oriented store format (v2, with
-  revision records and exact per-tag records; v1 files still
-  load) with atomic private save / bounded load, record and
+  revision records, exact per-tag records and validated
+  revision-attachment records; v1 files and older v2 files
+  without revision attachments still load) with atomic private save / bounded load, record and
   field caps, duplicate-record and unsafe-attachment
   rejection; markdown export with front matter (`create_new`
   0600, never overwrites or follows planted symlinks,
@@ -112,15 +133,23 @@ not an image or emoji.
   sync-state sidecar beside the store. No network protocol
   and no app-level encryption of the folder (see
   `SYNC_DESIGN.md` limits).
-- `i18n` — En/Fr/De/Es chrome catalog, completeness-tested.
+- `i18n` — En/Fr/De/Es chrome catalog (70 keys),
+  completeness-tested.
 - `agent` — semantic facade: metadata reads, audited body reads
   behind their own permission, create/update/tag/trash/restore
-  behind permissions + confirmation, and revision history
+  behind permissions + confirmation, revision history
   (metadata list on `can_read`; revision body/diff reads audited
   behind the body grant; snapshot / restore / restore-as-new-note
   / pin as confirmed control verbs, refused on trashed notes,
   restore snapshotting the pre-restore state and rewriting
-  inbound wiki links when the restored title differs).
+  inbound wiki links when the restored title differs), and
+  organize verbs: `list_tags`, `library_stats` (body-derived
+  totals withheld without the body grant), `list_templates`,
+  `rename_tag` / `delete_tag`, `delete_notebook` (notes
+  unfile), `move_note`, `duplicate_note`,
+  `create_from_template` — all wired into the suite agent bus
+  (`crabby-agent` notes section) with undo tokens where an
+  exact inverse exists.
 - `png` — dependency-free PNG writer for headless screenshot QA.
 - `links` — `[[Title]]`/`[[Title|alias]]`/`[[Title#Heading]]` wiki
   links (code spans/fences excluded), backlinks, broken/ambiguous
@@ -150,17 +179,24 @@ not an image or emoji.
 confirmation for control actions, and an audit entry for every
 control attempt and sensitive read. Note bodies need their own
 `can_read_body` grant (default off; excerpts withheld and bodies
-unsearched without it, reads always audited). There is no purge
-or empty-trash verb (trash/restore only), no notebook deletion,
-and no attachment/import/export verbs (filesystem stays
-user-only). Library facade only, not a network service or MCP
-endpoint, until a suite agent bus with caller authentication
-exists.
+unsearched without it, reads always audited; body-derived search
+filters such as `words:>N` and `has:image` are refused in either
+polarity without it). There is no purge or empty-trash verb
+(trash/restore only) and no attachment/import verbs (filesystem
+stays user-only); `export_notes` is a bounded in-band export.
+The facade is wired into the suite agent bus (`crabby-agent`
+notes section, including history and organize verbs); it is not
+a network service or MCP endpoint.
 
 ## Not yet (honest stubs)
 
-- The agent history verbs live in the library facade; wiring
-  them into the suite agent bus (`crabby-agent`) is a follow-up.
+- No network sync protocol (folder transport only, folder not
+  encrypted by the app; see `SYNC_DESIGN.md`).
+- Organize move buttons cover Unfiled + the first three
+  notebooks; further notebooks are reachable via the agent
+  `move_note` verb (the panel says so when truncated).
+- Sort order and panel state are session state, not persisted
+  preferences.
 
 ## Tests
 
@@ -178,5 +214,6 @@ unit-tested, including a two-store pull/conflict/delete
 round-trip and tampered-blob refusal, with hostile-manifest
 caps, sync-id grammar, remote-note validation and idempotent
 conflict apply. No live sync service, network protocol, or
-folder encryption is claimed. Revision snapshots do not carry
-attachment records.
+folder encryption is claimed. Revision snapshots carry
+attachment records (metadata only; files beside the store are
+never copied by a snapshot).
