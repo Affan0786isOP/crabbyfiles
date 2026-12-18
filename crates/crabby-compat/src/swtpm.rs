@@ -65,7 +65,10 @@ fn argv_safe_path(p: &Path) -> bool {
     // (`dir=...`, `type=unixio,path=...`), so a comma would
     // smuggle a second option field; whitespace/control bytes
     // are refused for the same argv-safety reason as elsewhere.
-    let s = p.to_string_lossy();
+    // Non-UTF-8 refused (not lossy-mangled): argv() prints paths
+    // with display(), so a lossy path would spawn different
+    // arguments than the spec names.
+    let Some(s) = p.to_str() else { return false };
     p.is_absolute()
         && !s
             .chars()
@@ -242,20 +245,19 @@ fn ensure_state_dir(dir: &Path) -> Result<(), String> {
                     ))
                 }
             }
-            std::fs::create_dir(dir)
-                .map_err(|e| format!("cannot create swtpm state dir {:?}: {e}", dir.display()))?;
+            // Created restricted atomically (mode applies at
+            // mkdir, subject to umask only clearing bits), so
+            // there is no umask-dependent window where the empty
+            // dir is group/world accessible.
+            let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |e| {
-                        format!(
-                            "cannot restrict swtpm state dir {:?} to 0700: {e}",
-                            dir.display()
-                        )
-                    },
-                )?;
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
             }
+            builder
+                .create(dir)
+                .map_err(|e| format!("cannot create swtpm state dir {:?}: {e}", dir.display()))?;
             Ok(())
         }
         Err(e) => Err(format!(
@@ -271,12 +273,33 @@ fn ensure_state_dir(dir: &Path) -> Result<(), String> {
 /// place on stop — it is the VM's TPM identity.
 #[derive(Debug, Default)]
 pub struct SwtpmSupervisor {
-    child: Option<(Child, PathBuf)>,
+    // Socket identity (dev, inode) pinned when readiness was
+    // proven, so stop() never removes a foreign socket that
+    // replaced ours.
+    child: Option<(Child, PathBuf, Option<(u64, u64)>)>,
+}
+
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 impl SwtpmSupervisor {
-    pub fn is_running(&self) -> bool {
-        self.child.is_some()
+    /// Polls the child: a daemon that died after readiness is
+    /// reported not-running (and reaped) rather than assumed up.
+    pub fn is_running(&mut self) -> bool {
+        match &mut self.child {
+            Some((child, _, _)) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
     }
 
     /// Spawn the planned `swtpm` with the detected `binary`
@@ -318,10 +341,11 @@ impl SwtpmSupervisor {
             .spawn()
             .map_err(|e| format!("cannot spawn swtpm for {:?}: {e}", spec.state_dir.display()))?;
         let deadline = Instant::now() + ready_timeout;
-        loop {
-            if socket_ready(&spec.socket_path) {
-                break;
-            }
+        let identity = loop {
+            // Child-exit checked first: if another process bound
+            // the socket path after our existence check, swtpm
+            // fails to bind and exits — that must be an error,
+            // not readiness on a foreign socket.
             match child.try_wait() {
                 Ok(Some(status)) => {
                     return Err(format!(
@@ -331,6 +355,9 @@ impl SwtpmSupervisor {
                 }
                 Ok(None) => {}
                 Err(e) => return Err(format!("cannot poll swtpm child: {e}")),
+            }
+            if socket_ready(&spec.socket_path) {
+                break socket_identity(&spec.socket_path);
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
@@ -342,20 +369,24 @@ impl SwtpmSupervisor {
                 ));
             }
             std::thread::sleep(Duration::from_millis(10));
-        }
+        };
         Ok(Self {
-            child: Some((child, spec.socket_path)),
+            child: Some((child, spec.socket_path, identity)),
         })
     }
 
-    /// Kill and reap the daemon and remove its socket file. The
-    /// state directory is deliberately kept. Idempotent; also
-    /// called on drop.
+    /// Kill and reap the daemon and remove its socket file (only
+    /// if it is still the socket pinned at readiness — a foreign
+    /// replacement is left alone). SIGKILL-only: swtpm writes TPM
+    /// state through on each operation, and a graceful-shutdown
+    /// protocol would need the control channel; noted honestly.
+    /// The state directory is deliberately kept. Idempotent;
+    /// also called on drop.
     pub fn stop(&mut self) {
-        if let Some((child, socket)) = &mut self.child {
+        if let Some((child, socket, identity)) = &mut self.child {
             let _ = child.kill();
             let _ = child.wait();
-            if socket_ready(socket) {
+            if socket_ready(socket) && socket_identity(socket) == *identity {
                 let _ = std::fs::remove_file(socket);
             }
         }
