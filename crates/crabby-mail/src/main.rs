@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--view inbox|compose|account|smart|attachment|foldercounts]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -3166,16 +3166,13 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
         let cy = l.list.y() + 220.0;
         icon_envelope(p, cx, cy, t.text_faint);
         let (title, sub) = if app.smart_filter.is_some() {
-            ("Nothing matches", "This smart folder is empty right now.")
+            (app.t("empty_smart_title"), app.t("empty_smart_sub"))
         } else if !app.query.is_empty() {
-            ("No matches", "Try a different search.")
+            (app.t("empty_search_title"), app.t("empty_search_sub"))
         } else if app.filter != Filter::All {
-            ("Nothing here", "No messages match this filter.")
+            (app.t("empty_filter_title"), app.t("empty_filter_sub"))
         } else {
-            (
-                "This folder is empty",
-                "Messages you file here will appear in this list.",
-            )
+            (app.t("empty_folder_title"), app.t("empty_folder_sub"))
         };
         text.draw_center(p, title, cx, cy + 42.0, 15.0, t.text);
         text.draw_center(p, sub, cx, cy + 64.0, 12.5, t.text_muted);
@@ -3789,7 +3786,7 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     crab_mark(p, card.x() + 36.0, card.y() + 34.0, 11.0);
     text.draw_bold(
         p,
-        "New message",
+        app.t("new_message"),
         card.x() + 58.0,
         card.y() + 40.0,
         18.0,
@@ -3814,14 +3811,16 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         draft.body.clone(),
         state.attach_path.clone(),
     ];
-    let labels = ["To", "Cc", "Bcc", "Subject", "", "Attach"];
+    // To/Cc/Bcc are universal mail notation; the rest of the
+    // compose chrome follows the UI locale.
+    let labels = ["To", "Cc", "Bcc", app.t("subject"), "", app.t("attach")];
     let placeholders = [
         "name@example.com",
-        "Optional",
-        "Hidden recipients (envelope only)",
-        "Subject",
-        "Write your message...",
-        "Path to a file, then Attach",
+        app.t("optional"),
+        app.t("hidden_recipients"),
+        app.t("subject"),
+        app.t("write_message"),
+        app.t("attach_path"),
     ];
     for i in 0..6 {
         let r = fields[i];
@@ -4664,7 +4663,7 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text,
         p,
         buttons[0],
-        "Cancel",
+        app.t("cancel"),
         suite::Btn::Normal,
         app.hover,
         app.theme.kind,
@@ -4673,7 +4672,7 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text,
         p,
         buttons[1],
-        "Save",
+        app.t("save"),
         suite::Btn::Normal,
         app.hover,
         app.theme.kind,
@@ -4682,7 +4681,7 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text,
         p,
         buttons[2],
-        "Save + Sync",
+        app.t("save_sync"),
         suite::Btn::Accent,
         app.hover,
         app.theme.kind,
@@ -4747,7 +4746,10 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             "setup-remember".into(),
             "Remember in OS keychain".into(),
         );
-        for (i, label) in ["Cancel", "Save", "Save and sync"].iter().enumerate() {
+        for (i, label) in [app.t("cancel"), app.t("save"), app.t("save_sync")]
+            .iter()
+            .enumerate()
+        {
             btn(
                 &mut hits,
                 buttons[i],
@@ -5654,6 +5656,10 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    if args.version {
+        println!("crabby-mail {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.once {
         print_once();
         return;
@@ -5676,6 +5682,9 @@ fn main() {
         // Screenshots always use the fresh labeled demo mailbox so
         // they are deterministic and never show real user mail.
         let mut app = App::new(theme_from(choice), demo_mailbox(now_unix()), false);
+        if let Some(locale) = args.locale {
+            app.locale = locale;
+        }
         if args.view == ViewChoice::Account {
             app.open_demo_setup();
             // Show a queued entry in the footer/sidebar surfaces.
@@ -5781,6 +5790,9 @@ fn main() {
         }
     };
     let mut app = App::new(theme_from(choice), store, true);
+    if let Some(locale) = args.locale {
+        app.locale = locale;
+    }
     app.refresh_session();
     if args.view == ViewChoice::Compose {
         app.new_mail();

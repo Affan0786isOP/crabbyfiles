@@ -6,9 +6,10 @@
 //! labelled as such in docs/CRABBY_MAIL.md — a partial catalog
 //! that is honest beats machine-mangled error text.
 //!
-//! Locale resolution: `CRABBY_LOCALE`, then `LC_ALL`/`LANG`,
-//! reduced to the primary language subtag. Unknown locales
-//! fall back to English. No network, no files: the catalog is
+//! Locale resolution: `--locale` (strict; unsupported tags
+//! error), then `CRABBY_LOCALE`, then `LC_ALL`/`LANG`, reduced
+//! to the primary language subtag. Unknown env locales fall
+//! back to English. No network, no files: the catalog is
 //! compiled in, like the rest of the suite.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,25 @@ impl Locale {
             "fr" => Locale::Fr,
             "de" => Locale::De,
             _ => Locale::En,
+        }
+    }
+
+    /// Strict parse for `--locale`: `None` for an unsupported
+    /// language, so a typo errors (exit 2) instead of silently
+    /// falling back to English. Env vars stay lenient
+    /// (`from_tag`), matching POSIX locale behaviour.
+    pub fn try_from_tag(tag: &str) -> Option<Locale> {
+        let primary = tag
+            .split(['-', '_', '.', '@'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "en" => Some(Locale::En),
+            "es" => Some(Locale::Es),
+            "fr" => Some(Locale::Fr),
+            "de" => Some(Locale::De),
+            _ => None,
         }
     }
 
@@ -265,6 +285,101 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     ),
     ("current", "current", "actual", "actuel", "aktuell"),
     ("close", "Close", "Cerrar", "Fermer", "Schließen"),
+    ("cancel", "Cancel", "Cancelar", "Annuler", "Abbrechen"),
+    ("save", "Save", "Guardar", "Enregistrer", "Speichern"),
+    (
+        "save_sync",
+        "Save + Sync",
+        "Guardar + Sincronizar",
+        "Enregistrer + Synchroniser",
+        "Speichern + Synchronisieren",
+    ),
+    (
+        "new_message",
+        "New message",
+        "Mensaje nuevo",
+        "Nouveau message",
+        "Neue Nachricht",
+    ),
+    ("subject", "Subject", "Asunto", "Objet", "Betreff"),
+    ("optional", "Optional", "Opcional", "Facultatif", "Optional"),
+    (
+        "hidden_recipients",
+        "Hidden recipients (envelope only)",
+        "Destinatarios ocultos (solo sobre)",
+        "Destinataires masqués (enveloppe)",
+        "Versteckte Empfänger (nur Umschlag)",
+    ),
+    (
+        "write_message",
+        "Write your message...",
+        "Escribe tu mensaje...",
+        "Écrivez votre message...",
+        "Nachricht schreiben...",
+    ),
+    (
+        "attach_path",
+        "Path to a file, then Attach",
+        "Ruta de un archivo y Adjuntar",
+        "Chemin d'un fichier, puis Joindre",
+        "Dateipfad, dann Anhängen",
+    ),
+    (
+        "empty_smart_title",
+        "Nothing matches",
+        "Sin coincidencias",
+        "Aucun résultat",
+        "Keine Treffer",
+    ),
+    (
+        "empty_smart_sub",
+        "This smart folder is empty right now.",
+        "Esta carpeta inteligente está vacía.",
+        "Ce dossier intelligent est vide.",
+        "Dieser intelligente Ordner ist leer.",
+    ),
+    (
+        "empty_search_title",
+        "No matches",
+        "Sin resultados",
+        "Aucun résultat",
+        "Keine Treffer",
+    ),
+    (
+        "empty_search_sub",
+        "Try a different search.",
+        "Prueba otra búsqueda.",
+        "Essayez une autre recherche.",
+        "Andere Suche versuchen.",
+    ),
+    (
+        "empty_filter_title",
+        "Nothing here",
+        "Nada aquí",
+        "Rien ici",
+        "Nichts hier",
+    ),
+    (
+        "empty_filter_sub",
+        "No messages match this filter.",
+        "Ningún mensaje coincide con este filtro.",
+        "Aucun message ne correspond à ce filtre.",
+        "Keine Nachrichten für diesen Filter.",
+    ),
+    (
+        "empty_folder_title",
+        "This folder is empty",
+        "Esta carpeta está vacía",
+        "Ce dossier est vide",
+        "Dieser Ordner ist leer",
+    ),
+    (
+        "empty_folder_sub",
+        "Messages you file here will appear in this list.",
+        "Los mensajes que archives aquí aparecerán en esta lista.",
+        "Les messages classés ici apparaîtront dans cette liste.",
+        "Hier abgelegte Nachrichten erscheinen in dieser Liste.",
+    ),
 ];
 
 /// Translate a catalog key. Unknown keys return the key itself
@@ -329,6 +444,11 @@ mod tests {
             assert_eq!(tr(Locale::En, key), *en, "{key}");
         }
         assert_eq!(tr(Locale::Es, "new_mail"), "Correo nuevo");
+        assert_eq!(tr(Locale::Fr, "empty_folder_title"), "Ce dossier est vide");
+        assert_eq!(Locale::try_from_tag("fr-FR.UTF-8"), Some(Locale::Fr));
+        assert_eq!(Locale::try_from_tag("en"), Some(Locale::En));
+        assert_eq!(Locale::try_from_tag("ja-JP"), None);
+        assert_eq!(Locale::try_from_tag(""), None);
         assert_eq!(tr(Locale::En, "missing_key"), "missing_key");
     }
 }

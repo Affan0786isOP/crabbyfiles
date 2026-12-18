@@ -4356,6 +4356,10 @@ pub struct Args {
     pub view: ViewChoice,
     pub once: bool,
     pub help: bool,
+    /// Strict `--locale` override (en|es|fr|de); `None` falls
+    /// back to `CRABBY_LOCALE`/`LC_ALL`/`LANG`.
+    pub locale: Option<Locale>,
+    pub version: bool,
 }
 
 impl Default for Args {
@@ -4366,6 +4370,8 @@ impl Default for Args {
             view: ViewChoice::Inbox,
             once: false,
             help: false,
+            locale: None,
+            version: false,
         }
     }
 }
@@ -4384,6 +4390,14 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
+            "--version" | "-V" => a.version = true,
+            "--locale" => {
+                let v = it.next().ok_or("--locale needs en|es|fr|de")?;
+                a.locale = Some(
+                    Locale::try_from_tag(&v)
+                        .ok_or(format!("unsupported --locale {v:?} (en|es|fr|de)"))?,
+                );
+            }
             "--once" => a.once = true,
             "--theme" => {
                 let v = it.next().ok_or("--theme needs light|dark|glass")?;
@@ -4411,6 +4425,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     ))
                     }
                 };
+            }
+            other if other.starts_with("--locale=") => {
+                let v = &other["--locale=".len()..];
+                a.locale = Some(
+                    Locale::try_from_tag(v)
+                        .ok_or(format!("unsupported --locale {v:?} (en|es|fr|de)"))?,
+                );
             }
             other if other.starts_with("--theme=") => {
                 let v = &other["--theme=".len()..];
@@ -4446,16 +4467,20 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
 pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
-Usage: crabby-mail [--theme light|dark|glass]
+Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
                    [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite]
-                   [--render out.png] [--once]
+                   [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_MAIL_THEME works too)
   --view <name>    Start on the inbox or with compose open
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_MAIL_RENDER works too)
+  --locale <tag>   UI chrome language en|es|fr|de (strict:
+                   unsupported tags error; env CRABBY_LOCALE /
+                   LC_ALL / LANG stay lenient)
   --once           Print a one-shot mailbox summary and exit
+  --version, -V    Print version and exit
   --help           This text
 
 The mailbox is stored as JSON under the app data dir
@@ -4487,8 +4512,8 @@ RSVP card (Accept/Tentative/Decline opens a reply draft);
 List-Unsubscribe opens a prefilled draft for mailto targets
 and shows https links without fetching them. Tab reaches
 every control with a visible focus ring; Enter activates.
-UI chrome follows CRABBY_LOCALE/LANG (en/es/fr/de; sync
-status detail stays English). Sidebar rules toggle on click
+UI chrome follows --locale, then CRABBY_LOCALE/LC_ALL/LANG
+(en/es/fr/de; sync status detail stays English). Sidebar rules toggle on click
 and apply to newly imported mail. Queueing holds mail for a
 10-second undo-send window. Attachment cards save to
 ~/Downloads (CRABBY_MAIL_DOWNLOAD_DIR overrides); bodies over
@@ -5219,6 +5244,11 @@ mod tests {
         assert_eq!(a.render.as_deref(), Some("/tmp/x.png"));
         assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--theme", "neon"].into_iter().map(String::from)).is_err());
+        let a = parse_args(["--locale=fr-FR", "-V"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.locale, Some(Locale::Fr));
+        assert!(a.version);
+        assert!(parse_args(["--locale", "ja"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--locale"].into_iter().map(String::from)).is_err());
     }
 
     #[test]
