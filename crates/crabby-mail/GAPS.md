@@ -16,11 +16,15 @@ Detail: `README.md`, `docs/CRABBY_MAIL.md`.
 
 Known gaps / not proven:
 
-- Sieve (Leap-4 continued): parser/validator/evaluator,
+- Sieve (Leap-4/5): parser/validator/evaluator,
   rules-to-Sieve generation and ManageSieve framing are in
-  (`src/sieve.rs`, offline tests); no ManageSieve transport
-  wired, no real-server (4190/STARTTLS) proof, `:regex`
-  unsupported, vacation replies not sent. PGP still absent.
+  (`src/sieve.rs`, offline tests); `:regex` is implemented
+  locally since Leap-5 (`src/regex.rs`, POSIX-ERE subset,
+  bounded; no backreferences/collating symbols) and vacation
+  reply drafting/suppression is planned offline
+  (`plan_vacation_reply`), but no ManageSieve transport is
+  wired, no real-server (4190/STARTTLS) proof, and vacation
+  replies are still not sent. PGP still absent.
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
   PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see
@@ -31,8 +35,10 @@ Known gaps / not proven:
   the handshake; no revocation checking.
 - HTML mail renders as safe extracted text, never HTML; no
   remote content, links not actionable. Charsets beyond
-  UTF-8/ASCII, ISO-8859-1/-15, Windows-1252, UTF-16 fall back
-  to lossy UTF-8. Date labels are UTC.
+  UTF-8/ASCII, ISO-8859-1/-2/-5/-7/-9/-15,
+  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16/32 (i.e.
+  multi-byte Shift_JIS/GB18030/EUC) fall back to lossy
+  UTF-8. Date labels are UTC.
 - Attachments over 10 MiB are metadata-only locally with
   on-click part re-fetch (64 MiB cap); no file-picker dialog
   (attach by typed path).

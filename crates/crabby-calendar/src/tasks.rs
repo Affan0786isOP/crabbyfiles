@@ -11,6 +11,17 @@
 //! never silently drops server data; nested `VALARM`s are
 //! counted and preserved as raw lines for the same reason.
 //!
+//! Leap-5: `VTODO` recurrence. An `RRULE` on a task is modelled
+//! (it previously round-tripped unmodelled inside `extra`):
+//! parse/write through the same RRULE text as events, next-
+//! occurrence queries, and complete-and-advance (completing one
+//! instance yields the next instance with DTSTART/DUE shifted
+//! and COUNT decremented, per RFC 5545 recurring-VTODO
+//! practice). Honest limits: library model only, like the rest
+//! of this module — no GUI surface and no CalDAV task-collection
+//! wiring yet; EXDATE/RDATE on tasks are not modelled and stay
+//! in `extra` verbatim.
+//!
 //! Free-slot planning answers "when can we meet for N minutes
 //! inside working hours?" from the store's merged free/busy
 //! spans — deterministic, bounded, and honest about the frame:
@@ -18,8 +29,8 @@
 //! [`crate::model::CalendarStore::free_busy`].
 
 use crate::datetime::{Date, DateTime, Weekday};
-use crate::ics::{escape_text, unescape_text};
-use crate::model::CalendarStore;
+use crate::ics::{escape_text, format_rrule, parse_rrule, unescape_text};
+use crate::model::{CalendarStore, Event, RecurrenceRule};
 
 /// Bounds (Leap-2 discipline): a hostile `.ics` cannot grow
 /// memory without limit through the task path either.
@@ -75,6 +86,11 @@ pub struct Task {
     pub starts: Option<DateTime>,
     pub completed_at: Option<DateTime>,
     pub categories: Vec<String>,
+    /// RFC 5545 `RRULE` (Leap-5). The recurrence set is
+    /// anchored at `starts` when present, else at `due`;
+    /// completing an instance advances both by the occurrence
+    /// delta (see [`Task::complete_recurring`]).
+    pub recurrence: Option<RecurrenceRule>,
     /// Unknown properties / nested components, verbatim lines,
     /// re-emitted on write (bounded).
     pub extra: Vec<String>,
@@ -100,6 +116,7 @@ impl Task {
             starts: None,
             completed_at: None,
             categories: Vec::new(),
+            recurrence: None,
             extra: Vec::new(),
         }
     }
@@ -129,7 +146,98 @@ impl Task {
                 problems.push("task due before its start".into());
             }
         }
+        if self.recurrence.is_some() && self.starts.is_none() && self.due.is_none() {
+            problems.push("recurring task needs a DTSTART or DUE to anchor the RRULE".into());
+        }
+        if let Some(rule) = &self.recurrence {
+            if rule.interval == 0 {
+                problems.push("task recurrence interval must be >= 1".into());
+            }
+            if rule.count == Some(0) {
+                problems.push("task recurrence count must be >= 1".into());
+            }
+            if rule.count.is_some() && rule.until.is_some() {
+                problems.push("task recurrence must not carry both COUNT and UNTIL".into());
+            }
+        }
         problems
+    }
+
+    /// Anchor the recurrence set hangs from: DTSTART when
+    /// present, else DUE (RFC 5545 recurring VTODOs anchor at
+    /// DTSTART; a DUE-only task is the common client shape).
+    pub fn recurrence_anchor(&self) -> Option<DateTime> {
+        self.starts.or(self.due)
+    }
+
+    /// Occurrence anchors of the recurrence set in
+    /// `[from, to)`, chronological. Empty for a non-recurring
+    /// or unanchored task. Bounded by the same per-event
+    /// expansion cap as events.
+    pub fn occurrence_anchors_between(&self, from: DateTime, to: DateTime) -> Vec<DateTime> {
+        let (Some(rule), Some(anchor)) = (&self.recurrence, self.recurrence_anchor()) else {
+            return Vec::new();
+        };
+        let mut probe = Event::new(&self.uid, &self.calendar_id, &self.summary, anchor, anchor);
+        probe.recurrence = Some(rule.clone());
+        probe
+            .generated_starts_until(to)
+            .into_iter()
+            .filter(|start| *start >= from && *start < to)
+            .collect()
+    }
+
+    /// First occurrence anchor strictly after `after`, or
+    /// `None` when the series is exhausted (COUNT/UNTIL) or
+    /// the next occurrence lies beyond the search horizon
+    /// (five years past `after`, or the expansion cap for
+    /// very dense rules — stated, not hidden).
+    pub fn next_occurrence_after(&self, after: DateTime) -> Option<DateTime> {
+        let horizon = after.add_seconds(5 * 366 * 86_400);
+        self.occurrence_anchors_between(after.add_seconds(1), horizon)
+            .into_iter()
+            .next()
+    }
+
+    /// Complete the current instance of a recurring task and
+    /// return the next instance, or `None` when there is no
+    /// next instance (non-recurring, unanchored, or the series
+    /// is exhausted). The returned task keeps the series UID,
+    /// resets status/percent/completed stamp, shifts DTSTART
+    /// and DUE by the occurrence delta, and decrements COUNT
+    /// when present. The caller replaces this task with the
+    /// returned one (or keeps both as history + next); this
+    /// task itself is not mutated. When the next occurrence
+    /// is already in the past (completed late), the next
+    /// instance is still the immediate successor occurrence,
+    /// matching RFC 5545 recurring-VTODO practice — it will
+    /// simply read as overdue until completed again.
+    pub fn complete_recurring(&self, _now: DateTime) -> Option<Task> {
+        let rule = self.recurrence.as_ref()?;
+        let anchor = self.recurrence_anchor()?;
+        if rule.count == Some(0) {
+            return None;
+        }
+        let next_anchor = self.next_occurrence_after(anchor)?;
+        let delta = anchor.seconds_until(next_anchor);
+        let mut next = self.clone();
+        next.status = TaskStatus::NeedsAction;
+        next.percent_complete = 0;
+        next.completed_at = None;
+        next.starts = self.starts.map(|s| s.add_seconds(delta));
+        next.due = self.due.map(|d| d.add_seconds(delta));
+        if let Some(next_rule) = &mut next.recurrence {
+            if let Some(count) = next_rule.count {
+                next_rule.count = Some(count.saturating_sub(1));
+                if next_rule.count == Some(0) {
+                    // That was the final instance; the one just
+                    // completed exhausted the series. (COUNT=1
+                    // never reaches here: no successor exists.)
+                    return None;
+                }
+            }
+        }
+        Some(next)
     }
 
     /// Mark complete at `now` (status + 100% + COMPLETED stamp).
@@ -392,6 +500,15 @@ pub fn parse_tasks(text: &str, calendar_id: &str) -> Vec<Task> {
                     .take(32)
                     .collect();
             }
+            // Leap-5: modelled, not parked in `extra`. A rule
+            // this client cannot parse exactly stays verbatim
+            // in `extra` (round-trips, never half-modelled),
+            // and a second RRULE does the same rather than
+            // silently replacing the first.
+            "RRULE" => match parse_rrule(value, 0) {
+                Ok(rule) if task.recurrence.is_none() => task.recurrence = Some(rule),
+                _ => push_extra(task, &line),
+            },
             _ => push_extra(task, &line),
         }
     }
@@ -466,6 +583,9 @@ pub fn write_tasks_ics(tasks: &[Task]) -> String {
                 .map(|c| escape_text(c))
                 .collect();
             out.push_str(&format!("CATEGORIES:{}\r\n", cats.join(",")));
+        }
+        if let Some(rule) = &task.recurrence {
+            out.push_str(&format!("RRULE:{}\r\n", format_rrule(rule)));
         }
         for line in task.extra.iter().take(MAX_TASK_EXTRA_LINES) {
             // Verbatim, but never let a stored line inject a
@@ -768,5 +888,73 @@ mod tests {
             ..WorkingHours::default()
         };
         assert!(!bad.validate().is_empty());
+    }
+
+    #[test]
+    fn recurring_task_parse_write_and_complete_advances() {
+        // Leap-5: RRULE is modelled, not parked in `extra`.
+        let doc = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:water\r\nSUMMARY:Water plants\r\nDTSTART:20261201T090000\r\nDUE:20261201T180000\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+        let tasks = parse_tasks(doc, "cal-1");
+        assert_eq!(tasks.len(), 1);
+        let t = &tasks[0];
+        let rule = t.recurrence.as_ref().expect("RRULE modelled");
+        assert_eq!(rule.count, Some(3));
+        assert!(!t.extra.iter().any(|l| l.starts_with("RRULE")));
+        let written = write_tasks_ics(&tasks);
+        assert!(written.contains("RRULE:FREQ=WEEKLY;COUNT=3"), "{written}");
+        let reparsed = parse_tasks(&written, "cal-1");
+        assert_eq!(reparsed[0].recurrence, t.recurrence);
+        // Occurrence anchors and complete-and-advance.
+        assert_eq!(
+            t.occurrence_anchors_between(dt(2026, 12, 1, 0, 0), dt(2027, 1, 1, 0, 0)),
+            vec![
+                dt(2026, 12, 1, 9, 0),
+                dt(2026, 12, 8, 9, 0),
+                dt(2026, 12, 15, 9, 0)
+            ]
+        );
+        let next = t
+            .complete_recurring(dt(2026, 12, 1, 12, 0))
+            .expect("second instance");
+        assert_eq!(next.starts, Some(dt(2026, 12, 8, 9, 0)));
+        assert_eq!(next.due, Some(dt(2026, 12, 8, 18, 0)));
+        assert_eq!(next.status, TaskStatus::NeedsAction);
+        assert_eq!(next.recurrence.as_ref().unwrap().count, Some(2));
+        let third = next
+            .complete_recurring(dt(2026, 12, 9, 12, 0))
+            .expect("third instance");
+        assert_eq!(third.starts, Some(dt(2026, 12, 15, 9, 0)));
+        assert_eq!(third.recurrence.as_ref().unwrap().count, Some(1));
+        // Series exhausted: no fourth instance.
+        assert!(third.complete_recurring(dt(2026, 12, 15, 12, 0)).is_none());
+        // DUE-only anchor (no DTSTART) advances the due date.
+        let mut due_only = Task::new("rent", "cal-1", "Pay rent");
+        due_only.due = Some(dt(2027, 1, 1, 9, 0));
+        due_only.recurrence = Some(crate::model::RecurrenceRule::new(
+            crate::model::Frequency::Monthly,
+        ));
+        let advanced = due_only
+            .complete_recurring(dt(2027, 1, 1, 10, 0))
+            .expect("monthly successor");
+        assert_eq!(advanced.due, Some(dt(2027, 2, 1, 9, 0)));
+        // Unparseable RRULE stays verbatim in extra; recurring
+        // without an anchor is flagged, never guessed.
+        let bad = parse_tasks(
+            "BEGIN:VTODO\r\nUID:x\r\nSUMMARY:X\r\nRRULE:FREQ=DAILY;BYEASTER=1\r\nEND:VTODO\r\n",
+            "cal-1",
+        );
+        assert!(bad[0].recurrence.is_none());
+        assert!(bad[0].extra.iter().any(|l| l.starts_with("RRULE")));
+        let mut unanchored = Task::new("u", "cal-1", "U");
+        unanchored.recurrence = Some(crate::model::RecurrenceRule::new(
+            crate::model::Frequency::Daily,
+        ));
+        assert!(unanchored
+            .validate()
+            .iter()
+            .any(|p| p.contains("anchor the RRULE")));
+        assert!(unanchored
+            .complete_recurring(dt(2027, 1, 1, 0, 0))
+            .is_none());
     }
 }

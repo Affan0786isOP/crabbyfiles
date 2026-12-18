@@ -699,6 +699,16 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
     if !r.by_week_no.is_empty() && r.by_weekday.iter().any(|w| w.ordinal.is_some()) {
         return Err(err(line, "BYDAY must not carry an ordinal with BYWEEKNO"));
     }
+    // RFC 5545 section 3.3.10: an ordinal BYDAY is only
+    // meaningful for MONTHLY/YEARLY rules; under a sub-daily
+    // FREQ (SECONDLY/MINUTELY/HOURLY, Leap-5) reject rather
+    // than guessing what 2TU limits to.
+    if r.freq.is_sub_daily() && r.by_weekday.iter().any(|w| w.ordinal.is_some()) {
+        return Err(err(
+            line,
+            "BYDAY must not carry an ordinal with a sub-daily FREQ",
+        ));
+    }
     // RFC 5545 §3.3.10: BYSETPOS MUST NOT be specified unless
     // another BYxxx rule part is present for it to select from.
     if !r.by_set_pos.is_empty()
@@ -3886,5 +3896,47 @@ END:VCALENDAR\r\n";
         assert_eq!(report.updated, 0);
         assert_eq!(store.events.len(), 1);
         assert_eq!(store.events[0].title, "New");
+    }
+
+    #[test]
+    fn sub_daily_rrule_imports_exports_and_rejects_ordinal_byday() {
+        // Leap-5: HOURLY/MINUTELY/SECONDLY are modelled, not
+        // warned-and-dropped.
+        let doc = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:h1\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T090500Z\r\nSUMMARY:Hourly check\r\nRRULE:FREQ=HOURLY;INTERVAL=3;COUNT=5;BYMINUTE=0,30\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "c", "C", "#000000").unwrap();
+        let rule = imp.events[0].recurrence.as_ref().expect("recurrence kept");
+        assert_eq!(rule.freq, crate::model::Frequency::Hourly);
+        assert_eq!(rule.interval, 3);
+        assert_eq!(rule.by_minute, vec![0, 30]);
+        let out = write_ics(&imp.calendar, &imp.events, imp.events[0].start);
+        assert!(out.contains("RRULE:FREQ=HOURLY"), "{out}");
+        let back = parse_ics(&out, "c", "C", "#000000").unwrap();
+        assert_eq!(back.events[0].recurrence, imp.events[0].recurrence);
+        // Ordinal BYDAY under a sub-daily FREQ is rejected by
+        // parse_rrule; import keeps the event without
+        // recurrence plus a warning, never a guess.
+        assert!(parse_rrule("FREQ=HOURLY;BYDAY=2TU", 0).is_err());
+        let bad = doc.replace("BYMINUTE=0,30", "BYDAY=2TU");
+        let imp_bad = parse_ics(&bad, "c", "C", "#000000").unwrap();
+        assert!(imp_bad.events[0].recurrence.is_none());
+        assert!(
+            imp_bad
+                .warnings
+                .iter()
+                .any(|w| w.contains("ordinal with a sub-daily")),
+            "{:?}",
+            imp_bad.warnings
+        );
+        // Persist round-trips through the same RRULE text.
+        assert_eq!(
+            parse_rrule("FREQ=MINUTELY;INTERVAL=15;COUNT=8", 0)
+                .unwrap()
+                .freq,
+            crate::model::Frequency::Minutely
+        );
+        assert_eq!(
+            parse_rrule("FREQ=SECONDLY;BYSECOND=0,30", 0).unwrap().freq,
+            crate::model::Frequency::Secondly
+        );
     }
 }

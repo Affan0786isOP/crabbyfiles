@@ -29,6 +29,49 @@ app, the testing still owed before the app can be called done.
   as honest remaining limits in the PR body.
 
 
+## Chief 01:11 EST cycle owed (2026-12-18 night)
+
+Leap-5 bundles landed direct-to-main: Shell/Settings ee4154b9,
+Browser d7266145, Backup/Office/Store 6405bbda, Mail/Calendar
+7eb77d43. Scoped local tests alongside: crabby-shell 503 passed
+(1 pre-existing failure below), crabby-browser 300/0,
+backup+office+store 377/0, mail 199+5 / calendar 167+19+3, 0
+failed. No CI wait, no screenshot sweep this cycle.
+
+- [ ] Pre-existing on main 67fb7e55: crabby-shell
+  `suite::tests::packaged_desktop_files_match_registry` fails —
+  `packaging/linux/suite/crabby-text-editor.desktop` stale vs
+  suite registry Categories/MimeType; regenerate from registry
+  (Glint packaging lane).
+- [ ] Shell/Settings: GUI wiring of quick-settings panel model
+  (main.rs still renders fixed six via quick::tiles; consume
+  build_panel/TileLayout, edit mode, degraded/unavailable states,
+  slider keyboard, settings-health surface) + Light/Dark/Glass
+  screenshots; real PanelContext host probing (Bluetooth/battery/
+  AC); confirmation UX for gated tiles is an integrator decision.
+- [ ] Browser: agent catalog wiring in crabby-agent for the 5
+  reading-list facade verbs; screenshot trio for `--page reading`
+  + menu (Light/Dark/Glass; headless Light/Dark eyeballed only);
+  address-bar suggestions exclude reading-list items; tags/notes
+  shell editor owed.
+- [ ] Backup/Office/Store: bus registration for 5 backup timeline
+  verbs + store schedule_plan (catalog recount); backup timeline
+  GUI surface; Sheets inspector chip screenshots Light/Dark/Glass;
+  LibreOffice recalculation of ODS COM.MICROSOFT.* statistics
+  spelling unverified; store scheduling GUI + real device-condition
+  host owed (CLI/agent take caller-stated facts only).
+- [ ] Mail/Calendar: ManageSieve transport + real-server proof
+  incl. server-side Sieve :regex; vacation sending + incoming
+  Auto-Submitted modelling; Shift_JIS/GB18030/EUC charset tables;
+  sub-daily recurrence vs real CalDAV + DST on real hardware;
+  recurring-task GUI/CalDAV wiring + task EXDATE/RDATE;
+  Light/Dark/Glass screenshots.
+- [x] Release-facts/packaging pins re-run locally on 67fb7e55:
+  check-release-facts --self-test OK (catalog 469, suite 40,
+  1982 screenshots, 51 crates), test-packaging all checks passed.
+  (Glint repair branch in flight for post-Notes catalog/gallery
+  drift + crabby-agent Profile reading_list initializer.)
+
 ## Chief 22:11 EST cycle owed (2026-12-17 night)
 
 - [x] crabby-agent catalog recount: stale pins (bus 422, ttev

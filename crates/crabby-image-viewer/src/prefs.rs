@@ -13,6 +13,7 @@
 use crate::edit::ExportFormat;
 use crate::filters::Resample;
 use crate::library::PhotoSort;
+use crate::tools::BatchScope;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +30,11 @@ pub struct ViewerPrefs {
     pub resample: Resample,
     /// Reopen with the Info panel showing.
     pub info_open: bool,
+    /// Library-tools batch scope (format/quality/size share
+    /// the export defaults above).
+    pub batch_scope: BatchScope,
+    /// Contact-sheet columns (2..=8).
+    pub contact_cols: u32,
 }
 
 impl Default for ViewerPrefs {
@@ -41,6 +47,8 @@ impl Default for ViewerPrefs {
             export_max_dim: 0,
             resample: Resample::Bicubic,
             info_open: false,
+            batch_scope: BatchScope::All,
+            contact_cols: 4,
         }
     }
 }
@@ -112,6 +120,7 @@ impl ViewerPrefs {
         // Export caps the GUI cycles through; anything else a
         // hand edit invents is clamped to a sane ceiling.
         self.export_max_dim = self.export_max_dim.min(65_536);
+        self.contact_cols = self.contact_cols.clamp(2, 8);
         if let Some(theme) = &self.theme {
             if !matches!(theme.as_str(), "light" | "dark" | "glass") {
                 self.theme = None;
@@ -127,13 +136,15 @@ impl ViewerPrefs {
             out.push_str(&format!("theme={theme}\n"));
         }
         out.push_str(&format!(
-            "sort={}\nexport_format={}\nexport_jpeg_quality={}\nexport_max_dim={}\nresample={}\ninfo_open={}\n",
+            "sort={}\nexport_format={}\nexport_jpeg_quality={}\nexport_max_dim={}\nresample={}\ninfo_open={}\nbatch_scope={}\ncontact_cols={}\n",
             sort_name(p.sort),
             format_name(p.export_format),
             p.export_jpeg_quality,
             p.export_max_dim,
             resample_name(p.resample),
             if p.info_open { "on" } else { "off" },
+            p.batch_scope.name(),
+            p.contact_cols,
         ));
         out
     }
@@ -179,6 +190,16 @@ impl ViewerPrefs {
                 "info_open" => {
                     p.info_open = matches!(v, "on" | "true" | "yes" | "1");
                 }
+                "batch_scope" => {
+                    if let Some(scope) = BatchScope::parse(v) {
+                        p.batch_scope = scope;
+                    }
+                }
+                "contact_cols" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        p.contact_cols = n;
+                    }
+                }
                 _ => {}
             }
         }
@@ -208,7 +229,9 @@ pub fn default_prefs_path() -> Option<PathBuf> {
             return Some(PathBuf::from(p));
         }
     }
-    let home = std::env::var_os("HOME")?;
+    // An empty HOME must not yield a relative prefs path in
+    // whatever directory the app was launched from.
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
     Some(PathBuf::from(home).join(".config/crabby/image-viewer-prefs.txt"))
 }
 
@@ -226,6 +249,8 @@ mod tests {
             export_max_dim: 2048,
             resample: Resample::AreaAverage,
             info_open: true,
+            batch_scope: BatchScope::Keepers,
+            contact_cols: 6,
         };
         assert_eq!(ViewerPrefs::from_text(&p.to_text()), p);
         let hostile = ViewerPrefs::from_text(

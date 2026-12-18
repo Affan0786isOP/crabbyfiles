@@ -63,9 +63,14 @@ sets the first day of week (also a sidebar toggle, persisted).
   four days in the year, `-1` is the last week, week 53 occurs
   only in 53-week years — BYSETPOS selection within each period,
   BYHOUR/BYMINUTE/BYSECOND times of day, EXDATE/RDATE), search,
-  reminder scheduling, conflict detection. Sub-daily frequencies
-  (HOURLY and finer) are not modelled: import warns and keeps
-  the event without recurrence. Expansion is bounded (Leap-2):
+  reminder scheduling, conflict detection. Sub-daily
+  frequencies (HOURLY/MINUTELY/SECONDLY, Leap-5) are modelled
+  with the RFC 5545 expand/limit table (BYMINUTE/BYSECOND
+  expand HOURLY, BYSECOND expands MINUTELY, other BYxxx parts
+  limit, BYSETPOS selects within a period; ordinal BYDAY
+  under a sub-daily FREQ is rejected with a warning, and the
+  GUI form preserves such rules as Custom). Expansion is
+  bounded (Leap-2):
   at most 50,000 occurrence starts per event per query (a rule
   naming every second of every day reports its chronologically
   first starts, and `validate` flags it), 250,000 per store
@@ -191,3 +196,18 @@ components preserved verbatim), publish/cancel lifecycle,
 date/search/category queries and writing streaks. Honest
 limits: library model only — no GUI surface, no CalDAV
 journal-collection wiring, no real-server proof yet.
+
+## Leap-5: sub-daily recurrence + recurring tasks (2026-12-18)
+
+`FREQ=HOURLY/MINUTELY/SECONDLY` import, expand, export, and
+persist (through the same RRULE text) instead of warning and
+dropping the recurrence; see the `model` bullet above for the
+expand/limit semantics and bounds. `src/tasks.rs`: a `VTODO`
+`RRULE` is now modelled (it previously round-tripped
+unmodelled inside `extra`; an unparseable rule still stays
+verbatim there) with occurrence queries and
+complete-and-advance (next instance with DTSTART/DUE shifted
+and COUNT decremented). Honest limits: tasks remain a
+library model — no GUI surface, no CalDAV task-collection
+wiring, EXDATE/RDATE on tasks unmodelled (verbatim in
+`extra`), and no real-server proof for either feature.
