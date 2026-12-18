@@ -35,6 +35,7 @@ pub mod overlay;
 pub use crabby_suite_ui::png;
 pub mod providers;
 pub mod smart_folder;
+pub mod unit_convert;
 
 pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,

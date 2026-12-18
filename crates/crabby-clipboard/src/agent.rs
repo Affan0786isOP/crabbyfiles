@@ -33,12 +33,15 @@
 //! candidates are refused, as with `add`. Library facade
 //! only, not a network service.
 
+use crate::collections::{diff_entries, ranked_search, DiffLine, RankedHit};
 use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
 use crate::insights::{
     conversion_report_for_entry, explain_match, explain_query, history_report, near_duplicates,
     retention_forecast, ConversionReport, HistoryReport, MatchExplanation, NearDuplicateReport,
     QueryExplanation, RetentionForecast, DEFAULT_SIMILARITY_THRESHOLD,
 };
+use crate::metrics::{entry_metrics, TextMetrics};
+use crate::mime::{negotiate_mime, NegotiatedMime};
 use crate::model::RetentionPolicy;
 use crate::model::{
     looks_sensitive, masked_preview, AddOutcome, Entry, History, HistoryStats, Source,
@@ -447,6 +450,34 @@ impl AgentApi {
             ActionInfo {
                 name: "import_plan",
                 description: "Dry-run import-conflict plan for candidates against history (read-only; sensitive candidates refused, plan carries no candidate text)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "text_metrics",
+                description: "Content-free text metrics for one entry (read-only; sensitive entries refused)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "ranked_search",
+                description: "Ranked search over non-sensitive entries with content-free match reasons (read-only; sensitive entries excluded, never probed)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "diff_entries",
+                description: "Line diff between two entries (read-only; sensitive entries refused)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "negotiate_mime",
+                description: "Negotiate a MIME format from an Accept header and offered list (read-only; no entry content involved)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason,
@@ -1055,6 +1086,126 @@ impl AgentApi {
     /// entries are refused even for `can_read_sensitive`
     /// callers, like `pipeline_preview`, and refusals are
     /// audited with the entry id only, never content.
+    /// Read-gated text metrics for one entry; sensitive
+    /// entries are refused (even shape statistics leak).
+    pub fn text_metrics(&mut self, id: u64, now: i64) -> Result<TextMetrics, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "text_metrics",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "text_metrics",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        entry_metrics(&entry).map_err(|e| {
+            self.log(
+                now,
+                "text_metrics",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Read-gated ranked search; sensitive entries are
+    /// excluded without content probing.
+    pub fn ranked_search(
+        &mut self,
+        query: &str,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<RankedHit>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "ranked_search",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        ranked_search(&self.history, query, now, limit)
+    }
+
+    /// Read-gated line diff between two entries; sensitive
+    /// entries on either side are refused.
+    pub fn diff_entries(
+        &mut self,
+        a_id: u64,
+        b_id: u64,
+        now: i64,
+    ) -> Result<Vec<DiffLine>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "diff_entries",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let (Some(a), Some(b)) = (
+            self.history.get(a_id).cloned(),
+            self.history.get(b_id).cloned(),
+        ) else {
+            self.log(
+                now,
+                "diff_entries",
+                format!("missing entry {a_id} or {b_id}"),
+                false,
+                "no state changed",
+            );
+            return Err("no such entry".into());
+        };
+        diff_entries(&a, &b).map_err(|e| {
+            self.log(
+                now,
+                "diff_entries",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Read-gated MIME negotiation; involves no entry
+    /// content, gated for consistency with other verbs.
+    pub fn negotiate_mime(
+        &mut self,
+        accept_header: &str,
+        offered: &[&str],
+        now: i64,
+    ) -> Result<Option<NegotiatedMime>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "negotiate_mime",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        negotiate_mime(accept_header, offered)
+    }
+
     pub fn redact_preview(
         &mut self,
         id: u64,
@@ -1913,5 +2064,50 @@ mod tests {
                 ImportConflictPolicy::default()
             )
             .is_err());
+    }
+
+    #[test]
+    fn leap6_read_verbs_gate_sensitive() {
+        let mut api = AgentApi::new(demo_history(1_797_372_330), AgentPermissions::default());
+        let list = api.list("").unwrap();
+        let plain = list.iter().find(|e| !e.sensitive).unwrap().id;
+        let secret = list.iter().find(|e| e.sensitive).unwrap().id;
+        assert!(api.text_metrics(plain, 100).is_ok());
+        assert!(api.text_metrics(secret, 100).is_err());
+        assert!(api.diff_entries(plain, secret, 100).is_err());
+        assert!(api.diff_entries(plain, plain, 100).is_ok());
+        let hits = api.ranked_search("", 1_797_372_330, 10).unwrap();
+        assert!(hits.iter().all(|h| h.entry_id != secret));
+        let best = api
+            .negotiate_mime(
+                "text/html;q=0, */*;q=0.5",
+                &["text/html", "text/plain"],
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(best.mime.essence, "text/plain");
+        for name in [
+            "text_metrics",
+            "ranked_search",
+            "diff_entries",
+            "negotiate_mime",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        // No read permission: all refused.
+        let mut blind = AgentApi::new(
+            demo_history(1_797_372_330),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind.text_metrics(plain, 100).is_err());
+        assert!(blind.ranked_search("", 100, 5).is_err());
+        assert!(blind.negotiate_mime("*/*", &["text/plain"], 100).is_err());
     }
 }

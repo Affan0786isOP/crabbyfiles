@@ -33,6 +33,32 @@ pub struct WatchEvent {
     pub cookie: u32,
 }
 
+impl From<&WatchEvent> for crate::watch_coalesce::RawEvent {
+    fn from(ev: &WatchEvent) -> Self {
+        use crate::watch_coalesce::RawKind as R;
+        let kind = match ev.kind {
+            WatchKind::Created => R::Created,
+            WatchKind::Modified => R::Modified,
+            WatchKind::Metadata => R::Metadata,
+            WatchKind::Deleted => R::Deleted,
+            WatchKind::MovedFrom => R::MovedFrom,
+            WatchKind::MovedTo => R::MovedTo,
+            WatchKind::ClosedWrite => R::ClosedWrite,
+            WatchKind::Opened => R::Opened,
+            WatchKind::SelfDeleted => R::SelfDeleted,
+            WatchKind::SelfMoved => R::SelfMoved,
+            WatchKind::Overflow => R::Overflow,
+            WatchKind::Other => R::Other,
+        };
+        crate::watch_coalesce::RawEvent {
+            kind,
+            path: ev.path.clone(),
+            is_dir: ev.is_dir,
+            cookie: ev.cookie,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum WatchError {
     Unsupported,

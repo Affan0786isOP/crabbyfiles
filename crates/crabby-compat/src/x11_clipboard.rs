@@ -474,7 +474,10 @@ fn read_clipboard(conn: &mut XConn, root: u32, timeout: Duration) -> Result<Vec<
         }
         let (ty, value) = fetch_value(conn, window, &atoms, deadline)?;
         // STRING is Latin-1; the seam carries UTF-8 text.
-        let bytes = if ty == XA_STRING || target == XA_STRING {
+        // Convert on the type the owner actually returned:
+        // an owner answering a STRING request with UTF8_STRING
+        // bytes must not be double-encoded.
+        let bytes = if ty == XA_STRING {
             value
                 .iter()
                 .flat_map(|b| {
@@ -491,11 +494,28 @@ fn read_clipboard(conn: &mut XConn, root: u32, timeout: Duration) -> Result<Vec<
     Err(last_err)
 }
 
+/// UTF-8 text as Latin-1 bytes, when every character is
+/// representable. `STRING` is Latin-1 by definition, so
+/// non-Latin-1 text is not offered under that alias at all
+/// rather than served as mislabelled UTF-8.
+#[cfg(unix)]
+fn latin1_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        out.push(u8::try_from(ch as u32).ok()?);
+    }
+    Some(out)
+}
+
 #[cfg(unix)]
 struct Transfer {
     requestor: u32,
     prop: u32,
     ty: u32,
+    /// Payload for this transfer (the seam bytes, or their
+    /// Latin-1 transcode for a `STRING` request).
+    payload: Vec<u8>,
     offset: usize,
 }
 
@@ -556,7 +576,10 @@ fn serve_clipboard(
         if target == atoms.targets {
             let mut list: Vec<u32> = vec![atoms.targets, serve_target];
             if format == ClipboardFormat::Text {
-                list.extend([atoms.text_plain_utf8, atoms.text_plain, XA_STRING]);
+                list.extend([atoms.text_plain_utf8, atoms.text_plain]);
+                if latin1_bytes(data).is_some() {
+                    list.push(XA_STRING);
+                }
             }
             let bytes: Vec<u8> = list.iter().flat_map(|a| a.to_le_bytes()).collect();
             change_property(conn, requestor, prop, XA_ATOM, 32, &bytes)?;
@@ -575,7 +598,20 @@ fn serve_clipboard(
             stats.refused += 1;
             return send_selection_notify(conn, requestor, selection, target, 0);
         }
-        if data.len() > INCR_THRESHOLD_BYTES {
+        // STRING requests get Latin-1 bytes or a refusal,
+        // never UTF-8 bytes under a Latin-1 type.
+        let payload: Vec<u8> = if target == XA_STRING {
+            match latin1_bytes(data) {
+                Some(bytes) => bytes,
+                None => {
+                    stats.refused += 1;
+                    return send_selection_notify(conn, requestor, selection, target, 0);
+                }
+            }
+        } else {
+            data.to_vec()
+        };
+        if payload.len() > INCR_THRESHOLD_BYTES {
             // INCR: announce the size, select property
             // changes on the requestor, send chunks as it
             // deletes each one.
@@ -593,16 +629,17 @@ fn serve_clipboard(
                 prop,
                 atoms.incr,
                 32,
-                &(data.len() as u32).to_le_bytes(),
+                &(payload.len() as u32).to_le_bytes(),
             )?;
             *transfer = Some(Transfer {
                 requestor,
                 prop,
                 ty: target,
+                payload,
                 offset: 0,
             });
         } else {
-            change_property(conn, requestor, prop, target, 8, data)?;
+            change_property(conn, requestor, prop, target, 8, &payload)?;
         }
         stats.served += 1;
         send_selection_notify(conn, requestor, selection, target, prop)
@@ -655,13 +692,21 @@ fn serve_clipboard(
             } => {
                 let advance = match &transfer {
                     Some(t) if t.requestor == w && t.prop == atom => {
-                        let end = (t.offset + INCR_CHUNK_BYTES).min(data.len());
-                        Some((t.requestor, t.prop, t.ty, t.offset, end))
+                        let end = (t.offset + INCR_CHUNK_BYTES).min(t.payload.len());
+                        Some((
+                            t.requestor,
+                            t.prop,
+                            t.ty,
+                            t.offset,
+                            end,
+                            t.payload.len(),
+                            t.payload[t.offset..end].to_vec(),
+                        ))
                     }
                     _ => None,
                 };
-                if let Some((requestor, prop, ty, offset, end)) = advance {
-                    if offset >= data.len() {
+                if let Some((requestor, prop, ty, offset, end, total, chunk)) = advance {
+                    if offset >= total {
                         // Final zero-length chunk ends INCR.
                         change_property(conn, requestor, prop, ty, 8, &[])?;
                         transfer = None;
@@ -670,7 +715,7 @@ fn serve_clipboard(
                             answer(conn, &mut stats, &mut transfer, r, s, t, p)?;
                         }
                     } else {
-                        change_property(conn, requestor, prop, ty, 8, &data[offset..end])?;
+                        change_property(conn, requestor, prop, ty, 8, &chunk)?;
                         if let Some(t) = &mut transfer {
                             t.offset = end;
                         }
@@ -1227,5 +1272,17 @@ mod tests {
         assert!(stats.cleared, "{stats:?}");
         assert!(stats.served >= 2, "{stats:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latin1_alias_only_when_representable() {
+        assert_eq!(
+            latin1_bytes("café".as_bytes()),
+            Some(vec![b'c', b'a', b'f', 0xe9])
+        );
+        assert_eq!(latin1_bytes("plain".as_bytes()), Some(b"plain".to_vec()));
+        // Beyond Latin-1: not offered as STRING at all.
+        assert_eq!(latin1_bytes("snowman ☃".as_bytes()), None);
+        assert_eq!(latin1_bytes(&[0xff, 0xfe]), None);
     }
 }
