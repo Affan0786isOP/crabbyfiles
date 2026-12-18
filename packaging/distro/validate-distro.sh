@@ -654,6 +654,8 @@ fi
 grep -q '\[redacted\]' "$HARNESS_TMP/driver-echo.log" \
   || err "serial driver echo redaction missing from log"
 # Argument validation: fd 0/1/2, non-positive timeout/prompts.
+# set +e around the loop: under set -e the first rc2 refusal
+# exits the validator before the $? check can run.
 set +e
 for bad in "--passphrase-fd 0" "--passphrase-fd 2" "--timeout -5" \
            "--timeout inf" "--max-prompts 0"; do
@@ -957,6 +959,22 @@ sh "$BIN_DIR/crabby-boot-smoke" --bogus >/dev/null 2>&1
 [ "$?" = "2" ] || err "crabby-boot-smoke accepted an argument"
 set -e
 echo "strict args: validate-distro + shipped wrappers refuse extra/unknown arguments (rc2)"
+# --- qemu install/persistence harness strict args/env ---
+set +e
+sh "$DISTRO/qemu-install-test.sh" --check-plan "$DISTRO/fixtures/install/plan.conf" extra >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-install-test.sh accepted extra --check-plan args"
+QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-install-test.sh" --dry-run >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-install-test.sh accepted QEMU_TIMEOUT_SECS=abc"
+KEEP_WORK=yes sh "$DISTRO/qemu-install-test.sh" --dry-run >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-install-test.sh accepted KEEP_WORK=yes"
+sh "$DISTRO/qemu-persistence-test.sh" --dry-run x extra >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-persistence-test.sh accepted extra --dry-run args"
+PERSIST_IMAGE_MB=999999999 sh "$DISTRO/qemu-persistence-test.sh" --dry-run >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-persistence-test.sh accepted huge PERSIST_IMAGE_MB"
+sh "$DISTRO/qemu-persistence-test.sh" --luks --luks x.iso >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-persistence-test.sh accepted repeated --luks"
+set -e
+echo "qemu harness strict: extra args/bad env/repeated --luks refused rc2"
 # --- build-iso.sh strict args/env/workdir ---
 set +e
 sh "$DISTRO/build-iso.sh" a b >/dev/null 2>&1

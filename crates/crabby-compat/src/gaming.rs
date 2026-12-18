@@ -562,6 +562,168 @@ pub fn gaming_import_to_store(
     }
 }
 
+/// What a merge of an imported store into an existing store did,
+/// by profile id, so the caller can print an honest plan/report.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GamingStoreMerge {
+    /// Imported profile ids that were not in the existing store.
+    pub added: Vec<String>,
+    /// Imported profile ids that replaced an existing profile.
+    pub replaced: Vec<String>,
+    /// Existing profiles the import did not touch.
+    pub kept: usize,
+    /// The imported global layer replaced the existing one. False
+    /// when the import carried no default profile (existing global
+    /// layer kept) or it was already identical.
+    pub global_replaced: bool,
+}
+
+/// Merge an imported store into an existing one. Imported profiles
+/// win by id (re-importing updated Settings gaming profiles is the
+/// point); existing profiles the import does not mention are kept.
+/// The imported global layer replaces the existing one only when
+/// the import actually carried a default profile — an import with
+/// no default must not wipe a global layer the user set elsewhere.
+pub fn merge_import_into_store(
+    existing: &mut ProfileStore,
+    imported: ProfileStore,
+) -> GamingStoreMerge {
+    let mut merge = GamingStoreMerge::default();
+    let imported_ids: Vec<String> = imported.profiles().iter().map(|p| p.id.clone()).collect();
+    if imported.global != CompatSettings::default() && imported.global != existing.global {
+        existing.global = imported.global.clone();
+        merge.global_replaced = true;
+    }
+    merge.kept = existing
+        .profiles()
+        .iter()
+        .filter(|p| !imported_ids.contains(&p.id))
+        .count();
+    for profile in imported.profiles().iter().cloned() {
+        let replaced = existing.remove(&profile.id).is_some();
+        let id = profile.id.clone();
+        // Imported profiles were validated by gaming_import_to_store,
+        // so add should not fail; only claim add/replace in the
+        // report when the profile actually landed.
+        if existing.add(profile).is_ok() {
+            if replaced {
+                merge.replaced.push(id);
+            } else {
+                merge.added.push(id);
+            }
+        }
+    }
+    merge
+}
+
+/// Cap on a profile store file read during a gaming import merge:
+/// the same 1 MiB bound the other compat store files use.
+pub const MAX_PROFILE_STORE_BYTES: u64 = 1024 * 1024;
+
+/// Load an existing profile store for merging. A missing file is an
+/// empty store (`existed == false`); an oversized or non-UTF-8 file
+/// is refused rather than partially parsed.
+pub fn load_profile_store_for_merge(path: &Path) -> std::io::Result<(ProfileStore, usize, bool)> {
+    use std::io::Read;
+    // Regular-file gate before open (Remy, #398): a FIFO/device
+    // would block in open() before the save-side refusal runs,
+    // and a symlinked store must not be read here only for
+    // --execute to refuse writing it.
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((ProfileStore::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to read profile store through a symlink",
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "profile store path exists and is not a file",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((ProfileStore::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_PROFILE_STORE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PROFILE_STORE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "profile store exceeds size cap; refusing to merge into it",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "profile store is not UTF-8",
+        )
+    })?;
+    let (store, skipped) = ProfileStore::parse(&text);
+    Ok((store, skipped, true))
+}
+
+/// Save a merged profile store atomically (temp file in the same
+/// directory + rename, owner-only 0600 on Unix). A symlinked or
+/// non-file target is refused: writing through it could clobber an
+/// unrelated file.
+pub fn save_merged_profile_store(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write profile store through a symlink",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "profile store path exists and is not a file",
+            ));
+        }
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "profiles".to_string());
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Only remove the temp file if we created it (Remy, #394).
+    let mut created = false;
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        created = true;
+        file.write_all(store.to_text().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if write.is_err() && created {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,5 +862,101 @@ compat=native|Native|native||false|false|none|||
         let (store, notes) = gaming_import_to_store(&import, &home()).unwrap();
         assert_eq!(store.global, CompatSettings::default());
         assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn merge_import_replaces_by_id_keeps_others_and_guards_global() {
+        let import = parse_gaming_compat(SAMPLE).unwrap();
+        let (imported, _) = gaming_import_to_store(&import, &home()).unwrap();
+
+        // Existing store: a stale copy of the imported game profile,
+        // an unrelated profile, and a hand-set global layer.
+        let mut existing = ProfileStore::new();
+        existing.global.dxvk = Some(false);
+        existing
+            .add(AppProfile {
+                id: "gaming-example-game".into(),
+                name: "Stale".into(),
+                matcher: ProfileMatch::FileName("game.exe".into()),
+                settings: CompatSettings::default(),
+                notes: String::new(),
+            })
+            .unwrap();
+        existing
+            .add(AppProfile {
+                id: "mine".into(),
+                name: "Mine".into(),
+                matcher: ProfileMatch::FileName("mine.exe".into()),
+                settings: CompatSettings::default(),
+                notes: String::new(),
+            })
+            .unwrap();
+
+        let merge = merge_import_into_store(&mut existing, imported);
+        assert_eq!(merge.replaced, vec!["gaming-example-game".to_string()]);
+        assert!(merge.added.is_empty(), "{merge:?}");
+        assert_eq!(merge.kept, 1);
+        assert!(merge.global_replaced);
+        // Imported profile won; unrelated profile kept.
+        let resolved = existing.resolve(Path::new("/games/game.exe"));
+        assert_eq!(resolved.settings.runtime, Some(ProfileRuntime::WineOnly));
+        assert!(existing.profiles().iter().any(|p| p.id == "mine"));
+
+        // An import with no default profile must not wipe the
+        // existing global layer.
+        let empty = parse_gaming_compat("overlay.enabled=true\n").unwrap();
+        let (empty_store, _) = gaming_import_to_store(&empty, &home()).unwrap();
+        let before = existing.global.clone();
+        let merge = merge_import_into_store(&mut existing, empty_store);
+        assert!(!merge.global_replaced);
+        assert_eq!(existing.global, before);
+        assert_eq!(merge.kept, 2);
+    }
+
+    #[test]
+    fn merged_store_file_round_trip_and_symlink_refusal() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-gaming-merge-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.txt");
+
+        // Missing file loads as an empty store.
+        let (store, skipped, existed) = load_profile_store_for_merge(&path).unwrap();
+        assert!(!existed && skipped == 0 && store.profiles().is_empty());
+
+        let import = parse_gaming_compat(SAMPLE).unwrap();
+        let (imported, _) = gaming_import_to_store(&import, &home()).unwrap();
+        let mut store = store;
+        merge_import_into_store(&mut store, imported);
+        save_merged_profile_store(&path, &store).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let (loaded, skipped, existed) = load_profile_store_for_merge(&path).unwrap();
+        assert!(existed && skipped == 0);
+        assert_eq!(loaded.profiles().len(), 1);
+        assert_eq!(loaded.global.runtime, Some(ProfileRuntime::ProtonOnly));
+
+        // A symlinked target is refused, never written through.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(save_merged_profile_store(&link, &loaded).is_err());
+            // Load refuses the symlink and a directory too, so a
+            // dry-run cannot plan a merge --execute would refuse.
+            assert!(load_profile_store_for_merge(&link).is_err());
+            assert!(load_profile_store_for_merge(&dir).is_err());
+        }
+        // Stale temp file is not deleted on create_new refusal.
+        let stale = dir.join(format!(".profiles.txt.tmp-{}", std::process::id()));
+        std::fs::write(&stale, "not ours").unwrap();
+        assert!(save_merged_profile_store(&path, &loaded).is_err());
+        assert_eq!(std::fs::read_to_string(&stale).unwrap(), "not ours");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

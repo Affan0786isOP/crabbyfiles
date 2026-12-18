@@ -70,8 +70,10 @@ pub use exec::{
     ExecOutcome, PlanKind, Route, RouteDecision, Sniffed, ToolAvailability, ToolKind, ToolProbe,
 };
 pub use gaming::{
-    expand_prefix_path, gaming_import_to_store, gaming_profile_to_settings, parse_gaming_compat,
-    GamingCompatImport, GamingCompatProfile, GamingGameAssignment, GamingRuntime, GamingSync,
+    expand_prefix_path, gaming_import_to_store, gaming_profile_to_settings,
+    load_profile_store_for_merge, merge_import_into_store, parse_gaming_compat,
+    save_merged_profile_store, GamingCompatImport, GamingCompatProfile, GamingGameAssignment,
+    GamingRuntime, GamingStoreMerge, GamingSync, MAX_PROFILE_STORE_BYTES,
 };
 pub use guest_agent::{
     decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
@@ -112,8 +114,8 @@ pub use probe::{
     reconcile_version, ProbeUnavailable, ProbedVersion, VersionProbePlan, VersionReconcile,
 };
 pub use profile::{
-    apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode, DllOverride,
-    ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
+    apply_store, apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode,
+    DllOverride, ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
 };
 pub use qmp::{
     parse_json, parse_message, parse_outbound, Json, PasswordProtocol, QmpCommand, QmpMessage,
@@ -134,11 +136,11 @@ pub use virtio_serial::{
     plan_virtio_serial, VirtioSerialPlan, VirtioSerialRequest, GUEST_AGENT_PORT_NAME,
 };
 pub use vm::{
-    build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps,
-    preferred_hypervisor, snapshot_plan_allowed, validate_vm_spec, virtiofs_socket_path,
-    ClipboardPolicy, FirmwareSpec, GuestOs, GuestWindowState, HostCaps, HostOs,
-    HypervisorAvailability, HypervisorCap, HypervisorKind, SeamlessVmSpec, SharedFolder,
-    SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
+    build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps, preferred_hypervisor,
+    snapshot_plan_allowed, validate_vm_spec, virtiofs_socket_path, ClipboardPolicy, FirmwareSpec,
+    GuestOs, GuestWindowState, HostCaps, HostOs, HypervisorAvailability, HypervisorCap,
+    HypervisorKind, SeamlessVmSpec, SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan,
+    VmState,
 };
 pub use vmimage::{
     execute_image_plan, image_command_plan, inspect_image, load_image_registry_file,
