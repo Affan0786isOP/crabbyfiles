@@ -650,6 +650,8 @@ fi
 grep -q '\[redacted\]' "$HARNESS_TMP/driver-echo.log" \
   || err "serial driver echo redaction missing from log"
 # Argument validation: fd 0/1/2, non-positive timeout/prompts.
+# set +e around the loop: under set -e the first rc2 refusal
+# exits the validator before the $? check can run.
 set +e
 for bad in "--passphrase-fd 0" "--passphrase-fd 2" "--timeout -5" \
            "--timeout inf" "--max-prompts 0"; do
