@@ -67,7 +67,13 @@
 //! permission planner above the Leap-9 store (strict origin
 //! canonicalisation, one-time allow/block, opt-in parent
 //! inheritance, embedded/gesture restrictions, deny-by-default
-//! device capabilities, bounded audit). See README.md and `engine`
+//! device capabilities, bounded audit), and [`site_data`]
+//! the Leap-14 site-data planner (per-origin/per-site usage
+//! rollups across cookies/storage/cache buckets, three-level
+//! quota write planning with eviction, third-party
+//! partitioning, expiry/inactivity/clear-on-exit cleanup
+//! planning, persistence protection) above the individual
+//! stores. See README.md and `engine`
 //! module docs. `agent` adds the
 //! semantic agent facade (permissions, confirmation, audit;
 //! history behind its own grant).
@@ -97,6 +103,7 @@ pub mod restore;
 pub use crabby_suite_ui::png;
 pub mod service_worker;
 pub mod session;
+pub mod site_data;
 pub mod storage;
 pub mod tools;
 pub mod url;
@@ -106,7 +113,8 @@ pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
     AuditEntry as AgentAuditEntry, BrowserHealth, DiscardExceptionView, DiscardPlanView,
     ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, RestoreSummaryView,
-    SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
+    SiteDataCleanupView, SiteDataUsageView, SiteDataWriteView, SitePermissionView, SnapshotView,
+    TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
@@ -224,6 +232,14 @@ pub use session::{
     host_key, sanitize_group_name, GroupColor, LoadState, NavEntry, Session, SiteZoom, StripItem,
     Tab, TabGroup, MAX_GROUPS, MAX_GROUP_NAME_CHARS, MAX_RECENTLY_CLOSED, MAX_TABS, MAX_TAB_STACK,
     ZOOM_LADDER,
+};
+pub use site_data::{
+    normalize_entries, plan_cleanup, plan_write, usage_report, BucketKind, CleanupAction,
+    CleanupPlan, CleanupReason, CleanupTrigger, Eviction, NormalizedEntry, OriginUsage,
+    RefuseReason, RefusedEntry, SiteDataEntry, SiteDataPolicy, SiteUsage, UsageReport,
+    WriteDecision, WriteDenial, WriteRequest, DEFAULT_GLOBAL_BUDGET_BYTES,
+    DEFAULT_INACTIVE_PURGE_SECS, DEFAULT_ORIGIN_QUOTA_BYTES, MAX_ENTRY_BYTES, MAX_ENTRY_ITEMS,
+    MAX_SITE_DATA_ENTRIES,
 };
 pub use storage::{
     clear_web_storage, open_web_storage, origin_for_url, storage_counts,

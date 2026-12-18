@@ -78,6 +78,10 @@ use crate::restore::{
     SnapshotTrigger, WindowCapture,
 };
 use crate::session::{GroupColor, LoadState, NavEntry, Session};
+use crate::site_data::{
+    plan_cleanup, plan_write, usage_report, BucketKind, CleanupTrigger, SiteDataEntry,
+    SiteDataPolicy, WriteDecision, WriteRequest,
+};
 use crate::tools::{
     apply_clear, suggestions_with_reading, ClearReport, ClearSelection, DataStores,
     PrivacySettings, Suggestion,
@@ -385,6 +389,45 @@ pub struct DownloadQueuePlanView {
     pub running_eta_secs: Option<u64>,
 }
 
+/// Site-data usage as an agent sees it (Leap-14): totals and
+/// counts only. Which origins hold data is browsing-history
+/// adjacent, so per-origin rows are never returned here;
+/// the GUI site-data settings show those to the user.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SiteDataUsageView {
+    pub origins: usize,
+    pub sites: usize,
+    pub total_bytes: u64,
+    pub first_party_bytes: u64,
+    pub partitioned_bytes: u64,
+    pub global_budget_bytes: u64,
+    pub over_global_budget: bool,
+    pub origins_over_quota: usize,
+    pub refused_entries: usize,
+}
+
+/// Site-data cleanup plan as an agent sees it (Leap-14):
+/// counts and bytes only, nothing deleted. Executing a
+/// clear stays with the confirmed `clear_data` verb / GUI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SiteDataCleanupView {
+    pub entries_deleted: usize,
+    pub entries_kept: usize,
+    pub bytes_to_free: u64,
+    pub bytes_kept: u64,
+    pub shortfall_bytes: u64,
+    pub refused_entries: usize,
+}
+
+/// Site-data write verdict as an agent sees it (Leap-14).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SiteDataWriteView {
+    pub decision: &'static str,
+    pub denial: Option<&'static str>,
+    pub evictions: usize,
+    pub bytes_to_evict: u64,
+}
+
 pub struct AgentApi {
     pub session: Session,
     pub history: History,
@@ -407,6 +450,14 @@ pub struct AgentApi {
     /// decisions and planner audit. Hosts assign the profile's
     /// planner here; `new` starts empty.
     pub permission_planner: SessionPermissionPlanner,
+    /// Measured site-data inventory (Leap-14): counts/bytes
+    /// per origin bucket, assigned by the host from the real
+    /// stores; `new` starts empty. Values are never held.
+    pub site_data_entries: Vec<SiteDataEntry>,
+    /// Site-data quota/cleanup policy (Leap-14). Read-only
+    /// through this facade: weakening a quota or the
+    /// inactivity purge is user-only, like privacy settings.
+    pub site_data_policy: SiteDataPolicy,
     pub downloads: Downloads,
     pub privacy: PrivacySettings,
     pub stores: DataStores,
@@ -433,6 +484,8 @@ impl AgentApi {
             restore_store: SnapshotStore::new(),
             memory_saver: MemorySaver::new(),
             permission_planner: SessionPermissionPlanner::new(),
+            site_data_entries: Vec::new(),
+            site_data_policy: SiteDataPolicy::default(),
             downloads,
             privacy,
             stores: DataStores::default(),
@@ -1207,6 +1260,34 @@ impl AgentApi {
                 p.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            info(
+                "site_data_usage",
+                "Site-data totals across cookies/storage/cache buckets; counts and bytes only, no origins",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_site_data_cleanup",
+                "Dry-run a site-data cleanup sweep (expiry, inactivity, quota pressure); counts only, nothing deleted",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_site_data_write",
+                "Verdict on a proposed site-data write against bucket/origin/global quotas; nothing written",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "clear_site_data",
+                "Execute a site-data clear for one site",
+                false,
+                false,
+                "never delegable: erasing a site's data is user-only (confirmed clear_data covers the all-data selection)".into(),
             ),
             info(
                 "enable_memory_saver",
@@ -3209,6 +3290,190 @@ impl AgentApi {
         })
     }
 
+    // ---- site data (Leap-14) ----
+    // Usage/cleanup/write planning over the host-measured
+    // inventory: counts and bytes only, read-gated and
+    // audited (which sites hold data is history-adjacent, so
+    // audit details carry totals, never origins). Nothing is
+    // deleted or written; execution stays with the confirmed
+    // clear_data verb and the GUI.
+
+    pub fn site_data_usage(&mut self, now: i64) -> Result<SiteDataUsageView, String> {
+        if let Err(reason) = self.read_gate() {
+            self.log(
+                now,
+                "site_data_usage",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let report = usage_report(&self.site_data_entries, &self.site_data_policy, now);
+        let view = SiteDataUsageView {
+            origins: report.origins.len(),
+            sites: report.sites.len(),
+            total_bytes: report.total_bytes,
+            first_party_bytes: report.first_party_bytes,
+            partitioned_bytes: report.partitioned_bytes,
+            global_budget_bytes: report.global_budget_bytes,
+            over_global_budget: report.over_global_budget,
+            origins_over_quota: report.origins.iter().filter(|o| o.over_quota).count(),
+            refused_entries: report.refused.len(),
+        };
+        self.log(
+            now,
+            "site_data_usage",
+            format!(
+                "{} origin(s), {} site(s), {} byte(s) total",
+                view.origins, view.sites, view.total_bytes
+            ),
+            true,
+            "read-only",
+        );
+        Ok(view)
+    }
+
+    /// Dry-run one cleanup sweep. `trigger` is "periodic",
+    /// "on_exit" or "quota_pressure"; manual clears are
+    /// never agent-plannable (they name a site, which is
+    /// history-adjacent, and execution is user-only).
+    pub fn plan_site_data_cleanup(
+        &mut self,
+        trigger: &str,
+        now: i64,
+    ) -> Result<SiteDataCleanupView, String> {
+        if let Err(reason) = self.read_gate() {
+            self.log(
+                now,
+                "plan_site_data_cleanup",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let trigger = match trigger {
+            "periodic" => CleanupTrigger::Periodic,
+            "on_exit" => CleanupTrigger::OnExit,
+            "quota_pressure" => CleanupTrigger::QuotaPressure,
+            other => {
+                self.log(
+                    now,
+                    "plan_site_data_cleanup",
+                    format!("refused trigger {other:?}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("unknown cleanup trigger {other:?}"));
+            }
+        };
+        let plan = plan_cleanup(
+            &self.site_data_entries,
+            &trigger,
+            &self.site_data_policy,
+            now,
+        );
+        let view = SiteDataCleanupView {
+            entries_deleted: plan.entries_deleted,
+            entries_kept: plan.entries_kept,
+            bytes_to_free: plan.bytes_to_free,
+            bytes_kept: plan.bytes_kept,
+            shortfall_bytes: plan.shortfall_bytes,
+            refused_entries: plan.refused.len(),
+        };
+        self.log(
+            now,
+            "plan_site_data_cleanup",
+            format!(
+                "dry-run: {} to delete ({} byte(s)), {} kept",
+                view.entries_deleted, view.bytes_to_free, view.entries_kept
+            ),
+            true,
+            "read-only",
+        );
+        Ok(view)
+    }
+
+    /// Verdict on a proposed first-party write by bucket
+    /// name (see `BucketKind::from_name`).
+    pub fn plan_site_data_write(
+        &mut self,
+        origin: &str,
+        bucket: &str,
+        add_bytes: u64,
+        now: i64,
+    ) -> Result<SiteDataWriteView, String> {
+        if let Err(reason) = self.read_gate() {
+            self.log(
+                now,
+                "plan_site_data_write",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let Some(bucket) = BucketKind::from_name(bucket) else {
+            self.log(
+                now,
+                "plan_site_data_write",
+                format!("refused bucket {bucket:?}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("unknown bucket {bucket:?}"));
+        };
+        let request = WriteRequest {
+            origin: origin.to_string(),
+            bucket,
+            add_bytes,
+            partitioned_under: None,
+            embedded: false,
+        };
+        let decision = plan_write(
+            &self.site_data_entries,
+            &request,
+            &self.site_data_policy,
+            now,
+        );
+        let view = match &decision {
+            WriteDecision::Allow => SiteDataWriteView {
+                decision: "allow",
+                denial: None,
+                evictions: 0,
+                bytes_to_evict: 0,
+            },
+            WriteDecision::AllowAfterEvicting(evictions) => SiteDataWriteView {
+                decision: "allow_after_evicting",
+                denial: None,
+                evictions: evictions.len(),
+                bytes_to_evict: evictions.iter().map(|e| e.bytes_freed).sum(),
+            },
+            WriteDecision::Deny(denial) => SiteDataWriteView {
+                decision: "deny",
+                denial: Some(denial.name()),
+                evictions: 0,
+                bytes_to_evict: 0,
+            },
+        };
+        // Origin is not logged: which site an agent asked
+        // about is history-adjacent.
+        self.log(
+            now,
+            "plan_site_data_write",
+            format!(
+                "{} +{} byte(s) -> {}",
+                bucket.name(),
+                add_bytes,
+                view.decision
+            ),
+            true,
+            "read-only",
+        );
+        Ok(view)
+    }
+
     // ---- memory saver (Leap-11) ----
     // Status/planning are counts and estimates only. Discard
     // and restore are ordinary confirmed control (reversible).
@@ -4489,6 +4754,66 @@ mod tests {
             .is_err());
         assert!(api.plan_download_queue(4, 2, None, now).is_err());
         assert_eq!(api.audit().len(), 4);
+        assert!(api.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn site_data_verbs_counts_only_gated_and_audited() {
+        use crate::site_data::{BucketKind, SiteDataEntry};
+        let now = 1_800_000_000i64;
+        let mut api = demo_api(AgentPermissions::default());
+        let mut stale = SiteDataEntry::new(
+            "https://stale.example",
+            BucketKind::LocalStorage,
+            2_000,
+            now - 40 * 86400,
+        );
+        stale.last_interaction = Some(now - 40 * 86400);
+        api.site_data_entries = vec![
+            SiteDataEntry::new(
+                "https://example.com",
+                BucketKind::IndexedDb,
+                5_000,
+                now - 60,
+            ),
+            stale,
+        ];
+        let usage = api.site_data_usage(now).unwrap();
+        assert_eq!(usage.origins, 2);
+        assert_eq!(usage.total_bytes, 7_000);
+        assert!(!usage.over_global_budget);
+        let cleanup = api.plan_site_data_cleanup("periodic", now).unwrap();
+        assert_eq!(cleanup.entries_deleted, 1);
+        assert_eq!(cleanup.bytes_to_free, 2_000);
+        // Planning deleted nothing.
+        assert_eq!(api.site_data_entries.len(), 2);
+        assert!(api.plan_site_data_cleanup("manual_all", now).is_err());
+        let write = api
+            .plan_site_data_write("https://example.com", "indexed_db", 1_000, now)
+            .unwrap();
+        assert_eq!(write.decision, "allow");
+        assert!(api
+            .plan_site_data_write("https://example.com", "bogus", 1, now)
+            .is_err());
+        // Audit carries counts, never origins.
+        assert!(api.audit().iter().all(|e| !e.detail.contains("example")));
+        let actions = api.actions();
+        let find = |name: &str| actions.iter().find(|x| x.name == name).unwrap();
+        assert!(find("site_data_usage").allowed);
+        assert!(find("plan_site_data_cleanup").allowed);
+        assert!(find("plan_site_data_write").allowed);
+        assert!(!find("clear_site_data").allowed);
+
+        let mut api = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(api.site_data_usage(now).is_err());
+        assert!(api.plan_site_data_cleanup("periodic", now).is_err());
+        assert!(api
+            .plan_site_data_write("https://example.com", "cookies", 1, now)
+            .is_err());
+        assert_eq!(api.audit().len(), 3);
         assert!(api.audit().iter().all(|e| !e.ok));
     }
 }
