@@ -41,10 +41,11 @@ use crabby_compat::vm::{
     SeamlessVmSpec, SharedFolder, SharedFolderBackend, VmState,
 };
 use crabby_compat::vmimage::{
-    execute_image_plan, inspect_image, parse_image_size, parse_qemu_snapshot_list,
-    plan_clone_image, plan_create_image, plan_resize_image, plan_snapshot_create,
-    plan_snapshot_delete, plan_snapshot_revert, reconcile_internal_snapshots,
-    validate_backing_chain, ImageFormat, ImagePlan, Snapshot, SnapshotKind, VmImageRegistry,
+    execute_image_plan, inspect_image, load_image_registry_file, parse_image_size,
+    parse_qemu_snapshot_list, plan_clone_image, plan_create_image, plan_resize_image,
+    plan_snapshot_create, plan_snapshot_delete, plan_snapshot_revert, reconcile_internal_snapshots,
+    register_image_path, save_image_registry_file, validate_backing_chain, ImageFormat, ImagePlan,
+    Snapshot, SnapshotKind,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -128,7 +129,7 @@ fn parse_vm_share_options(args: &[String]) -> Option<(GuestOs, Vec<SharedFolder>
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]   (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat classify <exit-code> <stderr text...>"    );
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat classify <exit-code> <stderr text...>"    );
     ExitCode::from(2)
 }
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -266,14 +267,18 @@ fn image_op(args: &[String], roots: &ProbeRoots) -> ExitCode {
     else {
         return usage();
     };
-    let reg_text = match std::fs::read_to_string(reg_file) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("cannot read registry {reg_file}: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let (mut registry, skipped) = VmImageRegistry::parse(&reg_text);
+    let (mut registry, skipped, existed) =
+        match load_image_registry_file(std::path::Path::new(reg_file)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("cannot read registry {reg_file}: {e}");
+                return ExitCode::from(1);
+            }
+        };
+    if !existed {
+        eprintln!("cannot read registry {reg_file}: does not exist");
+        return ExitCode::from(1);
+    }
     if skipped > 0 {
         println!("warning: {skipped} registry line(s) skipped as invalid");
     }
@@ -390,7 +395,7 @@ fn image_op(args: &[String], roots: &ProbeRoots) -> ExitCode {
                     },
                 };
                 if changed {
-                    match std::fs::write(reg_file, registry.to_text()) {
+                    match save_image_registry_file(std::path::Path::new(reg_file), &registry) {
                         Ok(()) => println!("registry updated: {reg_file}"),
                         Err(e) => eprintln!("warning: cannot write registry: {e}"),
                     }
@@ -1948,6 +1953,155 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("image") if args.get(1).map(String::as_str) == Some("registry") => {
+            // Image registry file surface: list/orphans are
+            // read-only and never create the file; add inspects
+            // before registering; remove unregisters only (the
+            // disk file is untouched, and removal is refused
+            // while snapshots are registered against the image).
+            let (Some(op), Some(reg_file)) = (args.get(2), args.get(3)) else {
+                return usage();
+            };
+            let reg_path = std::path::Path::new(reg_file);
+            let (mut registry, skipped, existed) = match load_image_registry_file(reg_path) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("cannot read registry {reg_file}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            if skipped > 0 {
+                println!("warning: {skipped} registry line(s) skipped as invalid");
+            }
+            match op.as_str() {
+                "list" if args.len() == 4 => {
+                    if !existed {
+                        println!("registry {reg_file} does not exist yet (0 images)");
+                    }
+                    for image in registry.images() {
+                        println!(
+                            "{}  {}  guest={}  snapshots={}  {}",
+                            image.id,
+                            image.name,
+                            image.guest.label(),
+                            registry.snapshots_for(&image.id).len(),
+                            image.path.display()
+                        );
+                    }
+                    println!(
+                        "{} image(s), {} snapshot(s)",
+                        registry.images().len(),
+                        registry.snapshots().len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                "orphans" if args.len() == 4 => {
+                    let orphans = registry.orphaned_entries();
+                    if orphans.is_empty() {
+                        println!("no orphaned registry entries");
+                    }
+                    for orphan in &orphans {
+                        println!("orphan: {orphan}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                "add" => {
+                    let Some(disk) = args.get(4).filter(|v| !v.starts_with("--")) else {
+                        return usage();
+                    };
+                    let mut name: Option<String> = None;
+                    let mut guest = GuestOs::Windows;
+                    let mut guest_seen = false;
+                    let mut i = 5;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--name" => {
+                                if name.is_some() {
+                                    eprintln!("--name given twice");
+                                    return usage();
+                                }
+                                match args.get(i + 1).filter(|v| !v.starts_with("--")) {
+                                    Some(v) => name = Some(v.clone()),
+                                    None => return usage(),
+                                }
+                                i += 1;
+                            }
+                            "--guest" => {
+                                if guest_seen {
+                                    eprintln!("--guest given twice");
+                                    return usage();
+                                }
+                                guest_seen = true;
+                                match args.get(i + 1).map(String::as_str) {
+                                    Some("windows") => guest = GuestOs::Windows,
+                                    Some("linux") => guest = GuestOs::Linux,
+                                    _ => return usage(),
+                                }
+                                i += 1;
+                            }
+                            _ => return usage(),
+                        }
+                        i += 1;
+                    }
+                    let disk_path = PathBuf::from(disk);
+                    let name = name.unwrap_or_else(|| {
+                        disk_path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "image".into())
+                    });
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    match register_image_path(&mut registry, &disk_path, &name, guest, now) {
+                        Ok((id, warnings)) => {
+                            for w in &warnings {
+                                println!("warning: {w}");
+                            }
+                            match save_image_registry_file(reg_path, &registry) {
+                                Ok(()) => {
+                                    println!("registered image {id} in {reg_file}");
+                                    ExitCode::SUCCESS
+                                }
+                                Err(e) => {
+                                    eprintln!("cannot write registry: {e}");
+                                    ExitCode::from(1)
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                "remove" if args.len() == 5 => {
+                    let id = &args[4];
+                    match registry.remove_image(id) {
+                        Ok(image) => match save_image_registry_file(reg_path, &registry) {
+                            Ok(()) => {
+                                println!(
+                                    "unregistered image {} ({} left untouched)",
+                                    image.id,
+                                    image.path.display()
+                                );
+                                ExitCode::SUCCESS
+                            }
+                            Err(e) => {
+                                eprintln!("cannot write registry: {e}");
+                                ExitCode::from(1)
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("{e}");
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                _ => usage(),
+            }
+        }
         Some("image") if args.get(1).map(String::as_str) == Some("reconcile") => {
             // Merge a saved `qemu-img snapshot -l` listing into a
             // registry file. Dry-run prints the report only;
@@ -1962,14 +2116,22 @@ fn main() -> ExitCode {
                 Some("--write") if args.len() == 6 => true,
                 _ => return usage(),
             };
-            let (Ok(reg_text), Ok(list_text)) = (
-                std::fs::read_to_string(reg_file),
-                std::fs::read_to_string(list_file),
-            ) else {
-                eprintln!("cannot read registry or snapshot-list file");
+            let Ok(list_text) = std::fs::read_to_string(list_file) else {
+                eprintln!("cannot read snapshot-list file");
                 return ExitCode::from(1);
             };
-            let (mut registry, skipped_lines) = VmImageRegistry::parse(&reg_text);
+            let (mut registry, skipped_lines, existed) =
+                match load_image_registry_file(std::path::Path::new(reg_file)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("cannot read registry {reg_file}: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+            if !existed {
+                eprintln!("cannot read registry {reg_file}: does not exist");
+                return ExitCode::from(1);
+            }
             if skipped_lines > 0 {
                 println!("warning: {skipped_lines} registry line(s) skipped as invalid");
             }
@@ -1988,7 +2150,7 @@ fn main() -> ExitCode {
                         println!("skipped: {s}");
                     }
                     if write {
-                        match std::fs::write(reg_file, registry.to_text()) {
+                        match save_image_registry_file(std::path::Path::new(reg_file), &registry) {
                             Ok(()) => println!("registry written: {reg_file}"),
                             Err(e) => {
                                 eprintln!("cannot write registry: {e}");

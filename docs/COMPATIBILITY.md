@@ -11,6 +11,7 @@ image inspect <disk> | media inspect <install.iso> |
 profile templates | vm-plan [name] [--guest windows|linux]
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
+image registry list|add|remove|orphans <registry.txt> |
 tools | run <program> [--execute] |
 vm-run [name] [--execute] [--guest windows|linux]
 [--share-virtiofs tag=/abs/path[:ro]]... |
@@ -155,7 +156,16 @@ refuse to launch, and `assoc decide` stays decision-only.
   refused rather than faked, and the registry file updated only
   on exit 0. Snapshots of a running VM are refused, overlay
   deletion with children is refused, and shrinking an image is
-  refused outright.
+  refused outright. The registry has a file surface
+  (`image registry list|add|remove|orphans`): capped load,
+  atomic 0600 save with symlinked targets refused,
+  inspect-first registration (missing/non-file/unknown-format
+  refused, inspection warnings propagated), unregister-only
+  removal refused while snapshots are registered, and an
+  orphans report for registered files that are gone;
+  list/orphans never create the file, and the
+  snapshot/reconcile write-backs go through the same
+  loader/saver.
 
 - **Execution harness** (`exec.rs`): PE/ELF/MSI/batch/shebang
   sniffing from file bytes (ELF class/endianness/`e_machine`
