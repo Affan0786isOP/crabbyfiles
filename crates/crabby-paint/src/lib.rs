@@ -15,7 +15,10 @@
 //! palette interchange/extraction/quantizing (GIMP `.gpl`,
 //! hex/HSL, median-cut, Floyd-Steinberg dither), and conic/
 //! diamond/repeating/reflecting/dithered gradients,
-//! bounded undo history, PNG/BMP export,
+//! studio tools (symmetry painting, arrow/Bézier shapes,
+//! clone stamp, smudge, trim/border, grid/guide snap and
+//! export-preset sizing, in `studio`), bounded undo history,
+//! PNG/BMP export,
 //! engine-decoder image import, and a semantic agent API
 //! with permissions and audit.
 //!
@@ -52,8 +55,10 @@
 //! ignores under-half-alpha pixels, an adjustment layer's blend
 //! mode is ignored, PNG
 //! export uses the shared suite-ui encoder (filtered,
-//! compressed), and the agent API is a library facade, not a
-//! network endpoint.
+//! compressed), studio tools are library/agent-API only (no
+//! GUI toolbar tools yet; clone is fixed-offset per stamp and
+//! smudge carries one colour), and the agent API is a library
+//! facade, not a network endpoint.
 
 pub mod agent;
 pub mod canvas;
@@ -64,6 +69,7 @@ pub mod palette;
 pub mod project;
 pub mod selection_mask;
 pub mod strings;
+pub mod studio;
 pub mod text_tool;
 pub use crabby_suite_ui::png;
 
@@ -91,6 +97,13 @@ pub use project::{
     PROJECT_EXTENSION,
 };
 pub use selection_mask::{CombineOp, SelectionMask, MAX_MASK_RADIUS, MAX_POLYGON_POINTS};
+pub use studio::{
+    add_border, arrow_head_points, arrow_shape, clone_stamp, content_bounds, cubic_bezier_points,
+    draw_cubic_bezier, draw_quadratic_bezier, export_scaled, export_size, quadratic_bezier_points,
+    smudge_stroke, snap_point, stamp_symmetric, stroke_symmetric, symmetry_points, trim,
+    ArrowHeads, ExportPreset, SnapResult, SymmetryMode, TrimMode, MAX_BEZIER_SEGMENTS, MAX_GUIDES,
+    MAX_RADIAL_SECTORS, MAX_STUDIO_POINTS, MAX_STUDIO_RADIUS, MAX_TRIM_PADDING, MIN_RADIAL_SECTORS,
+};
 pub use text_tool::{
     clamp_text_size, commit_entry, commit_entry_with_font, entry_from_object, make_text_object,
     make_text_object_ui_font, measure_entry, rasterize_entry, CandidateList, CompositionState,

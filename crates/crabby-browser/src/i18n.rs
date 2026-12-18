@@ -572,6 +572,16 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("bookmark", ["Bookmark", "Marcador", "Signet", "Lesezeichen", "إشارة مرجعية"]),
     ("search_with", ["Search with", "Buscar con", "Rechercher avec", "Suchen mit", "ابحث باستخدام"]),
     ("unread", ["Unread", "No leído", "Non lu", "Ungelesen", "غير مقروء"]),
+    // Leap-8 tab groups.
+    ("tab_group", ["Tab group", "Grupo de pestañas", "Groupe d'onglets", "Tabgruppe", "مجموعة علامات تبويب"]),
+    ("group_this_tab", ["Group this tab", "Agrupar esta pestaña", "Grouper cet onglet", "Diesen Tab gruppieren", "تجميع علامة التبويب هذه"]),
+    ("ungroup_this_tab", ["Remove tab from group", "Quitar pestaña del grupo", "Retirer l'onglet du groupe", "Tab aus Gruppe entfernen", "إزالة علامة التبويب من المجموعة"]),
+    ("group_by_site", ["Group tabs by site", "Agrupar pestañas por sitio", "Grouper les onglets par site", "Tabs nach Website gruppieren", "تجميع علامات التبويب حسب الموقع"]),
+    ("group_created", ["Tab group created", "Grupo de pestañas creado", "Groupe d'onglets créé", "Tabgruppe erstellt", "تم إنشاء مجموعة علامات التبويب"]),
+    ("group_removed", ["Tab removed from group", "Pestaña quitada del grupo", "Onglet retiré du groupe", "Tab aus Gruppe entfernt", "تمت إزالة علامة التبويب من المجموعة"]),
+    ("groups_by_site_done", ["Tabs grouped by site", "Pestañas agrupadas por sitio", "Onglets groupés par site", "Tabs nach Website gruppiert", "تم تجميع علامات التبويب حسب الموقع"]),
+    ("no_groups_by_site", ["No site has two or more ungrouped tabs", "Ningún sitio tiene dos o más pestañas sin agrupar", "Aucun site n'a deux onglets non groupés ou plus", "Keine Website hat zwei oder mehr ungruppierte Tabs", "لا يوجد موقع به علامتا تبويب غير مجمعتين أو أكثر"]),
+    ("pinned_not_grouped", ["Pinned tabs cannot be grouped", "Las pestañas fijadas no se pueden agrupar", "Les onglets épinglés ne peuvent pas être groupés", "Angeheftete Tabs können nicht gruppiert werden", "لا يمكن تجميع علامات التبويب المثبتة"]),
 ];
 
 fn catalog() -> MessageCatalog {
@@ -740,6 +750,18 @@ mod tests {
         assert_eq!(tr(&Locale::english(), "search_with"), "Search with");
         assert_ne!(tr(&Locale::parse("ar"), "suggestions"), "Suggestions");
         assert_eq!(tr(&Locale::parse("pt"), "suggestions"), "Suggestions");
+    }
+
+    #[test]
+    fn leap8_tab_group_keys_translate() {
+        assert_eq!(tr(&Locale::parse("es"), "tab_group"), "Grupo de pestañas");
+        assert_eq!(
+            tr(&Locale::parse("de"), "group_by_site"),
+            "Tabs nach Website gruppieren"
+        );
+        assert_eq!(tr(&Locale::english(), "group_this_tab"), "Group this tab");
+        assert_ne!(tr(&Locale::parse("ar"), "tab_group"), "Tab group");
+        assert_eq!(tr(&Locale::parse("pt"), "tab_group"), "Tab group");
     }
 
     #[test]

@@ -665,6 +665,7 @@ mod tests {
             list_unsubscribe_post: false,
             list_id: None,
             auto_submitted: None,
+            authentication: None,
         }
     }
 

@@ -943,6 +943,8 @@ pub fn download_delta_and_stage(
         deltas: Vec::new(),
         security_floor: None,
         revoked: Vec::new(),
+        depends_on: Vec::new(),
+        conflicts_with: Vec::new(),
     };
     let mut prog = DownloadProgress::new(delta_entry.size_bytes);
     if !progress(prog) {
@@ -1197,6 +1199,8 @@ mod tests {
             deltas: Vec::new(),
             security_floor: None,
             revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
         }
     }
 
