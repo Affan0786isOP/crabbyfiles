@@ -53,6 +53,45 @@ pub fn storable_url(url: &str, allow_internal: bool) -> Option<String> {
     }
 }
 
+/// Split a manager/agent search query into lowercase tokens.
+/// Search is token-AND across fields (every token must appear
+/// somewhere in title/URL/folder/tags/note), so "rust async"
+/// finds a page titled "Async" on rust-lang.org. Tokens are
+/// capped so a hostile query cannot make search quadratic.
+pub(crate) fn query_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .take(16)
+        .map(|t| t.to_lowercase())
+        .collect()
+}
+
+pub(crate) fn matches_tokens<'a>(
+    fields: impl IntoIterator<Item = &'a str>,
+    tokens: &[String],
+) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let hay: Vec<String> = fields.into_iter().map(|f| f.to_lowercase()).collect();
+    tokens
+        .iter()
+        .all(|t| hay.iter().any(|f| f.contains(t.as_str())))
+}
+
+/// Host of a stored URL for grouping/forgetting, bracket-aware
+/// for IPv6 literals; empty for file URLs without a host.
+pub(crate) fn stored_host(url: &str) -> &str {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    if let Some(stripped) = rest.strip_prefix('[') {
+        return match stripped.find(']') {
+            Some(end) => &rest[..end + 2],
+            None => rest,
+        };
+    }
+    rest.split(['/', '?', '#', ':']).next().unwrap_or("")
+}
+
 // ---------------- history ----------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,15 +161,13 @@ impl History {
         self.entries.is_empty()
     }
 
+    /// Token-AND search over title and URL; empty query
+    /// returns everything, most recent first.
     pub fn search(&self, query: &str) -> Vec<&HistoryEntry> {
-        let q = query.to_lowercase();
+        let tokens = query_tokens(query);
         self.entries
             .iter()
-            .filter(|e| {
-                q.is_empty()
-                    || e.url.to_lowercase().contains(&q)
-                    || e.title.to_lowercase().contains(&q)
-            })
+            .filter(|e| matches_tokens([e.title.as_str(), e.url.as_str()], &tokens))
             .collect()
     }
 
@@ -146,10 +183,38 @@ impl History {
         sorted
     }
 
+    /// Remove one URL. The input is normalized the same way
+    /// recording normalized it, so a differently-cased or
+    /// credential-bearing spelling of a stored URL still
+    /// removes it (the credentials themselves never stored).
     pub fn remove(&mut self, url: &str) -> bool {
+        let target = storable_url(url, false).unwrap_or_else(|| url.to_string());
         let before = self.entries.len();
-        self.entries.retain(|e| e.url != url);
+        self.entries.retain(|e| e.url != target);
         self.entries.len() != before
+    }
+
+    /// Forget every entry from one host (case-insensitive,
+    /// port-insensitive; IPv6 literals with or without
+    /// brackets). Returns how many entries went. This is the
+    /// "forget this site" privacy operation: bookmarks and
+    /// the reading list are user-saved and untouched.
+    pub fn forget_host(&mut self, host: &str) -> usize {
+        // Accept "example.com:8443" and "[::1]:8080" spellings.
+        let host = host.trim();
+        let host = if host.starts_with('[') {
+            host.split(']').next().unwrap_or(host)
+        } else {
+            host.split(':').next().unwrap_or(host)
+        };
+        let want = host.trim_matches(['[', ']']).to_lowercase();
+        if want.is_empty() {
+            return 0;
+        }
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| stored_host(&e.url).trim_matches(['[', ']']).to_lowercase() != want);
+        before - self.entries.len()
     }
 
     /// Drop entries last visited before `cutoff`. Returns count.
@@ -329,15 +394,16 @@ impl Bookmarks {
         self.items.iter().filter(|b| b.folder == folder).collect()
     }
 
+    /// Token-AND search over title, URL and folder.
     pub fn search(&self, query: &str) -> Vec<&Bookmark> {
-        let q = query.to_lowercase();
+        let tokens = query_tokens(query);
         self.items
             .iter()
             .filter(|b| {
-                q.is_empty()
-                    || b.url.to_lowercase().contains(&q)
-                    || b.title.to_lowercase().contains(&q)
-                    || b.folder.to_lowercase().contains(&q)
+                matches_tokens(
+                    [b.title.as_str(), b.url.as_str(), b.folder.as_str()],
+                    &tokens,
+                )
             })
             .collect()
     }
@@ -366,58 +432,317 @@ impl Bookmarks {
     }
 
     /// Netscape bookmark-file export (the format every browser
-    /// imports). Folder becomes a flat `FOLDER` attribute grouping
-    /// is intentionally simple at P1: one level, in add order.
+    /// imports). Ungrouped bookmarks first, then one
+    /// `<H3>folder</H3><DL>` group per folder (first-appearance
+    /// order, add order inside), so folders round-trip through
+    /// [`Self::import_html`] and other browsers.
     pub fn export_html(&self) -> String {
         let mut out = String::from(
             "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" \
              CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n\
              <H1>Bookmarks</H1>\n<DL><p>\n",
         );
-        for b in &self.items {
+        let line = |out: &mut String, b: &Bookmark, indent: &str| {
             out.push_str(&format!(
-                "    <DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
+                "{indent}<DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
                 html_escape(&b.url),
                 b.added,
                 html_escape(&b.title),
             ));
+        };
+        for b in self.items.iter().filter(|b| b.folder.is_empty()) {
+            line(&mut out, b, "    ");
+        }
+        let mut folders: Vec<&str> = Vec::new();
+        for b in &self.items {
+            if !b.folder.is_empty() && !folders.contains(&b.folder.as_str()) {
+                folders.push(&b.folder);
+            }
+        }
+        for folder in folders {
+            out.push_str(&format!(
+                "    <DT><H3>{}</H3>\n    <DL><p>\n",
+                html_escape(folder)
+            ));
+            for b in self.items.iter().filter(|b| b.folder == folder) {
+                line(&mut out, b, "        ");
+            }
+            out.push_str("    </DL><p>\n");
         }
         out.push_str("</DL><p>\n");
         out
     }
 
-    /// Import the same format (also reads Chrome/Firefox exports):
-    /// every `HREF="..."` anchor becomes a bookmark. Returns count
-    /// of newly added bookmarks.
+    /// Import the same format (also reads Chrome/Firefox
+    /// exports): anchors become bookmarks with their folder
+    /// path (nested `<H3>`/`<DL>` groups joined with `/`) and
+    /// `ADD_DATE` preserved. Non-storable schemes
+    /// (`javascript:`/`data:`/...) are refused by the same
+    /// gate as live adds, so an import file cannot plant a
+    /// click-to-run bookmark. Returns count of newly added
+    /// bookmarks; re-importing updates titles/folders in
+    /// place and adds nothing.
     pub fn import_html(&mut self, html: &str, now: u64) -> usize {
-        // Bound the scan: a multi-GB "bookmark file" is not one.
-        let html = &html[..html.len().min(16 * 1024 * 1024)];
         let mut added = 0;
-        let lower = html.to_lowercase();
-        let mut cursor = 0;
-        while let Some(rel) = lower[cursor..].find("href=\"") {
-            let start = cursor + rel + 6;
-            let Some(end_rel) = html[start..].find('"') else {
-                break;
-            };
-            let url = html_unescape(&html[start..start + end_rel]);
-            let after = start + end_rel;
-            // Title is the text between the next '>' and '</a>'.
-            let title = match (html[after..].find('>'), lower[after..].find("</a>")) {
-                (Some(gt), Some(close)) if gt < close => {
-                    html_unescape(html[after + gt + 1..after + close].trim())
+        for link in parse_netscape_links(html) {
+            // An ungrouped re-import must not wipe a folder the
+            // user already filed the bookmark under.
+            let folder = if link.folder.is_empty() {
+                match storable_url(&link.url, true) {
+                    Some(normalized) => self
+                        .items
+                        .iter()
+                        .find(|b| b.url == normalized)
+                        .map(|b| b.folder.clone())
+                        .unwrap_or_default(),
+                    None => String::new(),
                 }
-                _ => String::new(),
+            } else {
+                link.folder.clone()
             };
-            if (url.starts_with("http://") || url.starts_with("https://"))
-                && self.add(&title, &url, "", now)
-            {
+            if self.add(&link.title, &link.url, &folder, link.added.unwrap_or(now)) {
                 added += 1;
             }
-            cursor = after + 1;
         }
         added
     }
+}
+
+/// One anchor from a Netscape bookmark/reading-list file.
+/// Shared by bookmark and reading-list import so both read
+/// Chrome/Firefox exports (folders, `ADD_DATE`, Firefox
+/// `TAGS`, `<DD>` descriptions) the same way.
+pub(crate) struct ImportedLink {
+    pub url: String,
+    pub title: String,
+    pub folder: String,
+    pub tags: Vec<String>,
+    pub note: String,
+    pub added: Option<u64>,
+    /// Crabby reading-list extension attribute; other
+    /// browsers ignore it, and their files simply import
+    /// as unread.
+    pub read: Option<u64>,
+}
+
+/// Bound the import scan: a multi-GB "bookmark file" is not one.
+pub(crate) const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMPORT_LINKS: usize = MAX_BOOKMARKS;
+/// 2100-01-01: `ADD_DATE` values past this are corrupt, not dates.
+const MAX_IMPORT_DATE: u64 = 4_102_444_800;
+
+fn find_ascii_ci(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() || from > haystack.len() - needle.len() {
+        return None;
+    }
+    (from..=haystack.len() - needle.len())
+        .find(|&i| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+/// Text between tags with inner markup removed and entities
+/// decoded. Bounded by the caller's slice.
+fn strip_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    html_unescape(out.trim())
+}
+
+/// Parse `name=value` attributes from a tag body (the part
+/// between the tag name and `>`). Values may be double-,
+/// single- or unquoted; names match case-insensitively.
+fn tag_attr(body: &str, want: &str) -> Option<String> {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &body[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = "";
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let value_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = &body[value_start..i];
+                i = (i + 1).min(bytes.len());
+            } else {
+                let value_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                value = &body[value_start..i];
+            }
+        }
+        if name.eq_ignore_ascii_case(want) {
+            return Some(html_unescape(value));
+        }
+        if i == name_start {
+            i += 1; // never spin on hostile punctuation
+        }
+    }
+    None
+}
+
+fn import_date(value: Option<String>) -> Option<u64> {
+    value?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&t| t > 0 && t <= MAX_IMPORT_DATE)
+}
+
+/// Hostile-input-safe Netscape parser. It scans bytes with
+/// ASCII case-insensitive tag matching instead of indexing a
+/// lowercased copy (lowercasing can change byte lengths and
+/// misalign every later slice), truncates on a char boundary,
+/// caps links, and never panics: malformed tags are skipped,
+/// unclosed anchors/folders just end the useful input.
+pub(crate) fn parse_netscape_links(html: &str) -> Vec<ImportedLink> {
+    let mut end = html.len().min(MAX_IMPORT_BYTES);
+    while end > 0 && !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let html = &html[..end];
+    let bytes = html.as_bytes();
+    let mut links: Vec<ImportedLink> = Vec::new();
+    // One entry per open <DL>: the folder heading that
+    // introduced it, if any.
+    let mut stack: Vec<Option<String>> = Vec::new();
+    let mut pending_folder: Option<String> = None;
+    let mut i = 0;
+    while i < bytes.len() && links.len() < MAX_IMPORT_LINKS {
+        let Some(lt) = bytes[i..].iter().position(|&b| b == b'<').map(|r| i + r) else {
+            break;
+        };
+        // Tag end, respecting quoted attribute values.
+        let mut j = lt + 1;
+        let mut quote = 0u8;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break; // unclosed tag: nothing trustworthy after it
+        }
+        let inner = &html[lt + 1..j];
+        let (closing, rest) = match inner.strip_prefix('/') {
+            Some(rest) => (true, rest),
+            None => (false, inner),
+        };
+        let name_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        let name = &rest[..name_len];
+        let body = &rest[name_len..];
+        i = j + 1;
+        if name.eq_ignore_ascii_case("dl") {
+            if closing {
+                stack.pop();
+            } else {
+                stack.push(pending_folder.take());
+            }
+        } else if !closing && name.eq_ignore_ascii_case("h3") {
+            let window = &bytes[..bytes.len().min(i + 4096)];
+            if let Some(close) = find_ascii_ci(window, i, b"</h3") {
+                pending_folder = Some(clean_display_text(&strip_tags(&html[i..close]), 128));
+                i = close;
+            }
+        } else if !closing && name.eq_ignore_ascii_case("a") {
+            let Some(url) = tag_attr(body, "href") else {
+                continue;
+            };
+            let window = &bytes[..bytes.len().min(i + 65_536)];
+            let (title, after) = match find_ascii_ci(window, i, b"</a") {
+                Some(close) => (strip_tags(&html[i..close]), close),
+                None => (String::new(), i),
+            };
+            i = after;
+            // Optional <DD> description right after the anchor
+            // is the note (Firefox writes bookmark descriptions
+            // this way; our reading-list export does too).
+            let mut note = String::new();
+            // Start after the </A> close tag itself.
+            let after_close = bytes[i..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map(|r| i + r + 1)
+                .unwrap_or(i);
+            let window = &bytes[..bytes.len().min(after_close + 512)];
+            if let Some(dd) = find_ascii_ci(window, after_close, b"<dd") {
+                let between = &html[after_close..dd];
+                let only_markup = between
+                    .chars()
+                    .all(|c| c.is_whitespace() || "<>/pP".contains(c));
+                if only_markup {
+                    if let Some(gt) = bytes[dd..].iter().position(|&b| b == b'>') {
+                        let text_start = dd + gt + 1;
+                        let text_end = bytes[text_start..]
+                            .iter()
+                            .position(|&b| b == b'<')
+                            .map(|r| text_start + r)
+                            .unwrap_or(bytes.len());
+                        note = strip_tags(&html[text_start..text_end]);
+                        i = text_end;
+                    }
+                }
+            }
+            let folder = stack
+                .iter()
+                .filter_map(|f| f.as_deref())
+                .filter(|f| !f.is_empty())
+                .collect::<Vec<_>>()
+                .join("/");
+            links.push(ImportedLink {
+                url,
+                title,
+                folder,
+                tags: tag_attr(body, "tags")
+                    .map(|t| t.split(',').map(|t| t.trim().to_string()).collect())
+                    .unwrap_or_default(),
+                note,
+                added: import_date(tag_attr(body, "add_date")),
+                read: import_date(tag_attr(body, "crabby_read_date")),
+            });
+        }
+    }
+    links
 }
 
 pub fn html_escape(s: &str) -> String {
@@ -425,16 +750,61 @@ pub fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
+/// Single-pass entity decoding: named entities plus decimal
+/// and hex numeric references (`&#8212;`, `&#x2014;`, as
+/// Chrome/Firefox exports write non-ASCII titles). Unknown or
+/// malformed entities stay literal; decoding never recurses,
+/// so `&amp;lt;` becomes `&lt;`, not `<`.
 pub fn html_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let decoded = tail[1..]
+            .find(';')
+            .filter(|&semi| semi <= 10)
+            .and_then(|semi| {
+                let entity = &tail[1..1 + semi];
+                let ch = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => entity
+                        .strip_prefix('#')
+                        .and_then(|num| {
+                            num.strip_prefix(['x', 'X'])
+                                .map(|hex| u32::from_str_radix(hex, 16))
+                                .unwrap_or_else(|| num.parse::<u32>())
+                                .ok()
+                        })
+                        .and_then(char::from_u32)
+                        .filter(|c| *c != '\0'),
+                }?;
+                Some((ch, semi + 2))
+            });
+        match decoded {
+            Some((ch, consumed)) => {
+                out.push(ch);
+                rest = &tail[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 // ---------------- downloads ----------------
@@ -1082,14 +1452,17 @@ impl Downloads {
     }
 
     /// Remove finished entries from the list (files untouched).
+    /// Token-AND search over filename, source URL and state
+    /// label, so "complete pdf" narrows by both.
     pub fn search(&self, query: &str) -> Vec<&Download> {
-        let q = query.trim().to_lowercase();
+        let tokens = query_tokens(query);
         self.items
             .iter()
             .filter(|d| {
-                q.is_empty()
-                    || d.filename.to_lowercase().contains(&q)
-                    || d.source_url.to_lowercase().contains(&q)
+                matches_tokens(
+                    [d.filename.as_str(), d.source_url.as_str(), d.state.label()],
+                    &tokens,
+                )
             })
             .collect()
     }
@@ -1403,5 +1776,100 @@ mod tests {
         assert_eq!(item.attempts, MAX_DOWNLOAD_ATTEMPTS);
         assert!(item.sha256.is_none());
         assert!(!item.etag.as_deref().unwrap_or("").contains('\u{202e}'));
+    }
+
+    #[test]
+    fn leap6_token_search_forget_host_and_normalized_remove() {
+        let mut h = History::new();
+        h.record("https://rust-lang.org/async", "Async book", 10);
+        h.record("https://example.com/rust", "Rust notes", 20);
+        h.record("https://sub.example.com:8443/x", "Sub", 30);
+        h.record("http://[::1]:8080/local", "Local", 40);
+        // Token-AND across title and URL.
+        assert_eq!(h.search("async rust-lang").len(), 1);
+        assert_eq!(h.search("rust async").len(), 1);
+        assert_eq!(h.search("rust missing").len(), 0);
+        // Forget one host: port-insensitive, subdomains kept.
+        assert_eq!(h.forget_host("EXAMPLE.com"), 1);
+        assert_eq!(h.len(), 3);
+        assert_eq!(h.forget_host("[::1]:8080"), 1);
+        assert_eq!(h.forget_host(""), 0);
+        // Remove accepts a differently-spelled stored URL.
+        assert!(h.remove("https://RUST-LANG.org/async"));
+        assert!(!h.remove("https://rust-lang.org/async"));
+
+        let mut b = Bookmarks::new();
+        b.add(
+            "Async book",
+            "https://rust-lang.org/async",
+            "Reading/Rust",
+            1,
+        );
+        assert_eq!(b.search("async reading").len(), 1);
+        assert_eq!(b.search("async cooking").len(), 0);
+
+        let mut d = Downloads::new();
+        let id = d.start("https://example.com/field-guide.pdf", Some(4), 1);
+        d.advance(id, 4);
+        assert_eq!(d.search("complete pdf").len(), 1);
+        assert_eq!(d.search("failed pdf").len(), 0);
+    }
+
+    #[test]
+    fn leap6_bookmark_folders_dates_and_hostile_import() {
+        // Folder groups + ADD_DATE round-trip.
+        let mut b = Bookmarks::new();
+        b.add("Loose", "https://loose.example/", "", 100);
+        b.add("Grouped", "https://grouped.example/", "Reading/Rust", 200);
+        b.add("Also grouped", "https://also.example/", "Reading/Rust", 300);
+        let html = b.export_html();
+        assert!(html.contains("<H3>Reading/Rust</H3>"));
+        let mut imported = Bookmarks::new();
+        assert_eq!(imported.import_html(&html, 999), 3);
+        let grouped = imported
+            .items()
+            .iter()
+            .find(|x| x.title == "Grouped")
+            .unwrap();
+        assert_eq!(grouped.folder, "Reading/Rust");
+        assert_eq!(grouped.added, 200);
+        // Ungrouped re-import does not wipe the folder.
+        let loose = "<DT><A HREF=\"https://grouped.example/\">Grouped v2</A>";
+        assert_eq!(imported.import_html(loose, 1000), 0);
+        let grouped = imported
+            .items()
+            .iter()
+            .find(|x| x.url == "https://grouped.example/")
+            .unwrap();
+        assert_eq!(grouped.folder, "Reading/Rust");
+        assert_eq!(grouped.title, "Grouped v2");
+
+        // Chrome/Firefox shape: nested folders, single-quoted
+        // and unquoted hrefs, numeric entities, ADD_DATE.
+        // The dotted capital I lowercases to two chars, which
+        // used to misalign slices taken from a lowercased copy.
+        let chrome = "<DL><p>\n<DT><H3 ADD_DATE=\"1700000000\">İSTANBUL</H3>\n\
+            <DL><p>\n<DT><H3>Inner</H3>\n<DL><p>\n\
+            <DT><A HREF='https://one.example/' ADD_DATE=\"1700000100\">One &#8212; &#x201C;quoted&#x201D;</A>\n\
+            </DL><p>\n<DT><A HREF=https://two.example/>Two</A>\n</DL><p>\n</DL><p>";
+        let mut b2 = Bookmarks::new();
+        assert_eq!(b2.import_html(chrome, 5), 2);
+        assert_eq!(b2.items()[0].folder, "İSTANBUL/Inner");
+        assert_eq!(b2.items()[0].title, "One — “quoted”");
+        assert_eq!(b2.items()[0].added, 1_700_000_100);
+        assert_eq!(b2.items()[1].folder, "İSTANBUL");
+
+        // Hostile: script/data schemes refused, unclosed tag
+        // ends input, absurd dates fall back to now, entity
+        // decoding does not recurse.
+        let hostile = "<DT><A HREF=\"javascript:alert(1)\">x</A>\
+            <DT><A HREF=\"data:text/html,hi\">y</A>\
+            <DT><A HREF=\"https://ok.example/\" ADD_DATE=\"99999999999999\">&amp;lt;ok&amp;gt;</A>\
+            <DT><A HREF=\"https://never.example/\"";
+        let mut b3 = Bookmarks::new();
+        assert_eq!(b3.import_html(hostile, 42), 1);
+        assert_eq!(b3.items()[0].title, "&lt;ok&gt;");
+        assert_eq!(b3.items()[0].added, 42);
+        assert_eq!(html_unescape("&#0;&#xD800;&bogus;"), "&#0;&#xD800;&bogus;");
     }
 }
