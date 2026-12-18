@@ -2108,7 +2108,7 @@ impl SemanticApp for SettingsApp {
 
     fn descriptors(&self) -> Vec<ActionDescriptor> {
         vec![
-            desc("settings", "list", "List core settings (16 categories, 52 core pages) with sensitive classification; extension rows are reachable via settings.search/get; secret values are never returned", false, false, schema(&[("category", "string", false)])),
+            desc("settings", "list", "List core settings (16 categories, 59 core pages) with sensitive classification; extension rows are reachable via settings.search/get; secret values are never returned", false, false, schema(&[("category", "string", false)])),
             desc("settings", "get", "Get one setting by id (core or ext.<module>.<native> extension row); unknown id is an explicit error", false, false, schema(&[("id", "string", true)])),
             desc("settings", "plan_set", "Plan a set without mutating; sensitive keys are flagged", false, false, schema(&[("id", "string", true), ("value", "string", true)])),
             desc("settings", "set", "Set one setting (core or ext.* extension row; dispatched ext rows apply through the core backend, other ext rows persist as stored preferences and say so); refuses while Privacy > Agent access is off; sensitive and extension keys always need host confirmation", true, true, schema(&[("id", "string", true), ("value", "string", true)])),
