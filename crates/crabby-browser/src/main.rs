@@ -988,12 +988,26 @@ impl App {
             self.status = msg;
             return;
         }
+        // Record validators for resume, then verify size (and
+        // any pinned digest) before a byte reaches disk.
+        let (etag, last_modified) = validators_from_headers(&fetched.headers);
+        self.downloads
+            .note_response(id, Some(total), etag.as_deref(), last_modified.as_deref());
+        let digest = match self.downloads.verify_bytes(id, &fetched.bytes) {
+            Ok(digest) => digest,
+            Err(msg) => {
+                self.status = format!("Download failed: {msg}");
+                self.sync_stores();
+                return;
+            }
+        };
         let override_dir =
             std::env::var_os("CRABBY_BROWSER_DOWNLOADS").map(std::path::PathBuf::from);
         let dir = downloads_dir(override_dir.as_deref());
         match save_download(&dir, &filename, &fetched.bytes) {
             Ok(path) => {
-                self.downloads.complete(id, total, &path.to_string_lossy());
+                self.downloads
+                    .complete_verified(id, total, &path.to_string_lossy(), Some(&digest));
                 let warn = if is_executable_name(&filename) {
                     " Warning: this file type can run programs; only open it if you trust the source."
                 } else {

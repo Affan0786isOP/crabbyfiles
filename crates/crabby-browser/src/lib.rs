@@ -83,7 +83,9 @@ pub use autofill::{
 };
 pub use downloads::{
     decide as decide_download, downloads_dir, is_executable_name, parse_content_disposition,
-    save_download, unique_path, DownloadReason, NavigationDisposition, MAX_SAVE_BYTES,
+    parse_content_range, range_verdict, save_download, sha256_hex, unique_path,
+    validators_from_headers, ContentRange, DownloadReason, NavigationDisposition, RangeVerdict,
+    MAX_SAVE_BYTES,
 };
 pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, cookie_count, decode_entities,
@@ -113,9 +115,10 @@ pub use js::{
     PageRuntime, ScriptReport,
 };
 pub use library::{
-    clean_display_text, filename_from_url, history_day_label, human_bytes, sanitize_filename,
-    storable_url, Bookmark, Bookmarks, Download, DownloadState, Downloads, History, HistoryEntry,
-    MAX_BOOKMARKS, MAX_DOWNLOADS, MAX_TITLE_CHARS, MAX_URL_BYTES,
+    clean_display_text, clean_sha256, clean_validator, filename_from_url, history_day_label,
+    human_bytes, sanitize_filename, storable_url, Bookmark, Bookmarks, Download, DownloadState,
+    Downloads, History, HistoryEntry, ResumePlan, MAX_BOOKMARKS, MAX_DOWNLOADS,
+    MAX_DOWNLOAD_ATTEMPTS, MAX_TITLE_CHARS, MAX_URL_BYTES, MAX_VALIDATOR_CHARS,
 };
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
 pub use pickers::{

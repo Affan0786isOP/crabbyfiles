@@ -468,6 +468,108 @@ pub fn save_download(dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Resul
     ))
 }
 
+/// SHA-256 of `bytes` as lowercase hex (audited RustCrypto
+/// via foundation; no new dependency).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    foundation::crypto::sha256(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// (ETag, Last-Modified) from response headers, cleaned for
+/// storage / If-Range. First occurrence wins; duplicates are
+/// a server bug and must not let a later header swap the
+/// validator the held bytes belong to.
+pub fn validators_from_headers(headers: &[(String, String)]) -> (Option<String>, Option<String>) {
+    let mut etag = None;
+    let mut last_modified = None;
+    for (name, value) in headers {
+        if etag.is_none() && name.eq_ignore_ascii_case("etag") {
+            etag = crate::library::clean_validator(Some(value));
+        } else if last_modified.is_none() && name.eq_ignore_ascii_case("last-modified") {
+            last_modified = crate::library::clean_validator(Some(value));
+        }
+    }
+    (etag, last_modified)
+}
+
+/// Parsed `Content-Range: bytes <start>-<end>/<total|*>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentRange {
+    pub start: u64,
+    pub end: u64,
+    pub total: Option<u64>,
+}
+
+pub fn parse_content_range(value: &str) -> Option<ContentRange> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = match total.trim() {
+        "*" => None,
+        n => Some(n.parse().ok()?),
+    };
+    if let Some(total) = total {
+        if end >= total {
+            return None;
+        }
+    }
+    Some(ContentRange { start, end, total })
+}
+
+/// Verdict on a resume response before any byte is appended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeVerdict {
+    /// 206 starting exactly at the held offset with a
+    /// consistent total: append.
+    Append,
+    /// Server ignored Range/If-Range (200) or the range does
+    /// not line up: discard held bytes and take this body
+    /// from byte 0. Appending would splice two versions.
+    RestartFromBody,
+    /// Unusable answer (416, malformed 206, error status):
+    /// keep held bytes, fail this attempt.
+    Reject,
+}
+
+pub fn range_verdict(
+    status: u16,
+    headers: &[(String, String)],
+    held_bytes: u64,
+    known_total: Option<u64>,
+) -> RangeVerdict {
+    match status {
+        200 => RangeVerdict::RestartFromBody,
+        206 => {
+            let Some(cr) = headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("content-range"))
+                .and_then(|(_, v)| parse_content_range(v))
+            else {
+                return RangeVerdict::Reject;
+            };
+            if cr.start != held_bytes {
+                return RangeVerdict::Reject;
+            }
+            if let (Some(cr_total), Some(total)) = (cr.total, known_total) {
+                if cr_total != total {
+                    // Resource changed size under the same
+                    // validator claim: do not splice.
+                    return RangeVerdict::Reject;
+                }
+            }
+            RangeVerdict::Append
+        }
+        _ => RangeVerdict::Reject,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,5 +773,60 @@ mod tests {
         assert!(save_download(&dir, "big.bin", &big).is_err());
         assert!(!dir.join("big.bin").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap3_validators_range_and_digest() {
+        // Known SHA-256 vector for "abc".
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let h = headers(&[
+            ("ETag", "\"v1\""),
+            ("etag", "\"v2\""),
+            ("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ]);
+        let (etag, lm) = validators_from_headers(&h);
+        assert_eq!(etag.as_deref(), Some("\"v1\""));
+        assert_eq!(lm.as_deref(), Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert_eq!(
+            parse_content_range("bytes 400-999/1000"),
+            Some(ContentRange {
+                start: 400,
+                end: 999,
+                total: Some(1000)
+            })
+        );
+        assert_eq!(parse_content_range("bytes 900-100/1000"), None);
+        assert_eq!(parse_content_range("bytes 0-1000/1000"), None);
+        assert_eq!(parse_content_range("items 0-1/2"), None);
+        let cr = headers(&[("content-range", "bytes 400-999/1000")]);
+        assert_eq!(
+            range_verdict(206, &cr, 400, Some(1000)),
+            RangeVerdict::Append
+        );
+        // Wrong offset or changed total: never append.
+        assert_eq!(
+            range_verdict(206, &cr, 300, Some(1000)),
+            RangeVerdict::Reject
+        );
+        assert_eq!(
+            range_verdict(206, &cr, 400, Some(2000)),
+            RangeVerdict::Reject
+        );
+        assert_eq!(
+            range_verdict(206, &[], 400, Some(1000)),
+            RangeVerdict::Reject
+        );
+        // 200 = range ignored: restart from this body.
+        assert_eq!(
+            range_verdict(200, &[], 400, Some(1000)),
+            RangeVerdict::RestartFromBody
+        );
+        assert_eq!(
+            range_verdict(416, &[], 400, Some(1000)),
+            RangeVerdict::Reject
+        );
     }
 }

@@ -166,8 +166,11 @@ impl Profile {
             ));
         }
         for d in self.downloads.items() {
+            // Trailing fields (etag..expected_sha256) are the
+            // Leap-3 resume/verification state; older readers
+            // stop at saved_path, older files simply lack them.
             out.push_str(&format!(
-                "download\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "download\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 escape(&d.source_url),
                 escape(&d.filename),
                 d.total_bytes.map(|n| n.to_string()).unwrap_or_default(),
@@ -175,7 +178,12 @@ impl Profile {
                 state_name(d.state),
                 d.started,
                 escape(d.error.as_deref().unwrap_or("")),
-                escape(d.saved_path.as_deref().unwrap_or(""))
+                escape(d.saved_path.as_deref().unwrap_or("")),
+                escape(d.etag.as_deref().unwrap_or("")),
+                escape(d.last_modified.as_deref().unwrap_or("")),
+                d.attempts,
+                escape(d.sha256.as_deref().unwrap_or("")),
+                escape(d.expected_sha256.as_deref().unwrap_or(""))
             ));
         }
         out.push_str(&format!(
@@ -273,7 +281,7 @@ impl Profile {
                         true
                     }
                 }
-                "download" if (7..=9).contains(&fields.len()) => {
+                "download" if (7..=14).contains(&fields.len()) => {
                     let Some(state) = state_from_name(fields[5]) else {
                         profile.skipped_lines += 1;
                         continue;
@@ -292,6 +300,23 @@ impl Profile {
                         started: fields[6].parse::<u64>().unwrap_or(0),
                         error: fields.get(7).map(|e| unescape(e)).filter(|e| !e.is_empty()),
                         saved_path: fields.get(8).map(|e| unescape(e)).filter(|e| !e.is_empty()),
+                        etag: fields.get(9).map(|e| unescape(e)).filter(|e| !e.is_empty()),
+                        last_modified: fields
+                            .get(10)
+                            .map(|e| unescape(e))
+                            .filter(|e| !e.is_empty()),
+                        attempts: fields
+                            .get(11)
+                            .and_then(|e| e.parse::<u32>().ok())
+                            .unwrap_or(1),
+                        sha256: fields
+                            .get(12)
+                            .map(|e| unescape(e))
+                            .filter(|e| !e.is_empty()),
+                        expected_sha256: fields
+                            .get(13)
+                            .map(|e| unescape(e))
+                            .filter(|e| !e.is_empty()),
                     });
                     true
                 }
@@ -508,5 +533,35 @@ mod tests {
         let loaded = Profile::load_from(&dir).unwrap();
         assert_eq!(loaded.history.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap3_download_resume_state_roundtrips() {
+        let mut profile = sample_profile();
+        let id = profile.downloads.items()[0].id;
+        profile.downloads.note_response(
+            id,
+            Some(1000),
+            Some("\"etag-1\""),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        let pin = crate::downloads::sha256_hex(b"abc");
+        assert!(profile.downloads.set_expected_sha256(id, &pin));
+        let restored = Profile::deserialize(&profile.serialize());
+        let d = &restored.downloads.items()[0];
+        assert_eq!(d.etag.as_deref(), Some("\"etag-1\""));
+        assert_eq!(
+            d.last_modified.as_deref(),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+        assert_eq!(d.expected_sha256.as_deref(), Some(pin.as_str()));
+        assert_eq!(d.attempts, 1);
+        // Legacy 7-field download lines still load.
+        let legacy = "# crabby-browser profile v1\n\
+            download\thttps://example.com/f.zip\tf.zip\t1000\t400\tpaused\t10\n";
+        let old = Profile::deserialize(legacy);
+        assert_eq!(old.downloads.len(), 1);
+        assert_eq!(old.downloads.items()[0].received_bytes, 400);
+        assert!(old.downloads.items()[0].etag.is_none());
     }
 }
