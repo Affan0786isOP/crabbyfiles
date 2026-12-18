@@ -825,6 +825,9 @@ def test_workflow_wiring():
                 "crates/ui/src/plugin_wasm.rs",
                 # check-brand.py pins brand size/inventory claims.
                 "brand/**",
+                # test_qa_matrix pins QA_MATRIX CI inventory
+                # to ci.yml jobs/runners/timeouts.
+                "docs/QA_MATRIX.md",
                 # smoke pin: scripts + ci.yml invocation vs
                 # settings.rs keys/env; all sides trigger.
                 ".github/scripts/**", ".github/workflows/ci.yml",
@@ -890,6 +893,29 @@ def workflow_path_problems(text):
     return problems
 
 
+def workflow_dup_path_problems(text):
+    """Duplicate entries within one paths: filter block. The
+    push/pull_request lists are edited in parallel by every
+    packaging slice, so an entry added to a list that already
+    had it (ci.yml, twice) is easy to miss in review."""
+    problems = []
+    seen, block_indent = set(), None
+    for line in text.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if stripped == "paths:":
+            seen, block_indent = set(), indent
+        elif block_indent is not None and stripped \
+                and indent <= block_indent:
+            block_indent = None
+        elif block_indent is not None and stripped.startswith("- "):
+            entry = stripped[2:].strip().strip('"\'')
+            if entry in seen:
+                problems.append(entry)
+            seen.add(entry)
+    return sorted(set(problems))
+
+
 def test_workflow_paths():
     workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
     check(bool(workflows), "workflow files present")
@@ -898,6 +924,10 @@ def test_workflow_paths():
         check(not problems,
               f"{wf.name}: every referenced repo path exists"
               + (f" (missing: {', '.join(problems)})" if problems else ""))
+        dups = workflow_dup_path_problems(wf.read_text())
+        check(not dups,
+              f"{wf.name}: no duplicate paths: filter entries"
+              + (f" (dup: {', '.join(dups)})" if dups else ""))
     # Least privilege: every workflow declares top-level
     # permissions with no write scope, and none uses
     # pull_request_target (fork code with a privileged token).
@@ -920,6 +950,71 @@ def test_workflow_paths():
         "paths: ['docs/NO_SUCH_*.md']") ==
         ["docs/NO_SUCH_*.md", "packaging/no-such-checker.py"],
         "workflow path pin catches missing path + dead glob")
+    # Same entry in both trigger lists is fine; twice in one
+    # list is the duplicate this pin exists for.
+    check(workflow_dup_path_problems(
+        "on:\n  push:\n    paths:\n      - \"packaging/**\"\n"
+        "      - \".github/workflows/ci.yml\"\n"
+        "      - \".github/workflows/ci.yml\"\n"
+        "  pull_request:\n    paths:\n      - \"packaging/**\"\n"
+        "      - \".github/workflows/ci.yml\"\n") ==
+        [".github/workflows/ci.yml"],
+        "workflow dup-path pin catches in-list duplicate only")
+
+
+def qa_matrix_problems(ci_text, doc_text):
+    """docs/QA_MATRIX.md CI inventory vs ci.yml: every job's name,
+    runner, and timeout must match the doc table, and every job
+    must declare a timeout. The inventory staled once already
+    (3-OS build matrix + 30-min timeouts long after ci.yml moved
+    to a Linux-only build and 45/60-min timeouts)."""
+    jobs = {}
+    for m in re.finditer(
+            r"^  [\w-]+:\n(?:    #.*\n)*    name: (.+)\n"
+            r"    runs-on: (\S+)\n"
+            r"(?:    timeout-minutes: (\d+)\n)?", ci_text, re.M):
+        jobs[m.group(1).strip()] = (m.group(2), m.group(3))
+    rows = {}
+    for m in re.finditer(
+            r"^\| ([^|]+) \| ([\w-]+), (\d+) min timeout \|",
+            doc_text, re.M):
+        rows[m.group(1).strip()] = (m.group(2), m.group(3))
+    problems = []
+    for name, (runner, timeout) in sorted(jobs.items()):
+        if timeout is None:
+            problems.append(f"ci.yml job {name!r} has no "
+                            "timeout-minutes")
+        if rows.get(name) != (runner, timeout):
+            problems.append(
+                f"QA_MATRIX row for {name!r} is "
+                f"{rows.get(name)}, ci.yml says "
+                f"{(runner, timeout)}")
+    for name in sorted(rows):
+        if name not in jobs:
+            problems.append(f"QA_MATRIX lists job {name!r} "
+                            "absent from ci.yml")
+    return problems
+
+
+def test_qa_matrix():
+    problems = qa_matrix_problems(
+        (ROOT / ".github/workflows/ci.yml").read_text(),
+        (ROOT / "docs/QA_MATRIX.md").read_text())
+    check(not problems,
+          "QA_MATRIX CI inventory matches ci.yml jobs/runners/"
+          "timeouts"
+          + (f" ({'; '.join(problems)})" if problems else ""))
+    # The guard itself: stale timeout + phantom job + missing
+    # timeout are all caught.
+    fixture = qa_matrix_problems(
+        "jobs:\n  a:\n    name: A\n    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 45\n  b:\n    name: B\n"
+        "    runs-on: macos-latest\n",
+        "| A | ubuntu-latest, 30 min timeout | x |\n"
+        "| Ghost | ubuntu-latest, 10 min timeout | x |\n")
+    check(len(fixture) == 4,
+          "QA_MATRIX pin catches stale/phantom/untimed jobs "
+          f"(got {len(fixture)} problems)")
 
 
 # Third-party actions are supply chain: each one is allowlisted
@@ -987,6 +1082,8 @@ def test_workflow_actions():
         "actions/upload-artifact@v4",
         "a.yml: some-vendor/new-action not in action allowlist",
     ], "workflow action pin catches floating/skewed/unlisted")
+
+
 REQUIRED_IGNORES = [".env", ".env.*", "*.p12", "*.pfx",
                     "*.keystore", "*.jks"]
 KEY_LIKE_RE = re.compile(
@@ -1175,6 +1272,7 @@ def main():
         test_checker(rows, tmp)
         test_workflow_wiring()
         test_workflow_paths()
+        test_qa_matrix()
         test_workflow_actions()
         test_gitignore_secrets()
         test_gitattributes(tmp)
