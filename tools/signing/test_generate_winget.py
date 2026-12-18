@@ -9,6 +9,7 @@ generated manifest must be the hash of those exact bytes.
 
 import hashlib
 import importlib.util
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -171,6 +172,33 @@ class WingetGeneratorTests(unittest.TestCase):
         for bad in ("/etc/winget-out", "//etc/winget-out",
                     str(self.root / ".." / "out"), "/"):
             self.assertEqual(self.run_gen(out=bad), 1, bad)
+        self.assertFalse(self.out.exists())
+
+    def test_bounded_input_reads(self):
+        # A fifo --sha256sums used to hang the generator forever;
+        # an oversized or non-UTF-8 sums file loaded whole /
+        # tracebacked. All refuse rc1 now, nothing written.
+        sums = self.root / "SHA256SUMS.txt"
+        sums.write_bytes(b"x" * (gen.MAX_TEXT_BYTES + 1))
+        self.assertEqual(self.run_gen("--sha256sums", str(sums)), 1)
+        sums.write_bytes(b"\xff\xfe not utf-8\n")
+        self.assertEqual(self.run_gen("--sha256sums", str(sums)), 1)
+        if hasattr(os, "mkfifo"):
+            sums.unlink()
+            os.mkfifo(sums)
+            self.assertEqual(self.run_gen("--sha256sums", str(sums)), 1)
+        self.assertFalse(self.out.exists())
+        # Same for the repo version inputs.
+        repo = self.root / "repo"
+        (repo / "crates" / "app").mkdir(parents=True)
+        (repo / "packaging" / "windows").mkdir(parents=True)
+        (repo / "crates" / "app" / "Cargo.toml").write_bytes(
+            b"x" * (gen.MAX_TEXT_BYTES + 1)
+        )
+        (repo / "packaging" / "windows" / "crabbyfiles.iss").write_text(
+            '#define AppVersion "0.1.4"\n'
+        )
+        self.assertEqual(self.run_gen("--repo-root", str(repo)), 1)
         self.assertFalse(self.out.exists())
 
     def test_regeneration_over_regular_files_still_works(self):
