@@ -243,11 +243,62 @@ real partitioning, or booting; the QEMU install harness
   request is read, peer recorded in the audit log;
   platforms without SO_PEERCRED fail closed), on top of the
   0600 socket in a private directory plus polkit.
-- This implementation has not been security-reviewed. The
-  polkit action is shipped in the live image but has never
-  been exercised against a real polkit daemon.
+- The polkit action is shipped in the live image but has
+  never been exercised against a real polkit daemon.
 - Secure Boot, dual-boot shrink safety, LUKS recovery, and
   interrupted-install recovery are out of scope here and
   remain gates 4–5 work.
 - Nothing here is a hardware claim: probing verdicts are
   fixture- and VM-proven only until gate 5.
+
+## Security review (2026-12-18, glint)
+
+Internal review of the validation core (`helper.rs`), sandbox
+executor (`helper_exec.rs`), GUI client (`helper_client.rs`)
+and wizard bridge (`wizard_run.rs` + call sites), against an
+unprivileged local attacker controlling the manifest, request,
+socket peer and planted filesystem objects. Findings were
+fixed with regression tests in the same change; execution
+remains gate-refused. Headline classes closed:
+
+- **Manifest field injection:** username/hostname/timezone/
+  locale/keyboard/bootloader/disk-device/mount/fs/role are
+  allowlist-validated helper-side and again in the sandbox
+  executor; partition devices must be partition nodes of the
+  bound disk; geometry reserves GPT head/tail; generated
+  files refuse special-bit/world-writable modes, bare-path
+  duplicates, `.ssh`/sudoers paths (except the generated
+  `etc/sudoers.d/<user>` 0440 admin drop-in), and symlink
+  entries other than `etc/localtime`.
+- **Sandbox escape:** symlinked parent components refuse on
+  every target write, file-entry conflicts preflight before
+  any write, GPT is written last (tree failure leaves the
+  image untouched), image opens `O_NOFOLLOW` with fstat
+  size/regular recheck, checked geometry arithmetic, and
+  the GPT unique GUID now matches the fstab/GRUB PARTUUID.
+- **Audit/event integrity:** audit log requires an absolute
+  path, opens non-blocking/no-follow, and fstat-verifies a
+  regular, single-link, owner-only file before appending
+  (planted FIFO refuses instead of hanging); every audit and
+  event field is sanitised against line forging; refusal
+  collection and manifest cardinalities are capped.
+- **Client/bridge:** secret pipe is `pipe2(O_CLOEXEC)` with
+  single-owner fds (double-close fixed); pkexec and helper
+  paths are absolute and, under polkit, canonicalised and
+  verified root-owned/non-writable against the policy path;
+  the socket peer is credential-checked before the request
+  is sent; verdicts are bound to mode, exit code, and the
+  validated digest/target echo; one total deadline with
+  drained stderr; post-dispatch failures render as outcome
+  unknown, never "nothing was written"; the approved digest
+  is the one shown on Summary, not re-derived at dispatch.
+
+Residual, recorded honestly: per-component `openat2`-style
+fd-relative traversal is not available in pure std, so a
+narrow check-then-open window remains inside a target tree
+that starts verified-empty; disk identity is still
+path+model+size+removable (no serial/WWN binding yet), so
+same-model disk swaps are only mitigated by re-probing, not
+eliminated; secret zeroing is best-effort (no mlock/zeroize
+crate); and none of this substitutes for the real polkit
+daemon run, gate 3, or gate 5.

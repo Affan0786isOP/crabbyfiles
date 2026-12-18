@@ -22,8 +22,13 @@
 //! Real `--execute` against a disk stays refused until gates
 //! 3 (QEMU) and 5 (hardware) pass.
 
-use crate::helper::{event_line, refuse_symlinked_dir_components, ParsedManifest, ParsedPartition};
+use crate::helper::{
+    event_line, refuse_symlinked_dir_components, valid_fs, valid_hostname, valid_keyboard,
+    valid_locale, valid_mount, valid_role, valid_timezone, valid_username, ParsedManifest,
+    ParsedPartition, JOB_TABLE,
+};
 use crate::manifest::{sha256_hex, Refusal};
+use std::collections::BTreeSet;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -55,6 +60,9 @@ struct Layout {
     partition: ParsedPartition,
     start_lba: u64,
     end_lba: u64,
+    /// On-disk (field-reversed) unique GUID bytes, exactly as
+    /// stored in the GPT entry; `partuuid` is its text form.
+    unique_guid: [u8; 16],
     partuuid: String,
 }
 
@@ -143,20 +151,68 @@ fn compute_layout(
     }
     let total_sectors = image_bytes / SECTOR;
     let last_usable = total_sectors.saturating_sub(GPT_TAIL_SECTORS + 1);
+    // Existing (start_mib = None) partitions keep unknown real
+    // offsets; in the sandbox they are placed sequentially, so
+    // bound them explicitly: each non-empty (checked below) and
+    // their cumulative size inside both the image and the
+    // sealed disk size, whichever is smaller.
+    let disk_mib = u64::from(manifest.disk_size_gib).saturating_mul(1024);
+    let existing_cap_mib = (image_bytes / MIB).min(disk_mib);
+    let mut existing_total_mib: u64 = 0;
     let mut layouts = Vec::new();
     let mut cursor_mib: u64 = 1;
     for (index, partition) in manifest.partitions.iter().enumerate() {
-        let start_mib = partition.start_mib.unwrap_or(cursor_mib);
-        let start_lba = start_mib * MIB / SECTOR;
-        let size_lba = partition.size_mib * MIB / SECTOR;
-        if size_lba == 0 {
+        if partition.size_mib == 0 {
             refusals.push(refusal(
                 "partition-empty",
                 format!("partition {} ({}) has zero size", index + 1, partition.role),
             ));
             continue;
         }
-        let end_lba = start_lba + size_lba - 1;
+        if partition.start_mib.is_none() {
+            match existing_total_mib.checked_add(partition.size_mib) {
+                Some(total) => {
+                    existing_total_mib = total;
+                    if total > existing_cap_mib {
+                        refusals.push(refusal(
+                            "existing-partitions-oversized",
+                            format!(
+                                "existing partitions total {total} MiB, beyond the                                  {existing_cap_mib} MiB bound (smaller of image and                                  sealed disk size)"
+                            ),
+                        ));
+                    }
+                }
+                None => refusals.push(refusal(
+                    "partition-geometry-overflow",
+                    format!(
+                        "existing partition {} size overflows cumulative geometry",
+                        index + 1
+                    ),
+                )),
+            }
+        }
+        let start_mib = partition.start_mib.unwrap_or(cursor_mib);
+        // Checked geometry: a hostile size/start must refuse,
+        // never wrap into a small in-bounds-looking span.
+        let geometry = (|| {
+            let sectors_per_mib = MIB / SECTOR;
+            let start_lba = start_mib.checked_mul(sectors_per_mib)?;
+            let size_lba = partition.size_mib.checked_mul(sectors_per_mib)?;
+            let end_lba = start_lba.checked_add(size_lba)?.checked_sub(1)?;
+            let next_cursor = start_mib.checked_add(partition.size_mib)?;
+            Some((start_lba, end_lba, next_cursor))
+        })();
+        let Some((start_lba, end_lba, next_cursor)) = geometry else {
+            refusals.push(refusal(
+                "partition-geometry-overflow",
+                format!(
+                    "partition {} geometry (start {start_mib} MiB, size {} MiB) overflows",
+                    index + 1,
+                    partition.size_mib
+                ),
+            ));
+            continue;
+        };
         if start_lba < GPT_HEAD_SECTORS {
             refusals.push(refusal(
                 "partition-overlaps-gpt",
@@ -186,15 +242,18 @@ fn compute_layout(
                 ));
             }
         }
-        cursor_mib = start_mib + partition.size_mib;
+        cursor_mib = next_cursor;
+        // One seed GUID: the on-disk bytes are the seed bytes
+        // and the PARTUUID text is those bytes field-reversed
+        // (guid_text), so GPT entry, fstab, grub and outcome
+        // all name the same GUID.
+        let unique_guid = guid_from_seed(&format!("{}:part:{index}", manifest.digest_hex));
         layouts.push(Layout {
             partition: partition.clone(),
             start_lba,
             end_lba,
-            partuuid: guid_text(&guid_from_seed(&format!(
-                "{}:part:{index}",
-                manifest.digest_hex
-            ))),
+            partuuid: guid_text(&unique_guid),
+            unique_guid,
         });
     }
     if refusals.is_empty() {
@@ -209,15 +268,10 @@ fn gpt_entries(layouts: &[Layout]) -> Vec<u8> {
     for (index, layout) in layouts.iter().enumerate() {
         let base = index * GPT_ENTRY_BYTES as usize;
         entries[base..base + 16].copy_from_slice(&type_guid(&layout.partition));
-        let unique = guid_from_seed(&format!("partuuid:{}", layout.partuuid));
-        // Store the same GUID the text form names: invert the
-        // field byte order guid_text applied.
-        let stored = [
-            unique[3], unique[2], unique[1], unique[0], unique[5], unique[4], unique[7], unique[6],
-            unique[8], unique[9], unique[10], unique[11], unique[12], unique[13], unique[14],
-            unique[15],
-        ];
-        entries[base + 16..base + 32].copy_from_slice(&stored);
+        // The unique GUID bytes are exactly the seed bytes
+        // whose field-reversed text form is layout.partuuid:
+        // entry, fstab, grub and outcome name one GUID.
+        entries[base + 16..base + 32].copy_from_slice(&layout.unique_guid);
         entries[base + 32..base + 40].copy_from_slice(&layout.start_lba.to_le_bytes());
         entries[base + 40..base + 48].copy_from_slice(&layout.end_lba.to_le_bytes());
         // Attributes (48..56) stay zero.
@@ -269,12 +323,51 @@ fn write_gpt(
     image_bytes: u64,
 ) -> Result<(), String> {
     let total_sectors = image_bytes / SECTOR;
+    if total_sectors <= GPT_HEAD_SECTORS + GPT_TAIL_SECTORS + 1 {
+        return Err(format!(
+            "image {} is too small to hold a GPT; refusing",
+            image.display()
+        ));
+    }
     let entries = gpt_entries(layouts);
     let entries_crc = crc32(&entries);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
+    // TOCTOU guard: re-check parent components, then open
+    // with O_NOFOLLOW and fstat the opened fd, so a symlink or
+    // resized/replaced image swapped in after preflight is
+    // refused instead of written through.
+    refuse_symlinked_dir_components(image)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW: Linux/Android value; the BSD/macOS
+        // value differs. Matches helper.rs's audit-log open.
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = opts
         .open(image)
         .map_err(|e| format!("image {}: {e}", image.display()))?;
+    let md = file
+        .metadata()
+        .map_err(|e| format!("image {}: {e}", image.display()))?;
+    if !md.is_file() {
+        return Err(format!(
+            "image {} is not a plain regular file; refusing",
+            image.display()
+        ));
+    }
+    if md.len() != image_bytes {
+        return Err(format!(
+            "image {} size changed since preflight ({} != {image_bytes} bytes); refusing",
+            image.display(),
+            md.len()
+        ));
+    }
     let mut write_at = |offset: u64, bytes: &[u8]| -> Result<(), String> {
         file.seek(SeekFrom::Start(offset))
             .and_then(|_| file.write_all(bytes))
@@ -313,7 +406,90 @@ fn write_gpt(
     );
     write_at((total_sectors - 1) * SECTOR, &backup)?;
     file.sync_all()
-        .map_err(|e| format!("image {} sync: {e}", image.display()))
+        .map_err(|e| format!("image {} sync: {e}", image.display()))?;
+    sync_dir_best_effort(image.parent());
+    Ok(())
+}
+
+/// Best-effort directory fsync (durability of the new dir
+/// entry); failures never fail the install.
+fn sync_dir_best_effort(dir: Option<&Path>) {
+    if let Some(dir) = dir {
+        if let Ok(file) = std::fs::File::open(dir) {
+            let _ = file.sync_all();
+        }
+    }
+}
+
+/// A contained target-relative path: non-empty, relative, and
+/// every `/`-separated component a plain name (no `.`, `..`,
+/// empty segment, backslash or control character).
+fn contained_relative(relative: &str) -> bool {
+    !relative.is_empty()
+        && !relative.starts_with('/')
+        && !relative.contains('\\')
+        && !relative.chars().any(|c| c.is_control())
+        && relative
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// Refuse if the target root itself, or any existing parent
+/// component of `relative` under it, is a symlink or a
+/// non-directory. This is the symlink-parent escape guard:
+/// `create_dir_all` and file creation must never follow a
+/// planted link out of the target root. Checked before and
+/// after directory creation, so a component swapped in
+/// between is caught on the second pass.
+fn check_parent_components(root: &Path, relative: &str) -> Result<(), String> {
+    if let Ok(md) = std::fs::symlink_metadata(root) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(format!(
+                "target root {} is not a plain directory; refusing",
+                root.display()
+            ));
+        }
+    }
+    let components: Vec<&str> = relative.split('/').collect();
+    let mut current = root.to_path_buf();
+    for component in &components[..components.len().saturating_sub(1)] {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(format!(
+                        "target {} is a symlink or not a directory; refusing to write \
+                         through it",
+                        current.display()
+                    ));
+                }
+            }
+            Err(_) => {} // not created yet; deeper cannot exist
+        }
+    }
+    Ok(())
+}
+
+/// Create a directory inside the target root with the
+/// symlink-parent guard on both sides of creation, and
+/// verify the final component is a plain directory.
+fn create_target_dir(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    if !contained_relative(relative) {
+        return Err(format!(
+            "target directory {relative:?} escapes the target root; refusing"
+        ));
+    }
+    check_parent_components(root, relative)?;
+    let path = root.join(relative);
+    std::fs::create_dir_all(&path).map_err(|e| format!("target {}: {e}", path.display()))?;
+    check_parent_components(root, relative)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => Ok(path),
+        _ => Err(format!(
+            "target {} exists and is not a plain directory; refusing",
+            path.display()
+        )),
+    }
 }
 
 fn write_target_file(
@@ -323,10 +499,18 @@ fn write_target_file(
     mode: u32,
     written: &mut Vec<String>,
 ) -> Result<(), String> {
+    if !contained_relative(relative) {
+        return Err(format!(
+            "target file {relative:?} escapes the target root; refusing"
+        ));
+    }
     let path: PathBuf = root.join(relative);
+    // Symlink-parent guard before and after creating parents.
+    check_parent_components(root, relative)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("target {}: {e}", parent.display()))?;
     }
+    check_parent_components(root, relative)?;
     // Never write through a symlink inside the target tree.
     if let Ok(md) = std::fs::symlink_metadata(&path) {
         if md.file_type().is_symlink() || !md.is_file() {
@@ -336,23 +520,393 @@ fn write_target_file(
             ));
         }
     }
-    std::fs::write(&path, content).map_err(|e| format!("target {}: {e}", path.display()))?;
+    // Open with the final mode (unix) and O_NOFOLLOW, set the
+    // exact mode on the fd, and only then write content, so
+    // content never sits at a default or wider mode.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        opts.mode(mode).custom_flags(O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| format!("target {}: {e}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("target {} mode: {e}", path.display()))?;
     }
     #[cfg(not(unix))]
     let _ = mode;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("target {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("target {} sync: {e}", path.display()))?;
+    sync_dir_best_effort(path.parent());
     if !written.iter().any(|w| w == relative) {
         written.push(relative.to_string());
     }
     Ok(())
 }
 
+/// The one symlink the executor will ever create:
+/// `etc/localtime` -> `/usr/share/zoneinfo/<timezone>`, with
+/// the timezone re-validated here. An already-existing path
+/// refuses; it is never silently skipped or replaced.
+fn write_symlink_entry(
+    root: &Path,
+    base: &str,
+    timezone: &str,
+    written: &mut Vec<String>,
+) -> Result<(), String> {
+    if base != "etc/localtime" {
+        return Err(format!(
+            "symlink entry {base:?} is not etc/localtime; refusing"
+        ));
+    }
+    if !valid_timezone(timezone) {
+        return Err(format!(
+            "symlink target timezone {timezone:?} is invalid; refusing"
+        ));
+    }
+    create_target_dir(root, "etc")?;
+    let link = root.join(base);
+    if std::fs::symlink_metadata(&link).is_ok() {
+        return Err(format!(
+            "target {} already exists; refusing to replace it with a symlink",
+            link.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let target = format!("/usr/share/zoneinfo/{timezone}");
+        std::os::unix::fs::symlink(&target, &link)
+            .map_err(|e| format!("target {}: {e}", link.display()))?;
+    }
+    #[cfg(not(unix))]
+    write_target_file(root, base, &format!("{timezone}\n"), 0o644, written)?;
+    sync_dir_best_effort(link.parent());
+    if !written.iter().any(|w| w == base) {
+        written.push(base.to_string());
+    }
+    Ok(())
+}
+
 fn parse_mode(text: &str) -> u32 {
-    u32::from_str_radix(text.trim_start_matches('0'), 8).unwrap_or(0o644)
+    // "0000" is a real mode (no permissions), not a fallback.
+    u32::from_str_radix(text, 8).unwrap_or(0o644)
+}
+
+/// Jobs a sandbox run must contain to call itself a success:
+/// the always-present set the plan builder emits (model.rs
+/// `plan()`), i.e. the helper's required core plus every
+/// config job. `luks` and `persistence` are conditional and
+/// not required (luks is refused outright above).
+const REQUIRED_SANDBOX_JOBS: &[&str] = &[
+    "partition",
+    "mount",
+    "unpackfs",
+    "machineid",
+    "fstab",
+    "locale",
+    "keyboard",
+    "users",
+    "displaymanager",
+    "grub",
+    "umount",
+];
+
+/// Paths the executor itself generates in the target tree.
+/// File entries may coincide with a generated *file* (the
+/// config job overwrites the materialised placeholder), but
+/// may not be an ancestor of one, a descendant of one, or
+/// equal to a generated *directory*.
+fn generated_paths(manifest: &ParsedManifest) -> (Vec<String>, Vec<String>) {
+    let files = [
+        "etc/passwd",
+        "etc/shadow",
+        "etc/group",
+        "etc/hostname",
+        "etc/hosts",
+        "etc/timezone",
+        "etc/locale.conf",
+        "etc/vconsole.conf",
+        "etc/default/keyboard",
+        "etc/fstab",
+        "etc/machine-id",
+        "etc/localtime",
+        "etc/crabby/user-groups.conf",
+        "etc/crabby/displaymanager.conf",
+        "etc/crabby/persistence.conf",
+        "boot/grub/grub.cfg",
+        "var/lib/crabby/install-manifest.txt",
+    ]
+    .iter()
+    .map(|f| f.to_string())
+    .collect();
+    let mut dirs: Vec<String> = ["etc", "usr/bin", "var/lib/crabby", "home", "boot/grub"]
+        .iter()
+        .map(|d| d.to_string())
+        .collect();
+    dirs.push(format!("home/{}", manifest.username));
+    for partition in &manifest.partitions {
+        if let Some(mount) = partition.mount.strip_prefix('/') {
+            if contained_relative(mount) {
+                dirs.push(mount.to_string());
+            }
+        }
+    }
+    (files, dirs)
+}
+
+/// Defense-in-depth manifest preflight, run before anything
+/// is written even though helper.rs already validated the
+/// sealed manifest: field allowlists, job completeness/order,
+/// and file-entry conflicts/modes. Any failure refuses the
+/// whole run with the target and image untouched.
+fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
+    // Field validation via helper.rs's own validators.
+    let fields: [(&str, &str, fn(&str) -> bool); 5] = [
+        ("username", &manifest.username, valid_username),
+        ("hostname", &manifest.hostname, valid_hostname),
+        ("timezone", &manifest.timezone, valid_timezone),
+        ("locale", &manifest.locale, valid_locale),
+        ("keyboard", &manifest.keyboard, valid_keyboard),
+    ];
+    for (name, value, valid) in fields {
+        if !valid(value) {
+            refusals.push(refusal(
+                match name {
+                    "username" => "username-invalid",
+                    "hostname" => "hostname-invalid",
+                    "timezone" => "timezone-invalid",
+                    "locale" => "locale-invalid",
+                    _ => "keyboard-invalid",
+                },
+                format!("{name} {value:?} fails helper validation; refusing whole run"),
+            ));
+        }
+    }
+    if manifest.disk_size_gib == 0 {
+        refusals.push(refusal(
+            "disk-size-invalid",
+            "sealed disk_size_gib is zero; refusing".into(),
+        ));
+    }
+    // Partitions: mount/fs/role allowlists, root present, no
+    // duplicate mounts.
+    let mut mounts: BTreeSet<&str> = BTreeSet::new();
+    for (index, partition) in manifest.partitions.iter().enumerate() {
+        if !valid_mount(&partition.mount) {
+            refusals.push(refusal(
+                "partition-mount-invalid",
+                format!(
+                    "partition {} mount {:?} fails helper validation",
+                    index + 1,
+                    partition.mount
+                ),
+            ));
+        }
+        if !valid_fs(&partition.fs) {
+            refusals.push(refusal(
+                "partition-fs-invalid",
+                format!(
+                    "partition {} fs {:?} fails helper validation",
+                    index + 1,
+                    partition.fs
+                ),
+            ));
+        }
+        if !valid_role(&partition.role) {
+            refusals.push(refusal(
+                "partition-role-invalid",
+                format!(
+                    "partition {} role {:?} fails helper validation",
+                    index + 1,
+                    partition.role
+                ),
+            ));
+        }
+        if !mounts.insert(partition.mount.as_str()) {
+            refusals.push(refusal(
+                "partition-duplicate-mount",
+                format!("mount {:?} appears twice in the layout", partition.mount),
+            ));
+        }
+    }
+    if !mounts.contains("/") {
+        refusals.push(refusal(
+            "partition-no-root",
+            "layout has no root (/) partition".into(),
+        ));
+    }
+    // Jobs: allowlisted, in helper table order (so no
+    // duplicates and config jobs cannot run before unpackfs),
+    // and complete.
+    let mut last_rank: Option<usize> = None;
+    for job in &manifest.jobs {
+        match JOB_TABLE.iter().position(|(name, _)| *name == job.module) {
+            None => refusals.push(refusal(
+                "job-not-allowlisted",
+                format!("job module {:?} is not in the helper allowlist", job.module),
+            )),
+            Some(rank) => {
+                if last_rank.is_some_and(|last| rank <= last) {
+                    refusals.push(refusal(
+                        "job-order",
+                        format!("job {} is out of allowlist order or duplicated", job.module),
+                    ));
+                }
+                last_rank = Some(rank);
+            }
+        }
+    }
+    let missing: Vec<&str> = REQUIRED_SANDBOX_JOBS
+        .iter()
+        .copied()
+        .filter(|required| !manifest.jobs.iter().any(|j| j.module == *required))
+        .collect();
+    if !missing.is_empty() {
+        refusals.push(refusal(
+            "job-missing",
+            format!(
+                "sandbox execution requires the full config job set; missing: {}",
+                missing.join(", ")
+            ),
+        ));
+    }
+    // File entries: containment, modes, the one allowed
+    // symlink, and conflicts among themselves and against
+    // executor-generated paths — all before any write, so a
+    // conflicting entry cannot leave a partial tree.
+    let (generated_files, generated_dirs) = generated_paths(manifest);
+    let mut bases: BTreeSet<String> = BTreeSet::new();
+    for file in &manifest.files {
+        let (base, is_symlink) = match file.path.strip_suffix(" (symlink)") {
+            Some(base) => (base, true),
+            None => (
+                file.path.strip_suffix(" (append)").unwrap_or(&file.path),
+                false,
+            ),
+        };
+        if !contained_relative(base) {
+            refusals.push(refusal(
+                "file-path-escape",
+                format!(
+                    "generated file path {:?} escapes the target root",
+                    file.path
+                ),
+            ));
+            continue;
+        }
+        if is_symlink && base != "etc/localtime" {
+            refusals.push(refusal(
+                "file-symlink-not-allowed",
+                format!(
+                    "symlink entry {:?}: only etc/localtime may be a symlink",
+                    file.path
+                ),
+            ));
+        }
+        // Mode: exactly four octal digits; no setuid/setgid/
+        // sticky bits and no world-writable files. The
+        // etc/localtime symlink entry seals the conventional
+        // 0777, which is never applied to anything (symlink
+        // modes are not settable), so it is exempt from the
+        // special/world-writable refusal but not the format.
+        let mode_ok = file.mode.len() == 4 && file.mode.bytes().all(|b| (b'0'..=b'7').contains(&b));
+        if !mode_ok {
+            refusals.push(refusal(
+                "file-mode",
+                format!(
+                    "generated file {:?} has non-octal mode {:?}",
+                    file.path, file.mode
+                ),
+            ));
+        } else if !is_symlink {
+            let mode = parse_mode(&file.mode);
+            if mode & 0o7000 != 0 || mode & 0o002 != 0 {
+                refusals.push(refusal(
+                    "file-mode",
+                    format!(
+                        "generated file {:?} mode {:?} has special bits or is \
+                         world-writable; refusing",
+                        file.path, file.mode
+                    ),
+                ));
+            }
+        }
+        if !bases.insert(base.to_string()) {
+            refusals.push(refusal(
+                "file-conflict",
+                format!("generated file {base:?} appears twice"),
+            ));
+        }
+        // Ancestor conflicts: entry a vs a/b, and entries
+        // under a generated file.
+        let components: Vec<&str> = base.split('/').collect();
+        for depth in 1..components.len() {
+            let ancestor = components[..depth].join("/");
+            if bases.contains(&ancestor) {
+                refusals.push(refusal(
+                    "file-conflict",
+                    format!("generated file {base:?} is under file entry {ancestor:?}"),
+                ));
+            }
+            if generated_files.iter().any(|g| g == &ancestor) {
+                refusals.push(refusal(
+                    "file-conflict",
+                    format!(
+                        "generated file {base:?} is under executor-generated \
+                         file {ancestor:?}"
+                    ),
+                ));
+            }
+        }
+        // Descendant conflicts: this entry (above all a
+        // symlink entry) as ancestor of a generated path, or
+        // equal to a generated directory.
+        let prefix = format!("{base}/");
+        for generated in generated_files.iter().chain(generated_dirs.iter()) {
+            if generated.starts_with(&prefix) {
+                refusals.push(refusal(
+                    "file-conflict",
+                    format!(
+                        "generated file {base:?} is an ancestor of \
+                         executor-generated path {generated:?}"
+                    ),
+                ));
+                break;
+            }
+        }
+        if generated_dirs.iter().any(|d| d == base) {
+            refusals.push(refusal(
+                "file-conflict",
+                format!(
+                    "generated file {base:?} collides with an executor-generated \
+                     directory"
+                ),
+            ));
+        }
+    }
+    // Pairwise entry ancestor check in the other direction:
+    // an entry listed after its descendant (a/b before a).
+    for base in &bases {
+        let prefix = format!("{base}/");
+        if bases.iter().any(|other| other.starts_with(&prefix)) {
+            refusals.push(refusal(
+                "file-conflict",
+                format!("generated file {base:?} is an ancestor of another file entry"),
+            ));
+        }
+    }
 }
 
 /// Preflight every refusal before anything is written, then
@@ -379,12 +933,16 @@ pub fn execute_sandbox(
         || !machine_id_hex
             .chars()
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        || machine_id_hex.bytes().all(|b| b == b'0')
     {
         refusals.push(refusal(
             "machine-id-invalid",
-            "machine id must be 32 lowercase hex characters".into(),
+            "machine id must be 32 lowercase hex characters and not all zero".into(),
         ));
     }
+    // Defense-in-depth manifest preflight (fields, jobs,
+    // file-entry conflicts/modes) before anything is written.
+    preflight_manifest(manifest, &mut refusals);
     // Image: existing regular file, never a device or symlink.
     let image_bytes = match std::fs::symlink_metadata(image) {
         Ok(md) if md.is_file() && !md.file_type().is_symlink() => md.len(),
@@ -407,6 +965,24 @@ pub fn execute_sandbox(
             0
         }
     };
+    // Image vs sealed disk size: the image must be at least
+    // the sealed disk size. Larger is allowed (the sandbox
+    // GPT geometry is computed from the image; existing
+    // tests use a 600 GiB image for a 512 GiB sealed disk),
+    // smaller means the sealed layout cannot be represented.
+    if image_bytes > 0 {
+        let sealed_bytes = u64::from(manifest.disk_size_gib) * 1024 * MIB;
+        if image_bytes < sealed_bytes {
+            refusals.push(refusal(
+                "image-smaller-than-sealed-disk",
+                format!(
+                    "sandbox image is {image_bytes} bytes but the sealed disk is \
+                     {} GiB ({sealed_bytes} bytes); use an image at least that large",
+                    manifest.disk_size_gib
+                ),
+            ));
+        }
+    }
     if let Err(e) = refuse_symlinked_dir_components(image) {
         refusals.push(refusal("image-symlinked-parent", e));
     }
@@ -458,32 +1034,82 @@ pub fn execute_sandbox(
         return Err(refusals);
     }
 
-    let total_weight: u32 = manifest.jobs.iter().map(|j| j.weight.max(1)).sum();
-    let mut done_weight: u32 = 0;
+    // Weights summed in u64: a hostile weight list cannot
+    // wrap the progress denominator.
+    let total_weight: u64 = manifest
+        .jobs
+        .iter()
+        .map(|j| u64::from(j.weight.max(1)))
+        .sum();
+    let mut done_weight: u64 = 0;
     let mut events = Vec::new();
     let mut written: Vec<String> = Vec::new();
-    let mut run = |events: &mut Vec<String>, written: &mut Vec<String>| -> Result<(), String> {
+    let mut gpt_started = false;
+    let mut run = |events: &mut Vec<String>,
+                   written: &mut Vec<String>,
+                   gpt_started: &mut bool|
+     -> Result<(), String> {
+        // Re-verify the target root immediately before the
+        // first tree write (TOCTOU): plain directory, no
+        // symlinked parents, still empty.
+        refuse_symlinked_dir_components(target_root)?;
         std::fs::create_dir_all(target_root)
             .map_err(|e| format!("target root {}: {e}", target_root.display()))?;
+        match std::fs::symlink_metadata(target_root) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+            _ => {
+                return Err(format!(
+                    "target root {} is not a plain directory; refusing",
+                    target_root.display()
+                ))
+            }
+        }
+        match std::fs::read_dir(target_root) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Err(format!(
+                        "target root {} is not empty; refusing to install over \
+                         existing content",
+                        target_root.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!("target root {}: {e}", target_root.display()));
+            }
+        }
+        // The GPT is written LAST, after every tree write has
+        // succeeded: a tree failure leaves the image
+        // untouched, and only a complete tree gets a
+        // partition table. The partition job's events are
+        // emitted when it actually runs, at the end.
+        let mut deferred_partition = None;
         for job in &manifest.jobs {
+            if job.module == "partition" {
+                deferred_partition = Some(job);
+                continue;
+            }
             events.push(event_line("job_started", &[("job", job.module.as_str())]));
             match job.module.as_str() {
-                "partition" => write_gpt(image, manifest, &layouts, image_bytes)?,
                 "mount" => {
                     for layout in &layouts {
-                        let mount = layout.partition.mount.trim_start_matches('/');
-                        if !mount.is_empty() {
-                            let dir = target_root.join(mount);
-                            std::fs::create_dir_all(&dir)
-                                .map_err(|e| format!("mount point {}: {e}", dir.display()))?;
+                        let mount = &layout.partition.mount;
+                        // Only allowlisted mounts get a
+                        // directory; swap (and root, the
+                        // target root itself) get none.
+                        if mount == "swap" || mount == "/" {
+                            continue;
                         }
+                        if !valid_mount(mount) {
+                            return Err(format!("mount {mount:?} is not allowlisted; refusing"));
+                        }
+                        let relative = mount.trim_start_matches('/');
+                        create_target_dir(target_root, relative)?;
                     }
                 }
                 "unpackfs" => {
                     for dir in ["etc", "usr/bin", "var/lib/crabby", "home", "boot/grub"] {
-                        let path = target_root.join(dir);
-                        std::fs::create_dir_all(&path)
-                            .map_err(|e| format!("target {}: {e}", path.display()))?;
+                        create_target_dir(target_root, dir)?;
                     }
                     // The manifest seals generated-file hashes,
                     // not bytes: materialise each at its sealed
@@ -505,31 +1131,7 @@ pub fn execute_sandbox(
                                 written,
                             )?;
                         } else if let Some(base) = file.path.strip_suffix(" (symlink)") {
-                            #[cfg(unix)]
-                            {
-                                let link = target_root.join(base);
-                                if let Some(parent) = link.parent() {
-                                    std::fs::create_dir_all(parent)
-                                        .map_err(|e| format!("target {}: {e}", parent.display()))?;
-                                }
-                                if std::fs::symlink_metadata(&link).is_err() {
-                                    let target =
-                                        format!("/usr/share/zoneinfo/{}", manifest.timezone);
-                                    std::os::unix::fs::symlink(&target, &link)
-                                        .map_err(|e| format!("target {}: {e}", link.display()))?;
-                                    if !written.iter().any(|w| w == base) {
-                                        written.push(base.to_string());
-                                    }
-                                }
-                            }
-                            #[cfg(not(unix))]
-                            write_target_file(
-                                target_root,
-                                base,
-                                &format!("{}\n", manifest.timezone),
-                                0o644,
-                                written,
-                            )?;
+                            write_symlink_entry(target_root, base, &manifest.timezone, written)?;
                         } else {
                             write_target_file(
                                 target_root,
@@ -658,9 +1260,7 @@ pub fn execute_sandbox(
                         0o644,
                         written,
                     )?;
-                    let home = target_root.join("home").join(user);
-                    std::fs::create_dir_all(&home)
-                        .map_err(|e| format!("home {}: {e}", home.display()))?;
+                    create_target_dir(target_root, &format!("home/{user}"))?;
                 }
                 "displaymanager" => {
                     write_target_file(
@@ -722,22 +1322,54 @@ pub fn execute_sandbox(
                     ));
                 }
             }
-            done_weight += job.weight.max(1);
-            let percent = (done_weight * 100 / total_weight.max(1)).to_string();
+            done_weight += u64::from(job.weight.max(1));
+            let percent = (done_weight.saturating_mul(100) / total_weight.max(1)).to_string();
             events.push(event_line(
                 "job_done",
                 &[("job", job.module.as_str()), ("percent", &percent)],
             ));
         }
+        // Tree complete: now, and only now, write the GPT.
+        if let Some(job) = deferred_partition {
+            events.push(event_line("job_started", &[("job", job.module.as_str())]));
+            *gpt_started = true;
+            write_gpt(image, manifest, &layouts, image_bytes)?;
+            done_weight += u64::from(job.weight.max(1));
+            let percent = (done_weight.saturating_mul(100) / total_weight.max(1)).to_string();
+            events.push(event_line(
+                "job_done",
+                &[("job", job.module.as_str()), ("percent", &percent)],
+            ));
+        }
+        sync_dir_best_effort(Some(target_root));
         Ok(())
     };
-    match run(&mut events, &mut written) {
+    match run(&mut events, &mut written, &mut gpt_started) {
         Ok(()) => Ok(SandboxOutcome {
             events,
             files_written: written,
             partuuids: layouts.iter().map(|l| l.partuuid.clone()).collect(),
         }),
-        Err(message) => Err(vec![refusal("sandbox-execution-failed", message)]),
+        Err(message) => {
+            // State the partial state honestly: before the
+            // GPT phase the image is untouched but a partial
+            // tree may exist; during it the tree is complete
+            // and the GPT may be partial.
+            let message = if gpt_started {
+                format!(
+                    "{message}; the target tree was fully written and the GPT \
+                     write may be partial"
+                )
+            } else {
+                format!(
+                    "{message}; GPT was not written (image untouched) and a \
+                     partial target tree may exist under {} — inspect or \
+                     remove it before retrying",
+                    target_root.display()
+                )
+            };
+            Err(vec![refusal("sandbox-execution-failed", message)])
+        }
     }
 }
 
@@ -756,11 +1388,54 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("crabby-helper-exec-{tag}-{}", std::process::id()));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-helper-exec-{tag}-{}-{n}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn file_entry(path: &str, mode: &str) -> crate::helper::ParsedFile {
+        crate::helper::ParsedFile {
+            path: path.to_string(),
+            mode: mode.to_string(),
+            bytes: 0,
+            sha256_hex: "0".repeat(64),
+        }
+    }
+
+    /// Run against a fresh 600 GiB sparse image (sealed disk
+    /// is 512 GiB; larger images are allowed) and a
+    /// not-yet-created target root.
+    fn attempt(
+        manifest: &ParsedManifest,
+        tag: &str,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        Result<SandboxOutcome, Vec<Refusal>>,
+    ) {
+        let dir = temp_dir(tag);
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let result = execute_sandbox(manifest, &image, &root, MACHINE_ID);
+        (dir, image, root, result)
+    }
+
+    fn head_is_zero(image: &Path) -> bool {
+        use std::io::Read;
+        let mut head = [0u8; 512];
+        std::fs::File::open(image)
+            .unwrap()
+            .read_exact(&mut head)
+            .unwrap();
+        head.iter().all(|b| *b == 0)
     }
 
     fn image_in(dir: &Path, gib: u64) -> PathBuf {
@@ -782,7 +1457,7 @@ mod tests {
         // GPT: protective MBR + header signature + CRCs
         // verify. Sparse 600 GiB image: read head/tail only.
         let bytes = {
-            use std::io::{Read, Seek, SeekFrom};
+            use std::io::Read;
             let mut file = std::fs::File::open(&image).unwrap();
             let mut head = vec![0u8; 34 * SECTOR as usize];
             file.read_exact(&mut head).unwrap();
@@ -885,6 +1560,489 @@ mod tests {
                 .unwrap();
             assert!(head.iter().all(|b| *b == 0));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partuuid_entry_bytes_match_outcome_fstab_and_grub() {
+        let manifest = parsed();
+        let (dir, image, root, result) = attempt(&manifest, "partuuid");
+        let outcome = result.unwrap();
+        let entries = {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(&image).unwrap();
+            file.seek(SeekFrom::Start(2 * SECTOR)).unwrap();
+            let mut buf = vec![0u8; manifest.partitions.len() * GPT_ENTRY_BYTES as usize];
+            file.read_exact(&mut buf).unwrap();
+            buf
+        };
+        let fstab = std::fs::read_to_string(root.join("etc/fstab")).unwrap();
+        for (index, partuuid) in outcome.partuuids.iter().enumerate() {
+            let base = index * GPT_ENTRY_BYTES as usize;
+            let mut stored = [0u8; 16];
+            stored.copy_from_slice(&entries[base + 16..base + 32]);
+            // Decoding the on-disk bytes (field-reversed text
+            // form) must give exactly the outcome PARTUUID.
+            assert_eq!(&guid_text(&stored), partuuid, "partition {index}");
+            assert!(fstab.contains(&format!("PARTUUID={partuuid} ")));
+        }
+        let root_index = manifest
+            .partitions
+            .iter()
+            .position(|p| p.mount == "/")
+            .unwrap();
+        let grub = std::fs::read_to_string(root.join("boot/grub/grub.cfg")).unwrap();
+        assert!(grub.contains(&format!("root=PARTUUID={}", outcome.partuuids[root_index])));
+        // GPT written last: partition job events come after
+        // every tree job, ending at 100%.
+        let last = outcome.events.last().unwrap();
+        assert!(
+            last.contains("job=partition") && last.contains("percent=100"),
+            "{last}"
+        );
+        // Mount dirs only for allowlisted mounts: ESP dir
+        // exists, swap gets no directory.
+        assert!(root.join("boot/efi").is_dir());
+        assert!(!root.join("swap").exists());
+        // The one allowed symlink, with the sealed target.
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(root.join("etc/localtime")).unwrap(),
+            PathBuf::from(format!("/usr/share/zoneinfo/{}", manifest.timezone))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_and_final_component_escape_refused() {
+        let dir = temp_dir("symlink-parent");
+        let root = dir.join("target");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // Planted symlinked parent: etc -> outside.
+        std::os::unix::fs::symlink(&outside, root.join("etc")).unwrap();
+        let mut written = Vec::new();
+        assert!(write_target_file(&root, "etc/passwd", "x", 0o644, &mut written).is_err());
+        assert!(!outside.join("passwd").exists());
+        assert!(create_target_dir(&root, "etc/crabby").is_err());
+        assert!(!outside.join("crabby").exists());
+        // Symlinked final component.
+        let root2 = dir.join("target2");
+        std::fs::create_dir_all(root2.join("etc")).unwrap();
+        std::fs::write(outside.join("victim"), "keep").unwrap();
+        std::os::unix::fs::symlink(outside.join("victim"), root2.join("etc/passwd")).unwrap();
+        assert!(write_target_file(&root2, "etc/passwd", "x", 0o644, &mut written).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim")).unwrap(),
+            "keep"
+        );
+        // Traversal relative paths refuse outright.
+        assert!(write_target_file(&root2, "../escape", "x", 0o644, &mut written).is_err());
+        assert!(!dir.join("escape").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_entry_only_localtime_and_never_silently_skipped() {
+        let dir = temp_dir("symlink-entry");
+        let root = dir.join("target");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::write(root.join("etc/localtime"), "keep").unwrap();
+        let mut written = Vec::new();
+        // Existing path: refuse, content untouched.
+        assert!(
+            write_symlink_entry(&root, "etc/localtime", "America/New_York", &mut written).is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/localtime")).unwrap(),
+            "keep"
+        );
+        // Any other symlink path, and a hostile timezone.
+        assert!(write_symlink_entry(&root, "etc/evil", "America/New_York", &mut written).is_err());
+        let root2 = dir.join("target2");
+        std::fs::create_dir_all(&root2).unwrap();
+        assert!(write_symlink_entry(&root2, "etc/localtime", "../../etc", &mut written).is_err());
+        assert!(!root2.join("etc/localtime").exists());
+        // The legitimate form works exactly once.
+        write_symlink_entry(&root2, "etc/localtime", "America/New_York", &mut written).unwrap();
+        assert_eq!(
+            std::fs::read_link(root2.join("etc/localtime")).unwrap(),
+            PathBuf::from("/usr/share/zoneinfo/America/New_York")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_entry_conflicts_refuse_preflight() {
+        let cases: [(fn(&mut ParsedManifest), &str); 7] = [
+            (
+                |m| {
+                    m.files.push(file_entry("etc/crabby/a", "0644"));
+                    m.files.push(file_entry("etc/crabby/a/b", "0644"));
+                },
+                "file-conflict",
+            ),
+            (
+                |m| {
+                    m.files.push(file_entry("etc/crabby/a/b", "0644"));
+                    m.files.push(file_entry("etc/crabby/a", "0644"));
+                },
+                "file-conflict",
+            ),
+            // Descendant of the etc/localtime symlink entry.
+            (
+                |m| m.files.push(file_entry("etc/localtime/x", "0644")),
+                "file-conflict",
+            ),
+            // Ancestor of generated etc/crabby/* paths.
+            (
+                |m| m.files.push(file_entry("etc/crabby", "0644")),
+                "file-conflict",
+            ),
+            // Descendant of generated etc/passwd.
+            (
+                |m| m.files.push(file_entry("etc/passwd/evil", "0644")),
+                "file-conflict",
+            ),
+            // Collides with the generated home directory.
+            (
+                |m| {
+                    let path = format!("home/{}", m.username);
+                    m.files.push(file_entry(&path, "0644"));
+                },
+                "file-conflict",
+            ),
+            // Non-localtime symlink entry.
+            (
+                |m| m.files.push(file_entry("etc/evil (symlink)", "0777")),
+                "file-symlink-not-allowed",
+            ),
+        ];
+        for (index, (mutate, code)) in cases.into_iter().enumerate() {
+            let mut manifest = parsed();
+            mutate(&mut manifest);
+            let (dir, image, root, result) = attempt(&manifest, &format!("conflict{index}"));
+            let err = result.unwrap_err();
+            assert!(err.iter().any(|r| r.code == code), "case {index}: {err:?}");
+            assert!(!root.exists(), "case {index} wrote a tree");
+            assert!(head_is_zero(&image), "case {index} wrote the GPT");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn invalid_fields_refuse_whole_run_pre_write() {
+        let cases: [(fn(&mut ParsedManifest), &str); 8] = [
+            (|m| m.username = "../root".into(), "username-invalid"),
+            (|m| m.hostname = "bad_host!".into(), "hostname-invalid"),
+            (
+                |m| m.timezone = "../../etc/passwd".into(),
+                "timezone-invalid",
+            ),
+            (|m| m.locale = "en_US".into(), "locale-invalid"),
+            (|m| m.keyboard = "US;rm".into(), "keyboard-invalid"),
+            (
+                |m| m.partitions[0].mount = "../../tmp".into(),
+                "partition-mount-invalid",
+            ),
+            (
+                |m| m.partitions[0].fs = "ext4;rm".into(),
+                "partition-fs-invalid",
+            ),
+            (
+                |m| m.partitions[0].role = "superuser".into(),
+                "partition-role-invalid",
+            ),
+        ];
+        for (index, (mutate, code)) in cases.into_iter().enumerate() {
+            let mut manifest = parsed();
+            mutate(&mut manifest);
+            let (dir, image, root, result) = attempt(&manifest, &format!("field{index}"));
+            let err = result.unwrap_err();
+            assert!(err.iter().any(|r| r.code == code), "case {index}: {err:?}");
+            assert!(!root.exists(), "case {index} wrote a tree");
+            assert!(head_is_zero(&image), "case {index} wrote the GPT");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn special_and_world_writable_modes_refuse_pre_write() {
+        assert_eq!(parse_mode("0000"), 0o000);
+        assert_eq!(parse_mode("0644"), 0o644);
+        assert_eq!(parse_mode("4755"), 0o4755);
+        for (index, mode) in ["4755", "2755", "1755", "0666", "0777", "8888", "644"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut manifest = parsed();
+            manifest
+                .files
+                .push(file_entry("etc/crabby/mode.conf", mode));
+            let (dir, _image, root, result) = attempt(&manifest, &format!("mode{index}"));
+            let err = result.unwrap_err();
+            assert!(
+                err.iter().any(|r| r.code == "file-mode"),
+                "mode {mode}: {err:?}"
+            );
+            assert!(!root.exists(), "mode {mode} wrote a tree");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // 0000 is a legitimate sealed mode and is applied.
+        let mut manifest = parsed();
+        manifest
+            .files
+            .push(file_entry("etc/crabby/zero.conf", "0000"));
+        let (dir, _image, root, result) = attempt(&manifest, "mode-zero");
+        result.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(root.join("etc/crabby/zero.conf"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o7777, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_target_file_applies_exact_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("exact-mode");
+        let root = dir.join("target");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut written = Vec::new();
+        write_target_file(&root, "etc/shadow", "secret", 0o640, &mut written).unwrap();
+        let mode = std::fs::metadata(root.join("etc/shadow"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o640);
+        // Overwriting a wider-mode file tightens it.
+        write_target_file(&root, "etc/shadow", "secret2", 0o600, &mut written).unwrap();
+        let mode = std::fs::metadata(root.join("etc/shadow"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/shadow")).unwrap(),
+            "secret2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_gpt_refuses_symlink_and_resized_image() {
+        let manifest = parsed();
+        let dir = temp_dir("gpt-toctou");
+        let image = image_in(&dir, 600);
+        let image_bytes = 600 * 1024 * MIB;
+        let layouts = compute_layout(&manifest, image_bytes).unwrap();
+        // Symlinked image: O_NOFOLLOW refuses the open.
+        let link = dir.join("link.img");
+        std::os::unix::fs::symlink(&image, &link).unwrap();
+        assert!(write_gpt(&link, &manifest, &layouts, image_bytes).is_err());
+        assert!(head_is_zero(&image));
+        // Resized since preflight: fstat size mismatch.
+        let small = dir.join("small.img");
+        std::fs::File::create(&small)
+            .unwrap()
+            .set_len(1024 * MIB)
+            .unwrap();
+        let err = write_gpt(&small, &manifest, &layouts, image_bytes).unwrap_err();
+        assert!(err.contains("size changed"), "{err}");
+        assert!(head_is_zero(&small));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_target_root_refused_and_untouched() {
+        let manifest = parsed();
+        let dir = temp_dir("root-link");
+        let image = image_in(&dir, 600);
+        let real_root = dir.join("real-target");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let root = dir.join("target");
+        std::os::unix::fs::symlink(&real_root, &root).unwrap();
+        let err = execute_sandbox(&manifest, &image, &root, MACHINE_ID).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|r| r.code == "target-not-directory" || r.code == "target-symlinked-parent"),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&real_root).unwrap().count(), 0);
+        assert!(head_is_zero(&image));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_geometry_and_existing_partition_bounds() {
+        // Overflow geometry refuses, never wraps.
+        let mut manifest = parsed();
+        manifest.partitions[1].start_mib = Some(u64::MAX / 2);
+        manifest.partitions[1].size_mib = u64::MAX / 2;
+        let (dir, _image, root, result) = attempt(&manifest, "overflow");
+        let err = result.unwrap_err();
+        assert!(
+            err.iter().any(|r| r.code == "partition-geometry-overflow"),
+            "{err:?}"
+        );
+        assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Existing partitions: cumulative size bounded by the
+        // smaller of image and sealed disk (512 GiB here).
+        let mut manifest = parsed();
+        for partition in &mut manifest.partitions {
+            partition.start_mib = None;
+        }
+        manifest.partitions[0].size_mib = 300 * 1024;
+        manifest.partitions[1].size_mib = 300 * 1024;
+        let (dir, _image, root, result) = attempt(&manifest, "existing-oversized");
+        let err = result.unwrap_err();
+        assert!(
+            err.iter()
+                .any(|r| r.code == "existing-partitions-oversized"),
+            "{err:?}"
+        );
+        assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Existing partition with zero size.
+        let mut manifest = parsed();
+        manifest.partitions[0].start_mib = None;
+        manifest.partitions[0].size_mib = 0;
+        let (dir, _image, root, result) = attempt(&manifest, "existing-empty");
+        let err = result.unwrap_err();
+        assert!(err.iter().any(|r| r.code == "partition-empty"), "{err:?}");
+        assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_config_jobs_refuse_listing_them() {
+        for missing in [
+            "partition",
+            "machineid",
+            "fstab",
+            "locale",
+            "keyboard",
+            "users",
+            "displaymanager",
+            "grub",
+        ] {
+            let mut manifest = parsed();
+            manifest.jobs.retain(|j| j.module != missing);
+            let (dir, image, root, result) = attempt(&manifest, &format!("missing-{missing}"));
+            let err = result.unwrap_err();
+            assert!(
+                err.iter()
+                    .any(|r| r.code == "job-missing" && r.message.contains(missing)),
+                "missing {missing}: {err:?}"
+            );
+            assert!(!root.exists(), "missing {missing} wrote a tree");
+            assert!(head_is_zero(&image));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // Unknown and duplicated jobs refuse pre-write too.
+        let mut manifest = parsed();
+        manifest.jobs.push(crate::helper::ParsedJob {
+            module: "shell".into(),
+            destructive: false,
+            weight: 1,
+            title: "shell".into(),
+        });
+        let (dir, _image, root, result) = attempt(&manifest, "unknown-job");
+        let err = result.unwrap_err();
+        assert!(
+            err.iter().any(|r| r.code == "job-not-allowlisted"),
+            "{err:?}"
+        );
+        assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut manifest = parsed();
+        let users = manifest
+            .jobs
+            .iter()
+            .find(|j| j.module == "users")
+            .unwrap()
+            .clone();
+        manifest.jobs.push(users);
+        let (dir, _image, root, result) = attempt(&manifest, "duplicate-job");
+        let err = result.unwrap_err();
+        assert!(err.iter().any(|r| r.code == "job-order"), "{err:?}");
+        assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_smaller_than_sealed_disk_and_zero_machine_id_refuse() {
+        // 600 GiB image, 700 GiB sealed disk: partitions fit
+        // the image, but the sealed layout cannot be
+        // represented. (Larger-than-sealed is allowed; see
+        // the happy-path tests at 600 > 512 GiB.)
+        let mut manifest = parsed();
+        manifest.disk_size_gib = 700;
+        let (dir, _image, root, result) = attempt(&manifest, "image-vs-disk");
+        let err = result.unwrap_err();
+        assert!(
+            err.iter()
+                .any(|r| r.code == "image-smaller-than-sealed-disk"),
+            "{err:?}"
+        );
+        assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // All-zero machine id.
+        let manifest = parsed();
+        let dir = temp_dir("machine-id-zero");
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let err = execute_sandbox(&manifest, &image, &root, &"0".repeat(32)).unwrap_err();
+        assert!(
+            err.iter().any(|r| r.code == "machine-id-invalid"),
+            "{err:?}"
+        );
+        assert!(!root.exists());
+        assert!(head_is_zero(&image));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_failure_leaves_image_untouched_and_states_partial_tree() {
+        // A file entry with an over-long component fails
+        // mid-unpackfs, after earlier tree writes. The GPT
+        // (written last) must not have been touched, and the
+        // refusal must state the partial-tree outcome.
+        let mut manifest = parsed();
+        manifest
+            .files
+            .push(file_entry(&format!("etc/{}", "a".repeat(300)), "0644"));
+        let (dir, image, root, result) = attempt(&manifest, "tree-failure");
+        let err = result.unwrap_err();
+        assert_eq!(err.len(), 1);
+        assert_eq!(err[0].code, "sandbox-execution-failed");
+        assert!(
+            err[0].message.contains("GPT was not written"),
+            "{}",
+            err[0].message
+        );
+        assert!(
+            err[0].message.contains("partial target tree"),
+            "{}",
+            err[0].message
+        );
+        assert!(
+            head_is_zero(&image),
+            "GPT must be untouched on tree failure"
+        );
+        assert!(root.exists(), "partial tree remains for inspection");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
