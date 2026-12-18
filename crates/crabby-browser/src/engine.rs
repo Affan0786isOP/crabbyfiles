@@ -11965,7 +11965,7 @@ fn collect_rows<'a>(el: &'a Element, out: &mut Vec<&'a Element>) {
 
 /// Schemes a page link must never navigate to.
 pub fn is_blocked_link(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
+    let lower = crate::url::preprocess_url_input(url).to_ascii_lowercase();
     lower.starts_with("javascript:") || lower.starts_with("vbscript:") || lower.starts_with("data:")
 }
 
@@ -12163,7 +12163,8 @@ fn same_origin(a: &crate::url::ParsedUrl, b: &crate::url::ParsedUrl) -> bool {
 /// links resolve to base+fragment so the UI can note them.
 /// mailto/tel/javascript etc. return None (not navigable here).
 pub fn resolve_url(base: &str, href: &str) -> Option<String> {
-    let href = href.trim();
+    let cleaned = crate::url::preprocess_url_input(href);
+    let href = cleaned.as_str();
     if href.is_empty() {
         return Some(base.to_string());
     }

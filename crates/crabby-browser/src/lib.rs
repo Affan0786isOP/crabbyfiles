@@ -136,4 +136,7 @@ pub use tools::{
     apply_clear, extract_reader, suggestions, ClearReport, ClearSelection, DataStores, FindInPage,
     PrivacySettings, ReaderDoc, ReaderPrefs, ReaderTheme, Suggestion, TrackingProtection,
 };
-pub use url::{parse_absolute, parse_address, Address, InternalPage, ParsedUrl, SearchEngine};
+pub use url::{
+    is_local_host, parse_absolute, parse_address, preprocess_url_input, Address, InternalPage,
+    ParsedUrl, SearchEngine,
+};
