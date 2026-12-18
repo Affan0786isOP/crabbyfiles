@@ -1,9 +1,8 @@
 #!/bin/sh
 # crabbyfiles-generated
-# Nautilus script: open the selection (or current folder) in
-# CrabbyFiles. Installed to ~/.local/share/nautilus/scripts/
+# Open the selection (or current folder) in CrabbyFiles.
 first=$(printf '%s' "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS" | head -n 1)
 if [ -n "$first" ]; then
-    exec crabbyfiles --select "$first"
+    exec 'crabbyfiles' --select "$first"
 fi
-exec crabbyfiles "$PWD"
+exec 'crabbyfiles' "$PWD"

@@ -258,6 +258,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "export_folder_mbox"
                 | "unsubscribe_actions"
                 | "calendar_invite"
+                // Sieve preview outcome can reveal body-test
+                // matches; generated script carries rule
+                // names/conditions. Facade still gates body
+                // tests behind can_read_body and audits.
+                | "sieve_preview"
+                | "generate_sieve_from_rules"
         ) | (
             "calendar",
             "get_event"
@@ -270,6 +276,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // like the other title-bearing calendar reads.
                 // (`health` is counts-only and stays readonly.)
                 | "upcoming_reminders"
+                // Journal titles/categories, excerpts under
+                // the details grant (facade-gated/audited).
+                | "search_journal"
         ) | (
             "notes",
             "read_note"
@@ -288,7 +297,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         ) | (
             "backup",
             "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
-        ) | ("media", "search" | "player_info" | "queue")
+        ) | ("media", "search" | "player_info" | "queue" | "settings")
             // Install/uninstall journal with timestamps.
             | ("store", "history")
     )
@@ -1677,6 +1686,12 @@ impl SemanticApp for MailApp {
                     true,
                     &[("id", "string", true), ("rsvp", "string", true)],
                 ),
+                verb(
+                    "sieve_preview",
+                    false,
+                    &[("script", "string", true), ("id", "string", true)],
+                ),
+                verb("generate_sieve_from_rules", false, &[]),
                 destructive("send_message", &[("draft_id", "string", true)]),
                 destructive("delete_permanently", &[("id", "string", true)]),
                 destructive("sync_account", &[("account_id", "string", false)]),
@@ -2105,6 +2120,30 @@ impl SemanticApp for MailApp {
                     Json::obj(vec![("op", Json::s("discard_draft")), ("id", Json::s(id))]),
                 )
             }
+            "sieve_preview" => {
+                // Facade gates body tests behind can_read_body
+                // and audits either way; preview files/sends
+                // nothing.
+                let preview = self
+                    .api
+                    .sieve_preview(arg_str(args, "script")?, arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("diagnostics", strs_json(&preview.diagnostics)),
+                    ("outcome_lines", strs_json(&preview.outcome_lines)),
+                    ("implicit_keep", Json::Bool(preview.implicit_keep)),
+                    ("stopped", Json::Bool(preview.stopped)),
+                ]))
+            }
+            "generate_sieve_from_rules" => {
+                // Never uploaded; unmapped list is part of the
+                // result (non-empty = not equivalent).
+                let generated = self.api.generate_sieve_from_rules(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("script", Json::s(&generated.script)),
+                    ("unmapped", strs_json(&generated.unmapped)),
+                ]))
+            }
             // Always refuses in the facade (no SMTP transport);
             // dispatch anyway so the refusal is facade-audited.
             "send_message" => {
@@ -2356,6 +2395,7 @@ impl SemanticApp for CalendarApp {
                     false,
                     &[("query", "string", true), ("from_unix", "integer", false)],
                 ),
+                verb("search_journal", false, &[("query", "string", false)]),
                 verb(
                     "upcoming_reminders",
                     false,
@@ -2554,6 +2594,36 @@ impl SemanticApp for CalendarApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("events", Json::Arr(items))]))
+            }
+            "search_journal" => {
+                // Empty query lists newest first; description
+                // text/excerpts only under the details grant,
+                // facade-gated and audited.
+                let excerpts_included = self.api.permissions.can_read_details;
+                let items: Vec<Json> = self
+                    .api
+                    .search_journal(opt_str(args, "query").unwrap_or(""), now)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("uid", Json::s(&e.uid)),
+                            ("calendar_id", Json::s(&e.calendar_id)),
+                            ("summary", Json::s(&e.summary)),
+                            ("status", Json::s(e.status.ics_name())),
+                            ("starts", e.starts.map(dt_json).unwrap_or(Json::Null)),
+                            ("categories", strs_json(&e.categories)),
+                            (
+                                "excerpt",
+                                e.excerpt.as_ref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("entries", Json::Arr(items)),
+                    ("excerpts_included", Json::Bool(excerpts_included)),
+                ]))
             }
             "upcoming_reminders" => {
                 let from = match opt_i64(args, "from_unix") {
@@ -4017,6 +4087,26 @@ impl SemanticApp for MediaApp {
                 destructive("clear_playlist", &[("name", "string", true)]),
                 destructive("remove_from_library", &[("id", "integer", true)]),
                 destructive("scan", &[("roots", "array", true)]),
+                verb("settings", false, &[]),
+                verb(
+                    "set_setting",
+                    true,
+                    &[("key", "string", true), ("value", "string", true)],
+                ),
+                verb(
+                    "ab_loop",
+                    true,
+                    &[("a_secs", "number", false), ("b_secs", "number", false)],
+                ),
+                verb(
+                    "bookmark",
+                    true,
+                    &[
+                        ("id", "integer", true),
+                        ("position_secs", "number", true),
+                        ("label", "string", false),
+                    ],
+                ),
             ],
             vec![],
         )
@@ -4281,6 +4371,69 @@ impl SemanticApp for MediaApp {
                         ("truncated", Json::Bool(report.truncated)),
                     ]),
                     "scan only adds catalog entries",
+                )
+            }
+            "settings" => {
+                let pairs = self.api.settings().map_err(classify)?;
+                ok_read(Json::obj(
+                    pairs.iter().map(|(k, v)| (*k, Json::s(v))).collect(),
+                ))
+            }
+            "set_setting" => {
+                self.api
+                    .set_setting(arg_str(args, "key")?, arg_str(args, "value")?, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![]),
+                    "setting applied; set_setting back to undo",
+                )
+            }
+            "ab_loop" => {
+                let set = self
+                    .api
+                    .set_ab_loop(
+                        args.get("a_secs").and_then(Json::as_f64),
+                        args.get("b_secs").and_then(Json::as_f64),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("ab_loop_set", Json::Bool(set))]),
+                    "call ab_loop with no a/b to clear",
+                )
+            }
+            "bookmark" => {
+                let pos = args
+                    .get("position_secs")
+                    .and_then(Json::as_f64)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing number argument \"position_secs\"".into(),
+                    })?;
+                let all = self
+                    .api
+                    .add_bookmark(
+                        arg_u64(args, "id")?,
+                        pos,
+                        opt_str(args, "label").unwrap_or(""),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![(
+                        "bookmarks",
+                        Json::Arr(
+                            all.iter()
+                                .map(|(id, pos, label)| {
+                                    Json::obj(vec![
+                                        ("id", Json::Num(*id as f64)),
+                                        ("position_secs", Json::Num(*pos)),
+                                        ("label", Json::s(label)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    )]),
+                    "bookmarks are additive",
                 )
             }
             other => Err(BusError::UnknownAction {

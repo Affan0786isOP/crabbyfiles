@@ -1,0 +1,17 @@
+# Debian base update channel for Crabby Linux (docs/UPDATES.md).
+# Stock Debian trixie suites only, verified by the Debian archive
+# keyring already in the image. Crabby never re-signs or mirrors
+# Debian packages. There is deliberately NO Crabby suite repository
+# here: no signing key or hosting exists yet (Roshan-gated), and an
+# unsigned/placeholder repo must never be pointed at.
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie trixie-updates
+Components: main contrib non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb
+URIs: http://deb.debian.org/debian-security
+Suites: trixie-security
+Components: main contrib non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg

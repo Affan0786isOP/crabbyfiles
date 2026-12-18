@@ -1,0 +1,567 @@
+//! Notification-center Leap-4 presentation model (shell side).
+//!
+//! The store itself (`crate::NotificationCenter`) and the
+//! delivery policy (`settings_notifications`: per-app settings,
+//! focus profiles, lock-screen previews) already exist. What
+//! the center *surface* was missing: grouping by app with
+//! collapsed summaries, snooze/remind-later, a toast queue that
+//! coalesces bursts instead of stacking fifty banners, history
+//! search/filter, and per-app unread summaries for badges.
+//! This module is that presentation layer over borrowed
+//! `Notification` values — it never mutates the store, sends
+//! D-Bus signals, or executes actions; the integrator applies
+//! the decisions. (Tejaswi's `crabby-notifications` backend
+//! crate is untouched.)
+
+use std::collections::BTreeMap;
+
+use crate::{Notification, Urgency};
+
+pub const MAX_TOASTS_VISIBLE: usize = 3;
+pub const COALESCE_WINDOW_SECS: i64 = 120;
+
+// ---------------------------------------------------------------- grouping
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationGroup<'a> {
+    pub app: &'a str,
+    /// Newest first, as stored.
+    pub items: Vec<&'a Notification>,
+    pub unread: usize,
+    pub has_critical: bool,
+    pub newest_unix: i64,
+}
+
+impl<'a> NotificationGroup<'a> {
+    /// Collapsed-row summary, e.g. "3 notifications, 2 unread".
+    pub fn summary(&self) -> String {
+        let n = self.items.len();
+        let noun = if n == 1 {
+            "notification"
+        } else {
+            "notifications"
+        };
+        if self.unread == 0 {
+            format!("{n} {noun}")
+        } else if self.unread == n {
+            format!("{n} unread {noun}")
+        } else {
+            format!("{n} {noun}, {} unread", self.unread)
+        }
+    }
+    pub fn latest(&self) -> Option<&'a Notification> {
+        self.items.first().copied()
+    }
+}
+
+/// Group by app. Groups are ordered critical-first, then by
+/// newest item; items keep store order (newest first).
+pub fn group_by_app(items: &[Notification]) -> Vec<NotificationGroup<'_>> {
+    let mut groups: Vec<NotificationGroup> = Vec::new();
+    for item in items {
+        let group = match groups.iter_mut().find(|g| g.app == item.app) {
+            Some(g) => g,
+            None => {
+                groups.push(NotificationGroup {
+                    app: &item.app,
+                    items: Vec::new(),
+                    unread: 0,
+                    has_critical: false,
+                    newest_unix: item.created_unix,
+                });
+                groups.last_mut().expect("just pushed")
+            }
+        };
+        group.unread += usize::from(!item.read);
+        group.has_critical |= item.urgency == Urgency::Critical && !item.read;
+        group.newest_unix = group.newest_unix.max(item.created_unix);
+        group.items.push(item);
+    }
+    groups.sort_by(|a, b| {
+        b.has_critical
+            .cmp(&a.has_critical)
+            .then(b.newest_unix.cmp(&a.newest_unix))
+            .then(a.app.cmp(b.app))
+    });
+    groups
+}
+
+/// Per-app unread counts (badge feed), app-sorted for stability.
+pub fn unread_by_app(items: &[Notification]) -> Vec<(&str, usize)> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for item in items.iter().filter(|n| !n.read) {
+        *counts.entry(item.app.as_str()).or_default() += 1;
+    }
+    counts.into_iter().collect()
+}
+
+// ---------------------------------------------------------------- search / filter
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoryFilter {
+    pub unread_only: bool,
+    pub critical_only: bool,
+    /// Inclusive unix-second bounds; None = open.
+    pub since_unix: Option<i64>,
+    pub until_unix: Option<i64>,
+}
+
+/// Case-insensitive substring search over app/title/body plus
+/// structured filters. Empty query matches everything the
+/// filter allows. Order preserved (newest first).
+pub fn search_history<'a>(
+    items: &'a [Notification],
+    query: &str,
+    filter: HistoryFilter,
+) -> Vec<&'a Notification> {
+    let q = query.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .filter(|n| {
+            if filter.unread_only && n.read {
+                return false;
+            }
+            if filter.critical_only && n.urgency != Urgency::Critical {
+                return false;
+            }
+            if filter.since_unix.is_some_and(|s| n.created_unix < s) {
+                return false;
+            }
+            if filter.until_unix.is_some_and(|u| n.created_unix > u) {
+                return false;
+            }
+            q.is_empty()
+                || n.app.to_ascii_lowercase().contains(&q)
+                || n.title.to_ascii_lowercase().contains(&q)
+                || n.body.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Relative age label for center rows: "now", "5m", "3h", "2d",
+/// then a plain day count. Future timestamps (clock skew) read
+/// as "now" rather than a negative age.
+pub fn age_label(created_unix: i64, now_unix: i64) -> String {
+    let age = now_unix.saturating_sub(created_unix).max(0);
+    match age {
+        0..=44 => "now".into(),
+        45..=3599 => format!("{}m", (age + 30) / 60),
+        3600..=86_399 => format!("{}h", (age + 1800) / 3600),
+        _ => format!("{}d", (age + 43_200) / 86_400),
+    }
+}
+
+// ---------------------------------------------------------------- snooze
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnoozePreset {
+    FifteenMinutes,
+    OneHour,
+    ThreeHours,
+    /// Next 09:00 local-naive (caller supplies local now as
+    /// unix + offset seconds; see `wake_at`).
+    TomorrowMorning,
+}
+
+impl SnoozePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            SnoozePreset::FifteenMinutes => "Remind in 15 minutes",
+            SnoozePreset::OneHour => "Remind in 1 hour",
+            SnoozePreset::ThreeHours => "Remind in 3 hours",
+            SnoozePreset::TomorrowMorning => "Remind tomorrow morning",
+        }
+    }
+    /// Wake time (unix seconds). `tz_offset_secs` is the local
+    /// offset from UTC, used only for TomorrowMorning.
+    pub fn wake_at(self, now_unix: i64, tz_offset_secs: i64) -> i64 {
+        match self {
+            SnoozePreset::FifteenMinutes => now_unix + 15 * 60,
+            SnoozePreset::OneHour => now_unix + 3600,
+            SnoozePreset::ThreeHours => now_unix + 3 * 3600,
+            SnoozePreset::TomorrowMorning => {
+                let local = now_unix + tz_offset_secs;
+                let day_start = local.div_euclid(86_400) * 86_400;
+                let nine_am_today = day_start + 9 * 3600;
+                let target = if local < nine_am_today {
+                    nine_am_today
+                } else {
+                    nine_am_today + 86_400
+                };
+                target - tz_offset_secs
+            }
+        }
+    }
+}
+
+/// Snoozed notification ids -> wake time. Snoozing hides the
+/// item from the center's main list (the integrator filters
+/// with `is_snoozed`); waking re-surfaces it as unread — the
+/// integrator marks it unread and may re-toast once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnoozeStore {
+    wake: BTreeMap<u64, i64>,
+}
+
+impl SnoozeStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn snooze(&mut self, id: u64, wake_unix: i64) {
+        self.wake.insert(id, wake_unix);
+    }
+    pub fn snooze_preset(
+        &mut self,
+        id: u64,
+        preset: SnoozePreset,
+        now: i64,
+        tz_offset: i64,
+    ) -> i64 {
+        let wake = preset.wake_at(now, tz_offset);
+        self.snooze(id, wake);
+        wake
+    }
+    pub fn unsnooze(&mut self, id: u64) -> bool {
+        self.wake.remove(&id).is_some()
+    }
+    pub fn is_snoozed(&self, id: u64, now_unix: i64) -> bool {
+        self.wake.get(&id).is_some_and(|w| *w > now_unix)
+    }
+    pub fn wake_at(&self, id: u64) -> Option<i64> {
+        self.wake.get(&id).copied()
+    }
+    pub fn len(&self) -> usize {
+        self.wake.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.wake.is_empty()
+    }
+    /// Ids due to wake at `now` (removed from the store),
+    /// earliest wake first.
+    pub fn take_due(&mut self, now_unix: i64) -> Vec<u64> {
+        let mut due: Vec<(i64, u64)> = self
+            .wake
+            .iter()
+            .filter(|(_, w)| **w <= now_unix)
+            .map(|(id, w)| (*w, *id))
+            .collect();
+        due.sort();
+        for (_, id) in &due {
+            self.wake.remove(id);
+        }
+        due.into_iter().map(|(_, id)| id).collect()
+    }
+    /// Drop snoozes for notifications that no longer exist.
+    pub fn prune(&mut self, live_ids: &[u64]) -> usize {
+        let before = self.wake.len();
+        self.wake.retain(|id, _| live_ids.contains(id));
+        before - self.wake.len()
+    }
+    /// Visible center list: everything not currently snoozed.
+    pub fn visible<'a>(&self, items: &'a [Notification], now_unix: i64) -> Vec<&'a Notification> {
+        items
+            .iter()
+            .filter(|n| !self.is_snoozed(n.id, now_unix))
+            .collect()
+    }
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# Crabby notification snooze v1\n");
+        for (id, wake) in &self.wake {
+            out.push_str(&format!("{id}\t{wake}\n"));
+        }
+        out
+    }
+    pub fn deserialize(text: &str) -> SnoozeStore {
+        let mut store = SnoozeStore::new();
+        for line in text.lines().take(4096) {
+            if let Some((id, wake)) = line.split_once('\t') {
+                if let (Ok(id), Ok(wake)) = (id.parse(), wake.parse()) {
+                    store.snooze(id, wake);
+                }
+            }
+        }
+        store
+    }
+}
+
+// ---------------------------------------------------------------- toast queue
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Toast {
+    pub notification_id: u64,
+    pub app: String,
+    pub title: String,
+    pub urgency: Urgency,
+    pub shown_unix: i64,
+    /// Extra notifications folded into this toast by coalescing.
+    pub coalesced: u32,
+}
+
+impl Toast {
+    pub fn summary(&self) -> String {
+        if self.coalesced == 0 {
+            self.title.clone()
+        } else {
+            format!("{} (+{} more)", self.title, self.coalesced)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastDecision {
+    Show,
+    /// Folded into an already-visible toast from the same app.
+    Coalesced,
+    /// Held until a visible toast expires/dismisses.
+    Queued,
+    /// Do-not-disturb: stored in center, no banner. Critical
+    /// notifications are never suppressed this way.
+    SuppressedDnd,
+}
+
+/// Bounded toast surface: at most `MAX_TOASTS_VISIBLE` banners,
+/// same-app bursts inside the coalesce window fold into one
+/// banner with a "+N more" count, the rest queue in arrival
+/// order (critical jumps the queue). Policy (whether a banner
+/// may show at all) stays in `settings_notifications`; this
+/// queue only shapes what the surface does with approved ones.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToastQueue {
+    visible: Vec<Toast>,
+    queued: Vec<Toast>,
+    pub do_not_disturb: bool,
+}
+
+impl ToastQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn visible(&self) -> &[Toast] {
+        &self.visible
+    }
+    pub fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+
+    pub fn offer(&mut self, n: &Notification, now_unix: i64) -> ToastDecision {
+        if self.do_not_disturb && n.urgency != Urgency::Critical {
+            return ToastDecision::SuppressedDnd;
+        }
+        // Coalesce into a visible same-app toast in-window
+        // (critical always gets its own banner).
+        if n.urgency != Urgency::Critical {
+            if let Some(toast) = self.visible.iter_mut().find(|t| {
+                t.app == n.app
+                    && t.urgency != Urgency::Critical
+                    && now_unix - t.shown_unix <= COALESCE_WINDOW_SECS
+            }) {
+                toast.coalesced = toast.coalesced.saturating_add(1);
+                toast.title = n.title.clone();
+                toast.notification_id = n.id;
+                return ToastDecision::Coalesced;
+            }
+        }
+        let toast = Toast {
+            notification_id: n.id,
+            app: n.app.clone(),
+            title: n.title.clone(),
+            urgency: n.urgency,
+            shown_unix: now_unix,
+            coalesced: 0,
+        };
+        if self.visible.len() < MAX_TOASTS_VISIBLE {
+            self.visible.push(toast);
+            ToastDecision::Show
+        } else if n.urgency == Urgency::Critical {
+            // Critical preempts the oldest non-critical banner,
+            // which returns to the head of the queue.
+            if let Some(pos) = self
+                .visible
+                .iter()
+                .position(|t| t.urgency != Urgency::Critical)
+            {
+                let demoted = self.visible.remove(pos);
+                self.queued.insert(0, demoted);
+                self.visible.push(toast);
+                return ToastDecision::Show;
+            }
+            self.queued.insert(0, toast);
+            ToastDecision::Queued
+        } else {
+            self.queued.push(toast);
+            ToastDecision::Queued
+        }
+    }
+
+    /// A visible toast expired or was dismissed: promote the
+    /// next queued toast (critical first). Returns the promoted
+    /// toast's notification id.
+    pub fn dismiss(&mut self, notification_id: u64, now_unix: i64) -> Option<u64> {
+        let before = self.visible.len();
+        self.visible
+            .retain(|t| t.notification_id != notification_id);
+        self.queued.retain(|t| t.notification_id != notification_id);
+        if self.visible.len() == before {
+            return None;
+        }
+        self.promote(now_unix)
+    }
+
+    /// Expire visible toasts older than `ttl_secs` (critical
+    /// toasts are sticky and never auto-expire). Returns how
+    /// many expired; queued toasts promote into freed slots.
+    pub fn expire(&mut self, now_unix: i64, ttl_secs: i64) -> usize {
+        let before = self.visible.len();
+        self.visible
+            .retain(|t| t.urgency == Urgency::Critical || now_unix - t.shown_unix < ttl_secs);
+        let expired = before - self.visible.len();
+        while self.visible.len() < MAX_TOASTS_VISIBLE && self.promote(now_unix).is_some() {}
+        expired
+    }
+
+    fn promote(&mut self, now_unix: i64) -> Option<u64> {
+        if self.visible.len() >= MAX_TOASTS_VISIBLE || self.queued.is_empty() {
+            return None;
+        }
+        let pos = self
+            .queued
+            .iter()
+            .position(|t| t.urgency == Urgency::Critical)
+            .unwrap_or(0);
+        let mut toast = self.queued.remove(pos);
+        toast.shown_unix = now_unix;
+        let id = toast.notification_id;
+        self.visible.push(toast);
+        Some(id)
+    }
+
+    pub fn clear(&mut self) {
+        self.visible.clear();
+        self.queued.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notif(
+        id: u64,
+        app: &str,
+        title: &str,
+        urgency: Urgency,
+        at: i64,
+        read: bool,
+    ) -> Notification {
+        let mut n = Notification::new(id, app, title, "body", urgency, at);
+        n.read = read;
+        n
+    }
+
+    #[test]
+    fn grouping_order_and_summaries() {
+        let items = vec![
+            notif(3, "mail", "new", Urgency::Normal, 300, false),
+            notif(2, "chat", "ping", Urgency::Normal, 200, false),
+            notif(1, "mail", "old", Urgency::Normal, 100, true),
+            notif(4, "alarm", "wake", Urgency::Critical, 50, false),
+        ];
+        let groups = group_by_app(&items);
+        assert_eq!(groups[0].app, "alarm"); // critical first despite age
+        assert_eq!(groups[1].app, "mail");
+        assert_eq!(groups[1].summary(), "2 notifications, 1 unread");
+        assert_eq!(groups[1].latest().unwrap().id, 3);
+        assert_eq!(
+            unread_by_app(&items),
+            [("alarm", 1), ("chat", 1), ("mail", 1)]
+        );
+    }
+
+    #[test]
+    fn search_filter_and_age() {
+        let items = vec![
+            notif(2, "mail", "Invoice ready", Urgency::Normal, 200, false),
+            notif(1, "chat", "invoice?", Urgency::Low, 100, true),
+        ];
+        let hits = search_history(&items, "INVOICE", HistoryFilter::default());
+        assert_eq!(hits.len(), 2);
+        let unread = search_history(
+            &items,
+            "invoice",
+            HistoryFilter {
+                unread_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(unread.len(), 1);
+        assert_eq!(age_label(1000, 1000), "now");
+        assert_eq!(age_label(1000, 1000 + 5 * 60), "5m");
+        assert_eq!(age_label(1000, 1000 + 3 * 3600), "3h");
+        assert_eq!(age_label(1000, 1000 + 2 * 86_400), "2d");
+        assert_eq!(age_label(2000, 1000), "now"); // clock skew
+    }
+
+    #[test]
+    fn snooze_presets_due_and_persist() {
+        // 2026-12-18 08:00 UTC = day boundary + 8h.
+        let day = 86_400 * 20_000;
+        assert_eq!(
+            SnoozePreset::TomorrowMorning.wake_at(day + 8 * 3600, 0),
+            day + 9 * 3600
+        );
+        assert_eq!(
+            SnoozePreset::TomorrowMorning.wake_at(day + 10 * 3600, 0),
+            day + 86_400 + 9 * 3600
+        );
+        let mut store = SnoozeStore::new();
+        store.snooze(1, 500);
+        store.snooze(2, 300);
+        store.snooze(3, 900);
+        assert!(store.is_snoozed(1, 400));
+        assert_eq!(store.take_due(500), [2, 1]);
+        assert_eq!(store.len(), 1);
+        let back = SnoozeStore::deserialize(&store.serialize());
+        assert_eq!(back, store);
+        assert_eq!(store.prune(&[]), 1);
+    }
+
+    #[test]
+    fn toast_coalesce_queue_dnd_and_critical_preempt() {
+        let mut queue = ToastQueue::new();
+        let a = notif(1, "mail", "one", Urgency::Normal, 0, false);
+        let b = notif(2, "mail", "two", Urgency::Normal, 0, false);
+        assert_eq!(queue.offer(&a, 100), ToastDecision::Show);
+        assert_eq!(queue.offer(&b, 110), ToastDecision::Coalesced);
+        assert_eq!(queue.visible()[0].summary(), "two (+1 more)");
+        // Fill remaining slots, then queue.
+        queue.offer(&notif(3, "chat", "hi", Urgency::Normal, 0, false), 120);
+        queue.offer(&notif(4, "news", "hi", Urgency::Normal, 0, false), 120);
+        assert_eq!(
+            queue.offer(&notif(5, "news2", "hi", Urgency::Normal, 0, false), 120),
+            ToastDecision::Queued
+        );
+        // Critical preempts the oldest non-critical banner.
+        assert_eq!(
+            queue.offer(&notif(6, "alarm", "wake", Urgency::Critical, 0, false), 130),
+            ToastDecision::Show
+        );
+        assert!(queue.visible().iter().any(|t| t.notification_id == 6));
+        // Dismissing promotes from the queue.
+        let promoted = queue.dismiss(6, 140);
+        assert!(promoted.is_some());
+        // DND suppresses normal, never critical.
+        queue.do_not_disturb = true;
+        assert_eq!(
+            queue.offer(&notif(7, "mail", "x", Urgency::Normal, 0, false), 150),
+            ToastDecision::SuppressedDnd
+        );
+        queue.clear();
+        assert_eq!(
+            queue.offer(&notif(8, "alarm", "wake", Urgency::Critical, 0, false), 150),
+            ToastDecision::Show
+        );
+        // Critical toasts do not auto-expire.
+        assert_eq!(queue.expire(150 + 9999, 10), 0);
+        assert_eq!(queue.visible().len(), 1);
+    }
+}

@@ -8,6 +8,9 @@
 //! - [`agent`]: safe typed semantic API for agents (policy roots,
 //!   permissions, audit log, undo; no delete/overwrite verbs)
 //! - [`entry`]: directory enumeration, metadata, sorting, places, folder size
+//! - [`grouping`]: Explorer group-by buckets (name/type/size/date/extension),
+//!   collapsed-group state, multi-key sort specs, structured filter queries,
+//!   selection summaries
 //! - [`ops`]: copy/move/delete with progress, cancellation, conflicts, undo
 //! - [`permissions`]: Unix mode (chmod) read/write with validation + readback
 //! - [`ntfs_acl`]: Windows NTFS DACL model (allow/deny, inheritance,
@@ -64,6 +67,7 @@ pub mod bzip2;
 pub mod containers;
 pub mod duplicates;
 pub mod entry;
+pub mod grouping;
 pub mod index;
 pub mod library;
 pub mod loader;
@@ -116,6 +120,13 @@ pub use duplicates::{
 pub use entry::{
     folder_size, format_size, home_dir, list_directory, places, sort_entries, usage_report, Entry,
     Kind, Listing, Place, SortKey, UsageReport,
+};
+pub use grouping::{
+    civil_from_days, date_bucket, days_from_civil, group_entries, is_structured_filter_query,
+    local_day, name_bucket, parse_date, parse_filter_query, parse_size, size_bucket,
+    sort_entries_spec, summarize_selection, weekday_mon0, wildcard_match, CollapsedGroups,
+    EntryFilter, EntryGroup, FilterParseError, FolderPlacement, GroupKey, SelectionSummary,
+    SortLevel, SortSpec,
 };
 pub use index::{
     CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, RankedHit, SearchHit,
@@ -240,7 +251,7 @@ pub use update::{
 };
 
 pub use thumb_cache::{
-    ThumbCache, ThumbCacheStats, ThumbKey, DEFAULT_THUMB_BUDGET_BYTES, DEFAULT_THUMB_MAX_ENTRIES,
-    NEGATIVE_ENTRY_BYTES,
+    PendingThumbs, ThumbCache, ThumbCacheStats, ThumbKey, DEFAULT_THUMB_BUDGET_BYTES,
+    DEFAULT_THUMB_MAX_ENTRIES, DEFAULT_THUMB_MAX_PENDING, NEGATIVE_ENTRY_BYTES,
 };
 pub use viewport::{Viewport, VisibleWindow};

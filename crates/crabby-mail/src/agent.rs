@@ -30,6 +30,10 @@ use crate::interop::{
     message_invite, message_to_eml, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport,
     Rsvp, UnsubscribeAction,
 };
+use crate::sieve::{
+    evaluate_sieve, parse_sieve, rules_to_sieve, validate_sieve, GeneratedSieve, SieveContext,
+    SieveTest,
+};
 use crate::{
     Address, Attachment, ComposeDraft, FolderKind, MailStore, Message, OutboxEntry, SearchQuery,
 };
@@ -169,6 +173,16 @@ pub struct MailHealth {
     pub can_control: bool,
     pub can_send: bool,
     pub require_confirmation: bool,
+}
+
+/// Result of previewing a Sieve script against one message.
+/// Preview only: nothing is filed, sent, or deleted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SievePreview {
+    pub diagnostics: Vec<String>,
+    pub outcome_lines: Vec<String>,
+    pub implicit_keep: bool,
+    pub stopped: bool,
 }
 
 pub struct AgentApi {
@@ -473,6 +487,129 @@ impl AgentApi {
         }
     }
 
+    /// Preview a Sieve script against one stored message
+    /// (Leap-4). Needs `can_read`; a script with a `body` test
+    /// also needs `can_read_body` (audited, like any body read),
+    /// because evaluating it reads the body. Parse/validation
+    /// problems come back as diagnostics, not a fake outcome.
+    pub fn sieve_preview(
+        &mut self,
+        script_text: &str,
+        message_id: &str,
+        now: i64,
+    ) -> Result<SievePreview, String> {
+        self.read_gate()?;
+        let script = match parse_sieve(script_text) {
+            Ok(script) => script,
+            Err(e) => {
+                self.log(
+                    now,
+                    "sieve_preview",
+                    format!("parse error: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Ok(SievePreview {
+                    diagnostics: vec![e.to_string()],
+                    outcome_lines: Vec::new(),
+                    implicit_keep: false,
+                    stopped: false,
+                });
+            }
+        };
+        fn uses_body(cmds: &[crate::sieve::SieveCommand]) -> bool {
+            fn test(t: &SieveTest) -> bool {
+                match t {
+                    SieveTest::Body { .. } => true,
+                    SieveTest::AllOf(ts) | SieveTest::AnyOf(ts) => ts.iter().any(test),
+                    SieveTest::Not(t) => test(t),
+                    _ => false,
+                }
+            }
+            cmds.iter().any(|c| match c {
+                crate::sieve::SieveCommand::If {
+                    branches,
+                    else_block,
+                } => {
+                    branches.iter().any(|(t, b)| test(t) || uses_body(b))
+                        || else_block.as_deref().is_some_and(uses_body)
+                }
+                _ => false,
+            })
+        }
+        if uses_body(&script.commands) && !self.permissions.can_read_body {
+            self.log(
+                now,
+                "sieve_preview",
+                "refused: body test needs body grant".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: sieve body test needs can_read_body".into());
+        }
+        let Some(msg) = self.store.message(message_id).cloned() else {
+            self.log(
+                now,
+                "sieve_preview",
+                format!("no message {message_id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no message with id {message_id}"));
+        };
+        let mut diagnostics: Vec<String> = validate_sieve(&script)
+            .iter()
+            .map(|d| d.message.clone())
+            .collect();
+        let outcome = evaluate_sieve(&script, &msg, &SieveContext::default());
+        diagnostics.extend(outcome.diagnostics.iter().cloned());
+        self.log(
+            now,
+            "sieve_preview",
+            format!(
+                "preview against {:?}: {}",
+                msg.subject_display(),
+                outcome.describe().join("; ")
+            ),
+            true,
+            "read-only preview; nothing filed or sent",
+        );
+        Ok(SievePreview {
+            diagnostics,
+            outcome_lines: outcome.describe(),
+            implicit_keep: outcome.implicit_keep,
+            stopped: outcome.stopped,
+        })
+    }
+
+    /// Generate a Sieve script from the store's local rules
+    /// (Leap-4). The unmappable list is part of the result:
+    /// a non-empty list means the script is not equivalent to
+    /// the local rules. Nothing is uploaded (no ManageSieve
+    /// transport in this facade).
+    pub fn generate_sieve_from_rules(&mut self, now: i64) -> Result<GeneratedSieve, String> {
+        self.read_gate()?;
+        let folders: std::collections::HashMap<String, String> = self
+            .store
+            .folders
+            .iter()
+            .map(|f| (f.id.clone(), f.name.clone()))
+            .collect();
+        let generated = rules_to_sieve(&self.store.rules, |fid| folders.get(fid).cloned());
+        self.log(
+            now,
+            "generate_sieve_from_rules",
+            format!(
+                "{} rules, {} unmappable item(s); script not uploaded",
+                self.store.rules.len(),
+                generated.unmapped.len()
+            ),
+            true,
+            "read-only generation",
+        );
+        Ok(generated)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -637,6 +774,20 @@ impl AgentApi {
                 p.can_control,
                 p.require_confirmation,
                 control_reason,
+            ),
+            info(
+                "sieve_preview",
+                "Preview a Sieve script against a message (body tests need body grant, audited)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "generate_sieve_from_rules",
+                "Generate Sieve from local rules with unmappable list (never uploaded)",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "send_message",
@@ -1556,6 +1707,42 @@ mod tests {
         assert!(meta_api.calendar_invite(&invite_id, now).is_err());
         assert!(meta_api.unsubscribe_actions(&news_id).is_ok());
     }
+    #[test]
+    fn sieve_preview_and_generation_verbs() {
+        let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());
+        let now = 1_700_000_100;
+        let id = api.store.messages[0].id.clone();
+        let subject = api.store.messages[0].subject.clone();
+        let script = format!(
+            "require \"fileinto\"; if header :contains \"Subject\" {:?} {{ fileinto \"Later\"; }}",
+            subject.split_whitespace().next().unwrap_or("x")
+        );
+        let preview = api.sieve_preview(&script, &id, now).unwrap();
+        assert!(!preview.implicit_keep, "{preview:?}");
+        assert!(preview.outcome_lines.iter().any(|l| l.contains("Later")));
+        // Parse errors are diagnostics, not errors or fake outcomes.
+        let bad = api.sieve_preview("frobnicate;", &id, now).unwrap();
+        assert!(!bad.diagnostics.is_empty() && bad.outcome_lines.is_empty());
+        // Body tests need the body grant under default permissions.
+        assert!(api
+            .sieve_preview(
+                "require \"body\"; if body :contains \"x\" { discard; }",
+                &id,
+                now
+            )
+            .is_err());
+        let generated = api.generate_sieve_from_rules(now).unwrap();
+        assert!(generated.script.contains("Generated by Crabby Mail"));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "sieve_preview" && e.ok));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "sieve_preview" && a.allowed));
+    }
+
     #[test]
     fn leap2_health_counts_only_and_bounds() {
         let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());

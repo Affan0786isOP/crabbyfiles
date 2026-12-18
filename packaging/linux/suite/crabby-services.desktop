@@ -7,6 +7,6 @@ Comment=Start, stop and inspect system services
 Exec=crabby-services
 Icon=crabby-services
 Terminal=false
-Categories=System;
+Categories=System;Utility;
 Keywords=crabby;services;systemd;daemon;start;stop;units;
 StartupNotify=true

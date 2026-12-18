@@ -27,9 +27,20 @@ pub mod demo;
 pub mod exceptions;
 pub mod i18n;
 pub mod ics;
+pub mod journal;
+pub use journal::{
+    journal_between, journal_category_counts, journal_on, journal_streak_days, parse_journal,
+    search_journal, sorted_journal, write_journal_ics, JournalEntry, JournalStatus,
+};
 pub mod model;
 pub mod persist;
 pub mod reminders;
+pub mod sharing;
+pub use sharing::{
+    apply_rsvp, attendees_of, build_rsvp_reply, find_conflicts, parse_attendee_line,
+    redact_event, rsvp_tally, write_freebusy, Attendee, AttendeeRole, Conflict, CutType,
+    PartStat, RsvpTally, ShareGrant, ShareList, SharePermission,
+};
 pub mod sync_session;
 pub mod tasks;
 pub use tasks::{
@@ -43,7 +54,7 @@ pub mod views;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    EventSummary, Invitation,
+    EventSummary, Invitation, JournalSummary,
 };
 pub use caldav::{
     calendar_list_request, calendar_multiget_request, calendar_query_request,

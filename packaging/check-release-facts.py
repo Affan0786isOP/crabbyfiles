@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Drift-check public release facts against source truth.
+
+Guards the counts that silently stale between releases:
+- README agent-catalog "N typed actions" vs the host-side
+  catalog size asserted in crates/crabby-agent/tests/bus.rs.
+- Draft release notes suite-catalog row claim vs
+  packaging/suite-apps.tsv data rows.
+- README exact screenshot count vs PNGs on disk under
+  screenshots/ and the gallery header in screenshots/README.md.
+- README "**N crates**" vs crate directories under crates/.
+- Draft notes must stay labelled DRAFT / not published while
+  no v0.2.0 tag claim is made (publishing is Roshan-gated;
+  this checker never publishes anything).
+
+Read-only. Exit 1 with one line per drift.
+"""
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def catalog_size(root):
+    bus = (root / "crates/crabby-agent/tests/bus.rs").read_text()
+    m = re.search(r"assert_eq!\(reg\.descriptors\(\)\.len\(\), (\d+)\)", bus)
+    return int(m.group(1)) if m else None
+
+
+def suite_rows(root):
+    lines = (root / "packaging/suite-apps.tsv").read_text().splitlines()
+    data = [l for l in lines if l and not l.startswith("#")]
+    return len(data) - 1  # header
+
+
+def screenshot_count(root):
+    return sum(1 for _ in (root / "screenshots").rglob("*.png"))
+
+
+def crate_count(root):
+    return sum(1 for p in (root / "crates").iterdir() if p.is_dir())
+
+
+def check(root):
+    problems = []
+    size = catalog_size(root)
+    if size is None:
+        problems.append("catalog size assert not found in bus.rs")
+    else:
+        readme = (root / "README.md").read_text()
+        claims = [int(n) for n in re.findall(r"\*\*(\d+) typed actions\*\*", readme)]
+        if not claims:
+            problems.append("README makes no typed-actions claim")
+        for n in claims:
+            if n != size:
+                problems.append(f"README claims {n} typed actions, source catalog is {size}")
+    readme = (root / "README.md").read_text()
+    shots = screenshot_count(root)
+    claims = [int(n) for n in re.findall(r"(\d+) screenshots organized", readme)]
+    if not claims:
+        problems.append("README makes no exact screenshot-count claim")
+    for n in claims:
+        if n != shots:
+            problems.append(f"README claims {n} screenshots, disk has {shots}")
+    gallery = (root / "screenshots/README.md").read_text()
+    m = re.search(r"\*\*(\d+) screenshots\.\*\*", gallery)
+    if not m:
+        problems.append("gallery header makes no screenshot-count claim")
+    elif int(m.group(1)) != shots:
+        problems.append(f"gallery header claims {m.group(1)} screenshots, disk has {shots}")
+    crates = crate_count(root)
+    claims = [int(n) for n in re.findall(r"\*\*(\d+) crates\*\*", readme)]
+    if not claims:
+        problems.append("README makes no crate-count claim")
+    for n in claims:
+        if n != crates:
+            problems.append(f"README claims {n} crates, crates/ has {crates}")
+    rows = suite_rows(root)
+    draft = (root / "docs/releases/v0.2.0-draft-notes.md").read_text()
+    m = re.search(r"suite-apps\.tsv`, (\d+) rows", draft)
+    if not m:
+        problems.append("draft notes make no suite-apps.tsv row claim")
+    elif int(m.group(1)) != rows:
+        problems.append(f"draft notes claim {m.group(1)} suite rows, tsv has {rows}")
+    if "DRAFT release notes (not published)" not in draft:
+        problems.append("draft notes lost their DRAFT/not-published label")
+    if "no `v0.2.0` tag" not in draft:
+        problems.append("draft notes no longer state no v0.2.0 tag exists")
+    return problems
+
+
+def self_test():
+    # Wrong-count detection on synthetic text via check() pieces.
+    assert re.findall(r"\*\*(\d+) typed actions\*\*", "**1 typed actions**") == ["1"]
+    return True
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        self_test()
+        print("check-release-facts self-test: OK")
+    problems = check(ROOT)
+    for p in problems:
+        print(f"release-facts drift: {p}")
+    if problems:
+        sys.exit(1)
+    print(
+        f"release facts OK: catalog {catalog_size(ROOT)} typed actions, "
+        f"suite {suite_rows(ROOT)} rows, {screenshot_count(ROOT)} screenshots, "
+        f"{crate_count(ROOT)} crates, draft notes labelled unpublished"
+    )

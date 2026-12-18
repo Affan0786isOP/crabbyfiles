@@ -1037,13 +1037,13 @@ impl App {
             self.draw_content_state(p, text, rect, &empty);
         }
         p.push_clip(rect);
-        let first = (state.scroll / self.row_h()).floor().max(0.0) as usize;
-        let visible = (rect.height() / self.row_h()).ceil() as usize + 1;
-        for vi in first..(first + visible).min(state.visible.len()) {
+        let window = Viewport::new(state.visible.len(), 1, self.row_h(), rect.height())
+            .visible_window(state.scroll);
+        for vi in window.items.clone() {
             let Some(entry) = state.visible.get(vi).and_then(|&i| state.entries.get(i)) else {
                 continue;
             };
-            let y = rect.top() + vi as f32 * self.row_h() - state.scroll;
+            let y = rect.top() + vi as f32 * self.row_h() - window.scroll;
             if state.selected.contains(&entry.path) {
                 p.fill_rect(
                     Rect::new(rect.left(), y, rect.width(), self.row_h()),
@@ -1283,28 +1283,25 @@ impl App {
             let pane = if self.hover.x < a.right() { 0 } else { 1 };
             let saved = self.active_pane;
             self.active_pane = pane;
-            let max = (self.tab_ref().visible.len() as f32 * self.row_h()
-                - (h - content_top() - STATUS_H - self.terminal.height()))
-            .max(0.0);
-            self.tab().scroll = (self.tab_ref().scroll + delta_y * self.row_h()).clamp(0.0, max);
+            let vp = Viewport::new(
+                self.tab_ref().visible.len(),
+                1,
+                self.row_h(),
+                h - content_top() - STATUS_H - self.terminal.height(),
+            );
+            self.tab().scroll = vp.clamp_scroll(self.tab_ref().scroll + delta_y * self.row_h());
             self.active_pane = saved;
             return;
         }
-        let tab = self.tab_ref();
         let content_h = h - content_top() - STATUS_H - self.terminal.height();
         let cols = grid_cols(self.content_right(w) - self.content_left(w));
-        let total = if self.is_grid() {
-            (tab.visible.len() as f32 / cols as f32).ceil() * self.cell_h()
+        let (vp_cols, step) = if self.is_grid() {
+            (cols, self.cell_h())
         } else {
-            tab.visible.len() as f32 * self.row_h()
+            (1, self.row_h())
         };
-        let max = (total - content_h).max(0.0);
-        let step = if self.is_grid() {
-            self.cell_h()
-        } else {
-            self.row_h()
-        };
-        self.tab().scroll = (self.tab_ref().scroll + delta_y * step).clamp(0.0, max);
+        let vp = Viewport::new(self.tab_ref().visible.len(), vp_cols, step, content_h);
+        self.tab().scroll = vp.clamp_scroll(self.tab_ref().scroll + delta_y * step);
     }
 
     // ---- command palette -------------------------------------------------

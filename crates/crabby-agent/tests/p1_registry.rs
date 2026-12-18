@@ -245,7 +245,13 @@ fn every_facade_action_registered_exactly_once() {
     // +5 browser reading-list extras and +1 store.history
     // (catalogued by the facade, previously missing from the
     // adapter table): 153 -> 159.
-    assert_eq!(actual.len(), 159);
+    // Recount 2026-12-18: pin was stale at 159 (measured
+    // 163: +4 media settings/set_setting/ab_loop/bookmark
+    // from the Media Leap-3 union); +2 mail sieve_preview/
+    // generate_sieve_from_rules and +1 calendar
+    // search_journal wired (same missing-table wiring)
+    // = 166.
+    assert_eq!(actual.len(), 166);
 }
 
 #[test]

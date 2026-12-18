@@ -210,7 +210,7 @@ Related reliability pieces, documented here because they share the
   offers "Restore previous session?" instead of silently losing
   the tabs.
 
-## Distro update channel (Leap 6 design, not implemented)
+## Distro update channel (Leap 6: Debian base wired, Crabby channel gated)
 
 The installed Crabby Linux system needs two channels, kept
 separate so neither can impersonate the other:
@@ -218,6 +218,13 @@ separate so neither can impersonate the other:
 1. **Debian base**: stock Debian trixie security/updates suites
    only, verified by Debian's archive keyring already in the
    image. Crabby never re-signs or mirrors Debian packages.
+   Wired: `build-iso.sh` builds with the security suite enabled
+   and the image ships deb822 sources
+   (`etc/apt/sources.list.d/crabby-debian.sources`) plus the
+   user-initiated `crabby-update-check` status wrapper (`--status`
+   parses deb822 stanzas: per-suite presence, Signed-By, Debian
+   URIs only; incomplete channel exits 3; apply
+   refused in the prototype).
 2. **Crabby suite**: a Crabby apt repository carrying only
    `crabby-*` packages, signed by a dedicated offline key whose
    public half is pinned in the image at build time. No key

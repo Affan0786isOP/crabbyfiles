@@ -1,9 +1,11 @@
 //! Crabby Clipboard core: clipboard history with kind
 //! detection, sensitive-entry masking, pinning, dedupe,
 //! search, persistence (sensitive entries never written), and
-//! a semantic agent API with permissions and audit, and
+//! a semantic agent API with permissions and audit,
 //! JSON/CSV/text import/export (sensitive entries are never
-//! exported and never imported).
+//! exported and never imported), rich-format handling (HTML
+//! sanitisation, RTF conversion, image-header metadata) and
+//! transform pipelines with dry-run previews.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -19,6 +21,7 @@ pub mod exchange;
 pub mod i18n;
 pub mod model;
 pub mod persist;
+pub mod rich;
 pub mod transform;
 pub use crabby_suite_ui::png;
 
@@ -38,7 +41,14 @@ pub use persist::{
     LoadReport, SessionLoad, MAX_STORE_BYTES, MAX_STORE_ENTRIES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
-pub use transform::{apply as apply_transform, apply_text, Transform};
+pub use rich::{
+    extract_html_links, image_dedupe_key, image_fingerprint, looks_like_rtf, plain_text_to_rtf,
+    rtf_to_plain_text, sanitize_html, sniff_image, ImageFormat, ImageInfo,
+};
+pub use transform::{
+    apply as apply_transform, apply_pipeline, apply_text, parse_pipeline, pipeline_spec,
+    preview_pipeline, preview_pipeline_text, PipelinePreview, PipelineStepPreview, Transform,
+};
 
 /// Wall-clock Unix seconds.
 pub fn now_unix() -> i64 {

@@ -7,6 +7,6 @@ Comment=Processes, CPU and memory at a glance
 Exec=crabby-task-manager
 Icon=crabby-task-manager
 Terminal=false
-Categories=System;
+Categories=System;Monitor;Utility;
 Keywords=crabby;processes;cpu;memory;performance;kill;monitor;tasks;
 StartupNotify=true

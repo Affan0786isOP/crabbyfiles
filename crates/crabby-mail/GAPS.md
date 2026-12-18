@@ -16,6 +16,11 @@ Detail: `README.md`, `docs/CRABBY_MAIL.md`.
 
 Known gaps / not proven:
 
+- Sieve (Leap-4 continued): parser/validator/evaluator,
+  rules-to-Sieve generation and ManageSieve framing are in
+  (`src/sieve.rs`, offline tests); no ManageSieve transport
+  wired, no real-server (4190/STARTTLS) proof, `:regex`
+  unsupported, vacation replies not sent. PGP still absent.
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
   PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see

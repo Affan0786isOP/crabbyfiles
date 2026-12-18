@@ -46,7 +46,7 @@ class ListingTest(unittest.TestCase):
             "description": "long",
             "features": ["one"],
             "keywords": ["files"],
-            "capabilities": ["runFullTrust"],
+            "capabilities": ["runFullTrust", "privateNetworkClientServer"],
             "collects_personal_information": False,
             "advertising": False,
             "in_app_purchases": False,

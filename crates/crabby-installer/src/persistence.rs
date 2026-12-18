@@ -41,6 +41,42 @@ pub const RECOMMENDED_GIB: u32 = 8;
 /// The only path the default design persists.
 pub const PERSISTED_HOME: &str = "/home/crabby";
 pub const TEMPLATE_CONF: &str = "/home/crabby union\n";
+pub const FULL_UNION_CONF: &str = "/ union\n";
+
+/// What the overlay covers. Home-only is the default design;
+/// full-union persists system state too and rots across ISO
+/// updates (PERSISTENCE.md), so it is an explicit, separately
+/// acknowledged choice — never a silent toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    #[default]
+    HomeOnly,
+    FullUnion,
+}
+
+impl Scope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Scope::HomeOnly => "home-only (/home/crabby union)",
+            Scope::FullUnion => {
+                "FULL union (/ union) — system state persists and can rot across ISO updates"
+            }
+        }
+    }
+    pub fn conf(self) -> &'static str {
+        match self {
+            Scope::HomeOnly => TEMPLATE_CONF,
+            Scope::FullUnion => FULL_UNION_CONF,
+        }
+    }
+    /// The single path this scope may persist.
+    pub fn allowed_path(self) -> &'static str {
+        match self {
+            Scope::HomeOnly => PERSISTED_HOME,
+            Scope::FullUnion => "/",
+        }
+    }
+}
 
 /// A proposed persistence setup. `confirmed_device` is what the
 /// user typed back; it must equal `device` exactly (no `--yes`).
@@ -50,6 +86,10 @@ pub struct PersistencePlan {
     pub size_gib: u32,
     pub encryption: Encryption,
     pub confirmed_device: Option<String>,
+    pub scope: Scope,
+    /// Separate explicit acknowledgement for full-union;
+    /// required in addition to the typed device confirmation.
+    pub full_union_ack: bool,
 }
 
 impl Default for PersistencePlan {
@@ -59,6 +99,8 @@ impl Default for PersistencePlan {
             size_gib: RECOMMENDED_GIB,
             encryption: Encryption::default(),
             confirmed_device: None,
+            scope: Scope::default(),
+            full_union_ack: false,
         }
     }
 }
@@ -136,6 +178,19 @@ impl PersistencePlan {
             )),
             Some(_) => {}
         }
+        if self.scope == Scope::FullUnion {
+            if !self.full_union_ack {
+                r.errors.push(
+                    "full-union persistence needs its own explicit acknowledgement                      (system state persists; overlay can rot across ISO updates)"
+                        .into(),
+                );
+            } else {
+                r.warnings.push(
+                    "full-union overlay is pinned to this ISO build; replacing the ISO                      needs a version check before reuse (not implemented)"
+                        .into(),
+                );
+            }
+        }
         if self.encryption == Encryption::None {
             r.warnings.push(
                 "unencrypted persistence + autologin: anyone with this stick can read the saved home"
@@ -147,7 +202,30 @@ impl PersistencePlan {
 
     /// The exact `persistence.conf` the setup would write.
     pub fn persistence_conf(&self) -> &'static str {
-        TEMPLATE_CONF
+        self.scope.conf()
+    }
+
+    /// LUKS dry-run steps, mirroring
+    /// `qemu-persistence-test.sh --luks-dry-run`: the plan is
+    /// printed, cryptsetup is never run, and the passphrase
+    /// exists only on the guest/boot console — never in argv,
+    /// env, kernel cmdline, this plan, or any log. Empty for
+    /// the unencrypted choice.
+    pub fn luks_dry_run_steps(&self) -> Vec<String> {
+        if self.encryption != Encryption::Luks {
+            return Vec::new();
+        }
+        vec![
+            "dry-run only: cryptsetup is NOT run and nothing is encrypted".into(),
+            format!(
+                "would LUKS-format the {} GiB partition on {} (label inside: 'persistence')",
+                self.size_gib, self.device
+            ),
+            "passphrase asked twice on the console at setup and once at each              persistent boot; never argv/env/cmdline/stored"
+                .into(),
+            "wrong passphrase at boot must fall back to a non-persistent session              with a clear message, never a half-mounted home"
+                .into(),
+        ]
     }
 
     /// Kernel parameters for the opt-in persistent boot entry.
@@ -181,7 +259,7 @@ impl PersistencePlan {
         steps.push("mkfs.ext4 with label 'persistence'".into());
         steps.push(format!(
             "write persistence.conf ({:?}) and re-read label + conf to verify",
-            TEMPLATE_CONF.trim()
+            self.persistence_conf().trim()
         ));
         steps.push(
             "add the opt-in 'Crabby Linux (persistent)' boot entry; default entry unchanged".into(),
@@ -203,14 +281,35 @@ pub fn default_boot_params() -> &'static str {
     "boot=live components hostname=crabby username=crabby"
 }
 
-/// Validate a proposed `persistence.conf` (Rust twin of
-/// `packaging/distro/check-persistence.py`; same rules, same
-/// rejections: full-root overlay, bind mounts, outside-home).
+/// Validate a proposed `persistence.conf` under the default
+/// home-only design (Rust twin of `check-persistence.py`).
 pub fn check_conf(text: &str) -> Vec<String> {
+    check_conf_scoped(text, Scope::HomeOnly)
+}
+
+/// Scope-aware conf validation. Exactly one entry, exactly
+/// the scope's path, union only: a full-union conf checked as
+/// home-only fails, a home conf checked as full-union fails,
+/// and mixed/multi-entry confs fail under both. Hostile
+/// input (control chars, oversized lines, trailing slash,
+/// case-variant option) is rejected, never normalized away.
+pub fn check_conf_scoped(text: &str, scope: Scope) -> Vec<String> {
     let mut problems = Vec::new();
+    if text.len() > 4096 {
+        problems.push("conf is oversized (>4096 bytes)".into());
+        return problems;
+    }
+    if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t' && c != '\r') {
+        problems.push("conf contains control characters".into());
+        return problems;
+    }
     let mut entries: Vec<(&str, &str)> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         let lineno = i + 1;
+        if raw.len() > 256 {
+            problems.push(format!("line {lineno}: oversized line"));
+            continue;
+        }
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -229,14 +328,18 @@ pub fn check_conf(text: &str) -> Vec<String> {
                 "line {lineno}: option {option:?} not allowed (bind mounts are out of scope; union only)"
             ));
         }
-        if path == "/" {
-            problems.push(format!(
-                "line {lineno}: full-root overlay '/ union' is not the default design (see PERSISTENCE.md)"
-            ));
-        } else if path != PERSISTED_HOME {
-            problems.push(format!(
-                "line {lineno}: path {path:?} outside the live user's home is not allowed by default"
-            ));
+        if path != scope.allowed_path() {
+            problems.push(match (scope, path) {
+                (Scope::HomeOnly, "/") => format!(
+                    "line {lineno}: full-root overlay '/ union' is not the default design (see PERSISTENCE.md)"
+                ),
+                (Scope::HomeOnly, _) => format!(
+                    "line {lineno}: path {path:?} outside the live user's home is not allowed by default"
+                ),
+                (Scope::FullUnion, _) => format!(
+                    "line {lineno}: full-union conf must be exactly '/ union', got {path:?}"
+                ),
+            });
         }
         if path.split('/').any(|seg| seg == "..") {
             problems.push(format!("line {lineno}: path {path:?} contains '..'"));
@@ -245,6 +348,9 @@ pub fn check_conf(text: &str) -> Vec<String> {
     if entries.is_empty() {
         problems.push("no persistence entries (empty conf persists nothing)".into());
     }
+    if entries.len() > 1 {
+        problems.push("multiple persistence entries (exactly one scope entry allowed)".into());
+    }
     let mut paths: Vec<&str> = entries.iter().map(|(p, _)| *p).collect();
     paths.sort_unstable();
     paths.dedup();
@@ -252,6 +358,112 @@ pub fn check_conf(text: &str) -> Vec<String> {
         problems.push("duplicate persistence paths".into());
     }
     problems
+}
+
+/// Read-only persistence status from probed facts: kernel
+/// cmdline, /proc/mounts text, and whether a filesystem
+/// labelled `persistence` is visible. Pure; the CLI feeds it
+/// /proc files. Never mounts, unlocks or writes anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistenceStatus {
+    /// No persistence parameter, no overlay: the default
+    /// "try it, nothing is kept" session.
+    NotActive,
+    /// A labelled partition exists but this boot did not opt
+    /// in — correct opt-in behavior, worth surfacing.
+    AvailableNotActive,
+    /// Opted in and an overlay mount is present.
+    Active { encryption: Encryption },
+    /// Facts disagree (opted in but no overlay, recovery boot
+    /// carrying persistence params, unknown encryption value):
+    /// report, never guess.
+    Inconsistent(String),
+}
+
+pub fn status_from_facts(
+    cmdline: &str,
+    mounts: &str,
+    label_present: bool,
+) -> PersistenceStatus {
+    let tokens: Vec<&str> = cmdline.split_whitespace().collect();
+    let opted_in = tokens.contains(&"persistence");
+    let recovery = tokens.contains(&"crabby.recovery=1");
+    let enc_tokens: Vec<&str> = tokens
+        .iter()
+        .filter_map(|t| t.strip_prefix("persistence-encryption="))
+        .collect();
+    if enc_tokens.len() > 1 {
+        return PersistenceStatus::Inconsistent(
+            "duplicate persistence-encryption= parameters (ambiguous, not guessed)".into(),
+        );
+    }
+    let enc_token = enc_tokens.first().copied();
+    // A plain live session already has an overlay root
+    // (squashfs+tmpfs), so any-overlay is not evidence. Only
+    // an overlay on the persisted home, or one whose options
+    // reference the persistence mount (upperdir/lowerdir),
+    // counts; its absence after opt-in is the inconsistency.
+    let overlay_mounted = mounts.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f.get(2) == Some(&"overlay")
+            && (f.get(1).is_some_and(|m| *m == "/home" || m.starts_with("/home/"))
+                || f.get(3).is_some_and(|o| o.contains("persistence")))
+    });
+    if recovery && opted_in {
+        return PersistenceStatus::Inconsistent(
+            "recovery boot carries persistence parameters (recovery must not              mount the persistent home)"
+                .into(),
+        );
+    }
+    if !opted_in {
+        return if label_present {
+            PersistenceStatus::AvailableNotActive
+        } else {
+            PersistenceStatus::NotActive
+        };
+    }
+    let encryption = match enc_token {
+        Some("luks") => Encryption::Luks,
+        Some("none") => Encryption::None,
+        Some(other) => {
+            return PersistenceStatus::Inconsistent(format!(
+                "unknown persistence-encryption={other:?}"
+            ))
+        }
+        None => {
+            return PersistenceStatus::Inconsistent(
+                "persistence parameter without persistence-encryption=                  (encryption state unknown, not guessed)"
+                    .into(),
+            )
+        }
+    };
+    if !overlay_mounted {
+        return PersistenceStatus::Inconsistent(
+            "opted into persistence but no overlay mount is present              (partition missing, unlock failed, or conf rejected)"
+                .into(),
+        );
+    }
+    PersistenceStatus::Active { encryption }
+}
+
+impl PersistenceStatus {
+    pub fn render(&self) -> String {
+        match self {
+            PersistenceStatus::NotActive => {
+                "persistence: not active (default non-persistent session)".into()
+            }
+            PersistenceStatus::AvailableNotActive => {
+                "persistence: labelled partition present but not opted in this boot                  (choose the persistent boot entry to use it)"
+                    .into()
+            }
+            PersistenceStatus::Active { encryption } => {
+                format!("persistence: ACTIVE, {}", encryption.label())
+            }
+            PersistenceStatus::Inconsistent(why) => {
+                format!("persistence: INCONSISTENT — {why}")
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -335,6 +547,133 @@ mod tests {
         assert!(report.is_ok());
         assert!(report.warnings.iter().any(|w| w.contains("autologin")));
         assert!(plan.boot_params().contains("persistence-encryption=none"));
+    }
+
+    #[test]
+    fn full_union_needs_own_ack_and_scoped_conf() {
+        let mut plan = PersistencePlan {
+            confirmed_device: Some("/dev/sdb".into()),
+            scope: Scope::FullUnion,
+            ..Default::default()
+        };
+        assert_eq!(plan.persistence_conf(), "/ union\n");
+        assert!(!plan.validate(ok_facts()).is_ok(), "no ack must block");
+        plan.full_union_ack = true;
+        let report = plan.validate(ok_facts());
+        assert!(report.is_ok());
+        assert!(report.warnings.iter().any(|w| w.contains("pinned")));
+        // Scoped checker: each conf passes only its own scope.
+        assert!(check_conf_scoped(FULL_UNION_CONF, Scope::FullUnion).is_empty());
+        assert!(!check_conf_scoped(FULL_UNION_CONF, Scope::HomeOnly).is_empty());
+        assert!(!check_conf_scoped(TEMPLATE_CONF, Scope::FullUnion).is_empty());
+        assert!(
+            !check_conf_scoped("/ union\n/home/crabby union\n", Scope::FullUnion)
+                .is_empty(),
+            "mixed conf rejected"
+        );
+    }
+
+    #[test]
+    fn hostile_confs_rejected_not_normalized() {
+        assert!(!check_conf("/home/crabby/ union\n").is_empty(), "trailing slash");
+        assert!(!check_conf("/home/crabby Union\n").is_empty(), "case variant");
+        assert!(!check_conf("/home/crabby union\u{0}\n").is_empty(), "NUL");
+        assert!(!check_conf(&format!("/home/crabby union {}\n", "x".repeat(300))).is_empty());
+        assert!(!check_conf(&"/home/crabby union\n".repeat(300)).is_empty(), "oversized");
+        assert!(check_conf("/home/crabby\tunion\r\n").is_empty(), "tab+CRLF ok");
+    }
+
+    #[test]
+    fn luks_dry_run_never_carries_passphrase() {
+        let steps = PersistencePlan::default().luks_dry_run_steps();
+        assert!(steps.iter().any(|s| s.contains("cryptsetup is NOT run")));
+        assert!(steps.iter().any(|s| s.contains("never argv/env/cmdline")));
+        assert!(!PersistencePlan::default().boot_params().contains("passphrase"));
+        let plain = PersistencePlan {
+            encryption: Encryption::None,
+            ..Default::default()
+        };
+        assert!(plain.luks_dry_run_steps().is_empty());
+    }
+
+    #[test]
+    fn status_probe_from_facts() {
+        let overlay = "overlay /home/crabby overlay rw,relatime 0 0\n";
+        assert_eq!(
+            status_from_facts("boot=live components", "", false),
+            PersistenceStatus::NotActive
+        );
+        assert_eq!(
+            status_from_facts("boot=live components", "", true),
+            PersistenceStatus::AvailableNotActive
+        );
+        assert_eq!(
+            status_from_facts(
+                "boot=live persistence persistence-encryption=luks",
+                overlay,
+                true
+            ),
+            PersistenceStatus::Active {
+                encryption: Encryption::Luks
+            }
+        );
+        // Opted in, no overlay: inconsistent, not "active".
+        assert!(matches!(
+            status_from_facts("persistence persistence-encryption=luks", "", true),
+            PersistenceStatus::Inconsistent(_)
+        ));
+        // Recovery must never mount persistence.
+        assert!(matches!(
+            status_from_facts(
+                "crabby.recovery=1 persistence persistence-encryption=none",
+                overlay,
+                true
+            ),
+            PersistenceStatus::Inconsistent(_)
+        ));
+        // Unknown/missing encryption value is not guessed.
+        assert!(matches!(
+            status_from_facts("persistence persistence-encryption=rot13", overlay, true),
+            PersistenceStatus::Inconsistent(_)
+        ));
+        assert!(matches!(
+            status_from_facts("persistence", overlay, true),
+            PersistenceStatus::Inconsistent(_)
+        ));
+        // Hostile cmdline tokens don't opt in by substring.
+        assert_eq!(
+            status_from_facts("xpersistence persistence-encryption=luks", "", false),
+            PersistenceStatus::NotActive
+        );
+        // A plain live overlay root is not persistence evidence.
+        assert!(matches!(
+            status_from_facts(
+                "persistence persistence-encryption=none",
+                "overlay / overlay rw,lowerdir=/run/live/rootfs/filesystem.squashfs,upperdir=/run/live/overlay/rw 0 0\n",
+                true
+            ),
+            PersistenceStatus::Inconsistent(_)
+        ));
+        // Full-union overlay referencing the persistence mount is.
+        assert_eq!(
+            status_from_facts(
+                "persistence persistence-encryption=none",
+                "overlay / overlay rw,upperdir=/run/live/persistence/rw,workdir=/run/live/persistence/work 0 0\n",
+                true
+            ),
+            PersistenceStatus::Active {
+                encryption: Encryption::None
+            }
+        );
+        // Duplicate encryption tokens are ambiguous, not first-wins.
+        assert!(matches!(
+            status_from_facts(
+                "persistence persistence-encryption=none persistence-encryption=luks",
+                overlay,
+                true
+            ),
+            PersistenceStatus::Inconsistent(_)
+        ));
     }
 
     #[test]

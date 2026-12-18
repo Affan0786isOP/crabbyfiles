@@ -7,6 +7,6 @@ Comment=Tabbed terminal for shell sessions
 Exec=crabby-terminal
 Icon=crabby-terminal
 Terminal=false
-Categories=Utility;
+Categories=System;TerminalEmulator;Utility;
 Keywords=crabby;shell;console;command;line;bash;powershell;prompt;
 StartupNotify=true

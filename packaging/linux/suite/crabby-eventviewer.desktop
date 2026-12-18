@@ -7,6 +7,6 @@ Comment=System journal and log viewer
 Exec=crabby-eventviewer
 Icon=crabby-eventviewer
 Terminal=false
-Categories=System;
+Categories=System;Monitor;Utility;
 Keywords=crabby;events;logs;journal;kernel;viewer;errors;audit;
 StartupNotify=true

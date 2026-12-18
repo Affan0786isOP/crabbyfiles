@@ -172,6 +172,83 @@ impl Transform {
             Transform::SortLinesByLength => "Sort lines by length",
         }
     }
+    /// Stable kebab-case token for pipeline specs and agent
+    /// calls. Never rename: saved pipelines must keep parsing.
+    pub fn name(self) -> &'static str {
+        match self {
+            Transform::Trim => "trim",
+            Transform::Uppercase => "uppercase",
+            Transform::Lowercase => "lowercase",
+            Transform::TitleCase => "title-case",
+            Transform::SentenceCase => "sentence-case",
+            Transform::Slugify => "slugify",
+            Transform::SnakeCase => "snake-case",
+            Transform::CamelCase => "camel-case",
+            Transform::SortLines => "sort-lines",
+            Transform::DedupeLines => "dedupe-lines",
+            Transform::ReverseLines => "reverse-lines",
+            Transform::StripHtml => "strip-html",
+            Transform::ExtractUrls => "extract-urls",
+            Transform::ExtractEmails => "extract-emails",
+            Transform::ExtractNumbers => "extract-numbers",
+            Transform::JsonPretty => "json-pretty",
+            Transform::JsonMinify => "json-minify",
+            Transform::Base64Encode => "base64-encode",
+            Transform::Base64Decode => "base64-decode",
+            Transform::HexEncode => "hex-encode",
+            Transform::HexDecode => "hex-decode",
+            Transform::UrlEncode => "url-encode",
+            Transform::UrlDecode => "url-decode",
+            Transform::QuoteLines => "quote-lines",
+            Transform::MarkdownLink => "markdown-link",
+            Transform::PascalCase => "pascal-case",
+            Transform::ConstantCase => "constant-case",
+            Transform::HtmlEscape => "html-escape",
+            Transform::HtmlUnescape => "html-unescape",
+            Transform::Base64UrlEncode => "base64url-encode",
+            Transform::Base64UrlDecode => "base64url-decode",
+            Transform::RemoveBlankLines => "remove-blank-lines",
+            Transform::TrimLines => "trim-lines",
+            Transform::JoinLines => "join-lines",
+            Transform::NormalizeLineEndings => "normalize-line-endings",
+            Transform::SortLinesNatural => "sort-lines-natural",
+            Transform::StripAnsiEscapes => "strip-ansi-escapes",
+            Transform::CollapseWhitespace => "collapse-whitespace",
+            Transform::Rot13 => "rot13",
+            Transform::LinesToJsonArray => "lines-to-json-array",
+            Transform::JsonArrayToLines => "json-array-to-lines",
+            Transform::ExtractIpAddresses => "extract-ip-addresses",
+            Transform::SortLinesByLength => "sort-lines-by-length",
+        }
+    }
+
+    /// Parse a `name()` token. Case, spaces and underscores
+    /// are normalised, so `Sort Lines`, `sort_lines` and
+    /// `sort-lines` all name the same transform.
+    pub fn from_name(name: &str) -> Option<Transform> {
+        let normalised: String = name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if matches!(c, ' ' | '_') { '-' } else { c })
+            .collect();
+        // A few short aliases people actually type.
+        let normalised = match normalised.as_str() {
+            "upper" | "upper-case" => "uppercase",
+            "lower" | "lower-case" => "lowercase",
+            "title" => "title-case",
+            "snake" => "snake-case",
+            "camel" => "camel-case",
+            "pascal" => "pascal-case",
+            "constant" => "constant-case",
+            "slug" => "slugify",
+            "dedupe" => "dedupe-lines",
+            "sort" => "sort-lines",
+            "reverse" => "reverse-lines",
+            other => other,
+        };
+        Transform::ALL.into_iter().find(|t| t.name() == normalised)
+    }
 }
 
 /// Apply to an entry, refusing sensitive entries (see module
@@ -350,6 +427,169 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
         return Err(format!("{} found nothing to keep", transform.label()));
     }
     Ok(out)
+}
+
+/// Most steps in one pipeline. Chaining is for composition,
+/// not for building a scripting language inside the clipboard.
+pub const MAX_PIPELINE_STEPS: usize = 16;
+
+/// Parse a pipeline spec: transform names separated by `|`
+/// (or `>`), e.g. `"trim | dedupe-lines | sort-lines"`.
+/// Empty specs, empty steps, unknown names and over-long
+/// pipelines are errors naming the offending step.
+pub fn parse_pipeline(spec: &str) -> Result<Vec<Transform>, String> {
+    if spec.len() > 4096 {
+        return Err("pipeline spec exceeds 4096 bytes".into());
+    }
+    let mut steps = Vec::new();
+    for part in spec.split(['|', '>']) {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err("pipeline has an empty step".into());
+        }
+        let step = Transform::from_name(part)
+            .ok_or_else(|| format!("unknown transform '{part}' in pipeline"))?;
+        steps.push(step);
+        if steps.len() > MAX_PIPELINE_STEPS {
+            return Err(format!("pipeline exceeds {MAX_PIPELINE_STEPS} steps"));
+        }
+    }
+    if steps.is_empty() {
+        return Err("pipeline is empty".into());
+    }
+    Ok(steps)
+}
+
+/// Canonical spec text for a pipeline (`parse_pipeline`
+/// round-trips).
+pub fn pipeline_spec(steps: &[Transform]) -> String {
+    steps
+        .iter()
+        .map(|t| t.name())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// One step of a pipeline dry-run: what the step is called,
+/// how big its output is, whether it changed anything, and a
+/// bounded one-line preview. Previews are only ever built
+/// from non-sensitive text (see `preview_pipeline`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineStepPreview {
+    pub transform: Transform,
+    pub label: &'static str,
+    pub input_bytes: usize,
+    pub output_bytes: usize,
+    pub output_chars: usize,
+    pub output_lines: usize,
+    pub changed: bool,
+    /// First line, control/bidi characters neutralised,
+    /// truncated to 90 characters with an ellipsis marker.
+    pub preview: String,
+}
+
+/// Result of a pipeline dry-run: per-step previews plus the
+/// final text. Nothing is mutated or stored; the caller
+/// decides whether to add `output` as a new entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelinePreview {
+    pub steps: Vec<PipelineStepPreview>,
+    pub output: String,
+}
+
+fn step_preview(transform: Transform, input: &str, output: &str) -> PipelineStepPreview {
+    let first = output.lines().next().unwrap_or("");
+    let mut preview: String = first
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{61c}' | '\u{feff}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(90)
+        .collect();
+    if first.chars().count() > 90 || output.contains('\n') {
+        preview.push('…');
+    }
+    PipelineStepPreview {
+        transform,
+        label: transform.label(),
+        input_bytes: input.len(),
+        output_bytes: output.len(),
+        output_chars: output.chars().count(),
+        output_lines: output.lines().count().max(1),
+        changed: input != output,
+        preview,
+    }
+}
+
+fn run_pipeline(text: &str, steps: &[Transform]) -> Result<PipelinePreview, String> {
+    if steps.is_empty() {
+        return Err("pipeline is empty".into());
+    }
+    if steps.len() > MAX_PIPELINE_STEPS {
+        return Err(format!("pipeline exceeds {MAX_PIPELINE_STEPS} steps"));
+    }
+    let mut current = text.to_string();
+    let mut previews = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        // Each step re-checks the input/output caps via
+        // apply_text, so an expanding step mid-pipeline
+        // cannot flood the next one.
+        let next = apply_text(&current, *step)
+            .map_err(|e| format!("pipeline step {} ({}): {e}", index + 1, step.name()))?;
+        // Every intermediate is checked, not just the final
+        // output: a secret that exists only mid-pipeline
+        // (base64-decoded, then re-encoded) must not ride a
+        // step preview out of the dry-run.
+        if looks_sensitive(&next) {
+            return Err(format!(
+                "pipeline step {} ({}) produced sensitive-looking text; refusing",
+                index + 1,
+                step.name()
+            ));
+        }
+        previews.push(step_preview(*step, &current, &next));
+        current = next;
+    }
+    Ok(PipelinePreview {
+        steps: previews,
+        output: current,
+    })
+}
+
+/// Dry-run a pipeline over raw text: per-step previews and
+/// the final output, mutating nothing. Refuses when any
+/// intermediate result looks sensitive — a pipeline must not
+/// become a way to launder a secret into a preview, an
+/// audit log, or a persisted entry (e.g. base64-decoding an
+/// encoded token). The refusal names the step, never text.
+pub fn preview_pipeline_text(text: &str, steps: &[Transform]) -> Result<PipelinePreview, String> {
+    if looks_sensitive(text) {
+        return Err("sensitive text cannot be pipelined".into());
+    }
+    run_pipeline(text, steps)
+}
+
+/// Dry-run a pipeline over an entry. Sensitive entries are
+/// refused outright, exactly as in `apply` (re-detected from
+/// the text, never trusting the stored flag alone).
+pub fn preview_pipeline(entry: &Entry, steps: &[Transform]) -> Result<PipelinePreview, String> {
+    if entry.sensitive || looks_sensitive(&entry.text) {
+        return Err("sensitive entries cannot be transformed".into());
+    }
+    preview_pipeline_text(&entry.text, steps)
+}
+
+/// Apply a whole pipeline to an entry, returning the final
+/// text (the caller adds it as a new entry, preserving the
+/// original). Same sensitive refusals as `preview_pipeline`.
+pub fn apply_pipeline(entry: &Entry, steps: &[Transform]) -> Result<String, String> {
+    Ok(preview_pipeline(entry, steps)?.output)
 }
 
 /// Split into alphanumeric words, also breaking camelCase humps.
@@ -1999,5 +2239,77 @@ mod tests {
             apply_text("ééé\nbb\na", Transform::SortLinesByLength).unwrap(),
             "a\nbb\nééé"
         );
+    }
+
+    #[test]
+    fn pipeline_parse_apply_and_preview() {
+        let steps = parse_pipeline("trim | dedupe-lines | sort-lines").unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                Transform::Trim,
+                Transform::DedupeLines,
+                Transform::SortLines
+            ]
+        );
+        assert_eq!(pipeline_spec(&steps), "trim | dedupe-lines | sort-lines");
+        // Names normalise case/spaces/underscores.
+        assert_eq!(
+            parse_pipeline("Sort Lines > UPPER_case").unwrap(),
+            vec![Transform::SortLines, Transform::Uppercase]
+        );
+        // Every transform round-trips through its token.
+        for transform in Transform::ALL {
+            assert_eq!(Transform::from_name(transform.name()), Some(transform));
+        }
+        assert!(parse_pipeline("").is_err());
+        assert!(parse_pipeline("trim |").is_err());
+        assert!(parse_pipeline("trim | frobnicate").is_err());
+        assert!(parse_pipeline(&"trim | ".repeat(20)).is_err());
+
+        let mut history = History::default();
+        let crate::model::AddOutcome::Added(id) =
+            history.add("  banana\nApple\nbanana  ", Source::Manual, 1)
+        else {
+            panic!("add failed");
+        };
+        let entry = history.get(id).unwrap().clone();
+        let preview = preview_pipeline(&entry, &steps).unwrap();
+        assert_eq!(preview.output, "Apple\nbanana");
+        assert_eq!(preview.steps.len(), 3);
+        assert!(preview.steps[0].changed);
+        assert_eq!(preview.steps[2].output_lines, 2);
+        assert_eq!(apply_pipeline(&entry, &steps).unwrap(), "Apple\nbanana");
+        // Dry-run mutates nothing.
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.get(id).unwrap().text, entry.text);
+    }
+
+    #[test]
+    fn pipeline_refuses_sensitive_at_every_stage() {
+        // Sensitive entry (flag cleared: re-detection decides).
+        let mut history = History::default();
+        let crate::model::AddOutcome::Added(id) =
+            history.add("ghp_1234567890abcdefghij", Source::Manual, 1)
+        else {
+            panic!("add failed");
+        };
+        let mut entry = history.get(id).unwrap().clone();
+        entry.sensitive = false;
+        assert!(preview_pipeline(&entry, &[Transform::Uppercase]).is_err());
+        // A secret that only appears mid-pipeline (decoded,
+        // then would be re-encoded) is refused at that step.
+        let encoded = apply_text("token=abc", Transform::Base64Encode).unwrap();
+        let err = preview_pipeline_text(
+            &encoded,
+            &[Transform::Base64Decode, Transform::Base64Encode],
+        )
+        .unwrap_err();
+        assert!(err.contains("step 1"), "{err}");
+        assert!(!err.contains("token=abc"));
+        // Step errors name the step.
+        let err = preview_pipeline_text("not json", &[Transform::Trim, Transform::JsonPretty])
+            .unwrap_err();
+        assert!(err.contains("step 2"), "{err}");
     }
 }
