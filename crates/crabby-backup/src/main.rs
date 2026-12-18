@@ -4503,6 +4503,53 @@ fn main() {
         }
         return;
     }
+    if let Some(jobs_path) = &args.daemon_loop {
+        // In-process daemon loop (Leap-18): reloads the jobs
+        // file each tick, honours the stop file during
+        // sleeps, per-job failure backoff persisted. Exit 1
+        // when any job failed or any tick could not load.
+        let policy = if args.skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        let config = DaemonLoopConfig {
+            interval_secs: args.daemon_interval_secs.unwrap_or(60),
+            max_ticks: args.daemon_ticks,
+            stop_file: args.daemon_stop_file.clone().map(std::path::PathBuf::from),
+        };
+        let mut clock = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
+        let mut sleep = |d: std::time::Duration| std::thread::sleep(d);
+        let mut on_tick =
+            |tick: u64, result: &std::result::Result<Vec<JobTickReport>, String>| match result {
+                Ok(reports) => {
+                    for report in reports {
+                        println!("tick {tick}: {}", report.label());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("tick {tick}: cannot load jobs file {jobs_path}: {e}");
+                }
+            };
+        let report = run_daemon_loop(
+            std::path::Path::new(jobs_path),
+            policy,
+            &config,
+            &mut clock,
+            &mut sleep,
+            &mut on_tick,
+        );
+        println!("{}", report.label());
+        if report.jobs_failed > 0 || report.load_errors > 0 {
+            std::process::exit(1);
+        }
+        return;
+    }
     let kind = match args
         .theme
         .or_else(|| {

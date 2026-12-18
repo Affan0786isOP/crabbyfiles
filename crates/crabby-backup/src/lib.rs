@@ -222,8 +222,10 @@ pub use compare::{
     RestoreSelection, SnapshotDiff,
 };
 pub use daemon::{
-    default_jobs_path, load_jobs_file, parse_jobs_file, run_due_jobs, save_jobs_file,
-    serialize_jobs_file, JobOutcome, JobTickReport,
+    backoff_secs, daemon_state_path, default_jobs_path, load_daemon_state, load_jobs_file,
+    parse_jobs_file, run_daemon_loop, run_due_jobs, save_jobs_file, serialize_jobs_file,
+    DaemonJobState, DaemonLoopConfig, DaemonLoopReport, JobOutcome, JobTickReport,
+    BASE_BACKOFF_SECS, DAEMON_STATE_NAME, MAX_BACKOFF_SECS,
 };
 pub mod integrity;
 pub mod lock;
@@ -358,6 +360,43 @@ pub enum Schedule {
         hour: u8,
         minute: u8,
     },
+    /// Monthly on `day` (1..=31), clamped to the month's
+    /// last day in shorter months (a day-31 job runs Feb
+    /// 28/29, never skips February). Leap-18.
+    Monthly {
+        day: u8,
+        hour: u8,
+        minute: u8,
+    },
+}
+
+/// Days in a Gregorian month.
+pub fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Unix seconds for a UTC civil date/time (inverse of
+/// [`civil_from_unix`], Howard Hinnant's days-from-civil).
+pub fn unix_from_civil(year: i64, month: u32, day: u32, hour: u32, minute: u32) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    (days.max(0) as u64) * 86_400 + hour as u64 * 3600 + minute as u64 * 60
 }
 
 impl Schedule {
@@ -381,6 +420,12 @@ impl Schedule {
                 }
                 hm(hour, minute)
             }
+            Schedule::Monthly { day, hour, minute } => {
+                if !(1..=31).contains(&day) {
+                    return invalid("monthly day must be 1 .. 31");
+                }
+                hm(hour, minute)
+            }
         }
     }
 
@@ -397,6 +442,9 @@ impl Schedule {
                 "Weekly on {} at {hour:02}:{minute:02} UTC",
                 WEEKDAYS[(weekday % 7) as usize]
             ),
+            Schedule::Monthly { day, hour, minute } => {
+                format!("Monthly on day {day} at {hour:02}:{minute:02} UTC")
+            }
         }
     }
 
@@ -428,6 +476,21 @@ impl Schedule {
                     let _ = delta;
                 }
                 Some(at)
+            }
+            Schedule::Monthly { day, hour, minute } => {
+                let (year, month, ..) = civil_from_unix(now_unix);
+                let at_in = |y: i64, m: u32| {
+                    let d = (day as u32).min(days_in_month(y, m));
+                    unix_from_civil(y, m, d, hour as u32, minute as u32)
+                };
+                let at = at_in(year, month);
+                if at > now_unix {
+                    Some(at)
+                } else if month == 12 {
+                    Some(at_in(year + 1, 1))
+                } else {
+                    Some(at_in(year, month + 1))
+                }
             }
         }
     }
@@ -5295,6 +5358,21 @@ pub struct Args {
     pub locale: Option<String>,
     /// `--daemon-once <jobs-file>`: run due jobs once, exit.
     pub daemon_once: Option<String>,
+    /// `--daemon-loop <jobs-file>`: tick repeatedly in-process
+    /// (Leap-18), reloading the jobs file each tick, until
+    /// `--daemon-ticks` is reached or the stop file appears.
+    /// Still not an installed OS service: a host starts it.
+    pub daemon_loop: Option<String>,
+    /// `--daemon-ticks <n>`: bound the loop (default: until
+    /// the stop file appears; one of the two is required so
+    /// a bare loop cannot run forever by accident).
+    pub daemon_ticks: Option<u64>,
+    /// `--daemon-interval-secs <n>`: seconds between ticks
+    /// (default 60, 1..=86400).
+    pub daemon_interval_secs: Option<u64>,
+    /// `--daemon-stop-file <path>`: loop exits when this
+    /// file appears (checked between and during sleeps).
+    pub daemon_stop_file: Option<String>,
     /// `--skip-missed`: overdue jobs wait for next occurrence.
     pub skip_missed: bool,
     /// `--jobs <path>`: jobs file for the GUI / `--once`
@@ -5681,6 +5759,30 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     BackupError::Invalid("--daemon-once needs a jobs file path".into())
                 })?);
             }
+            "--daemon-loop" => {
+                a.daemon_loop = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--daemon-loop needs a jobs file path".into())
+                })?);
+            }
+            "--daemon-ticks" | "--daemon-interval-secs" => {
+                let flag = arg.clone();
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid(format!("{flag} needs a positive integer"))
+                })?;
+                let n: u64 = v.parse().map_err(|_| {
+                    BackupError::Invalid(format!("{flag} needs a positive integer, got {v:?}"))
+                })?;
+                if flag == "--daemon-ticks" {
+                    a.daemon_ticks = Some(n);
+                } else {
+                    a.daemon_interval_secs = Some(n);
+                }
+            }
+            "--daemon-stop-file" => {
+                a.daemon_stop_file = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--daemon-stop-file needs a path".into())
+                })?);
+            }
             "--theme" => {
                 let v = it
                     .next()
@@ -5745,6 +5847,32 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if a.drill_plan.is_none() && a.drill_record.is_none() && a.drill_policy.is_some() {
         return invalid("--drill-policy needs --drill-plan or --drill-record");
     }
+    // Daemon loop flags are one command, not decorations.
+    if a.daemon_once.is_some() && a.daemon_loop.is_some() {
+        return invalid("--daemon-once and --daemon-loop cannot be combined");
+    }
+    if a.daemon_loop.is_none()
+        && (a.daemon_ticks.is_some()
+            || a.daemon_interval_secs.is_some()
+            || a.daemon_stop_file.is_some())
+    {
+        return invalid(
+            "--daemon-ticks/--daemon-interval-secs/--daemon-stop-file need --daemon-loop",
+        );
+    }
+    if a.daemon_loop.is_some() && a.daemon_ticks.is_none() && a.daemon_stop_file.is_none() {
+        return invalid(
+            "--daemon-loop needs --daemon-ticks <n> or --daemon-stop-file <path> so it cannot run forever by accident",
+        );
+    }
+    if a.daemon_ticks == Some(0) {
+        return invalid("--daemon-ticks must be at least 1");
+    }
+    if let Some(secs) = a.daemon_interval_secs {
+        if !(1..=86_400).contains(&secs) {
+            return invalid("--daemon-interval-secs must be 1..=86400");
+        }
+    }
     Ok(a)
 }
 
@@ -5773,8 +5901,18 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    Run every due job from the jobs file once and
                    exit (for OS scheduler / shell service ticks;
                    retention is never run implicitly)
-  --skip-missed    With --daemon-once: overdue jobs wait for
-                   their next occurrence instead of catching up
+  --skip-missed    With --daemon-once/--daemon-loop: overdue
+                   jobs wait for their next occurrence instead
+                   of catching up
+  --daemon-loop <jobs-file> --daemon-ticks <n>
+  --daemon-loop <jobs-file> --daemon-stop-file <path>
+                   Tick in-process, reloading the jobs file
+                   each tick (default every 60s;
+                   --daemon-interval-secs <1-86400>), until the
+                   tick bound or the stop file appears. A
+                   failing job backs off exponentially (5m
+                   doubling to 6h, persisted). Not an installed
+                   service: a host starts and stops it
   --jobs <path>    Jobs file for the window / --once
                    (default: $CRABBY_BACKUP_JOBS or
                    ~/.config/crabby/backup-jobs.txt)
@@ -6132,6 +6270,84 @@ mod tests {
             minute: 0
         }
         .validate()
+        .is_err());
+        // Monthly (Leap-18): day 31 clamps to Feb 28 in 2027
+        // and Feb 29 in leap-year 2028; never skips a month.
+        let monthly = Schedule::Monthly {
+            day: 31,
+            hour: 2,
+            minute: 0,
+        };
+        let jan31_2027 = unix_from_civil(2027, 1, 31, 3, 0);
+        let next = monthly.next_after(jan31_2027).unwrap();
+        assert_eq!(civil_from_unix(next), (2027, 2, 28, 2, 0, 0));
+        let next = monthly.next_after(next).unwrap();
+        assert_eq!(civil_from_unix(next), (2027, 3, 31, 2, 0, 0));
+        let jan31_2028 = unix_from_civil(2028, 1, 31, 3, 0);
+        assert_eq!(
+            civil_from_unix(monthly.next_after(jan31_2028).unwrap()),
+            (2028, 2, 29, 2, 0, 0)
+        );
+        // Exactly at the occurrence: strictly after means
+        // next month.
+        let at = unix_from_civil(2027, 4, 30, 2, 0);
+        assert_eq!(
+            civil_from_unix(monthly.next_after(at).unwrap()),
+            (2027, 5, 31, 2, 0, 0)
+        );
+        // Year rollover.
+        let dec = unix_from_civil(2027, 12, 31, 3, 0);
+        assert_eq!(
+            civil_from_unix(monthly.next_after(dec).unwrap()),
+            (2028, 1, 31, 2, 0, 0)
+        );
+        assert_eq!(monthly.label(), "Monthly on day 31 at 02:00 UTC");
+        assert!(Schedule::Monthly {
+            day: 0,
+            hour: 0,
+            minute: 0
+        }
+        .validate()
+        .is_err());
+        assert!(Schedule::Monthly {
+            day: 32,
+            hour: 0,
+            minute: 0
+        }
+        .validate()
+        .is_err());
+        // unix_from_civil inverts civil_from_unix.
+        for t in [0u64, 1_767_000_000, 1_797_379_200, 4_102_444_800] {
+            let (y, mo, d, h, mi, sec) = civil_from_unix(t);
+            assert_eq!(unix_from_civil(y, mo, d, h, mi) + sec as u64, t);
+        }
+        // Daemon-loop CLI validation (Leap-18).
+        let parse = |args: &[&str]| parse_args(args.iter().map(|a| a.to_string()));
+        assert!(
+            parse(&["--daemon-loop", "jobs.txt"]).is_err(),
+            "unbounded loop refused"
+        );
+        assert!(parse(&["--daemon-loop", "jobs.txt", "--daemon-ticks", "3"]).is_ok());
+        assert!(parse(&["--daemon-loop", "jobs.txt", "--daemon-stop-file", "stop"]).is_ok());
+        assert!(parse(&["--daemon-ticks", "3"]).is_err());
+        assert!(parse(&["--daemon-loop", "jobs.txt", "--daemon-ticks", "0"]).is_err());
+        assert!(parse(&[
+            "--daemon-loop",
+            "jobs.txt",
+            "--daemon-ticks",
+            "3",
+            "--daemon-interval-secs",
+            "0"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--daemon-once",
+            "a",
+            "--daemon-loop",
+            "b",
+            "--daemon-ticks",
+            "1"
+        ])
         .is_err());
     }
 

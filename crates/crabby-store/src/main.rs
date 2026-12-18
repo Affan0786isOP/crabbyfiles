@@ -5340,7 +5340,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let installed = installed_set(args)?;
-            let (manifest, offers, freshness) = check_remote_updates_gated(
+            let report = check_remote_updates_gated_report(
                 &client,
                 &config,
                 &installed,
@@ -5350,6 +5350,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 now,
             )
             .map_err(|e| e.to_string())?;
+            println!("source: {}", report.source_label());
+            let (manifest, offers, freshness) = (report.manifest, report.offers, report.freshness);
             if manifest.effective_rollout_percent() < 100 {
                 // Stable bucket for the wave; persisted with the
                 // accepted-manifest clock below, never transmitted.

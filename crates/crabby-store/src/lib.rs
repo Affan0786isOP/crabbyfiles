@@ -166,12 +166,16 @@ pub use version_range::{
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
 pub use remote::{
     accept_fetched_manifest, cached_manifest_epoch, check_remote_updates,
-    check_remote_updates_gated, discard_staged, download_and_stage, download_delta_and_stage,
-    fetch_bytes, fetch_remote_manifest, fetch_remote_signed_manifest, gate_fetched_manifest,
-    install_staged, load_cached_manifest, parse_pubkey_hex, pending_staged, plan_download,
-    remote_config_from_env, require_secure_url, resolve_remote_config, save_cached_manifest,
-    stage_artifact_bytes, uninstall_artifact, CachedManifest, DownloadPlan, InstalledArtifact,
-    RemoteConfig, RemoteError, StagedInstall, STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
+    check_remote_updates_gated, check_remote_updates_gated_report, discard_staged,
+    download_and_stage, download_delta_and_stage, fetch_bytes, fetch_bytes_conditional,
+    fetch_remote_manifest, fetch_remote_signed_manifest, gate_fetched_manifest, install_staged,
+    load_cached_manifest, load_cached_validators, parse_pubkey_hex, parse_retry_after,
+    pending_staged, plan_download, remote_config_from_env, require_secure_url,
+    resolve_remote_config, resolve_remote_config_with_mirrors, save_cached_manifest,
+    save_cached_validators, stage_artifact_bytes, uninstall_artifact, CachedManifest, DownloadPlan,
+    FetchOutcome, GatedCheckReport, InstalledArtifact, RemoteConfig, RemoteError, StagedInstall,
+    Validators, ENV_MANIFEST_MIRRORS, MAX_MANIFEST_MIRRORS, STORE_MANIFEST_MIRRORS,
+    STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
 };
 
 // ------------------------------------------------------------------ version

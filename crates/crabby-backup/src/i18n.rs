@@ -332,7 +332,7 @@ const EN: &[(&str, &str)] = &[
     ("editor.schedule", "Schedule (UTC)"),
     (
         "editor.schedule_hint",
-        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM",
+        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM, monthly 1-31 HH:MM",
     ),
     ("editor.retention", "Retention"),
     ("editor.retention_hint", "keep-last or keep-last/keep-days"),
@@ -545,7 +545,7 @@ const ES: &[(&str, &str)] = &[
     ("editor.schedule", "Horario (UTC)"),
     (
         "editor.schedule_hint",
-        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM",
+        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM, monthly 1-31 HH:MM",
     ),
     ("editor.retention", "Retención"),
     ("editor.retention_hint", "últimas o últimas/días"),
@@ -758,7 +758,7 @@ const DE: &[(&str, &str)] = &[
     ("editor.schedule", "Zeitplan (UTC)"),
     (
         "editor.schedule_hint",
-        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM",
+        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM, monthly 1-31 HH:MM",
     ),
     ("editor.retention", "Aufbewahrung"),
     ("editor.retention_hint", "letzte oder letzte/Tage"),
@@ -971,7 +971,7 @@ const FR: &[(&str, &str)] = &[
     ("editor.schedule", "Horaire (UTC)"),
     (
         "editor.schedule_hint",
-        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM",
+        "manual, hourly, daily HH:MM, weekly 0-6 HH:MM, monthly 1-31 HH:MM",
     ),
     ("editor.retention", "Rétention"),
     ("editor.retention_hint", "dernières ou dernières/jours"),
