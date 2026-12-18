@@ -2340,6 +2340,44 @@ mod cli_tests {
     }
 
     #[test]
+    fn app_install_cli_repeats_and_conflicts_refused() {
+        // Every shape is a usage error (rc2) refused before any
+        // install/uninstall is attempted.
+        for v in [
+            vec!["--app-uninstall", "--dest", "/a", "--dest", "/b"],
+            vec![
+                "--app-install",
+                "--source",
+                "/a",
+                "--source",
+                "/b",
+                "--dest",
+                "/c",
+            ],
+            vec!["--app-uninstall", "--dest", "--source"],
+            vec!["--app-uninstall", "--dest", ""],
+            vec!["--app-uninstall", "--source", "/a", "--dest", "/b"],
+            vec!["--app-uninstall", "--dest", "/a", "/DIR=/b"],
+            vec!["--app-uninstall", "--dest", "/a", "/TYPE=full"],
+            vec!["--app-uninstall", "--dest", "/a", "/LOG=/a.log"],
+        ] {
+            let args: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+            assert_eq!(super::run_app_install_cli(&args), 2, "{v:?}");
+        }
+        // A valid shape still proceeds (rc1: no manifest there).
+        let args: Vec<String> = [
+            "--app-uninstall",
+            "--dest",
+            "/nonexistent-crabby-test",
+            "/DRYRUN",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(super::run_app_install_cli(&args), 1);
+    }
+
+    #[test]
     fn conflicting_modes_and_gui_flags_refused() {
         for v in [
             vec!["--probe-disks", "--probe-hardware"],
@@ -2407,28 +2445,43 @@ fn run_app_install_cli(args: &[String]) -> i32 {
         .first()
         .map(|a| a == "--app-uninstall")
         .unwrap_or(false);
+    // Strict parsing, like parse_args_from: a repeated
+    // --source/--dest, a flag-shaped or empty value, --source
+    // in uninstall mode, or --dest combined with /DIR= are
+    // usage errors instead of silently retargeting the
+    // install/uninstall by last-wins.
     let mut source: Option<PathBuf> = None;
     let mut dest: Option<PathBuf> = None;
     let mut switches: Vec<String> = Vec::new();
     let mut it = args.iter().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--source" => match it.next() {
-                Some(v) => source = Some(PathBuf::from(v)),
-                None => {
-                    eprintln!("crabby-installer: --source needs a directory");
+            "--source" | "--dest" => {
+                let slot = if arg == "--source" {
+                    &mut source
+                } else {
+                    &mut dest
+                };
+                if slot.is_some() {
+                    eprintln!("crabby-installer: repeated argument {arg} (try --help)");
                     return 2;
                 }
-            },
-            "--dest" => match it.next() {
-                Some(v) => dest = Some(PathBuf::from(v)),
-                None => {
-                    eprintln!("crabby-installer: --dest needs a directory");
-                    return 2;
+                match it.next() {
+                    Some(v) if !v.is_empty() && !v.starts_with('-') => {
+                        *slot = Some(PathBuf::from(v));
+                    }
+                    _ => {
+                        eprintln!("crabby-installer: {arg} needs a directory");
+                        return 2;
+                    }
                 }
-            },
+            }
             other => switches.push(other.to_string()),
         }
+    }
+    if uninstall_mode && source.is_some() {
+        eprintln!("crabby-installer: --source does not apply to --app-uninstall");
+        return 2;
     }
     let options = match SilentOptions::parse(&switches) {
         Ok(o) => o,
@@ -2437,6 +2490,21 @@ fn run_app_install_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if dest.is_some() && options.dir.is_some() {
+        eprintln!("crabby-installer: --dest and /DIR= conflict (pick one)");
+        return 2;
+    }
+    if uninstall_mode
+        && (options.install_type.is_some()
+            || options.components.is_some()
+            || !options.tasks.is_empty()
+            || options.log.is_some())
+    {
+        eprintln!(
+            "crabby-installer: /TYPE, /COMPONENTS, /TASKS and /LOG do not apply to --app-uninstall"
+        );
+        return 2;
+    }
     let dest = dest.or_else(|| options.dir.clone());
     if uninstall_mode {
         let Some(dest) = dest else {
