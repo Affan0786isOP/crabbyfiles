@@ -38,6 +38,10 @@
 # CRABBY_SMOKE_SERIAL overrides /dev/ttyS0, and
 # CRABBY_SMOKE_NO_POWEROFF=1 suppresses the poweroff.
 set -u
+if [ "$#" -ne 0 ]; then
+  echo "usage: crabby-boot-smoke (no arguments; gated on crabby.smoke=1)" >&2
+  exit 2
+fi
 
 CMDLINE_FILE="${CRABBY_SMOKE_CMDLINE_FILE:-/proc/cmdline}"
 CMDLINE=" $(cat "$CMDLINE_FILE" 2>/dev/null) "

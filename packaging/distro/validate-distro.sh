@@ -39,6 +39,10 @@
 #    per home with its opt-out honored
 # Usage: packaging/distro/validate-distro.sh
 set -eu
+if [ "$#" -ne 0 ]; then
+  echo "usage: validate-distro.sh (no arguments)" >&2
+  exit 2
+fi
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DISTRO="$ROOT/packaging/distro"
 CFG="$DISTRO/live-build/config"
@@ -937,6 +941,24 @@ CRABBY_RECOVERY_BIN="$REC_TMP/crabby-recovery" CRABBY_CMDLINE_FILE="$REC_TMP/cmd
 rm -rf "$REC_TMP"
 echo "recovery status: normal/recovery/inconsistent/unknown verdicts, plan + refusals, delegation"
 
+# --- strict args: validator + shipped wrappers refuse extras ---
+# A typoed flag must not silently run the default action.
+BIN_DIR="$CFG/includes.chroot/usr/local/bin"
+set +e
+sh "$DISTRO/validate-distro.sh" --bogus >/dev/null 2>&1
+[ "$?" = "2" ] || err "validate-distro.sh accepted an argument"
+sh "$BIN_DIR/crabby-persistence-setup" --plan extra >/dev/null 2>&1
+[ "$?" = "2" ] || err "crabby-persistence-setup --plan accepted an extra argument"
+sh "$BIN_DIR/crabby-persistence-setup" --check a b >/dev/null 2>&1
+[ "$?" = "2" ] || err "crabby-persistence-setup --check accepted extra arguments"
+CRABBY_RECOVERY_BIN= sh "$BIN_DIR/crabby-recovery-status" --json extra >/dev/null 2>&1
+[ "$?" = "2" ] || err "crabby-recovery-status accepted an extra argument"
+sh "$BIN_DIR/crabby-first-boot" --bogus >/dev/null 2>&1
+[ "$?" = "2" ] || err "crabby-first-boot accepted an argument"
+sh "$BIN_DIR/crabby-boot-smoke" --bogus >/dev/null 2>&1
+[ "$?" = "2" ] || err "crabby-boot-smoke accepted an argument"
+set -e
+echo "strict args: validate-distro + shipped wrappers refuse extra/unknown arguments (rc2)"
 # --- qemu install/persistence harness strict args/env ---
 set +e
 sh "$DISTRO/qemu-install-test.sh" --check-plan "$DISTRO/fixtures/install/plan.conf" extra >/dev/null 2>&1
