@@ -6,6 +6,9 @@ Guards the counts that silently stale between releases:
   catalog size asserted in crates/crabby-agent/tests/bus.rs.
 - Draft release notes suite-catalog row claim vs
   packaging/suite-apps.tsv data rows.
+- README exact screenshot count vs PNGs on disk under
+  screenshots/ and the gallery header in screenshots/README.md.
+- README "**N crates**" vs crate directories under crates/.
 - Draft notes must stay labelled DRAFT / not published while
   no v0.2.0 tag claim is made (publishing is Roshan-gated;
   this checker never publishes anything).
@@ -31,6 +34,14 @@ def suite_rows(root):
     return len(data) - 1  # header
 
 
+def screenshot_count(root):
+    return sum(1 for _ in (root / "screenshots").rglob("*.png"))
+
+
+def crate_count(root):
+    return sum(1 for p in (root / "crates").iterdir() if p.is_dir())
+
+
 def check(root):
     problems = []
     size = catalog_size(root)
@@ -44,6 +55,27 @@ def check(root):
         for n in claims:
             if n != size:
                 problems.append(f"README claims {n} typed actions, source catalog is {size}")
+    readme = (root / "README.md").read_text()
+    shots = screenshot_count(root)
+    claims = [int(n) for n in re.findall(r"(\d+) screenshots organized", readme)]
+    if not claims:
+        problems.append("README makes no exact screenshot-count claim")
+    for n in claims:
+        if n != shots:
+            problems.append(f"README claims {n} screenshots, disk has {shots}")
+    gallery = (root / "screenshots/README.md").read_text()
+    m = re.search(r"\*\*(\d+) screenshots\.\*\*", gallery)
+    if not m:
+        problems.append("gallery header makes no screenshot-count claim")
+    elif int(m.group(1)) != shots:
+        problems.append(f"gallery header claims {m.group(1)} screenshots, disk has {shots}")
+    crates = crate_count(root)
+    claims = [int(n) for n in re.findall(r"\*\*(\d+) crates\*\*", readme)]
+    if not claims:
+        problems.append("README makes no crate-count claim")
+    for n in claims:
+        if n != crates:
+            problems.append(f"README claims {n} crates, crates/ has {crates}")
     rows = suite_rows(root)
     draft = (root / "docs/releases/v0.2.0-draft-notes.md").read_text()
     m = re.search(r"suite-apps\.tsv`, (\d+) rows", draft)
@@ -75,5 +107,6 @@ if __name__ == "__main__":
         sys.exit(1)
     print(
         f"release facts OK: catalog {catalog_size(ROOT)} typed actions, "
-        f"suite {suite_rows(ROOT)} rows, draft notes labelled unpublished"
+        f"suite {suite_rows(ROOT)} rows, {screenshot_count(ROOT)} screenshots, "
+        f"{crate_count(ROOT)} crates, draft notes labelled unpublished"
     )
