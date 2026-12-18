@@ -370,7 +370,26 @@ refuse to launch, and `assoc decide` stays decision-only.
   header before allocation, every frame session-validated,
   one best-effort `Error` frame on violation, message cap,
   socket removed on exit — proven against a fake guest over
-  a real socket. The guest-side client also exists
+  a real socket. The serve is one session by default;
+  `--max-sessions N` (1..=10000) keeps it listening for up
+  to N sequential sessions, each on a fresh connection
+  with fresh validator state, and a session error does not
+  stop later sessions — so the host end survives a guest
+  reboot or snapshot revert that drops and re-dials the
+  channel, matching the daemon's bounded reconnect. Each
+  connection wait is bounded by `--accept-timeout-secs N`
+  (1..=86400, defaulting to the `--timeout-secs` io
+  timeout); a wait that times out ends the serve, as does
+  reaching the session cap, and exit is success iff at
+  least one session completed cleanly. A `--send-file`
+  offer is re-offered on later sessions until the guest
+  confirms it stored (files already confirmed stored are
+  not re-offered), so a transfer interrupted by a
+  disconnect can resume on the next connection when
+  resume is negotiated instead of being lost. The
+  multi-session sequence is proven over fixture sockets;
+  no live guest reconnect across a snapshot revert has
+  been verified yet. The guest-side client also exists
   (`guest_agent_client.rs`, CLI `guest-agent client <socket>`,
   dry-run unless `--execute`): the hello-ack is pinned to the
   offered caps/version, outbound messages are held to the
@@ -506,7 +525,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   proven over a local Unix socket by an ignored soak test
   (`soak_512mib`, run explicitly); no live guest channel
   has carried a resumed or ceiling-size file yet.
-  Surfaces: host `guest-agent serve --file-inbox DIR
+  Surfaces: host `guest-agent serve [--max-sessions N]
+  [--accept-timeout-secs N] --file-inbox DIR
   [--send-file PATH]... [--file-max-mib N]`, guest-side
   `guest-agent client --caps ...,file [--send-file PATH]
   [--file-inbox DIR] [--file-max-mib N]` (dry run prints the
