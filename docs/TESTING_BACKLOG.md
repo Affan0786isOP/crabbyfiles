@@ -1633,6 +1633,19 @@ app, the testing still owed before the app can be called done.
       attempt with the family reason before lockout/
       authenticator (no lockout penalty, preview honesty
       kept). Fixture/model evidence only
+- [x] Session-services DST timezone database (2026-12-18,
+      glint): `LoopOptions.tz_database` resolves the family
+      date/hour offset per tick via `TzDatabase::offset_at`
+      (fixed `tz_offset_secs` remains the fallback), CLI
+      `--tz-file PATH` opt-in (conflicts with
+      `--tz-offset-secs`/`--touch-activity`, duplicate/
+      value-less rc2, unreadable/invalid file rc2 at
+      startup, never re-read, no system-zone discovery).
+      Synthetic TZif v1 fixture: spring-forward tick flips
+      local 18:59 to 20:00 and the family decision to
+      Bedtime, fixed-offset control stays allowed.
+      Fixture evidence only; live real-tzdata proof stays
+      in the applet-backends live-session item below
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
@@ -1644,7 +1657,11 @@ app, the testing still owed before the app can be called done.
       `session_services` with real input-device activity
       and blank/lock/suspend on a live session (runner +
       CLI landed round 7, packaged dry-run unit + touch
-      producer round 8, activity is seam-file only), family session
+      producer round 8, activity is seam-file only;
+      `--tz-file` DST offset resolution is synthetic-TZif
+      fixture evidence only — a real system tzdata file
+      across a live DST transition, incl. tzdata-update/
+      zone-change restart behavior, is still owed), family session
       watcher observing a real login, policy audit written
       by the real agent facade,
       per-module rendered proof that backend state shows

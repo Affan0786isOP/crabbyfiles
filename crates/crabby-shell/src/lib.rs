@@ -85,6 +85,7 @@ pub mod switcher;
 pub mod system_tray_model;
 pub mod taskbar_pins;
 pub mod taskbar_progress_model;
+pub mod tz_database;
 
 pub use suite::{
     desktop_entry, exe_dir, launcher_apps, merge_launcher_apps, pinned_defaults, program_name,

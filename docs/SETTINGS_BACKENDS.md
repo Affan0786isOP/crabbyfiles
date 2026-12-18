@@ -197,6 +197,15 @@ civil date/hour from epoch + fixed tz offset, wake-capped
 runner, and the `crabby-shell session-services` CLI
 (--once/--max-ticks/--dry-run, strict args; without
 --dry-run idle deadlines run real systemctl/loginctl/xset).
+The family date/hour offset can instead come from a TZif
+timezone database: `--tz-file PATH` (conflicts with
+`--tz-offset-secs`) loads the file once at startup — an
+unreadable or invalid file is a usage error, exit 2, never
+a silent fixed-offset fallback — and each tick resolves
+the offset at its own epoch, so DST transitions in the
+loaded data are followed. The database is never re-read
+and no system zone is discovered, so a tzdata update or
+zone change needs a restart.
 Round 8 packages it: `packaging/linux/systemd/
 crabby-session-services.service` is a systemd user unit that
 defaults to `--dry-run` (plans and audits only) because the
@@ -205,9 +214,11 @@ until a drop-in explicitly removes `--dry-run`; the activity
 seam is `%t/crabby-session/activity.seam`, produced by
 `crabby-shell session-services --touch-activity
 --activity-file <seam>` (guarded touch: symlink/non-regular
-refusal, 0600 create). Family child and tz offset are
-drop-in choices. Input-device activity capture, DST
-database, family-block enforcement, and live proof owed),
+refusal, 0600 create). Family child and timezone (fixed
+`--tz-offset-secs` or `--tz-file` TZif database) are
+drop-in choices. Input-device activity capture,
+family-block enforcement, and live proof (including DST
+behavior against real system tzdata) owed),
 with lid/button/
 processor settings reported not-applied (privileged helper);
 explorer-options is read through `explorer_view_defaults`
