@@ -9,7 +9,8 @@ prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
 assoc status|install|uninstall --config-dir DIR [--execute] |
 image inspect <disk> | media inspect <install.iso> |
-profile templates | vm registry list|add|remove|show <registry.txt> |
+profile templates | profile list|resolve|add-template|remove <store.txt> |
+vm registry list|add|remove|show <registry.txt> |
 vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name>
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
@@ -180,7 +181,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   request (Windows version lives in the prefix registry) come back
   as explicit notes, never silently dropped. Generic templates
   (DX11 game, legacy app, MSI installer) are labeled unverified
-  starting points, not per-title claims.
+  starting points, not per-title claims. The store persists to a
+  local text file through the same guarded load/save as the
+  registries (1 MiB cap, non-UTF-8 refused, atomic 0600,
+  symlink/non-file refused); `profile list|resolve` are read-only
+  and never create the file, `add-template` copies a template in
+  under an optional new id/name, `remove` edits the store only.
+  Resolution prints provenance and launches nothing; wiring a
+  resolved profile into `run`/`open` is still owed.
 - **`.exe` association** (`association.rs`): decision function for
   double-clicking a Windows program — structural classification
   (a renamed text file is rejected), per-extension handler table
