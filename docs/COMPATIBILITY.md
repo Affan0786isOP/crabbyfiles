@@ -1,7 +1,8 @@
 # Compatibility: Proton/Wine detection, seamless VM, failure learning
 
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
-`crabby-compat detect | plan <program> | open <program> |
+`crabby-compat detect | plan <program> |
+open <program> [--execute] [--prefix DIR] [--timeout-secs N] |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix plan-delete <dir> |
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
@@ -19,7 +20,11 @@ gaming import <settings.txt> [--program <exe>] |
   qmp exec <socket> <command> [tag] [vmstate] [--execute] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
-`run`/`vm-run` are dry-run by default; only `--execute` spawns.
+`run`/`vm-run`/`open` are dry-run by default; only `--execute`
+spawns. `open --execute` (the `.desktop` association target)
+launches only on a Launch decision, through the same guarded
+plan/execute path as `run`; AskUser/SeamlessVm/Reject decisions
+refuse to launch, and `assoc decide` stays decision-only.
 
 ## What is real
 

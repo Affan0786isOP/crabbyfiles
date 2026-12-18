@@ -126,9 +126,8 @@ fn parse_vm_share_options(args: &[String]) -> Option<(GuestOs, Vec<SharedFolder>
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat classify <exit-code> <stderr text...>"
-    );
+        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]   (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat classify <exit-code> <stderr text...>"    );
     ExitCode::from(2)
 }
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -1458,20 +1457,62 @@ fn main() -> ExitCode {
 
         Some("open") | Some("assoc") => {
             // `open <file>` is the .desktop Exec target; `assoc
-            // decide <file>` is the same decision spelled out.
-            // Both stop at a dry-run plan: nothing is launched.
-            let file = if args[0] == "assoc" {
+            // decide <file>` is the same decision spelled out and
+            // stays decision-only. `open` is a dry-run plan unless
+            // --execute is given, and only a Launch decision may
+            // execute: AskUser/SeamlessVm/Reject never launch.
+            let (file, rest) = if args[0] == "assoc" {
                 if args.get(1).map(String::as_str) != Some("decide") {
                     return usage();
                 }
-                args.get(2)
+                (args.get(2), &args[3.min(args.len())..])
             } else {
-                args.get(1)
+                (args.get(1), &args[2.min(args.len())..])
             };
             let Some(file) = file else { return usage() };
+            let mut mode = ExecMode::DryRun;
+            let mut prefix = roots.home.join(".local/share/crabby/compat/default");
+            let mut timeout: Option<Duration> = None;
+            let mut seen: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let flag = rest[i].as_str();
+                if args[0] == "assoc" || seen.contains(&flag) {
+                    return usage();
+                }
+                seen.push(flag);
+                match flag {
+                    "--execute" => mode = ExecMode::Execute,
+                    "--prefix" => {
+                        i += 1;
+                        match rest.get(i) {
+                            Some(p) if !p.starts_with("--") => prefix = PathBuf::from(p),
+                            _ => return usage(),
+                        }
+                    }
+                    "--timeout-secs" => {
+                        i += 1;
+                        match rest.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                            Some(n) if n > 0 => timeout = Some(Duration::from_secs(n)),
+                            _ => return usage(),
+                        }
+                    }
+                    _ => return usage(),
+                }
+                i += 1;
+            }
             let path = PathBuf::from(file);
-            let head = std::fs::read(&path).unwrap_or_default();
-            let head = &head[..head.len().min(65536)];
+            // Sniff at most 64KiB; never read a whole (possibly
+            // multi-GB) installer just to classify it.
+            let head = {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                if let Ok(f) = std::fs::File::open(&path) {
+                    let _ = f.take(65536).read_to_end(&mut buf);
+                }
+                buf
+            };
+            let head = &head[..];
             match decide_open(&path, head, &AssociationTable::new(), None) {
                 OpenDecision::Launch {
                     kind,
@@ -1487,17 +1528,33 @@ fn main() -> ExitCode {
                     for r in &reasons {
                         println!("  {r}");
                     }
-                    let prefix = roots.home.join(".local/share/crabby/compat/default");
-                    let req = LaunchRequest::new(path, kind, prefix);
+                    let mut req = LaunchRequest::new(path, kind, prefix);
+                    req.program_arch = arch;
                     let installs = detect_runtimes(&roots);
                     match build_launch_plan(&req, &installs, None) {
                         Ok(plan) => {
                             println!("runtime: {} ({})", plan.runtime_name, plan.runtime_id);
-                            println!("argv (dry run, not executed): {:?}", plan.argv);
                             for w in &plan.warnings {
                                 println!("  warning: {w}");
                             }
-                            ExitCode::SUCCESS
+                            if mode == ExecMode::DryRun {
+                                println!("argv (dry run, not executed): {:?}", plan.argv);
+                                return ExitCode::SUCCESS;
+                            }
+                            // Same guarded path as `run`: the plan
+                            // is re-validated at spawn by execute().
+                            match plan_wine_launch(&plan, timeout, true)
+                                .and_then(|cmd| execute(&cmd, mode))
+                            {
+                                Ok(outcome) => {
+                                    print_outcome(&outcome);
+                                    outcome_exit_code(&outcome)
+                                }
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    ExitCode::from(1)
+                                }
+                            }
                         }
                         Err(e) => {
                             eprintln!("cannot plan launch: {e}");
@@ -1507,11 +1564,23 @@ fn main() -> ExitCode {
                 }
                 OpenDecision::AskUser { reason } => {
                     println!("ask user: {reason}");
-                    ExitCode::SUCCESS
+                    if mode == ExecMode::Execute {
+                        eprintln!("not launching: decision needs the user first");
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
                 OpenDecision::SeamlessVm { reason } => {
                     println!("seamless VM: {reason}");
-                    ExitCode::SUCCESS
+                    if mode == ExecMode::Execute {
+                        eprintln!(
+                            "not launching: use `crabby-compat vm-run` with a prepared disk image for this route"
+                        );
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
                 OpenDecision::Reject { reason } => {
                     eprintln!("not opening: {reason}");
