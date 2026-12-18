@@ -17,7 +17,10 @@ modes/merge/rename (Image panel, with canvas resize and
 recent files), colour palette with hex entry, harmonies and
 recent colours, adjustments (invert/grayscale/sepia/blur/
 sharpen/brightness/contrast/saturation), flip/rotate,
-bounded undo/redo, zoom, a Brush dynamics panel (presets plus
+studio tools in the library/agent API (symmetry painting,
+arrow/Bézier shapes, clone stamp, smudge, trim/border,
+grid/guide snap, export-preset sizing; no GUI toolbar tools
+for these yet), bounded undo/redo, zoom, a Brush dynamics panel (presets plus
 opacity/velocity-thinning/taper/stabilizer/spacing sliders,
 fill tolerance and gradient angle, wired into the live stroke
 path), layered `.crabbypaint` project save/reopen, and flattened
