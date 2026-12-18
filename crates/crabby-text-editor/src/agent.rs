@@ -38,7 +38,11 @@
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
+use crate::diff::{diff_texts, DiffStats};
+use crate::fuzzy::fuzzy_rank;
 use crate::save::write_atomic;
+use crate::sorting::SortMode;
+use crate::spell::{check_text, Dictionary, SpellReport};
 use crate::{Document, Editor};
 use std::path::{Path, PathBuf};
 
@@ -517,7 +521,7 @@ impl AgentApi {
                 "List tab metadata (no body text)",
                 p.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
             ),
             info(
                 "read_document",
@@ -685,6 +689,34 @@ impl AgentApi {
                 p.can_read_body,
                 false,
                 body_reason.clone(),
+            ),
+            info(
+                "diff_tabs",
+                "Unified diff of two tabs (body grant; audited counts only, output capped)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "spell_check_tab",
+                "Spell-check a tab against the built-in dictionary plus caller words (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "fuzzy_rank_tabs",
+                "Fuzzy-rank tab titles against a query (metadata only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "sort_lines_mode",
+                "Sort lines in a tab by mode: natural, numeric, length, case_sensitive, case_insensitive (whole document; in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
             ),
             info(
                 "change_settings",
@@ -1522,6 +1554,163 @@ impl AgentApi {
         Ok(stats)
     }
 
+    /// Unified diff between two tabs' bodies. Needs the
+    /// body grant (the output *is* body text); the audit
+    /// entry carries counts only. Output is capped; the
+    /// third return value says whether it was truncated.
+    pub fn diff_tabs(
+        &mut self,
+        old_tab: usize,
+        new_tab: usize,
+        now: i64,
+    ) -> Result<(DiffStats, String, bool), String> {
+        self.body_gate("diff_tabs", old_tab, now)?;
+        self.doc_or_err("diff_tabs", old_tab, now)?;
+        self.doc_or_err("diff_tabs", new_tab, now)?;
+        let old_title = self.editor.tabs[old_tab].title();
+        let new_title = self.editor.tabs[new_tab].title();
+        let diff = diff_texts(
+            &self.editor.tabs[old_tab].text.clone(),
+            &self.editor.tabs[new_tab].text.clone(),
+        );
+        let stats = diff.stats();
+        let mut rendered = diff.render_unified(&old_title, &new_title, 3);
+        const MAX_DIFF_BYTES: usize = 64 * 1024;
+        let truncated = rendered.len() > MAX_DIFF_BYTES;
+        if truncated {
+            let mut end = MAX_DIFF_BYTES;
+            while end > 0 && !rendered.is_char_boundary(end) {
+                end -= 1;
+            }
+            rendered.truncate(end);
+            rendered.push_str("\n[diff truncated]\n");
+        }
+        self.log(
+            now,
+            "diff_tabs",
+            format!(
+                "diffed tabs {old_tab} and {new_tab}: {} deleted, {} inserted{}",
+                stats.deleted,
+                stats.inserted,
+                if truncated { " (output truncated)" } else { "" }
+            ),
+            true,
+            "no state changed",
+        );
+        Ok((stats, rendered, truncated))
+    }
+
+    /// Spell-check a tab against the built-in core
+    /// dictionary plus up to 1,000 caller-supplied words.
+    /// Needs the body grant (misspellings are body excerpts);
+    /// audit carries counts only, never the words.
+    pub fn spell_check_tab(
+        &mut self,
+        tab: usize,
+        extra_words: &[String],
+        now: i64,
+    ) -> Result<SpellReport, String> {
+        self.body_gate("spell_check_tab", tab, now)?;
+        self.doc_or_err("spell_check_tab", tab, now)?;
+        let mut dict = Dictionary::builtin();
+        for w in extra_words.iter().take(1_000) {
+            dict.add_word(w);
+        }
+        let report = check_text(&self.editor.tabs[tab].text.clone(), &dict);
+        self.log(
+            now,
+            "spell_check_tab",
+            format!(
+                "spell-checked tab {tab}: {} words, {} flagged{}",
+                report.words_checked,
+                report.misspellings.len(),
+                if report.truncated { " (truncated)" } else { "" }
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Fuzzy-rank tab titles (metadata only, `can_read`).
+    /// The query itself is never audited.
+    pub fn fuzzy_rank_tabs(
+        &mut self,
+        query: &str,
+        now: i64,
+    ) -> Result<Vec<(usize, String, i32)>, String> {
+        self.read_gate()?;
+        let titles: Vec<String> = self.editor.tabs.iter().map(|d| d.title()).collect();
+        let ranked = fuzzy_rank(query, &titles, 50);
+        let out: Vec<(usize, String, i32)> = ranked
+            .into_iter()
+            .map(|(i, m)| (i, titles[i].clone(), m.score))
+            .collect();
+        self.log(
+            now,
+            "fuzzy_rank_tabs",
+            format!(
+                "fuzzy-ranked {} tabs ({} query chars): {} matches",
+                titles.len(),
+                query.chars().count(),
+                out.len()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(out)
+    }
+
+    /// Sort a tab's lines under a named mode (see
+    /// `SortMode`), optionally dropping exact duplicates.
+    /// Document-scoped like `sort_lines`; in memory, undoable.
+    pub fn sort_lines_mode(
+        &mut self,
+        tab: usize,
+        mode: &str,
+        descending: bool,
+        unique: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("sort_lines_mode", confirmed, now)?;
+        let Some(mode) = SortMode::from_name(mode) else {
+            self.log(
+                now,
+                "sort_lines_mode",
+                "refused: unknown sort mode".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "unknown sort mode (natural, numeric, length, case_sensitive, case_insensitive)"
+                    .into(),
+            );
+        };
+        self.doc_or_err("sort_lines_mode", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let done = doc.sort_lines_mode(mode, descending, unique);
+        doc.reseed_multi();
+        self.log(
+            now,
+            "sort_lines_mode",
+            format!(
+                "sorted tab {tab} {title:?} by {} {} unique={unique}: {done}",
+                mode.name(),
+                if descending {
+                    "descending"
+                } else {
+                    "ascending"
+                }
+            ),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(done)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -2287,5 +2476,60 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, "invalid regex pattern");
         assert!(api.audit().iter().all(|e| !e.detail.contains("secretname")));
+    }
+
+    #[test]
+    fn leap4_verbs_gated_and_audited_without_text() {
+        let now = 1_700_000_300;
+        // Default grant: body verbs refuse, fuzzy (metadata) works.
+        let mut api = AgentApi::new(
+            editor_with("teh zebraunicorn\n"),
+            AgentPermissions::default(),
+        );
+        assert!(api.diff_tabs(0, 0, now).is_err());
+        assert!(api.spell_check_tab(0, &[], now).is_err());
+        assert!(api
+            .sort_lines_mode(0, "natural", false, false, true, now)
+            .is_err());
+        assert_eq!(api.fuzzy_rank_tabs("notes", now).unwrap().len(), 1);
+        // Body + control: verbs work; audit leaks no body text.
+        let perms = AgentPermissions {
+            can_control: true,
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("file10\nfile2\nteh zebraunicorn\n"), perms);
+        let report = api
+            .spell_check_tab(0, &["zebraunicorn".to_string()], now)
+            .unwrap();
+        let flagged: Vec<&str> = report
+            .misspellings
+            .iter()
+            .map(|m| m.word.as_str())
+            .collect();
+        assert_eq!(flagged, vec!["teh"]);
+        let (stats, rendered, truncated) = api.diff_tabs(0, 0, now).unwrap();
+        assert!(stats.is_identical() && !truncated);
+        assert!(rendered.starts_with("--- notes.txt"));
+        assert!(api
+            .sort_lines_mode(0, "natural", false, false, true, now)
+            .unwrap());
+        assert!(api.editor.tabs[0].text.starts_with("file2\nfile10\n"));
+        assert!(api
+            .sort_lines_mode(0, "bogus-mode", false, false, true, now)
+            .is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("zebraunicorn") && !e.detail.contains("teh")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "diff_tabs",
+            "spell_check_tab",
+            "fuzzy_rank_tabs",
+            "sort_lines_mode",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
     }
 }
