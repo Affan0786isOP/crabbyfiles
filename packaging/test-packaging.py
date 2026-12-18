@@ -25,6 +25,11 @@ where:
 - android/check-android.py passes, and fails on a fixture whose
   Protocol.kt frame kind drifts from crates/core/src/nearby.rs
   (static lockstep only -- Gradle/device build still owed);
+- the Store listing validator's unit tests pass, and its live
+  failure set is exactly the 4 known undersized-screenshot
+  items (recapture at >=1366x768 still owed; a new problem, or
+  a recapture fixing one, must update the pin deliberately --
+  the listing is not submittable and nothing is submitted);
 - packaging/check-workspace.py passes, and fails on fixtures
   with a desynced crate version and an unaccounted crates/
   directory (static metadata pin only -- cargo build remains
@@ -285,6 +290,33 @@ def test_checker(rows, tmp):
     proc = android_on_fixture()
     check(proc.returncode == 1 and "FRAME_ACK" in proc.stdout,
           "android lockstep check fails on drifted FRAME_ACK")
+    proc = run([sys.executable,
+                "packaging/windows/store-listing/"
+                "test_validate_store_listing.py"])
+    check(proc.returncode == 0,
+          "store listing validator unit tests pass")
+    proc = run([sys.executable,
+                "packaging/windows/store-listing/"
+                "validate-store-listing.py"])
+    fails = sorted(line.strip()[len("FAIL: "):]
+                   for line in proc.stdout.splitlines()
+                   if line.strip().startswith("FAIL: "))
+    known = sorted(
+        f"screenshot {path} is {size}; Store desktop "
+        "screenshots must be 1366x768..3840x2160 (recapture "
+        "at a larger window size)"
+        for path, size in [
+            ("screenshots/file-explorer/views-themes/light.png",
+             "1180x760"),
+            ("screenshots/file-explorer/explorer-depth/"
+             "batch-rename-dark.png", "1280x820"),
+            ("screenshots/file-explorer/archive/archive.png",
+             "1280x900"),
+            ("screenshots/file-explorer/views-themes/"
+             "grid-thumbnails-glass.png", "1180x760")])
+    check(proc.returncode == 1 and fails == known,
+          "store listing live failures are exactly the 4 known "
+          f"undersized screenshots (got {fails})")
     proc = run([sys.executable, "examples/check-examples.py"])
     check(proc.returncode == 0,
           f"example plugin lockstep check passes ({proc.stdout.strip()})")
@@ -834,7 +866,11 @@ def test_workflow_wiring():
                 # smoke pin: scripts + ci.yml invocation vs
                 # settings.rs keys/env; all sides trigger.
                 ".github/scripts/**", ".github/workflows/ci.yml",
-                "crates/app/src/settings.rs"]
+                "crates/app/src/settings.rs",
+                # store-listing validator pins the referenced
+                # explorer screenshots' sizes; recapturing one
+                # must trigger the known-failures pin above.
+                "screenshots/file-explorer/**"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and
@@ -846,6 +882,9 @@ def test_workflow_wiring():
           "+ SHA256SUMS generator tests (not ISCC)")
     check("check-android.py" in wf,
           "packaging.yml Linux job runs android lockstep check")
+    check("test_validate_store_listing.py" in wf,
+          "packaging.yml Linux job runs store listing "
+          "validator unit tests")
     check("check-examples.py" in wf,
           "packaging.yml Linux job runs example plugin lockstep check")
     check("check-brand.py" in wf,
