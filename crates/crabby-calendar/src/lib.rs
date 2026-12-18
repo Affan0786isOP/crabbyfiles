@@ -51,6 +51,21 @@ pub use itip::{
     imip_subject, parse_itip, plan_itip, ItipAction, ItipMessage, ItipMethod, ItipOutcome,
     ItipProposal, ProposalKind as ItipProposalKind, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
+pub mod outbound;
+pub use outbound::{
+    attendee_line_with_scheduling, build_add_document, build_cancel_occurrence_document,
+    build_counter_document, build_decline_counter_document, build_outbound_document,
+    build_publish_document, classify_change, documents_for_plan, freebusy_from_schedule_response,
+    freebusy_query_request, inbox_query_request, is_plausible_address, known_status_description,
+    normalize_outbound_address, parse_attendee_scheduling, parse_request_status,
+    parse_schedule_response, parse_scheduling_discovery, parse_valarm_details, partition_addresses,
+    plan_email_alarms, plan_outbound, safe_attach_uri, schedule_post_request, schedule_tag_header,
+    scheduling_discovery_request, validate_alarm_detail, AlarmDetail, AttendeeScheduling,
+    ChangeKind, EmailAlarmDraft, EmailAlarmPlan, OutboundAction, OutboundPlan, RecipientPlan,
+    RequestStatus, ScheduleAgent, ScheduleRecipientResult, SchedulingEndpoints,
+    MAX_EMAIL_ALARM_DRAFTS, MAX_OUTBOUND_RECIPIENTS, MAX_SCHEDULE_RESPONSE_BYTES,
+    MAX_SCHEDULE_RESULTS, MAX_VALARM_DETAILS,
+};
 pub mod journal;
 pub use journal::{
     journal_between, journal_category_counts, journal_on, journal_streak_days, parse_journal,
