@@ -23,10 +23,79 @@ use std::path::Path;
 pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
 
 fn read_bounded(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
+    // No-follow, non-blocking open: a symlinked prefs file is
+    // not read through (save replaces it by rename, so load
+    // must not trust a target save would never write), and a
+    // fifo at the prefs path refuses instead of blocking on
+    // open. Defaults cover every refusal.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW | O_NONBLOCK raw values (no libc dep):
+        // Linux/Android vs macOS/BSD, as in crabby-calendar.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
     file.take(MAX_PREFS_BYTES).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Every existing component of `parent` must be a plain
+/// directory: `create_dir_all` plus temp+rename below a
+/// symlinked component would land the prefs inside the link
+/// target, not where the spelled path says. macOS's own
+/// /tmp, /var and /etc links to their canonical /private
+/// targets are exempt so state under a runner temp dir keeps
+/// working.
+fn check_parent_components(parent: &Path) -> std::io::Result<()> {
+    let mut cur = std::path::PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        let Ok(md) = std::fs::symlink_metadata(&cur) else {
+            continue; // not created yet; create_dir_all makes it
+        };
+        if md.file_type().is_symlink() {
+            if is_macos_canonical_link(&cur) {
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("prefs directory component is a symlink: {}", cur.display()),
+            ));
+        }
+        if !md.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "prefs directory component is not a directory: {}",
+                    cur.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_macos_canonical_link(path: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(path) else {
+        return false;
+    };
+    matches!(
+        (path.to_str(), target.to_str()),
+        (Some("/tmp"), Some("private/tmp"))
+            | (Some("/var"), Some("private/var"))
+            | (Some("/etc"), Some("private/etc"))
+    )
 }
 
 /// Write via a fresh, exclusively-created temp file, then
@@ -35,7 +104,12 @@ fn read_bounded(path: &Path) -> Option<String> {
 fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
+            check_parent_components(parent)?;
             std::fs::create_dir_all(parent)?;
+            // Re-check after creation: a component swapped for
+            // a symlink between the preflight and mkdir must
+            // not redirect the temp+rename either.
+            check_parent_components(parent)?;
         }
     }
     let file_name = path
@@ -550,6 +624,56 @@ mod hostile_tests {
         std::fs::remove_file(&planted).unwrap();
         prefs.save_to(&path).unwrap();
         assert_eq!(LockPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_symlinked_parent_and_load_never_follows() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-lock-prefs-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "untouched").unwrap();
+        // Save through a symlinked parent component refuses and
+        // creates nothing in the link target.
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::os::unix::fs::symlink(&victim, state.join("crabby")).unwrap();
+        let prefs = LockPrefs::default();
+        assert!(prefs
+            .save_to(&state.join("crabby").join("prefs.txt"))
+            .is_err());
+        assert!(!victim.join("prefs.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+            "untouched"
+        );
+        // A symlinked prefs file is not read through on load:
+        // valid prefs at the target still load as defaults.
+        let target = victim.join("real-prefs.txt");
+        let mut marked = LockPrefs::default();
+        marked.policy.idle_minutes = None;
+        marked.save_to(&target).unwrap();
+        assert_eq!(LockPrefs::load_from(&target), marked);
+        let link = base.join("prefs.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(LockPrefs::load_from(&link), LockPrefs::default());
+        // A fifo at the prefs path refuses instead of blocking.
+        let fifo = base.join("fifo-prefs.txt");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made {
+            assert_eq!(LockPrefs::load_from(&fifo), LockPrefs::default());
+        }
+        // Plain parent still saves and loads.
+        let plain = base.join("plain").join("prefs.txt");
+        prefs.save_to(&plain).unwrap();
+        assert_eq!(LockPrefs::load_from(&plain), prefs);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
