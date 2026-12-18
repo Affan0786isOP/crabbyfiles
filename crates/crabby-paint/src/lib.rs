@@ -8,8 +8,13 @@
 //! saturation/hue-shift/levels/gamma/posterize/threshold
 //! over the composite beneath, gated by
 //! visibility/opacity/mask), a tone histogram with
-//! auto-levels, and destructive emboss/edge-detect/pixelate
-//! neighbourhood effects,
+//! auto-levels, and destructive emboss/edge-detect/pixelate/
+//! Gaussian-blur/median/noise/vignette neighbourhood effects,
+//! per-pixel selection masks (ellipse/lasso/magic-wand,
+//! combine/grow/shrink/feather, masked fill/clear/extract),
+//! palette interchange/extraction/quantizing (GIMP `.gpl`,
+//! hex/HSL, median-cut, Floyd-Steinberg dither), and conic/
+//! diamond/repeating/reflecting/dithered gradients,
 //! bounded undo history, PNG/BMP export,
 //! engine-decoder image import, and a semantic agent API
 //! with permissions and audit.
@@ -39,8 +44,12 @@
 //! brush/eraser paint beneath text objects and destructive
 //! adjustments do not affect them (adjustment layers above a
 //! text layer do adjust its flattened glyphs, non-destructively),
-//! blur/sharpen/emboss/edge-detect/pixelate and
-//! histogram-driven auto-levels are destructive-only, an adjustment layer's blend
+//! blur/sharpen/emboss/edge-detect/pixelate/Gaussian-blur/
+//! median/noise/vignette and
+//! histogram-driven auto-levels are destructive-only, selection
+//! masks act on one canvas's pixels (not text/layer masks),
+//! `.gpl` palettes are opaque RGB, and palette extraction
+//! ignores under-half-alpha pixels, an adjustment layer's blend
 //! mode is ignored, PNG
 //! export uses the shared suite-ui encoder (filtered,
 //! compressed), and the agent API is a library facade, not a
@@ -51,7 +60,9 @@ pub mod canvas;
 pub mod document;
 pub mod font_picker;
 pub mod paint_ops;
+pub mod palette;
 pub mod project;
+pub mod selection_mask;
 pub mod strings;
 pub mod text_tool;
 pub use crabby_suite_ui::png;
@@ -67,14 +78,19 @@ pub use document::{
 };
 pub use font_picker::{FontCatalog, FontFamily, FontPicker, ResolvedFont};
 pub use paint_ops::{
-    gradient_color, gradient_fill, stroke_dynamic, BrushDynamics, GradientKind, Stabilizer,
-    StrokePoint, MAX_STROKE_STAMPS,
+    gradient_color, gradient_fill, gradient_fill_ex, stroke_dynamic, BrushDynamics, GradientKind,
+    GradientRepeat, Stabilizer, StrokePoint, MAX_STROKE_STAMPS,
+};
+pub use palette::{
+    color_distance, extract_palette, format_hex_color, format_hex_color_argb, hsl_to_argb,
+    parse_hex_color, rgb_to_hsl, sanitize_palette_name, Palette, MAX_GPL_BYTES, MAX_PALETTE_COLORS,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use project::{
     decode_project, encode_project, is_project, save_project_file, try_encode_project,
     PROJECT_EXTENSION,
 };
+pub use selection_mask::{CombineOp, SelectionMask, MAX_MASK_RADIUS, MAX_POLYGON_POINTS};
 pub use text_tool::{
     clamp_text_size, commit_entry, commit_entry_with_font, entry_from_object, make_text_object,
     make_text_object_ui_font, measure_entry, rasterize_entry, CandidateList, CompositionState,

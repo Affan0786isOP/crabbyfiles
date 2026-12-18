@@ -366,7 +366,7 @@ impl AgentApi {
             ActionInfo {
                 name: "apply_filter",
                 description:
-                    "invert / grayscale / sepia / blur / sharpen / emboss / edge-detect / pixelate / posterize / threshold / auto-levels / flip / rotate (undoable)",
+                    "invert / grayscale / sepia / blur / gaussian-blur / median / vignette / sharpen / emboss / edge-detect / pixelate / posterize / threshold / auto-levels / flip / rotate (undoable)",
                 allowed: self.permissions.can_control,
                 requires_confirmation: control_confirmation,
                 reason: control_reason,
@@ -629,6 +629,9 @@ impl AgentApi {
                 | "posterize"
                 | "threshold"
                 | "auto-levels"
+                | "gaussian-blur"
+                | "median"
+                | "vignette"
         ) {
             let shown = sanitize(name, 64);
             self.log(
@@ -662,6 +665,12 @@ impl AgentApi {
             "auto-levels" => {
                 self.canvas.auto_levels(0.001);
             }
+            // Fixed presets, as above: sigma 2 Gaussian,
+            // radius-1 median despeckle, half-strength
+            // vignette feathered from mid-radius.
+            "gaussian-blur" => self.canvas.gaussian_blur(2.0),
+            "median" => self.canvas.median_filter(1),
+            "vignette" => self.canvas.vignette(0.5, 0.5),
             _ => self.canvas.rotate_90_cw(),
         }
         self.log(
@@ -1134,6 +1143,9 @@ mod tests {
             "posterize",
             "threshold",
             "auto-levels",
+            "gaussian-blur",
+            "median",
+            "vignette",
         ] {
             let mut api = control_api();
             api.apply_filter(name, true, 7).unwrap();

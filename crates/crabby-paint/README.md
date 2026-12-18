@@ -195,7 +195,7 @@ tool shortcuts.
 
 - `canvas` — ARGB raster canvas: alpha-blended brush stamps
   and gap-free strokes, spray, shapes, gradient, tolerance
-  flood fill, selection regions, adjustments, HSV/harmony
+  flood fill, selection regions, adjustments (incl. Gaussian blur, median despeckle, seeded noise, vignette), HSV/harmony
   colour math, BMP encoder, engine decoder import, seeded
   demo artwork drawn with the same primitives. Geometry is
   clipped to the canvas (huge/off-canvas drag boxes and
@@ -225,11 +225,30 @@ tool shortcuts.
   with diacritic folding; a no-match search selects nothing
   rather than confirming a hidden family).
 - `paint_ops` — brush dynamics (pressure/velocity/taper/
-  spacing/stabilizer) and multi-stop gradient fills. Dynamic
-  strokes clip each segment to the canvas before
+  spacing/stabilizer) and multi-stop gradient fills (linear/
+  radial/conic/diamond, clamp/repeat/reflect tiling with a
+  cycle count, optional Bayer dither against banding).
+  Dynamic strokes clip each segment to the canvas before
   interpolating, count only stamps actually laid, never
   double-stamp the endpoint, and cap at 262144 stamps;
   gradient stops are sorted once per fill, not per pixel.
+- `selection_mask` — per-pixel selection coverage: ellipse,
+  lasso polygon (even-odd), magic wand (contiguous or
+  select-by-colour, tolerance against the seed colour),
+  combine (add/subtract/intersect), invert, grow/shrink
+  (square morphology), feather (box-blur ramp), bounds, and
+  coverage-weighted masked fill/clear/extract plus global
+  colour replace and radius-averaged eyedropper sampling.
+  Masks act on one canvas's pixels only (not text objects
+  or layer masks); hostile geometry is capped/refused.
+- `palette` — GIMP `.gpl` palette import/export (defensive
+  parse: size/colour caps, strict channels, line-numbered
+  errors; opaque RGB, as the format has no alpha), hex
+  colour and HSL conversion, redmean nearest colour,
+  median-cut palette extraction (deterministic, sample-
+  capped, ignores under-half-alpha pixels), and quantize-
+  to-palette with optional Floyd-Steinberg dithering,
+  preserving alpha.
 - `project` — layered `.crabbypaint` format (defensive decode:
   caps, bounds checks, checksum, strict field values; corrupt
   or newer-version files are rejected with the reason;
