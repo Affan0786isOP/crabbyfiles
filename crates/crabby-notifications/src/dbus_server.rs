@@ -28,7 +28,15 @@
 //!   so the wire path is exercised end to end. Merging the GUI
 //!   center and the server center is the next slice.
 
-use crate::model::{Center, CloseReason};
+use crate::model::{sanitize_text, Center, CloseReason};
+
+/// Caps for sender-controlled Notify payloads and server-side
+/// queues: a hostile bus client must not grow server memory
+/// or flood the event log / signal queue.
+pub const MAX_NOTIFY_ACTIONS: usize = 16; // flat key/label strings
+pub const MAX_NOTIFY_HINTS: usize = 64;
+pub const MAX_EVENT_LOG: usize = 256;
+pub const MAX_PENDING_SIGNALS: usize = 1024;
 use crate::platform_bridge::{
     dbus_capabilities, dbus_notify_to_new, DBusNotifyParams, DBUS_INTERFACE, DBUS_OBJECT_PATH,
     SERVER_NAME, SERVER_VENDOR, SERVER_VERSION, SPEC_VERSION,
@@ -127,13 +135,16 @@ fn as_str(v: &Value) -> Option<&str> {
 }
 
 fn hint<'a>(hints: &'a [Value], key: &str) -> Option<&'a Value> {
-    hints.iter().find_map(|item| match item {
-        Value::DictEntry(k, v) if as_str(k) == Some(key) => match &**v {
-            Value::Variant { value, .. } => Some(&**value),
-            other => Some(other),
-        },
-        _ => None,
-    })
+    hints
+        .iter()
+        .take(MAX_NOTIFY_HINTS)
+        .find_map(|item| match item {
+            Value::DictEntry(k, v) if as_str(k) == Some(key) => match &**v {
+                Value::Variant { value, .. } => Some(&**value),
+                other => Some(other),
+            },
+            _ => None,
+        })
 }
 
 pub struct NotificationServer {
@@ -168,9 +179,27 @@ impl NotificationServer {
         std::mem::take(&mut self.pending_signals)
     }
 
+    fn push_signal(&mut self, signal: OutgoingSignal) {
+        if self.pending_signals.len() >= MAX_PENDING_SIGNALS {
+            self.pending_signals
+                .drain(..self.pending_signals.len() - (MAX_PENDING_SIGNALS - 1));
+        }
+        self.pending_signals.push(signal);
+    }
+
+    /// Bounded, redacted event log: callers pass ids/app slugs
+    /// only, never summaries or bodies.
+    fn push_log(&mut self, line: String) {
+        if self.event_log.len() >= MAX_EVENT_LOG {
+            self.event_log
+                .drain(..self.event_log.len() - (MAX_EVENT_LOG - 1));
+        }
+        self.event_log.push(sanitize_text(&line, 240, false));
+    }
+
     fn queue_closed(&mut self, id: u64, reason: &CloseReason) {
         self.resident_ids.remove(&id);
-        self.pending_signals.push(OutgoingSignal {
+        self.push_signal(OutgoingSignal {
             member: "NotificationClosed",
             args: vec![Value::UInt32(id as u32), Value::UInt32(reason.dbus_code())],
         });
@@ -190,15 +219,17 @@ impl NotificationServer {
         if !exists {
             return Err(format!("notification {id} has no action {action_id:?}"));
         }
-        self.pending_signals.push(OutgoingSignal {
+        self.push_signal(OutgoingSignal {
             member: "ActionInvoked",
             args: vec![
                 Value::UInt32(id as u32),
                 Value::String(action_id.to_string()),
             ],
         });
-        self.event_log
-            .push(format!("action {action_id:?} invoked on notification {id}"));
+        self.push_log(format!(
+            "action {:?} invoked on notification {id}",
+            sanitize_text(action_id, 64, false)
+        ));
         if self.resident_ids.contains(&id) && action_id != "default" {
             return Ok(()); // resident: stays live, signal only
         }
@@ -212,7 +243,7 @@ impl NotificationServer {
         let closed = self.center.dismiss(id, now_unix);
         if closed {
             self.queue_closed(id, &CloseReason::Dismissed);
-            self.event_log.push(format!("notification {id} dismissed"));
+            self.push_log(format!("notification {id} dismissed"));
         }
         closed
     }
@@ -222,7 +253,7 @@ impl NotificationServer {
         let ids = self.center.expire_due_ids(now_unix);
         for id in &ids {
             self.queue_closed(*id, &CloseReason::Expired);
-            self.event_log.push(format!("notification {id} expired"));
+            self.push_log(format!("notification {id} expired"));
         }
         ids.len()
     }
@@ -245,10 +276,13 @@ impl NotificationServer {
         };
         let action_pairs: Vec<String> = match &args[5] {
             Value::Array { items, .. } => {
+                // Bounded count and per-string length: extra
+                // pairs beyond the model cap are ignored, not
+                // cloned wholesale.
                 let mut out = Vec::new();
-                for item in items {
+                for item in items.iter().take(MAX_NOTIFY_ACTIONS) {
                     match as_str(item) {
-                        Some(s) => out.push(s.to_string()),
+                        Some(s) => out.push(crate::platform_bridge::bounded(s, 128)),
                         None => return invalid_args("Notify actions must be strings"),
                     }
                 }
@@ -264,18 +298,23 @@ impl NotificationServer {
             Value::Int32(v) => *v,
             _ => return invalid_args("Notify expire_timeout must be int32"),
         };
+        let bounded = crate::platform_bridge::bounded;
         let params = DBusNotifyParams {
-            app_name: app_name.to_string(),
+            app_name: bounded(app_name, 256),
             replaces_id,
-            app_icon: app_icon.to_string(),
-            summary: summary.to_string(),
-            body: body.to_string(),
+            // Icon is accepted and ignored; do not retain a
+            // sender-sized copy of it.
+            app_icon: bounded(app_icon, 256),
+            summary: bounded(summary, 512),
+            body: bounded(body, 8192),
             action_pairs,
             urgency_hint: match hint(hints, "urgency") {
                 Some(Value::Byte(b)) => Some(*b),
                 _ => None,
             },
-            category_hint: hint(hints, "category").and_then(as_str).map(str::to_string),
+            category_hint: hint(hints, "category")
+                .and_then(as_str)
+                .map(|c| bounded(c, 256)),
             expire_timeout_ms,
         };
         let mut new = dbus_notify_to_new(&params);
@@ -283,7 +322,9 @@ impl NotificationServer {
         // app_name is display text that may be localized.
         if let Some(entry) = hint(hints, "desktop-entry").and_then(as_str) {
             if !entry.trim().is_empty() {
-                new.app_id = crate::platform_bridge::slugify_app_id(entry);
+                new.app_id = crate::platform_bridge::slugify_app_id(
+                    &crate::platform_bridge::bounded(entry, 256),
+                );
             }
         }
         let transient = matches!(hint(hints, "transient"), Some(Value::Bool(true)));
@@ -297,19 +338,30 @@ impl NotificationServer {
                     } else {
                         self.resident_ids.remove(&id);
                     }
-                    self.event_log.push(format!(
-                        "notify id={id} app={:?} summary={:?} delivery={}{}",
-                        params.app_name,
-                        params.summary,
+                    // Redacted log: id + app slug + delivery,
+                    // never the summary (message content).
+                    self.push_log(format!(
+                        "notify id={id} app={} delivery={}{}",
+                        sanitize_text(
+                            &self
+                                .center
+                                .get(id)
+                                .map(|n| n.app_id.clone())
+                                .unwrap_or_default(),
+                            128,
+                            false
+                        ),
                         outcome.delivery.label(),
                         if transient { " transient" } else { "" }
                     ));
                 } else {
-                    self.event_log.push(format!(
-                        "notify suppressed app={:?} summary={:?}",
-                        params.app_name, params.summary
-                    ));
+                    self.push_log("notify suppressed".to_string());
                 }
+                // Resident ids for items closed by other paths
+                // (clear-all, cap eviction) must not accumulate.
+                let live: std::collections::HashSet<u64> =
+                    self.center.items().iter().map(|n| n.id).collect();
+                self.resident_ids.retain(|rid| live.contains(rid));
                 Reply::Return(vec![Value::UInt32(id as u32)])
             }
             Err(e) => invalid_args(e),
@@ -327,7 +379,7 @@ impl NotificationServer {
                 name: "org.freedesktop.DBus.Error.UnknownObject",
                 message: format!(
                     "no object at {}",
-                    msg.fields.path.as_deref().unwrap_or("<none>")
+                    sanitize_text(msg.fields.path.as_deref().unwrap_or("<none>"), 128, false)
                 ),
             };
         }
@@ -339,13 +391,12 @@ impl NotificationServer {
         };
         match (interface, member) {
             (DBUS_INTERFACE, "Notify") => self.notify(&args, now_unix),
-            (DBUS_INTERFACE, "CloseNotification") => match args.first() {
-                Some(Value::UInt32(id)) => {
+            (DBUS_INTERFACE, "CloseNotification") => match args.as_slice() {
+                [Value::UInt32(id)] => {
                     let id = u64::from(*id);
                     if self.center.close_by_call(id, now_unix) {
                         self.queue_closed(id, &CloseReason::ClosedByCall);
-                        self.event_log
-                            .push(format!("notification {id} closed by app"));
+                        self.push_log(format!("notification {id} closed by app"));
                     }
                     Reply::Return(vec![])
                 }
@@ -376,7 +427,11 @@ impl NotificationServer {
             },
             _ => Reply::Error {
                 name: "org.freedesktop.DBus.Error.UnknownMethod",
-                message: format!("no method {interface}.{member}"),
+                message: format!(
+                    "no method {}.{}",
+                    sanitize_text(interface, 128, false),
+                    sanitize_text(member, 128, false)
+                ),
             },
         }
     }
@@ -551,6 +606,55 @@ mod tests {
         assert_eq!(signals[1].args, vec![Value::UInt32(1), Value::UInt32(3)]);
         assert!(server.center.get(1).is_none());
         assert!(server.invoke_action(1, "show", 1011).is_err());
+    }
+
+    #[test]
+    fn hostile_notify_is_bounded_and_log_redacted() {
+        let mut server = NotificationServer::default();
+        let big = "s".repeat(200_000);
+        let mut args = notify_args(
+            (0..1000).map(|_| "k").collect(),
+            (0..1000)
+                .map(|i| hint_pair(&format!("hint{i}"), Value::String(big.clone())))
+                .collect(),
+        );
+        args[0] = Value::String(big.clone());
+        args[3] = Value::String(format!("Secret summary {big}"));
+        args[4] = Value::String(big);
+        let reply = server.handle_message(&call("Notify", args), 1000);
+        assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
+        let n = &server.center.items()[0];
+        assert!(n.title.chars().count() <= 120);
+        assert!(n.body.chars().count() <= 1000);
+        assert!(n.actions.len() <= 5);
+        assert!(
+            server
+                .event_log
+                .iter()
+                .all(|l| !l.contains("Secret summary")),
+            "event log must not carry summaries: {:?}",
+            server.event_log
+        );
+        // Flood: log and signal queues stay capped.
+        for i in 0..600 {
+            let mut a = notify_args(vec![], vec![]);
+            a[3] = Value::String(format!("Flood {i}"));
+            server.handle_message(&call("Notify", a), 1000 + i);
+            if let Some(id) = server.center.items().first().map(|n| n.id) {
+                server.dismiss(id, 1000 + i);
+            }
+        }
+        assert!(server.event_log.len() <= MAX_EVENT_LOG);
+        assert!(server.drain_signals().len() <= MAX_PENDING_SIGNALS);
+        // CloseNotification with extra args is invalid.
+        let reply = server.handle_message(
+            &call(
+                "CloseNotification",
+                vec![Value::UInt32(1), Value::UInt32(2)],
+            ),
+            2000,
+        );
+        assert!(matches!(reply, Reply::Error { .. }), "{reply:?}");
     }
 
     #[test]

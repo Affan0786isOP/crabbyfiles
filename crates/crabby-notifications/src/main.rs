@@ -125,6 +125,13 @@ impl App {
             None
         };
         let selected = center.items().first().map(|n| n.id);
+        // Record the store mtime we just loaded so the first
+        // external --post/--serve-dbus write is actually seen
+        // as a change and reloaded (previously the first change
+        // only primed the mtime and was silently missed).
+        let store_mtime = store_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
         Self {
             kind,
             tab: 0,
@@ -143,7 +150,7 @@ impl App {
             test_counter: 0,
             collapsed_groups: std::collections::HashSet::new(),
             locale: Locale::En,
-            store_mtime: None,
+            store_mtime,
         }
     }
 
@@ -243,7 +250,7 @@ impl App {
             ),
         ];
         let (app_id, app_name, title, body, urgency) = SAMPLES[self.test_counter % SAMPLES.len()];
-        self.test_counter += 1;
+        self.test_counter = self.test_counter.saturating_add(1);
         let now = self.now();
         let mut new = NewNotification::new(app_id, app_name, title, body)
             .urgency(urgency)
@@ -1948,8 +1955,26 @@ fn parse_args() -> Result<Args, String> {
         summary: false,
         dump_a11y: false,
     };
+    // Bounded argv: count and per-argument length caps, and
+    // error messages never echo a hostile value wholesale.
+    fn echo(v: &str) -> String {
+        let capped: String = v.chars().take(64).collect();
+        if v.chars().count() > 64 {
+            format!("{capped:?}...")
+        } else {
+            format!("{capped:?}")
+        }
+    }
     let mut it = std::env::args().skip(1);
+    let mut seen = 0usize;
     while let Some(arg) = it.next() {
+        seen += 1;
+        if seen > 64 {
+            return Err("too many arguments (try --help)".into());
+        }
+        if arg.len() > 16_384 {
+            return Err("argument too long".into());
+        }
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
@@ -1960,6 +1985,13 @@ fn parse_args() -> Result<Args, String> {
                     .clone()
                     .or_else(|| it.next())
                     .ok_or_else(|| format!("{name} needs a value"))
+                    .and_then(|v| {
+                        if v.len() > 16_384 {
+                            Err(format!("{name} value too long"))
+                        } else {
+                            Ok(v)
+                        }
+                    })
             };
         match key.as_str() {
             "--help" | "-h" => a.help = true,
@@ -1969,7 +2001,7 @@ fn parse_args() -> Result<Args, String> {
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
-                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                        .ok_or_else(|| format!("unknown theme {} (light|dark|glass)", echo(&v)))?,
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
@@ -1980,7 +2012,7 @@ fn parse_args() -> Result<Args, String> {
                     "history" => 1,
                     "apps" => 2,
                     "platform" => 3,
-                    _ => return Err(format!("unknown tab {v:?}")),
+                    _ => return Err(format!("unknown tab {}", echo(&v))),
                 });
             }
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
@@ -1988,21 +2020,21 @@ fn parse_args() -> Result<Args, String> {
                 let v = value(&mut it, "--focus")?;
                 a.focus = Some(
                     FocusMode::parse(&v)
-                        .ok_or_else(|| format!("unknown focus {v:?} (off|dnd|focus)"))?,
+                        .ok_or_else(|| format!("unknown focus {} (off|dnd|focus)", echo(&v)))?,
                 );
             }
             "--dialog" => {
                 let v = value(&mut it, "--dialog")?;
                 match v.to_ascii_lowercase().as_str() {
                     "details" | "clear" => a.dialog = Some(v.to_ascii_lowercase()),
-                    _ => return Err(format!("unknown dialog {v:?} (details|clear)")),
+                    _ => return Err(format!("unknown dialog {} (details|clear)", echo(&v))),
                 }
             }
             "--locale" => {
                 let v = value(&mut it, "--locale")?;
                 a.locale = Some(
                     Locale::parse(&v)
-                        .ok_or_else(|| format!("unknown locale {v:?} (en|fr|de|es)"))?,
+                        .ok_or_else(|| format!("unknown locale {} (en|fr|de|es)", echo(&v)))?,
                 );
             }
             "--summary" => a.summary = true,
@@ -2026,8 +2058,9 @@ fn parse_args() -> Result<Args, String> {
             }
             "--urgency" => {
                 let v = value(&mut it, "--urgency")?;
-                a.post.get_or_insert_with(PostArgs::default).urgency =
-                    Some(Urgency::parse(&v).ok_or_else(|| format!("unknown urgency {v:?}"))?);
+                a.post.get_or_insert_with(PostArgs::default).urgency = Some(
+                    Urgency::parse(&v).ok_or_else(|| format!("unknown urgency {}", echo(&v)))?,
+                );
             }
             "--group" => {
                 let v = value(&mut it, "--group")?;
@@ -2037,7 +2070,7 @@ fn parse_args() -> Result<Args, String> {
                 let v = value(&mut it, "--category")?;
                 a.post.get_or_insert_with(PostArgs::default).category = Some(v);
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => return Err(format!("unknown argument {} (try --help)", echo(other))),
         }
     }
     Ok(a)
@@ -2106,11 +2139,30 @@ fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
     // ActionInvoked is reachable end to end without the GUI.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::stdin().lock().lines() {
-            match line {
-                Ok(line) => {
-                    if tx.send(line).is_err() {
+        use std::io::{BufRead, Read};
+        // Bounded line reads: a hostile stdin cannot force an
+        // unbounded allocation with one endless line.
+        let mut reader = std::io::stdin().lock();
+        loop {
+            let mut line = String::new();
+            match reader.by_ref().take(4097).read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line.len() > 4096 {
+                        // Drain the rest of the overlong line.
+                        let mut sink = String::new();
+                        while !line.ends_with('\n') {
+                            sink.clear();
+                            match reader.by_ref().take(4096).read_line(&mut sink) {
+                                Ok(0) => break,
+                                Ok(_) => line = sink.clone(),
+                                Err(_) => break,
+                            }
+                        }
+                        if tx.send("__overlong__".to_string()).is_err() {
+                            break;
+                        }
+                    } else if tx.send(line).is_err() {
                         break;
                     }
                 }
@@ -2143,11 +2195,11 @@ fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
             let result = match parts.as_slice() {
                 ["action", id, key] => id
                     .parse::<u64>()
-                    .map_err(|_| format!("bad id {id:?}"))
+                    .map_err(|_| "bad id".to_string())
                     .and_then(|id| server.invoke_action(id, key, now)),
                 ["dismiss", id] => id
                     .parse::<u64>()
-                    .map_err(|_| format!("bad id {id:?}"))
+                    .map_err(|_| "bad id".to_string())
                     .and_then(|id| {
                         if server.dismiss(id, now) {
                             Ok(())
@@ -2156,9 +2208,8 @@ fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
                         }
                     }),
                 [] => Ok(()),
-                _ => Err(format!(
-                    "unknown command {line:?} (action <id> <key> | dismiss <id>)"
-                )),
+                ["__overlong__"] => Err("command line too long".to_string()),
+                _ => Err("unknown command (action <id> <key> | dismiss <id>)".to_string()),
             };
             if let Err(e) = result {
                 eprintln!("crabby-notifications: {e}");
@@ -2187,8 +2238,14 @@ fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
             std::time::Duration::from_millis(500),
             now,
         ) {
-            Ok(_) => {
-                save_store(&server);
+            Ok(handled) => {
+                // Only persist on actual change (handled call
+                // or expiry events): rewriting the shared store
+                // twice a second clobbers concurrent GUI/--post
+                // writes for no reason.
+                if handled || !server.event_log.is_empty() {
+                    save_store(&server);
+                }
                 for line in server.event_log.drain(..) {
                     println!("{line}");
                 }
@@ -2364,7 +2421,10 @@ fn main() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        std::fs::write(&path, png).expect("write screenshot png");
+        if let Err(e) = std::fs::write(&path, png) {
+            eprintln!("crabby-notifications: could not write screenshot: {e}");
+            std::process::exit(1);
+        }
         println!("rendered {path} ({w}x{h})");
         return;
     }

@@ -14,6 +14,9 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
+        if s.len() > 16 {
+            return None; // bounded: never lowercase hostile input whole
+        }
         match s.to_ascii_lowercase().split(['-', '_']).next()? {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
@@ -125,6 +128,7 @@ mod tests {
         assert_eq!(Locale::parse("fr-FR"), Some(Locale::Fr));
         assert_eq!(Locale::parse("de_DE"), Some(Locale::De));
         assert_eq!(Locale::parse("xx"), None);
+        assert_eq!(Locale::parse(&"fr".repeat(10_000)), None);
         for loc in [Locale::En, Locale::Fr, Locale::De, Locale::Es] {
             assert_eq!(loc.tabs().len(), 4);
             assert!(!loc.t("do_not_disturb").is_empty());

@@ -8,14 +8,19 @@
 use std::path::Path;
 
 use crate::model::{
-    sanitize_text, AppPermission, Center, CloseReason, FocusMode, HistoryEntry, Notification,
-    NotificationAction, QuietHours, Source, Urgency, DEFAULT_MAX_HISTORY, DEFAULT_MAX_ITEMS,
-    MAX_ACTIONS, MAX_BODY_CHARS, MAX_TITLE_CHARS,
+    clamp_timestamp, sanitize_text, AppPermission, Center, CloseReason, FocusMode, HistoryEntry,
+    Notification, NotificationAction, QuietHours, Source, Urgency, DEFAULT_MAX_HISTORY,
+    DEFAULT_MAX_ITEMS, MAX_ACTIONS, MAX_BODY_CHARS, MAX_NOTIFICATION_ID, MAX_PERMISSIONS,
+    MAX_TITLE_CHARS,
 };
 
 /// Hard cap on the shared store file; a hostile/corrupt store
 /// must not be slurped unbounded into every poster/GUI.
 pub const MAX_STORE_BYTES: u64 = 4 * 1024 * 1024;
+/// Longest legitimate store line (escaped 1000-char body plus
+/// every other capped field) is well under this; longer lines
+/// are skipped without splitting/allocating their fields.
+pub const MAX_STORE_LINE_BYTES: usize = 16 * 1024;
 use crate::schedule::{days_tag, parse_days, FocusSchedule, ScheduleSet};
 
 const HEADER: &str = "crabby-notifications 1";
@@ -27,10 +32,16 @@ fn esc(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
-fn unesc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Unescape at most `max_chars` output characters, so a hostile
+/// multi-megabyte field is never fully materialized just to be
+/// truncated by `sanitize_text` afterwards.
+fn unesc_bounded(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(4)));
+    let mut produced = 0usize;
     let mut chars = s.chars();
-    while let Some(c) = chars.next() {
+    while produced < max_chars {
+        let Some(c) = chars.next() else { break };
+        produced += 1;
         if c == '\\' {
             match chars.next() {
                 Some('t') => out.push('\t'),
@@ -47,15 +58,23 @@ fn unesc(s: &str) -> String {
 }
 
 fn opt(v: &Option<String>) -> String {
-    v.as_deref().map(esc).unwrap_or_default()
+    v.as_deref()
+        .map(|v| esc(&sanitize_text(v, 128, false)))
+        .unwrap_or_default()
 }
 
 fn parse_opt(s: &str) -> Option<String> {
     if s.is_empty() {
         None
     } else {
-        Some(unesc(s))
+        Some(unesc_bounded(s, 512))
     }
+}
+
+/// Parse a persisted timestamp, clamped into the sane range;
+/// `None`/garbage stays `None` for optional fields.
+fn parse_ts(s: &str) -> Option<i64> {
+    s.parse::<i64>().ok().map(clamp_timestamp)
 }
 
 fn reason_tag(r: &CloseReason) -> String {
@@ -72,9 +91,9 @@ fn reason_tag(r: &CloseReason) -> String {
 
 fn parse_reason(s: &str) -> CloseReason {
     if let Some(rest) = s.strip_prefix("action:") {
-        CloseReason::ActionInvoked(unesc(rest))
+        CloseReason::ActionInvoked(sanitize_text(&unesc_bounded(rest, 256), 64, false))
     } else if let Some(rest) = s.strip_prefix("suppressed:") {
-        CloseReason::Suppressed(unesc(rest))
+        CloseReason::Suppressed(sanitize_text(&unesc_bounded(rest, 512), 128, false))
     } else {
         match s {
             "expired" => CloseReason::Expired,
@@ -100,10 +119,10 @@ pub fn serialize(center: &Center) -> String {
     // Focus schedules: `schedule` lines after `focus`. Older
     // stores have none; older binaries skip the unknown line
     // kind, so the format stays backward/forward compatible.
-    for s in center.schedules.schedules() {
+    for s in center.schedules.schedules().iter().take(16) {
         out.push_str(&format!(
             "schedule\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            esc(&s.name),
+            esc(&sanitize_text(&s.name, 60, false)),
             s.mode.tag(),
             days_tag(s.days),
             s.start_min,
@@ -111,31 +130,41 @@ pub fn serialize(center: &Center) -> String {
             u8::from(s.enabled)
         ));
     }
-    for p in &center.permissions {
+    for p in center.permissions.iter().take(MAX_PERMISSIONS) {
         out.push_str(&format!(
             "app\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            esc(&p.app_id),
-            esc(&p.app_name),
+            esc(&sanitize_text(&p.app_id, 128, false)),
+            esc(&sanitize_text(&p.app_name, 60, false)),
             u8::from(p.allowed),
             u8::from(p.banners),
             u8::from(p.allow_in_focus),
             u8::from(p.keep_history)
         ));
     }
-    for n in center.items() {
+    // The store format itself is capped (deserialize enforces
+    // the same counts): serializing a hand-grown center must
+    // not produce a file `load` would then refuse.
+    for n in center.items().iter().take(DEFAULT_MAX_ITEMS) {
         let actions = n
             .actions
             .iter()
-            .map(|a| format!("{}={}", esc(&a.id), esc(&a.label)))
+            .take(MAX_ACTIONS)
+            .map(|a| {
+                format!(
+                    "{}={}",
+                    esc(&sanitize_text(&a.id, 64, false)),
+                    esc(&sanitize_text(&a.label, 40, false))
+                )
+            })
             .collect::<Vec<_>>()
             .join(",");
         out.push_str(&format!(
             "item\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             n.id,
-            esc(&n.app_id),
-            esc(&n.app_name),
-            esc(&n.title),
-            esc(&n.body),
+            esc(&sanitize_text(&n.app_id, 128, false)),
+            esc(&sanitize_text(&n.app_name, 60, false)),
+            esc(&sanitize_text(&n.title, MAX_TITLE_CHARS, false)),
+            esc(&sanitize_text(&n.body, MAX_BODY_CHARS, true)),
             n.urgency.dbus_byte(),
             opt(&n.category),
             opt(&n.group_key),
@@ -149,14 +178,14 @@ pub fn serialize(center: &Center) -> String {
             n.source.tag()
         ));
     }
-    for h in center.history() {
+    for h in center.history().iter().take(DEFAULT_MAX_HISTORY) {
         out.push_str(&format!(
             "hist\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             h.id,
-            esc(&h.app_id),
-            esc(&h.app_name),
-            esc(&h.title),
-            esc(&h.body),
+            esc(&sanitize_text(&h.app_id, 128, false)),
+            esc(&sanitize_text(&h.app_name, 60, false)),
+            esc(&sanitize_text(&h.title, MAX_TITLE_CHARS, false)),
+            esc(&sanitize_text(&h.body, MAX_BODY_CHARS, true)),
             h.urgency.dbus_byte(),
             h.created_unix,
             h.closed_unix,
@@ -168,6 +197,11 @@ pub fn serialize(center: &Center) -> String {
 }
 
 pub fn deserialize(text: &str) -> Result<Center, String> {
+    // Same cap as `load`, enforced here too: direct callers
+    // cannot hand us an unbounded string to split.
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!("store text exceeds {MAX_STORE_BYTES} byte cap"));
+    }
     let mut lines = text.lines();
     match lines.next() {
         Some(h) if h.trim() == HEADER => {}
@@ -180,7 +214,11 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut quiet = QuietHours::default();
     let mut schedules = ScheduleSet::new();
     for line in lines {
-        let f: Vec<&str> = line.split('\t').collect();
+        if line.len() > MAX_STORE_LINE_BYTES {
+            continue; // hostile/corrupt line: skip, never split it
+        }
+        // Bounded field count: legit lines have at most 15.
+        let f: Vec<&str> = line.split('\t').take(20).collect();
         match f.first().copied() {
             Some("focus") if f.len() >= 5 => {
                 focus = FocusMode::parse(f[1]).unwrap_or(FocusMode::Off);
@@ -200,7 +238,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     let start: u16 = f[4].parse().ok()?;
                     let end: u16 = f[5].parse().ok()?;
                     let mut schedule =
-                        FocusSchedule::new(unesc(f[1]), mode, days, start, end).ok()?;
+                        FocusSchedule::new(unesc_bounded(f[1], 256), mode, days, start, end)
+                            .ok()?;
                     schedule.enabled = f[6] == "1";
                     Some(schedule)
                 })();
@@ -208,10 +247,21 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     let _ = schedules.add(schedule);
                 }
             }
-            Some("app") if f.len() >= 7 && permissions.len() < 512 => {
+            Some("app") if f.len() >= 7 && permissions.len() < MAX_PERMISSIONS => {
+                let app_id = sanitize_text(&unesc_bounded(f[1], 512), 128, false);
+                // Empty/duplicate permission rows are dropped: a
+                // later duplicate must not shadow the stored
+                // (possibly blocked) row for the same app.
+                if app_id.is_empty()
+                    || permissions
+                        .iter()
+                        .any(|p: &AppPermission| p.app_id == app_id)
+                {
+                    continue;
+                }
                 permissions.push(AppPermission {
-                    app_id: sanitize_text(&unesc(f[1]), 128, false),
-                    app_name: sanitize_text(&unesc(f[2]), 60, false),
+                    app_id,
+                    app_name: sanitize_text(&unesc_bounded(f[2], 256), 60, false),
                     allowed: f[3] == "1",
                     banners: f[4] == "1",
                     allow_in_focus: f[5] == "1",
@@ -223,26 +273,30 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     Vec::new()
                 } else {
                     f[9].split(',')
+                        .take(32)
                         .filter_map(|pair| {
                             let (id, label) = pair.split_once('=')?;
                             Some(NotificationAction::new(
-                                sanitize_text(&unesc(id), 64, false),
-                                sanitize_text(&unesc(label), 40, false),
+                                sanitize_text(&unesc_bounded(id, 256), 64, false),
+                                sanitize_text(&unesc_bounded(label, 256), 40, false),
                             ))
                         })
                         .take(MAX_ACTIONS)
                         .collect()
                 };
                 if let Ok(id) = f[1].parse::<u64>() {
-                    if id >= (1 << 63) || items.iter().any(|n: &Notification| n.id == id) {
+                    if id == 0
+                        || id > MAX_NOTIFICATION_ID
+                        || items.iter().any(|n: &Notification| n.id == id)
+                    {
                         continue;
                     }
                     items.push(Notification {
                         id,
-                        app_id: sanitize_text(&unesc(f[2]), 128, false),
-                        app_name: sanitize_text(&unesc(f[3]), 60, false),
-                        title: sanitize_text(&unesc(f[4]), MAX_TITLE_CHARS, false),
-                        body: sanitize_text(&unesc(f[5]), MAX_BODY_CHARS, true),
+                        app_id: sanitize_text(&unesc_bounded(f[2], 512), 128, false),
+                        app_name: sanitize_text(&unesc_bounded(f[3], 256), 60, false),
+                        title: sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false),
+                        body: sanitize_text(&unesc_bounded(f[5], 8192), MAX_BODY_CHARS, true),
                         urgency: Urgency::from_dbus_byte(f[6].parse().unwrap_or(1)),
                         category: parse_opt(f[7])
                             .map(|v| sanitize_text(&v, 128, false))
@@ -251,25 +305,28 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                             .map(|v| sanitize_text(&v, 128, false))
                             .filter(|v| !v.is_empty()),
                         actions,
-                        created_unix: f[10].parse().unwrap_or(0),
-                        expires_unix: f[11].parse().ok(),
+                        created_unix: parse_ts(f[10]).unwrap_or(0),
+                        expires_unix: parse_ts(f[11]),
                         read: f[12] == "1",
-                        snoozed_until_unix: f[13].parse().ok(),
+                        snoozed_until_unix: parse_ts(f[13]),
                         source: Source::from_tag(f[14]),
                     });
                 }
             }
             Some("hist") if f.len() >= 11 && history.len() < DEFAULT_MAX_HISTORY => {
                 if let Ok(id) = f[1].parse::<u64>() {
+                    if id == 0 || id > MAX_NOTIFICATION_ID {
+                        continue;
+                    }
                     history.push(HistoryEntry {
                         id,
-                        app_id: sanitize_text(&unesc(f[2]), 128, false),
-                        app_name: sanitize_text(&unesc(f[3]), 60, false),
-                        title: sanitize_text(&unesc(f[4]), MAX_TITLE_CHARS, false),
-                        body: sanitize_text(&unesc(f[5]), MAX_BODY_CHARS, true),
+                        app_id: sanitize_text(&unesc_bounded(f[2], 512), 128, false),
+                        app_name: sanitize_text(&unesc_bounded(f[3], 256), 60, false),
+                        title: sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false),
+                        body: sanitize_text(&unesc_bounded(f[5], 8192), MAX_BODY_CHARS, true),
                         urgency: Urgency::from_dbus_byte(f[6].parse().unwrap_or(1)),
-                        created_unix: f[7].parse().unwrap_or(0),
-                        closed_unix: f[8].parse().unwrap_or(0),
+                        created_unix: parse_ts(f[7]).unwrap_or(0),
+                        closed_unix: parse_ts(f[8]).unwrap_or(0),
                         reason: parse_reason(f[9]),
                         source: Source::from_tag(f[10]),
                     });
@@ -286,6 +343,16 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
 
 pub fn save(center: &Center, path: &Path) -> Result<(), String> {
     use std::io::Write;
+    // Never write a store `load` would refuse, and never
+    // clobber the existing store with one: check before any
+    // temp file is created.
+    let text = serialize(center);
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "serialized store exceeds {MAX_STORE_BYTES} byte cap; not writing {}",
+            path.display()
+        ));
+    }
     // Unique create_new temp (0600 on Unix) so a pre-planted
     // symlink at a predictable .tmp path cannot redirect the
     // write; rename replaces the store path itself.
@@ -314,7 +381,7 @@ pub fn save(center: &Center, path: &Path) -> Result<(), String> {
         match opts.open(&tmp) {
             Ok(mut file) => {
                 let write = file
-                    .write_all(serialize(center).as_bytes())
+                    .write_all(text.as_bytes())
                     .and_then(|()| file.sync_all());
                 drop(file);
                 if let Err(e) = write {
@@ -440,6 +507,65 @@ mod tests {
         assert_eq!(c.focus, FocusMode::DoNotDisturb);
         assert!(c.items().is_empty());
     }
+    #[test]
+    fn hostile_store_fields_are_bounded_and_deduped() {
+        let big = "x".repeat(5_000);
+        let text = format!(
+            "{HEADER}\n\
+             app\tmail\tMail\t0\t1\t0\t1\n\
+             app\tmail\tMail Again\t1\t1\t1\t1\n\
+             app\t\tNo Id\t1\t1\t1\t1\n\
+             item\t0\tapp\tApp\tZero id\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n\
+             item\t4294967296\tapp\tApp\tHuge id\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n\
+             item\t7\tapp\tApp\t{big}\t{big}\t9\t\t\t\t-999999999999\t999999999999\t0\t\tlocal\n\
+             hist\t8\tapp\tApp\tOld\t{big}\t1\t-5\t999999999999\taction:{big}\tlocal\n"
+        );
+        let c = deserialize(&text).unwrap();
+        // First permission row wins; blocked stays blocked.
+        assert_eq!(c.permissions.len(), 1);
+        assert!(!c.permission("mail").unwrap().allowed);
+        assert_eq!(c.items().len(), 1);
+        assert!(c.items()[0].title.chars().count() <= MAX_TITLE_CHARS);
+        assert!(c.items()[0].body.chars().count() <= MAX_BODY_CHARS);
+        assert_eq!(c.items()[0].created_unix, 0);
+        assert_eq!(
+            c.items()[0].expires_unix,
+            Some(crate::model::MAX_TIMESTAMP_UNIX)
+        );
+        assert_eq!(c.history().len(), 1);
+        assert!(c.history()[0].reason.label().chars().count() <= 80);
+        // Oversized whole-text input is refused outright.
+        assert!(deserialize(&format!("{HEADER}\n{}", "y".repeat(5 * 1024 * 1024))).is_err());
+    }
+
+    #[test]
+    fn truncation_and_mutation_sweep_never_panics() {
+        let mut c = Center::default();
+        seed_demo(&mut c, NOW);
+        let text = serialize(&c);
+        // Every truncation point on a char boundary.
+        for end in (0..text.len()).step_by(37) {
+            if text.is_char_boundary(end) {
+                let _ = deserialize(&text[..end]);
+            }
+        }
+        // Deterministic single-byte mutations across the file.
+        let bytes = text.as_bytes();
+        for i in (0..bytes.len()).step_by(53) {
+            for replacement in [b'\t', b'\\', b'9', 0x7f] {
+                let mut mutated = bytes.to_vec();
+                mutated[i] = replacement;
+                if let Ok(s) = std::str::from_utf8(&mutated) {
+                    if let Ok(back) = deserialize(s) {
+                        assert!(back.items().len() <= DEFAULT_MAX_ITEMS);
+                        assert!(back.history().len() <= DEFAULT_MAX_HISTORY);
+                        assert!(back.permissions.len() <= MAX_PERMISSIONS);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn load_caps_counts_and_text_and_save_is_0600() {
         let mut text = format!("{HEADER}\n");

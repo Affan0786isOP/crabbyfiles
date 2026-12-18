@@ -5,7 +5,11 @@
 //! platform hard wall recorded in the testing backlog.
 
 use crate::i18n::Locale;
-use crate::model::{Center, FocusMode};
+use crate::model::{sanitize_text, Center, FocusMode, DEFAULT_MAX_ITEMS, MAX_ACTIONS};
+
+/// Node cap for the flattened tree (window + switch + bounded
+/// items/actions), however the center was built.
+pub const MAX_A11Y_NODES: usize = 2 + DEFAULT_MAX_ITEMS * (2 + MAX_ACTIONS);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct A11yNode {
@@ -47,7 +51,7 @@ pub fn inbox_tree(center: &Center, now_unix: i64, locale: Locale) -> Vec<A11yNod
             .into(),
         },
     ];
-    for n in center.items() {
+    for n in center.items().iter().take(DEFAULT_MAX_ITEMS) {
         let mut states = vec![n.urgency.label().to_string()];
         states.push(if n.read { "read" } else { "unread" }.into());
         if n.is_snoozed(now_unix) {
@@ -55,13 +59,17 @@ pub fn inbox_tree(center: &Center, now_unix: i64, locale: Locale) -> Vec<A11yNod
         }
         out.push(A11yNode {
             role: "listitem",
-            label: format!("{}: {}", n.app_name, n.title),
+            label: format!(
+                "{}: {}",
+                sanitize_text(&n.app_name, 60, false),
+                sanitize_text(&n.title, 120, false)
+            ),
             state: states.join(", "),
         });
-        for a in &n.actions {
+        for a in n.actions.iter().take(MAX_ACTIONS) {
             out.push(A11yNode {
                 role: "button",
-                label: a.label.clone(),
+                label: sanitize_text(&a.label, 40, false),
                 state: format!("notification {}", n.id),
             });
         }

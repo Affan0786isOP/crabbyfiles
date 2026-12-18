@@ -14,12 +14,16 @@
 
 use crate::model::{
     sanitize_text, Center, FocusMode, HistoryEntry, NewNotification, Notification, PostOutcome,
-    Urgency, MAX_TITLE_CHARS,
+    Urgency,
 };
 
 /// Agent posting rate cap: at most this many accepted posts
 /// per rolling minute, however the caller is granted.
 pub const MAX_AGENT_POSTS_PER_MINUTE: usize = 10;
+/// Audit ring cap (most recent entries kept).
+pub const MAX_AUDIT_ENTRIES: usize = 1000;
+/// Search results cap: one call never dumps the whole inbox.
+pub const MAX_SEARCH_RESULTS: usize = 50;
 use crate::schedule::FocusSchedule;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +95,19 @@ pub struct Summary {
     pub focus: FocusMode,
 }
 
+/// One row of [`AgentApi::list_redacted`]: no title, no body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedactedNotification {
+    pub id: u64,
+    pub app_id: String,
+    pub urgency: Urgency,
+    pub read: bool,
+    pub snoozed: bool,
+    pub created_unix: i64,
+    pub action_count: usize,
+    pub has_body: bool,
+}
+
 pub struct AgentApi {
     pub center: Center,
     pub permissions: AgentPermissions,
@@ -113,16 +130,21 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
-        // Bounded audit: keep the most recent 1000 entries.
-        if self.audit.len() >= 1000 {
-            self.audit.drain(..self.audit.len() - 999);
+        // Bounded audit ring; details are sanitized/capped here
+        // so no caller can smuggle control/bidi text or a
+        // megabyte string into the audit surface. Callers must
+        // still keep notification titles/bodies out of details
+        // (redaction), this is only the backstop.
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit
+                .drain(..self.audit.len() - (MAX_AUDIT_ENTRIES - 1));
         }
         self.audit.push(AuditEntry {
             at_unix: now,
-            action: action.to_string(),
-            detail,
+            action: sanitize_text(action, 64, false),
+            detail: sanitize_text(&detail, 240, false),
             ok,
-            undo_note: undo.to_string(),
+            undo_note: sanitize_text(undo, 128, false),
         });
     }
 
@@ -181,7 +203,44 @@ impl AgentApi {
 
     pub fn search(&mut self, query: &str, now: i64) -> Result<Vec<&Notification>, String> {
         self.gate_read("search", now)?;
-        Ok(self.center.search(query))
+        // An empty query would dump every body; require a real
+        // query, bound its length, and cap the result set.
+        let query: String = query.trim().chars().take(256).collect();
+        if query.is_empty() {
+            self.log(
+                now,
+                "search",
+                "refused: empty query".into(),
+                false,
+                "no state changed",
+            );
+            return Err("search query is empty".into());
+        }
+        let mut results = self.center.search(&query);
+        results.truncate(MAX_SEARCH_RESULTS);
+        Ok(results)
+    }
+
+    /// Metadata-only listing: ids/apps/urgency/state, never
+    /// titles or bodies. For agents that need to act (dismiss,
+    /// snooze) without reading message content.
+    pub fn list_redacted(&mut self, now: i64) -> Result<Vec<RedactedNotification>, String> {
+        self.gate_read("list_redacted", now)?;
+        Ok(self
+            .center
+            .items()
+            .iter()
+            .map(|n| RedactedNotification {
+                id: n.id,
+                app_id: n.app_id.clone(),
+                urgency: n.urgency,
+                read: n.read,
+                snoozed: n.is_snoozed(now),
+                created_unix: n.created_unix,
+                action_count: n.actions.len(),
+                has_body: !n.body.is_empty(),
+            })
+            .collect())
     }
 
     pub fn history(&mut self, now: i64) -> Result<&[HistoryEntry], String> {
@@ -221,7 +280,8 @@ impl AgentApi {
             confirmed,
             now,
         )?;
-        self.post_times.retain(|t| now - *t < 60 && *t <= now);
+        self.post_times
+            .retain(|t| *t <= now && now.saturating_sub(*t) < 60);
         if self.post_times.len() >= MAX_AGENT_POSTS_PER_MINUTE {
             self.log(
                 now,
@@ -239,11 +299,20 @@ impl AgentApi {
         }
         new.actions.clear();
         new.replaces_id = None;
-        let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
         match crate::post::post_coalescing(&mut self.center, new, now) {
             Ok(outcome) => {
                 self.post_times.push(now);
-                self.log(now, "post", title, true, "dismiss the posted id");
+                // Redacted audit: id + delivery only, never the
+                // title/body the agent posted.
+                let detail = format!(
+                    "posted id {} ({})",
+                    outcome
+                        .id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "none".into()),
+                    outcome.delivery.label()
+                );
+                self.log(now, "post", detail, true, "dismiss the posted id");
                 Ok(outcome)
             }
             Err(e) => {
@@ -444,7 +513,11 @@ impl AgentApi {
         self.log(
             now,
             "remove_schedule",
-            format!("{name}: {}", if removed { "removed" } else { "not found" }),
+            format!(
+                "{}: {}",
+                sanitize_text(name, 60, false),
+                if removed { "removed" } else { "not found" }
+            ),
             removed,
             "re-add the schedule",
         );
@@ -470,23 +543,57 @@ impl AgentApi {
             confirmed,
             now,
         )?;
-        let perm = self.center.permission_mut(app_id, app_name);
+        // Validate everything before touching state: previously
+        // an unknown field still created a permission row while
+        // the audit claimed "no state changed".
+        if !matches!(
+            field,
+            "allowed" | "banners" | "allow_in_focus" | "keep_history"
+        ) {
+            let e = format!(
+                "unknown permission field {:?}",
+                sanitize_text(field, 64, false)
+            );
+            self.log(
+                now,
+                "set_app_permission",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let app_id = sanitize_text(app_id, 128, false);
+        if app_id.is_empty() {
+            let e = "app id is empty".to_string();
+            self.log(
+                now,
+                "set_app_permission",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.center.permission(&app_id).is_none()
+            && self.center.permissions.len() >= crate::model::MAX_PERMISSIONS
+        {
+            let e = "permission table is full".to_string();
+            self.log(
+                now,
+                "set_app_permission",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let perm = self.center.permission_mut(&app_id, app_name);
         match field {
             "allowed" => perm.allowed = value,
             "banners" => perm.banners = value,
             "allow_in_focus" => perm.allow_in_focus = value,
-            "keep_history" => perm.keep_history = value,
-            other => {
-                let e = format!("unknown permission field {other:?}");
-                self.log(
-                    now,
-                    "set_app_permission",
-                    e.clone(),
-                    false,
-                    "no state changed",
-                );
-                return Err(e);
-            }
+            _ => perm.keep_history = value,
         }
         self.log(
             now,
@@ -522,6 +629,13 @@ impl AgentApi {
             ActionInfo {
                 name: "list",
                 description: "List live notifications (app, title, body, urgency, actions)",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "list_redacted",
+                description: "List live notifications as metadata only (no titles or bodies)",
                 allowed: p.can_read,
                 requires_confirmation: false,
                 reason: reason(p.can_read, "read notifications"),
@@ -748,6 +862,51 @@ mod tests {
             .unwrap();
         assert!(!api.center.permission("crabby-mail").unwrap().banners);
     }
+    #[test]
+    fn audit_is_redacted_and_search_is_bounded() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_post: true,
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(Center::default(), perms);
+        api.post(
+            NewNotification::new("x", "y", "Secret sign-in code 123456", "body"),
+            true,
+            NOW,
+        )
+        .unwrap();
+        assert!(
+            api.audit()
+                .iter()
+                .all(|a| !a.detail.contains("Secret") && !a.detail.contains("123456")),
+            "audit must not carry titles: {:?}",
+            api.audit()
+        );
+        // Empty search refuses instead of dumping all bodies.
+        assert!(api.search("   ", NOW).is_err());
+        assert_eq!(api.search("secret", NOW).unwrap().len(), 1);
+        // Redacted listing carries no title/body fields at all.
+        let rows = api.list_redacted(NOW).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].app_id, "crabby-agent");
+        assert!(rows[0].has_body);
+        // Unknown permission field changes nothing (no row made).
+        let before = api.center.permissions.len();
+        assert!(api
+            .set_app_permission("new-app", "New", "bogus", true, true, NOW)
+            .is_err());
+        assert_eq!(api.center.permissions.len(), before);
+        assert!(api.center.permission("new-app").is_none());
+        // Audit ring stays capped under a refusal flood.
+        let mut denied = AgentApi::new(Center::default(), AgentPermissions::default());
+        for i in 0..(MAX_AUDIT_ENTRIES + 500) {
+            let _ = denied.list(NOW + i as i64);
+        }
+        assert_eq!(denied.audit().len(), MAX_AUDIT_ENTRIES);
+    }
+
     #[test]
     fn agent_post_forces_attribution_confirmation_and_rate_cap() {
         let perms = AgentPermissions {

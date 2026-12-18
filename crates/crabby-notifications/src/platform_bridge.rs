@@ -18,7 +18,14 @@
 //! The GUI Platform tab renders [`all_bridges`] verbatim so the
 //! stub state is visible in the product, not just in docs.
 
-use crate::model::{NewNotification, Notification, Source, Urgency};
+use crate::model::{sanitize_text, NewNotification, Notification, Source, Urgency};
+
+/// Bounded prefix copy for untrusted bridge strings: at most
+/// `max_chars` characters are ever cloned/scanned, however
+/// large the sender's string was.
+pub(crate) fn bounded(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BridgeStatus {
@@ -130,22 +137,26 @@ pub struct DBusNotifyParams {
 /// Convert freedesktop Notify parameters into the center model.
 /// Pure and tested; this is the code the future transport calls.
 pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
-    let app_id = slugify_app_id(&params.app_name);
+    // Every sender-controlled string is bounded before cloning:
+    // the model caps stored fields, but conversion must not
+    // first materialize megabyte copies of them.
+    let app_name = bounded(&params.app_name, 256);
+    let app_id = slugify_app_id(&app_name);
     let mut new = NewNotification::new(
         app_id,
-        if params.app_name.trim().is_empty() {
+        if app_name.trim().is_empty() {
             "Unknown app".to_string()
         } else {
-            params.app_name.clone()
+            app_name
         },
-        params.summary.clone(),
+        bounded(&params.summary, 512),
         strip_markup(&params.body),
     );
     new.urgency = params
         .urgency_hint
         .map(Urgency::from_dbus_byte)
         .unwrap_or(Urgency::Normal);
-    new.category = params.category_hint.clone();
+    new.category = params.category_hint.as_deref().map(|c| bounded(c, 256));
     new.source = Source::DBus;
     if params.replaces_id != 0 {
         new.replaces_id = Some(params.replaces_id as u64);
@@ -158,8 +169,10 @@ pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
     };
     // Flat pairs: [key, label, key, label, ...]; a dangling
     // final key without a label is dropped.
-    for pair in params.action_pairs.chunks_exact(2) {
-        new = new.action(&pair[0], &pair[1]);
+    // At most 5 action pairs survive the model; scan no more
+    // than a few candidates, each bounded.
+    for pair in params.action_pairs.chunks_exact(2).take(8) {
+        new = new.action(&bounded(&pair[0], 128), &bounded(&pair[1], 128));
     }
     new
 }
@@ -169,26 +182,64 @@ pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
 /// We do not advertise `body-markup`, but senders send it
 /// anyway; showing raw tags would be worse.
 pub fn strip_markup(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
+    // Bounded scan (stored bodies cap at 1000 chars) and a
+    // single-pass entity decode: the old replace chain
+    // double-decoded `&amp;lt;` into `<`, resurrecting markup
+    // the sender had escaped.
+    let mut out = String::new();
     let mut in_tag = false;
-    for ch in body.chars() {
+    let mut chars = body.chars().take(16_384).peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '<' => in_tag = true,
             '>' => in_tag = false,
+            '&' if !in_tag => {
+                let mut entity = String::new();
+                let mut terminated = false;
+                for next in chars.by_ref().take(10) {
+                    if next == ';' {
+                        terminated = true;
+                        break;
+                    }
+                    if next.is_ascii_alphanumeric() || next == '#' {
+                        entity.push(next);
+                    } else {
+                        entity.push(next);
+                        break;
+                    }
+                }
+                match (terminated, entity.as_str()) {
+                    (true, "amp") => out.push('&'),
+                    (true, "lt") => out.push('<'),
+                    (true, "gt") => out.push('>'),
+                    (true, "quot") => out.push('"'),
+                    (true, "apos") => out.push('\''),
+                    _ => {
+                        out.push('&');
+                        out.push_str(&entity);
+                        if terminated {
+                            out.push(';');
+                        }
+                    }
+                }
+            }
             _ if !in_tag => out.push(ch),
             _ => {}
         }
+        if out.chars().count() >= 8192 {
+            break;
+        }
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    out
 }
 
 pub fn slugify_app_id(app_name: &str) -> String {
     let mut slug = String::new();
-    for ch in app_name.trim().chars() {
+    // Bounded scan and output (app ids cap at 128 chars).
+    for ch in app_name.trim().chars().take(512) {
+        if slug.len() >= 128 {
+            break;
+        }
         if ch.is_ascii_alphanumeric() {
             slug.push(ch.to_ascii_lowercase());
         } else if !slug.ends_with('-') && !slug.is_empty() {
@@ -207,15 +258,18 @@ pub fn slugify_app_id(app_name: &str) -> String {
 /// or `unix:abstract=...,guid=...`). Returns the socket path or
 /// abstract name the future transport would connect to.
 pub fn parse_session_bus_address(addr: &str) -> Option<String> {
-    for part in addr.split(';') {
+    if addr.len() > 4096 {
+        return None;
+    }
+    for part in addr.split(';').take(16) {
         let part = part.trim();
         if let Some(rest) = part.strip_prefix("unix:") {
             for kv in rest.split(',') {
                 if let Some(v) = kv.strip_prefix("path=") {
-                    return Some(v.to_string());
+                    return (v.len() <= 1024).then(|| v.to_string());
                 }
                 if let Some(v) = kv.strip_prefix("abstract=") {
-                    return Some(format!("@{v}"));
+                    return (v.len() <= 1024).then(|| format!("@{v}"));
                 }
             }
         }
@@ -266,19 +320,22 @@ pub fn windows_toast_xml(n: &Notification) -> String {
     let mut xml = String::new();
     xml.push_str("<toast>");
     xml.push_str("<visual><binding template=\"ToastGeneric\">");
-    xml.push_str(&format!("<text>{}</text>", xml_escape(&n.title)));
-    if !n.body.is_empty() {
-        xml.push_str(&format!("<text>{}</text>", xml_escape(&n.body)));
+    // Bounded/sanitized even for hand-built notifications.
+    let title = sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false);
+    let body = sanitize_text(&n.body, crate::model::MAX_BODY_CHARS, true);
+    xml.push_str(&format!("<text>{}</text>", xml_escape(&title)));
+    if !body.is_empty() {
+        xml.push_str(&format!("<text>{}</text>", xml_escape(&body)));
     }
     xml.push_str("</binding></visual>");
     if !n.actions.is_empty() {
         xml.push_str("<actions>");
-        for a in &n.actions {
+        for a in n.actions.iter().take(crate::model::MAX_ACTIONS) {
             xml.push_str(&format!(
                 "<action content=\"{}\" arguments=\"crabby-notifications:{}:{}\"/>",
-                xml_escape(&a.label),
+                xml_escape(&sanitize_text(&a.label, 40, false)),
                 n.id,
-                xml_escape(&a.id)
+                xml_escape(&sanitize_text(&a.id, 64, false))
             ));
         }
         xml.push_str("</actions>");
@@ -311,11 +368,13 @@ pub struct MacPayload {
 pub fn mac_payload(n: &Notification) -> MacPayload {
     MacPayload {
         identifier: format!("crabby-notifications-{}", n.id),
-        title: n.title.clone(),
-        body: n.body.clone(),
+        title: sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false),
+        body: sanitize_text(&n.body, crate::model::MAX_BODY_CHARS, true),
         category_identifier: n
             .category
-            .clone()
+            .as_deref()
+            .map(|c| sanitize_text(c, 128, false))
+            .filter(|c| !c.is_empty())
             .unwrap_or_else(|| "crabby.default".into()),
         interruption_level: match n.urgency {
             Urgency::Low => "passive",
@@ -425,6 +484,32 @@ mod tests {
         assert_eq!(parse_session_bus_address("tcp:host=localhost"), None);
         assert_eq!(slugify_app_id("GNOME Calendar!"), "gnome-calendar");
         assert_eq!(slugify_app_id("  "), "unknown-app");
+    }
+
+    #[test]
+    fn markup_decode_is_single_pass_and_bounded() {
+        assert_eq!(strip_markup("<b>hi</b> &amp; bye"), "hi & bye");
+        // Escaped markup stays escaped text, never resurrected.
+        assert_eq!(strip_markup("&amp;lt;b&amp;gt;"), "&lt;b&gt;");
+        assert_eq!(strip_markup("a &unknown; b & c"), "a &unknown; b & c");
+        let huge = "x".repeat(1_000_000);
+        assert!(strip_markup(&huge).chars().count() <= 8192);
+        assert!(slugify_app_id(&huge).len() <= 128);
+        assert_eq!(parse_session_bus_address(&huge), None);
+        // Hostile Notify params are bounded in conversion.
+        let params = DBusNotifyParams {
+            app_name: huge.clone(),
+            summary: huge.clone(),
+            body: huge.clone(),
+            action_pairs: (0..10_000).map(|i| format!("k{i}")).collect(),
+            category_hint: Some(huge),
+            ..Default::default()
+        };
+        let new = dbus_notify_to_new(&params);
+        assert!(new.app_name.chars().count() <= 256);
+        assert!(new.title.chars().count() <= 512);
+        assert!(new.body.chars().count() <= 8192);
+        assert!(new.actions.len() <= 8);
     }
 
     #[test]
