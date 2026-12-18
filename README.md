@@ -37,7 +37,7 @@ suite from source. The agent API catalog carries **645 typed actions**;
 the workspace has **51 crates** and **1,900+ screenshots** in
 [`screenshots/`](screenshots/README.md), organized by OS function and
 verified in Light, Dark and Glass. Real-Mac, Wayland-compositor and
-real-LAN proof are still owed. Counts measured on `main` 2026-12-17.
+real-LAN proof are still owed. Counts re-measured on `main` 2026-12-18.
 
 | Platform | State |
 |---|---|
