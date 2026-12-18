@@ -65,8 +65,8 @@ pub use lifecycle::{
     observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,
 };
 pub use prefix::{
-    inspect_prefix, plan_create_prefix, ManagedPrefix, PrefixArch, PrefixHealth, PrefixInspection,
-    PrefixKind, PrefixRegistry,
+    inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix, PrefixArch,
+    PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan, PrefixRegistry,
 };
 pub use probe::{
     apply_probed_version, parse_version_output, plan_version_probe, read_proton_version_file,

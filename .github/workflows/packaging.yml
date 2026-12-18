@@ -81,6 +81,9 @@ on:
       - "crates/tls-rustls/Cargo.lock"
       - "docs/DEPENDENCY_AUDIT.md"
       - ".gitignore"
+      - "docs/**"
+      - "CHANGELOG.md"
+      - "CONTRIBUTORS.md"
       - ".github/scripts/**"
       - "crates/app/src/settings.rs"
   pull_request:
@@ -123,6 +126,9 @@ on:
       - "crates/tls-rustls/Cargo.lock"
       - "docs/DEPENDENCY_AUDIT.md"
       - ".gitignore"
+      - "docs/**"
+      - "CHANGELOG.md"
+      - "CONTRIBUTORS.md"
       - ".github/scripts/**"
       - "crates/app/src/settings.rs"
   workflow_dispatch:

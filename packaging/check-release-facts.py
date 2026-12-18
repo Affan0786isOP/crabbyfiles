@@ -30,6 +30,10 @@ Guards the counts that silently stale between releases:
   use the current owner, blob/tree main targets exist, and
   actions/workflows/<name> badge/link targets are real
   workflow files.
+- Every relative markdown link in the root public docs and
+  docs/*.md resolves, and every #anchor matches a heading in
+  the target doc (fenced draft snippets exempt), so a renamed
+  doc or reworded heading cannot silently break cross-links.
 - LICENSE stays the full MIT text (grant, as-is, liability
   clauses) matching every crate's license field and the
   README/CONTRIBUTING license + copyright claims, and
@@ -113,6 +117,7 @@ def check(root):
     problems.extend(version_problems(root, size, shots, crates, rows))
     problems.extend(changelog_problems(root))
     problems.extend(doc_path_problems(root))
+    problems.extend(relative_link_problems(root))
     problems.extend(github_template_problems(root))
     problems.extend(github_url_problems(root))
     problems.extend(license_security_problems(root))
@@ -295,12 +300,67 @@ def doc_path_problems(root):
                     problems.append(
                         f"{rel} references missing root file {token}"
                     )
+    return problems
+
+
+_LINK_DOCS = (
+    "README.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "CONTRIBUTORS.md",
+    "CHANGELOG.md",
+)
+
+
+def _strip_fences(text):
+    return re.sub(r"```.*?```", "", text, flags=re.S)
+
+
+def _heading_anchors(path):
+    anchors = set()
+    seen = {}
+    for line in _strip_fences(path.read_text()).splitlines():
+        m = re.match(r"#{1,6}\s+(.*)", line)
+        if not m:
+            continue
+        slug = m.group(1).strip().lower()
+        slug = re.sub(r"<[^>]+>", "", slug)
+        slug = re.sub(r"[`*_]", "", slug)
+        slug = "".join(c for c in slug if c.isalnum() or c in " -")
+        slug = re.sub(r"\s+", "-", slug.strip())
+        n = seen.get(slug, 0)
+        seen[slug] = n + 1
+        anchors.add(slug if n == 0 else f"{slug}-{n}")
+    return anchors
+
+
+def relative_link_problems(root):
+    problems = []
+    docs = [root / rel for rel in _LINK_DOCS]
+    docs += sorted((root / "docs").glob("*.md"))
+    anchor_cache = {}
+    for doc in docs:
+        if not doc.exists():
+            continue
+        rel = doc.relative_to(root)
+        text = _strip_fences(doc.read_text())
         for target in re.findall(r"\]\(([^)\s]+)\)", text):
-            if target.startswith(("http://", "https://", "#", "mailto:")):
+            target = target.strip("<>")
+            if target.startswith(("http://", "https://", "mailto:")):
                 continue
-            local = target.split("#")[0]
-            if local and not (doc.parent / local).exists():
+            local, _, frag = target.partition("#")
+            dest = doc.parent / local if local else doc
+            if local and not dest.exists():
                 problems.append(f"{rel} links to missing {target}")
+                continue
+            if frag and dest.suffix == ".md":
+                anchors = anchor_cache.setdefault(
+                    dest, _heading_anchors(dest)
+                )
+                if frag.lower() not in anchors:
+                    problems.append(
+                        f"{rel} links to missing anchor {target}"
+                    )
     return problems
 
 
@@ -489,7 +549,22 @@ def self_test():
             " [gone](docs/GONE.md)\n"
         )
         problems = doc_path_problems(root)
-        assert len(problems) == 3, problems
+        assert len(problems) == 2, problems
+        # Relative-link/anchor pin: resolving links and anchors
+        # pass (fenced draft snippets exempt); a missing target
+        # and a reworded-heading anchor each fail.
+        (root / "docs/GUIDE.md").write_text("# Guide\n\n## Getting Started\n")
+        (root / "README.md").write_text(
+            "[guide](docs/GUIDE.md#getting-started) [top](#readme)\n"
+            "# README\n\n```markdown\n[draft](docs/GONE.md)\n```\n"
+        )
+        assert relative_link_problems(root) == []
+        (root / "README.md").write_text(
+            "[gone](docs/GONE.md) [bad](docs/GUIDE.md#renamed)\n"
+        )
+        problems = relative_link_problems(root)
+        assert len(problems) == 2, problems
+        (root / "README.md").write_text("")
         # GitHub template pin: current owner + existing targets
         # pass; stale owner, missing blob target, duplicate form
         # ids, and a missing PR-template doc each fail.

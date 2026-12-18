@@ -33,8 +33,9 @@ use crate::integrity::verify_chain;
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::{
     apply_retention, compare_snapshots, execute_restore, list_snapshots, load_history, plan_gc,
-    plan_restore, run_backup, verify_snapshot, BackupJob, ConflictPolicy, GcPlan, GfsDecision,
-    HistoryEntry, JobDraft, RestorePlan, RestoreReport, RunReport, SnapshotDiff, VerifyReport,
+    plan_restore, run_backup, verify_snapshot, BackupJob, ConflictPolicy, DeletedFile, FileEntry,
+    FileVersion, GcPlan, GfsDecision, HistoryEntry, JobDraft, QuotaForecast, RestorePlan,
+    RestoreReport, RunReport, SnapshotDiff, SnapshotGrowth, Timeline, VerifyReport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,6 +138,17 @@ pub struct HealthView {
     pub chain_sound: bool,
     pub chain_issues: usize,
     pub chain_warnings: usize,
+}
+
+/// Storage growth series plus quota forecast for one job
+/// (Leap-5 timeline wiring). Growth rows are the newest
+/// [`MAX_AGENT_LIST`] snapshots, oldest-first within the window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelineStorageView {
+    pub job_id: String,
+    pub snapshots_total: usize,
+    pub growth: Vec<SnapshotGrowth>,
+    pub forecast: QuotaForecast,
 }
 
 pub struct AgentApi {
@@ -405,6 +417,171 @@ impl AgentApi {
         Ok(decisions)
     }
 
+    /// Build the cross-snapshot timeline for a job from its
+    /// on-disk manifests (Leap-5: the Leap-4 timeline was
+    /// library-only; these verbs are its agent surface).
+    /// Read-only; a job with no snapshots is an honest error,
+    /// not an empty timeline.
+    fn timeline(&self, job_id: &str) -> Result<Timeline, String> {
+        let job = self.job(job_id)?;
+        let manifests: Vec<_> = list_snapshots(job)
+            .into_iter()
+            .map(|s| s.manifest)
+            .collect();
+        if manifests.is_empty() {
+            return Err(format!("job {job_id:?} has no snapshots yet"));
+        }
+        Timeline::new(manifests).map_err(|e| e.to_string())
+    }
+
+    fn bounded_limit(limit: usize) -> usize {
+        limit.clamp(1, MAX_AGENT_LIST)
+    }
+
+    /// Every distinct version of one path across the job's
+    /// snapshots (newest [`MAX_AGENT_LIST`] versions).
+    /// Read-only; audited.
+    pub fn file_history(
+        &mut self,
+        job_id: &str,
+        rel_path: &str,
+        now: i64,
+    ) -> Result<Vec<FileVersion>, String> {
+        self.read_gate("file_history", now)?;
+        if rel_path.is_empty() {
+            self.log(
+                now,
+                "file_history",
+                format!("{job_id}: empty path refused"),
+                false,
+                "no state changed",
+            );
+            return Err("rel_path must not be empty".into());
+        }
+        let timeline = self.timeline(job_id)?;
+        let mut versions = timeline.file_history(rel_path);
+        let total = versions.len();
+        if versions.len() > MAX_AGENT_LIST {
+            versions.drain(..versions.len() - MAX_AGENT_LIST);
+        }
+        self.log(
+            now,
+            "file_history",
+            format!(
+                "{job_id}: {rel_path:?} has {total} version(s), {} returned",
+                versions.len()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(versions)
+    }
+
+    /// Deleted-file recovery candidates: paths absent from the
+    /// snapshot in effect at `at_unix` (default latest), each
+    /// with its last recoverable version. Read-only; audited.
+    pub fn deleted_files(
+        &mut self,
+        job_id: &str,
+        at_unix: Option<u64>,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<DeletedFile>, String> {
+        self.read_gate("deleted_files", now)?;
+        let timeline = self.timeline(job_id)?;
+        let out = timeline.deleted_files(at_unix, Self::bounded_limit(limit));
+        self.log(
+            now,
+            "deleted_files",
+            format!("{job_id}: {} deleted-file candidate(s) returned", out.len()),
+            true,
+            "no state changed",
+        );
+        Ok(out)
+    }
+
+    /// Case-insensitive path search in the snapshot in effect
+    /// at `at_unix` (default latest). An empty query matches
+    /// nothing. Read-only; audited.
+    pub fn timeline_search(
+        &mut self,
+        job_id: &str,
+        query: &str,
+        at_unix: Option<u64>,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<FileEntry>, String> {
+        self.read_gate("timeline_search", now)?;
+        let timeline = self.timeline(job_id)?;
+        let out = timeline.search(query, at_unix, Self::bounded_limit(limit));
+        self.log(
+            now,
+            "timeline_search",
+            format!("{job_id}: search {query:?} returned {} file(s)", out.len()),
+            true,
+            "no state changed",
+        );
+        Ok(out)
+    }
+
+    /// Paths with the most distinct versions, for spotting
+    /// churn hotspots. Read-only; audited.
+    pub fn most_changed(
+        &mut self,
+        job_id: &str,
+        min_versions: usize,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<(String, usize)>, String> {
+        self.read_gate("most_changed", now)?;
+        let timeline = self.timeline(job_id)?;
+        let out = timeline.most_changed_paths(min_versions.max(1), Self::bounded_limit(limit));
+        self.log(
+            now,
+            "most_changed",
+            format!("{job_id}: {} churn hotspot(s) returned", out.len()),
+            true,
+            "no state changed",
+        );
+        Ok(out)
+    }
+
+    /// Unique-chunk storage growth per snapshot plus a linear
+    /// quota forecast. The forecast is a least-squares fit over
+    /// history, not a promise; retention/GC are not modelled.
+    /// Read-only; audited.
+    pub fn storage_forecast(
+        &mut self,
+        job_id: &str,
+        quota_bytes: u64,
+        now: i64,
+    ) -> Result<TimelineStorageView, String> {
+        self.read_gate("storage_forecast", now)?;
+        let timeline = self.timeline(job_id)?;
+        let mut growth = timeline.growth();
+        let snapshots_total = growth.len();
+        if growth.len() > MAX_AGENT_LIST {
+            growth.drain(..growth.len() - MAX_AGENT_LIST);
+        }
+        let forecast = timeline.forecast_quota(quota_bytes);
+        self.log(
+            now,
+            "storage_forecast",
+            format!(
+                "{job_id}: {snapshots_total} snapshot(s), store {} byte(s), quota {quota_bytes}",
+                forecast.current_store_bytes
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(TimelineStorageView {
+            job_id: job_id.to_string(),
+            snapshots_total,
+            growth,
+            forecast,
+        })
+    }
+
     /// Re-hash a snapshot. Read-only, but touches every backed-up
     /// file, so it is audited.
     pub fn verify(
@@ -614,6 +791,41 @@ impl AgentApi {
             mk(
                 "retention_plan",
                 "GFS retention plan only; deletes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "file_history",
+                "Every version of one path across snapshots (bounded)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "deleted_files",
+                "Deleted-file recovery candidates with last version",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "timeline_search",
+                "Path search in the snapshot in effect at a time",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "most_changed",
+                "Paths with the most distinct versions (churn hotspots)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "storage_forecast",
+                "Unique-chunk growth series + linear quota forecast",
                 self.permissions.can_read,
                 false,
                 read_reason,
@@ -1211,6 +1423,83 @@ mod tests {
             let _ = api.health("nope", i);
         }
         assert!(api.audit().len() <= 512);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn leap5_timeline_verbs_are_read_only_bounded_and_audited() {
+        let (root, job) = setup("leap5-timeline");
+        let id = job.id.clone();
+        std::fs::write(root.join("src/b.txt"), b"beta").unwrap();
+        let mut api = AgentApi::new(
+            vec![job],
+            AgentPermissions {
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        // No snapshots yet: honest error, not an empty timeline.
+        assert!(api.file_history(&id, "a.txt", 1).is_err());
+        api.run_backup(&id, true, 1_700_000_000).unwrap();
+        std::fs::write(root.join("src/a.txt"), b"alpha changed").unwrap();
+        std::fs::remove_file(root.join("src/b.txt")).unwrap();
+        api.run_backup(&id, true, 1_700_086_400).unwrap();
+
+        let hits = api
+            .timeline_search(&id, "A.TXT", None, 10, 1_700_086_500)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        let rel = hits[0].rel_path.clone();
+        let versions = api.file_history(&id, &rel, 1_700_086_501).unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(versions[1].present_in_latest);
+        assert!(!versions[0].present_in_latest);
+        assert!(api.file_history(&id, "", 1_700_086_502).is_err());
+
+        let deleted = api.deleted_files(&id, None, 10, 1_700_086_503).unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert!(deleted[0].rel_path.ends_with("b.txt"));
+        assert_eq!(deleted[0].deletion_observed_unix, Some(1_700_086_400));
+
+        let hot = api.most_changed(&id, 2, 10, 1_700_086_504).unwrap();
+        assert_eq!(hot, vec![(rel.clone(), 2)]);
+
+        let storage = api.storage_forecast(&id, 1_000_000, 1_700_086_505).unwrap();
+        assert_eq!(storage.snapshots_total, 2);
+        assert_eq!(storage.growth.len(), 2);
+        assert!(storage.forecast.current_store_bytes > 0);
+        assert_eq!(storage.forecast.quota_bytes, 1_000_000);
+
+        // Limit clamps instead of erroring or dumping unbounded.
+        assert_eq!(
+            api.deleted_files(&id, None, 0, 1_700_086_506)
+                .unwrap()
+                .len(),
+            1
+        );
+        // Every timeline verb is in actions() and audited.
+        for name in [
+            "file_history",
+            "deleted_files",
+            "timeline_search",
+            "most_changed",
+            "storage_forecast",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+            assert!(api.audit().iter().any(|e| e.action == name), "{name}");
+        }
+        // Read gate applies to the new verbs too.
+        let mut blind = AgentApi::new(
+            api.jobs.clone(),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind.deleted_files(&id, None, 10, 1).is_err());
+        assert!(blind.storage_forecast(&id, 1, 2).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

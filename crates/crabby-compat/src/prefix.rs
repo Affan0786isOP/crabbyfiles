@@ -659,11 +659,23 @@ pub fn plan_delete_prefix(prefix: &ManagedPrefix) -> Result<PrefixPlan, Vec<Stri
             prefix.path.display()
         ));
     }
-    if inspection.health == PrefixHealth::Foreign {
-        errors.push(format!(
+    match inspection.health {
+        PrefixHealth::Foreign => errors.push(format!(
             "{} does not look like a prefix; refusing to delete a foreign directory",
             prefix.path.display()
-        ));
+        )),
+        // Lifecycle Gone/Quarantined: there is no directory tree
+        // to delete, and planning one would let a later executor
+        // act on whatever appears at the path in the meantime.
+        PrefixHealth::Missing => errors.push(format!(
+            "{} is already gone; remove the registry entry instead of planning a deletion",
+            prefix.path.display()
+        )),
+        PrefixHealth::NotADirectory => errors.push(format!(
+            "{} is not a directory; refusing to plan its deletion as a prefix",
+            prefix.path.display()
+        )),
+        PrefixHealth::Empty | PrefixHealth::Initialized | PrefixHealth::Partial { .. } => {}
     }
     if !errors.is_empty() {
         return Err(errors);
@@ -913,6 +925,26 @@ mod tests {
             last_used_unix: None,
         };
         assert!(plan_delete_prefix(&entry).is_err());
+        // Missing and not-a-directory targets are refused too:
+        // planning a deletion for a path with no prefix tree
+        // would let an executor act on whatever appears there
+        // later. An empty planned directory stays deletable.
+        let mut gone = entry.clone();
+        gone.path = home.join("gone");
+        let errs = plan_delete_prefix(&gone).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("already gone")), "{errs:?}");
+        let mut file = entry.clone();
+        file.path = home.join("a-file");
+        std::fs::write(&file.path, "x").unwrap();
+        let errs = plan_delete_prefix(&file).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("not a directory")),
+            "{errs:?}"
+        );
+        let mut empty = entry.clone();
+        empty.path = home.join("empty");
+        std::fs::create_dir_all(&empty.path).unwrap();
+        assert!(plan_delete_prefix(&empty).is_ok());
         let _ = std::fs::remove_dir_all(&home);
     }
 

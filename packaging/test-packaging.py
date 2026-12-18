@@ -825,6 +825,9 @@ def test_workflow_wiring():
                 "crates/ui/src/plugin_wasm.rs",
                 # check-brand.py pins brand size/inventory claims.
                 "brand/**",
+                # check-release-facts.py pins every relative
+                # link/anchor in root public docs + docs/*.md.
+                "docs/**", "CHANGELOG.md", "CONTRIBUTORS.md",
                 # test_qa_matrix pins QA_MATRIX CI inventory
                 # to ci.yml jobs/runners/timeouts.
                 "docs/QA_MATRIX.md",

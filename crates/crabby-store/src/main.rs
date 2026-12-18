@@ -4161,6 +4161,15 @@ Usage:
                persisted state; --reclaim removes superseded/
                orphan/redundant/unusable artifacts only; exits
                nonzero when a current install needs attention)
+  crabby-store --plan-updates [--policy-file <policy.txt>]
+               [--pending <app:from:to:bytes:security:released[:attempts[:last-attempt]]> ...]
+               [--now <epoch>] [--utc-offset-minutes <n>]
+               [--metered] [--on-battery] [--battery-pct <0-100>]
+               [--charging] [--user-active] [--free-disk-bytes <n>]
+               [--throughput-bps <n>]
+               (Leap-5: when accepted updates should run under
+               the scheduling policy + stated device conditions;
+               plan only, downloads and installs nothing)
   crabby-store --check-remote <https-url> --pubkey <64 hex> [--installed <app-id>=<version> ...]
   crabby-store --check-manifest <path> --pubkey <64 hex>
   crabby-store --download <app-id> (--manifest-url <https-url> | --manifest-file <path>)
@@ -4422,6 +4431,71 @@ fn read_seed_file(path: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "seed file must contain exactly 64 hex chars".to_string())
 }
 
+/// `--pending app:from:to:bytes:security:released[:attempts[:last-attempt]]`
+/// for `--plan-updates`. Versions are semver (no colons), so a
+/// plain split is unambiguous; every field is validated.
+fn parse_pending_spec(spec: &str) -> Result<PendingUpdate, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if !(6..=8).contains(&parts.len()) || parts[0].is_empty() || parts[0].chars().count() > 128 {
+        return Err(format!(
+            "bad --pending {spec:?} (want app:from:to:bytes:security:released[:attempts[:last-attempt]])"
+        ));
+    }
+    let bad = |what: &str| format!("bad {what} in --pending {spec:?}");
+    Ok(PendingUpdate {
+        app_id: parts[0].to_string(),
+        from_version: Version::parse(parts[1]).ok_or_else(|| bad("from version"))?,
+        to_version: Version::parse(parts[2]).ok_or_else(|| bad("to version"))?,
+        download_bytes: parts[3].parse().map_err(|_| bad("byte count"))?,
+        security: match parts[4] {
+            "1" | "true" | "security" => true,
+            "0" | "false" | "normal" => false,
+            _ => return Err(bad("security flag (0/1)")),
+        },
+        released_unix: parts[5].parse().map_err(|_| bad("released epoch"))?,
+        attempts: match parts.get(6) {
+            Some(v) => v.parse().map_err(|_| bad("attempts"))?,
+            None => 0,
+        },
+        last_attempt_unix: match parts.get(7) {
+            Some(v) => Some(v.parse().map_err(|_| bad("last-attempt epoch"))?),
+            None => None,
+        },
+    })
+}
+
+/// Human lines for a `--plan-updates` queue plan.
+fn format_queue_plan(policy: &AutoUpdatePolicy, plan: &QueuePlan) -> Vec<String> {
+    let mut lines = vec![format!(
+        "update schedule plan (mode {}): {} install, {} download-only, {} deferred, {} planned byte(s){}",
+        policy.mode.code(),
+        plan.install_count,
+        plan.download_count,
+        plan.deferred_count,
+        plan.planned_download_bytes,
+        plan.estimated_seconds
+            .map(|s| format!(", ~{s}s at stated throughput"))
+            .unwrap_or_default()
+    )];
+    for d in &plan.decisions {
+        let action = match d.action {
+            UpdateAction::InstallNow => "install-now".to_string(),
+            UpdateAction::DownloadOnly => "download-only".to_string(),
+            UpdateAction::Defer(reason) => format!("defer:{}", reason.code()),
+        };
+        lines.push(format!(
+            "plan: {} {}{}",
+            d.app_id,
+            action,
+            d.retry_after_unix
+                .map(|t| format!(" retry-after={t}"))
+                .unwrap_or_default()
+        ));
+    }
+    lines.push("plan only: nothing was downloaded or installed".to_string());
+    lines
+}
+
 /// Handle the non-GUI commands. Returns Some(exit code) when the
 /// invocation was a CLI command, None to continue into the GUI.
 fn run_cli(args: &[String]) -> Option<i32> {
@@ -4447,10 +4521,84 @@ fn run_cli(args: &[String]) -> Option<i32> {
             "--version",
             "--delta-url",
             "--app-id",
+            "--policy-file",
+            "--now",
+            "--utc-offset-minutes",
+            "--battery-pct",
+            "--free-disk-bytes",
+            "--throughput-bps",
         ] {
             if args.iter().filter(|a| *a == flag).count() > 1 {
                 return Err(format!("{flag} given more than once"));
             }
+        }
+        if has("--plan-updates") {
+            // Leap-5 wiring of the Leap-4 scheduling planner:
+            // policy (file or default notify-only) + caller-
+            // stated pending updates and device conditions ->
+            // deterministic queue plan. Plan only.
+            let policy = match arg_value(args, "--policy-file") {
+                Some(path) => {
+                    let bytes = read_bounded(path, 65_536, "policy file")?;
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| "policy file must be UTF-8 text".to_string())?;
+                    AutoUpdatePolicy::from_text(&text)
+                        .map_err(|e| format!("bad policy file {path}: {e}"))?
+                }
+                None => AutoUpdatePolicy::default(),
+            };
+            let mut pending: Vec<PendingUpdate> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "--pending" {
+                    let spec = args.get(i + 1).ok_or("--pending needs a spec")?;
+                    pending.push(parse_pending_spec(spec)?);
+                    i += 1;
+                }
+                i += 1;
+            }
+            if pending.len() > MAX_PENDING_UPDATES {
+                return Err(format!(
+                    "too many --pending updates ({} > {MAX_PENDING_UPDATES})",
+                    pending.len()
+                ));
+            }
+            let parse_num = |flag: &str| -> Result<Option<i64>, String> {
+                match arg_value(args, flag) {
+                    Some(v) => v
+                        .parse::<i64>()
+                        .map(Some)
+                        .map_err(|_| format!("{flag} needs an integer, got {v:?}")),
+                    None => Ok(None),
+                }
+            };
+            let now = parse_num("--now")?.unwrap_or_else(now_unix);
+            let offset = parse_num("--utc-offset-minutes")?.unwrap_or(0);
+            if !(-720..=840).contains(&offset) {
+                return Err(format!("--utc-offset-minutes {offset} out of range"));
+            }
+            let battery = parse_num("--battery-pct")?;
+            if battery.is_some_and(|b| !(0..=100).contains(&b)) {
+                return Err("--battery-pct must be 0..=100".into());
+            }
+            let conditions = DeviceConditions {
+                metered_connection: has("--metered"),
+                on_battery: has("--on-battery"),
+                battery_percent: battery.map(|b| b as u8),
+                charging: has("--charging"),
+                user_active: has("--user-active"),
+                free_disk_bytes: parse_num("--free-disk-bytes")?
+                    .map(|n| u64::try_from(n).map_err(|_| "--free-disk-bytes must be >= 0"))
+                    .transpose()?,
+            };
+            let throughput = parse_num("--throughput-bps")?
+                .map(|n| u64::try_from(n).map_err(|_| "--throughput-bps must be >= 0"))
+                .transpose()?;
+            let plan = policy.plan_queue(&pending, &conditions, now, offset as i32, throughput);
+            for line in format_queue_plan(&policy, &plan) {
+                println!("{line}");
+            }
+            return Ok(());
         }
         if has("--history") {
             // Local activity journal from the persisted state
@@ -4982,6 +5130,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--apply-delta",
         "--audit-library",
         "--history",
+        "--plan-updates",
     ]
     .iter()
     .any(|f| has(f));
@@ -5320,6 +5469,28 @@ mod gui_wiring_tests {
             "{lines:?}"
         );
     }
+    #[test]
+    fn leap5_plan_updates_cli_parsing_and_formatting() {
+        let u =
+            parse_pending_spec("crabby-files:0.1.3:0.2.0:1000:1:1700000000:2:1700100000").unwrap();
+        assert_eq!(u.app_id, "crabby-files");
+        assert!(u.security);
+        assert_eq!(u.attempts, 2);
+        assert_eq!(u.last_attempt_unix, Some(1_700_100_000));
+        assert!(parse_pending_spec("crabby-files:0.1.3").is_err());
+        assert!(parse_pending_spec("crabby-files:x:0.2.0:1:0:1").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:1:maybe:1").is_err());
+        // Default policy is notify-only: the plan defers and
+        // says plainly that nothing ran.
+        let policy = AutoUpdatePolicy::default();
+        let plan = policy.plan_queue(&[u], &DeviceConditions::default(), 1_700_200_000, 0, None);
+        let lines = format_queue_plan(&policy, &plan);
+        assert!(lines[0].contains("mode notify"), "{lines:?}");
+        assert!(lines[1].contains("defer:notify-only"), "{lines:?}");
+        assert!(lines.last().unwrap().contains("nothing was downloaded"));
+        assert!(HELP.contains("--plan-updates"));
+    }
+
     #[test]
     fn persisted_state_loads_and_preview_is_never_saved() {
         let dir =

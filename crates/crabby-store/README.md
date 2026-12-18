@@ -90,8 +90,16 @@ with stable per-app jitter, and a deterministic queue plan
 estimates. The policy round-trips through a strict bounded
 text format for host persistence. It is a pure planner over
 caller-supplied clock/offset/conditions: it downloads and
-installs nothing, probes no OS state, and is not yet wired
-into the GUI, CLI or agent verbs.
+installs nothing and probes no OS state. Leap-5 wired it
+into the CLI (`--plan-updates [--policy-file <f>] --pending
+<app:from:to:bytes:security:released[:attempts[:last]]> ...
+[--now] [--utc-offset-minutes] [--metered] [--on-battery]
+[--battery-pct] [--charging] [--user-active]
+[--free-disk-bytes] [--throughput-bps]`, plan only) and the
+agent facade (`schedule_plan`, read-only, audited, oversized
+inputs refused). GUI wiring and bus registration are still
+owed; no host yet feeds it real conditions or executes a
+plan automatically.
 
 ## Agent API
 

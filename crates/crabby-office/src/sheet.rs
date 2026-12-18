@@ -2125,6 +2125,79 @@ impl Sheet {
                     },
                 };
             }
+            "SUMPRODUCT" => {
+                // SUMPRODUCT(array1, array2, ...): elementwise
+                // products summed. Arrays must have identical
+                // length (row-major flattening, so a 2x3 and a
+                // 3x2 of the same cell count still pair up, as
+                // in Excel); non-numeric entries count as 0,
+                // errors propagate. One array is a plain sum of
+                // its numeric entries.
+                if args.is_empty() || args.len() > 255 {
+                    return Err("#VALUE!".into());
+                }
+                let mut arrays: Vec<Vec<CellValue>> = Vec::new();
+                for a in args {
+                    arrays.push(self.arg_values(a, visiting)?);
+                }
+                let len = arrays[0].len();
+                if arrays.iter().any(|a| a.len() != len) {
+                    return Err("#VALUE!".into());
+                }
+                let mut total = 0.0f64;
+                for i in 0..len {
+                    let mut product = 1.0f64;
+                    for a in &arrays {
+                        match &a[i] {
+                            CellValue::Number(n) => product *= n,
+                            CellValue::Error(e) => return Err(e.clone()),
+                            _ => product = 0.0,
+                        }
+                    }
+                    total += product;
+                }
+                if !total.is_finite() {
+                    return Err("#NUM!".into());
+                }
+                return Ok(CellValue::Number(total));
+            }
+            "RANK" | "RANK.EQ" | "RANK.AVG" => {
+                // RANK.EQ(number, ref[, order]): order 0/omitted
+                // ranks largest first, nonzero smallest first.
+                // Ties share the top rank (RANK.AVG averages the
+                // tied ranks). A number absent from ref ranks as
+                // if inserted, as in Excel. RANK is the legacy
+                // spelling of RANK.EQ.
+                if args.len() < 2 || args.len() > 3 {
+                    return Err("#VALUE!".into());
+                }
+                let number = self.eval(&args[0], visiting)?.as_number()?;
+                let order = match args.get(2) {
+                    Some(e) => self.eval(e, visiting)?.as_number()?,
+                    None => 0.0,
+                };
+                let mut better = 0usize;
+                let mut ties = 0usize;
+                for v in self.arg_values(&args[1], visiting)? {
+                    match v {
+                        CellValue::Number(n) => {
+                            if n == number {
+                                ties += 1;
+                            } else if (order == 0.0 && n > number) || (order != 0.0 && n < number) {
+                                better += 1;
+                            }
+                        }
+                        CellValue::Error(e) => return Err(e),
+                        _ => {}
+                    }
+                }
+                let rank = if name == "RANK.AVG" && ties > 1 {
+                    better as f64 + (ties as f64 + 1.0) / 2.0
+                } else {
+                    better as f64 + 1.0
+                };
+                return Ok(CellValue::Number(rank));
+            }
             _ => {}
         }
         let mut values: Vec<CellValue> = Vec::new();
@@ -2328,6 +2401,121 @@ impl Sheet {
                     ns.reverse();
                 }
                 Ok(CellValue::Number(ns[k as usize - 1]))
+            }
+            // ---- Leap-5 statistics family ----
+            // Numeric entries only (text/empty/bool in ranges
+            // are ignored, errors propagate), matching the
+            // MEDIAN/STDEV arms above.
+            "SUMSQ" => {
+                let total: f64 = nums(&values)?.iter().map(|n| n * n).sum();
+                if !total.is_finite() {
+                    Err("#NUM!".into())
+                } else {
+                    Ok(CellValue::Number(total))
+                }
+            }
+            "GEOMEAN" | "HARMEAN" => {
+                // Both refuse non-positive entries with #NUM!,
+                // as in Excel. GEOMEAN sums logs so large inputs
+                // do not overflow the product.
+                let ns = nums(&values)?;
+                if ns.is_empty() || ns.iter().any(|n| *n <= 0.0) {
+                    return Err("#NUM!".into());
+                }
+                let v = if name == "GEOMEAN" {
+                    (ns.iter().map(|n| n.ln()).sum::<f64>() / ns.len() as f64).exp()
+                } else {
+                    ns.len() as f64 / ns.iter().map(|n| 1.0 / n).sum::<f64>()
+                };
+                if !v.is_finite() {
+                    Err("#NUM!".into())
+                } else {
+                    Ok(CellValue::Number(v))
+                }
+            }
+            "MODE" | "MODE.SNGL" => {
+                // Most frequent value; ties resolve to the tied
+                // value encountered first. No repeat is #N/A.
+                let ns = nums(&values)?;
+                let mut best: Option<(f64, usize)> = None;
+                for (i, n) in ns.iter().enumerate() {
+                    if ns[..i].contains(n) {
+                        continue;
+                    }
+                    let count = ns.iter().filter(|m| *m == n).count();
+                    if best.is_none_or(|(_, c)| count > c) {
+                        best = Some((*n, count));
+                    }
+                }
+                match best {
+                    Some((v, c)) if c > 1 => Ok(CellValue::Number(v)),
+                    _ => Err("#N/A".into()),
+                }
+            }
+            "AVEDEV" | "DEVSQ" => {
+                let ns = nums(&values)?;
+                if ns.is_empty() {
+                    return Err("#NUM!".into());
+                }
+                let mean = ns.iter().sum::<f64>() / ns.len() as f64;
+                let v = if name == "AVEDEV" {
+                    ns.iter().map(|n| (n - mean).abs()).sum::<f64>() / ns.len() as f64
+                } else {
+                    ns.iter().map(|n| (n - mean) * (n - mean)).sum()
+                };
+                if !v.is_finite() {
+                    Err("#NUM!".into())
+                } else {
+                    Ok(CellValue::Number(v))
+                }
+            }
+            "PERCENTILE" | "PERCENTILE.INC" | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC"
+            | "QUARTILE.EXC" => {
+                // PERCENTILE(array, k) / QUARTILE(array, quart):
+                // the scalar is the last flattened value (the
+                // LARGE/SMALL pattern). INC interpolates over
+                // rank k*(n-1) with k in 0..=1 (quart 0..=4);
+                // EXC over rank k*(n+1) with k in (0,1) (quart
+                // 1..=3), refusing ranks outside the data.
+                if values.len() < 2 {
+                    return Err("#VALUE!".into());
+                }
+                let scalar = values.last().unwrap().as_number()?;
+                let mut ns = nums(&values[..values.len() - 1])?;
+                if ns.is_empty() {
+                    return Err("#NUM!".into());
+                }
+                let exc = name.ends_with(".EXC");
+                let k = if name.starts_with("QUARTILE") {
+                    let q = scalar.trunc();
+                    let (lo, hi) = if exc { (1.0, 3.0) } else { (0.0, 4.0) };
+                    if !(lo..=hi).contains(&q) {
+                        return Err("#NUM!".into());
+                    }
+                    q / 4.0
+                } else {
+                    scalar
+                };
+                ns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let n = ns.len() as f64;
+                let rank = if exc {
+                    if !(0.0 < k && k < 1.0) {
+                        return Err("#NUM!".into());
+                    }
+                    k * (n + 1.0) - 1.0
+                } else {
+                    if !(0.0..=1.0).contains(&k) {
+                        return Err("#NUM!".into());
+                    }
+                    k * (n - 1.0)
+                };
+                if rank < 0.0 || rank > n - 1.0 {
+                    return Err("#NUM!".into());
+                }
+                let lo = rank.floor() as usize;
+                let hi = rank.ceil() as usize;
+                let frac = rank - lo as f64;
+                Ok(CellValue::Number(ns[lo] + (ns[hi] - ns[lo]) * frac))
             }
             "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
                 // Away from / toward zero at `places` digits
@@ -5423,5 +5611,62 @@ mod tests {
         assert_eq!(s.named_range("Values").unwrap().reference(), "A2:A4");
         s.delete_row(1);
         assert_eq!(s.named_range("Values").unwrap().reference(), "A2:A3");
+    }
+    #[test]
+    fn leap5_statistics_family() {
+        let mut s = Sheet::new("t");
+        for (i, v) in ["2", "4", "4", "6", "8"].iter().enumerate() {
+            s.set(CellAddr::new(0, i as u32), *v);
+            s.set(CellAddr::new(1, i as u32), "10");
+        }
+        s.set(CellAddr::parse("C1").unwrap(), "=SUMPRODUCT(A1:A5,B1:B5)");
+        s.set(CellAddr::parse("C2").unwrap(), "=SUMPRODUCT(A1:A5)");
+        s.set(CellAddr::parse("C3").unwrap(), "=SUMSQ(A1:A5)");
+        s.set(CellAddr::parse("C4").unwrap(), "=MODE(A1:A5)");
+        s.set(CellAddr::parse("C5").unwrap(), "=MODE.SNGL(1,2,3)");
+        s.set(CellAddr::parse("C6").unwrap(), "=GEOMEAN(2,8)");
+        s.set(CellAddr::parse("C7").unwrap(), "=HARMEAN(2,8)");
+        s.set(CellAddr::parse("C8").unwrap(), "=AVEDEV(A1:A5)");
+        s.set(CellAddr::parse("C9").unwrap(), "=DEVSQ(A1:A5)");
+        s.set(CellAddr::parse("D1").unwrap(), "=PERCENTILE.INC(A1:A5,0.5)");
+        s.set(CellAddr::parse("D2").unwrap(), "=PERCENTILE(A1:A5,0.25)");
+        s.set(CellAddr::parse("D3").unwrap(), "=PERCENTILE.EXC(A1:A5,0.5)");
+        s.set(CellAddr::parse("D4").unwrap(), "=QUARTILE.INC(A1:A5,3)");
+        s.set(CellAddr::parse("D5").unwrap(), "=QUARTILE.EXC(A1:A5,1)");
+        s.set(CellAddr::parse("D6").unwrap(), "=RANK.EQ(4,A1:A5)");
+        s.set(CellAddr::parse("D7").unwrap(), "=RANK.AVG(4,A1:A5)");
+        s.set(CellAddr::parse("D8").unwrap(), "=RANK(4,A1:A5,1)");
+        s.set(CellAddr::parse("D9").unwrap(), "=RANK.EQ(5,A1:A5)");
+        assert_eq!(num(&s, "C1"), 240.0);
+        assert_eq!(num(&s, "C2"), 24.0);
+        assert_eq!(num(&s, "C3"), 136.0);
+        assert_eq!(num(&s, "C4"), 4.0);
+        assert_eq!(val(&s, "C5"), CellValue::Error("#N/A".into()));
+        assert!((num(&s, "C6") - 4.0).abs() < 1e-9);
+        assert!((num(&s, "C7") - 3.2).abs() < 1e-9);
+        assert!((num(&s, "C8") - 1.76).abs() < 1e-9);
+        assert!((num(&s, "C9") - 20.8).abs() < 1e-9);
+        assert_eq!(num(&s, "D1"), 4.0);
+        assert_eq!(num(&s, "D2"), 4.0);
+        assert_eq!(num(&s, "D3"), 4.0);
+        assert_eq!(num(&s, "D4"), 6.0);
+        assert_eq!(num(&s, "D5"), 3.0);
+        assert_eq!(num(&s, "D6"), 3.0);
+        assert_eq!(num(&s, "D7"), 3.5);
+        assert_eq!(num(&s, "D8"), 2.0);
+        assert_eq!(num(&s, "D9"), 3.0);
+        // Honest errors, never invented values.
+        s.set(CellAddr::parse("E1").unwrap(), "=SUMPRODUCT(A1:A5,A1:A4)");
+        s.set(CellAddr::parse("E2").unwrap(), "=GEOMEAN(2,0)");
+        s.set(CellAddr::parse("E3").unwrap(), "=PERCENTILE.INC(A1:A5,1.5)");
+        s.set(CellAddr::parse("E4").unwrap(), "=PERCENTILE.EXC(A1:A5,0.1)");
+        s.set(CellAddr::parse("E5").unwrap(), "=QUARTILE.EXC(A1:A5,0)");
+        s.set(CellAddr::parse("E6").unwrap(), "=SUMPRODUCT(\"x\",3)");
+        assert_eq!(val(&s, "E1"), CellValue::Error("#VALUE!".into()));
+        assert_eq!(val(&s, "E2"), CellValue::Error("#NUM!".into()));
+        assert_eq!(val(&s, "E3"), CellValue::Error("#NUM!".into()));
+        assert_eq!(val(&s, "E4"), CellValue::Error("#NUM!".into()));
+        assert_eq!(val(&s, "E5"), CellValue::Error("#NUM!".into()));
+        assert_eq!(num(&s, "E6"), 0.0);
     }
 }

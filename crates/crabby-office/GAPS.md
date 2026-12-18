@@ -28,7 +28,18 @@ external dependencies, no telemetry):
   own-format + .xlsx sheet-local `definedNames` export/import,
   inspector chips select/insert; Leap-3), VLOOKUP
   (exact/approximate), MEDIAN, STDEV/STDEVP, VAR/VARP,
-  LARGE/SMALL, HLOOKUP (exact/approximate), MATCH
+  LARGE/SMALL, SUMPRODUCT (same-length arrays, non-numeric
+  entries count as 0), SUMSQ, GEOMEAN/HARMEAN (non-positive
+  is `#NUM!`), MODE/MODE.SNGL (first-encountered tie, no
+  repeat is `#N/A`), AVEDEV/DEVSQ, PERCENTILE/PERCENTILE.INC/
+  PERCENTILE.EXC and QUARTILE/QUARTILE.INC/QUARTILE.EXC
+  (linear interpolation, EXC refuses out-of-data ranks),
+  RANK/RANK.EQ/RANK.AVG (absent number ranks as if inserted)
+  (Leap-5; the dotted 2010 names carry `_xlfn.` in .xlsx and
+  `COM.MICROSOFT.` in .ods, both stripped back on import;
+  LibreOffice recalculation of the ODS spelling is
+  unverified, and there is no MODE.MULT/array return),
+  HLOOKUP (exact/approximate), MATCH
   (exact with wildcards, approximate largest-<= /
   smallest->=), INDEX (one- and two-dimensional) and
   XLOOKUP/XMATCH (exact, next smaller/larger, wildcard,

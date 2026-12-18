@@ -2404,6 +2404,13 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "DAYS",
                     "NETWORKDAYS.INTL",
                     "WORKDAY.INTL",
+                    "MODE.SNGL",
+                    "PERCENTILE.INC",
+                    "PERCENTILE.EXC",
+                    "QUARTILE.INC",
+                    "QUARTILE.EXC",
+                    "RANK.EQ",
+                    "RANK.AVG",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -3447,19 +3454,30 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     i += 1;
                 }
                 let ident: String = chars[start..i].iter().collect();
-                if chars.get(i) == Some(&'(') && ident.eq_ignore_ascii_case("COM.MICROSOFT.MAXIFS")
-                {
-                    out.push_str("MAXIFS");
-                } else if chars.get(i) == Some(&'(')
-                    && ident.eq_ignore_ascii_case("COM.MICROSOFT.MINIFS")
-                {
-                    out.push_str("MINIFS");
-                } else if chars.get(i) == Some(&'(')
-                    && ident.eq_ignore_ascii_case("COM.MICROSOFT.XMATCH")
-                {
-                    out.push_str("XMATCH");
-                } else {
-                    out.push_str(&ident);
+                // Implemented COM.MICROSOFT.* spellings map
+                // back to the bare Crabby name; anything else
+                // copies verbatim (and keeps its cached value
+                // if the evaluator cannot run it).
+                let bare = [
+                    "MAXIFS",
+                    "MINIFS",
+                    "XMATCH",
+                    "MODE.SNGL",
+                    "PERCENTILE.INC",
+                    "PERCENTILE.EXC",
+                    "QUARTILE.INC",
+                    "QUARTILE.EXC",
+                    "RANK.EQ",
+                    "RANK.AVG",
+                ]
+                .into_iter()
+                .find(|name| {
+                    chars.get(i) == Some(&'(')
+                        && ident.eq_ignore_ascii_case(&format!("COM.MICROSOFT.{name}"))
+                });
+                match bare {
+                    Some(name) => out.push_str(name),
+                    None => out.push_str(&ident),
                 }
             }
             '{' | '}' => return None, // array constants
@@ -4353,6 +4371,15 @@ mod tests {
         assert_eq!(
             normalize_xlsx_formula("_xlfn.XMATCH(\"pear\",A1:A3,0,-1)").as_deref(),
             Some("XMATCH(\"pear\",A1:A3,0,-1)")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.PERCENTILE.INC(A1:A5,0.5)+_xlfn.RANK.AVG(A1,A1:A5)")
+                .as_deref(),
+            Some("PERCENTILE.INC(A1:A5,0.5)+RANK.AVG(A1,A1:A5)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.MODE.SNGL([.A1:.A5])").as_deref(),
+            Some("MODE.SNGL(A1:A5)")
         );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.SORT(A1:A3)"), None);
