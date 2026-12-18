@@ -777,6 +777,24 @@ printf 'types: deb\nuris: http://deb.debian.org/debian\nsuites: trixie\n trixie-
 CRABBY_APT_SOURCES="$UC_TMP/lowercase.sources" sh "$UPDATE_CHECK" --status \
   | grep -q 'debian base channel: configured' \
   || err "crabby-update-check --status rejected lowercase/continuation deb822"
+# Continuations apply to booleans too, garbage booleans fail
+# closed, and a whitespace-only line separates stanzas.
+printf 'Types: deb\nEnabled:\n no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/enabled-cont.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/enabled-cont.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Enabled continuation no"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\nTrusted:\n yes\n' > "$UC_TMP/trusted-cont.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/trusted-cont.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Trusted continuation yes"
+fi
+printf 'Types: deb\nEnabled: maybe\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/enabled-maybe.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/enabled-maybe.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted garbage Enabled value"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponents: main\nSigned-By: /x.gpg\n   \nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/ws-sep.sources"
+CRABBY_APT_SOURCES="$UC_TMP/ws-sep.sources" sh "$UPDATE_CHECK" --status \
+  | grep -q 'debian base channel: configured' \
+  || err "crabby-update-check --status rejected whitespace-separated stanzas"
 rm -rf "$UC_TMP"
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
 

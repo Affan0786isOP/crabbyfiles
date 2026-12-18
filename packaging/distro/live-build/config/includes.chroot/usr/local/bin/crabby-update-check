@@ -42,10 +42,25 @@ case "${1:---status}" in
     # name must not satisfy the check by itself.
     STANZAS=$(awk '
       function flush() {
+        # Booleans evaluated here, after continuations appended:
+        # "Enabled:" + continuation " no" is disabled, as apt
+        # reads it. Garbage values are malformed (fail closed),
+        # never silently enabled/not-trusted.
+        enabled=1; trusted=0
+        if (enabled_raw != "") {
+          v = tolower(enabled_raw)
+          if (v ~ /^(no|false|0)$/) enabled=0
+          else if (v !~ /^(yes|true|1)$/) malformed=1
+        }
+        if (trusted_raw != "") {
+          v = tolower(trusted_raw)
+          if (v ~ /^(yes|true|1)$/) trusted=1
+          else if (v !~ /^(no|false|0)$/) malformed=1
+        }
         if (types ~ /(^| )deb( |$)/)
           print suites "|" signed "|" uris "|" components "|" enabled "|" trusted "|" malformed
         types=""; suites=""; signed=0; uris=""; components=""
-        enabled=1; trusted=0; malformed=0; seen=""; last=""
+        enabled_raw=""; trusted_raw=""; malformed=0; seen=""; last=""
       }
       function setfield(name, value) {
         if (index(seen, " " name " ") > 0) malformed=1
@@ -56,12 +71,12 @@ case "${1:---status}" in
         else if (name == "uris") uris = value
         else if (name == "components") components = value
         else if (name == "signed-by") signed = (value ~ /[^ \t]/) ? 1 : 0
-        else if (name == "enabled") enabled = (tolower(value) ~ /^(no|false|0)$/) ? 0 : 1
-        else if (name == "trusted") trusted = (tolower(value) ~ /^(yes|true|1)$/) ? 1 : 0
+        else if (name == "enabled") enabled_raw = value
+        else if (name == "trusted") trusted_raw = value
       }
       BEGIN { flush() }
       /^#/ { next }
-      /^$/ { flush(); next }
+      /^[ \t]*$/ { flush(); next }
       /^[ \t]/ {
         # Continuation of the previous field value.
         if (last == "") { malformed=1; next }
@@ -71,6 +86,8 @@ case "${1:---status}" in
         else if (last == "uris") uris = uris " " line
         else if (last == "components") components = components " " line
         else if (last == "signed-by" && line ~ /[^ \t]/) signed = 1
+        else if (last == "enabled") enabled_raw = (enabled_raw == "" ? line : enabled_raw " " line)
+        else if (last == "trusted") trusted_raw = (trusted_raw == "" ? line : trusted_raw " " line)
         next
       }
       {
