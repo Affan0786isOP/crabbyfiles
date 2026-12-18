@@ -49,6 +49,28 @@ if ($Version.Length -gt 64 -or
     throw "Invalid version '$Version' (want e.g. 0.2.0 or 0.2.0-rc1)"
 }
 
+# The stage dir under dist\ is Remove-Item -Recurse'd below and
+# the zip written beside it, so neither dist\ nor the stage dir
+# may be a junction/symlink redirecting that recursive delete
+# (and the zip) into its target -- same guard package-zip.sh
+# has. Checked before anything is built or removed.
+function Assert-PlainDirectory([string]$Path, [string]$What) {
+    $item = Get-Item -LiteralPath $Path -Force `
+        -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
+    if ($item.Attributes -band
+        [System.IO.FileAttributes]::ReparsePoint) {
+        throw "$What is a junction/symlink: $Path (refusing)"
+    }
+    if (-not $item.PSIsContainer) {
+        throw "$What is not a directory: $Path (refusing)"
+    }
+}
+$StageName = "crabbyfiles-$Version-windows-x64"
+$StageDir = Join-Path $DistDir $StageName
+Assert-PlainDirectory $DistDir 'dist directory'
+Assert-PlainDirectory $StageDir 'stage directory'
+
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
     try {
@@ -69,8 +91,6 @@ foreach ($file in @($Exe, $Dll)) {
     }
 }
 
-$StageName = "crabbyfiles-$Version-windows-x64"
-$StageDir = Join-Path $DistDir $StageName
 if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir 'docs') | Out-Null
 
