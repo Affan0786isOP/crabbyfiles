@@ -759,9 +759,16 @@ pub fn render_quads_offscreen_batched(
 }
 
 fn validate_batches(quad_count: usize, batches: &[QuadBatch]) -> Result<()> {
-    let mut next = 0u32;
+    // u64 cursor: quad_count can exceed u32::MAX in a hostile
+    // call, and `next += count` must not overflow-panic.
+    let mut next = 0u64;
     for batch in batches {
-        if batch.start != next || batch.start + batch.count > quad_count as u32 {
+        if u64::from(batch.start) != next
+            || batch
+                .start
+                .checked_add(batch.count)
+                .is_none_or(|end| end as usize > quad_count)
+        {
             return Err(GpuError::InvalidInput(format!(
                 "quad batch start {} count {} does not partition {quad_count} quads",
                 batch.start, batch.count
@@ -770,9 +777,9 @@ fn validate_batches(quad_count: usize, batches: &[QuadBatch]) -> Result<()> {
         if batch.clip[2] < 0 || batch.clip[3] < 0 {
             return Err(GpuError::InvalidInput("quad batch clip is negative".into()));
         }
-        next += batch.count;
+        next += u64::from(batch.count);
     }
-    if next != quad_count as u32 {
+    if next != quad_count as u64 {
         return Err(GpuError::InvalidInput(format!(
             "quad batches cover {next} of {quad_count} quads"
         )));
@@ -6067,5 +6074,21 @@ mod tests {
             }
             Err(other) => panic!("render should succeed or be Unsupported, got {other}"),
         }
+    }
+    #[test]
+    fn validate_batches_rejects_overflow_and_gaps() {
+        let batch = |start: u32, count: u32| QuadBatch {
+            clip: [0, 0, 10, 10],
+            start,
+            count,
+        };
+        assert!(validate_batches(2, &[batch(0, 2)]).is_ok());
+        assert!(validate_batches(2, &[batch(0, u32::MAX)]).is_err());
+        assert!(validate_batches(2, &[batch(1, 1)]).is_err());
+        assert!(validate_batches(2, &[batch(0, 1)]).is_err());
+        assert!(validate_batches(0, &[]).is_ok());
+        let mut bad_clip = batch(0, 1);
+        bad_clip.clip = [0, 0, -1, 10];
+        assert!(validate_batches(1, &[bad_clip]).is_err());
     }
 }

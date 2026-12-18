@@ -107,8 +107,13 @@ pub struct Painter<'a> {
     /// Rounded clip shapes (device px) intersected with
     /// `clip`; empty in the common rectangular case.
     rounded_clips: Vec<RoundedClipShape>,
-    /// Saved `(clip, rounded_clips.len())` per push.
+    /// Saved `(clip, rounded_clips.len())` per push, capped at
+    /// MAX_CLIP_DEPTH entries; deeper pushes only bump
+    /// `clip_overflow` (clip stays empty) so storage is bounded
+    /// while push/pop stay balanced.
     clip_stack: Vec<(Rect, usize)>,
+    clip_overflow: usize,
+    clip_overflow_saved: Option<(Rect, usize)>,
     scale: ScaleFactor,
 }
 
@@ -123,6 +128,8 @@ impl<'a> Painter<'a> {
             clip,
             rounded_clips: Vec::new(),
             clip_stack: Vec::new(),
+            clip_overflow: 0,
+            clip_overflow_saved: None,
             scale: ScaleFactor::ONE,
         }
     }
@@ -138,6 +145,8 @@ impl<'a> Painter<'a> {
             clip,
             rounded_clips: Vec::new(),
             clip_stack: Vec::new(),
+            clip_overflow: 0,
+            clip_overflow_saved: None,
             scale: ScaleFactor::ONE,
         }
     }
@@ -188,9 +197,28 @@ impl<'a> Painter<'a> {
         )
     }
 
+    /// Current clip nesting depth (diagnostics / leak checks).
+    pub fn clip_depth(&self) -> usize {
+        self.clip_stack.len() + self.clip_overflow
+    }
+
     /// Restrict subsequent drawing to `rect` intersected with the current
     /// clip. Pair with [`Painter::pop_clip`].
     pub fn push_clip(&mut self, rect: Rect) {
+        // Bounded storage: a draw routine that pushes without
+        // popping (or hostile layout recursion) must not grow
+        // the stack without limit. Past the cap only a counter
+        // grows and the clip collapses to empty (visible-but-
+        // safe); pops unwind the counter first, then the stack.
+        const MAX_CLIP_DEPTH: usize = 64;
+        if self.clip_overflow > 0 || self.clip_stack.len() >= MAX_CLIP_DEPTH {
+            if self.clip_overflow == 0 {
+                self.clip_overflow_saved = Some((self.clip, self.rounded_clips.len()));
+            }
+            self.clip_overflow += 1;
+            self.clip = Rect::ZERO;
+            return;
+        }
         self.clip_stack.push((self.clip, self.rounded_clips.len()));
         // Snap clip edges to device pixels: a fractional clip edge
         // would let a half-covered seam of the clipped content show.
@@ -234,7 +262,7 @@ impl<'a> Painter<'a> {
             if clip_x { rect.width() } else { SPAN * 2.0 },
             if clip_y { rect.height() } else { SPAN * 2.0 },
         ));
-        if !radii.is_zero() {
+        if !radii.is_zero() && self.clip_overflow == 0 {
             // The shape keeps the unsnapped device rect: its
             // curve is anti-aliased, unlike the hard scissor.
             self.rounded_clips.push(RoundedClipShape {
@@ -247,6 +275,16 @@ impl<'a> Painter<'a> {
     }
 
     pub fn pop_clip(&mut self) {
+        if self.clip_overflow > 0 {
+            self.clip_overflow -= 1;
+            if self.clip_overflow == 0 {
+                if let Some((prev, rounded_len)) = self.clip_overflow_saved.take() {
+                    self.clip = prev;
+                    self.rounded_clips.truncate(rounded_len);
+                }
+            }
+            return;
+        }
         if let Some((prev, rounded_len)) = self.clip_stack.pop() {
             self.clip = prev;
             self.rounded_clips.truncate(rounded_len);
@@ -306,7 +344,12 @@ impl<'a> Painter<'a> {
     /// Rasterize a shape defined by a signed-distance function.
     /// `bounds` is the region to scan; `sdf` returns negative inside.
     fn rasterize<F: Fn(f32, f32) -> f32>(&mut self, bounds: Rect, color: Color, sdf: F) {
-        if color.a == 0 {
+        if color.a == 0
+            || !(bounds.x().is_finite()
+                && bounds.y().is_finite()
+                && bounds.width().is_finite()
+                && bounds.height().is_finite())
+        {
             return;
         }
         let region = match bounds.inflate(1.0).intersect(self.clip) {
@@ -584,6 +627,9 @@ impl<'a> Painter<'a> {
     /// the nearest edge. Used for vector icons (folder tabs, play
     /// triangles, document folds, chevrons).
     pub fn polygon(&mut self, points: &[Point], color: Color) {
+        // Cap before the scaled copy so a hostile point list is
+        // never fully duplicated either.
+        let points = &points[..points.len().min(4096)];
         if self.scale.is_one() {
             self.polygon_phys(points, color);
         } else {
@@ -593,6 +639,13 @@ impl<'a> Painter<'a> {
     }
 
     fn polygon_phys(&mut self, points: &[Point], color: Color) {
+        // Bounded + finite: the CPU scan is O(bbox * points), so
+        // an unbounded/hostile point list is a frame-time DoS.
+        const MAX_POLYGON_POINTS: usize = 4096;
+        let points = &points[..points.len().min(MAX_POLYGON_POINTS)];
+        if points.iter().any(|p| !(p.x.is_finite() && p.y.is_finite())) {
+            return;
+        }
         if let Target::Scene(scene) = &mut self.target {
             scene.polygon(points, color, self.clip);
             return;
@@ -719,9 +772,21 @@ impl<'a> Painter<'a> {
             self.border_phys(rect, radius, self.s(1.0), Color::WHITE.with_alpha(90));
             return;
         }
-        if rect.is_empty() {
+        if rect.is_empty()
+            || !(rect.x().is_finite()
+                && rect.y().is_finite()
+                && rect.width().is_finite()
+                && rect.height().is_finite())
+        {
             return;
         }
+        // Blur is a sample spread, not a size: clamp hostile
+        // values so the snapshot margin cannot overflow/allocate.
+        let blur = if blur.is_finite() {
+            blur.clamp(0.0, 64.0)
+        } else {
+            0.0
+        };
         let r = clamp_radius(rect, radius);
         let region = match rect.inflate(1.0).intersect(self.clip) {
             Some(v) => v,
@@ -842,9 +907,14 @@ impl<'a> Painter<'a> {
             scene.shadow(rect, radius, offset, blur, color, self.clip);
             return;
         }
-        if rect.is_empty() || blur <= 0.0 || color.a == 0 {
+        if rect.is_empty()
+            || !(blur > 0.0)
+            || color.a == 0
+            || !(offset.x.is_finite() && offset.y.is_finite())
+        {
             return;
         }
+        let blur = blur.min(512.0);
         let r = clamp_radius(rect, radius);
         let shifted = rect.translate(offset.x, offset.y);
         let bounds = shifted.inflate(blur);
@@ -889,11 +959,17 @@ impl<'a> Painter<'a> {
     }
 
     fn glyph_phys(&mut self, bmp: &AlphaBitmap, x: i32, y: i32, color: Color) {
-        if let Target::Scene(scene) = &mut self.target {
-            scene.glyph(bmp, x, y, color);
+        // Validate before the scene branch too: the atlas copy
+        // indexes bmp.data by claimed geometry.
+        if bmp.width == 0
+            || bmp.height == 0
+            || color.a == 0
+            || (bmp.data.len() as u64) < u64::from(bmp.width) * u64::from(bmp.height)
+        {
             return;
         }
-        if bmp.width == 0 || bmp.height == 0 || color.a == 0 {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.glyph(bmp, x, y, color);
             return;
         }
         let clip = self.clip;
@@ -903,6 +979,9 @@ impl<'a> Painter<'a> {
         let cx1 = (clip.x() + clip.width()).ceil() as i32;
         let cy1 = (clip.y() + clip.height()).ceil() as i32;
         let fb = self.fb();
+        if fb.is_empty() {
+            return;
+        }
         let fw = fb.width() as i32;
         let fh = fb.height() as i32;
         let x0 = x.max(0).max(cx0);
@@ -971,7 +1050,14 @@ impl<'a> Painter<'a> {
     /// this upscales and honors the clip, which page layout
     /// (browser images inside a scrolled canvas) requires.
     pub fn image_rect(&mut self, img: &Image, rect: Rect) {
-        if img.width == 0 || img.height == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        if img.is_empty()
+            || !img.is_consistent()
+            || !(rect.width() > 0.0 && rect.height() > 0.0)
+            || !(rect.x().is_finite()
+                && rect.y().is_finite()
+                && rect.width().is_finite()
+                && rect.height().is_finite())
+        {
             return;
         }
         let k = self.scale.get();
@@ -987,6 +1073,9 @@ impl<'a> Painter<'a> {
         }
         let clip = self.clip;
         let rounded = self.rounded_clips.clone();
+        if self.fb().is_empty() {
+            return;
+        }
         let x0 = (rect.x() * k).floor() as i32;
         let y0 = (rect.y() * k).floor() as i32;
         let x1 = ((rect.x() + rect.width()) * k).ceil() as i32;
@@ -1060,10 +1149,20 @@ impl<'a> Painter<'a> {
     }
 
     fn image_scaled_phys(&mut self, img: &Image, x: f32, y: f32, max_w: f32, max_h: f32) -> f32 {
+        // Validate before the scene branch too: the atlas copy
+        // loops over claimed image geometry.
+        if img.is_empty()
+            || !img.is_consistent()
+            || !(max_w.is_finite() && max_h.is_finite() && x.is_finite() && y.is_finite())
+            || max_w <= 0.0
+            || max_h <= 0.0
+        {
+            return 0.0;
+        }
         if let Target::Scene(scene) = &mut self.target {
             return scene.image_scaled(img, x, y, max_w, max_h);
         }
-        if img.width == 0 || img.height == 0 {
+        if self.fb().is_empty() {
             return 0.0;
         }
         let scale = (max_w / img.width as f32)
@@ -1779,5 +1878,113 @@ mod tests {
         assert_eq!(fb.get_pixel(50, 50), Color::BLACK);
         assert_eq!(fb.get_pixel(27, 27), Color::WHITE, "inner corner cut");
         assert_eq!(fb.get_pixel(10, 50), Color::WHITE, "outside inner box");
+    }
+    #[test]
+    fn hostile_geometry_never_panics_or_hangs() {
+        let mut fb = Framebuffer::new(32, 32);
+        fb.fill(Color::BLACK);
+        let mut p = Painter::new(&mut fb);
+        let nan = Rect::new(f32::NAN, 0.0, 10.0, 10.0);
+        let inf = Rect::new(0.0, 0.0, f32::INFINITY, f32::INFINITY);
+        for r in [nan, inf, Rect::new(-1e9, -1e9, 2e9, 2e9)] {
+            p.fill_rect(r, Color::WHITE);
+            p.rounded_rect(r, f32::NAN, Color::WHITE);
+            p.border(r, 4.0, f32::INFINITY, Color::WHITE);
+            p.rounded_rect_gradient(r, 4.0, Color::WHITE, Color::BLACK);
+            p.glass_panel(r, 4.0, Color::WHITE, f32::INFINITY);
+            p.shadow(
+                r,
+                4.0,
+                Point::new(f32::NAN, 0.0),
+                f32::INFINITY,
+                Color::BLACK,
+            );
+        }
+        p.line(
+            Point::new(f32::NAN, 0.0),
+            Point::new(10.0, 10.0),
+            2.0,
+            Color::WHITE,
+        );
+        p.circle(Point::new(16.0, 16.0), f32::INFINITY, Color::WHITE);
+        p.circle_border(Point::new(16.0, 16.0), 8.0, f32::NAN, Color::WHITE);
+        // Polygon: NaN points rejected, huge lists capped.
+        p.polygon(
+            &[
+                Point::new(0.0, 0.0),
+                Point::new(f32::NAN, 5.0),
+                Point::new(5.0, 5.0),
+            ],
+            Color::WHITE,
+        );
+        let many: Vec<Point> = (0..100_000)
+            .map(|i| Point::new((i % 32) as f32, (i / 32 % 32) as f32))
+            .collect();
+        p.polygon(&many, Color::WHITE);
+        // Clip stack: balanced past the cap, depth reported.
+        for _ in 0..200 {
+            p.push_clip(Rect::new(0.0, 0.0, 32.0, 32.0));
+        }
+        assert_eq!(p.clip_depth(), 200);
+        for _ in 0..200 {
+            p.pop_clip();
+        }
+        assert_eq!(p.clip_depth(), 0);
+        p.pop_clip(); // extra pop is a no-op
+                      // Short glyph/image storage is rejected, not indexed.
+        let bmp = AlphaBitmap {
+            width: 8,
+            height: 8,
+            left: 0,
+            top: 0,
+            data: vec![255; 4],
+        };
+        p.glyph(&bmp, 0, 0, Color::WHITE);
+        let bad = Image {
+            width: 8,
+            height: 8,
+            pixels: vec![0xffff_ffff; 2],
+        };
+        assert_eq!(p.image_scaled(&bad, 0.0, 0.0, 16.0, 16.0), 0.0);
+        p.image_rect(&bad, Rect::new(0.0, 0.0, 16.0, 16.0));
+        assert_eq!(
+            p.image_scaled(&bad, f32::NAN, 0.0, f32::INFINITY, 16.0),
+            0.0
+        );
+        // Recording mode: hostile geometry must not reach the
+        // scene as NaN/inf quads (GPU validation would reject
+        // the whole frame), and short glyph/image storage must
+        // not be atlas-copied.
+        let mut scene = crate::scene::Scene::new(32, 32);
+        {
+            let mut rp = Painter::recording(&mut scene);
+            rp.fill_rect(nan, Color::WHITE);
+            rp.fill_rect(inf, Color::WHITE);
+            rp.rounded_rect(nan, f32::NAN, Color::WHITE);
+            rp.border(inf, 4.0, f32::INFINITY, Color::WHITE);
+            rp.line(
+                Point::new(f32::NAN, 0.0),
+                Point::new(10.0, 10.0),
+                2.0,
+                Color::WHITE,
+            );
+            rp.circle(Point::new(16.0, 16.0), f32::INFINITY, Color::WHITE);
+            rp.shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                4.0,
+                Point::new(f32::NAN, 0.0),
+                f32::INFINITY,
+                Color::BLACK,
+            );
+            rp.glyph(&bmp, 0, 0, Color::WHITE);
+            assert_eq!(rp.image_scaled(&bad, 0.0, 0.0, 16.0, 16.0), 0.0);
+            // One valid shape still records.
+            rp.fill_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::WHITE);
+        }
+        assert_eq!(scene.quads().len(), 1, "only the valid quad records");
+        // Normal painting still works afterwards.
+        p.fill_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(255, 0, 0));
+        drop(p);
+        assert_eq!(fb.get_pixel(1, 1), Color::rgb(255, 0, 0));
     }
 }
