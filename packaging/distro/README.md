@@ -74,9 +74,11 @@ dry-run Calamares-style prototype (see
   `qemu-persistence-test.sh` is the three-boot QEMU harness
   (write/check/absent against a labelled ext4 fixture image
   built from `fixtures/persistence/`; `--dry-run` proves image
-  construction without an ISO, `--luks` refuses — the LUKS
-  variant is not implemented). A green three-boot run against
-  a built ISO is still owed. See `PERSISTENCE.md` and
+  construction without an ISO; `--luks <iso>` is the LUKS
+  variant — host-built LUKS2 image, serial-console passphrase
+  entry, wrong-passphrase boot must fail closed). Green
+  three-boot runs (plain and LUKS) against a built ISO are
+  still owed. See `PERSISTENCE.md` and
   `check-persistence.py`.
 
 ## Build / validate / test
@@ -114,8 +116,9 @@ qemu-system-x86_64 + xorriso + e2fsprogs).
 
 - Installer is dry-run only (no real install), persistence setup
   is refused, the persistence QEMU harness has not yet run
-  green against a built ISO (LUKS variant not implemented,
-  real-USB proof owed), no Crabby update channel inside the
+  green against a built ISO (LUKS variant implemented but
+  likewise unrun, real-USB proof owed), no Crabby update
+  channel inside the
   image. Login/lock/WM ship as NoDisplay previews only: live
   autologin via LightDM is still the only login path, there is no
   secure session lock, and Openbox is still the session WM.

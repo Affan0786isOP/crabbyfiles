@@ -24,7 +24,8 @@ Checked against the tree, not against other prose:
 - required honest claims are present and backed by files:
   installer dry-run, persistence setup refused with no --yes,
   opt-in LUKS persistent entry, QEMU persistence harness +
-  fixtures exist and are named in the docs, LUKS QEMU and
+  fixtures exist and are named in the docs, LUKS QEMU harness
+  implemented but green ISO run still owed, and
   real-USB proof still owed, manual-only CI with the
   persistence boot test behind an explicit dispatch input;
 - mechanism strings agree across hook/probe/harness/docs
@@ -68,7 +69,9 @@ REQUIRED = [
     ("packaging/distro/PERSISTENCE.md",
      ["/home/crabby union", "persistence-encryption=luks",
       "qemu-persistence-test.sh", "fixtures/persistence",
-      "no `--yes`", "real usb", "not implemented"]),
+      "no `--yes`", "real usb",
+      "green run against a built iso still owed",
+      "fail closed"]),
     ("docs/DISTRO.md",
      ["dry-run", "qemu-persistence-test.sh", "current state"]),
     ("docs/DISTRO_INSTALLER.md",
