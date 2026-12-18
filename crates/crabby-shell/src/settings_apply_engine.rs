@@ -1,0 +1,835 @@
+//! Transactional batch apply for Settings backend plans.
+//!
+//! Single-row apply already exists (`settings::system_plan_suffix`
+//! executes one [`BackendPlan`] and renders an honest suffix).
+//! What was missing is the multi-row story profiles, bundle
+//! import, and "apply all" need:
+//!
+//! - **Ordered execution with dependencies**: a step may
+//!   declare `depends_on` ids; steps run in topological order
+//!   and a step whose dependency did not apply is skipped with
+//!   that reason instead of running against a half-applied
+//!   system (e.g. set Wi-Fi network only after radio on).
+//! - **Confirmation aggregation**: plans flagged
+//!   `confirmation_required` are collected up front so the UI
+//!   asks once ("3 changes need confirmation") instead of
+//!   prompting per row; unconfirmed gated steps are reported
+//!   `NeedsConfirmation`, never silently run or dropped.
+//! - **Verify-after-apply**: each step may carry a read-back
+//!   expectation; a caller-supplied verifier re-reads the
+//!   system (the existing `read_*` parsers) and a mismatch is
+//!   reported `VerifyFailed` even though the command exited 0
+//!   (some tools exit 0 and change nothing).
+//! - **Rollback**: each step may carry an inverse plan. On
+//!   failure, policy decides: stop and roll back everything
+//!   already applied (reverse order), continue best-effort,
+//!   or stop without rollback. Rollback outcomes are reported
+//!   per step; a failed rollback is loud, never hidden.
+//! - **Dry run**: full ordering/gating report, zero execution.
+//! - **Journal**: every run appends bounded, redacted journal
+//!   entries (ids + outcomes only, no values) that persist as
+//!   plain text and reload tolerantly, so Settings can show
+//!   "last applied 12 changes, 1 stored-only" honestly.
+//!
+//! Honesty contract unchanged: `Applied` only when a backend
+//! actually ran and succeeded (and verified, when a verifier
+//! is supplied). No telemetry, argv only via the existing
+//! [`CommandRunner`] seam; tests inject [`MockRunner`].
+
+use crate::settings_backends::{execute_plan, ApplyOutcome, BackendPlan, CommandRunner};
+
+pub const MAX_STEPS: usize = 128;
+pub const MAX_JOURNAL_ENTRIES: usize = 512;
+pub const MAX_ID_CHARS: usize = 96;
+
+/// One change in a batch: the plan to run, optional inverse
+/// for rollback, optional dependency ids, optional read-back
+/// expectation key the verifier understands.
+#[derive(Clone, Debug)]
+pub struct ApplyStep {
+    pub plan: BackendPlan,
+    pub inverse: Option<BackendPlan>,
+    pub depends_on: Vec<&'static str>,
+    /// Key passed to the verifier after a successful run,
+    /// e.g. "volume=60". None = no read-back for this step.
+    pub verify_key: Option<String>,
+}
+
+impl ApplyStep {
+    pub fn new(plan: BackendPlan) -> Self {
+        Self {
+            plan,
+            inverse: None,
+            depends_on: Vec::new(),
+            verify_key: None,
+        }
+    }
+    pub fn with_inverse(mut self, inverse: BackendPlan) -> Self {
+        self.inverse = Some(inverse);
+        self
+    }
+    pub fn depends_on(mut self, ids: &[&'static str]) -> Self {
+        self.depends_on = ids.to_vec();
+        self
+    }
+    pub fn verify(mut self, key: impl Into<String>) -> Self {
+        self.verify_key = Some(key.into());
+        self
+    }
+    pub fn id(&self) -> &'static str {
+        self.plan.id
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailurePolicy {
+    /// Stop at first failure, roll back applied steps.
+    RollbackOnFailure,
+    /// Stop at first failure, leave applied steps in place.
+    StopOnFailure,
+    /// Run everything runnable; report each outcome.
+    BestEffort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchOptions {
+    pub confirmed: bool,
+    pub dry_run: bool,
+    pub policy: FailurePolicy,
+}
+
+impl Default for BatchOptions {
+    fn default() -> Self {
+        Self {
+            confirmed: false,
+            dry_run: false,
+            policy: FailurePolicy::RollbackOnFailure,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    Applied {
+        via: &'static str,
+        verified: bool,
+    },
+    StoredOnly {
+        reason: String,
+    },
+    NeedsConfirmation,
+    /// Dependency did not apply; step never ran.
+    SkippedDependency {
+        dependency: &'static str,
+    },
+    /// Command succeeded but read-back disagreed.
+    VerifyFailed {
+        detail: String,
+    },
+    /// Applied, then rolled back after a later failure.
+    RolledBack {
+        via: &'static str,
+    },
+    /// Rollback was attempted and itself failed.
+    RollbackFailed {
+        reason: String,
+    },
+    /// Dry run: would run (or would be gated) as labelled.
+    DryRun {
+        gated: bool,
+    },
+    /// Never reached (earlier failure + stop policy).
+    NotRun,
+}
+
+impl StepOutcome {
+    pub fn applied(&self) -> bool {
+        matches!(self, StepOutcome::Applied { .. })
+    }
+    pub fn is_failure(&self) -> bool {
+        matches!(
+            self,
+            StepOutcome::StoredOnly { .. }
+                | StepOutcome::VerifyFailed { .. }
+                | StepOutcome::RollbackFailed { .. }
+        )
+    }
+    pub fn label(&self) -> String {
+        match self {
+            StepOutcome::Applied { via, verified } => {
+                if *verified {
+                    format!("applied via {via}, verified")
+                } else {
+                    format!("applied via {via}")
+                }
+            }
+            StepOutcome::StoredOnly { reason } => format!("stored only ({reason})"),
+            StepOutcome::NeedsConfirmation => "needs confirmation".into(),
+            StepOutcome::SkippedDependency { dependency } => {
+                format!("skipped (dependency {dependency} did not apply)")
+            }
+            StepOutcome::VerifyFailed { detail } => format!("verify failed ({detail})"),
+            StepOutcome::RolledBack { via } => format!("rolled back via {via}"),
+            StepOutcome::RollbackFailed { reason } => format!("rollback failed ({reason})"),
+            StepOutcome::DryRun { gated } => {
+                if *gated {
+                    "dry run (confirmation required)".into()
+                } else {
+                    "dry run".into()
+                }
+            }
+            StepOutcome::NotRun => "not run".into(),
+        }
+    }
+    fn journal_code(&self) -> &'static str {
+        match self {
+            StepOutcome::Applied { .. } => "applied",
+            StepOutcome::StoredOnly { .. } => "stored",
+            StepOutcome::NeedsConfirmation => "needs-confirmation",
+            StepOutcome::SkippedDependency { .. } => "skipped-dependency",
+            StepOutcome::VerifyFailed { .. } => "verify-failed",
+            StepOutcome::RolledBack { .. } => "rolled-back",
+            StepOutcome::RollbackFailed { .. } => "rollback-failed",
+            StepOutcome::DryRun { .. } => "dry-run",
+            StepOutcome::NotRun => "not-run",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepReport {
+    pub id: &'static str,
+    pub label: String,
+    pub outcome: StepOutcome,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchReport {
+    /// Reports in execution (topological) order.
+    pub steps: Vec<StepReport>,
+    pub dry_run: bool,
+}
+
+impl BatchReport {
+    pub fn applied_count(&self) -> usize {
+        self.steps.iter().filter(|s| s.outcome.applied()).count()
+    }
+    pub fn failure_count(&self) -> usize {
+        self.steps.iter().filter(|s| s.outcome.is_failure()).count()
+    }
+    pub fn needs_confirmation(&self) -> Vec<&'static str> {
+        self.steps
+            .iter()
+            .filter(|s| s.outcome == StepOutcome::NeedsConfirmation)
+            .map(|s| s.id)
+            .collect()
+    }
+    pub fn all_applied(&self) -> bool {
+        !self.steps.is_empty() && self.steps.iter().all(|s| s.outcome.applied())
+    }
+    /// One-line honest summary for the Settings status bar.
+    pub fn summary(&self) -> String {
+        if self.dry_run {
+            let gated = self
+                .steps
+                .iter()
+                .filter(|s| matches!(s.outcome, StepOutcome::DryRun { gated: true }))
+                .count();
+            return format!(
+                "Dry run: {} change{} planned, {} need confirmation",
+                self.steps.len(),
+                if self.steps.len() == 1 { "" } else { "s" },
+                gated
+            );
+        }
+        let applied = self.applied_count();
+        let stored = self
+            .steps
+            .iter()
+            .filter(|s| matches!(s.outcome, StepOutcome::StoredOnly { .. }))
+            .count();
+        let gated = self.needs_confirmation().len();
+        let rolled = self
+            .steps
+            .iter()
+            .filter(|s| matches!(s.outcome, StepOutcome::RolledBack { .. }))
+            .count();
+        let mut parts = vec![format!("{applied} applied")];
+        if stored > 0 {
+            parts.push(format!("{stored} stored only"));
+        }
+        if gated > 0 {
+            parts.push(format!("{gated} need confirmation"));
+        }
+        if rolled > 0 {
+            parts.push(format!("{rolled} rolled back"));
+        }
+        let failed = self.failure_count() - stored;
+        if failed > 0 {
+            parts.push(format!("{failed} failed"));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Validation errors refuse the whole batch before anything
+/// runs (a malformed batch must not half-apply).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchError {
+    TooManySteps(usize),
+    DuplicateId(&'static str),
+    UnknownDependency {
+        step: &'static str,
+        dependency: &'static str,
+    },
+    DependencyCycle(Vec<&'static str>),
+    IdTooLong(&'static str),
+}
+
+impl std::fmt::Display for BatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BatchError::TooManySteps(n) => write!(f, "batch has {n} steps (max {MAX_STEPS})"),
+            BatchError::DuplicateId(id) => write!(f, "duplicate step id {id}"),
+            BatchError::UnknownDependency { step, dependency } => {
+                write!(f, "step {step} depends on unknown {dependency}")
+            }
+            BatchError::DependencyCycle(ids) => {
+                write!(f, "dependency cycle among {}", ids.join(", "))
+            }
+            BatchError::IdTooLong(id) => write!(f, "step id too long: {id}"),
+        }
+    }
+}
+impl std::error::Error for BatchError {}
+
+/// Topological order (Kahn, stable by input order). Validates
+/// size, duplicate ids, unknown dependencies, and cycles.
+pub fn order_steps(steps: &[ApplyStep]) -> Result<Vec<usize>, BatchError> {
+    if steps.len() > MAX_STEPS {
+        return Err(BatchError::TooManySteps(steps.len()));
+    }
+    for (i, s) in steps.iter().enumerate() {
+        if s.id().chars().count() > MAX_ID_CHARS {
+            return Err(BatchError::IdTooLong(s.id()));
+        }
+        if steps[..i].iter().any(|o| o.id() == s.id()) {
+            return Err(BatchError::DuplicateId(s.id()));
+        }
+        for dep in &s.depends_on {
+            if !steps.iter().any(|o| o.id() == *dep) {
+                return Err(BatchError::UnknownDependency {
+                    step: s.id(),
+                    dependency: dep,
+                });
+            }
+        }
+    }
+    let mut order = Vec::with_capacity(steps.len());
+    let mut done = vec![false; steps.len()];
+    loop {
+        let mut progressed = false;
+        for i in 0..steps.len() {
+            if done[i] {
+                continue;
+            }
+            let ready = steps[i].depends_on.iter().all(|dep| {
+                steps
+                    .iter()
+                    .position(|o| o.id() == *dep)
+                    .map(|p| done[p])
+                    .unwrap_or(false)
+            });
+            if ready {
+                done[i] = true;
+                order.push(i);
+                progressed = true;
+            }
+        }
+        if order.len() == steps.len() {
+            return Ok(order);
+        }
+        if !progressed {
+            let stuck: Vec<&'static str> = steps
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !done[*i])
+                .map(|(_, s)| s.id())
+                .collect();
+            return Err(BatchError::DependencyCycle(stuck));
+        }
+    }
+}
+
+/// Ids in this batch that will need confirmation, for the
+/// single up-front prompt. Empty when already confirmed.
+pub fn confirmation_needed(steps: &[ApplyStep], confirmed: bool) -> Vec<&'static str> {
+    if confirmed {
+        return Vec::new();
+    }
+    steps
+        .iter()
+        .filter(|s| s.plan.confirmation_required)
+        .map(|s| s.id())
+        .collect()
+}
+
+/// Execute a batch. `verifier` re-reads the system for a
+/// step's `verify_key`: Ok(()) = matches, Err(detail) =
+/// mismatch. Pass `&|_| Ok(())` when no read-back exists;
+/// steps without a verify_key are never verified either way.
+pub fn run_batch(
+    runner: &dyn CommandRunner,
+    steps: &[ApplyStep],
+    options: BatchOptions,
+    verifier: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<BatchReport, BatchError> {
+    let order = order_steps(steps)?;
+    let mut outcomes: Vec<Option<StepOutcome>> = vec![None; steps.len()];
+    let mut applied_stack: Vec<usize> = Vec::new();
+    let mut stopped = false;
+
+    for &i in &order {
+        let step = &steps[i];
+        if stopped {
+            outcomes[i] = Some(StepOutcome::NotRun);
+            continue;
+        }
+        // Dependency gate: every dependency must have applied
+        // (dry-run counts as satisfied for ordering purposes).
+        let bad_dep = step.depends_on.iter().find(|dep| {
+            let pos = steps.iter().position(|o| o.id() == **dep).unwrap();
+            match &outcomes[pos] {
+                Some(StepOutcome::Applied { .. }) => false,
+                Some(StepOutcome::DryRun { .. }) => false,
+                _ => true,
+            }
+        });
+        if let Some(dep) = bad_dep {
+            outcomes[i] = Some(StepOutcome::SkippedDependency { dependency: dep });
+            if options.policy != FailurePolicy::BestEffort {
+                stopped = true;
+            }
+            continue;
+        }
+        if options.dry_run {
+            outcomes[i] = Some(StepOutcome::DryRun {
+                gated: step.plan.confirmation_required && !options.confirmed,
+            });
+            continue;
+        }
+        let outcome = match execute_plan(runner, &step.plan, options.confirmed) {
+            ApplyOutcome::Applied { via } => {
+                let verified = match &step.verify_key {
+                    Some(key) => match verifier(key) {
+                        Ok(()) => true,
+                        Err(detail) => {
+                            outcomes[i] = Some(StepOutcome::VerifyFailed { detail });
+                            if options.policy != FailurePolicy::BestEffort {
+                                stopped = true;
+                            }
+                            continue;
+                        }
+                    },
+                    None => false,
+                };
+                applied_stack.push(i);
+                StepOutcome::Applied { via, verified }
+            }
+            ApplyOutcome::StoredOnly { reason } => StepOutcome::StoredOnly { reason },
+            ApplyOutcome::NeedsConfirmation => StepOutcome::NeedsConfirmation,
+        };
+        let failed = outcome.is_failure();
+        outcomes[i] = Some(outcome);
+        if failed && options.policy != FailurePolicy::BestEffort {
+            stopped = true;
+        }
+    }
+
+    // Rollback: only when something failed and policy says so.
+    // NeedsConfirmation/Skipped alone do not roll back (nothing
+    // went wrong; the user simply has not confirmed yet).
+    let any_failure = outcomes
+        .iter()
+        .flatten()
+        .any(|o| o.is_failure() && !matches!(o, StepOutcome::StoredOnly { .. }))
+        || outcomes
+            .iter()
+            .flatten()
+            .any(|o| matches!(o, StepOutcome::VerifyFailed { .. }));
+    let stored_only_failure = outcomes
+        .iter()
+        .flatten()
+        .any(|o| matches!(o, StepOutcome::StoredOnly { .. }));
+    if options.policy == FailurePolicy::RollbackOnFailure
+        && !options.dry_run
+        && (any_failure || stored_only_failure)
+    {
+        for &i in applied_stack.iter().rev() {
+            let Some(inverse) = &steps[i].inverse else {
+                continue; // no inverse known: leave, report stays Applied
+            };
+            match execute_plan(runner, inverse, true) {
+                ApplyOutcome::Applied { via } => {
+                    outcomes[i] = Some(StepOutcome::RolledBack { via });
+                }
+                ApplyOutcome::StoredOnly { reason } => {
+                    outcomes[i] = Some(StepOutcome::RollbackFailed { reason });
+                }
+                ApplyOutcome::NeedsConfirmation => {
+                    outcomes[i] = Some(StepOutcome::RollbackFailed {
+                        reason: "inverse plan needs confirmation".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(BatchReport {
+        steps: order
+            .iter()
+            .map(|&i| StepReport {
+                id: steps[i].id(),
+                label: steps[i].plan.label.clone(),
+                outcome: outcomes[i].clone().unwrap_or(StepOutcome::NotRun),
+            })
+            .collect(),
+        dry_run: options.dry_run,
+    })
+}
+
+// ---------- journal ----------
+
+/// One journal line: when, which step, what happened. Ids and
+/// outcome codes only — never values, never argv.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub at_unix: i64,
+    pub step_id: String,
+    pub code: &'static str,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApplyJournal {
+    pub entries: Vec<JournalEntry>,
+}
+
+impl ApplyJournal {
+    pub fn record(&mut self, report: &BatchReport, at_unix: i64) {
+        if report.dry_run {
+            return; // dry runs are not history
+        }
+        for s in &report.steps {
+            self.entries.push(JournalEntry {
+                at_unix,
+                step_id: s.id.to_string(),
+                code: s.outcome.journal_code(),
+            });
+        }
+        if self.entries.len() > MAX_JOURNAL_ENTRIES {
+            let drop = self.entries.len() - MAX_JOURNAL_ENTRIES;
+            self.entries.drain(..drop);
+        }
+    }
+    /// `at\tid\tcode` lines, newest last.
+    pub fn to_text(&self) -> String {
+        self.entries
+            .iter()
+            .map(|e| format!("{}\t{}\t{}\n", e.at_unix, e.step_id, e.code))
+            .collect()
+    }
+    /// Tolerant reload: malformed lines skipped, bounded.
+    pub fn from_text(text: &str) -> Self {
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let mut parts = line.split('\t');
+            let (Some(at), Some(id), Some(code)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(at_unix) = at.trim().parse::<i64>() else {
+                continue;
+            };
+            if id.is_empty() || id.chars().count() > MAX_ID_CHARS {
+                continue;
+            }
+            let code: &'static str = match code.trim() {
+                "applied" => "applied",
+                "stored" => "stored",
+                "needs-confirmation" => "needs-confirmation",
+                "skipped-dependency" => "skipped-dependency",
+                "verify-failed" => "verify-failed",
+                "rolled-back" => "rolled-back",
+                "rollback-failed" => "rollback-failed",
+                "dry-run" => "dry-run",
+                "not-run" => "not-run",
+                _ => continue,
+            };
+            entries.push(JournalEntry {
+                at_unix,
+                step_id: id.to_string(),
+                code,
+            });
+        }
+        if entries.len() > MAX_JOURNAL_ENTRIES {
+            entries.drain(..entries.len() - MAX_JOURNAL_ENTRIES);
+        }
+        Self { entries }
+    }
+    /// Last outcome code recorded for a step id.
+    pub fn last_outcome(&self, step_id: &str) -> Option<&'static str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.step_id == step_id)
+            .map(|e| e.code)
+    }
+    pub fn summary(&self) -> String {
+        if self.entries.is_empty() {
+            return "No settings batches applied yet".into();
+        }
+        let applied = self.entries.iter().filter(|e| e.code == "applied").count();
+        format!(
+            "{} journal entries, {} applied, last at {}",
+            self.entries.len(),
+            applied,
+            self.entries.last().map(|e| e.at_unix).unwrap_or(0)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    fn plan(id: &'static str, argv: &[&str]) -> BackendPlan {
+        BackendPlan {
+            id,
+            label: id.to_string(),
+            alternatives: vec![("tool", vec![argv.iter().map(|s| s.to_string()).collect()])],
+            confirmation_required: false,
+        }
+    }
+    fn runner_ok(cmds: &[&str]) -> MockRunner {
+        let mut r = MockRunner::default();
+        for c in cmds {
+            let argv: Vec<&str> = c.split(' ').collect();
+            r = r.on(&argv, CommandOutput::ok(""));
+        }
+        r
+    }
+    const NO_VERIFY: &dyn Fn(&str) -> Result<(), String> = &|_| Ok(());
+
+    #[test]
+    fn dependency_order_and_skip() {
+        let steps = vec![
+            ApplyStep::new(plan("network.join", &["nmcli", "join"])).depends_on(&["network.wifi"]),
+            ApplyStep::new(plan("network.wifi", &["nmcli", "wifi", "on"])),
+        ];
+        let r = runner_ok(&["nmcli wifi on", "nmcli join"]);
+        let report = run_batch(&r, &steps, BatchOptions::default(), NO_VERIFY).unwrap();
+        assert_eq!(report.steps[0].id, "network.wifi");
+        assert!(report.all_applied());
+        // Wifi fails -> join skipped, not run.
+        let r = runner_ok(&[]);
+        let report = run_batch(
+            &r,
+            &steps,
+            BatchOptions {
+                policy: FailurePolicy::BestEffort,
+                ..Default::default()
+            },
+            NO_VERIFY,
+        )
+        .unwrap();
+        assert!(matches!(
+            report.steps[1].outcome,
+            StepOutcome::SkippedDependency { .. }
+        ));
+    }
+
+    #[test]
+    fn validation_refuses_bad_batches() {
+        let dup = vec![
+            ApplyStep::new(plan("a", &["x"])),
+            ApplyStep::new(plan("a", &["y"])),
+        ];
+        assert_eq!(order_steps(&dup), Err(BatchError::DuplicateId("a")));
+        let cycle = vec![
+            ApplyStep::new(plan("a", &["x"])).depends_on(&["b"]),
+            ApplyStep::new(plan("b", &["y"])).depends_on(&["a"]),
+        ];
+        assert!(matches!(
+            order_steps(&cycle),
+            Err(BatchError::DependencyCycle(_))
+        ));
+        let unknown = vec![ApplyStep::new(plan("a", &["x"])).depends_on(&["ghost"])];
+        assert!(matches!(
+            order_steps(&unknown),
+            Err(BatchError::UnknownDependency { .. })
+        ));
+    }
+
+    #[test]
+    fn confirmation_aggregation_and_gating() {
+        let mut gated = plan("power.sleep", &["pmset", "sleep", "10"]);
+        gated.confirmation_required = true;
+        let steps = vec![
+            ApplyStep::new(plan("sound.volume", &["wpctl", "set", "60"])),
+            ApplyStep::new(gated),
+        ];
+        assert_eq!(confirmation_needed(&steps, false), vec!["power.sleep"]);
+        assert!(confirmation_needed(&steps, true).is_empty());
+        let r = runner_ok(&["wpctl set 60", "pmset sleep 10"]);
+        let report = run_batch(
+            &r,
+            &steps,
+            BatchOptions {
+                policy: FailurePolicy::BestEffort,
+                ..Default::default()
+            },
+            NO_VERIFY,
+        )
+        .unwrap();
+        assert_eq!(report.needs_confirmation(), vec!["power.sleep"]);
+        assert_eq!(report.applied_count(), 1);
+        let report = run_batch(
+            &r,
+            &steps,
+            BatchOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            NO_VERIFY,
+        )
+        .unwrap();
+        assert!(report.all_applied());
+    }
+
+    #[test]
+    fn rollback_on_failure_reverse_order() {
+        let steps = vec![
+            ApplyStep::new(plan("a", &["tool", "a-on"]))
+                .with_inverse(plan("a.off", &["tool", "a-off"])),
+            ApplyStep::new(plan("b", &["tool", "b-on"]))
+                .with_inverse(plan("b.off", &["tool", "b-off"])),
+            ApplyStep::new(plan("c", &["tool", "c-on"])), // will fail
+        ];
+        let r = runner_ok(&["tool a-on", "tool b-on", "tool a-off", "tool b-off"]);
+        let report = run_batch(&r, &steps, BatchOptions::default(), NO_VERIFY).unwrap();
+        assert!(matches!(
+            report.steps[0].outcome,
+            StepOutcome::RolledBack { .. }
+        ));
+        assert!(matches!(
+            report.steps[1].outcome,
+            StepOutcome::RolledBack { .. }
+        ));
+        assert!(matches!(
+            report.steps[2].outcome,
+            StepOutcome::StoredOnly { .. }
+        ));
+        assert!(report.summary().contains("2 rolled back"));
+        // Rollback itself failing is loud.
+        let r = runner_ok(&["tool a-on", "tool b-on"]);
+        let report = run_batch(&r, &steps, BatchOptions::default(), NO_VERIFY).unwrap();
+        assert!(matches!(
+            report.steps[0].outcome,
+            StepOutcome::RollbackFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn verify_failed_counts_as_failure() {
+        let steps =
+            vec![ApplyStep::new(plan("sound.volume", &["wpctl", "set", "60"])).verify("volume=60")];
+        let r = runner_ok(&["wpctl set 60"]);
+        let verifier =
+            |key: &str| -> Result<(), String> { Err(format!("read back volume=30, wanted {key}")) };
+        let report = run_batch(&r, &steps, BatchOptions::default(), &verifier).unwrap();
+        assert!(matches!(
+            report.steps[0].outcome,
+            StepOutcome::VerifyFailed { .. }
+        ));
+        let report = run_batch(&r, &steps, BatchOptions::default(), NO_VERIFY).unwrap();
+        assert_eq!(
+            report.steps[0].outcome,
+            StepOutcome::Applied {
+                via: "tool",
+                verified: true
+            }
+        );
+    }
+
+    #[test]
+    fn dry_run_executes_nothing() {
+        let mut gated = plan("b", &["tool", "b"]);
+        gated.confirmation_required = true;
+        let steps = vec![
+            ApplyStep::new(plan("a", &["tool", "a"])),
+            ApplyStep::new(gated),
+        ];
+        let r = runner_ok(&[]);
+        let report = run_batch(
+            &r,
+            &steps,
+            BatchOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            NO_VERIFY,
+        )
+        .unwrap();
+        assert!(report.summary().starts_with("Dry run: 2 changes"));
+        assert_eq!(report.steps[1].outcome, StepOutcome::DryRun { gated: true });
+        assert!(r.calls().is_empty());
+    }
+
+    #[test]
+    fn stop_policy_marks_not_run() {
+        let steps = vec![
+            ApplyStep::new(plan("a", &["tool", "a"])),
+            ApplyStep::new(plan("b", &["tool", "b"])),
+        ];
+        let r = runner_ok(&["tool b"]);
+        let report = run_batch(
+            &r,
+            &steps,
+            BatchOptions {
+                policy: FailurePolicy::StopOnFailure,
+                ..Default::default()
+            },
+            NO_VERIFY,
+        )
+        .unwrap();
+        assert_eq!(report.steps[1].outcome, StepOutcome::NotRun);
+    }
+
+    #[test]
+    fn journal_round_trip_and_bounds() {
+        let steps = vec![ApplyStep::new(plan("a", &["tool", "a"]))];
+        let r = runner_ok(&["tool a"]);
+        let report = run_batch(&r, &steps, BatchOptions::default(), NO_VERIFY).unwrap();
+        let mut j = ApplyJournal::default();
+        j.record(&report, 1_700_000_000);
+        assert_eq!(j.last_outcome("a"), Some("applied"));
+        let text = j.to_text();
+        assert_eq!(ApplyJournal::from_text(&text), j);
+        // Garbage tolerated, dry runs not journaled.
+        let j2 = ApplyJournal::from_text("garbage\n1\ta\tbogus\n2\tb\tstored\n");
+        assert_eq!(j2.entries.len(), 1);
+        let dry = run_batch(
+            &r,
+            &steps,
+            BatchOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            NO_VERIFY,
+        )
+        .unwrap();
+        j.record(&dry, 1_700_000_100);
+        assert_eq!(j.entries.len(), 1);
+    }
+}

@@ -31,6 +31,7 @@ pub mod model;
 pub mod persist;
 pub use crabby_suite_ui::png;
 pub mod probe;
+pub mod reconcile;
 pub mod tray;
 
 pub use agent::{
