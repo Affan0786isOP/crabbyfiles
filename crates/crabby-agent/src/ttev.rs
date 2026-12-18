@@ -670,6 +670,19 @@ impl SemanticApp for TaskManagerApp {
                 ("limit", "integer", false),
             ]))),
             "process_detail" => Some(read(schema(&[("pid", "integer", true)]))),
+            // Exec lines inside are withheld unless the host
+            // enabled cmdline reads (facade-enforced + audited).
+            "list_startup_apps" => Some(read(schema(&[]))),
+            "health" => Some(read(schema(&[
+                ("cpu_pct", "number", false),
+                ("mem_pct", "number", false),
+                ("swap_pct", "number", false),
+                ("load_per_core", "number", false),
+                ("proc_cpu_pct", "number", false),
+                ("proc_mem_pct", "number", false),
+            ]))),
+            "process_tree" => Some(read(schema(&[("pid", "integer", true)]))),
+            "resource_summary" => Some(read(schema(&[]))),
             "read_cmdline" => Some(sensitive_read(schema(&[("pid", "integer", true)]))),
             "refresh" => Some(control(schema(&[("dt_secs", "number", false)]))),
             "kill_process" => Some(destructive(schema(&[
@@ -732,6 +745,14 @@ impl SemanticApp for TaskManagerApp {
                 arg_i64(args, "nice")?
             ),
             "read_cmdline" => format!("Read command line of pid {}", arg_u64(args, "pid")?),
+            "health" => "Evaluate threshold health findings (read-only)".into(),
+            "process_tree" => {
+                format!("Read subtree rollup for pid {}", arg_u64(args, "pid")?)
+            }
+            "resource_summary" => "Read network/disk rates and pressure (read-only)".into(),
+            "list_startup_apps" => {
+                "List startup apps (Exec lines only with the cmdline capability)".into()
+            }
             other => format!("task_manager.{other}"),
         })
     }
@@ -811,6 +832,175 @@ impl SemanticApp for TaskManagerApp {
                     "process",
                     process_json(&p),
                 )])))
+            }
+            "list_startup_apps" => {
+                let apps = self.api.list_startup_apps(now).map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "startup_apps",
+                    Json::Arr(
+                        apps.iter()
+                            .map(|a| {
+                                Json::obj(vec![
+                                    ("id", Json::s(&a.id)),
+                                    ("name", Json::s(&a.name)),
+                                    ("comment", Json::s(&a.comment)),
+                                    // Empty unless host enabled cmdline reads.
+                                    ("exec", Json::s(&a.exec)),
+                                    ("source", Json::s(a.source)),
+                                    ("status", Json::s(a.status)),
+                                    ("enabled", Json::Bool(a.enabled)),
+                                    ("overrides_system", Json::Bool(a.overrides_system)),
+                                    (
+                                        "restriction",
+                                        a.restriction
+                                            .as_ref()
+                                            .map(|r| Json::s(r))
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                    ("supported", Json::Bool(a.supported)),
+                                    (
+                                        "note",
+                                        a.note.as_ref().map(|n| Json::s(n)).unwrap_or(Json::Null),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )])))
+            }
+            "health" => {
+                let d = crabby_task_manager::AlertThresholds::default();
+                let num = |key: &str, fallback: f32| -> Result<f32, BusError> {
+                    match args.get(key) {
+                        None => Ok(fallback),
+                        Some(v) => v
+                            .as_f64()
+                            .filter(|n| n.is_finite())
+                            .map(|n| n as f32)
+                            .ok_or_else(|| BusError::InvalidInput {
+                                reason: format!("argument {key:?} must be a finite number"),
+                            }),
+                    }
+                };
+                let thresholds = crabby_task_manager::AlertThresholds {
+                    cpu_pct: num("cpu_pct", d.cpu_pct)?,
+                    mem_pct: num("mem_pct", d.mem_pct)?,
+                    swap_pct: num("swap_pct", d.swap_pct)?,
+                    load_per_core: num("load_per_core", d.load_per_core)?,
+                    proc_cpu_pct: num("proc_cpu_pct", d.proc_cpu_pct)?,
+                    proc_mem_pct: num("proc_mem_pct", d.proc_mem_pct)?,
+                };
+                let report = self.api.health(Some(thresholds)).map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("assessable", Json::Bool(report.assessable)),
+                    ("level", Json::s(report.level.label())),
+                    ("summary", Json::s(report.summary_label())),
+                    (
+                        "states",
+                        Json::obj(vec![
+                            ("running", Json::Num(report.states.running as f64)),
+                            ("sleeping", Json::Num(report.states.sleeping as f64)),
+                            ("disk_sleep", Json::Num(report.states.disk_sleep as f64)),
+                            ("zombie", Json::Num(report.states.zombie as f64)),
+                            ("stopped", Json::Num(report.states.stopped as f64)),
+                        ]),
+                    ),
+                    (
+                        "findings",
+                        Json::Arr(
+                            report
+                                .findings
+                                .iter()
+                                .map(|f| {
+                                    Json::obj(vec![
+                                        ("severity", Json::s(f.severity.label())),
+                                        ("code", Json::s(f.code)),
+                                        ("message", Json::s(&f.message)),
+                                        (
+                                            "pid",
+                                            f.pid
+                                                .map(|p| Json::Num(p as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "name",
+                                            f.name
+                                                .as_ref()
+                                                .map(|n| Json::s(n))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])))
+            }
+            "process_tree" => {
+                let tree = self
+                    .api
+                    .process_tree(arg_u64(args, "pid")? as u32)
+                    .map_err(classify)?;
+                let sub = &tree.subtree;
+                let opt_u64 = |v: Option<u64>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("pid", Json::Num(sub.pid as f64)),
+                    ("name", Json::s(&sub.name)),
+                    ("descendant_count", Json::Num(sub.descendant_count as f64)),
+                    ("cpu_pct", Json::Num(sub.cpu_pct as f64)),
+                    ("rss_kb", Json::Num(sub.rss_kb as f64)),
+                    ("threads", Json::Num(sub.threads as f64)),
+                    ("swap_kb", Json::Num(sub.swap_kb as f64)),
+                    ("io_read_bytes", opt_u64(sub.io_read_bytes)),
+                    ("io_write_bytes", opt_u64(sub.io_write_bytes)),
+                    (
+                        "descendant_pids",
+                        Json::Arr(
+                            sub.descendant_pids
+                                .iter()
+                                .map(|p| Json::Num(*p as f64))
+                                .collect(),
+                        ),
+                    ),
+                    ("truncated", Json::Bool(sub.truncated)),
+                    (
+                        "ancestors",
+                        Json::Arr(
+                            tree.ancestors
+                                .iter()
+                                .map(|(pid, name)| {
+                                    Json::obj(vec![
+                                        ("pid", Json::Num(*pid as f64)),
+                                        ("name", Json::s(name)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])))
+            }
+            "resource_summary" => {
+                let r = self.api.resource_summary().map_err(classify)?;
+                let opt_f64 = |v: Option<f64>| v.map(Json::Num).unwrap_or(Json::Null);
+                let opt_f32 = |v: Option<f32>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
+                let opt_s =
+                    |v: &Option<String>| v.as_ref().map(|s| Json::s(s)).unwrap_or(Json::Null);
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("available", Json::Bool(r.available)),
+                    ("net_source", Json::s(r.net_source)),
+                    ("disk_source", Json::s(r.disk_source)),
+                    ("net_reason", opt_s(&r.net_reason)),
+                    ("disk_reason", opt_s(&r.disk_reason)),
+                    ("rx_bps", opt_f64(r.rx_bps)),
+                    ("tx_bps", opt_f64(r.tx_bps)),
+                    ("read_bps", opt_f64(r.read_bps)),
+                    ("write_bps", opt_f64(r.write_bps)),
+                    ("interface_count", Json::Num(r.interface_count as f64)),
+                    ("disk_count", Json::Num(r.disk_count as f64)),
+                    ("cpu_pressure_pct", opt_f32(r.cpu_pressure_pct)),
+                    ("mem_pressure_pct", opt_f32(r.mem_pressure_pct)),
+                    ("io_pressure_pct", opt_f32(r.io_pressure_pct)),
+                ])))
             }
             "read_cmdline" => {
                 let cmdline = self
@@ -1957,15 +2147,7 @@ impl SemanticApp for ImageViewerApp {
         descriptors("image_viewer", actions, &|name| match name {
             "list_images" => Some(read(schema(&[("limit", "integer", false)]))),
             "view_state" => Some(read(schema(&[]))),
-            "health" => Some(read(schema(&[]))),
-            "search_images" => Some(read(schema(&[
-                ("query", "string", false),
-                ("limit", "integer", false),
-            ]))),
             "read_exif" => Some(sensitive_read(schema(&[("index", "integer", false)]))),
-            "read_color_profile" => Some(read(schema(&[("index", "integer", false)]))),
-            "read_metadata" => Some(sensitive_read(schema(&[("index", "integer", false)]))),
-            "analyze_image" => Some(sensitive_read(schema(&[("index", "integer", false)]))),
             "next_image" | "previous_image" | "rotate_view" => Some(control(schema(&[]))),
             "select_image" => Some(control(schema(&[("index", "integer", true)]))),
             "set_scale" => Some(control(schema(&[("scale", "number", true)]))),
@@ -1995,8 +2177,6 @@ impl SemanticApp for ImageViewerApp {
                 ("temperature", "number", false),
                 ("tint", "number", false),
                 ("vignette", "number", false),
-                ("blacks", "number", false),
-                ("whites", "number", false),
                 ("reset", "boolean", false),
             ]))),
             // Without a host-wired shared clipboard history the
@@ -2014,10 +2194,6 @@ impl SemanticApp for ImageViewerApp {
                 basename(arg_str(args, "path")?)
             ),
             "read_exif" => "Read EXIF fields (GPS withheld without the location grant)".into(),
-            "read_metadata" => "Read XMP title/keywords/rating (audited)".into(),
-            "analyze_image" => {
-                "Analyse image palette/sharpness/hashes (aggregate only, audited)".into()
-            }
             "rename_image" => format!(
                 "Rename image {} to {:?} (same directory, never overwrites)",
                 opt_usize(args, "index")
@@ -2079,146 +2255,6 @@ impl SemanticApp for ImageViewerApp {
             "view_state" => Ok(CallOutcome::read(view_json(
                 &self.api.view_state().map_err(classify)?,
             ))),
-            "health" => {
-                let h = self.api.health().map_err(classify)?;
-                Ok(CallOutcome::read(Json::obj(vec![
-                    ("total", Json::Num(h.total as f64)),
-                    ("index", Json::Num(h.index as f64)),
-                    ("has_current", Json::Bool(h.has_current)),
-                    ("scale", Json::Num(h.scale as f64)),
-                    ("rotation_degrees", Json::Num(h.rotation_degrees as f64)),
-                    ("fit_mode", Json::Bool(h.fit_mode)),
-                    ("slideshow", Json::Bool(h.slideshow)),
-                    ("audit_entries", Json::Num(h.audit_entries as f64)),
-                    ("can_read", Json::Bool(h.can_read)),
-                    ("can_read_exif", Json::Bool(h.can_read_exif)),
-                    ("can_read_location", Json::Bool(h.can_read_location)),
-                    ("can_control", Json::Bool(h.can_control)),
-                    ("require_confirmation", Json::Bool(h.require_confirmation)),
-                    ("consistent", Json::Bool(h.consistent)),
-                ])))
-            }
-            "search_images" => {
-                let query = opt_str(args, "query").unwrap_or("");
-                if query.chars().count() > 256 {
-                    return Err(BusError::InvalidInput {
-                        reason: "query too long (256 chars max)".into(),
-                    });
-                }
-                let images = self
-                    .api
-                    .search_images(query, opt_usize(args, "limit").unwrap_or(usize::MAX))
-                    .map_err(classify)?;
-                let images: Vec<Json> = images
-                    .iter()
-                    .map(|i| {
-                        Json::obj(vec![
-                            ("index", Json::Num(i.index as f64)),
-                            ("current", Json::Bool(i.current)),
-                            ("name", Json::s(&i.name)),
-                            ("path", Json::s(&i.path)),
-                            ("extension", Json::s(&i.extension)),
-                            (
-                                "size_bytes",
-                                i.size_bytes
-                                    .map(|n| Json::Num(n as f64))
-                                    .unwrap_or(Json::Null),
-                            ),
-                        ])
-                    })
-                    .collect();
-                Ok(CallOutcome::read(Json::obj(vec![(
-                    "images",
-                    Json::Arr(images),
-                )])))
-            }
-            "read_color_profile" => {
-                let info = self
-                    .api
-                    .read_color_profile(opt_usize(args, "index"), now)
-                    .map_err(classify)?;
-                Ok(CallOutcome::read(match info {
-                    Some(info) => Json::obj(vec![
-                        ("name", Json::s(&info.name)),
-                        ("source", Json::s(info.source)),
-                        ("conversion", Json::s(info.conversion.label())),
-                        ("summary", Json::s(info.summary())),
-                    ]),
-                    None => Json::obj(vec![("name", Json::Null)]),
-                }))
-            }
-            "read_metadata" => {
-                let report = self
-                    .api
-                    .read_metadata(opt_usize(args, "index"), now)
-                    .map_err(classify)?;
-                let m = &report.metadata;
-                let opt = |v: &Option<String>| v.as_ref().map(|s| Json::s(s)).unwrap_or(Json::Null);
-                Ok(CallOutcome::read(Json::obj(vec![
-                    ("name", Json::s(&report.name)),
-                    ("format", Json::s(report.format)),
-                    ("title", opt(&m.title)),
-                    ("description", opt(&m.description)),
-                    ("creator", opt(&m.creator)),
-                    ("rights", opt(&m.rights)),
-                    (
-                        "keywords",
-                        Json::Arr(m.keywords.iter().map(Json::s).collect()),
-                    ),
-                    (
-                        "rating",
-                        m.rating.map(|r| Json::Num(r as f64)).unwrap_or(Json::Null),
-                    ),
-                    ("label", opt(&m.label)),
-                    ("create_date", opt(&m.create_date)),
-                ])))
-            }
-            "analyze_image" => {
-                let report = self
-                    .api
-                    .analyze_image(opt_usize(args, "index"), now)
-                    .map_err(classify)?;
-                let a = &report.analysis;
-                Ok(CallOutcome::read(Json::obj(vec![
-                    ("name", Json::s(&report.name)),
-                    ("format", Json::s(report.format)),
-                    ("width", Json::Num(a.width as f64)),
-                    ("height", Json::Num(a.height as f64)),
-                    ("megapixels", Json::Num(a.megapixels)),
-                    ("aspect_ratio", Json::Num(a.aspect_ratio as f64)),
-                    ("orientation", Json::s(a.orientation)),
-                    ("mean_luma", Json::Num(a.mean_luma as f64)),
-                    (
-                        "mean_rgb",
-                        Json::Arr(a.mean_rgb.iter().map(|v| Json::Num(*v as f64)).collect()),
-                    ),
-                    ("clipped_black", Json::Num(a.clipped_black as f64)),
-                    ("clipped_white", Json::Num(a.clipped_white as f64)),
-                    (
-                        "transparent_fraction",
-                        Json::Num(a.transparent_fraction as f64),
-                    ),
-                    ("sharpness", Json::Num(a.sharpness as f64)),
-                    ("entropy_bits", Json::Num(a.entropy_bits as f64)),
-                    (
-                        "palette",
-                        Json::Arr(
-                            a.palette
-                                .iter()
-                                .map(|c| {
-                                    Json::obj(vec![
-                                        ("hex", Json::s(c.hex())),
-                                        ("share", Json::Num(c.share as f64)),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                    ),
-                    ("dhash", Json::s(format!("{:016x}", a.dhash))),
-                    ("ahash", Json::s(format!("{:016x}", a.ahash))),
-                    ("summary", Json::s(a.summary())),
-                ])))
-            }
             "read_exif" => {
                 let report = self
                     .api
@@ -2480,12 +2516,6 @@ impl SemanticApp for ImageViewerApp {
                 }
                 if let Some(v) = opt_f32(args, "vignette")? {
                     stack.adj.vignette = v;
-                }
-                if let Some(v) = opt_f32(args, "blacks")? {
-                    stack.adj.blacks = v;
-                }
-                if let Some(v) = opt_f32(args, "whites")? {
-                    stack.adj.whites = v;
                 }
                 let outcome = self
                     .api
