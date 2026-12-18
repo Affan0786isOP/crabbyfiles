@@ -9,7 +9,8 @@ the output for an unlock prompt, and types the passphrase.
 
 The passphrase is read from an inherited file descriptor
 (--passphrase-fd, default 3), never from argv, the environment,
-or the kernel command line, and is never written to the log.
+or the kernel command line, and is redacted from the log even
+if the guest console echoes it back.
 Only prompt-shaped lines trigger entry: a line asking to unlock
 a disk / enter a passphrase and ending in a colon. Each prompt
 gets one entry, up to --max-prompts (cryptsetup retries a wrong
@@ -77,13 +78,44 @@ def main(argv=None):
         parser.error("--fail-closed needs --expect-absent")
     if not args.fail_closed and not args.expect:
         parser.error("--expect is required unless --fail-closed")
+    if not (args.timeout > 0) or args.timeout != args.timeout \
+            or args.timeout in (float("inf"), float("-inf")):
+        parser.error("--timeout must be a positive finite number")
+    if args.max_prompts < 1:
+        parser.error("--max-prompts must be at least 1")
+    if args.passphrase_fd < 3:
+        parser.error("--passphrase-fd must be an inherited fd >= 3 "
+                     "(never stdin/stdout/stderr)")
 
     passphrase = read_passphrase(args.passphrase_fd)
     deadline = time.monotonic() + args.timeout
     prompts_answered = 0
     tail = b""  # unprocessed output since the last newline
-    seen = b""
+    # Marker tracking is incremental over a small overlap window;
+    # the whole boot output is never buffered in memory.
+    markers = [m.encode() for m in (args.expect, args.expect_absent) if m]
+    overlap = max((len(m) for m in markers), default=1) - 1
+    window = b""
+    expect_seen = False
+    absent_seen = False
+    # Log redaction holdback: a passphrase echoed by the guest may
+    # be split across chunks, so the last len(passphrase)-1 bytes
+    # stay unlogged until more output (or EOF) disambiguates them.
+    holdback = b""
     timed_out = False
+
+    def redact(data):
+        return data.replace(passphrase, b"[redacted]")
+
+    def releasable(data):
+        """Split data into (safe to log now, hold back). The held
+        suffix is the longest tail that is a proper prefix of the
+        passphrase, so an echo split across chunks at any byte
+        boundary is still redacted whole, never leaked in pieces."""
+        for keep in range(min(len(data), len(passphrase) - 1), 0, -1):
+            if passphrase.startswith(data[-keep:]):
+                return data[:-keep], data[-keep:]
+        return data, b""
 
     with open(args.log, "wb") as log:
         try:
@@ -96,7 +128,7 @@ def main(argv=None):
             return 1
         try:
             while True:
-                if args.expect and args.expect.encode() in seen:
+                if expect_seen:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -111,9 +143,16 @@ def main(argv=None):
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 if not chunk:
                     break
-                log.write(chunk)
+                ready, holdback = releasable(holdback + chunk)
+                log.write(redact(ready))
                 log.flush()
-                seen += chunk
+                probe = window + chunk
+                if args.expect and args.expect.encode() in probe:
+                    expect_seen = True
+                if args.expect_absent \
+                        and args.expect_absent.encode() in probe:
+                    absent_seen = True
+                window = probe[-overlap:] if overlap else b""
                 tail += chunk
                 # Answer at most one prompt per chunk; the prompt
                 # is the final, unterminated line of the output.
@@ -121,13 +160,21 @@ def main(argv=None):
                 if (prompts_answered < args.max_prompts
                         and PROMPT_RE.search(
                             last_line.decode("utf-8", "replace"))):
-                    proc.stdin.write(passphrase + b"\n")
-                    proc.stdin.flush()
+                    try:
+                        proc.stdin.write(passphrase + b"\n")
+                        proc.stdin.flush()
+                    except OSError:
+                        # Guest exited at the prompt; the marker
+                        # checks below report the failure.
+                        break
                     prompts_answered += 1
                     tail = b""
                 elif b"\n" in tail:
                     tail = tail.rsplit(b"\n", 1)[-1]
         finally:
+            if holdback:
+                log.write(redact(holdback))
+                log.flush()
             if proc.poll() is None:
                 proc.terminate()
                 try:
@@ -136,8 +183,6 @@ def main(argv=None):
                     proc.kill()
                     proc.wait()
 
-    absent_seen = bool(args.expect_absent) and \
-        args.expect_absent.encode() in seen
     if absent_seen:
         print("FAIL: %s appeared but must not" % args.expect_absent,
               file=sys.stderr)
@@ -152,7 +197,7 @@ def main(argv=None):
               % (prompts_answered, args.expect_absent,
                  ", timeout" if timed_out else ""))
         return 0
-    if args.expect.encode() in seen:
+    if expect_seen:
         print("serial driver: %s seen (%d prompt(s) answered)"
               % (args.expect, prompts_answered))
         return 0
