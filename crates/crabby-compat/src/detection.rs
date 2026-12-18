@@ -236,12 +236,16 @@ pub(crate) fn read_bounded_text(path: &Path, cap: u64) -> std::io::Result<String
 const MAX_CHILD_DIRS: usize = 4096;
 
 fn child_dirs(dir: &Path) -> Vec<PathBuf> {
-    child_dirs_capped(dir, MAX_CHILD_DIRS)
+    child_dirs_capped(dir, MAX_CHILD_DIRS, MAX_CHILD_DIRS * 2)
 }
 
-fn child_dirs_capped(dir: &Path, cap: usize) -> Vec<PathBuf> {
+fn child_dirs_capped(dir: &Path, cap: usize, scanned_cap: usize) -> Vec<PathBuf> {
+    // Cap scanned entries as well as collected dirs: a root
+    // full of non-directory entries would otherwise be stat-ed
+    // entry by entry without bound before `take(cap)` bites.
     let mut out: Vec<PathBuf> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
+            .take(scanned_cap)
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.is_dir())
             .take(cap)
@@ -579,7 +583,10 @@ mod tests {
             std::fs::create_dir_all(root.join(format!("v{i}"))).unwrap();
         }
         std::fs::write(root.join("afile"), b"x").unwrap();
-        assert_eq!(child_dirs_capped(&root, 3).len(), 3);
+        assert_eq!(child_dirs_capped(&root, 3, 8192).len(), 3);
+        // Scanned cap bites before collection: zero scanned
+        // entries yields nothing even though dirs exist.
+        assert!(child_dirs_capped(&root, 3, 0).is_empty());
         assert_eq!(child_dirs(&root).len(), 6);
         assert!(child_dirs(&root.join("missing")).is_empty());
         let _ = std::fs::remove_dir_all(&root);

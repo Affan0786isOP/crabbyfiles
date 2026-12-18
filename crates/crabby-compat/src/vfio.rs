@@ -156,13 +156,33 @@ pub struct IommuGroup {
 pub fn probe_iommu_groups(sysfs_root: &Path) -> Vec<IommuGroup> {
     const MAX_GROUPS: usize = 4096;
     const MAX_DEVICES_PER_GROUP: usize = 256;
+    probe_iommu_groups_capped(
+        sysfs_root,
+        MAX_GROUPS,
+        MAX_DEVICES_PER_GROUP,
+        MAX_GROUPS * 2,
+        MAX_DEVICES_PER_GROUP * 4,
+    )
+}
+
+fn probe_iommu_groups_capped(
+    sysfs_root: &Path,
+    max_groups: usize,
+    max_devices: usize,
+    max_scanned_groups: usize,
+    max_scanned_devices: usize,
+) -> Vec<IommuGroup> {
     let root = sysfs_root.join("kernel/iommu_groups");
     let Ok(entries) = std::fs::read_dir(&root) else {
         return Vec::new();
     };
     let mut groups = Vec::new();
-    for entry in entries.flatten() {
-        if groups.len() >= MAX_GROUPS {
+    // Cap scanned entries too: non-numeric group names and
+    // unparsable device names are skipped, so a planted tree
+    // of junk entries would otherwise be walked without bound
+    // before the collected caps bite.
+    for entry in entries.flatten().take(max_scanned_groups) {
+        if groups.len() >= max_groups {
             break;
         }
         let Some(id) = entry
@@ -177,8 +197,8 @@ pub fn probe_iommu_groups(sysfs_root: &Path) -> Vec<IommuGroup> {
             continue;
         };
         let mut devices = Vec::new();
-        for dev in dev_entries.flatten() {
-            if devices.len() >= MAX_DEVICES_PER_GROUP {
+        for dev in dev_entries.flatten().take(max_scanned_devices) {
+            if devices.len() >= max_devices {
                 break;
             }
             let Some(address) = dev
@@ -1128,6 +1148,14 @@ mod tests {
         // Junk entries are skipped, not fatal.
         std::fs::create_dir_all(root.join("kernel/iommu_groups/junk/devices")).unwrap();
 
+        // Scanned caps bite before collection.
+        assert!(probe_iommu_groups_capped(&root, 4096, 256, 0, 1024).is_empty());
+        assert_eq!(
+            probe_iommu_groups_capped(&root, 4096, 256, 8192, 0)[0]
+                .devices
+                .len(),
+            0
+        );
         let groups = probe_iommu_groups(&root);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].id, 12);
