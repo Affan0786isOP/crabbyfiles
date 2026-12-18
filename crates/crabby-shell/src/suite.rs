@@ -163,6 +163,14 @@ pub struct SuiteApp {
     pub category: SuiteCategory,
     /// Extra search terms (space separated, lowercase).
     pub keywords: &'static str,
+    /// Freedesktop `MimeType=` associations for the generated
+    /// `.desktop` entry (`;`-terminated list, empty = none).
+    /// Apps with associations are launched with `%F` so the
+    /// clicked files reach them.
+    pub mime_types: &'static str,
+    /// Freedesktop `Categories=` override for the generated
+    /// `.desktop` entry; empty derives it from `category`.
+    pub desktop_categories: &'static str,
     /// Pinned to the taskbar by default.
     pub pinned_default: bool,
     /// Internal shell view to open if the standalone binary is not
@@ -187,6 +195,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x2563eb,
         category: Productivity,
         keywords: "text code edit notepad writing syntax",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: true,
         fallback: None,
     },
@@ -200,6 +210,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xdc2626,
         category: Productivity,
         keywords: "schedule events reminders agenda dates appointments ics",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -213,6 +225,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xd97706,
         category: Productivity,
         keywords: "markdown notebook memo writing tags journal",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -226,6 +240,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xb91c1c,
         category: Productivity,
         keywords: "pdf document reader annotations forms print",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -239,6 +255,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xc2410c,
         category: Productivity,
         keywords: "office writer sheets slides documents spreadsheet presentation docx xlsx pptx odt ods odp word excel powerpoint",
+        mime_types: "application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.spreadsheet;application/vnd.oasis.opendocument.presentation;text/csv;",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -253,6 +271,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x0284c7,
         category: Internet,
         keywords: "web internet tabs bookmarks history downloads",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: true,
         fallback: None,
     },
@@ -266,6 +286,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x4f46e5,
         category: Internet,
         keywords: "email inbox messages imap smtp send receive",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -280,6 +302,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x9333ea,
         category: Media,
         keywords: "music video audio player songs movies playlist",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -293,6 +317,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x059669,
         category: Media,
         keywords: "photos pictures images gallery exif viewer",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -306,6 +332,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xdb2777,
         category: Media,
         keywords: "draw drawing art brush canvas sketch image edit",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -320,6 +348,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xf06423,
         category: Utilities,
         keywords: "files folders explorer file manager crabbyfiles drives",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: true,
         fallback: None,
     },
@@ -333,6 +363,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x1f2937,
         category: Utilities,
         keywords: "shell console command line bash powershell prompt",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: true,
         fallback: None,
     },
@@ -340,12 +372,14 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         id: "crabby-archive",
         name: "Archive Manager",
         short_name: "Archive",
-        description: "Open and create ZIP, TAR and 7z archives",
+        description: "Archive manager (ZIP, TAR, gzip, xz, bzip2, zstd, 7z, RAR5)",
         exec: "crabby-archive",
         icon: I::Archive,
         tile_rgb: 0x92400e,
         category: Utilities,
         keywords: "zip tar 7z rar extract compress decompress gzip",
+        mime_types: "application/zip;application/x-tar;application/gzip;application/x-xz;application/x-bzip2;application/zstd;application/x-7z-compressed;application/vnd.rar;",
+        desktop_categories: "Utility;Archiving;Compression;",
         pinned_default: false,
         fallback: None,
     },
@@ -359,6 +393,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x0f766e,
         category: Utilities,
         keywords: "snapshot restore incremental verify copies history",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -372,6 +408,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x334155,
         category: Utilities,
         keywords: "math arithmetic convert units scientific programmer",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: Some("@calculator"),
     },
@@ -385,6 +423,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x0369a1,
         category: Utilities,
         keywords: "time timer alarm stopwatch countdown world clock",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -398,6 +438,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x7c3aed,
         category: Utilities,
         keywords: "copy paste history pins snippets clipboard",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: Some("@clipboard"),
     },
@@ -411,6 +453,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x0f766e,
         category: Utilities,
         keywords: "widgets dashboard board clock calendar weather system battery network glance",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -425,6 +469,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x15803d,
         category: System,
         keywords: "processes cpu memory performance kill monitor tasks",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: true,
         fallback: Some("@tasks"),
     },
@@ -439,6 +485,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         category: System,
         keywords:
             "settings preferences control panel display sound network privacy personalization",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: true,
         fallback: None,
     },
@@ -452,6 +500,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xea580c,
         category: System,
         keywords: "store install update apps catalog download updater",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -465,6 +515,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x0e7490,
         category: System,
         keywords: "devices hardware drivers usb pci manager",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -478,6 +530,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x65a30d,
         category: System,
         keywords: "disk partitions volumes storage drives format",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -491,6 +545,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xa16207,
         category: System,
         keywords: "events logs journal kernel viewer errors audit",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -504,6 +560,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x2563eb,
         category: System,
         keywords: "services systemd daemon start stop units",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -517,6 +575,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xc026d3,
         category: System,
         keywords: "recovery restore points reset repair boot rescue",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -531,6 +591,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xdc2626,
         category: Security,
         keywords: "firewall network rules ports traffic block allow",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -544,6 +606,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x16a34a,
         category: Security,
         keywords: "security protection quarantine hash privacy permissions audit",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -557,6 +621,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x334155,
         category: Security,
         keywords: "lock screen preview pin password session secure",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -570,6 +636,8 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x7c3aed,
         category: Security,
         keywords: "login greeter sign in user session preview",
+        mime_types: "",
+        desktop_categories: "",
         pinned_default: false,
         fallback: None,
     },
@@ -854,7 +922,7 @@ pub fn exe_dir() -> Option<PathBuf> {
 pub fn desktop_entry(app: &SuiteApp) -> String {
     let exec = if app.exec.starts_with('@') {
         format!("crabby-shell --view={}", &app.exec[1..])
-    } else if app.id == "crabbyfiles" || app.id == "crabby-office" {
+    } else if app.id == "crabbyfiles" || !app.mime_types.is_empty() {
         format!("{} %F", app.exec)
     } else {
         app.exec.to_string()
@@ -866,7 +934,12 @@ pub fn desktop_entry(app: &SuiteApp) -> String {
     } else {
         format!("Crabby {}", app.name)
     };
-    format!(
+    let cats = if app.desktop_categories.is_empty() {
+        app.category.desktop_categories()
+    } else {
+        app.desktop_categories
+    };
+    let mut entry = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Version=1.0\n\
@@ -882,8 +955,11 @@ pub fn desktop_entry(app: &SuiteApp) -> String {
         name = app.name,
         desc = app.description,
         icon = app.icon.icon_name(),
-        cats = app.category.desktop_categories(),
-    )
+    );
+    if !app.mime_types.is_empty() {
+        entry.push_str(&format!("MimeType={}\n", app.mime_types));
+    }
+    entry
 }
 
 /// Human-readable registry dump for `crabby-shell --list-suite`
@@ -1108,6 +1184,7 @@ mod tests {
             };
             assert_eq!(parsed.name, want);
             assert_eq!(parsed.icon, a.icon.icon_name());
+            assert_eq!(parsed.mime_types, a.mime_types, "{} MimeType", a.id);
             assert!(!parsed.exec.is_empty());
         }
         let settings = suite_app_by_id("crabby-settings").unwrap();

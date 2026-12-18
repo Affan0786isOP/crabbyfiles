@@ -1909,6 +1909,11 @@ mod tests {
         assert!(out.starts_with("[Desktop Entry]\nHidden=true\n"));
     }
 
+    // XDG autostart is the Linux/Unix backend (`scan_startup`
+    // only calls this there); its colon-separated, Unix-rooted
+    // values are not host paths on Windows, where the Startup
+    // folder test below covers the equivalent logic.
+    #[cfg(unix)]
     #[test]
     fn dirs_honour_xdg_and_ignore_relative_values() {
         let env = |k: &str| match k {
@@ -2338,20 +2343,28 @@ mod tests {
 
     #[test]
     fn windows_startup_dirs_come_from_appdata_and_programdata() {
+        // Host-absolute roots: `/Users/u` is not absolute on
+        // Windows (no drive), so it is rightly rejected there.
+        #[cfg(windows)]
+        let (appdata, program_data) = (r"C:\Users\u\AppData\Roaming", r"C:\ProgramData");
+        #[cfg(not(windows))]
+        let (appdata, program_data) = ("/Users/u/AppData/Roaming", "/ProgramData");
         let env = |k: &str| match k {
-            "APPDATA" => Some("/Users/u/AppData/Roaming".into()),
-            "ProgramData" => Some("/ProgramData".into()),
+            "APPDATA" => Some(appdata.into()),
+            "ProgramData" => Some(program_data.into()),
             _ => None,
         };
+        let startup_under = |base: &str| {
+            PathBuf::from(base)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+        };
         let (user, common) = windows_startup_dirs_from_env(env);
-        assert_eq!(
-            user,
-            PathBuf::from("/Users/u/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup")
-        );
-        assert_eq!(
-            common,
-            PathBuf::from("/ProgramData/Microsoft/Windows/Start Menu/Programs/Startup")
-        );
+        assert_eq!(user, startup_under(appdata));
+        assert_eq!(common, startup_under(program_data));
         // Missing or relative values locate nothing for that scope.
         let (user, common) = windows_startup_dirs_from_env(|_| None);
         assert!(user.as_os_str().is_empty() && common.as_os_str().is_empty());

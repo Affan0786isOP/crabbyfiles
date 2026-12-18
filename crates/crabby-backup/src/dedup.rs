@@ -959,7 +959,12 @@ mod tests {
             "zero regions should be holes, got {holes}"
         );
         assert_eq!(fs::read(&out_path).unwrap(), data);
-        #[cfg(unix)]
+        // APFS does not report holes through st_blocks (it
+        // reports the full logical allocation), so this
+        // assertion only runs where st_blocks reflects holes;
+        // on macOS the hole count and byte-exact content above
+        // are the evidence.
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             use std::os::unix::fs::MetadataExt;
             // Where the filesystem supports holes, allocated

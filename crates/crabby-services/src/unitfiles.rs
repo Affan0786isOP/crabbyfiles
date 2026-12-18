@@ -455,6 +455,12 @@ mod tests {
             )
             .unwrap();
         }
+        // Enablement is recognised by the entry's presence in
+        // the `.wants` directory; on non-Unix hosts (no
+        // unprivileged symlinks) a plain file stands in for the
+        // link so the same enumeration logic is exercised.
+        #[cfg(not(unix))]
+        std::fs::write(etc.join("multi-user.target.wants/a.service"), "").unwrap();
         let units = enumerate_unit_files_in(&[etc.clone(), lib.clone()]);
         let a = units.iter().find(|u| u.id == "a.service").unwrap();
         assert_eq!(a.description, "etc wins");
