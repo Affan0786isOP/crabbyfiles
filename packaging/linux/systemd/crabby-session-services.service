@@ -22,8 +22,9 @@ Type=simple
 # start, which is exactly why real actions are opt-in.
 # Family watching and timezone are also drop-in choices:
 # append --family-child NAME and/or --tz-offset-secs N (fixed
-# offset, no DST database). A family block is surfaced and
-# audited, not enforced.
+# offset) or --tz-file PATH (TZif database, DST-aware; the
+# two timezone options conflict). A family block is surfaced
+# and audited, not enforced.
 RuntimeDirectory=crabby-session
 RuntimeDirectoryMode=0700
 ExecStart=/usr/local/bin/crabby-shell session-services --dry-run --activity-file %t/crabby-session/activity.seam

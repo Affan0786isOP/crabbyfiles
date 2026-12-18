@@ -28,10 +28,18 @@
 //!   refused past fixed limits rather than allocating without
 //!   bound on a hostile sheet.
 //!
+//! Leap-23 adds the two engine pieces GAPS.md owed:
+//! **date grouping** (a row/column field of ISO dates or
+//! Excel serials grouped by year/quarter/month/ISO week/day)
+//! and **calculated value fields** (an arithmetic formula
+//! over `[Field Name]` sums, evaluated per bucket exactly as
+//! Excel evaluates calculated fields: the formula sees the
+//! sum of each referenced field in the bucket, never a
+//! per-row value averaged afterwards).
+//!
 //! Not here (stated in GAPS.md): the in-window pivot builder
-//! GUI, XLSX/ODS pivotTable parts on export/import, calculated
-//! fields, and date grouping. The engine is what those would
-//! sit on.
+//! GUI and XLSX/ODS pivotTable parts on export/import. The
+//! engine is what those would sit on.
 
 use std::collections::BTreeMap;
 
@@ -109,6 +117,70 @@ pub enum PivotSort {
     ValueAsc,
 }
 
+/// How a date field's values fold into group labels
+/// (Leap-23). Labels are ISO-shaped so label sorting is
+/// chronological: `2026`, `2026-Q4`, `2026-12`, `2026-W51`
+/// (ISO week), `2026-12-18`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateGroup {
+    Year,
+    Quarter,
+    Month,
+    /// ISO-8601 week (Monday start, week 1 holds Jan 4).
+    Week,
+    Day,
+}
+
+impl DateGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            DateGroup::Year => "year",
+            DateGroup::Quarter => "quarter",
+            DateGroup::Month => "month",
+            DateGroup::Week => "week",
+            DateGroup::Day => "day",
+        }
+    }
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "year" | "years" => Some(Self::Year),
+            "quarter" | "quarters" => Some(Self::Quarter),
+            "month" | "months" => Some(Self::Month),
+            "week" | "weeks" => Some(Self::Week),
+            "day" | "days" | "date" => Some(Self::Day),
+            _ => None,
+        }
+    }
+}
+
+/// A calculated value field (Leap-23): `formula` is
+/// arithmetic over bracketed field names, e.g.
+/// `[Revenue] - [Cost]`, `IF([Revenue] = 0, 0, [Margin] /
+/// [Revenue])`. Each `[Field]` evaluates to the **sum** of
+/// that field's numeric cells in the bucket (Excel
+/// calculated-field semantics); non-numeric cells are
+/// counted in `ignored_non_numeric`, never coerced.
+/// Operators `+ - * / % ^`, comparisons `= <> < <= > >=`
+/// (1/0), parentheses, unary minus, and `ABS` / `SQRT` /
+/// `MIN` / `MAX` / `ROUND(x[, places])` / lazy `IF(c, a, b)`.
+/// A bucket whose formula is undefined (division by zero,
+/// SQRT of a negative, non-finite result) shows blank and
+/// is counted in `calc_undefined`, never a guessed number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalculatedField {
+    pub name: String,
+    pub formula: String,
+}
+
+impl CalculatedField {
+    pub fn new(name: impl Into<String>, formula: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            formula: formula.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PivotSpec {
     /// Field indexes (0-based into each row) forming the
@@ -130,6 +202,16 @@ pub struct PivotSpec {
     /// Also expose each cell as a fraction of the grand
     /// total via [`PivotTable::percent_of_grand`].
     pub percent_of_total: bool,
+    /// Date grouping per field (Leap-23): `(field, group)`
+    /// where the field must be a row or the column field.
+    /// ISO date/datetime text and Excel serial numbers fold
+    /// to the group label; blanks stay `(blank)`; other
+    /// values keep their own label and are counted in
+    /// [`PivotTable::ungrouped_non_dates`], never dropped.
+    pub date_groups: Vec<(usize, DateGroup)>,
+    /// Calculated value field (Leap-23). When set, it
+    /// replaces `value_field`/`agg` as the aggregated value.
+    pub calculated_value: Option<CalculatedField>,
 }
 
 impl PivotSpec {
@@ -144,6 +226,8 @@ impl PivotSpec {
             top_n: None,
             show_grand_total: true,
             percent_of_total: false,
+            date_groups: Vec::new(),
+            calculated_value: None,
         }
     }
 }
@@ -151,13 +235,22 @@ impl PivotSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PivotError {
     NoRowFields,
-    FieldOutOfRange { field: usize, width: usize },
+    FieldOutOfRange {
+        field: usize,
+        width: usize,
+    },
     DuplicateRowField(usize),
     ColFieldAlsoRowField(usize),
     TooManyRows(usize),
     TooManyGroups(usize),
     TooManyCols(usize),
     TopNZero,
+    /// Date grouping named a field that is not grouped.
+    DateGroupFieldNotGrouped(usize),
+    DuplicateDateGroup(usize),
+    /// Calculated-field formula refused, with the reason
+    /// (unknown field, syntax, caps). Never guessed around.
+    BadCalculated(String),
 }
 
 impl std::fmt::Display for PivotError {
@@ -182,6 +275,14 @@ impl std::fmt::Display for PivotError {
             }
             Self::TooManyCols(n) => write!(f, "{n} column groups exceeds the {MAX_PIVOT_COLS} cap"),
             Self::TopNZero => write!(f, "top-N must be at least 1"),
+            Self::DateGroupFieldNotGrouped(field) => write!(
+                f,
+                "date grouping field {field} is not a row or column field"
+            ),
+            Self::DuplicateDateGroup(field) => {
+                write!(f, "date grouping for field {field} is listed twice")
+            }
+            Self::BadCalculated(why) => write!(f, "calculated field refused: {why}"),
         }
     }
 }
@@ -225,6 +326,15 @@ pub struct PivotTable {
     pub ignored_non_numeric: usize,
     /// Groups folded into `(other)` by top-N (0 = no folding).
     pub folded_groups: usize,
+    /// Calculated-field name when the value is calculated
+    /// (Leap-23); `value_field_name` carries the same name.
+    pub calculated_name: Option<String>,
+    /// Buckets whose calculated formula was undefined
+    /// (shown blank), Leap-23.
+    pub calc_undefined: usize,
+    /// Included rows whose date-grouped field held a
+    /// non-date, non-blank value (kept under its own label).
+    pub ungrouped_non_dates: usize,
 }
 
 impl PivotTable {
@@ -247,9 +357,11 @@ impl PivotTable {
     }
     pub fn summary(&self) -> String {
         format!(
-            "{} of {} by {}: {} row group(s), {} column group(s), {} row(s) included, {} filtered out, {} non-numeric value(s) ignored{}",
-            self.agg.label(),
-            self.value_field_name,
+            "{} by {}: {} row group(s), {} column group(s), {} row(s) included, {} filtered out, {} non-numeric value(s) ignored{}",
+            match &self.calculated_name {
+                Some(name) => format!("Calculated {name}"),
+                None => format!("{} of {}", self.agg.label(), self.value_field_name),
+            },
             self.row_field_names.join(", "),
             self.rows.len(),
             self.col_count(),
@@ -266,7 +378,10 @@ impl PivotTable {
     fn header_cells(&self) -> Vec<String> {
         let mut head = self.row_field_names.clone();
         if self.col_labels.is_empty() {
-            head.push(format!("{} of {}", self.agg.label(), self.value_field_name));
+            head.push(match &self.calculated_name {
+                Some(name) => name.clone(),
+                None => format!("{} of {}", self.agg.label(), self.value_field_name),
+            });
         } else {
             head.extend(self.col_labels.iter().cloned());
             if self.show_grand_total {
@@ -424,11 +539,15 @@ fn key_cmp(a: &[String], b: &[String]) -> std::cmp::Ordering {
 }
 
 /// Accumulator for one (row group, column group) bucket.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Bucket {
     rows: usize,
     numbers: Vec<f64>,
     distinct: std::collections::BTreeSet<String>,
+    /// Per-field numeric sums for calculated fields
+    /// (Leap-23), keyed by field index. Only referenced
+    /// fields are accumulated.
+    field_sums: std::collections::BTreeMap<usize, f64>,
 }
 
 impl Bucket {
@@ -445,6 +564,27 @@ impl Bucket {
         self.rows += other.rows;
         self.numbers.extend(other.numbers);
         self.distinct.extend(other.distinct);
+        for (field, sum) in other.field_sums {
+            *self.field_sums.entry(field).or_insert(0.0) += sum;
+        }
+    }
+    /// Calculated-field value of this bucket (Leap-23): the
+    /// formula over per-field sums. An empty bucket (a
+    /// column group this row group never touched) is blank,
+    /// not `formula(0, 0, ...)`; an undefined formula is
+    /// blank too, and the caller counts it via
+    /// [`Bucket::calc_undefined`].
+    fn aggregate_calc(&self, expr: &CalcExpr) -> PivotCell {
+        if self.rows == 0 {
+            return None;
+        }
+        match expr.eval(&self.field_sums) {
+            Some(v) if v.is_finite() => Some(v),
+            _ => None,
+        }
+    }
+    fn calc_undefined(&self, expr: &CalcExpr) -> bool {
+        self.rows > 0 && self.aggregate_calc(expr).is_none()
     }
     fn aggregate(&self, agg: PivotAgg) -> PivotCell {
         match agg {
@@ -489,6 +629,571 @@ impl Bucket {
     }
 }
 
+// ---------------------------------------------------- date grouping (Leap-23)
+
+/// Days from civil date (Howard Hinnant's algorithm);
+/// 1970-01-01 = 0. Valid for the full pivot date range.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Civil date from days since 1970-01-01 (inverse of
+/// [`days_from_civil`]).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parse a cell as a date: ISO text `YYYY-MM-DD` (also
+/// `/` separators, optional `T`/space time suffix, which is
+/// validated as a clock but only the date groups) or an
+/// Excel serial number (days since 1899-12-30, the epoch
+/// that makes post-1900-02 serials exact; the fictitious
+/// 1900-02-29 serial 60 therefore reads as 1900-02-28).
+/// Anything else is `None`: a non-date, never guessed.
+fn parse_pivot_date(value: &CellValue) -> Option<(i64, u32, u32)> {
+    match value {
+        CellValue::Number(n) if n.is_finite() && *n >= 1.0 && *n <= 2_958_465.0 => {
+            // Excel serial 1 = 1900-01-01 = epoch + 1 day
+            // under the 1899-12-30 epoch for serials > 60;
+            // floor drops the time fraction.
+            let days = days_from_civil(1899, 12, 30) + n.floor() as i64;
+            Some(civil_from_days(days))
+        }
+        CellValue::Text(text) => {
+            let text = text.trim();
+            let (date, time) = match text.split_once(['T', ' ']) {
+                Some((d, t)) => (d, Some(t.trim())),
+                None => (text, None),
+            };
+            if let Some(time) = time {
+                // HH:MM[:SS] with real clock ranges; a bad
+                // time makes the whole value a non-date.
+                let parts: Vec<&str> = time.split(':').collect();
+                let ok = (parts.len() == 2 || parts.len() == 3)
+                    && parts.iter().all(|p| {
+                        !p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    && parts[0].parse::<u32>().is_ok_and(|h| h <= 23)
+                    && parts[1].parse::<u32>().is_ok_and(|m| m <= 59)
+                    && parts
+                        .get(2)
+                        .is_none_or(|sec| sec.parse::<u32>().is_ok_and(|v| v <= 60));
+                if !ok {
+                    return None;
+                }
+            }
+            let sep = if date.contains('-') { '-' } else { '/' };
+            let parts: Vec<&str> = date.split(sep).collect();
+            if parts.len() != 3 {
+                return None;
+            }
+            let num = |p: &str, max: usize| -> Option<i64> {
+                if p.is_empty() || p.len() > max || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    None
+                } else {
+                    p.parse().ok()
+                }
+            };
+            let y = num(parts[0], 4)?;
+            let m = num(parts[1], 2)? as u32;
+            let d = num(parts[2], 2)? as u32;
+            if !(1..=9999).contains(&y) || !(1..=12).contains(&m) {
+                return None;
+            }
+            if d == 0 || d > days_in_month(y, m) {
+                return None;
+            }
+            Some((y, m, d))
+        }
+        _ => None,
+    }
+}
+
+/// ISO-8601 week label parts: (week-year, week 1..=53).
+fn iso_week(y: i64, m: u32, d: u32) -> (i64, u32) {
+    let days = days_from_civil(y, m, d);
+    // Weekday Monday=0..Sunday=6; 1970-01-01 was Thursday.
+    let weekday = (days + 3).rem_euclid(7);
+    // The Thursday of this week decides the week-year.
+    let thursday = days + (3 - weekday);
+    let (week_year, _, _) = civil_from_days(thursday);
+    let jan4 = days_from_civil(week_year, 1, 4);
+    let jan4_weekday = (jan4 + 3).rem_euclid(7);
+    let first_thursday = jan4 + (3 - jan4_weekday);
+    let week = ((thursday - first_thursday) / 7 + 1) as u32;
+    (week_year, week)
+}
+
+/// Group label for one value under `group`, plus whether
+/// the value actually was a date. Blanks stay `(blank)`
+/// (and count as neither date nor non-date); non-dates keep
+/// their display label so nothing is silently folded.
+fn date_group_label(value: &CellValue, group: DateGroup) -> (String, Option<bool>) {
+    if label_of(value) == BLANK_LABEL {
+        return (BLANK_LABEL.to_string(), None);
+    }
+    let Some((y, m, d)) = parse_pivot_date(value) else {
+        return (label_of(value), Some(false));
+    };
+    let label = match group {
+        DateGroup::Year => format!("{y:04}"),
+        DateGroup::Quarter => format!("{y:04}-Q{}", (m - 1) / 3 + 1),
+        DateGroup::Month => format!("{y:04}-{m:02}"),
+        DateGroup::Week => {
+            let (wy, w) = iso_week(y, m, d);
+            format!("{wy:04}-W{w:02}")
+        }
+        DateGroup::Day => format!("{y:04}-{m:02}-{d:02}"),
+    };
+    (label, Some(true))
+}
+
+// --------------------------------------------- calculated fields (Leap-23)
+
+/// Most formula characters / AST nodes a calculated field
+/// may carry; past that it refuses instead of allocating
+/// without bound on a hostile spec.
+pub const MAX_CALC_FORMULA_CHARS: usize = 512;
+pub const MAX_CALC_NODES: usize = 256;
+
+#[derive(Clone, Debug, PartialEq)]
+enum CalcExpr {
+    Num(f64),
+    /// Sum of the field at this index in the bucket.
+    Field(usize),
+    Neg(Box<CalcExpr>),
+    Bin(char, Box<CalcExpr>, Box<CalcExpr>),
+    Cmp(&'static str, Box<CalcExpr>, Box<CalcExpr>),
+    Func(&'static str, Vec<CalcExpr>),
+}
+
+impl CalcExpr {
+    fn eval(&self, sums: &std::collections::BTreeMap<usize, f64>) -> Option<f64> {
+        let v = match self {
+            CalcExpr::Num(n) => *n,
+            CalcExpr::Field(field) => sums.get(field).copied().unwrap_or(0.0),
+            CalcExpr::Neg(inner) => -inner.eval(sums)?,
+            CalcExpr::Bin(op, a, b) => {
+                let (x, y) = (a.eval(sums)?, b.eval(sums)?);
+                match op {
+                    '+' => x + y,
+                    '-' => x - y,
+                    '*' => x * y,
+                    '/' => {
+                        if y == 0.0 {
+                            return None;
+                        }
+                        x / y
+                    }
+                    '%' => {
+                        if y == 0.0 {
+                            return None;
+                        }
+                        x % y
+                    }
+                    '^' => x.powf(y),
+                    _ => return None,
+                }
+            }
+            CalcExpr::Cmp(op, a, b) => {
+                let (x, y) = (a.eval(sums)?, b.eval(sums)?);
+                let hit = match *op {
+                    "=" => x == y,
+                    "<>" => x != y,
+                    "<" => x < y,
+                    "<=" => x <= y,
+                    ">" => x > y,
+                    ">=" => x >= y,
+                    _ => return None,
+                };
+                if hit {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            CalcExpr::Func(name, args) => match *name {
+                // IF is lazy: the untaken branch may divide
+                // by the zero the condition just excluded.
+                "IF" => {
+                    if args[0].eval(sums)? != 0.0 {
+                        args[1].eval(sums)?
+                    } else {
+                        args[2].eval(sums)?
+                    }
+                }
+                "ABS" => args[0].eval(sums)?.abs(),
+                "SQRT" => {
+                    let x = args[0].eval(sums)?;
+                    if x < 0.0 {
+                        return None;
+                    }
+                    x.sqrt()
+                }
+                "MIN" | "MAX" => {
+                    let mut best = args[0].eval(sums)?;
+                    for arg in &args[1..] {
+                        let v = arg.eval(sums)?;
+                        best = if *name == "MIN" {
+                            best.min(v)
+                        } else {
+                            best.max(v)
+                        };
+                    }
+                    best
+                }
+                "ROUND" => {
+                    let x = args[0].eval(sums)?;
+                    let places = if args.len() > 1 {
+                        args[1].eval(sums)?
+                    } else {
+                        0.0
+                    };
+                    if !places.is_finite() || places.abs() > 15.0 {
+                        return None;
+                    }
+                    let factor = 10f64.powf(places.trunc());
+                    (x * factor).round() / factor
+                }
+                _ => return None,
+            },
+        };
+        if v.is_finite() {
+            Some(v)
+        } else {
+            None
+        }
+    }
+    fn fields(&self, out: &mut std::collections::BTreeSet<usize>) {
+        match self {
+            CalcExpr::Field(f) => {
+                out.insert(*f);
+            }
+            CalcExpr::Neg(inner) => inner.fields(out),
+            CalcExpr::Bin(_, a, b) | CalcExpr::Cmp(_, a, b) => {
+                a.fields(out);
+                b.fields(out);
+            }
+            CalcExpr::Func(_, args) => {
+                for arg in args {
+                    arg.fields(out);
+                }
+            }
+            CalcExpr::Num(_) => {}
+        }
+    }
+}
+
+struct CalcParser<'a> {
+    chars: Vec<char>,
+    pos: usize,
+    headers: &'a [String],
+    nodes: usize,
+}
+
+impl CalcParser<'_> {
+    fn err(&self, why: &str) -> PivotError {
+        PivotError::BadCalculated(format!("{why} at character {}", self.pos + 1))
+    }
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek();
+        if c.is_some() {
+            self.pos += 1;
+        }
+        c
+    }
+    fn skip_ws(&mut self) {
+        while self.peek().is_some_and(|c| c.is_whitespace()) {
+            self.pos += 1;
+        }
+    }
+    fn node(&mut self) -> Result<(), PivotError> {
+        self.nodes += 1;
+        if self.nodes > MAX_CALC_NODES {
+            return Err(PivotError::BadCalculated(format!(
+                "formula exceeds {MAX_CALC_NODES} nodes"
+            )));
+        }
+        Ok(())
+    }
+    fn expr(&mut self, depth: usize) -> Result<CalcExpr, PivotError> {
+        self.comparison(depth)
+    }
+    fn comparison(&mut self, depth: usize) -> Result<CalcExpr, PivotError> {
+        let left = self.additive(depth)?;
+        self.skip_ws();
+        let op: Option<&'static str> = match (self.peek(), self.chars.get(self.pos + 1)) {
+            (Some('<'), Some('>')) => Some("<>"),
+            (Some('<'), Some('=')) => Some("<="),
+            (Some('>'), Some('=')) => Some(">="),
+            (Some('='), _) => Some("="),
+            (Some('<'), _) => Some("<"),
+            (Some('>'), _) => Some(">"),
+            _ => None,
+        };
+        let Some(op) = op else { return Ok(left) };
+        self.pos += op.len();
+        self.node()?;
+        let right = self.additive(depth)?;
+        Ok(CalcExpr::Cmp(op, Box::new(left), Box::new(right)))
+    }
+    fn additive(&mut self, depth: usize) -> Result<CalcExpr, PivotError> {
+        let mut left = self.multiplicative(depth)?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(op @ ('+' | '-')) => {
+                    self.bump();
+                    self.node()?;
+                    let right = self.multiplicative(depth)?;
+                    left = CalcExpr::Bin(op, Box::new(left), Box::new(right));
+                }
+                _ => return Ok(left),
+            }
+        }
+    }
+    fn multiplicative(&mut self, depth: usize) -> Result<CalcExpr, PivotError> {
+        let mut left = self.power(depth)?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(op @ ('*' | '/' | '%')) => {
+                    self.bump();
+                    self.node()?;
+                    let right = self.power(depth)?;
+                    left = CalcExpr::Bin(op, Box::new(left), Box::new(right));
+                }
+                _ => return Ok(left),
+            }
+        }
+    }
+    fn power(&mut self, depth: usize) -> Result<CalcExpr, PivotError> {
+        let base = self.unary(depth)?;
+        self.skip_ws();
+        if self.peek() == Some('^') {
+            self.bump();
+            self.node()?;
+            // Right-associative, as in Excel.
+            let exp = self.power(depth)?;
+            return Ok(CalcExpr::Bin('^', Box::new(base), Box::new(exp)));
+        }
+        Ok(base)
+    }
+    fn unary(&mut self, depth: usize) -> Result<CalcExpr, PivotError> {
+        if depth > 32 {
+            return Err(self.err("formula nested too deeply"));
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some('-') => {
+                self.bump();
+                self.node()?;
+                Ok(CalcExpr::Neg(Box::new(self.unary(depth + 1)?)))
+            }
+            Some('+') => {
+                self.bump();
+                self.unary(depth + 1)
+            }
+            _ => self.atom(depth),
+        }
+    }
+    fn atom(&mut self, depth: usize) -> Result<CalcExpr, PivotError> {
+        self.skip_ws();
+        self.node()?;
+        match self.peek() {
+            Some('(') => {
+                self.bump();
+                let inner = self.expr(depth + 1)?;
+                self.skip_ws();
+                if self.bump() != Some(')') {
+                    return Err(self.err("missing closing parenthesis"));
+                }
+                Ok(inner)
+            }
+            Some('[') => {
+                self.bump();
+                let start = self.pos;
+                while self.peek().is_some_and(|c| c != ']') {
+                    self.pos += 1;
+                }
+                if self.peek() != Some(']') {
+                    return Err(self.err("missing closing bracket on field name"));
+                }
+                let name: String = self.chars[start..self.pos].iter().collect();
+                self.bump();
+                let name = name.trim();
+                // Field names resolve case-insensitively, as
+                // in Excel; an ambiguous duplicate header
+                // refuses instead of picking one silently.
+                let matches: Vec<usize> = self
+                    .headers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, h)| h.eq_ignore_ascii_case(name))
+                    .map(|(i, _)| i)
+                    .collect();
+                match matches.as_slice() {
+                    [field] => Ok(CalcExpr::Field(*field)),
+                    [] => Err(PivotError::BadCalculated(format!("unknown field [{name}]"))),
+                    _ => Err(PivotError::BadCalculated(format!(
+                        "field [{name}] matches {} headers; rename one",
+                        matches.len()
+                    ))),
+                }
+            }
+            Some(c) if c.is_ascii_digit() || c == '.' => {
+                let start = self.pos;
+                while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+                    self.pos += 1;
+                }
+                // Optional exponent, only when well-formed.
+                if matches!(self.peek(), Some('e' | 'E')) {
+                    let save = self.pos;
+                    self.pos += 1;
+                    if matches!(self.peek(), Some('+' | '-')) {
+                        self.pos += 1;
+                    }
+                    if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                            self.pos += 1;
+                        }
+                    } else {
+                        self.pos = save;
+                    }
+                }
+                let text: String = self.chars[start..self.pos].iter().collect();
+                text.parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map(CalcExpr::Num)
+                    .ok_or_else(|| self.err("bad number"))
+            }
+            Some(c) if c.is_ascii_alphabetic() => {
+                let start = self.pos;
+                while self
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '.')
+                {
+                    self.pos += 1;
+                }
+                let name: String = self.chars[start..self.pos]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                let func: &'static str = match name.as_str() {
+                    "IF" => "IF",
+                    "ABS" => "ABS",
+                    "SQRT" => "SQRT",
+                    "MIN" => "MIN",
+                    "MAX" => "MAX",
+                    "ROUND" => "ROUND",
+                    _ => {
+                        return Err(PivotError::BadCalculated(format!(
+                            "unknown function {name} (fields go in [brackets])"
+                        )))
+                    }
+                };
+                self.skip_ws();
+                if self.bump() != Some('(') {
+                    return Err(self.err("function needs parentheses"));
+                }
+                let mut args = Vec::new();
+                loop {
+                    args.push(self.expr(depth + 1)?);
+                    self.skip_ws();
+                    match self.bump() {
+                        Some(',') => continue,
+                        Some(')') => break,
+                        _ => return Err(self.err("expected , or ) in function call")),
+                    }
+                }
+                let arity_ok = match func {
+                    "IF" => args.len() == 3,
+                    "ABS" | "SQRT" => args.len() == 1,
+                    "ROUND" => args.len() == 1 || args.len() == 2,
+                    _ => !args.is_empty(),
+                };
+                if !arity_ok {
+                    return Err(PivotError::BadCalculated(format!(
+                        "{func} called with {} argument(s)",
+                        args.len()
+                    )));
+                }
+                Ok(CalcExpr::Func(func, args))
+            }
+            _ => Err(self.err("expected a number, [field], function, or (")),
+        }
+    }
+}
+
+/// Parse + resolve a calculated field against `headers`.
+/// A leading `=` is accepted, as typed in Excel.
+fn parse_calculated(calc: &CalculatedField, headers: &[String]) -> Result<CalcExpr, PivotError> {
+    if calc.name.trim().is_empty() {
+        return Err(PivotError::BadCalculated(
+            "calculated field needs a name".into(),
+        ));
+    }
+    let formula = calc
+        .formula
+        .trim()
+        .strip_prefix('=')
+        .unwrap_or(calc.formula.trim());
+    if formula.chars().count() > MAX_CALC_FORMULA_CHARS {
+        return Err(PivotError::BadCalculated(format!(
+            "formula exceeds {MAX_CALC_FORMULA_CHARS} characters"
+        )));
+    }
+    if formula.is_empty() {
+        return Err(PivotError::BadCalculated("formula is empty".into()));
+    }
+    let mut parser = CalcParser {
+        chars: formula.chars().collect(),
+        pos: 0,
+        headers,
+        nodes: 0,
+    };
+    let expr = parser.expr(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.chars.len() {
+        return Err(parser.err("trailing characters after formula"));
+    }
+    Ok(expr)
+}
+
 /// Build a pivot table from headers + data rows. Rows shorter
 /// than the header width read missing fields as blank; rows
 /// longer than the headers are truncated to the header width
@@ -528,7 +1233,33 @@ pub fn build_pivot(
             return Err(PivotError::ColFieldAlsoRowField(col));
         }
     }
-    check(spec.value_field)?;
+    // Leap-23: calculated value replaces value_field/agg.
+    let calc_expr = match &spec.calculated_value {
+        Some(calc) => Some(parse_calculated(calc, headers)?),
+        None => {
+            check(spec.value_field)?;
+            None
+        }
+    };
+    let calc_fields: std::collections::BTreeSet<usize> = match &calc_expr {
+        Some(expr) => {
+            let mut fields = Default::default();
+            expr.fields(&mut fields);
+            fields
+        }
+        None => Default::default(),
+    };
+    // Leap-23: date grouping only on grouped fields, once each.
+    let mut date_group_of: std::collections::BTreeMap<usize, DateGroup> = Default::default();
+    for (field, group) in &spec.date_groups {
+        check(*field)?;
+        if !spec.row_fields.contains(field) && spec.col_field != Some(*field) {
+            return Err(PivotError::DateGroupFieldNotGrouped(*field));
+        }
+        if date_group_of.insert(*field, *group).is_some() {
+            return Err(PivotError::DuplicateDateGroup(*field));
+        }
+    }
     for (field, _) in &spec.filters {
         check(*field)?;
     }
@@ -543,25 +1274,44 @@ pub fn build_pivot(
     let mut included = 0usize;
     let mut filtered_out = 0usize;
     let mut ignored_non_numeric = 0usize;
+    let mut ungrouped_non_dates = 0usize;
+    // Grouped label of one field of one row (Leap-23 date
+    // grouping applies to keys, columns and filters alike,
+    // as in Excel where you filter the grouped items).
+    let grouped_label = |row: &[CellValue], field: usize| -> (String, Option<bool>) {
+        match date_group_of.get(&field) {
+            Some(group) => date_group_label(&cell(row, field), *group),
+            None => (label_of(&cell(row, field)), None),
+        }
+    };
     for row in rows {
         let passes = spec
             .filters
             .iter()
-            .all(|(field, allowed)| allowed.contains(&label_of(&cell(row, *field))));
+            .all(|(field, allowed)| allowed.contains(&grouped_label(row, *field).0));
         if !passes {
             filtered_out += 1;
             continue;
         }
         included += 1;
-        let key: Vec<String> = spec
-            .row_fields
-            .iter()
-            .map(|f| label_of(&cell(row, *f)))
-            .collect();
-        let col_label = spec
-            .col_field
-            .map(|f| label_of(&cell(row, f)))
-            .unwrap_or_default();
+        let mut key: Vec<String> = Vec::with_capacity(spec.row_fields.len());
+        for f in &spec.row_fields {
+            let (label, is_date) = grouped_label(row, *f);
+            if is_date == Some(false) {
+                ungrouped_non_dates += 1;
+            }
+            key.push(label);
+        }
+        let col_label = match spec.col_field {
+            Some(f) => {
+                let (label, is_date) = grouped_label(row, f);
+                if is_date == Some(false) {
+                    ungrouped_non_dates += 1;
+                }
+                label
+            }
+            None => String::new(),
+        };
         if spec.col_field.is_some() {
             col_labels_set.insert(col_label.clone());
             if col_labels_set.len() > MAX_PIVOT_COLS {
@@ -569,10 +1319,22 @@ pub fn build_pivot(
             }
         }
         let value = cell(row, spec.value_field);
-        if !matches!(value, CellValue::Number(n) if n.is_finite()) {
+        if calc_expr.is_none() && !matches!(value, CellValue::Number(n) if n.is_finite()) {
             ignored_non_numeric += 1;
         }
-        buckets.entry((key, col_label)).or_default().add(&value);
+        let bucket = buckets.entry((key, col_label)).or_default();
+        bucket.add(&value);
+        // Leap-23: accumulate referenced-field sums for the
+        // calculated formula; non-numeric cells are counted,
+        // never coerced into the sum.
+        for field in &calc_fields {
+            match cell(row, *field) {
+                CellValue::Number(n) if n.is_finite() => {
+                    *bucket.field_sums.entry(*field).or_insert(0.0) += n;
+                }
+                _ => ignored_non_numeric += 1,
+            }
+        }
     }
     let distinct_keys: std::collections::BTreeSet<&Vec<String>> =
         buckets.keys().map(|(k, _)| k).collect();
@@ -590,6 +1352,15 @@ pub fn build_pivot(
         col_labels.len()
     } else {
         1
+    };
+
+    // One aggregation entry point: plain aggregate or the
+    // Leap-23 calculated formula over field sums.
+    let agg_of = |bucket: &Bucket| -> PivotCell {
+        match &calc_expr {
+            Some(expr) => bucket.aggregate_calc(expr),
+            None => bucket.aggregate(spec.agg),
+        }
     };
 
     // Assemble per-row-group buckets (one per column) plus a
@@ -615,11 +1386,7 @@ pub fn build_pivot(
         });
         // Merge a copy into the total, the original into its
         // column. Bucket is not Clone (numbers Vec); rebuild.
-        let copy = Bucket {
-            rows: bucket.rows,
-            numbers: bucket.numbers.clone(),
-            distinct: bucket.distinct.clone(),
-        };
+        let copy = bucket.clone();
         group.total.merge(copy);
         group.per_col[idx].merge(bucket);
     }
@@ -631,8 +1398,8 @@ pub fn build_pivot(
     if let Some(top_n) = spec.top_n {
         if group_list.len() > top_n {
             group_list.sort_by(|a, b| {
-                let ta = a.total.aggregate(spec.agg);
-                let tb = b.total.aggregate(spec.agg);
+                let ta = agg_of(&a.total);
+                let tb = agg_of(&b.total);
                 match (ta, tb) {
                     (Some(x), Some(y)) => y
                         .partial_cmp(&x)
@@ -682,8 +1449,8 @@ pub fn build_pivot(
                 if ao != bo {
                     return ao.cmp(&bo);
                 }
-                let ta = a.total.aggregate(spec.agg);
-                let tb = b.total.aggregate(spec.agg);
+                let ta = agg_of(&a.total);
+                let tb = agg_of(&b.total);
                 let ord = match (ta, tb) {
                     (Some(x), Some(y)) => if desc {
                         y.partial_cmp(&x)
@@ -707,28 +1474,37 @@ pub fn build_pivot(
     let mut grand_bucket = Bucket::default();
     for group in &group_list {
         for (i, bucket) in group.per_col.iter().enumerate() {
-            col_buckets[i].merge(Bucket {
-                rows: bucket.rows,
-                numbers: bucket.numbers.clone(),
-                distinct: bucket.distinct.clone(),
-            });
+            col_buckets[i].merge(bucket.clone());
         }
-        grand_bucket.merge(Bucket {
-            rows: group.total.rows,
-            numbers: group.total.numbers.clone(),
-            distinct: group.total.distinct.clone(),
-        });
+        grand_bucket.merge(group.total.clone());
     }
+    // Leap-23: displayed buckets whose calculated formula
+    // was undefined (blank cells that are not empty buckets).
+    let calc_undefined = match &calc_expr {
+        Some(expr) => {
+            let mut n = 0usize;
+            for group in &group_list {
+                for bucket in group.per_col.iter().chain(std::iter::once(&group.total)) {
+                    if bucket.calc_undefined(expr) {
+                        n += 1;
+                    }
+                }
+            }
+            for bucket in col_buckets.iter().chain(std::iter::once(&grand_bucket)) {
+                if bucket.calc_undefined(expr) {
+                    n += 1;
+                }
+            }
+            n
+        }
+        None => 0,
+    };
     let rows_out: Vec<PivotRow> = group_list
         .into_iter()
         .map(|group| PivotRow {
             source_rows: group.total.rows,
-            cells: group
-                .per_col
-                .iter()
-                .map(|b| b.aggregate(spec.agg))
-                .collect(),
-            total: group.total.aggregate(spec.agg),
+            cells: group.per_col.iter().map(|b| agg_of(b)).collect(),
+            total: agg_of(&group.total),
             key: group.key,
         })
         .collect();
@@ -740,7 +1516,10 @@ pub fn build_pivot(
             .map(|f| headers[*f].clone())
             .collect(),
         col_field_name: spec.col_field.map(|f| headers[f].clone()),
-        value_field_name: headers[spec.value_field].clone(),
+        value_field_name: match &spec.calculated_value {
+            Some(calc) => calc.name.clone(),
+            None => headers[spec.value_field].clone(),
+        },
         agg: spec.agg,
         col_labels: if spec.col_field.is_some() {
             col_labels
@@ -748,14 +1527,17 @@ pub fn build_pivot(
             Vec::new()
         },
         rows: rows_out,
-        col_totals: col_buckets.iter().map(|b| b.aggregate(spec.agg)).collect(),
-        grand_total: grand_bucket.aggregate(spec.agg),
+        col_totals: col_buckets.iter().map(|b| agg_of(b)).collect(),
+        grand_total: agg_of(&grand_bucket),
         show_grand_total: spec.show_grand_total,
         percent_of_total: spec.percent_of_total,
         included_rows: included,
         filtered_out_rows: filtered_out,
         ignored_non_numeric,
         folded_groups,
+        calculated_name: spec.calculated_value.as_ref().map(|c| c.name.clone()),
+        calc_undefined,
+        ungrouped_non_dates,
     })
 }
 
@@ -1107,5 +1889,166 @@ mod tests {
             );
         }
         assert_eq!(PivotAgg::parse("banana"), None);
+    }
+    fn dated_headers() -> Vec<String> {
+        vec![
+            "When".into(),
+            "Region".into(),
+            "Revenue".into(),
+            "Cost".into(),
+        ]
+    }
+    fn dated_row(when: CellValue, region: &str, revenue: f64, cost: f64) -> Vec<CellValue> {
+        vec![
+            when,
+            CellValue::Text(region.into()),
+            CellValue::Number(revenue),
+            CellValue::Number(cost),
+        ]
+    }
+    fn text(s: &str) -> CellValue {
+        CellValue::Text(s.into())
+    }
+
+    #[test]
+    fn leap23_date_grouping_month_quarter_week_year() {
+        let rows = vec![
+            dated_row(text("2026-12-18"), "East", 100.0, 40.0),
+            dated_row(text("2026-12-01T09:30:00"), "East", 50.0, 10.0),
+            dated_row(text("2026-11-30"), "East", 25.0, 5.0),
+            dated_row(text("2027-01-01"), "East", 10.0, 1.0),
+        ];
+        let mut spec = PivotSpec::new(vec![0], 2, PivotAgg::Sum);
+        spec.date_groups = vec![(0, DateGroup::Month)];
+        let table = build_pivot(&dated_headers(), &rows, &spec).unwrap();
+        let keys: Vec<(&str, Option<f64>)> = table
+            .rows
+            .iter()
+            .map(|r| (r.key[0].as_str(), r.cells[0]))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("2026-11", Some(25.0)),
+                ("2026-12", Some(150.0)),
+                ("2027-01", Some(10.0))
+            ]
+        );
+        assert_eq!(table.ungrouped_non_dates, 0);
+
+        spec.date_groups = vec![(0, DateGroup::Quarter)];
+        let table = build_pivot(&dated_headers(), &rows, &spec).unwrap();
+        assert_eq!(table.rows[0].key[0], "2026-Q4");
+        assert_eq!(table.rows[0].cells[0], Some(175.0));
+        assert_eq!(table.rows[1].key[0], "2027-Q1");
+
+        spec.date_groups = vec![(0, DateGroup::Year)];
+        let table = build_pivot(&dated_headers(), &rows, &spec).unwrap();
+        assert_eq!(table.rows[0].key[0], "2026");
+        assert_eq!(table.rows[0].cells[0], Some(175.0));
+
+        // 2026-12-18 is a Friday in ISO week 51; 2027-01-01
+        // (Friday) belongs to ISO week 53 of 2026.
+        spec.date_groups = vec![(0, DateGroup::Week)];
+        let table = build_pivot(&dated_headers(), &rows, &spec).unwrap();
+        let keys: Vec<&str> = table.rows.iter().map(|r| r.key[0].as_str()).collect();
+        assert!(keys.contains(&"2026-W51"), "{keys:?}");
+        assert!(keys.contains(&"2026-W53"), "{keys:?}");
+    }
+
+    #[test]
+    fn leap23_date_grouping_serials_nondates_blanks_and_filters() {
+        // Excel serial 46374 = 2026-12-18.
+        let rows = vec![
+            dated_row(CellValue::Number(46374.0), "East", 100.0, 40.0),
+            dated_row(text("not a date"), "East", 7.0, 1.0),
+            dated_row(CellValue::Empty, "East", 3.0, 1.0),
+            dated_row(text("2026-02-30"), "East", 9.0, 1.0),
+        ];
+        let mut spec = PivotSpec::new(vec![0], 2, PivotAgg::Sum);
+        spec.date_groups = vec![(0, DateGroup::Day)];
+        let table = build_pivot(&dated_headers(), &rows, &spec).unwrap();
+        let keys: Vec<&str> = table.rows.iter().map(|r| r.key[0].as_str()).collect();
+        assert!(keys.contains(&"2026-12-18"), "{keys:?}");
+        assert!(keys.contains(&"not a date"), "{keys:?}");
+        assert!(
+            keys.contains(&"2026-02-30"),
+            "invalid date kept as label: {keys:?}"
+        );
+        assert_eq!(keys.last(), Some(&BLANK_LABEL));
+        assert_eq!(table.ungrouped_non_dates, 2);
+        // Filter selects the grouped label.
+        spec.filters = vec![(0, vec!["2026-12-18".into()])];
+        let table = build_pivot(&dated_headers(), &rows, &spec).unwrap();
+        assert_eq!(table.included_rows, 1);
+        assert_eq!(table.grand_total, Some(100.0));
+        // Grouping a non-grouped field / twice refuses.
+        let mut bad = PivotSpec::new(vec![1], 2, PivotAgg::Sum);
+        bad.date_groups = vec![(0, DateGroup::Month)];
+        assert!(matches!(
+            build_pivot(&dated_headers(), &rows, &bad),
+            Err(PivotError::DateGroupFieldNotGrouped(0))
+        ));
+        bad.date_groups = vec![(1, DateGroup::Month), (1, DateGroup::Year)];
+        assert!(matches!(
+            build_pivot(&dated_headers(), &rows, &bad),
+            Err(PivotError::DuplicateDateGroup(1))
+        ));
+    }
+
+    #[test]
+    fn leap23_calculated_field_over_bucket_sums() {
+        let rows = vec![
+            dated_row(text("2026-12-18"), "East", 100.0, 40.0),
+            dated_row(text("2026-12-19"), "East", 50.0, 10.0),
+            dated_row(text("2026-12-18"), "West", 0.0, 5.0),
+        ];
+        let mut spec = PivotSpec::new(vec![1], 2, PivotAgg::Sum);
+        spec.calculated_value = Some(CalculatedField::new(
+            "Margin %",
+            "=IF([Revenue] = 0, 0, ([Revenue] - [Cost]) / [Revenue])",
+        ));
+        let table = build_pivot(&dated_headers(), &rows, &spec).unwrap();
+        assert_eq!(table.calculated_name.as_deref(), Some("Margin %"));
+        // East: (150-50)/150, from sums, not averaged ratios.
+        assert_eq!(table.rows[0].key[0], "East");
+        assert!((table.rows[0].cells[0].unwrap() - 100.0 / 150.0).abs() < 1e-12);
+        assert_eq!(table.rows[1].cells[0], Some(0.0), "IF guards div-zero");
+        // Grand total is the formula over grand sums.
+        assert!((table.grand_total.unwrap() - 95.0 / 150.0).abs() < 1e-12);
+        assert!(table.summary().contains("Calculated Margin %"));
+        assert!(table.render_text().contains("Margin %"));
+        assert_eq!(table.calc_undefined, 0);
+
+        // Undefined formula: blank + counted, never guessed.
+        spec.calculated_value = Some(CalculatedField::new("Ratio", "[Revenue] / [Cost]"));
+        let rows2 = vec![dated_row(text("2026-12-18"), "East", 100.0, 0.0)];
+        let table = build_pivot(&dated_headers(), &rows2, &spec).unwrap();
+        assert_eq!(table.rows[0].cells[0], None);
+        assert!(table.calc_undefined >= 1, "{}", table.calc_undefined);
+
+        // Unknown field / bad syntax / unknown function refuse.
+        for formula in [
+            "[Nope] + 1",
+            "[Revenue] +",
+            "SUM([Revenue])",
+            "[Revenue] [Cost]",
+        ] {
+            spec.calculated_value = Some(CalculatedField::new("X", formula));
+            assert!(
+                matches!(
+                    build_pivot(&dated_headers(), &rows, &spec),
+                    Err(PivotError::BadCalculated(_))
+                ),
+                "{formula}"
+            );
+        }
+        // Functions and power.
+        spec.calculated_value = Some(CalculatedField::new(
+            "X",
+            "ROUND(MAX([Revenue], [Cost]) ^ 0.5, 1) + ABS(-1)",
+        ));
+        let table = build_pivot(&dated_headers(), &rows2, &spec).unwrap();
+        assert_eq!(table.rows[0].cells[0], Some(11.0));
     }
 }

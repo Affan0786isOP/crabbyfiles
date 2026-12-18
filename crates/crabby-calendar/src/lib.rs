@@ -46,6 +46,7 @@ pub use availability::{
 };
 pub mod caldav;
 pub mod calendar_meta;
+pub mod dav_auth;
 pub use calendar_meta::{
     normalize_color, normalize_source, parse_calendar_meta, parse_document_meta, plan_subscription,
     uri_host, write_calendar_meta, write_conference, CalendarImage, CalendarMeta, Conference,
@@ -160,11 +161,13 @@ pub use caldav::{
 };
 pub use caldav_sync::{
     event_content_hash, events_content_hash, parse_http_response, sync_once as caldav_sync_once,
-    CalDavResponse, CalDavTransport, HttpsTransport, SyncReport as CalDavSyncReport,
+    sync_once_with_credential as caldav_sync_once_with_credential, CalDavResponse, CalDavTransport,
+    HttpsTransport, SyncReport as CalDavSyncReport,
 };
 pub use datetime::{
     Date, DateTime, GapPolicy, OverlapPolicy, TimeOfDay, TimeZone, TzKind, Weekday,
 };
+pub use dav_auth::{AuthMode as DavAuthMode, DavCredential};
 pub use exceptions::{
     cancel_occurrence, detach_occurrence, excluded_occurrences, recurrence_summary,
     restore_occurrence, DetachedOccurrence, ExceptionError, OccurrenceEdit, RecurrenceSummary,

@@ -22,6 +22,36 @@ version (currently 0.2.0, pre-release; packaging prep on
   zone is discovered. Synthetic TZif fixture evidence
   (spring-forward flips the family bedtime decision);
   live proof against real system tzdata owed.
+### Hyprland window-control apply (2026-12-18)
+- **Guest focus/close on Hyprland feeds, title-matched**:
+  feed ids are folded 64-bit addresses, so new
+  `crabby-guest-agent window-control --apply hyprland
+  --request focus:ID|close:ID --title TITLE
+  [--hyprctl-bin PATH] [--execute]` CLI (strict rc2 args,
+  dry-run plan default) re-reads `hyprctl clients -j` and
+  dispatches `focuswindow`/`closewindow` by address only
+  on a unique exact title match (zero/duplicate matches
+  refused, still rc0; hyprctl failure non-zero), and the
+  sync loop now resolves hyprland-feed ids to their exact
+  feed title and applies via the agent (absent id/empty
+  title counted unapplied, never guessed). Fixture
+  fake-hyprctl/fake-agent evidence; live Hyprland guest
+  proof owed.
+### Managed VM guest-agent channel (2026-12-18)
+- **`vm guest` registry bridge**: `crabby-compat vm guest
+  <registry.txt> <name> plan|status|serve [--execute]
+  [guest-agent serve flags...]` resolves a registered
+  spec's guest-agent socket like `vm control` resolves its
+  QMP socket. `plan` prints the channel, toggles, and the
+  spec-derived clipboard policy (raw `guest-agent serve`
+  has no spec and always allows shared clipboard; a
+  `--no-clipboard` spec is honoured here); `status` probes
+  the socket path without connecting; `serve` dry-runs by
+  default and on `--execute` runs the identical session
+  machinery under the spec policy. Specs without
+  `--guest-agent-socket` are refused with the re-register
+  remedy. Fixture/socket evidence; live QEMU guest proof
+  owed.
 
 ### Native Wayland window-control apply (2026-12-18)
 - **Guest focus/close on Wayland feeds, title-matched**:

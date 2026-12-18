@@ -15,8 +15,9 @@
 //! Honest limits, labelled in the window: readouts are real
 //! /proc + /sys values where the hardware exposes them and
 //! labelled unavailable where it does not; system mutations are
-//! plan + confirm into a stub executor (model updates, exact
-//! unprivileged command shown, hardware untouched, never sudo);
+//! plan + confirm into the real backend executor (allowlisted
+//! unprivileged argv, fallbacks, read-back verification, model
+//! folds only on success, never sudo; demo mode dry-runs);
 //! the tray registry is the SNI model with demo items until the
 //! crabby-shell D-Bus watcher/host transport lands. Live mode
 //! re-probes hardware every 30s and reconciles drift
@@ -29,6 +30,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
+use crabby_quicksettings::backend::{execute_and_apply, SystemRunner};
 use crabby_quicksettings::model::{Change, MutationPlan};
 use crabby_quicksettings::persist::{load_state, save_state};
 use crabby_quicksettings::reconcile::{reconcile, ReconcilePolicy};
@@ -95,7 +97,7 @@ impl App {
             });
             (
                 demo_readouts(),
-                "Demo data: seeded toggles, battery and tray. System changes still plan + confirm (stub).".to_string(),
+                "Demo data: seeded toggles, battery and tray. System changes plan + confirm as a dry run; hardware is not touched in demo.".to_string(),
             )
         } else {
             let probe = probe_linux();
@@ -103,7 +105,7 @@ impl App {
             state.dark_mode = kind == ThemeKind::Dark;
             (
                 probe.readouts.clone(),
-                "Live /proc + /sys readouts. System changes plan + confirm into a labelled stub; hardware is not touched.".to_string(),
+                "Live /proc + /sys readouts. System changes plan + confirm, then run through the real unprivileged backend with read-back verification.".to_string(),
             )
         };
         let tray = demo_registry();
@@ -125,7 +127,7 @@ impl App {
             audit: if demo {
                 vec![
                     "[demo] Night light on (Crabby-local preference)".into(),
-                    "[demo] Brightness set to 72% (stub executor)".into(),
+                    "[demo] Brightness set to 72% (demo dry run)".into(),
                 ]
             } else {
                 vec!["No changes yet this session.".into()]
@@ -237,16 +239,43 @@ impl App {
 
     fn confirm_pending(&mut self) {
         if let Some(plan) = self.pending.take() {
-            let inverse = self.state.apply(&plan.change);
-            self.undo_stack.push(inverse);
-            self.log(format!(
-                "{} (stub executor, would run: {})",
-                plan.title, plan.command
-            ));
-            self.status = format!(
-                "{} applied to the model only (stub executor). Real backend would run: {}",
-                plan.title, plan.command
+            if self.demo {
+                // Demo state is seeded fiction: dry-run the plan
+                // for the audit trail, fold the demo model, and
+                // never touch hardware.
+                let inverse = self.state.apply(&plan.change);
+                self.undo_stack.push(inverse);
+                self.log(format!(
+                    "{} (demo dry run, would run: {})",
+                    plan.title, plan.command
+                ));
+                self.status = format!(
+                    "{} applied to the demo model only (dry run). Real backend would run: {}",
+                    plan.title, plan.command
+                );
+                return;
+            }
+            let mut runner = SystemRunner;
+            let (outcome, inverse) = execute_and_apply(
+                &mut self.state,
+                &plan,
+                &mut runner,
+                std::path::Path::new("/sys/class/backlight"),
+                false,
             );
+            match inverse {
+                Some(inverse) => {
+                    self.undo_stack.push(inverse);
+                    self.log(format!("{} ({})", plan.title, outcome.label()));
+                    self.status = format!("{}. Undo is available.", plan.title);
+                }
+                None => {
+                    self.log(format!("{} not applied: {}", plan.title, outcome.label()));
+                    self.status = format!("{} not applied: {}", plan.title, outcome.label());
+                }
+            }
+            // Reality check after a real mutation attempt.
+            self.reconcile_tick(true);
         }
     }
 
@@ -254,16 +283,58 @@ impl App {
         match self.undo_stack.pop() {
             Some(inverse) => {
                 let desc = inverse.describe();
-                self.state.apply(&inverse);
-                if let Change::Toggle(Toggle::DarkMode, on) = inverse {
-                    self.kind = if on {
-                        ThemeKind::Dark
-                    } else {
-                        ThemeKind::Light
-                    };
+                if self.demo {
+                    self.state.apply(&inverse);
+                    if let Change::Toggle(Toggle::DarkMode, on) = inverse {
+                        self.kind = if on {
+                            ThemeKind::Dark
+                        } else {
+                            ThemeKind::Light
+                        };
+                    }
+                    self.log(format!("Undo: restored {desc} (demo)"));
+                    self.status = format!("Undone. Restored: {desc}.");
+                    return;
                 }
-                self.log(format!("Undo: restored {desc}"));
-                self.status = format!("Undone. Restored: {desc}.");
+                // System inverses run through the same backend;
+                // a failed undo keeps its entry for retry.
+                let Some(plan) = self.state.plan(inverse.clone()) else {
+                    self.status = format!("Already restored: {desc}.");
+                    return;
+                };
+                let mut runner = SystemRunner;
+                let (outcome, applied) = execute_and_apply(
+                    &mut self.state,
+                    &plan,
+                    &mut runner,
+                    std::path::Path::new("/sys/class/backlight"),
+                    false,
+                );
+                match applied {
+                    Some(_) => {
+                        if let Change::Toggle(Toggle::DarkMode, on) = inverse {
+                            self.kind = if on {
+                                ThemeKind::Dark
+                            } else {
+                                ThemeKind::Light
+                            };
+                        }
+                        self.log(format!("Undo: restored {desc} ({})", outcome.label()));
+                        self.status = format!("Undone. Restored: {desc}.");
+                    }
+                    None => {
+                        self.undo_stack.push(inverse);
+                        self.log(format!(
+                            "Undo of {desc} not applied: {}; entry kept",
+                            outcome.label()
+                        ));
+                        self.status = format!(
+                            "Undo not applied: {}. Entry kept for retry.",
+                            outcome.label()
+                        );
+                    }
+                }
+                self.reconcile_tick(true);
             }
             None => self.status = "Nothing to undo.".into(),
         }
@@ -809,7 +880,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         draw_plan_modal(app, text, &mut p, w, h, &pal);
     }
     let right = match app.tab {
-        0 => "System changes plan + confirm (stub, never sudo)",
+        0 => "System changes plan + confirm into the real backend (never sudo)",
         1 => "StatusNotifierItem registry model; D-Bus transport in crabby-shell",
         _ => "Fixed UTC offset, no timezone database",
     };
@@ -1207,7 +1278,7 @@ fn draw_quick(
         12.5,
     );
     app.hits.push(undo_r, "undo");
-    let note = "Local preferences (Do Not Disturb, night light, dark mode) apply at once. System changes show a plan with the exact unprivileged command, then a stub executor updates the model only - hardware untouched, never sudo.";
+    let note = "Local preferences (Do Not Disturb, night light, dark mode) apply at once. System changes show a plan with the exact unprivileged command, then the real backend runs it (fallbacks + read-back verification; model updates only on success, never sudo). Demo mode dry-runs.";
     let mut ly = ay + 56.0;
     for line in text.wrap(note, 12.5, right_w - 36.0, 3) {
         text.draw(p, &line, right_x + 18.0, ly, 12.5, pal.muted);
@@ -1946,7 +2017,7 @@ fn draw_plan_modal(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, 
     ly += 8.0;
     text.draw_bold(
         p,
-        "Command the real backend would run (unprivileged, no sudo)",
+        "Command the backend will run (unprivileged, no sudo)",
         r.x() + 28.0,
         ly,
         12.5,
@@ -1964,11 +2035,18 @@ fn draw_plan_modal(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, 
         Color::WHITE,
     );
     ly += 58.0;
-    let stub = format!(
-        "Stub executor: confirming updates the model and audit only; hardware is not touched. {}",
-        plan.reversible
-    );
-    for line in text.wrap(&stub, 12.5, mw - 56.0, 2) {
+    let note = if app.demo {
+        format!(
+            "Demo dry run: confirming updates the demo model only; hardware is not touched. {}",
+            plan.reversible
+        )
+    } else {
+        format!(
+            "Confirming runs this through the real backend (fallback tools if needed) and verifies by read-back; the model updates only on success. {}",
+            plan.reversible
+        )
+    };
+    for line in text.wrap(&note, 12.5, mw - 56.0, 2) {
         text.draw(p, &line, r.x() + 28.0, ly, 12.5, chrome::hex(0xb26a00));
         ly += 18.0;
     }
@@ -2105,9 +2183,10 @@ Usage: crabby-quicksettings [--theme light|dark|glass] [--demo]
 Honest limits: readouts are real /proc + /sys values where the
 hardware exposes them and labelled unavailable where it does not
 (volume; battery/backlight/Bluetooth in most VMs). System
-mutations are plan + confirm into a stub executor: the model
-updates, the exact unprivileged command is shown, hardware is
-not touched, sudo is never used. The tray is the
+mutations are plan + confirm into the real backend executor:
+allowlisted unprivileged argv with fallbacks and read-back
+verification, the model updates only on success, sudo is
+never used (demo mode dry-runs). The tray is the
 StatusNotifierItem registry model; the D-Bus watcher/host
 transport is crabby-shell integration.
 ";

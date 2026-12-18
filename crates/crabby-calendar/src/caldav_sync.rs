@@ -18,10 +18,16 @@
 //! cleanly, so a partial round replays idempotently.
 //!
 //! Safety rules:
-//! - The password is supplied per sync by the caller, sent
+//! - The credential is supplied per sync by the caller, sent
 //!   only as an Authorization header to the configured
 //!   origin, never persisted, and scrubbed from error text.
-//! - Redirects are followed only within the same origin.
+//!   Authentication negotiates per [`crate::dav_auth`]:
+//!   Basic/Digest for passwords, Bearer for OAuth tokens.
+//! - Redirects are followed only within the same origin,
+//!   except the unauthenticated `/.well-known/caldav`
+//!   discovery probe (RFC 6764), which carries no credential
+//!   and may land on the provider's real DAV host (iCloud
+//!   style); authenticated requests then go to that origin.
 //! - Conflicts (both sides changed, 412) are recorded in the
 //!   session for explicit user resolution; nothing is
 //!   silently overwritten.
@@ -35,13 +41,17 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use crate::caldav::{
-    basic_auth_header, calendar_home_request, calendar_list_request, calendar_multiget_request,
+    calendar_home_request, calendar_list_request, calendar_multiget_request,
     calendar_query_request, calendar_sync_token_request, classify_status, delete_event_request,
     first_href, parse_multistatus, plan_sync, principal_discovery_request, put_event_request_to,
     sync_collection_request, CalDavRequest, LocalState, RemoteResource, ResponseClass, ServerUrl,
     SyncAction,
 };
 use crate::datetime::DateTime;
+use crate::dav_auth::{
+    best_digest_challenge, parse_challenges, preemptive_header, AuthMode, DavCredential,
+    DigestResponder,
+};
 use crate::ics::{parse_ics, write_ics};
 use crate::model::{Calendar, CalendarStore};
 use crate::persist::CalDavMeta;
@@ -67,9 +77,15 @@ impl CalDavResponse {
 
 /// Transport seam: production is [`HttpsTransport`]; tests use
 /// scripted mocks and a loopback HTTP server. Implementations
-/// must not log the Authorization header.
+/// must not log the Authorization header. `authorization` is
+/// `None` for the unauthenticated well-known discovery probe
+/// and for Digest mode before the server challenges.
 pub trait CalDavTransport {
-    fn send(&self, request: &CalDavRequest, authorization: &str) -> Result<CalDavResponse, String>;
+    fn send(
+        &self,
+        request: &CalDavRequest,
+        authorization: Option<&str>,
+    ) -> Result<CalDavResponse, String>;
 }
 
 /// Production transport over the foundation TLS 1.3 client.
@@ -77,16 +93,26 @@ pub trait CalDavTransport {
 pub struct HttpsTransport;
 
 impl CalDavTransport for HttpsTransport {
-    fn send(&self, request: &CalDavRequest, authorization: &str) -> Result<CalDavResponse, String> {
+    fn send(
+        &self,
+        request: &CalDavRequest,
+        authorization: Option<&str>,
+    ) -> Result<CalDavResponse, String> {
         let url = ServerUrl::parse(&request.url).map_err(|e| e.to_string())?;
         let host_header = match url.port {
             Some(p) => format!("{}:{p}", url.host),
             None => url.host.clone(),
         };
         let mut raw = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nAccept: application/xml, text/calendar\r\nConnection: close\r\n",
-            request.method, url.path, host_header, authorization
+            "{} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/xml, text/calendar\r\nConnection: close\r\n",
+            request.method, url.path, host_header
         );
+        if let Some(authorization) = authorization {
+            if authorization.contains(['\r', '\n']) {
+                return Err("refusing Authorization header with CR/LF".into());
+            }
+            raw.push_str(&format!("Authorization: {authorization}\r\n"));
+        }
         for (k, v) in &request.headers {
             if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
                 return Err("refusing header with CR/LF".into());
@@ -242,6 +268,9 @@ pub fn events_content_hash(calendar: &Calendar, events: &[crate::model::Event]) 
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
+    /// HTTP auth scheme that carried the round
+    /// (`Basic`/`Digest`/`Bearer`), once known.
+    pub auth_scheme: Option<&'static str>,
     pub calendar_name: String,
     pub uploaded: usize,
     pub downloaded: usize,
@@ -281,35 +310,171 @@ impl SyncReport {
                 } else {
                     String::new()
                 }
-            )
+            ) + &match self.auth_scheme {
+                Some(scheme) => format!(" via {scheme} auth"),
+                None => String::new(),
+            }
         )
     }
 }
 
-fn scrub(text: &str, password: &str) -> String {
-    if password.is_empty() {
+fn scrub(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
         text.to_string()
     } else {
-        text.replace(password, "[redacted]")
+        text.replace(secret, "[redacted]")
+    }
+}
+
+/// Per-round authentication state: the credential plus, once
+/// the server challenges with Digest, the responder whose
+/// nonce-count increments per request.
+struct AuthSession {
+    credential: DavCredential,
+    digest: Option<DigestResponder>,
+    /// Digest challenges answered so far (initial + stale
+    /// retries); bounded so a hostile server cannot loop us.
+    digest_answers: u32,
+    /// Scheme that last got a non-401 response, for reports.
+    negotiated: Option<&'static str>,
+}
+
+impl AuthSession {
+    fn new(credential: DavCredential) -> AuthSession {
+        AuthSession {
+            credential,
+            digest: None,
+            digest_answers: 0,
+            negotiated: None,
+        }
+    }
+
+    fn secret(&self) -> &str {
+        self.credential.secret()
+    }
+
+    /// Authorization header for one request (Digest is
+    /// per-method/URI/body, so it is computed here, never
+    /// cached as a static string).
+    fn header_for(
+        &mut self,
+        base: &ServerUrl,
+        request: &CalDavRequest,
+    ) -> Result<Option<String>, String> {
+        if let Some(responder) = &mut self.digest {
+            let uri = request
+                .url
+                .strip_prefix(&base.origin())
+                .unwrap_or(&request.url)
+                .to_string();
+            return responder
+                .authorization(request.method, &uri, &request.body)
+                .map(Some);
+        }
+        preemptive_header(&self.credential)
+    }
+
+    /// A 401 arrived. Decide whether to retry the same
+    /// request with a negotiated header (`Ok(true)`), surface
+    /// the 401 to the caller (`Ok(false)`), or fail with an
+    /// honest explanation the status alone cannot carry
+    /// (`Err`, e.g. Bearer-only server, expired token).
+    fn on_unauthorized(&mut self, response: &CalDavResponse) -> Result<bool, String> {
+        let header_values: Vec<String> = response
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("www-authenticate"))
+            .map(|(_, v)| v.clone())
+            .collect();
+        let challenges = parse_challenges(&header_values);
+        match self.credential.mode {
+            AuthMode::Bearer => {
+                let detail = challenges
+                    .iter()
+                    .find(|c| c.scheme == "bearer")
+                    .and_then(|c| c.param("error"))
+                    .map(|e| format!(" (error: {e})"))
+                    .unwrap_or_default();
+                Err(format!(
+                    "CalDAV server rejected the OAuth access token{detail}; \
+                     it has likely expired or been revoked - sign in again \
+                     to mint a fresh token"
+                ))
+            }
+            AuthMode::Basic => Ok(false),
+            AuthMode::Auto | AuthMode::Digest => {
+                if let Some(digest) = best_digest_challenge(&challenges) {
+                    let digest = digest?;
+                    let already_answering = self.digest.is_some();
+                    if already_answering && !digest.stale {
+                        // We already answered this realm/nonce
+                        // family and were refused: wrong
+                        // password, not a negotiation step.
+                        return Ok(false);
+                    }
+                    if self.digest_answers >= 3 {
+                        return Ok(false);
+                    }
+                    self.digest_answers += 1;
+                    self.digest = Some(DigestResponder::new(
+                        digest,
+                        &self.credential.username,
+                        self.credential.secret(),
+                    )?);
+                    return Ok(true);
+                }
+                if challenges.iter().any(|c| c.scheme == "bearer") {
+                    return Err("CalDAV server requires OAuth Bearer authentication \
+                         (it accepts no password); switch this account's \
+                         auth mode to Bearer and supply an OAuth access token"
+                        .into());
+                }
+                if self.credential.mode == AuthMode::Digest
+                    && challenges.iter().any(|c| c.scheme == "basic")
+                {
+                    return Err("CalDAV server offers only Basic authentication; \
+                         switch this account's auth mode to Auto or Basic"
+                        .into());
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn note_success(&mut self) {
+        self.negotiated = Some(if self.digest.is_some() {
+            "Digest"
+        } else {
+            match self.credential.mode {
+                AuthMode::Bearer => "Bearer",
+                _ => "Basic",
+            }
+        });
     }
 }
 
 /// Send one request following same-origin redirects (DAV
-/// discovery commonly redirects), returning the final response
-/// whatever its status. Callers that must inspect an error body
+/// discovery commonly redirects) and answering one Digest
+/// challenge round, returning the final response whatever
+/// its status. Callers that must inspect an error body
 /// (sync-collection token/report refusals) use this directly.
 fn send_following_redirects(
     transport: &dyn CalDavTransport,
     base: &ServerUrl,
     mut request: CalDavRequest,
-    authorization: &str,
-    password: &str,
+    auth: &mut AuthSession,
     what: &str,
 ) -> Result<CalDavResponse, String> {
-    for _ in 0..4 {
+    // Redirects (<=4) and Digest answers (<=3, enforced in
+    // AuthSession) share one bounded loop.
+    for _ in 0..8 {
+        let header = auth.header_for(base, &request)?;
         let response = transport
-            .send(&request, authorization)
-            .map_err(|e| scrub(&e, password))?;
+            .send(&request, header.as_deref())
+            .map_err(|e| scrub(&e, auth.secret()))?;
+        if response.status == 401 && auth.on_unauthorized(&response)? {
+            continue;
+        }
         if matches!(response.status, 301 | 302 | 307 | 308) {
             if let Some(location) = response.header("location") {
                 request.url = base
@@ -318,19 +483,29 @@ fn send_following_redirects(
                 continue;
             }
         }
+        if response.status != 401 {
+            auth.note_success();
+        }
         return Ok(response);
     }
-    Err(format!("{what}: too many redirects"))
+    Err(format!("{what}: too many redirects/auth challenges"))
 }
 
-/// Honest error text for a non-success status (never echoes the
-/// response body, which could reflect credentials back).
-fn status_error(what: &str, response: &CalDavResponse, password: &str) -> String {
+/// Honest error text for a non-success status (never echoes
+/// the response body, which could reflect credentials back).
+fn status_error(what: &str, response: &CalDavResponse, auth: &AuthSession) -> String {
     match classify_status(response.status) {
-        ResponseClass::AuthFailed => format!(
-            "{what}: server rejected the username/password (HTTP {})",
-            response.status
-        ),
+        ResponseClass::AuthFailed => {
+            let who = match auth.credential.mode {
+                AuthMode::Bearer => "OAuth access token",
+                AuthMode::Digest => "username/password (Digest)",
+                _ => "username/password",
+            };
+            format!(
+                "{what}: server rejected the {who} (HTTP {})",
+                response.status
+            )
+        }
         ResponseClass::NotFound => {
             format!("{what}: not found on the server (HTTP {})", response.status)
         }
@@ -339,7 +514,7 @@ fn status_error(what: &str, response: &CalDavResponse, password: &str) -> String
                 "{what}: server returned HTTP {} ({class:?})",
                 response.status
             ),
-            password,
+            auth.secret(),
         ),
     }
 }
@@ -349,42 +524,62 @@ fn send_checked(
     transport: &dyn CalDavTransport,
     base: &ServerUrl,
     request: CalDavRequest,
-    authorization: &str,
-    password: &str,
+    auth: &mut AuthSession,
     what: &str,
 ) -> Result<CalDavResponse, String> {
-    let response =
-        send_following_redirects(transport, base, request, authorization, password, what)?;
+    let response = send_following_redirects(transport, base, request, auth, what)?;
     match classify_status(response.status) {
         ResponseClass::Ok | ResponseClass::MultiStatus => Ok(response),
-        _ => Err(status_error(what, &response, password)),
+        _ => Err(status_error(what, &response, auth)),
     }
 }
 
 /// Discover the calendar collection to sync: the configured
 /// URL if set, otherwise principal -> home-set -> first
 /// calendar (preferring a name match with the local calendar).
+/// Returns the effective base (well-known discovery may move
+/// it to another origin), the collection URL, and its name.
 fn discover_calendar(
     transport: &dyn CalDavTransport,
     base: &ServerUrl,
     meta: &CalDavMeta,
-    authorization: &str,
-    password: &str,
-) -> Result<(String, String), String> {
+    auth: &mut AuthSession,
+) -> Result<(ServerUrl, String, String), String> {
     if !meta.calendar_url.is_empty() {
         let url = base
             .resolve_href(&meta.calendar_url)
             .map_err(|e| e.to_string())?;
-        return Ok((url, meta.calendar_name.clone()));
+        return Ok((base.clone(), url, meta.calendar_name.clone()));
     }
-    let principal = send_checked(
+    let principal = match send_checked(
         transport,
         base,
         principal_discovery_request(base),
-        authorization,
-        password,
+        auth,
         "CalDAV principal discovery",
-    )?;
+    ) {
+        Ok(principal) => (base.clone(), principal),
+        Err(e) => {
+            // RFC 6764: a bare origin that does not answer
+            // principal discovery may still publish
+            // /.well-known/caldav pointing at the real DAV
+            // service (iCloud, Fastmail-style setups).
+            match well_known_base(transport, base) {
+                Some(discovered) if discovered.collection_url() != base.collection_url() => {
+                    let principal = send_checked(
+                        transport,
+                        &discovered,
+                        principal_discovery_request(&discovered),
+                        auth,
+                        "CalDAV principal discovery",
+                    )?;
+                    (discovered, principal)
+                }
+                _ => return Err(e),
+            }
+        }
+    };
+    let (base, principal) = principal;
     let principal_href = first_href(&principal.body)
         .ok_or_else(|| "CalDAV discovery: no current-user-principal in response".to_string())?;
     let principal_url = base
@@ -392,10 +587,9 @@ fn discover_calendar(
         .map_err(|e| e.to_string())?;
     let home = send_checked(
         transport,
-        base,
+        &base,
         calendar_home_request(principal_url),
-        authorization,
-        password,
+        auth,
         "CalDAV calendar-home discovery",
     )?;
     let home_href = first_href(&home.body)
@@ -403,10 +597,9 @@ fn discover_calendar(
     let home_url = base.resolve_href(&home_href).map_err(|e| e.to_string())?;
     let list = send_checked(
         transport,
-        base,
+        &base,
         calendar_list_request(home_url),
-        authorization,
-        password,
+        auth,
         "CalDAV calendar list",
     )?;
     let parsed = parse_multistatus(&list.body).map_err(|e| e.to_string())?;
@@ -425,12 +618,64 @@ fn discover_calendar(
         .unwrap_or(&calendars[0]);
     let url = base.resolve_href(&chosen.href).map_err(|e| e.to_string())?;
     Ok((
+        base,
         url,
         chosen
             .display_name
             .clone()
             .unwrap_or_else(|| "Calendar".into()),
     ))
+}
+
+/// RFC 6764 `/.well-known/caldav` probe: unauthenticated
+/// (no credential ever rides it), following redirects across
+/// origins because that is the point of the mechanism, but
+/// only to HTTPS targets (loopback HTTP test servers
+/// excepted, via `ServerUrl::parse`) and never to a URL with
+/// embedded credentials or a query. Returns the base the
+/// redirect chain lands on, or `None` when the probe does
+/// not produce a usable DAV base.
+fn well_known_base(transport: &dyn CalDavTransport, base: &ServerUrl) -> Option<ServerUrl> {
+    if base.path != "/" {
+        // The user configured a specific path; second-guessing
+        // it with well-known discovery would sync elsewhere.
+        return None;
+    }
+    let url = format!("{}/.well-known/caldav", base.origin());
+    for _ in 0..4 {
+        let request = CalDavRequest {
+            method: "GET",
+            url: url.clone(),
+            headers: Vec::new(),
+            body: String::new(),
+        };
+        let response = transport.send(&request, None).ok()?;
+        if matches!(response.status, 301 | 302 | 307 | 308) {
+            let location = response.header("location")?;
+            // The redirect target IS the DAV service root
+            // (RFC 6764); return it without probing it
+            // unauthenticated - authenticated principal
+            // discovery verifies it next. Validate first:
+            // HTTPS (or loopback HTTP), no embedded
+            // credentials, no query.
+            let target = if location.starts_with("http://") || location.starts_with("https://") {
+                location.to_string()
+            } else if location.starts_with('/') {
+                format!("{}{location}", base.origin())
+            } else {
+                return None;
+            };
+            return ServerUrl::parse(&target).ok();
+        }
+        // Landed: a 207/200/401 here means a DAV service
+        // answered at this URL (401 = it wants auth, which
+        // the authenticated discovery retry will supply).
+        if matches!(response.status, 200 | 207 | 401) {
+            return ServerUrl::parse(&url).ok();
+        }
+        return None;
+    }
+    None
 }
 
 /// One round's remote listing: the resources to plan against,
@@ -477,8 +722,7 @@ fn full_listing(
     base: &ServerUrl,
     calendar_url: &str,
     capture_token: bool,
-    authorization: &str,
-    password: &str,
+    auth: &mut AuthSession,
     mut warnings: Vec<String>,
 ) -> Result<Listing, String> {
     let token = if capture_token {
@@ -486,8 +730,7 @@ fn full_listing(
             transport,
             base,
             calendar_sync_token_request(calendar_url.to_string()),
-            authorization,
-            password,
+            auth,
             "CalDAV sync-token read",
         ) {
             Ok(resp) => parse_multistatus(&resp.body).ok().and_then(|ms| {
@@ -506,8 +749,7 @@ fn full_listing(
         transport,
         base,
         calendar_query_request(calendar_url.to_string(), None),
-        authorization,
-        password,
+        auth,
         "CalDAV calendar query",
     )?;
     let parsed = parse_multistatus(&listing.body).map_err(|e| e.to_string())?;
@@ -547,33 +789,16 @@ fn fetch_listing(
     base: &ServerUrl,
     calendar_url: &str,
     session: &mut SyncSession,
-    authorization: &str,
-    password: &str,
+    auth: &mut AuthSession,
 ) -> Result<Listing, String> {
     let mut warnings = Vec::new();
     if session.sync_unsupported {
-        return full_listing(
-            transport,
-            base,
-            calendar_url,
-            false,
-            authorization,
-            password,
-            warnings,
-        );
+        return full_listing(transport, base, calendar_url, false, auth, warnings);
     }
     if session.needs_full_listing {
         // A previous upload returned no ETag; only a full set
         // relearns it. Still capture a fresh token first.
-        return full_listing(
-            transport,
-            base,
-            calendar_url,
-            true,
-            authorization,
-            password,
-            warnings,
-        );
+        return full_listing(transport, base, calendar_url, true, auth, warnings);
     }
     let mut token = session.sync_token.clone().unwrap_or_default();
     let mut incremental = session.sync_token.is_some();
@@ -582,8 +807,7 @@ fn fetch_listing(
             transport,
             base,
             sync_collection_request(calendar_url.to_string(), &token),
-            authorization,
-            password,
+            auth,
             "CalDAV sync-collection",
         )?;
         match classify_status(response.status) {
@@ -593,15 +817,7 @@ fn fetch_listing(
                     warnings.push(
                         "server truncated the sync-collection reply; using a full listing".into(),
                     );
-                    return full_listing(
-                        transport,
-                        base,
-                        calendar_url,
-                        true,
-                        authorization,
-                        password,
-                        warnings,
-                    );
+                    return full_listing(transport, base, calendar_url, true, auth, warnings);
                 }
                 if parsed.sync_token.is_none() {
                     warnings.push(
@@ -632,20 +848,12 @@ fn fetch_listing(
                     .push("server does not support sync-collection; using full listings".into());
                 session.sync_unsupported = true;
                 session.sync_token = None;
-                return full_listing(
-                    transport,
-                    base,
-                    calendar_url,
-                    false,
-                    authorization,
-                    password,
-                    warnings,
-                );
+                return full_listing(transport, base, calendar_url, false, auth, warnings);
             }
             _ => {
                 // Includes genuine 401/403 auth failures, which
                 // never fall back to a full listing.
-                return Err(status_error("CalDAV sync-collection", &response, password));
+                return Err(status_error("CalDAV sync-collection", &response, auth));
             }
         }
     }
@@ -654,7 +862,9 @@ fn fetch_listing(
 /// Run one full sync round for the configured local calendar.
 /// `meta` and `session` are updated in place (discovered URL,
 /// ETags, hashes, conflicts, last-sync/error); the caller
-/// persists them. `now_unix` stamps DTSTAMP/last-sync.
+/// persists them. `now_unix` stamps DTSTAMP/last-sync. The
+/// secret is a password or, when `meta.auth_mode` is
+/// `bearer`, an OAuth access token.
 pub fn sync_once(
     transport: &dyn CalDavTransport,
     store: &mut CalendarStore,
@@ -663,14 +873,32 @@ pub fn sync_once(
     password: &str,
     now_unix: i64,
 ) -> Result<SyncReport, String> {
-    let result = sync_round(transport, store, meta, session, password, now_unix);
+    let credential = DavCredential::new(
+        AuthMode::parse(&meta.auth_mode),
+        meta.username.trim(),
+        password,
+    );
+    sync_once_with_credential(transport, store, meta, session, credential, now_unix)
+}
+
+/// [`sync_once`] with an explicit credential (mode included).
+pub fn sync_once_with_credential(
+    transport: &dyn CalDavTransport,
+    store: &mut CalendarStore,
+    meta: &mut CalDavMeta,
+    session: &mut SyncSession,
+    credential: DavCredential,
+    now_unix: i64,
+) -> Result<SyncReport, String> {
+    let secret = credential.secret().to_string();
+    let result = sync_round(transport, store, meta, session, credential, now_unix);
     match &result {
         Ok(_) => {
             meta.last_sync_unix = Some(now_unix);
             meta.last_error = String::new();
         }
         Err(e) => {
-            meta.last_error = scrub(e, password);
+            meta.last_error = scrub(e, &secret);
             session.finish_round(false, None);
         }
     }
@@ -682,26 +910,43 @@ fn sync_round(
     store: &mut CalendarStore,
     meta: &mut CalDavMeta,
     session: &mut SyncSession,
-    password: &str,
+    credential: DavCredential,
     now_unix: i64,
 ) -> Result<SyncReport, String> {
     if meta.server_url.trim().is_empty() || meta.username.trim().is_empty() {
         return Err("CalDAV server URL and username are required".into());
     }
-    if password.is_empty() {
-        return Err("CalDAV password is required (session only, never stored)".into());
+    if credential.is_empty_secret() {
+        return Err(if credential.mode.secret_is_token() {
+            "CalDAV OAuth access token is required (session only, never stored)".into()
+        } else {
+            "CalDAV password is required (session only, never stored)".into()
+        });
     }
-    let base = ServerUrl::parse(meta.server_url.trim()).map_err(|e| e.to_string())?;
+    let configured_base = ServerUrl::parse(meta.server_url.trim()).map_err(|e| e.to_string())?;
+    // A previously discovered collection may live on another
+    // origin (well-known redirect); resolve against its
+    // origin so hrefs from that host are accepted.
+    let base = if meta.calendar_url.starts_with("http") {
+        ServerUrl::parse(&meta.calendar_url).unwrap_or_else(|_| configured_base.clone())
+    } else {
+        configured_base.clone()
+    };
     let local_calendar = store
         .calendar(&meta.local_calendar_id)
         .cloned()
         .or_else(|| store.calendars.first().cloned())
         .ok_or_else(|| "no local calendar to sync into".to_string())?;
     meta.local_calendar_id = local_calendar.id.clone();
-    let authorization = basic_auth_header(meta.username.trim(), password);
+    let mut auth = AuthSession::new(credential);
 
-    let (calendar_url, calendar_name) =
-        discover_calendar(transport, &base, meta, &authorization, password)?;
+    let (base, calendar_url, calendar_name) = discover_calendar(transport, &base, meta, &mut auth)?;
+    if base.origin() != configured_base.origin() {
+        // Well-known discovery landed on the provider's real
+        // DAV host; record it so the dialog shows where sync
+        // actually goes.
+        meta.server_url = base.collection_url();
+    }
     meta.calendar_url = calendar_url.clone();
     if meta.calendar_name.is_empty() {
         meta.calendar_name = calendar_name.clone();
@@ -710,14 +955,7 @@ fn sync_round(
     // RFC 6578 sync-collection when possible (incremental with
     // the stored token, initial otherwise), full calendar-query
     // listing as the fallback. See fetch_listing.
-    let listing = fetch_listing(
-        transport,
-        &base,
-        &calendar_url,
-        session,
-        &authorization,
-        password,
-    )?;
+    let listing = fetch_listing(transport, &base, &calendar_url, session, &mut auth)?;
     if !listing.incremental {
         // A full member set was fetched, satisfying any
         // relearn-an-ETag demand; uploads below may re-raise it.
@@ -814,6 +1052,7 @@ fn sync_round(
         listing.incremental,
     );
     let mut report = SyncReport {
+        auth_scheme: auth.negotiated,
         calendar_name: calendar_name.clone(),
         incremental: listing.incremental,
         warnings: listing.warnings.clone(),
@@ -847,8 +1086,7 @@ fn sync_round(
             transport,
             &base,
             calendar_multiget_request(calendar_url.clone(), &href_paths),
-            &authorization,
-            password,
+            &mut auth,
             "CalDAV download",
         )?;
         let parsed = parse_multistatus(&fetched.body).map_err(|e| e.to_string())?;
@@ -970,7 +1208,8 @@ fn sync_round(
                     ),
                 };
                 let request = put_event_request_to(href.clone(), &ics, etag.as_deref());
-                match transport.send(&request, &authorization) {
+                match send_following_redirects(transport, &base, request, &mut auth, "CalDAV write")
+                {
                     Ok(response)
                         if matches!(classify_status(response.status), ResponseClass::Ok) =>
                     {
@@ -1011,12 +1250,13 @@ fn sync_round(
                             response.status
                         ));
                     }
-                    Err(e) => return Err(scrub(&e, password)),
+                    Err(e) => return Err(e),
                 }
             }
             SyncAction::DeleteRemote(uid, href, etag) => {
                 let request = delete_event_request(href.clone(), etag.as_deref());
-                match transport.send(&request, &authorization) {
+                match send_following_redirects(transport, &base, request, &mut auth, "CalDAV write")
+                {
                     Ok(response)
                         if matches!(
                             classify_status(response.status),
@@ -1047,7 +1287,7 @@ fn sync_round(
                             response.status
                         ));
                     }
-                    Err(e) => return Err(scrub(&e, password)),
+                    Err(e) => return Err(e),
                 }
             }
             SyncAction::DeleteLocal(uid) => {
@@ -1136,6 +1376,7 @@ mod tests {
     struct MockTransport {
         responses: RefCell<Vec<CalDavResponse>>,
         requests: RefCell<Vec<CalDavRequest>>,
+        authorizations: RefCell<Vec<Option<String>>>,
     }
 
     impl MockTransport {
@@ -1143,6 +1384,7 @@ mod tests {
             MockTransport {
                 responses: RefCell::new(responses),
                 requests: RefCell::new(Vec::new()),
+                authorizations: RefCell::new(Vec::new()),
             }
         }
     }
@@ -1151,9 +1393,11 @@ mod tests {
         fn send(
             &self,
             request: &CalDavRequest,
-            authorization: &str,
+            authorization: Option<&str>,
         ) -> Result<CalDavResponse, String> {
-            assert!(authorization.starts_with("Basic "), "auth header present");
+            self.authorizations
+                .borrow_mut()
+                .push(authorization.map(str::to_string));
             self.requests.borrow_mut().push(request.clone());
             let mut responses = self.responses.borrow_mut();
             if responses.is_empty() {
@@ -1633,6 +1877,220 @@ mod tests {
         assert!(requests[1].body.contains("calendar-query"));
     }
 
+    fn unauthorized(challenge: &str) -> CalDavResponse {
+        CalDavResponse {
+            status: 401,
+            headers: vec![("WWW-Authenticate".into(), challenge.into())],
+            body: String::new(),
+        }
+    }
+
+    const DIGEST_CHALLENGE: &str =
+        "Digest realm=\"dav\", nonce=\"nonce-123\", qop=\"auth\", algorithm=SHA-256";
+
+    #[test]
+    fn auto_mode_upgrades_basic_to_digest_on_challenge() {
+        let mut store = store_with_event();
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        let transport = MockTransport::new(vec![
+            unauthorized(DIGEST_CHALLENGE),
+            multistatus(""),
+            CalDavResponse {
+                status: 201,
+                headers: vec![("ETag".into(), "\"v1\"".into())],
+                body: String::new(),
+            },
+        ]);
+        let report = sync_once(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            "hunter2",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.auth_scheme, Some("Digest"));
+        assert!(report.summary().contains("via Digest auth"));
+        let auths = transport.authorizations.borrow();
+        assert_eq!(auths.len(), 3, "{auths:?}");
+        assert!(auths[0].as_deref().unwrap().starts_with("Basic "));
+        let listing_auth = auths[1].as_deref().unwrap();
+        assert!(listing_auth.starts_with("Digest "), "{listing_auth}");
+        assert!(listing_auth.contains("nc=00000001"), "{listing_auth}");
+        assert!(listing_auth.contains("algorithm=SHA-256"), "{listing_auth}");
+        let put_auth = auths[2].as_deref().unwrap();
+        assert!(put_auth.contains("nc=00000002"), "{put_auth}");
+        assert!(
+            put_auth.contains("uri=\"/cal/personal/ev-1%40crabby.ics\""),
+            "{put_auth}"
+        );
+        for header in auths.iter().flatten() {
+            assert!(
+                !header.contains("hunter2"),
+                "password never on wire: {header}"
+            );
+        }
+    }
+
+    #[test]
+    fn digest_mode_sends_no_preemptive_credential_and_wrong_password_stops() {
+        let mut store = store_with_event();
+        let mut meta = meta();
+        meta.auth_mode = "digest".into();
+        let mut session = SyncSession::new();
+        let transport = MockTransport::new(vec![
+            unauthorized(DIGEST_CHALLENGE),
+            multistatus(""),
+            CalDavResponse {
+                status: 201,
+                headers: vec![("ETag".into(), "\"v1\"".into())],
+                body: String::new(),
+            },
+        ]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.auth_scheme, Some("Digest"));
+        let auths = transport.authorizations.borrow();
+        assert_eq!(auths[0], None, "Digest mode waits for the challenge");
+        assert!(auths[1].as_deref().unwrap().starts_with("Digest "));
+        drop(auths);
+
+        let transport = MockTransport::new(vec![
+            unauthorized(DIGEST_CHALLENGE),
+            unauthorized(DIGEST_CHALLENGE),
+        ]);
+        let err = sync_once(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            "wrong",
+            NOW,
+        )
+        .unwrap_err();
+        assert!(err.contains("Digest"), "{err}");
+        assert!(!err.contains("wrong"), "{err}");
+        assert_eq!(transport.requests.borrow().len(), 2);
+    }
+
+    #[test]
+    fn bearer_mode_and_bearer_only_server_are_honest() {
+        let mut store = store_with_event();
+        let mut meta = meta();
+        meta.auth_mode = "bearer".into();
+        let mut session = SyncSession::new();
+        let transport = MockTransport::new(vec![
+            multistatus(""),
+            CalDavResponse {
+                status: 201,
+                headers: vec![("ETag".into(), "\"v1\"".into())],
+                body: String::new(),
+            },
+        ]);
+        let report = sync_once(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            "ya29.token-1",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(report.auth_scheme, Some("Bearer"));
+        assert!(transport
+            .authorizations
+            .borrow()
+            .iter()
+            .all(|a| a.as_deref() == Some("Bearer ya29.token-1")));
+
+        let transport = MockTransport::new(vec![unauthorized(
+            "Bearer error=\"invalid_token\", error_description=\"expired\"",
+        )]);
+        let err = sync_once(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            "ya29.token-1",
+            NOW,
+        )
+        .unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+        assert!(!err.contains("ya29.token-1"), "{err}");
+
+        meta.auth_mode = "auto".into();
+        let transport = MockTransport::new(vec![unauthorized("Bearer realm=\"caldav\"")]);
+        let err =
+            sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap_err();
+        assert!(err.contains("switch"), "{err}");
+        assert!(err.contains("Bearer"), "{err}");
+        assert_eq!(transport.requests.borrow().len(), 1);
+    }
+
+    #[test]
+    fn well_known_discovery_lands_on_real_dav_host_without_leaking_credential() {
+        let mut store = store_with_event();
+        let mut meta = meta();
+        meta.server_url = "https://example.com/".into();
+        meta.calendar_url = String::new();
+        meta.calendar_name = String::new();
+        let mut session = SyncSession::new();
+        let transport = MockTransport::new(vec![
+            CalDavResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: String::new(),
+            },
+            CalDavResponse {
+                status: 301,
+                headers: vec![("Location".into(), "https://dav.example.net/dav/".into())],
+                body: String::new(),
+            },
+            multistatus(
+                "<d:response><d:href>/dav/</d:href><d:propstat><d:prop>\
+                 <d:current-user-principal><d:href>/principals/ada/</d:href>\
+                 </d:current-user-principal></d:prop></d:propstat></d:response>",
+            ),
+            multistatus(
+                "<d:response><d:href>/principals/ada/</d:href><d:propstat><d:prop>\
+                 <c:calendar-home-set><d:href>/calendars/ada/</d:href>\
+                 </c:calendar-home-set></d:prop></d:propstat></d:response>",
+            ),
+            multistatus(
+                "<d:response><d:href>/calendars/ada/personal/</d:href><d:propstat><d:prop>\
+                 <d:displayname>Personal</d:displayname>\
+                 <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>\
+                 </d:prop></d:propstat></d:response>",
+            ),
+            multistatus(""),
+            CalDavResponse {
+                status: 201,
+                headers: vec![("ETag".into(), "\"v1\"".into())],
+                body: String::new(),
+            },
+        ]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(meta.server_url, "https://dav.example.net/dav/");
+        assert_eq!(
+            meta.calendar_url,
+            "https://dav.example.net/calendars/ada/personal/"
+        );
+        let requests = transport.requests.borrow();
+        let auths = transport.authorizations.borrow();
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].url, "https://example.com/.well-known/caldav");
+        assert_eq!(auths[1], None, "well-known probe carries no credential");
+        assert!(
+            requests[2].url.starts_with("https://dav.example.net/"),
+            "{}",
+            requests[2].url
+        );
+        assert!(auths[2].as_deref().unwrap().starts_with("Basic "));
+    }
+
     #[test]
     fn loopback_http_transport_round_trip() {
         use std::io::Read as _;
@@ -1657,7 +2115,10 @@ mod tests {
             body: String::new(),
         };
         let response = transport
-            .send(&request, &basic_auth_header("ada", "pw"))
+            .send(
+                &request,
+                Some(&crate::caldav::basic_auth_header("ada", "pw")),
+            )
             .unwrap();
         assert_eq!(response.status, 207);
         assert_eq!(response.body, "ok");
@@ -1669,6 +2130,6 @@ mod tests {
             headers: Vec::new(),
             body: String::new(),
         };
-        assert!(transport.send(&request, "Basic x").is_err());
+        assert!(transport.send(&request, Some("Basic x")).is_err());
     }
 }

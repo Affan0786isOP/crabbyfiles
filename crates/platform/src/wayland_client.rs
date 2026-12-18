@@ -450,6 +450,8 @@ mod op {
     pub const DATA_OFFER_FINISH: u16 = 3;
     pub const DATA_OFFER_SET_ACTIONS: u16 = 4;
     pub const DATA_OFFER_EVENT_OFFER: u16 = 0;
+    pub const DATA_OFFER_EVENT_SOURCE_ACTIONS: u16 = 1;
+    pub const DATA_OFFER_EVENT_ACTION: u16 = 2;
     // wl_data_source requests / events
     pub const DATA_SOURCE_OFFER: u16 = 0;
     pub const DATA_SOURCE_DESTROY: u16 = 1;
@@ -818,19 +820,38 @@ enum OfferKind {
 struct OfferState {
     kind: OfferKind,
     mimes: Vec<String>,
+    /// wl_data_offer.source_actions bits (v3), 0 when unknown.
+    source_actions: u32,
+    /// wl_data_offer.action: compositor-negotiated action.
+    action: Option<dnd::DropAction>,
 }
 
 #[derive(Clone)]
 enum SourceContent {
     Text(String),
-    Files(Vec<PathBuf>),
+    Files {
+        paths: Vec<PathBuf>,
+        cut: bool,
+        /// Clipboard ownership offers every file target; a drag
+        /// source offers uri-list + plain text only.
+        clipboard: bool,
+    },
 }
 
 impl SourceContent {
     fn mimes(&self) -> &'static [&'static str] {
         match self {
             SourceContent::Text(_) => &TEXT_MIMES,
-            SourceContent::Files(_) => &["text/uri-list", "text/plain;charset=utf-8"],
+            SourceContent::Files {
+                clipboard: true, ..
+            } => &[
+                crate::clipboard::GNOME_COPIED_FILES,
+                "text/uri-list",
+                crate::clipboard::CRABBY_CLIP_TARGET,
+                "text/plain;charset=utf-8",
+                "text/plain",
+            ],
+            SourceContent::Files { .. } => &["text/uri-list", "text/plain;charset=utf-8"],
         }
     }
     fn bytes_for(&self, mime: &str) -> Option<Vec<u8>> {
@@ -842,8 +863,12 @@ impl SourceContent {
                     None
                 }
             }
-            SourceContent::Files(paths) => {
-                if mime == "text/uri-list" {
+            SourceContent::Files { paths, cut, .. } => {
+                if mime == crate::clipboard::GNOME_COPIED_FILES {
+                    Some(crate::clipboard::encode_gnome_copied_files(paths, *cut).into_bytes())
+                } else if mime == crate::clipboard::CRABBY_CLIP_TARGET {
+                    Some(crate::clipboard::encode_marker(paths, *cut).into_bytes())
+                } else if mime == "text/uri-list" {
                     Some(dnd::encode_uri_list(paths).into_bytes())
                 } else if TEXT_MIMES.contains(&mime) {
                     Some(
@@ -882,6 +907,8 @@ struct PendingRead {
     pos: (i32, i32),
     /// Offer to finish+destroy after a drop read completes.
     finish_offer: Option<u32>,
+    /// Negotiated drop action (ReadKind::Drop only).
+    action: Option<dnd::DropAction>,
 }
 
 /// One live `zwlr_layer_surface_v1` on its own `wl_surface`,
@@ -954,6 +981,10 @@ pub struct WaylandWindow {
     /// Model of the outgoing drag (target/action/send/verdict),
     /// parallel to `drag_source`; see `dnd::WaylandDragSource`.
     drag_state: Option<dnd::WaylandDragSource>,
+    /// wl_data_offer.finish held until the app confirms the
+    /// drop plan (offer id, queued at); reporting finish on a
+    /// Move makes the source delete the originals.
+    pending_drop_finish: Option<(u32, Instant)>,
     pending_reads: Vec<PendingRead>,
     /// Last input serial (button/key/enter), required by set_selection
     /// and start_drag.
@@ -1060,6 +1091,7 @@ impl WaylandWindow {
             primary_source: None,
             drag_source: None,
             drag_state: None,
+            pending_drop_finish: None,
             pending_reads: Vec::new(),
             last_serial: 0,
             last_button_serial: 0,
@@ -2826,6 +2858,7 @@ impl WaylandWindow {
         kind: ReadKind,
         pos: (i32, i32),
         finish_offer: Option<u32>,
+        action: Option<dnd::DropAction>,
     ) -> bool {
         if self.pending_reads.len() >= 16 {
             return false;
@@ -2864,6 +2897,7 @@ impl WaylandWindow {
             kind,
             pos,
             finish_offer,
+            action,
         });
         true
     }
@@ -2936,19 +2970,17 @@ impl WaylandWindow {
                             paths,
                             x: read.pos.0,
                             y: read.pos.1,
+                            action: read.action,
+                            // Wayland Move: source deletes after
+                            // wl_data_offer.finish.
+                            source_deletes: read.action == Some(dnd::DropAction::Move),
                         },
                     );
                 }
             }
             if let Some(offer_id) = read.finish_offer {
-                if self.data_device_version >= 3 {
-                    self.send_best_effort(&Message::new(
-                        offer_id,
-                        op::DATA_OFFER_FINISH,
-                        Vec::new(),
-                    ));
-                }
-                self.destroy_offer(offer_id);
+                // Hold finish until the app confirms its plan.
+                self.pending_drop_finish = Some((offer_id, Instant::now()));
             }
         }
     }
@@ -2963,6 +2995,8 @@ impl WaylandWindow {
                             OfferState {
                                 kind: OfferKind::Selection,
                                 mimes: Vec::new(),
+                                source_actions: 0,
+                                action: None,
                             },
                         );
                     }
@@ -2995,9 +3029,21 @@ impl WaylandWindow {
                         w.finish(),
                     ));
                     if self.data_device_version >= 3 {
+                        // Accept Copy and Move (never Ask: no
+                        // mid-drop menu); the compositor picks
+                        // from the source's actions + modifiers
+                        // and reports it via wl_data_offer.action.
+                        // Preferred follows live modifiers, copy
+                        // being the safe default.
+                        let accepted = dnd::WAYLAND_ACTION_COPY | dnd::WAYLAND_ACTION_MOVE;
+                        let preferred = if self.modifiers.shift && !self.modifiers.ctrl {
+                            dnd::WAYLAND_ACTION_MOVE
+                        } else {
+                            dnd::WAYLAND_ACTION_COPY
+                        };
                         let mut w = ArgWriter::new();
-                        w.uint(dnd::wayland_action_bits(&dnd::OFFERED_ACTIONS));
-                        w.uint(dnd::wayland_action_bits(&dnd::OFFERED_ACTIONS));
+                        w.uint(accepted);
+                        w.uint(preferred);
                         self.send_best_effort(&Message::new(
                             offer_id,
                             op::DATA_OFFER_SET_ACTIONS,
@@ -3005,14 +3051,22 @@ impl WaylandWindow {
                         ));
                     }
                 }
-                crate::push_bounded(&mut self.queue, Event::DragOver { x, y });
+                let action = self
+                    .drag_offer
+                    .and_then(|id| self.offers.get(&id))
+                    .and_then(|o| o.action);
+                crate::push_bounded(&mut self.queue, Event::DragOver { x, y, action });
             }
             op::DATA_DEVICE_EVENT_MOTION => {
                 let _time = r.uint();
                 let x = r.fixed().map(|f| f.to_f64().round() as i32).unwrap_or(0);
                 let y = r.fixed().map(|f| f.to_f64().round() as i32).unwrap_or(0);
                 self.drag_pos = (x, y);
-                crate::push_bounded(&mut self.queue, Event::DragOver { x, y });
+                let action = self
+                    .drag_offer
+                    .and_then(|id| self.offers.get(&id))
+                    .and_then(|o| o.action);
+                crate::push_bounded(&mut self.queue, Event::DragOver { x, y, action });
             }
             op::DATA_DEVICE_EVENT_LEAVE => {
                 if let Some(id) = self.drag_offer.take() {
@@ -3022,6 +3076,19 @@ impl WaylandWindow {
             }
             op::DATA_DEVICE_EVENT_DROP => {
                 let pos = self.drag_pos;
+                let negotiated = self
+                    .drag_offer
+                    .and_then(|id| self.offers.get(&id))
+                    .and_then(|offer| {
+                        offer.action.or_else(|| {
+                            dnd::negotiate_wayland_action(
+                                offer.source_actions,
+                                dnd::WAYLAND_ACTION_COPY | dnd::WAYLAND_ACTION_MOVE,
+                                dnd::WAYLAND_ACTION_COPY,
+                            )
+                        })
+                    })
+                    .or(Some(dnd::DropAction::Copy));
                 match self.drag_offer.take() {
                     Some(id)
                         if self
@@ -3030,13 +3097,22 @@ impl WaylandWindow {
                             .map(|o| o.mimes.iter().any(|m| m == "text/uri-list"))
                             .unwrap_or(false) =>
                     {
-                        if !self.receive_offer(id, "text/uri-list", ReadKind::Drop, pos, Some(id)) {
+                        if !self.receive_offer(
+                            id,
+                            "text/uri-list",
+                            ReadKind::Drop,
+                            pos,
+                            Some(id),
+                            negotiated,
+                        ) {
                             crate::push_bounded(
                                 &mut self.queue,
                                 Event::DropFiles {
                                     paths: Vec::new(),
                                     x: pos.0,
                                     y: pos.1,
+                                    action: negotiated,
+                                    source_deletes: false,
                                 },
                             );
                             self.destroy_offer(id);
@@ -3049,6 +3125,8 @@ impl WaylandWindow {
                                 paths: Vec::new(),
                                 x: pos.0,
                                 y: pos.1,
+                                action: negotiated,
+                                source_deletes: false,
                             },
                         );
                         self.destroy_offer(id);
@@ -3084,6 +3162,8 @@ impl WaylandWindow {
                             OfferState {
                                 kind: OfferKind::Primary,
                                 mimes: Vec::new(),
+                                source_actions: 0,
+                                action: None,
                             },
                         );
                     }
@@ -3119,7 +3199,24 @@ impl WaylandWindow {
                 }
             }
         }
-        // source_actions / action: informational, ignored.
+        if opcode == op::DATA_OFFER_EVENT_SOURCE_ACTIONS {
+            let bits = r.uint().unwrap_or(0);
+            if let Some(offer) = self.offers.get_mut(&id) {
+                offer.source_actions = bits;
+            }
+        } else if opcode == op::DATA_OFFER_EVENT_ACTION {
+            let bits = r.uint().unwrap_or(0);
+            let action = dnd::wayland_action_from_bits(bits);
+            if let Some(offer) = self.offers.get_mut(&id) {
+                offer.action = action;
+            }
+            // Surface the negotiated action live so the app can
+            // paint the right badge/highlight during the drag.
+            if self.drag_offer == Some(id) {
+                let (x, y) = self.drag_pos;
+                crate::push_bounded(&mut self.queue, Event::DragOver { x, y, action });
+            }
+        }
     }
 
     fn dispatch_source(&mut self, id: u32, opcode: u16, r: &mut ArgReader) {
@@ -3205,6 +3302,36 @@ impl WaylandWindow {
         }
     }
 
+    fn request_offer_files(&mut self, offer: Option<u32>) {
+        // Best file payload first (GNOME carries cut), then
+        // uri-list, then plain text.
+        const FILE_MIMES: [&str; 5] = [
+            crate::clipboard::GNOME_COPIED_FILES,
+            crate::clipboard::CRABBY_CLIP_TARGET,
+            "text/uri-list",
+            "text/plain;charset=utf-8",
+            "text/plain",
+        ];
+        let mime = offer.and_then(|id| {
+            self.offers.get(&id).and_then(|o| {
+                FILE_MIMES
+                    .iter()
+                    .find(|m| o.mimes.iter().any(|om| om == *m))
+                    .map(|m| (id, *m))
+            })
+        });
+        match mime {
+            Some((id, mime)) => {
+                if !self.receive_offer(id, mime, ReadKind::Text, (0, 0), None, None) {
+                    crate::push_bounded(&mut self.queue, Event::PasteText(String::new()));
+                }
+            }
+            None => {
+                crate::push_bounded(&mut self.queue, Event::PasteText(String::new()));
+            }
+        }
+    }
+
     fn request_offer_text(&mut self, offer: Option<u32>) {
         let mime = offer.and_then(|id| {
             self.offers.get(&id).and_then(|o| {
@@ -3216,7 +3343,7 @@ impl WaylandWindow {
         });
         match mime {
             Some((id, mime)) => {
-                if !self.receive_offer(id, mime, ReadKind::Text, (0, 0), None) {
+                if !self.receive_offer(id, mime, ReadKind::Text, (0, 0), None, None) {
                     crate::push_bounded(&mut self.queue, Event::PasteText(String::new()));
                 }
             }
@@ -3383,6 +3510,13 @@ fn read_fd_text(fd: RawFd, size: usize) -> Option<String> {
 
 impl Window for WaylandWindow {
     fn next_event(&mut self, timeout: Duration) -> Option<Event> {
+        if self
+            .pending_drop_finish
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(2))
+        {
+            self.confirm_external_drop(true);
+        }
         if !self.closed {
             // One pump may yield no unified event at all (buffer release,
             // pointer enter, keymap, modifiers, a partial chunk), so keep
@@ -3657,9 +3791,41 @@ impl Window for WaylandWindow {
         }
     }
 
+    fn set_clipboard_files(&mut self, paths: &[PathBuf], cut: bool) {
+        let Some(device) = self.data_device else {
+            return;
+        };
+        let Some(source) = self.create_source(
+            SourceContent::Files {
+                paths: paths.to_vec(),
+                cut,
+                clipboard: true,
+            },
+            false,
+        ) else {
+            return;
+        };
+        let mut w = ArgWriter::new();
+        w.object(source.id);
+        w.uint(self.last_serial);
+        self.send_best_effort(&Message::new(
+            device,
+            op::DATA_DEVICE_SET_SELECTION,
+            w.finish(),
+        ));
+        if let Some(old) = self.selection_source.replace(source) {
+            self.destroy_source(old);
+        }
+    }
+
     fn request_clipboard_text(&mut self) {
         let offer = self.selection_offer;
         self.request_offer_text(offer);
+    }
+
+    fn request_clipboard_files(&mut self) {
+        let offer = self.selection_offer;
+        self.request_offer_files(offer);
     }
 
     fn request_clipboard_image(&mut self) {
@@ -3671,7 +3837,7 @@ impl Window for WaylandWindow {
         });
         match offer {
             Some(id) => {
-                if !self.receive_offer(id, "image/png", ReadKind::Image, (0, 0), None) {
+                if !self.receive_offer(id, "image/png", ReadKind::Image, (0, 0), None, None) {
                     crate::push_bounded(
                         &mut self.queue,
                         Event::PasteImage {
@@ -3749,6 +3915,17 @@ impl Window for WaylandWindow {
     fn destroy_layer_surface(&mut self, layer_surface: u32) -> bool {
         WaylandWindow::destroy_layer_surface(self, layer_surface)
     }
+    fn confirm_external_drop(&mut self, accepted: bool) {
+        if let Some((offer_id, _at)) = self.pending_drop_finish.take() {
+            if accepted && self.data_device_version >= 3 {
+                self.send_best_effort(&Message::new(offer_id, op::DATA_OFFER_FINISH, Vec::new()));
+            }
+            // Rejected: destroy without finish, so the source
+            // sees a cancelled drop and keeps its originals.
+            self.destroy_offer(offer_id);
+        }
+    }
+
     fn file_drag_support(&self) -> dnd::DragOutSupport {
         if self.data_device.is_some() {
             dnd::DragOutSupport::Supported {
@@ -3797,7 +3974,14 @@ impl Window for WaylandWindow {
                 reason: "no input serial for wl_data_device.start_drag",
             };
         }
-        let Some(source) = self.create_source(SourceContent::Files(paths.to_vec()), false) else {
+        let Some(source) = self.create_source(
+            SourceContent::Files {
+                paths: paths.to_vec(),
+                cut: false,
+                clipboard: false,
+            },
+            false,
+        ) else {
             return dnd::DragStartOutcome::Unsupported {
                 reason: "compositor does not advertise wl_data_device_manager",
             };
@@ -5595,7 +5779,7 @@ mod tests {
                 if check(&state.lock().unwrap()) {
                     return;
                 }
-                if let Some(Event::DropFiles { paths, x, y }) =
+                if let Some(Event::DropFiles { paths, x, y, .. }) =
                     win.next_event(Duration::from_millis(20))
                 {
                     *stashed_drop.lock().unwrap() = Some((paths, x, y));
@@ -5633,7 +5817,7 @@ mod tests {
                 break;
             }
             match win.next_event(Duration::from_millis(250)) {
-                Some(Event::DropFiles { paths, x, y }) => {
+                Some(Event::DropFiles { paths, x, y, .. }) => {
                     dropped = Some((paths, x, y));
                     break;
                 }

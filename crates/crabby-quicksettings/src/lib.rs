@@ -39,8 +39,9 @@ pub use agent::{
     MAX_UNDO_ENTRIES,
 };
 pub use backend::{
-    argv_for_change, brightness_value, execute_and_apply, execute_plan, find_backlight,
-    write_brightness, BackendOutcome, CommandRunner, RunnerError, SystemRunner, ALLOWED_PROGRAMS,
+    argv_chain_for_change, argv_for_change, brightness_value, execute_and_apply, execute_plan,
+    find_backlight, parse_readback, readback_argv, write_brightness, BackendOutcome, CommandRunner,
+    RunnerError, SystemRunner, ALLOWED_PROGRAMS,
 };
 pub use model::{
     add_months, civil_from_unix, days_in_month, month_grid, next_focus, weekday, AccessNode,

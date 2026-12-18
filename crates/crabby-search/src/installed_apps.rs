@@ -4,7 +4,8 @@
 //! shortcuts (`.lnk` / `.url`, name-only).
 //!
 //! Honesty + safety contract:
-//! - Enumeration is **read-only and never executes anything**.
+//! - Enumeration is **read-only and never executes anything**;
+//!   launching is the overlay host's job (gio launch / program).
 //!   The `Exec=` line of a desktop entry is reduced to the bare
 //!   program name for display; arguments (which can carry
 //!   tokens/paths) are dropped at parse time and never stored.
@@ -565,7 +566,7 @@ impl Provider for InstalledAppsProvider {
             return "No OS application directory found on this machine".into();
         }
         let mut note = format!(
-            "{} installed app(s) enumerated from {} director{} (names only; launching needs shell integration)",
+            "{} installed app(s) enumerated from {} director{} (Enter launches via gio/program)",
             self.report.apps.len(),
             self.report.roots_read,
             if self.report.roots_read == 1 {
@@ -622,7 +623,7 @@ impl Provider for InstalledAppsProvider {
                             } else {
                                 app.comment.clone()
                             },
-                            "Launching from the overlay needs the Crabby Shell integration; enumerating an app never starts it.".to_string(),
+                            "Enumerating an app never starts it; Enter launches it via its desktop entry.".to_string(),
                         ],
                         meta,
                     },

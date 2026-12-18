@@ -18,9 +18,10 @@
 //! Keyboard-first: type to search, Up/Down select, Enter
 //! executes, Tab cycles category, Ctrl+1..9 quick-executes,
 //! Ctrl+Z undoes, Esc clears then closes. Honest labels:
-//! catalog/demo/not-wired providers say so on every result;
-//! only calculator copy, clipboard copy, theme switching and
-//! clear-recents actually act today (see docs/SEARCH_OVERLAY.md).
+//! catalog/demo providers say so on every result; Enter acts:
+//! calculator/clipboard copy, theme, clear-recents in-overlay,
+//! and launch/open/settings/system actions via the validated
+//! host plan (spawn chains, trash, new folder; demo dry-runs).
 
 use crabby_suite_ui::chrome;
 
@@ -33,7 +34,7 @@ use crabby_search::index_maintenance::{MaintenanceConditions, MaintenancePolicy,
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
 use crabby_search::{
     demo_history, demo_providers, encode_png_argb, live_providers_indexed_with_clipboard,
-    live_providers_with_clipboard, AgentApi, AgentPermissions,
+    live_providers_with_clipboard, AgentApi, AgentPermissions, HostPlan,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -127,9 +128,9 @@ impl App {
         let status = if demo {
             "Demo data: fixture files and clipboard, seeded recents. Catalogs and calculator are real.".into()
         } else if clipboard_store.is_some() {
-            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard entries loaded from the Crabby Clipboard store at startup; sensitive entries are hidden. Suite apps/settings/actions are catalogs and OS installed apps are enumerated read-only; launching needs shell integration.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard entries loaded from the Crabby Clipboard store at startup; sensitive entries are hidden. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
         } else {
-            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard needs --clipboard-store PATH to show Crabby Clipboard entries. Suite apps/settings/actions are catalogs and OS installed apps are enumerated read-only; launching needs shell integration.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard needs --clipboard-store PATH to show Crabby Clipboard entries. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
         };
         Self {
             kind,
@@ -196,7 +197,10 @@ impl App {
                     }
                 }
                 self.can_undo = exec.undoable;
-                self.status = exec.message;
+                self.status = match &exec.host_plan {
+                    Some(plan) => run_host_plan(plan, self.demo),
+                    None => exec.message,
+                };
                 self.persist();
             }
             Err(e) => self.status = e,
@@ -947,7 +951,7 @@ fn draw_preview(
     } else if item.action.is_wired() {
         format!("{}  (Enter)", item.action.verb())
     } else {
-        format!("{} - not wired yet  (Enter explains)", item.action.verb())
+        format!("{} - details  (Enter)", item.action.verb())
     };
     let bw = if app.can_undo {
         w - 44.0 - 118.0
@@ -979,6 +983,130 @@ fn draw_preview(
             14.0,
         );
         app.hits.push(undo_r, "undo");
+    }
+}
+
+/// Resolve a bare program name next to this executable first
+/// (suite siblings), then PATH. Absolute/relative argv[0]
+/// passes through unchanged.
+fn resolve_program(program: &str) -> Option<PathBuf> {
+    if program.contains('/') {
+        let p = PathBuf::from(program);
+        return p.is_file().then_some(p);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(program);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            let sibling_exe = dir.join(format!("{program}.exe"));
+            if sibling_exe.is_file() {
+                return Some(sibling_exe);
+            }
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(program))
+        .find(|p| p.is_file())
+}
+
+/// Execute a validated host plan and report what actually
+/// happened. Demo mode dry-runs: seeded fixture items must
+/// never spawn real programs or delete a real trash.
+fn run_host_plan(plan: &HostPlan, demo: bool) -> String {
+    if demo {
+        return format!(
+            "Demo dry run: {} (nothing spawned or changed).",
+            plan.describe()
+        );
+    }
+    match plan {
+        HostPlan::SpawnChain {
+            description,
+            argv_chain,
+        } => {
+            let mut tried: Vec<String> = Vec::new();
+            for argv in argv_chain {
+                let Some(program) = argv.first() else {
+                    continue;
+                };
+                tried.push(program.clone());
+                let Some(resolved) = resolve_program(program) else {
+                    continue;
+                };
+                match std::process::Command::new(&resolved)
+                    .args(&argv[1..])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        return format!(
+                            "{description}: started {} (pid {}).",
+                            resolved.display(),
+                            child.id()
+                        );
+                    }
+                    Err(e) => {
+                        return format!(
+                            "{description}: {} failed to start: {e}",
+                            resolved.display()
+                        );
+                    }
+                }
+            }
+            format!(
+                "{description}: not installed (tried {}); nothing started.",
+                tried.join(", ")
+            )
+        }
+        HostPlan::EmptyTrash { dirs } => {
+            let mut removed = 0usize;
+            let mut errors = 0usize;
+            for dir in dirs {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let result = if path.is_dir() && !path.is_symlink() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    match result {
+                        Ok(()) => removed += 1,
+                        Err(_) => errors += 1,
+                    }
+                }
+            }
+            if errors == 0 {
+                format!("Trash emptied: {removed} item(s) permanently deleted.")
+            } else {
+                format!(
+                    "Trash partially emptied: {removed} deleted, {errors} could not be removed."
+                )
+            }
+        }
+        HostPlan::CreateFolder { parent } => {
+            for n in 0..100 {
+                let name = if n == 0 {
+                    "New Folder".to_string()
+                } else {
+                    format!("New Folder {n}")
+                };
+                let path = PathBuf::from(parent).join(&name);
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return format!("Created {}.", path.display()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return format!("Could not create folder in {parent}: {e}"),
+                }
+            }
+            format!("Could not create folder in {parent}: too many New Folder names taken.")
+        }
     }
 }
 
@@ -1182,8 +1310,9 @@ Up/Down select, Enter runs, Tab cycles category, Ctrl+1-9
 quick-runs, Ctrl+Z undoes, Esc clears then closes.
 
 Honest limits: apps/settings/system actions are catalogs
-until Crabby Shell integration lands (Enter explains, never
-pretends); files are a bounded live scan of home folders by
+whose Enter runs a validated host plan (spawn/open; a missing
+program is reported, never faked; demo dry-runs); files are a
+bounded live scan of home folders by
 default, or the persistent index with --index/--index-cache
 (synchronous at startup, capped); index maintenance runs on
 the overlay loop with a native watcher (polling fallback) and an armed

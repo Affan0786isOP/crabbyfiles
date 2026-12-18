@@ -5,9 +5,16 @@
 //!
 //! Library facade only, not a network endpoint. System changes
 //! go through the same plan+confirm path as the GUI and land in
-//! the same labelled stub executor: state updates, hardware is
-//! not touched, the would-be command is in the plan/audit.
+//! the real backend executor (`backend`): allowlisted
+//! unprivileged argv with fallbacks and read-back verification;
+//! the model folds only when the backend applied and the
+//! read-back does not disagree, and undo runs the inverse
+//! through the same executor. Tests inject a fake runner via
+//! `with_runner`; the default is the system runner.
 
+use std::path::PathBuf;
+
+use crate::backend::{execute_and_apply, CommandRunner, SystemRunner};
 use crate::model::{
     AccessNode, Change, MutationPlan, PowerProfile, QuickState, ScheduleStatus, Slider, Toggle,
 };
@@ -87,6 +94,9 @@ pub struct AgentApi {
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
     undo_stack: Vec<Change>,
+    runner: Box<dyn CommandRunner + Send>,
+    sysfs_root: PathBuf,
+    dry_run: bool,
 }
 
 impl AgentApi {
@@ -98,7 +108,28 @@ impl AgentApi {
             audit: Vec::new(),
             audit_dropped: 0,
             undo_stack: Vec::new(),
+            runner: Box::new(SystemRunner),
+            sysfs_root: PathBuf::from("/sys/class/backlight"),
+            dry_run: false,
         }
+    }
+
+    /// Inject a command runner (tests) and backlight root.
+    pub fn with_runner(
+        mut self,
+        runner: Box<dyn CommandRunner + Send>,
+        sysfs_root: PathBuf,
+    ) -> Self {
+        self.runner = runner;
+        self.sysfs_root = sysfs_root;
+        self
+    }
+
+    /// Dry-run mode: plans validate, nothing spawns, and the
+    /// model does not fold (reported honestly in the note).
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -273,20 +304,43 @@ impl AgentApi {
             return Err(detail);
         }
         let desc = change.describe();
-        let inverse = self.state.apply(&change);
-        if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(inverse);
-        let note = format!("{desc} (stub executor: model updated, hardware untouched)");
-        self.log(
-            now,
-            action,
-            note.clone(),
-            true,
-            "undo() restores the previous value",
+        // No-op (already in the desired state): nothing to run.
+        let Some(plan) = self.state.plan(change.clone()) else {
+            let note = format!("{desc} (already set; nothing to change)");
+            self.log(now, action, note.clone(), true, "");
+            return Ok(note);
+        };
+        let (outcome, inverse) = execute_and_apply(
+            &mut self.state,
+            &plan,
+            &mut *self.runner,
+            &self.sysfs_root,
+            self.dry_run,
         );
-        Ok(note)
+        match inverse {
+            Some(inverse) => {
+                if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack.push(inverse);
+                let note = format!("{desc} ({})", outcome.label());
+                self.log(
+                    now,
+                    action,
+                    note.clone(),
+                    true,
+                    "undo() runs the inverse through the same backend",
+                );
+                Ok(note)
+            }
+            None => {
+                // Backend unavailable/failed, dry run, or the
+                // read-back disagreed: model untouched, say so.
+                let note = format!("{desc} not applied: {}", outcome.label());
+                self.log(now, action, note.clone(), false, "");
+                Err(note)
+            }
+        }
     }
 
     pub fn set_toggle(
@@ -429,9 +483,36 @@ impl AgentApi {
         match self.undo_stack.pop() {
             Some(inverse) => {
                 let desc = inverse.describe();
-                self.state.apply(&inverse);
-                self.log(now, "undo", format!("Restored: {desc}"), true, "");
-                Ok(format!("Undone: {desc}"))
+                // The inverse goes through the same backend;
+                // a failed undo keeps its stack entry so the
+                // user can retry instead of losing the restore.
+                let Some(plan) = self.state.plan(inverse.clone()) else {
+                    self.log(now, "undo", format!("Already restored: {desc}"), true, "");
+                    return Ok(format!("Undone: {desc} (already in that state)"));
+                };
+                let (outcome, applied) = execute_and_apply(
+                    &mut self.state,
+                    &plan,
+                    &mut *self.runner,
+                    &self.sysfs_root,
+                    self.dry_run,
+                );
+                match applied {
+                    Some(_) => {
+                        let note = format!("Restored: {desc} ({})", outcome.label());
+                        self.log(now, "undo", note, true, "");
+                        Ok(format!("Undone: {desc} ({})", outcome.label()))
+                    }
+                    None => {
+                        self.undo_stack.push(inverse);
+                        let note = format!(
+                            "undo of {desc} not applied: {}; entry kept for retry",
+                            outcome.label()
+                        );
+                        self.log(now, "undo", note.clone(), false, "");
+                        Err(note)
+                    }
+                }
             }
             None => {
                 self.log(now, "undo", "nothing to undo".into(), false, "");
@@ -446,8 +527,17 @@ mod tests {
     use super::*;
     use crate::tray::demo_registry;
 
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), crate::backend::RunnerError> {
+            Ok(())
+        }
+        // Empty read-back output parses as unverifiable (None),
+        // so the model folds on command success alone.
+    }
     fn api(perms: AgentPermissions) -> AgentApi {
         AgentApi::new(QuickState::default(), demo_registry(), perms)
+            .with_runner(Box::new(OkRunner), PathBuf::from("/nonexistent-backlight"))
     }
     fn control() -> AgentPermissions {
         AgentPermissions {
