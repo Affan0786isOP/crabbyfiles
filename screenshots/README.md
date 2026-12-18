@@ -2286,6 +2286,15 @@ Crabby Installer prototype welcome step (Calamares-style, dry-run only, demo dat
 ### morning6-installer-manifest-light.png
 <img src="apps/installer/morning6-installer-manifest-light.png" width="720" alt="morning6-installer-manifest-light.png">
 
+### installer-partitions-dark.png
+<img src="apps/installer/installer-partitions-dark.png" width="720" alt="installer-partitions-dark.png">
+
+### installer-partitions-glass.png
+<img src="apps/installer/installer-partitions-glass.png" width="720" alt="installer-partitions-glass.png">
+
+### installer-partitions-light.png
+<img src="apps/installer/installer-partitions-light.png" width="720" alt="installer-partitions-light.png">
+
 ## apps/launcher
 
 Crabby Launcher. Suite polish round 2: `launcher-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh launcher`.

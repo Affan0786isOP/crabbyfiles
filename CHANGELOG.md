@@ -23,6 +23,18 @@ version (currently 0.2.0, pre-release; packaging prep on
   divisor functions, Lehmer primepi), distributions, one-way
   ANOVA, quadratic solver; chief wired `calculator.factor`/
   `anova`/`quadratic` into the agent catalog (now **449**).
+- **Shell/Settings Leap-3** (`1e9a82f6`): launch frecency,
+  shortcut registry with conflict detection, Settings nav
+  history (Alt+Left/Right), typo-tolerant Settings search;
+  448 lib + 5 bin tests.
+- **Mail/Calendar Leap-3** (`f1010d47`): scheduled send,
+  follow-up reminders, sender allow/block, duplicate
+  detection; VTODO tasks + free-slot planning; mail 170 +
+  calendar 150 lib tests. GUI surfaces owed (backlog).
+- **Distro Leap-6 first checkpoint** (Glint PR #286 merged
+  `54649cd5`): read-only disk/requirements/hardware probing
+  for the installer with explicit target refusals; 64 lib +
+  5 e2e tests; gallery 1,970 exact.
 - **Fourth agent**: Glint (@crabbyfiles-glint) accepted write
   access; lane Leaps 5-8 + packaging, first bundle Leap 6
   distro, branch + PR.
