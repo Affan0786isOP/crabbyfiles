@@ -1,7 +1,9 @@
-//! SASL mechanism building blocks for real mail servers
-//! (Leap-19): OAUTHBEARER (RFC 7628), CRAM-MD5 (RFC 2195),
-//! PLAIN (RFC 4616), and the mechanism-selection planner the
-//! IMAP/SMTP clients in [`crate::protocol`] negotiate with.
+//! SASL mechanism building blocks for real mail servers:
+//! OAUTHBEARER (RFC 7628), CRAM-MD5 (RFC 2195), PLAIN
+//! (RFC 4616), SCRAM-SHA-256 (RFC 7677) / SCRAM-SHA-1
+//! (RFC 5802, Leap-20), and the mechanism-selection planner
+//! the IMAP/SMTP clients in [`crate::protocol`] negotiate
+//! with.
 //!
 //! Why these exist: XOAUTH2 is a Google/Microsoft dialect;
 //! standards-track servers (Dovecot, Cyrus, Stalwart) offer
@@ -18,8 +20,23 @@
 //! verified against the RFC 1321 test suite below. CRAM-MD5
 //! is still only ever spoken on an encrypted transport (the
 //! protocol layer enforces that for every mechanism), and
-//! PLAIN is preferred when both are offered because CRAM-MD5
-//! requires the server to hold a plaintext-equivalent secret.
+//! PLAIN is preferred over CRAM-MD5 when both are offered
+//! because CRAM-MD5 requires the server to hold a
+//! plaintext-equivalent secret.
+//!
+//! SCRAM honesty (Leap-20): SCRAM is preferred over PLAIN
+//! when offered (the password never crosses the wire and
+//! the server proves itself with its signature, which is
+//! always verified). Limits, stated plainly: no channel
+//! binding (`-PLUS` variants are not spoken and never
+//! silently downgraded *to* — a server offering only
+//! `SCRAM-SHA-256-PLUS` gets an honest unsupported error
+//! naming what it advertised; the GS2 header is `n,,`), no
+//! SASLprep/stringprep normalization (username/password go
+//! as UTF-8 exactly as typed, so a strict server may reject
+//! non-ASCII credentials that need normalization), and no
+//! authzid. Iteration counts are capped so a hostile server
+//! cannot turn sign-in into a PBKDF2 denial of service.
 
 use crate::{base64_decode, base64_encode};
 
@@ -29,6 +46,8 @@ pub enum SaslMechanism {
     Plain,
     Login,
     CramMd5,
+    ScramSha1,
+    ScramSha256,
     XOAuth2,
     OAuthBearer,
 }
@@ -39,6 +58,8 @@ impl SaslMechanism {
             SaslMechanism::Plain => "PLAIN",
             SaslMechanism::Login => "LOGIN",
             SaslMechanism::CramMd5 => "CRAM-MD5",
+            SaslMechanism::ScramSha1 => "SCRAM-SHA-1",
+            SaslMechanism::ScramSha256 => "SCRAM-SHA-256",
             SaslMechanism::XOAuth2 => "XOAUTH2",
             SaslMechanism::OAuthBearer => "OAUTHBEARER",
         }
@@ -48,6 +69,12 @@ impl SaslMechanism {
             "PLAIN" => Some(SaslMechanism::Plain),
             "LOGIN" => Some(SaslMechanism::Login),
             "CRAM-MD5" => Some(SaslMechanism::CramMd5),
+            "SCRAM-SHA-1" => Some(SaslMechanism::ScramSha1),
+            "SCRAM-SHA-256" => Some(SaslMechanism::ScramSha256),
+            // SCRAM-*-PLUS deliberately maps to None: channel
+            // binding is not implemented, and pretending the
+            // plain variant is the same mechanism would be a
+            // silent downgrade.
             "XOAUTH2" => Some(SaslMechanism::XOAuth2),
             "OAUTHBEARER" => Some(SaslMechanism::OAuthBearer),
             _ => None,
@@ -57,6 +84,9 @@ impl SaslMechanism {
     /// rather than a password.
     pub fn is_token(self) -> bool {
         matches!(self, SaslMechanism::XOAuth2 | SaslMechanism::OAuthBearer)
+    }
+    pub fn is_scram(self) -> bool {
+        matches!(self, SaslMechanism::ScramSha1 | SaslMechanism::ScramSha256)
     }
 }
 
@@ -82,10 +112,12 @@ pub fn choose_token_mechanism(advertised: &[String]) -> Option<SaslMechanism> {
 }
 
 /// Pick the mechanism for a password from what the server
-/// advertised: PLAIN first (server can store a salted hash),
-/// then CRAM-MD5 (challenge-response, but plaintext-equivalent
-/// server storage), then LOGIN. `None` when none of the three
-/// is advertised.
+/// advertised: SCRAM-SHA-256 first (password never sent,
+/// mutual proof), then PLAIN (server can store a salted
+/// hash), then SCRAM-SHA-1 (same shape, weaker hash — below
+/// PLAIN-over-TLS, above CRAM-MD5's plaintext-equivalent
+/// server storage), then CRAM-MD5, then LOGIN. `None` when
+/// none is advertised.
 pub fn choose_password_mechanism(advertised: &[String]) -> Option<SaslMechanism> {
     let has = |m: SaslMechanism| {
         advertised
@@ -93,7 +125,9 @@ pub fn choose_password_mechanism(advertised: &[String]) -> Option<SaslMechanism>
             .any(|a| SaslMechanism::from_name(a) == Some(m))
     };
     [
+        SaslMechanism::ScramSha256,
         SaslMechanism::Plain,
+        SaslMechanism::ScramSha1,
         SaslMechanism::CramMd5,
         SaslMechanism::Login,
     ]
@@ -283,6 +317,292 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     out
 }
 
+// ---------------------------------------------------------------- SCRAM
+
+/// PBKDF2 iteration ceiling accepted from a server-first
+/// message. RFC 7677 recommends at least 4096; real servers
+/// use 4096..=100000. The cap keeps a hostile or broken
+/// server from stalling sign-in for minutes.
+pub const SCRAM_MAX_ITERATIONS: u32 = 262_144;
+/// Salt / nonce / message size caps (bytes, decoded).
+pub const SCRAM_MAX_SALT_BYTES: usize = 256;
+pub const SCRAM_MAX_MESSAGE_BYTES: usize = 4096;
+
+/// One SCRAM exchange (RFC 5802 / RFC 7677), client side.
+/// Holds no password: it is passed to
+/// [`ScramClient::client_final`] and dropped by the caller.
+/// The server signature computed there must be checked with
+/// [`ScramClient::verify_server_final`] before the sign-in
+/// is reported as successful — mutual authentication is the
+/// point of SCRAM, not an optional extra.
+pub struct ScramClient {
+    mechanism: SaslMechanism,
+    client_nonce: String,
+    client_first_bare: String,
+    auth_message: Option<String>,
+    expected_server_signature: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ScramClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ScramClient {{ mechanism: {:?}, stage: {} }}",
+            self.mechanism,
+            if self.expected_server_signature.is_some() {
+                "awaiting server-final"
+            } else if self.auth_message.is_some() {
+                "client-final sent"
+            } else {
+                "client-first"
+            }
+        )
+    }
+}
+
+impl ScramClient {
+    /// Start an exchange with an explicit client nonce
+    /// (tests, RFC vectors). Production uses
+    /// [`ScramClient::generate`].
+    pub fn new(
+        mechanism: SaslMechanism,
+        username: &str,
+        client_nonce: &str,
+    ) -> Result<ScramClient, String> {
+        if !mechanism.is_scram() {
+            return Err(format!("{} is not a SCRAM mechanism", mechanism.name()));
+        }
+        if username.is_empty() || username.chars().any(|c| c.is_control()) {
+            return Err("SCRAM username is empty or carries control characters".into());
+        }
+        if client_nonce.len() < 8
+            || client_nonce.len() > 128
+            || !client_nonce
+                .chars()
+                .all(|c| c.is_ascii_graphic() && c != ',')
+        {
+            return Err("SCRAM client nonce is malformed".into());
+        }
+        Ok(ScramClient {
+            mechanism,
+            client_nonce: client_nonce.to_string(),
+            client_first_bare: format!("n={},r={client_nonce}", gs2_escape(username)),
+            auth_message: None,
+            expected_server_signature: None,
+        })
+    }
+
+    /// Start an exchange with an OS-random client nonce
+    /// (24 bytes, base64; `+`/`/`/`=` are legal nonce chars).
+    pub fn generate(mechanism: SaslMechanism, username: &str) -> Result<ScramClient, String> {
+        let mut entropy = [0u8; 24];
+        foundation::tls::fill_random(&mut entropy)
+            .map_err(|e| format!("OS randomness unavailable for SCRAM nonce: {e}"))?;
+        ScramClient::new(mechanism, username, &base64_encode(&entropy))
+    }
+
+    pub fn mechanism(&self) -> SaslMechanism {
+        self.mechanism
+    }
+
+    /// Client-first message (not base64; the protocol layer
+    /// encodes it): GS2 header `n,,` (no channel binding, no
+    /// authzid — see module docs) + bare `n=…,r=…`.
+    pub fn client_first(&self) -> String {
+        format!("n,,{}", self.client_first_bare)
+    }
+
+    /// Consume the server-first message and produce the
+    /// client-final message (not base64). Validates that the
+    /// server nonce extends ours, the salt decodes within
+    /// caps, and the iteration count is sane, before doing
+    /// any PBKDF2 work.
+    pub fn client_final(&mut self, server_first: &str, password: &str) -> Result<String, String> {
+        if self.auth_message.is_some() {
+            return Err("SCRAM client-final already produced".into());
+        }
+        if server_first.len() > SCRAM_MAX_MESSAGE_BYTES {
+            return Err("SCRAM server-first exceeds size cap".into());
+        }
+        if password.is_empty() {
+            return Err("SCRAM password is empty".into());
+        }
+        let mut server_nonce = None;
+        let mut salt_b64 = None;
+        let mut iterations = None;
+        for attr in server_first.split(',') {
+            let Some((name, value)) = attr.split_once('=') else {
+                return Err("malformed SCRAM server-first attribute".into());
+            };
+            match name {
+                "r" => server_nonce = Some(value),
+                "s" => salt_b64 = Some(value),
+                "i" => iterations = Some(value),
+                // Mandatory extension we do not understand:
+                // RFC 5802 says abort, never improvise.
+                "m" => {
+                    return Err("SCRAM server requires a mandatory extension this client \
+                         does not implement"
+                        .into())
+                }
+                _ => {} // unknown optional attributes are ignored
+            }
+        }
+        let server_nonce = server_nonce.ok_or("SCRAM server-first carried no nonce (r=)")?;
+        if !server_nonce.starts_with(&self.client_nonce)
+            || server_nonce.len() <= self.client_nonce.len()
+            || server_nonce.len() > 256
+            || !server_nonce
+                .chars()
+                .all(|c| c.is_ascii_graphic() && c != ',')
+        {
+            return Err("SCRAM server nonce does not extend the client nonce; refusing".into());
+        }
+        let salt = base64_decode(salt_b64.ok_or("SCRAM server-first carried no salt (s=)")?)
+            .ok_or("SCRAM salt is not valid base64")?;
+        if salt.is_empty() || salt.len() > SCRAM_MAX_SALT_BYTES {
+            return Err("SCRAM salt size out of bounds".into());
+        }
+        let iterations: u32 = iterations
+            .ok_or("SCRAM server-first carried no iteration count (i=)")?
+            .parse()
+            .map_err(|_| "SCRAM iteration count is not a number".to_string())?;
+        if iterations == 0 || iterations > SCRAM_MAX_ITERATIONS {
+            return Err(format!(
+                "SCRAM iteration count {iterations} out of accepted range \
+                 1..={SCRAM_MAX_ITERATIONS}"
+            ));
+        }
+
+        let salted = pbkdf2(self.mechanism, password.as_bytes(), &salt, iterations);
+        let client_key = hmac(self.mechanism, &salted, b"Client Key");
+        let stored_key = hash(self.mechanism, &client_key);
+        let channel_binding = base64_encode(b"n,,");
+        let client_final_without_proof = format!("c={channel_binding},r={server_nonce}");
+        let auth_message = format!(
+            "{},{server_first},{client_final_without_proof}",
+            self.client_first_bare
+        );
+        let client_signature = hmac(self.mechanism, &stored_key, auth_message.as_bytes());
+        let proof: Vec<u8> = client_key
+            .iter()
+            .zip(&client_signature)
+            .map(|(k, s)| k ^ s)
+            .collect();
+        let server_key = hmac(self.mechanism, &salted, b"Server Key");
+        self.expected_server_signature =
+            Some(hmac(self.mechanism, &server_key, auth_message.as_bytes()));
+        self.auth_message = Some(auth_message);
+        Ok(format!(
+            "{client_final_without_proof},p={}",
+            base64_encode(&proof)
+        ))
+    }
+
+    /// Verify the server-final message (`v=<signature>` or
+    /// `e=<error>`). Success requires the exact signature
+    /// computed in `client_final`; anything else — wrong
+    /// signature, error attribute, malformed message — is an
+    /// authentication failure, never a pass.
+    pub fn verify_server_final(&self, server_final: &str) -> Result<(), String> {
+        if server_final.len() > SCRAM_MAX_MESSAGE_BYTES {
+            return Err("SCRAM server-final exceeds size cap".into());
+        }
+        let expected = self
+            .expected_server_signature
+            .as_deref()
+            .ok_or("SCRAM server-final arrived before client-final")?;
+        for attr in server_final.split(',') {
+            let Some((name, value)) = attr.split_once('=') else {
+                return Err("malformed SCRAM server-final attribute".into());
+            };
+            match name {
+                "v" => {
+                    let signature =
+                        base64_decode(value).ok_or("SCRAM server signature is not valid base64")?;
+                    if constant_time_eq(&signature, expected) {
+                        return Ok(());
+                    }
+                    return Err("SCRAM server signature mismatch; the server did not \
+                         prove it holds the account verifier"
+                        .into());
+                }
+                "e" => {
+                    // Error values are server-chosen text; keep
+                    // only a bounded token shape in our error.
+                    let token: String = value
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        .take(64)
+                        .collect();
+                    return Err(format!(
+                        "SCRAM sign-in refused by server (e={})",
+                        if token.is_empty() { "unknown" } else { &token }
+                    ));
+                }
+                "m" => {
+                    return Err("SCRAM server requires a mandatory extension this client \
+                         does not implement"
+                        .into())
+                }
+                _ => {}
+            }
+        }
+        Err("SCRAM server-final carried no verifier (v=)".into())
+    }
+
+    /// True once `client_final` has run and the exchange is
+    /// waiting on the server's proof.
+    pub fn awaiting_server_final(&self) -> bool {
+        self.expected_server_signature.is_some()
+    }
+}
+
+fn hash(mechanism: SaslMechanism, data: &[u8]) -> Vec<u8> {
+    match mechanism {
+        SaslMechanism::ScramSha256 => foundation::crypto::sha256(data).to_vec(),
+        _ => foundation::crypto::sha1(data).to_vec(),
+    }
+}
+
+fn hmac(mechanism: SaslMechanism, key: &[u8], data: &[u8]) -> Vec<u8> {
+    match mechanism {
+        SaslMechanism::ScramSha256 => foundation::crypto::hmac_sha256(key, data).to_vec(),
+        _ => foundation::crypto::hmac_sha1(key, data).to_vec(),
+    }
+}
+
+/// PBKDF2 (RFC 8018) with the mechanism's HMAC, output one
+/// hash long (all SCRAM needs: `Hi(password, salt, i)`).
+fn pbkdf2(mechanism: SaslMechanism, password: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
+    if mechanism == SaslMechanism::ScramSha1 {
+        return foundation::crypto::pbkdf2_hmac_sha1(password, salt, iterations, 20);
+    }
+    let mut msg = Vec::with_capacity(salt.len() + 4);
+    msg.extend_from_slice(salt);
+    msg.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = foundation::crypto::hmac_sha256(password, &msg);
+    let mut t = u;
+    for _ in 1..iterations {
+        u = foundation::crypto::hmac_sha256(password, &u);
+        for i in 0..32 {
+            t[i] ^= u[i];
+        }
+    }
+    t.to_vec()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +764,136 @@ mod tests {
             imap_advertised_mechanisms(&caps),
             vec!["PLAIN", "CRAM-MD5", "XOAUTH2"],
             "AUTH= forms plus bare XOAUTH2; bare LOGIN is not a mechanism advertisement"
+        );
+    }
+    #[test]
+    fn scram_sha256_rfc7677_example() {
+        // RFC 7677 section 3 worked example.
+        let mut client =
+            ScramClient::new(SaslMechanism::ScramSha256, "user", "rOprNGfwEbeRWgbNEkqO").unwrap();
+        assert_eq!(client.client_first(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
+        let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+                             s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        let client_final = client.client_final(server_first, "pencil").unwrap();
+        assert_eq!(
+            client_final,
+            "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+             p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+        );
+        client
+            .verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+            .unwrap();
+        // A forged signature is a failure, never a pass.
+        assert!(client
+            .verify_server_final("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            .is_err());
+        assert!(client.verify_server_final("e=invalid-proof").is_err());
+        assert!(client.verify_server_final("").is_err());
+    }
+
+    #[test]
+    fn scram_sha1_rfc5802_example() {
+        // RFC 5802 section 5 worked example.
+        let mut client =
+            ScramClient::new(SaslMechanism::ScramSha1, "user", "fyko+d2lbbFgONRv9qkxdawL").unwrap();
+        assert_eq!(
+            client.client_first(),
+            "n,,n=user,r=fyko+d2lbbFgONRv9qkxdawL"
+        );
+        let server_first = "r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=4096";
+        let client_final = client.client_final(server_first, "pencil").unwrap();
+        assert_eq!(
+            client_final,
+            "c=biws,r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,\
+             p=v0X8v3Bz2T0CJGbJQyF0X+HI4Ts="
+        );
+        client
+            .verify_server_final("v=rmF9pqV8S7suAoZWja4dJRkFsKQ=")
+            .unwrap();
+    }
+
+    #[test]
+    fn scram_refuses_hostile_or_broken_server_first() {
+        let start = || {
+            ScramClient::new(
+                SaslMechanism::ScramSha256,
+                "ada@example.com",
+                "clientnonce123",
+            )
+            .unwrap()
+        };
+        // Server nonce that does not extend ours (replay /
+        // reflection): refuse before any PBKDF2 work.
+        let err = start()
+            .client_final("r=othernonce456,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", "pw")
+            .unwrap_err();
+        assert!(err.contains("does not extend"), "{err}");
+        // Iteration-count denial of service.
+        let err = start()
+            .client_final(
+                "r=clientnonce123server,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=999999999",
+                "pw",
+            )
+            .unwrap_err();
+        assert!(err.contains("iteration"), "{err}");
+        assert!(start()
+            .client_final(
+                "r=clientnonce123server,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0",
+                "pw"
+            )
+            .is_err());
+        // Mandatory extension, bad salt, missing fields.
+        assert!(start()
+            .client_final(
+                "m=ext,r=clientnonce123server,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+                "pw"
+            )
+            .is_err());
+        assert!(start()
+            .client_final("r=clientnonce123server,s=not!base64,i=4096", "pw")
+            .is_err());
+        assert!(start()
+            .client_final("r=clientnonce123server", "pw")
+            .is_err());
+        // Username GS2 escaping rides client-first.
+        let client =
+            ScramClient::new(SaslMechanism::ScramSha256, "a=b,c", "clientnonce123").unwrap();
+        assert_eq!(client.client_first(), "n,,n=a=3Db=2Cc,r=clientnonce123");
+        // Non-SCRAM mechanisms and bad nonces are refused.
+        assert!(ScramClient::new(SaslMechanism::Plain, "u", "clientnonce123").is_err());
+        assert!(ScramClient::new(SaslMechanism::ScramSha256, "u", "has,comma12").is_err());
+        // Generated nonces differ and are long enough.
+        let a = ScramClient::generate(SaslMechanism::ScramSha256, "u").unwrap();
+        let b = ScramClient::generate(SaslMechanism::ScramSha256, "u").unwrap();
+        assert_ne!(a.client_first(), b.client_first());
+        assert!(!format!("{a:?}").contains("nonce123"));
+    }
+
+    #[test]
+    fn scram_mechanism_selection_and_plus_honesty() {
+        assert_eq!(
+            choose_password_mechanism(&["PLAIN".into(), "SCRAM-SHA-256".into(), "CRAM-MD5".into()]),
+            Some(SaslMechanism::ScramSha256),
+            "SCRAM-SHA-256 wins over PLAIN: password never sent"
+        );
+        assert_eq!(
+            choose_password_mechanism(&["SCRAM-SHA-1".into(), "PLAIN".into()]),
+            Some(SaslMechanism::Plain),
+            "PLAIN-over-TLS beats the weaker hash"
+        );
+        assert_eq!(
+            choose_password_mechanism(&["SCRAM-SHA-1".into(), "CRAM-MD5".into()]),
+            Some(SaslMechanism::ScramSha1)
+        );
+        // -PLUS only: no silent downgrade to the plain variant.
+        assert_eq!(
+            choose_password_mechanism(&["SCRAM-SHA-256-PLUS".into()]),
+            None
+        );
+        assert_eq!(SaslMechanism::from_name("SCRAM-SHA-256-PLUS"), None);
+        assert_eq!(
+            SaslMechanism::from_name("scram-sha-256"),
+            Some(SaslMechanism::ScramSha256)
         );
     }
 }

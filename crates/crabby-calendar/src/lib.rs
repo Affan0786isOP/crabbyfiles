@@ -89,6 +89,7 @@ pub use journal::{
     search_journal, sorted_journal, write_journal_ics, JournalEntry, JournalStatus,
 };
 pub mod model;
+pub mod oauth_vault;
 pub mod persist;
 pub mod presence;
 pub use presence::{
@@ -182,6 +183,13 @@ pub use model::{
     RecurrenceRule, Reminder, ReminderAction, ReminderDue, ReminderRepeat, ReminderTrigger,
     WeekdayRule, MAX_OCCURRENCES_PER_EVENT_QUERY, MAX_REMINDER_LEAD_MINUTES, MAX_REMINDER_REPEATS,
     MAX_REMINDER_REPEAT_INTERVAL_SECONDS,
+};
+pub use oauth_vault::{
+    client_id_from_env as calendar_oauth_client_id_from_env,
+    provider_for_account as calendar_oauth_provider_for_account, shared_refresh_key,
+    CalendarOAuthProvider, CalendarOAuthVault, HttpsTokenEndpoint as CalendarHttpsTokenEndpoint,
+    REFRESH_TOKEN_ENV as CALENDAR_OAUTH_REFRESH_TOKEN_ENV,
+    SHARED_KEYCHAIN_SERVICE as OAUTH_SHARED_KEYCHAIN_SERVICE,
 };
 pub use persist::{
     app_data_dir, default_store_path, deserialize_store, deserialize_store_with_meta, load_store,

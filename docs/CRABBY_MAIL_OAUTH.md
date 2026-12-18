@@ -16,12 +16,35 @@ Token authentication negotiates per connection
 `src/sasl.rs`): OAUTHBEARER (RFC 7628) when the server
 advertises it, XOAUTH2 otherwise; SASL initial responses ride
 the AUTHENTICATE line only with SASL-IR (RFC 4959). Password
-sign-in likewise falls back to AUTHENTICATE PLAIN / CRAM-MD5
-(RFC 2195) on LOGINDISABLED IMAP servers and CRAM-MD5-only
-SMTP servers. All of it is wired into sync, send, APPEND,
-draft upload, and the IDLE watcher, and mock-tested
-(including error-challenge round trips and token scrubbing
-from errors).
+sign-in prefers SCRAM-SHA-256 (RFC 7677; SCRAM-SHA-1 RFC 5802
+below PLAIN-over-TLS) whenever offered — password never sent,
+server signature always verified, no channel binding (`-PLUS`
+only servers refused honestly, never silently downgraded), no
+SASLprep normalization — and falls back to AUTHENTICATE PLAIN /
+CRAM-MD5 (RFC 2195) on LOGINDISABLED IMAP servers and
+CRAM-MD5-only SMTP servers. All of it is wired into sync, send,
+APPEND, draft upload, and the IDLE watcher, and mock-tested
+(including RFC 7677/5802 vectors, forged server signatures,
+error-challenge round trips and token scrubbing from errors).
+
+Shared vault (Leap-20): scope sets (`oauth::ScopeSet` mail /
+calendar / mail+calendar) let one grant serve both apps.
+`SessionVault::mint_calendar_token` mints Crabby Calendar
+CalDAV Bearer tokens from the same refresh token (cached
+separately in memory, rotation written back to the keychain);
+a mail-only grant surfaces `invalid_scope` as a re-sign-in
+request granting calendar access and keeps mail working.
+Crabby Calendar's own `oauth_vault` mirrors the mint/refresh
+for the standalone binary with the same keychain addressing
+(service `crabby-mail`, `<email>:oauth-refresh:<provider>`)
+and client-id env names (`CRABBY_OAUTH_CLIENT_ID_<PROVIDER>`
+shared, then `CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>`); its
+standalone refresh-token source is
+`CRABBY_CALENDAR_OAUTH_REFRESH_TOKEN` (session-only) until a
+suite-level keychain backend is shared. Google CalDAV scope
+is `https://www.googleapis.com/auth/calendar`; Microsoft
+calendar scopes mint but Microsoft 365 has no CalDAV endpoint;
+Yahoo calendar minting refuses (no documented scope shipped).
 
 The account dialog shows the provider sign-in button with an
 honest label: it completes only when a client id is configured
@@ -84,8 +107,9 @@ no embedded client id or secret.
 
 - PKCE S256 always; `state` validated exactly; redirect is
   loopback-only (no custom URL scheme to hijack).
-- Scopes are mail-only (IMAP + SMTP submission); no profile,
-  contacts, or drive scopes.
+- Default scopes are mail-only (IMAP + SMTP submission); the
+  combined grant adds calendar scope only. No profile,
+  contacts, or drive scopes either way.
 - Tokens are redacted in `Debug`, scrubbed from protocol errors,
   and never written to the local JSON store (tested).
 - Token mechanisms are refused on plaintext transports, same as passwords.

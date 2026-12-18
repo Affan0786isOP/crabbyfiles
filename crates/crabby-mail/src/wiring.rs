@@ -9,14 +9,23 @@
 //!   Manager / macOS Keychain, no file fallback). It is never
 //!   written to the JSON store or logged, and its `Debug`
 //!   output is redacted. The UI labels the source honestly.
-//! - OAuth accounts authenticate with SASL XOAUTH2 (IMAP +
-//!   SMTP). The refresh token lives in the OS keychain, the
-//!   access token in memory only, refreshed proactively before
-//!   a cycle; `invalid_grant` clears the credential and asks
-//!   for a fresh sign-in instead of retrying forever. Provider
-//!   sign-in itself is `crate::oauth::OAuthFlow` (loopback
-//!   redirect + PKCE); it completes only with a configured
-//!   client id (see docs/CRABBY_MAIL_OAUTH.md).
+//! - OAuth accounts authenticate with SASL XOAUTH2 /
+//!   OAUTHBEARER (IMAP + SMTP). The refresh token lives in
+//!   the OS keychain, the access token in memory only,
+//!   refreshed proactively before a cycle; `invalid_grant`
+//!   clears the credential and asks for a fresh sign-in
+//!   instead of retrying forever. Provider sign-in itself is
+//!   `crate::oauth::OAuthFlow` (loopback redirect + PKCE);
+//!   it completes only with a configured client id (see
+//!   docs/CRABBY_MAIL_OAUTH.md).
+//! - Shared vault (Leap-20): the same grant mints Crabby
+//!   Calendar CalDAV Bearer tokens
+//!   ([`SessionVault::mint_calendar_token`]) when the
+//!   sign-in granted calendar scopes. The calendar access
+//!   token is cached separately in memory so minting never
+//!   clobbers the mail token; a mail-only grant surfaces
+//!   `invalid_scope` as an honest re-sign-in request and
+//!   keeps mail working.
 //! - Account setup refuses plaintext (`TlsMode::None`) server
 //!   configs outright, matching the protocol layer's refusal to
 //!   send credentials unencrypted.
@@ -102,6 +111,11 @@ struct OAuthCredential {
     client_id: String,
     tokens: crate::oauth::TokenSet,
     refresh_in_keychain: bool,
+    /// Cached Calendar/CalDAV access token (Leap-20 shared
+    /// vault), minted from the same refresh token with
+    /// calendar scopes. Separate from the mail token so the
+    /// two surfaces never invalidate each other's cache.
+    calendar_tokens: Option<crate::oauth::TokenSet>,
 }
 
 /// In-memory credential holder: a password, or an OAuth token
@@ -178,6 +192,7 @@ impl SessionVault {
             client_id,
             tokens,
             refresh_in_keychain,
+            calendar_tokens: None,
         })));
         self.kind = if refresh_in_keychain {
             CredentialSourceKind::OAuth
@@ -193,6 +208,12 @@ impl SessionVault {
                 wipe(&mut cred.tokens.access_token);
                 if let Some(refresh) = cred.tokens.refresh_token.as_mut() {
                     wipe(refresh);
+                }
+                if let Some(calendar) = cred.calendar_tokens.as_mut() {
+                    wipe(&mut calendar.access_token);
+                    if let Some(refresh) = calendar.refresh_token.as_mut() {
+                        wipe(refresh);
+                    }
                 }
             }
             None => {}
@@ -302,6 +323,100 @@ impl SessionVault {
                 Err("OAuth sign-in expired or was revoked; open Account and sign in again.".into())
             }
             Err(e) => Err(format!("refreshing the OAuth access token failed: {e}")),
+        }
+    }
+
+    /// Mint (or reuse the cached) Calendar/CalDAV Bearer
+    /// access token from this vault's OAuth grant — the
+    /// shared-vault path Crabby Calendar sync uses instead
+    /// of a pasted static token that dies in an hour.
+    ///
+    /// - Fresh cached calendar token: returned as-is, no
+    ///   network call.
+    /// - Otherwise a refresh grant with calendar scopes.
+    ///   A rotated refresh token replaces the held one and
+    ///   is written back to the keychain when it lives
+    ///   there, exactly like [`SessionVault::ensure_fresh`].
+    /// - `invalid_scope` (mail-only grant): honest error
+    ///   asking for a re-sign-in granting calendar access;
+    ///   the mail credential is kept.
+    /// - `invalid_grant` (dead refresh token): credential
+    ///   cleared, same as mail refresh.
+    /// - Password / no credential / provider without
+    ///   calendar scopes: honest error, nothing minted.
+    pub fn mint_calendar_token(
+        &mut self,
+        endpoint: &dyn crate::oauth::TokenEndpoint,
+        keychain: Option<&dyn SecretStore>,
+        email: &str,
+        now_unix: i64,
+    ) -> Result<String, String> {
+        let Some(VaultCredential::OAuth(cred)) = &mut self.credential else {
+            return Err(
+                "no OAuth sign-in held; Calendar Bearer tokens mint only from a \
+                 provider sign-in (password accounts use Basic/Digest)"
+                    .into(),
+            );
+        };
+        if let Some(cached) = &cred.calendar_tokens {
+            if !cached.access_token.is_empty() && !cached.needs_refresh(now_unix) {
+                return Ok(cached.access_token.clone());
+            }
+        }
+        let provider = cred.provider;
+        // Refuse unsupported providers before any network.
+        provider.scopes_for(crate::oauth::ScopeSet::Calendar)?;
+        let client_id = cred.client_id.clone();
+        let in_keychain = cred.refresh_in_keychain;
+        match crate::oauth::refresh_tokens_for_scopes(
+            endpoint,
+            &provider,
+            crate::oauth::ScopeSet::Calendar,
+            &client_id,
+            &cred.tokens,
+            now_unix,
+        ) {
+            Ok(fresh) => {
+                let access = fresh.access_token.clone();
+                if let Some(rotated) = fresh.refresh_token.clone() {
+                    cred.tokens.refresh_token = Some(rotated.clone());
+                    if in_keychain {
+                        if let Some(store) = keychain {
+                            let _ = store.set(
+                                KEYCHAIN_SERVICE,
+                                &oauth_refresh_key(email, provider.id),
+                                &rotated,
+                            );
+                        }
+                    }
+                }
+                cred.calendar_tokens = Some(fresh);
+                Ok(access)
+            }
+            Err(e) if crate::oauth::is_invalid_scope(&e) => Err(format!(
+                "this {} sign-in granted mail access only; sign in again granting \
+                 calendar access so Crabby Calendar can mint CalDAV tokens",
+                provider.name
+            )),
+            Err(e) if crate::oauth::is_invalid_grant(&e) => {
+                self.clear();
+                Err("OAuth sign-in expired or was revoked; open Account and sign in again.".into())
+            }
+            Err(e) => Err(format!("minting the Calendar access token failed: {e}")),
+        }
+    }
+
+    /// The cached calendar token when still fresh, without
+    /// minting. `None` also when the vault holds no OAuth
+    /// grant. Never returns an expired token as usable.
+    pub fn cached_calendar_token(&self, now_unix: i64) -> Option<String> {
+        match &self.credential {
+            Some(VaultCredential::OAuth(cred)) => cred
+                .calendar_tokens
+                .as_ref()
+                .filter(|t| !t.access_token.is_empty() && !t.needs_refresh(now_unix))
+                .map(|t| t.access_token.clone()),
+            _ => None,
         }
     }
 
@@ -1786,7 +1901,33 @@ pub fn complete_oauth_sign_in(
     cancel: &std::sync::atomic::AtomicBool,
     now_unix: i64,
 ) -> Result<crate::oauth::TokenSet, String> {
-    let flow = crate::oauth::OAuthFlow::begin(provider, client_id)?;
+    complete_oauth_sign_in_for_scopes(
+        provider,
+        crate::oauth::ScopeSet::Mail,
+        client_id,
+        email_hint,
+        open_browser,
+        endpoint,
+        cancel,
+        now_unix,
+    )
+}
+
+/// [`complete_oauth_sign_in`] granting one scope set; the
+/// combined mail + calendar grant is what lets the shared
+/// vault mint CalDAV tokens without a second sign-in.
+#[allow(clippy::too_many_arguments)]
+pub fn complete_oauth_sign_in_for_scopes(
+    provider: crate::oauth::OAuthProvider,
+    scope_set: crate::oauth::ScopeSet,
+    client_id: String,
+    email_hint: Option<&str>,
+    open_browser: &dyn Fn(&str) -> Result<(), String>,
+    endpoint: &dyn crate::oauth::TokenEndpoint,
+    cancel: &std::sync::atomic::AtomicBool,
+    now_unix: i64,
+) -> Result<crate::oauth::TokenSet, String> {
+    let flow = crate::oauth::OAuthFlow::begin_with_scopes(provider, scope_set, client_id)?;
     open_browser(&flow.authorization_url(email_hint))?;
     flow.complete(
         endpoint,
@@ -2657,6 +2798,123 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("sign in again"), "{err}");
         assert!(!vault.has_credential());
+    }
+
+    #[test]
+    fn vault_mints_calendar_token_from_shared_grant() {
+        use std::sync::Mutex;
+        struct CountingEndpoint {
+            calls: Mutex<Vec<String>>,
+            response: String,
+        }
+        impl crate::oauth::TokenEndpoint for CountingEndpoint {
+            fn post_form(&self, _url: &str, body: &str) -> Result<String, String> {
+                self.calls.lock().unwrap().push(body.to_string());
+                Ok(self.response.clone())
+            }
+        }
+        let keychain = crate::MemorySecretStore::new();
+        let mut vault = SessionVault::empty();
+        vault.set_oauth(
+            crate::oauth::GOOGLE,
+            "client-123".into(),
+            crate::oauth::TokenSet {
+                access_token: "ya29.mail".into(),
+                refresh_token: Some("refresh-old".into()),
+                expires_at_unix: NOW + 3600,
+                scope: "https://mail.google.com/ https://www.googleapis.com/auth/calendar".into(),
+            },
+            false,
+        );
+        vault
+            .remember_in_keychain(&keychain, "demo@gmail.com")
+            .unwrap();
+        let endpoint = CountingEndpoint {
+            calls: Mutex::new(Vec::new()),
+            response: r#"{"access_token":"ya29.calendar","expires_in":3600,"refresh_token":"refresh-rotated","scope":"https://www.googleapis.com/auth/calendar"}"#
+                .into(),
+        };
+        let token = vault
+            .mint_calendar_token(&endpoint, Some(&keychain), "demo@gmail.com", NOW)
+            .unwrap();
+        assert_eq!(token, "ya29.calendar");
+        {
+            let calls = endpoint.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(
+                calls[0].contains("auth%2Fcalendar"),
+                "calendar scope requested: {}",
+                calls[0]
+            );
+            assert!(
+                !calls[0].contains("mail.google.com"),
+                "mail scope not re-requested: {}",
+                calls[0]
+            );
+        }
+        // Rotation persisted; mail token untouched.
+        assert_eq!(
+            keychain
+                .get(
+                    crate::KEYCHAIN_SERVICE,
+                    &crate::oauth_refresh_key("demo@gmail.com", "google")
+                )
+                .unwrap()
+                .as_deref(),
+            Some("refresh-rotated")
+        );
+        assert_eq!(
+            vault.cached_calendar_token(NOW).as_deref(),
+            Some("ya29.calendar")
+        );
+        // Cached: second mint is free.
+        assert_eq!(
+            vault
+                .mint_calendar_token(&endpoint, Some(&keychain), "demo@gmail.com", NOW)
+                .unwrap(),
+            "ya29.calendar"
+        );
+        assert_eq!(endpoint.calls.lock().unwrap().len(), 1);
+        // Near expiry the cache stops counting as usable.
+        assert!(vault.cached_calendar_token(NOW + 3600).is_none());
+
+        // Mail-only grant: invalid_scope keeps mail working.
+        let endpoint = CountingEndpoint {
+            calls: Mutex::new(Vec::new()),
+            response: r#"{"error":"invalid_scope","error_description":"calendar not granted"}"#
+                .into(),
+        };
+        let err = vault
+            .mint_calendar_token(&endpoint, Some(&keychain), "demo@gmail.com", NOW + 7200)
+            .unwrap_err();
+        assert!(err.contains("mail access only"), "{err}");
+        assert!(
+            vault.has_credential(),
+            "mail credential kept on invalid_scope"
+        );
+
+        // Password vault and Yahoo refuse honestly, no network.
+        let mut password_vault = SessionVault::empty();
+        password_vault.set_session(FAKE_PASSWORD.into());
+        assert!(password_vault
+            .mint_calendar_token(&endpoint, None, "demo@example.com", NOW)
+            .is_err());
+        let mut yahoo_vault = SessionVault::empty();
+        yahoo_vault.set_oauth(
+            crate::oauth::YAHOO,
+            "client-123".into(),
+            crate::oauth::TokenSet {
+                access_token: "yahoo-access".into(),
+                refresh_token: Some("yahoo-refresh".into()),
+                expires_at_unix: NOW + 3600,
+                scope: "mail-w".into(),
+            },
+            false,
+        );
+        let err = yahoo_vault
+            .mint_calendar_token(&endpoint, None, "demo@yahoo.com", NOW)
+            .unwrap_err();
+        assert!(err.contains("unsupported"), "{err}");
     }
 
     #[test]

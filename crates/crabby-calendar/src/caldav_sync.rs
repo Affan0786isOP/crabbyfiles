@@ -397,8 +397,8 @@ impl AuthSession {
                     .unwrap_or_default();
                 Err(format!(
                     "CalDAV server rejected the OAuth access token{detail}; \
-                     it has likely expired or been revoked - sign in again \
-                     to mint a fresh token"
+                     it has likely expired or been revoked - sync again to mint \
+                     a fresh one from the shared OAuth vault, or sign in again"
                 ))
             }
             AuthMode::Basic => Ok(false),
@@ -426,7 +426,8 @@ impl AuthSession {
                 if challenges.iter().any(|c| c.scheme == "bearer") {
                     return Err("CalDAV server requires OAuth Bearer authentication \
                          (it accepts no password); switch this account's \
-                         auth mode to Bearer and supply an OAuth access token"
+                         auth mode to Bearer and leave the token blank to mint one \
+                         from the shared OAuth sign-in"
                         .into());
                 }
                 if self.credential.mode == AuthMode::Digest

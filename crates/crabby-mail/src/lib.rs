@@ -80,11 +80,11 @@ pub use keychain::{
 pub use wiring::{
     account_is_configured, append_sent_with_client, apply_oauth_account,
     attachment_refetch_error_label, attempt_pending_appends, complete_oauth_sign_in,
-    enqueue_pending_appends, idle_round, is_valid_host, message_id_of_raw,
-    perform_cycle_auth_with_clients, perform_cycle_with_clients, perform_live_attachment_refetch,
-    perform_live_cycle, perform_live_cycle_auth, run_idle_session, upload_drafts_with_client,
-    AccountSetupForm, CredentialSourceKind, CycleOutcome, IdleAction, IdleSessionOutcome,
-    IdleState, IdleWatch, QueueStatus, SessionVault, SyncPhase, SyncSession,
+    complete_oauth_sign_in_for_scopes, enqueue_pending_appends, idle_round, is_valid_host,
+    message_id_of_raw, perform_cycle_auth_with_clients, perform_cycle_with_clients,
+    perform_live_attachment_refetch, perform_live_cycle, perform_live_cycle_auth, run_idle_session,
+    upload_drafts_with_client, AccountSetupForm, CredentialSourceKind, CycleOutcome, IdleAction,
+    IdleSessionOutcome, IdleState, IdleWatch, QueueStatus, SessionVault, SyncPhase, SyncSession,
     IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
 };
 

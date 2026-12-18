@@ -5,7 +5,11 @@ reminders, ICS import/export (events, tasks, journal,
 free/busy), CalDAV protocol and sync (auth negotiation:
 Auto/Basic/Digest RFC 7616/Bearer RFC 6750 in
 `src/dav_auth.rs`, plus RFC 6764 `/.well-known/caldav`
-discovery; mock/loopback-tested, no live provider proof yet),
+discovery; Bearer tokens mint/refresh from the shared OAuth
+vault in `src/oauth_vault.rs` — blank token in the dialog
+mints calendar-scoped tokens from the Crabby Mail sign-in
+grant, cached with rotation tracking; mock/loopback-tested,
+no live provider proof yet),
 scheduling
 assistant, availability and conflict planning, sharing/RSVP,
 and a semantic agent facade. Pure Rust; the binary renders
