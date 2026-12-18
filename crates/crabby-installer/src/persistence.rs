@@ -388,15 +388,27 @@ pub fn status_from_facts(
     let tokens: Vec<&str> = cmdline.split_whitespace().collect();
     let opted_in = tokens.contains(&"persistence");
     let recovery = tokens.contains(&"crabby.recovery=1");
-    let enc_token = tokens
+    let enc_tokens: Vec<&str> = tokens
         .iter()
-        .find_map(|t| t.strip_prefix("persistence-encryption="));
-    // live-boot mounts the overlay as overlay on / or the
-    // persisted home; any overlay mount counts as evidence,
-    // its absence after opt-in is the inconsistency.
-    let overlay_mounted = mounts
-        .lines()
-        .any(|l| l.split_whitespace().nth(2) == Some("overlay"));
+        .filter_map(|t| t.strip_prefix("persistence-encryption="))
+        .collect();
+    if enc_tokens.len() > 1 {
+        return PersistenceStatus::Inconsistent(
+            "duplicate persistence-encryption= parameters (ambiguous, not guessed)".into(),
+        );
+    }
+    let enc_token = enc_tokens.first().copied();
+    // A plain live session already has an overlay root
+    // (squashfs+tmpfs), so any-overlay is not evidence. Only
+    // an overlay on the persisted home, or one whose options
+    // reference the persistence mount (upperdir/lowerdir),
+    // counts; its absence after opt-in is the inconsistency.
+    let overlay_mounted = mounts.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f.get(2) == Some(&"overlay")
+            && (f.get(1).is_some_and(|m| *m == "/home" || m.starts_with("/home/"))
+                || f.get(3).is_some_and(|o| o.contains("persistence")))
+    });
     if recovery && opted_in {
         return PersistenceStatus::Inconsistent(
             "recovery boot carries persistence parameters (recovery must not              mount the persistent home)"
@@ -633,6 +645,35 @@ mod tests {
             status_from_facts("xpersistence persistence-encryption=luks", "", false),
             PersistenceStatus::NotActive
         );
+        // A plain live overlay root is not persistence evidence.
+        assert!(matches!(
+            status_from_facts(
+                "persistence persistence-encryption=none",
+                "overlay / overlay rw,lowerdir=/run/live/rootfs/filesystem.squashfs,upperdir=/run/live/overlay/rw 0 0\n",
+                true
+            ),
+            PersistenceStatus::Inconsistent(_)
+        ));
+        // Full-union overlay referencing the persistence mount is.
+        assert_eq!(
+            status_from_facts(
+                "persistence persistence-encryption=none",
+                "overlay / overlay rw,upperdir=/run/live/persistence/rw,workdir=/run/live/persistence/work 0 0\n",
+                true
+            ),
+            PersistenceStatus::Active {
+                encryption: Encryption::None
+            }
+        );
+        // Duplicate encryption tokens are ambiguous, not first-wins.
+        assert!(matches!(
+            status_from_facts(
+                "persistence persistence-encryption=none persistence-encryption=luks",
+                overlay,
+                true
+            ),
+            PersistenceStatus::Inconsistent(_)
+        ));
     }
 
     #[test]
