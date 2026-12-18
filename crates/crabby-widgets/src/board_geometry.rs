@@ -505,10 +505,18 @@ pub fn hole_report(board: &Board, columns: usize) -> HoleReport {
     let mut grid = vec![vec![false; columns]; rows];
     let mut occupied = 0usize;
     for p in &placements {
-        for r in p.row..(p.row + p.row_span).min(rows) {
-            for c in p.col..(p.col + p.col_span).min(columns) {
-                if !grid[r][c] {
-                    grid[r][c] = true;
+        for row_cells in grid
+            .iter_mut()
+            .skip(p.row)
+            .take(p.row_span.min(rows.saturating_sub(p.row)))
+        {
+            for cell in row_cells
+                .iter_mut()
+                .skip(p.col)
+                .take(p.col_span.min(columns.saturating_sub(p.col)))
+            {
+                if !*cell {
+                    *cell = true;
                     occupied += 1;
                 }
             }

@@ -40,7 +40,8 @@ use crabby_widgets::system::{cpu_busy_percent, read_snapshot, CpuTimes, SystemSn
 use crabby_widgets::time::{discover_offset_min, OffsetSource};
 use crabby_widgets::weather::{StubWeatherProvider, WeatherProvider, WeatherState};
 use crabby_widgets::{
-    default_store_path, encode_png_argb, load_board_or_recover, save_board, BoardLoad,
+    default_store_path, diff_boards, encode_png_argb, load_board_or_recover,
+    repair_selection_after_restore, save_board, BoardHistory, BoardLoad,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -79,6 +80,7 @@ struct App {
     offset_min: i32,
     offset_source: OffsetSource,
     board: Board,
+    history: BoardHistory,
     store_path: Option<PathBuf>,
     edit_mode: bool,
     selected: Option<u64>,
@@ -162,6 +164,7 @@ impl App {
             offset_min,
             offset_source,
             board,
+            history: BoardHistory::new(),
             store_path: if demo { None } else { store_path },
             edit_mode: false,
             selected,
@@ -266,7 +269,53 @@ impl App {
         self.activate(&id);
     }
 
+    /// Activation wrapper: any board change an action makes
+    /// becomes one undo step (labelled from the structural
+    /// diff), so remove/move/resize/configure/to-do edits are
+    /// all reversible from the toolbar. Undo/redo themselves
+    /// are handled here and never recorded.
     fn activate(&mut self, id: &str) {
+        if id == "undo" || id == "redo" {
+            let now = self.now_unix();
+            let label = if id == "undo" {
+                self.history.undo(&mut self.board, now)
+            } else {
+                self.history.redo(&mut self.board, now)
+            };
+            match label {
+                Some(label) => {
+                    self.selected = repair_selection_after_restore(&self.board, self.selected);
+                    self.dialog = Dialog::None;
+                    self.focus = None;
+                    self.status = format!(
+                        "{}: {label}. Board saved.",
+                        if id == "undo" { "Undid" } else { "Redid" }
+                    );
+                    self.persist();
+                }
+                None => {
+                    self.status = if id == "undo" {
+                        "Nothing to undo.".into()
+                    } else {
+                        "Nothing to redo.".into()
+                    };
+                }
+            }
+            return;
+        }
+        let before = self.board.clone();
+        self.activate_inner(id);
+        if self.board != before {
+            // Verb+target in the label: rapid repeats of the same
+            // gesture on the same widget coalesce, distinct
+            // edits never merge into one undo step.
+            let label = format!("{id} ({})", diff_boards(&before, &self.board).summary());
+            let now = self.now_unix();
+            self.history.record(&before, &label, now);
+        }
+    }
+
+    fn activate_inner(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -727,12 +776,44 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
         13.5,
     );
     app.hits.push(add_r, "add-open");
+    let undo_r = Rect::new(BOARD_PAD + 256.0, y, 76.0, 34.0);
+    chrome::button(
+        text,
+        p,
+        undo_r,
+        "Undo",
+        if app.history.can_undo() {
+            Btn::Normal
+        } else {
+            Btn::Disabled
+        },
+        pal,
+        undo_r.contains(app.hover),
+        13.5,
+    );
+    app.hits.push(undo_r, "undo");
+    let redo_r = Rect::new(BOARD_PAD + 342.0, y, 76.0, 34.0);
+    chrome::button(
+        text,
+        p,
+        redo_r,
+        "Redo",
+        if app.history.can_redo() {
+            Btn::Normal
+        } else {
+            Btn::Disabled
+        },
+        pal,
+        redo_r.contains(app.hover),
+        13.5,
+    );
+    app.hits.push(redo_r, "redo");
     let count = format!(
         "{} widgets · {} columns",
         app.board.widgets.len(),
         BOARD_COLUMNS
     );
-    text.draw(p, &count, BOARD_PAD + 262.0, y + 22.0, 12.5, pal.muted);
+    text.draw(p, &count, BOARD_PAD + 430.0, y + 22.0, 12.5, pal.muted);
     let live = app
         .board
         .widgets
@@ -742,7 +823,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
     text.draw(
         p,
         &format!("{live} live sources · layout saved per board"),
-        BOARD_PAD + 262.0 + text.width(&count, 12.5) + 18.0,
+        BOARD_PAD + 430.0 + text.width(&count, 12.5) + 18.0,
         y + 22.0,
         12.5,
         pal.faint,
@@ -1599,7 +1680,7 @@ fn main() {
                         app.activate("todo-add");
                     }
                     PKey::Enter if matches!(app.dialog, Dialog::Configure(_)) => {
-                        app.save_draft();
+                        app.activate("config-save");
                     }
                     PKey::Escape => {
                         if app.dialog != Dialog::None {
@@ -1612,6 +1693,8 @@ fn main() {
                     PKey::Char(c) if app.dialog == Dialog::None && app.focus.is_none() => match c {
                         'e' | 'E' => app.activate("edit-toggle"),
                         'a' | 'A' => app.activate("add-open"),
+                        'u' | 'U' => app.activate("undo"),
+                        'y' | 'Y' => app.activate("redo"),
                         _ => {}
                     },
                     _ => {}
@@ -1702,6 +1785,27 @@ mod tests {
         let notes = app.board.get(id).expect("notes widget");
         assert_eq!(notes.config.todos.len(), 4);
         assert_eq!(notes.config.todos[3].text, "Review the widget gallery");
+    }
+
+    #[test]
+    fn board_edits_are_undoable_and_redoable() {
+        let mut app = demo();
+        let before = app.board.widgets.len();
+        app.activate("add:clock");
+        assert_eq!(app.board.widgets.len(), before + 1);
+        assert!(app.history.can_undo());
+        app.activate("undo");
+        assert_eq!(app.board.widgets.len(), before);
+        assert!(app.history.can_redo());
+        app.activate("redo");
+        assert_eq!(app.board.widgets.len(), before + 1);
+        // Selection still points at a live widget after restore.
+        let selected = app.selected.expect("selection repaired");
+        assert!(app.board.get(selected).is_some());
+        // Undo past the beginning is an honest no-op status.
+        app.activate("undo");
+        app.activate("undo");
+        assert_eq!(app.status, "Nothing to undo.");
     }
 
     #[test]

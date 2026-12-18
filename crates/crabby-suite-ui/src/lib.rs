@@ -27,8 +27,10 @@ pub mod chrome;
 pub mod command_palette;
 pub mod density;
 pub mod icons;
+pub mod list_model;
 pub mod os;
 pub mod png;
+pub mod text_edit;
 
 pub use chrome::{
     button, button_ex, button_surface, button_width, card, card_selected, chip, draw_background,
@@ -52,3 +54,8 @@ pub use command_palette::{
     fuzzy_score, normalise_id, normalise_shortcut, ribbon_layout, Command, CommandRegistry,
     PaletteKey, PaletteState, RegisterError, RibbonGroup, RibbonLayout, SearchHit,
 };
+pub use list_model::{
+    filter_ids, scroll_to_reveal, stable_sort_by_label, visible_window, ListNav, NavKey, Selection,
+    VisibleWindow,
+};
+pub use text_edit::{sanitise_input, validate, FieldProblem, FieldRules, TextEdit};

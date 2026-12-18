@@ -18,6 +18,7 @@
 
 pub mod agent;
 pub mod board_geometry;
+pub mod board_history;
 pub mod media;
 pub mod model;
 pub mod persist;
@@ -37,6 +38,10 @@ pub use board_geometry::{
     best_columns, drag_insertion_index, geometric_neighbour, hit_test, hole_report,
     layout_equivalent, size_for_drag, BoardGeometry, CardRect, GridDirection, HoleReport,
     PointerHit, ScrollMetrics,
+};
+pub use board_history::{
+    diff_boards, repair_selection_after_restore, replace_with_preset, BoardDiff, BoardHistory,
+    BoardPreset, MAX_HISTORY_DEPTH,
 };
 pub use media::{
     format_track_time, MediaProvider, MediaSession, MediaState, PlaybackState, StubMediaProvider,
