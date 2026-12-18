@@ -5,14 +5,20 @@ Stdlib only (tomllib). Schema: docs/APP_MANIFEST.md
 
 Usage (from repo root):
     python3 tools/app-manifest/app_manifest.py check
+    python3 tools/app-manifest/app_manifest.py check-generated
     python3 tools/app-manifest/app_manifest.py generate files
     python3 tools/app-manifest/app_manifest.py summary
 
 `check` validates every apps/<slug>/app.toml and exits non-zero on any
-error; it also verifies that any committed generated JSON still matches
-what the generator would write (generated output is never hand-edited).
-`generate <slug>` writes apps/<slug>/generated/website-page.json and
-listing-metadata.json. `summary` prints a one-line-per-app table.
+error; it also runs the generated-metadata drift gate, the suite-
+catalog/entry-point claims audit, and the README-table pin below.
+`check-generated` is that drift gate + claims audit on its own (the
+integration gate runs full `check`, so both are wired): every app's
+website-page.json + listing-metadata.json is regenerated in memory and
+byte-diffed against the committed apps/<slug>/generated/ pair, and a
+missing, stale, extra, symlinked, or non-regular generated entry
+fails. `generate <slug>` writes apps/<slug>/generated/website-page.json
+and listing-metadata.json. `summary` prints a one-line-per-app table.
 
 Schema v1 is closed: unknown sections/keys, wrong types, paths escaping
 the repo, and free-form status/URL values are errors, not warnings.
@@ -448,21 +454,92 @@ def check_generate_destination(slug, filenames):
     return None
 
 
+def _lstat_mode(path):
+    """lstat mode, or None when the path does not exist."""
+    try:
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+
+
 def check_generated(manifests):
     """Committed generated JSON must match the generator byte for byte.
 
-    Every manifest must have its generated pair committed: a missing
-    directory is drift too (media shipped without one while the other
-    18 apps had theirs, and the old skip hid it).
+    Every manifest must have exactly its generated pair committed
+    under apps/<slug>/generated/: a missing pair is drift (media
+    shipped without one while the other 18 apps had theirs, and the
+    old skip hid it), and so is an extra, symlinked, or non-regular
+    entry -- an extra file is metadata no manifest generated, and a
+    symlinked pair would let the committed bytes live outside the
+    repo while still diffing clean. Regeneration is in memory only;
+    this gate never writes.
     """
     errors = []
-    for slug, (_, m) in manifests.items():
+    # A generated pair (or any app directory) with no manifest is
+    # unclaimed metadata: nothing regenerates or audits it.
+    apps_mode = _lstat_mode(APPS_DIR)
+    if apps_mode is None or stat.S_ISLNK(apps_mode) \
+            or not stat.S_ISDIR(apps_mode):
+        return [f"{APPS_DIR}: apps directory missing, symlinked, "
+                "or not a directory"]
+    try:
+        with os.scandir(APPS_DIR) as entries:
+            app_entries = sorted(entries, key=lambda e: e.name)
+    except OSError as exc:
+        return [f"{APPS_DIR}: cannot list: {exc}"]
+    for entry in app_entries:
+        if entry.name in manifests:
+            continue
+        try:
+            mode = entry.stat(follow_symlinks=False).st_mode
+        except OSError as exc:
+            errors.append(f"apps/{entry.name}: cannot stat: {exc}")
+            continue
+        if stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
+            errors.append(f"apps/{entry.name}: app directory with no "
+                          "app.toml manifest (generated output under it "
+                          "would be unclaimed)")
+    for slug, (_, m) in sorted(manifests.items()):
+        expected_files = generated_files(m)
+        app_mode = _lstat_mode(APPS_DIR / slug)
+        if app_mode is None or stat.S_ISLNK(app_mode) \
+                or not stat.S_ISDIR(app_mode):
+            errors.append(f"apps/{slug}: app directory missing, "
+                          "symlinked, or not a directory")
+            continue
         out = APPS_DIR / slug / "generated"
-        for filename, expected in generated_files(m).items():
+        out_mode = _lstat_mode(out)
+        if out_mode is not None and (stat.S_ISLNK(out_mode)
+                                     or not stat.S_ISDIR(out_mode)):
+            errors.append(f"apps/{slug}/generated: symlinked or not a "
+                          "directory; generated output must be committed "
+                          "in the repo, never linked in")
+            continue
+        if out_mode is not None:
+            try:
+                with os.scandir(out) as entries:
+                    present = sorted(entries, key=lambda e: e.name)
+            except OSError as exc:
+                errors.append(f"apps/{slug}/generated: cannot list: {exc}")
+                continue
+            for entry in present:
+                if entry.name not in expected_files:
+                    errors.append(
+                        f"apps/{slug}/generated/{entry.name}: extra file "
+                        "the generator does not write; remove it or "
+                        "extend the generator, never hand-add metadata")
+        for filename, expected in expected_files.items():
             committed = out / filename
-            if not committed.is_file():
+            mode = _lstat_mode(committed)
+            if mode is None:
                 errors.append(f"apps/{slug}/generated/{filename}: missing "
-                              "(generated pair must be committed together)")
+                              "(generated pair must be committed together; "
+                              f"run: app_manifest.py generate {slug})")
+                continue
+            if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                errors.append(f"apps/{slug}/generated/{filename}: "
+                              "symlinked or non-regular; generated output "
+                              "must be a committed regular file")
                 continue
             try:
                 actual = read_bounded_text(committed)
@@ -473,6 +550,160 @@ def check_generated(manifests):
             if actual != expected:
                 errors.append(f"apps/{slug}/generated/{filename}: drifted from "
                               f"apps/{slug}/app.toml; regenerate, never hand-edit")
+    return errors
+
+
+# Documented naming drift (docs/APP_MANIFEST.md): these four apps'
+# shipped crate/binary names predate the crabby-<slug> package-id
+# form. slug -> suite-catalog id. The catalog binary/package columns
+# must still equal the manifest crate_name (the binary that actually
+# ships); only the package_id/binary_name target form and the
+# catalog id differ. Any other crate_name != package_id, or an
+# exception whose crate has been renamed to match, is an error so
+# this table cannot silently go stale.
+KNOWN_SUITE_ID_DRIFT = {
+    "files": "files",        # crate/binary crabbyfiles, id crabby-files
+    "viewer": "image-viewer",  # crate/binary crabby-image-viewer
+    "editor": "text-editor",   # crate/binary crabby-text-editor
+    "tasks": "task-manager",   # crate/binary crabby-task-manager
+}
+SUITE_CATALOG = ROOT / "packaging" / "suite-apps.tsv"
+
+
+def check_suite_catalog(manifests, catalog_text=None):
+    """Manifest identity claims must match the shipped suite catalog.
+
+    packaging/suite-apps.tsv is the single list every installer
+    reads, so it is the offline truth for what binary ships under
+    what id: each manifest's crate_name must be that row's binary
+    and package, and the row id is the slug except for the four
+    documented naming-drift apps above. This audits identity and
+    entry points only; it cannot prove a capability claim (pitch,
+    associations) against a running binary offline -- see
+    docs/APP_MANIFEST.md.
+    """
+    if catalog_text is None:
+        try:
+            catalog_text = read_bounded_text(SUITE_CATALOG)
+        except (OSError, ValueError) as exc:
+            return [f"packaging/suite-apps.tsv: cannot read: {exc}"]
+    rows, errors = {}, []
+    header = None
+    for lineno, line in enumerate(catalog_text.splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if header is None:
+            header = fields
+            for column in ("id", "binary", "package"):
+                if column not in header:
+                    errors.append("packaging/suite-apps.tsv: header lacks "
+                                  f"{column!r} column")
+            if errors:
+                return errors
+            continue
+        if len(fields) != len(header):
+            errors.append(f"packaging/suite-apps.tsv:{lineno}: "
+                          f"{len(fields)} fields, header has {len(header)}")
+            continue
+        row = dict(zip(header, fields))
+        if row["id"] in rows:
+            errors.append(f"packaging/suite-apps.tsv: duplicate id "
+                          f"{row['id']!r}")
+        rows[row["id"]] = row
+    if header is None:
+        return ["packaging/suite-apps.tsv: no header row"]
+    for slug, (_, m) in sorted(manifests.items()):
+        tag = f"apps/{slug}/app.toml"
+        binary = m["binary"]
+        crate_name, package_id = binary["crate_name"], binary["package_id"]
+        suite_id = KNOWN_SUITE_ID_DRIFT.get(slug, slug)
+        if crate_name != package_id and slug not in KNOWN_SUITE_ID_DRIFT:
+            errors.append(
+                f"{tag}: crate_name {crate_name!r} != package_id "
+                f"{package_id!r} with no documented naming-drift "
+                "exception (docs/APP_MANIFEST.md)")
+        if slug in KNOWN_SUITE_ID_DRIFT and crate_name == package_id:
+            errors.append(
+                f"{tag}: crate_name now matches package_id "
+                f"{package_id!r}; remove the stale naming-drift "
+                "exception for this app")
+        row = rows.get(suite_id)
+        if row is None:
+            errors.append(f"{tag}: no suite catalog row id {suite_id!r} "
+                          "in packaging/suite-apps.tsv (manifest claims "
+                          "an app no installer ships)")
+            continue
+        if row["binary"] != crate_name:
+            errors.append(
+                f"{tag}: crate_name {crate_name!r} != suite catalog "
+                f"binary {row['binary']!r} for id {suite_id!r}")
+        if row["package"] != crate_name:
+            errors.append(
+                f"{tag}: crate_name {crate_name!r} != suite catalog "
+                f"package {row['package']!r} for id {suite_id!r}")
+    return errors
+
+
+def check_entry_points(manifests):
+    """Each manifest's crate must actually build the claimed binary.
+
+    An explicit [[bin]] must name the manifest crate_name (the
+    shipped binary the suite catalog lists) with a path that exists
+    inside the crate; with no [[bin]], Cargo's implicit binary is
+    src/main.rs named after the package, so that file must exist
+    and autobins must not be off. A manifest pointing at a library
+    crate with no entry point claims an app that does not ship.
+    """
+    errors = []
+    for slug, (_, m) in sorted(manifests.items()):
+        tag = f"apps/{slug}/app.toml"
+        crate_path = m["binary"]["crate_path"]
+        crate_dir = contained_path(crate_path)
+        if crate_dir is None or not crate_dir.is_dir():
+            continue  # validate() already reports the bad crate_path
+        try:
+            cargo = tomllib.loads(
+                read_bounded_text(crate_dir / "Cargo.toml"))
+        except (OSError, ValueError) as exc:
+            errors.append(f"{tag}: cannot parse {crate_path}/Cargo.toml: "
+                          f"{exc}")
+            continue
+        bins = cargo.get("bin", [])
+        if not isinstance(bins, list) or not all(
+                isinstance(b, dict) for b in bins):
+            errors.append(f"{tag}: {crate_path}/Cargo.toml [[bin]] "
+                          "entries must be tables")
+            continue
+        crate_name = m["binary"]["crate_name"]
+        if bins:
+            names = [b.get("name") for b in bins]
+            if crate_name not in names:
+                errors.append(
+                    f"{tag}: no [[bin]] named {crate_name!r} in "
+                    f"{crate_path}/Cargo.toml (found {names!r}); the "
+                    "manifest claims a binary the crate does not build")
+                continue
+            for b in bins:
+                if b.get("name") != crate_name:
+                    continue
+                rel = b.get("path", "src/main.rs")
+                entry = contained_path(f"{crate_path}/{rel}") \
+                    if isinstance(rel, str) else None
+                if entry is None or crate_dir not in entry.parents \
+                        or not entry.is_file():
+                    errors.append(
+                        f"{tag}: [[bin]] {crate_name!r} path {rel!r} "
+                        f"does not exist inside {crate_path}")
+        else:
+            if cargo.get("package", {}).get("autobins") is False:
+                errors.append(
+                    f"{tag}: {crate_path}/Cargo.toml sets autobins = "
+                    "false with no [[bin]]; no binary is built")
+            elif not (crate_dir / "src" / "main.rs").is_file():
+                errors.append(
+                    f"{tag}: {crate_path} has no [[bin]] and no "
+                    "src/main.rs implicit entry point")
     return errors
 
 
@@ -539,12 +770,13 @@ def main(argv):
     args = argv[1:]
     if not args:
         cmd = "check"
-    elif args in (["check"], ["summary"]):
+    elif args in (["check"], ["check-generated"], ["summary"]):
         cmd = args[0]
     elif len(args) == 2 and args[0] == "generate":
         cmd = "generate"
     else:
-        print("usage: app_manifest.py [check | summary | generate <slug>]",
+        print("usage: app_manifest.py "
+              "[check | check-generated | summary | generate <slug>]",
               file=sys.stderr)
         return 2
     manifests, errors = load_manifests()
@@ -555,10 +787,16 @@ def main(argv):
     errors += validation_errors
     for w in warnings:
         print(f"WARN  {w}")
-    if cmd == "check":
+    if cmd in ("check", "check-generated"):
+        # The drift gate + claims audit run only on schema-valid
+        # manifests: generated_files()/the audit index fields the
+        # validator has already proven present and well-typed.
         if not errors:
             errors += check_generated(manifests)
-            errors += check_readme_table(manifests)
+            errors += check_suite_catalog(manifests)
+            errors += check_entry_points(manifests)
+            if cmd == "check":
+                errors += check_readme_table(manifests)
         for e in errors:
             print(f"ERROR {e}")
         tiers = {t: sum(1 for _, m in manifests.values()

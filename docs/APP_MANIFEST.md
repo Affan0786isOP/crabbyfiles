@@ -12,15 +12,22 @@ Manifests live at `apps/<slug>/app.toml` for the 19 suite apps.
 Validate and generate with the stdlib-only tool:
 
 ```
-python3 tools/app-manifest/app_manifest.py check        # validate all 19
-python3 tools/app-manifest/app_manifest.py summary      # one line per app
+python3 tools/app-manifest/app_manifest.py check           # validate all 19 + drift gate + claims audit
+python3 tools/app-manifest/app_manifest.py check-generated # drift gate + claims audit only
+python3 tools/app-manifest/app_manifest.py summary         # one line per app
 python3 tools/app-manifest/app_manifest.py generate files
 ```
 
 `generate <slug>` writes `apps/<slug>/generated/website-page.json` and
 `listing-metadata.json`. Generated output is never hand-edited; change
-the manifest and regenerate. (Files is the proof app: its generated
-output is committed under `apps/files/generated/`.)
+the manifest and regenerate. All 19 apps' generated pairs are
+committed under `apps/<slug>/generated/`, and the drift gate
+(`check-generated`, also part of `check`, which the packaging
+integration gate and `packaging/test-packaging.py` run) regenerates
+every pair in memory and byte-diffs it against the committed files:
+a missing, stale, extra, symlinked, or non-regular generated entry
+fails, as does an `apps/` directory with no manifest. The gate never
+writes; fix drift by regenerating, never by hand-editing JSON.
 
 ## Tiers
 
@@ -67,7 +74,10 @@ Known drift, recorded honestly in the manifests: Files' crate is
 `crabby-task-manager`. Their `package_id`s are the target
 `crabby-<slug>` form; whether to rename crates or keep crate ids as
 package ids is an owner decision in each manifest's `[owner] todo`.
-The other 15 crates already match `crabby-<slug>`.
+The other 15 crates already match `crabby-<slug>`. This exception
+list is pinned in the tool (`KNOWN_SUITE_ID_DRIFT`): the claims
+audit fails on any other crate/package naming drift, and on an
+exception left behind after a crate rename makes it stale.
 
 ### `[associations]` — file associations / defaults
 
@@ -169,7 +179,26 @@ tool together.
   are extensions the app lists, claimed by at most one app.
 - Committed `generated/*.json` must match the generator byte for
   byte for every app (a missing generated pair is drift too);
-  hand-edits and stale regeneration fail `check`.
+  hand-edits and stale regeneration fail `check`. Extra files in
+  `generated/`, a symlinked `generated/` or generated file, and an
+  `apps/` directory with no manifest also fail — unclaimed or
+  linked-in metadata is not generated metadata.
+- Claims audit against what actually ships: each manifest's
+  `crate_name` must be the binary and package of its row in
+  `packaging/suite-apps.tsv` (the single installer catalog; row id
+  is the slug except the four documented naming-drift apps), and
+  the crate must build that binary — an explicit `[[bin]]` of that
+  name with an existing in-crate path, or the implicit
+  `src/main.rs` entry point with autobins not disabled. Status and
+  URL vocabularies, icon/crate existence, and association
+  extension/MIME format are pinned by the schema rules above.
+  What this cannot prove offline: that a pitch or association
+  claim matches a running binary's real capability (manifest
+  MIME sets are deliberately wider than the catalog's desktop
+  `MimeType` registration subset, so they are format-checked, not
+  subset-checked). Capability claims stay review + honest-limits
+  territory until a store/website consumer exists to verify
+  against; no capability was invented to make this audit pass.
 - The README app table agrees with the manifests: one row per app,
   name/pitch/tier/status/icon/page slug exactly as manifested.
 

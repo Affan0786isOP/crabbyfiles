@@ -756,12 +756,24 @@ app, the testing still owed before the app can be called done.
 - [ ] Screen-reader pass; wire i18n label model into GUI chrome
 ## Standalone app.toml manifests (2026-12-17, PR #232)
 
-- [ ] Validator/generator drift check wired into CI or the
-      integration gate (generated listing/website metadata
-      regenerated and diffed, not just produced once)
-- [ ] Manifest claims audited per app against shipped
-      binaries (status/URL vocabulary, entry points exist,
-      no capability claimed that the app does not have)
+- [x] Validator/generator drift check wired into the
+      integration gate: `app_manifest.py check-generated`
+      (also part of `check`, run by packaging.yml and
+      packaging/test-packaging.py) regenerates all 19 apps'
+      listing/website JSON in memory and byte-diffs the
+      committed pairs; missing/stale/extra/symlinked entries
+      fail, with fixture cases in test-packaging.py
+      (2026-12-18, glint/app-manifest-drift-gate)
+- [x] Manifest claims audited per app against shipped
+      binaries, as far as offline proof goes: status/URL
+      vocabulary, icon/crate existence, and association
+      format pinned by the schema; crate_name pinned to the
+      suite-catalog binary/package row (four documented
+      naming-drift exceptions, stale-exception check);
+      entry point exists ([[bin]] name/path or implicit
+      src/main.rs). Capability claims (pitch/associations
+      vs a running binary) are not offline-provable and
+      stay review + honest-limits; see APP_MANIFEST.md
 - [ ] Store/website consumption of generated metadata
       verified end to end once a consumer exists; until
       then manifests are schema proof, not a live listing
