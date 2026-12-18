@@ -8,6 +8,6 @@ Exec=crabby-media %F
 Icon=crabby-media
 Terminal=false
 Categories=AudioVideo;Player;
-MimeType=audio/mpeg;audio/flac;audio/ogg;audio/wav;video/mp4;video/webm;video/x-matroska;
 Keywords=crabby;music;video;audio;player;songs;movies;playlist;
 StartupNotify=true
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/wav;video/mp4;video/webm;video/x-matroska;
