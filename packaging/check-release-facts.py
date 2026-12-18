@@ -106,6 +106,7 @@ def check(root):
     if "no `v0.2.0` tag" not in draft:
         problems.append("draft notes no longer state no v0.2.0 tag exists")
     problems.extend(version_problems(root, size, shots, crates, rows))
+    problems.extend(changelog_problems(root))
     problems.extend(doc_path_problems(root))
     problems.extend(github_template_problems(root))
     problems.extend(github_url_problems(root))
@@ -162,6 +163,74 @@ def version_problems(root, size, shots, crates, rows):
                 f"RELEASE_CHECKLIST snapshot claims {m.group(1)} {label},"
                 f" source is {actual}"
             )
+    return problems
+
+
+def changelog_problems(root):
+    """CHANGELOG structure: [Unreleased] first, version headings
+    unique, dated releases semver- and date-descending with valid
+    ISO dates, and a section for the current crate version. A
+    duplicated heading or out-of-order release silently corrupts
+    the release record the checklist and draft notes point at.
+    Non-version sections (e.g. [Pre-0.1.0 development notes]) are
+    allowed anywhere after [Unreleased]."""
+    import datetime
+
+    problems = []
+    text = (root / "CHANGELOG.md").read_text()
+    headings = re.findall(r"^## \[([^\]]+)\](?: - (.+?))?\s*$", text, re.M)
+    if not headings:
+        return ["CHANGELOG has no ## [..] section headings"]
+    if headings[0][0] != "Unreleased":
+        problems.append(
+            f"CHANGELOG first section is [{headings[0][0]}], not [Unreleased]"
+        )
+    seen = set()
+    for label, _ in headings:
+        if label in seen:
+            problems.append(f"CHANGELOG has duplicate section [{label}]")
+        seen.add(label)
+    dated = []  # (semver tuple, date, label) in file order
+    unreleased_versions = []
+    for label, suffix in headings:
+        if not re.fullmatch(r"\d+\.\d+\.\d+", label):
+            continue
+        semver = tuple(int(p) for p in label.split("."))
+        if suffix == "unreleased":
+            unreleased_versions.append((semver, label))
+            continue
+        try:
+            day = datetime.date.fromisoformat(suffix or "")
+        except ValueError:
+            problems.append(
+                f"CHANGELOG [{label}] suffix {suffix!r} is neither"
+                " 'unreleased' nor a valid ISO date"
+            )
+            continue
+        dated.append((semver, day, label))
+    for (v1, d1, l1), (v2, d2, l2) in zip(dated, dated[1:]):
+        if v2 >= v1:
+            problems.append(
+                f"CHANGELOG dated releases out of order: [{l1}]"
+                f" before [{l2}]"
+            )
+        if d2 > d1:
+            problems.append(
+                f"CHANGELOG release dates out of order: [{l1}] {d1}"
+                f" before [{l2}] {d2}"
+            )
+    for semver, label in unreleased_versions:
+        for dated_semver, _, dated_label in dated:
+            if semver <= dated_semver:
+                problems.append(
+                    f"CHANGELOG unreleased [{label}] is not newer than"
+                    f" dated [{dated_label}]"
+                )
+    version = app_version(root)
+    if version is not None and version not in seen:
+        problems.append(
+            f"CHANGELOG has no section for current version {version}"
+        )
     return problems
 
 
@@ -432,6 +501,24 @@ def self_test():
         )
         problems = version_problems(root, 451, 1979, 51, 40)
         assert len(problems) == 2, problems
+        # Changelog structure pin: ordered unique sections pass;
+        # duplicate, out-of-order, bad-date, and missing-current
+        # each fail.
+        (root / "CHANGELOG.md").write_text(
+            "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - unreleased\n\n"
+            "## [0.1.3] - 2026-12-14\n\n## [Pre-0.1.0 notes]\n\n"
+            "## [0.1.0] - 2026-12-13\n"
+        )
+        assert changelog_problems(root) == []
+        (root / "CHANGELOG.md").write_text(
+            "# Changelog\n\n## [0.1.0] - 2026-12-13\n\n"
+            "## [0.1.3] - 2026-13-40\n\n## [0.1.3] - 2026-12-14\n"
+        )
+        problems = changelog_problems(root)
+        # not-Unreleased-first, duplicate [0.1.3], bad date,
+        # version+date out of order (0.1.0 before 0.1.3),
+        # missing [0.2.0]
+        assert len(problems) == 6, problems
     return True
 
 
