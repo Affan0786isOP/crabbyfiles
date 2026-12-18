@@ -17,9 +17,18 @@
 #                                     refusal reason
 #   crabby-snapshot-setup --apply     stage the snapper config
 #                                     (root, installed system)
+#   crabby-snapshot-setup --boot-apply
+#                                     systemd oneshot entry point:
+#                                     stage on first boot of an
+#                                     installed btrfs system, skip
+#                                     (exit 0, reason logged) when
+#                                     not applicable, so the unit
+#                                     never fails a normal boot
 #
-# Exit codes: 0 ready / plan would proceed / applied; 1 must
-# run as root (--apply) or a write failed; 2 usage; 3 not
+# Exit codes: 0 ready / plan would proceed / applied /
+# boot-apply staged, repaired, already ready, or skipped as
+# not applicable; 1 must run as root (--apply/--boot-apply)
+# or a write failed; 2 usage; 3 not
 # configured (--status is a probe: 0 only when a snapshot tool
 # is ready, 3 when none is), plan would refuse, or --apply
 # refused (live session, non-btrfs root, snapper missing,
@@ -64,7 +73,7 @@ SNAPSHOTS_DIR="$PREFIX/.snapshots"
 TIMESHIFT_JSON="$ETC_DIR/timeshift/timeshift.json"
 
 usage() {
-  echo "usage: crabby-snapshot-setup [--status | --plan | --apply]" >&2
+  echo "usage: crabby-snapshot-setup [--status | --plan | --apply | --boot-apply]" >&2
   exit 2
 }
 
@@ -73,7 +82,7 @@ case "$#" in
   0) ;;
   1)
     case "$1" in
-      --status|--plan|--apply) MODE="$1" ;;
+      --status|--plan|--apply|--boot-apply) MODE="$1" ;;
       *) usage ;;
     esac
     ;;
@@ -230,6 +239,11 @@ print_status() {
 # (symlinks before enumerating a directory, so a symlinked
 # configs dir is refused by name, never followed).
 check_apply() {
+  # $1 = "repair" (boot-apply completing an interrupted staging:
+  # a snapper config exists but /.snapshots does not) skips only
+  # the existing-entry refusal; every other guard still applies
+  # and the existing config bytes are never touched.
+  REPAIR="${1:-}"
   REFUSAL_REASON=""
   REFUSAL_RC=3
   if [ "$(uid_now)" != "0" ]; then
@@ -282,7 +296,7 @@ check_apply() {
     REFUSAL_REASON=".snapshots exists and is not a directory: $SNAPSHOTS_DIR"
     return 1
   fi
-  if [ -d "$CONFIGS_DIR" ]; then
+  if [ -d "$CONFIGS_DIR" ] && [ -z "$REPAIR" ]; then
     if [ ! -r "$CONFIGS_DIR" ] || [ ! -x "$CONFIGS_DIR" ]; then
       REFUSAL_REASON="snapper configs directory is not readable: $CONFIGS_DIR"
       return 1
@@ -410,6 +424,55 @@ EOF
   exit 0
 }
 
+# Boot entry point (crabby-snapshot-setup.service). A refusal
+# that simply means "not applicable here" (live, recovery or
+# smoke boot, non-btrfs root, snapper absent, timeshift already
+# configured) is a logged skip at exit 0: the unit runs on every
+# boot of every install and must not mark ext4/live boots
+# failed. Only a real failure (non-root, a write that failed)
+# exits 1. Idempotent: once staged, later boots log already
+# ready and write nothing; an interrupted staging (config
+# written, /.snapshots missing) is completed, config untouched.
+boot_apply() {
+  BOOT_CMDLINE=$(bounded_read "$CMDLINE_FILE" 16384) || BOOT_CMDLINE=""
+  BOOT_CMDLINE=$(printf '%s' "$BOOT_CMDLINE" | tr '\t\r\n' '   ')
+  case " $BOOT_CMDLINE " in
+    *" crabby.recovery=1 "*|*" crabby.smoke=1 "*)
+      echo "snapshot setup: boot: skipped (recovery/smoke boot)"
+      exit 0
+      ;;
+  esac
+  if snapper_config_present && snapshots_ready; then
+    echo "snapshot setup: boot: already ready (snapper); nothing written"
+    exit 0
+  fi
+  if [ -f "$TIMESHIFT_JSON" ]; then
+    echo "snapshot setup: boot: already ready (timeshift); snapper not staged"
+    exit 0
+  fi
+  if snapper_config_present && ! snapshots_ready; then
+    if check_apply repair; then
+      umask 022
+      ensure_dir "$SNAPSHOTS_DIR" 0750 || {
+        echo "snapshot setup: boot: failed to create directory $SNAPSHOTS_DIR" >&2
+        exit 1
+      }
+      echo "snapshot setup: boot: repaired interrupted staging (.snapshots created, existing config untouched; subvolume conversion still owed)"
+      exit 0
+    fi
+    echo "snapshot setup: boot: skipped ($REFUSAL_REASON)"
+    [ "$REFUSAL_RC" = "1" ] && exit 1
+    exit 0
+  fi
+  if ! check_apply; then
+    echo "snapshot setup: boot: skipped ($REFUSAL_REASON)"
+    [ "$REFUSAL_RC" = "1" ] && exit 1
+    exit 0
+  fi
+  echo "snapshot setup: boot: staging snapper config on installed btrfs root"
+  apply_setup
+}
+
 case "$MODE" in
   --status)
     print_status
@@ -430,5 +493,8 @@ case "$MODE" in
       exit "$REFUSAL_RC"
     fi
     apply_setup
+    ;;
+  --boot-apply)
+    boot_apply
     ;;
 esac

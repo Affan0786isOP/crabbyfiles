@@ -287,6 +287,7 @@ for f in \
   "$CFG/includes.binary/boot/grub/themes/crabby/background.png" \
   "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" \
   "$CFG/includes.chroot/etc/systemd/system/crabby-boot-smoke.service" \
+  "$CFG/includes.chroot/etc/systemd/system/crabby-snapshot-setup.service" \
   "$DISTRO/qemu-boot-test.sh" \
   "$DISTRO/qemu-persistence-test.sh" \
   "$DISTRO/check-persistence.py" \
@@ -2030,8 +2031,83 @@ for bad_args in "--bogus" "--status extra" "--status --status" \
   set -e
   snap_rc 2 "args [$bad_args]"
 done
+# Boot wiring: the systemd oneshot is enabled, gated off
+# recovery/smoke boots, and runs --boot-apply, which skips
+# (rc0, unwritten) where staging does not apply instead of
+# failing every ext4/live boot, stages once on an installed
+# btrfs root, is idempotent, and repairs an interrupted
+# staging (config present, .snapshots missing) without
+# touching the existing config bytes.
+SNAP_UNIT="$CFG/includes.chroot/etc/systemd/system/crabby-snapshot-setup.service"
+grep -qx 'ExecStart=/usr/local/bin/crabby-snapshot-setup --boot-apply' \
+  "$SNAP_UNIT" || err "snapshot-setup unit does not run --boot-apply"
+grep -qx 'ConditionKernelCommandLine=!crabby.recovery=1' "$SNAP_UNIT" \
+  || err "snapshot-setup unit not gated off recovery boots"
+grep -qx 'ConditionKernelCommandLine=!crabby.smoke=1' "$SNAP_UNIT" \
+  || err "snapshot-setup unit not gated off smoke boots"
+grep -qx 'WantedBy=multi-user.target' "$SNAP_UNIT" \
+  || err "snapshot-setup unit not wanted by multi-user.target"
+[ -L "$CFG/includes.chroot/etc/systemd/system/multi-user.target.wants/crabby-snapshot-setup.service" ] \
+  || err "snapshot-setup unit not enabled (multi-user.target.wants symlink missing)"
+snap_prefix root-boot-ext4
+SNAP_FSTYPE=ext4; SNAP_MOUNTS="$SNAP_TMP/mounts-ext4"
+snap_run --boot-apply
+snap_rc 0 "boot-apply ext4 skip"
+snap_line 'boot: skipped' "boot-apply ext4 skip"
+snap_unwritten "boot-apply ext4 skip"
+snap_prefix root-boot-live
+SNAP_CMDLINE="$SNAP_TMP/cmdline-live"
+snap_run --boot-apply
+snap_rc 0 "boot-apply live skip"
+snap_line 'boot: skipped' "boot-apply live skip"
+snap_unwritten "boot-apply live skip"
+printf 'root=UUID=fixture crabby.recovery=1 quiet\n' \
+  > "$SNAP_TMP/cmdline-recovery"
+snap_prefix root-boot-recovery
+SNAP_CMDLINE="$SNAP_TMP/cmdline-recovery"
+snap_run --boot-apply
+snap_rc 0 "boot-apply recovery skip"
+snap_line 'boot: skipped (recovery/smoke boot)' "boot-apply recovery skip"
+snap_unwritten "boot-apply recovery skip"
+snap_prefix root-boot-btrfs
+snap_run --boot-apply
+snap_rc 0 "boot-apply btrfs stages"
+snap_line 'boot: staging' "boot-apply btrfs stages"
+[ -f "$SNAP_PREFIX/etc/snapper/configs/root" ] \
+  || err "boot-apply btrfs wrote no snapper root config"
+[ -d "$SNAP_PREFIX/.snapshots" ] \
+  || err "boot-apply btrfs created no .snapshots dir"
+cp "$SNAP_PREFIX/etc/snapper/configs/root" "$SNAP_TMP/boot-config-before"
+snap_run --boot-apply
+snap_rc 0 "boot-apply second boot idempotent"
+snap_line 'boot: already ready (snapper)' "boot-apply second boot"
+cmp -s "$SNAP_PREFIX/etc/snapper/configs/root" \
+  "$SNAP_TMP/boot-config-before" \
+  || err "boot-apply second boot changed the existing config"
+rmdir "$SNAP_PREFIX/.snapshots"
+snap_run --boot-apply
+snap_rc 0 "boot-apply repairs interrupted staging"
+snap_line 'boot: repaired interrupted staging' "boot-apply repair"
+[ -d "$SNAP_PREFIX/.snapshots" ] \
+  || err "boot-apply repair created no .snapshots dir"
+cmp -s "$SNAP_PREFIX/etc/snapper/configs/root" \
+  "$SNAP_TMP/boot-config-before" \
+  || err "boot-apply repair changed the existing config"
+snap_prefix root-boot-timeshift
+mkdir -p "$SNAP_PREFIX/etc/timeshift"
+printf '{"backup_device_uuid": "fixture-uuid"}\n' \
+  > "$SNAP_PREFIX/etc/timeshift/timeshift.json"
+snap_run --boot-apply
+snap_rc 0 "boot-apply timeshift already ready"
+snap_line 'boot: already ready (timeshift)' "boot-apply timeshift"
+snap_unwritten "boot-apply timeshift"
+snap_prefix root-boot-nonroot
+SNAP_UID=1000
+snap_run --boot-apply
+snap_rc 1 "boot-apply non-root fails"
+snap_unwritten "boot-apply non-root"
 rm -rf "$SNAP_TMP"
-echo "snapshot setup: status/plan/apply staging gated (ext4/live/non-root/absent/existing-config/symlink refused unwritten, btrfs config+.snapshots staged, timeshift ready, fifo/strict-args safe)"
+echo "snapshot setup: status/plan/apply staging gated (ext4/live/non-root/absent/existing-config/symlink refused unwritten, btrfs config+.snapshots staged, timeshift ready, fifo/strict-args safe); boot unit wired (--boot-apply skips rc0 ext4/live/recovery, stages once, idempotent, repairs interrupted staging)"
 
 # --- recovery boot status (read-only probe, plan + refusals) ---
 REC_STATUS="$CFG/includes.chroot/usr/local/bin/crabby-recovery-status"
