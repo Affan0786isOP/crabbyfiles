@@ -338,7 +338,15 @@ refuse to launch, and `assoc decide` stays decision-only.
   after prepare would only see `vfio-pci`. Dry-run by default.
   Evidence is fixture sysfs trees plus a fake `modprobe`; no
   real host driver has been unbound and no real passthrough
-  run is verified.
+  run is verified. Passthrough is wired into the VM spec/plan:
+  `vm-plan`/`vm-run --vfio-device ADDR [--vfio-primary ADDR]`
+  (persisted in the VM registry as `vfio-device`/`vfio-primary`
+  lines) plans the `vfio-pci` fragments only after the
+  whole-group/boot-VGA check against probed IOMMU groups — a
+  passthrough spec planned without groups, or without KVM, is
+  refused — and `vm-run --execute` refuses while a device is
+  not yet bound to `vfio-pci`, naming the `vfio prepare` step.
+  Plan-level only; no live passthrough VM is verified.
   Looking Glass (`looking_glass.rs`, CLI `looking-glass plan`):
   IVSHMEM shared-memory sizing from resolution (1920x1080 ->
   32 MiB, 2560x1440 -> 64, 3840x2160 -> 128), the QEMU

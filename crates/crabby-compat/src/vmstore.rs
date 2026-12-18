@@ -17,6 +17,7 @@
 //! plan runs on, not on the stored spec.
 
 use crate::textfmt::{esc, unesc};
+use crate::vfio::PciAddress;
 use crate::vm::{
     validate_vm_spec, GuestOs, HostCaps, NetworkMode, SeamlessVmSpec, SharedFolder,
     SharedFolderBackend,
@@ -151,6 +152,12 @@ impl VmRegistry {
                 flag(vm.want_kvm),
                 esc(&vm.disk_path.to_string_lossy()),
             ));
+            for addr in &vm.vfio_devices {
+                out.push_str(&format!("vfio-device\t{}\t{}\n", esc(&vm.name), addr));
+            }
+            if let Some(primary) = vm.vfio_primary_gpu {
+                out.push_str(&format!("vfio-primary\t{}\t{}\n", esc(&vm.name), primary));
+            }
             for folder in &vm.shared_folders {
                 out.push_str(&format!(
                     "share\t{}\t{}\t{}\t{}\t{}\n",
@@ -187,6 +194,11 @@ impl VmRegistry {
                     }
                     _ => skipped += 1,
                 },
+                Some("vfio-device") | Some("vfio-primary") => {
+                    if !parse_vfio_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
                 Some("share") => {
                     if !parse_share_line(&fields, &mut registry) {
                         skipped += 1;
@@ -239,8 +251,39 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         drag_and_drop: flag_at(2)?,
         network,
         want_kvm: flag_at(3)?,
+        vfio_devices: Vec::new(),
+        vfio_primary_gpu: None,
         disk_path: PathBuf::from(unesc(fields[8])),
     })
+}
+
+fn parse_vfio_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    let Ok(addr) = PciAddress::parse(fields[2]) else {
+        return false;
+    };
+    match fields[0] {
+        "vfio-device" => {
+            if vm.vfio_devices.len() >= 16 || vm.vfio_devices.contains(&addr) {
+                return false;
+            }
+            vm.vfio_devices.push(addr);
+            true
+        }
+        _ => {
+            if vm.vfio_primary_gpu.is_some() {
+                return false;
+            }
+            vm.vfio_primary_gpu = Some(addr);
+            true
+        }
+    }
 }
 
 fn parse_share_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
@@ -391,6 +434,7 @@ mod tests {
         assert_eq!(win.disk_path, PathBuf::from("/vm/windows-apps.qcow2"));
         assert_eq!(win.shared_folders.len(), 1);
         assert!(win.shared_folders[0].read_only);
+        assert!(win.vfio_devices.is_empty() && win.vfio_primary_gpu.is_none());
         let lin = loaded.get("linux-dev").unwrap();
         assert_eq!(lin.network, NetworkMode::HostOnly);
         assert!(!lin.shared_clipboard);
@@ -453,5 +497,41 @@ mod tests {
         }
         assert!(save_vm_registry_file(&dir, &registry).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn vfio_lines_round_trip_and_hostile_lines_skip() {
+        let mut registry = VmRegistry::new();
+        let mut gpu = spec("gpu-vm");
+        gpu.vfio_devices = vec![
+            PciAddress::parse("01:00.0").unwrap(),
+            PciAddress::parse("01:00.1").unwrap(),
+        ];
+        gpu.vfio_primary_gpu = Some(PciAddress::parse("01:00.0").unwrap());
+        registry.add(gpu).unwrap();
+        let text = format!(
+            "{}vfio-device\tghost\t0000:03:00.0\n\
+             vfio-device\tgpu-vm\tnot-an-addr\n\
+             vfio-device\tgpu-vm\t0000:01:00.0\n\
+             vfio-primary\tgpu-vm\t0000:01:00.1\n",
+            registry.to_text()
+        );
+        let (loaded, skipped) = VmRegistry::parse(&text);
+        assert_eq!(skipped, 4, "ghost, bad addr, duplicate, second primary");
+        let vm = loaded.get("gpu-vm").unwrap();
+        assert_eq!(vm.vfio_devices.len(), 2);
+        assert_eq!(
+            vm.vfio_primary_gpu,
+            Some(PciAddress::parse("01:00.0").unwrap())
+        );
+        // A primary outside the device list invalidates the spec.
+        let text = format!(
+            "{}vfio-primary\tkeep\t0000:09:00.0\n",
+            VmRegistry {
+                vms: vec![spec("keep")]
+            }
+            .to_text()
+        );
+        let (loaded, skipped) = VmRegistry::parse(&text);
+        assert!(loaded.vms.is_empty() && skipped == 1);
     }
 }

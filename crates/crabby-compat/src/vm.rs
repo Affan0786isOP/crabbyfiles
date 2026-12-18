@@ -10,6 +10,7 @@
 //! tools on Windows) — the plan lists that as an explicit step
 //! instead of pretending the host side alone is seamless.
 
+use crate::vfio::{plan_passthrough, IommuGroup, PassthroughRequest, PciAddress};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +90,13 @@ pub struct SeamlessVmSpec {
     /// Request KVM acceleration; validation downgrades honestly
     /// when `/dev/kvm` is absent instead of failing the plan.
     pub want_kvm: bool,
+    /// PCI devices to pass through via VFIO (empty = none).
+    /// Planning re-validates the whole IOMMU group against
+    /// probed groups; devices must be bound to `vfio-pci`
+    /// (`vfio prepare`) before QEMU starts.
+    pub vfio_devices: Vec<PciAddress>,
+    /// Device marked `x-vga=on`; must be in `vfio_devices`.
+    pub vfio_primary_gpu: Option<PciAddress>,
 }
 
 impl SeamlessVmSpec {
@@ -106,6 +114,8 @@ impl SeamlessVmSpec {
             drag_and_drop: true,
             network: NetworkMode::Nat,
             want_kvm: true,
+            vfio_devices: Vec::new(),
+            vfio_primary_gpu: None,
         }
     }
 }
@@ -333,6 +343,32 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
             }
         }
     }
+    if spec.vfio_devices.len() > 16 {
+        v.errors.push(format!(
+            "{} VFIO devices requested (max 16)",
+            spec.vfio_devices.len()
+        ));
+    }
+    let mut seen_vfio: Vec<PciAddress> = Vec::new();
+    for addr in &spec.vfio_devices {
+        if seen_vfio.contains(addr) {
+            v.errors.push(format!("VFIO device {addr} requested twice"));
+        }
+        seen_vfio.push(*addr);
+    }
+    if let Some(primary) = spec.vfio_primary_gpu {
+        if !spec.vfio_devices.contains(&primary) {
+            v.errors.push(format!(
+                "VFIO primary GPU {primary} is not in the passthrough device list"
+            ));
+        }
+    }
+    if !spec.vfio_devices.is_empty() && !spec.want_kvm {
+        v.errors.push(
+            "VFIO passthrough needs KVM; --no-kvm (software emulation) cannot pass devices through"
+                .into(),
+        );
+    }
     if spec.want_kvm && !host.kvm_available {
         v.warnings.push(
             "KVM not available (/dev/kvm missing): plan falls back to \
@@ -381,6 +417,20 @@ pub fn build_vm_plan(
     spec: &SeamlessVmSpec,
     host: &HostCaps,
     qemu_binary: &str,
+) -> Result<VmPlan, VmValidation> {
+    build_vm_plan_with_iommu(spec, host, qemu_binary, &[])
+}
+
+/// [`build_vm_plan`] with probed IOMMU groups. Required when the
+/// spec requests VFIO devices: the whole-group / boot-VGA rules
+/// can only be checked against the real groups, so a passthrough
+/// spec planned without groups is refused rather than planned
+/// unverified.
+pub fn build_vm_plan_with_iommu(
+    spec: &SeamlessVmSpec,
+    host: &HostCaps,
+    qemu_binary: &str,
+    iommu_groups: &[IommuGroup],
 ) -> Result<VmPlan, VmValidation> {
     let validation = validate_vm_spec(spec, host);
     if !validation.is_ok() {
@@ -511,6 +561,43 @@ pub fn build_vm_plan(
         }
     }
 
+    let mut vfio_steps: Vec<String> = Vec::new();
+    if !spec.vfio_devices.is_empty() {
+        if !kvm {
+            let mut v = validation.clone();
+            v.errors.push(
+                "VFIO passthrough needs KVM, but /dev/kvm is unavailable on this host".into(),
+            );
+            return Err(v);
+        }
+        let request = PassthroughRequest {
+            devices: spec.vfio_devices.clone(),
+            primary_gpu: spec.vfio_primary_gpu,
+            romfiles: Default::default(),
+        };
+        match plan_passthrough(&request, iommu_groups) {
+            Ok(passthrough) => {
+                argv.extend(passthrough.qemu_args.iter().cloned());
+                warnings.extend(passthrough.warnings.iter().cloned());
+                let addrs: Vec<String> = spec.vfio_devices.iter().map(|a| a.to_string()).collect();
+                vfio_steps.push(format!(
+                    "VFIO passthrough for {}: bind the devices to vfio-pci first \
+                     (crabby-compat vfio prepare {} --state FILE --execute), and \
+                     restore the host drivers after the VM exits \
+                     (crabby-compat vfio restore --state FILE --execute); \
+                     vm-run --execute refuses while a device is not on vfio-pci",
+                    addrs.join(", "),
+                    addrs.join(" ")
+                ));
+            }
+            Err(errors) => {
+                let mut v = validation.clone();
+                v.errors.extend(errors);
+                return Err(v);
+            }
+        }
+    }
+
     let mut steps = vec![
         format!(
             "Create the disk image if missing: qemu-img create -f qcow2 {} {}G (not run by Crabby)",
@@ -568,6 +655,7 @@ pub fn build_vm_plan(
     } else {
         "Drag-and-drop disabled in spec and no vdagent channel is planned".into()
     });
+    steps.extend(vfio_steps);
     if spec.shared_folders.is_empty() {
         steps.push("No shared folders: guest has no host filesystem access by default".into());
     }
@@ -1176,5 +1264,48 @@ mod tests {
             Some(dir.join("virtiofsd"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn vfio_devices_plan_through_iommu_groups() {
+        use crate::vfio::{IommuGroup, PciDevice};
+        let dev = |addr: &str, class: u32| PciDevice {
+            address: PciAddress::parse(addr).unwrap(),
+            vendor_id: 0x10de,
+            device_id: 0x1234,
+            class_code: class,
+            driver: Some("vfio-pci".into()),
+            boot_vga: false,
+        };
+        let groups = vec![IommuGroup {
+            id: 12,
+            devices: vec![dev("0000:01:00.0", 0x030000), dev("0000:01:00.1", 0x040300)],
+        }];
+        let mut spec = SeamlessVmSpec::windows_default("gpu-vm", PathBuf::from("/vm/gpu.qcow2"));
+        spec.vfio_devices = vec![
+            PciAddress::parse("01:00.0").unwrap(),
+            PciAddress::parse("01:00.1").unwrap(),
+        ];
+        spec.vfio_primary_gpu = Some(PciAddress::parse("01:00.0").unwrap());
+        // Without probed groups the passthrough spec is refused,
+        // never planned unverified.
+        assert!(build_vm_plan(&spec, &host(), "qemu").is_err());
+        let plan = build_vm_plan_with_iommu(&spec, &host(), "qemu-system-x86_64", &groups).unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(joined.contains("vfio-pci,host=01:00.0"), "{joined}");
+        assert!(joined.contains("x-vga=on"), "{joined}");
+        assert!(plan.steps.iter().any(|s| s.contains("vfio prepare")));
+        // Split group refused naming the sibling.
+        spec.vfio_devices.pop();
+        let err = build_vm_plan_with_iommu(&spec, &host(), "qemu", &groups).unwrap_err();
+        assert!(
+            err.errors.iter().any(|e| e.contains("0000:01:00.1")),
+            "{err:?}"
+        );
+        // Primary outside the list and --no-kvm are structural errors.
+        spec.vfio_primary_gpu = Some(PciAddress::parse("02:00.0").unwrap());
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+        spec.vfio_primary_gpu = None;
+        spec.want_kvm = false;
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
     }
 }
