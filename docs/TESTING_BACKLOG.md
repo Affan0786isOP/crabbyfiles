@@ -1572,6 +1572,17 @@ app, the testing still owed before the app can be called done.
       crabby-shell 925 lib + 18 bin offline (14 new loop
       tests); fixture/seam evidence only, CLI smoke
       --once --dry-run in isolated env
+- [x] Complete-OS applet consumers round 8 (2026-12-18,
+      glint): packaged systemd user unit
+      `packaging/linux/systemd/crabby-session-services.service`
+      defaults to `--dry-run` (real blank/lock/suspend only
+      via explicit drop-in; Balanced defaults are nonzero),
+      activity seam `%t/crabby-session/activity.seam` with
+      guarded `--touch-activity` producer mode in the CLI
+      (strict conflicts, symlink/non-regular refusal,
+      0600 create); unit pins + mutation fixtures in
+      test-packaging. Fixture/seam evidence only, no systemd
+      user session run
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
@@ -1581,7 +1592,8 @@ app, the testing still owed before the app can be called done.
       `explorer_view_defaults`, session loop driving
       `session_services` with real input-device activity
       and blank/lock/suspend on a live session (runner +
-      CLI landed round 7, activity is seam-file only), family session
+      CLI landed round 7, packaged dry-run unit + touch
+      producer round 8, activity is seam-file only), family session
       watcher observing a real login, policy audit written
       by the real agent facade,
       per-module rendered proof that backend state shows
