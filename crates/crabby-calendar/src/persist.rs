@@ -423,6 +423,14 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
                 escape(attendee)
             ));
         }
+        for (address, partstat) in &event.attendee_partstats {
+            out.push_str(&format!(
+                "attendee-state\t{}\t{}\t{}\n",
+                escape(&event.id),
+                escape(address),
+                escape(partstat)
+            ));
+        }
     }
     out
 }
@@ -823,6 +831,19 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     .unwrap()
                     .attendees
                     .push(attendee);
+            }
+            "attendee-state" if fields.len() == 4 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let address = unescape(fields[2]).map_err(&at)?;
+                let partstat = unescape(fields[3]).map_err(&at)?;
+                let event = store
+                    .events
+                    .iter_mut()
+                    .find(|e| e.id == id)
+                    .unwrap();
+                if event.attendee_partstats.len() < 5_000 {
+                    event.attendee_partstats.push((address, partstat));
+                }
             }
             other => {
                 return Err(at(fmt_err(format!(

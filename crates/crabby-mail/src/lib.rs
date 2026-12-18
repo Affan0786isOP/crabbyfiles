@@ -146,6 +146,18 @@ pub use outbox_planner::{
     MAX_OUTBOX_AGE_SECS, MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_ID_BYTES, MAX_OUTBOX_MESSAGE_BYTES,
     MAX_OUTBOX_PLAN_ENTRIES, MAX_OUTBOX_RECIPIENTS,
 };
+pub mod openpgp;
+pub use openpgp::{
+    assess_message, build_autocrypt_header, build_encrypted_mime, build_signed_mime, clearsign,
+    contains_armor, decrypt_encrypted_mime, decrypt_message, encrypt_symmetric, encrypt_to,
+    encrypt_to_bytes, export_public_key, export_secret_key, fingerprint_grouped, generate_key,
+    key_summary, parse_armor, parse_autocrypt_header, parse_keys, parse_packets, parse_pgp_mime,
+    protect_key, revoke_key, sign_detached, sign_inline, unlock_key, verify_clearsigned,
+    verify_detached, verify_signed_mime, AeadMode, ArmorBlock, ArmorKind, AutocryptHeader,
+    DecryptedMessage, EncryptOptions, ImportReport, KeyComponent, KeyStatus, KeyTrust, Keyring,
+    MessageSecurity, MessageSecurityKind, MimeSecurity, Packet, PgpCipher, PgpError, PgpHash,
+    PgpKey, PgpResult, PublicMaterial, SigVerdict, SigVerdictKind, Signature, Subkey, UserId,
+};
 pub mod search_index;
 pub mod threading;
 pub use conversation::{
@@ -5773,6 +5785,10 @@ pub enum ViewChoice {
     /// Reading pane on a calendar-invite message with the
     /// RSVP card (render/demo surface).
     Invite,
+    /// Reading pane on an OpenPGP-signed message with the
+    /// verification banner (render/demo surface; demo key
+    /// generated in memory, nothing contacted).
+    Pgp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5845,6 +5861,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "foldercounts" => ViewChoice::FolderCounts,
                     "accounts" => ViewChoice::Accounts,
                     "invite" => ViewChoice::Invite,
+                    "pgp" => ViewChoice::Pgp,
                     _ => {
                         return Err(format!(
                         "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
@@ -5877,6 +5894,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "foldercounts" => ViewChoice::FolderCounts,
                     "accounts" => ViewChoice::Accounts,
                     "invite" => ViewChoice::Invite,
+                    "pgp" => ViewChoice::Pgp,
                     _ => {
                         return Err(format!(
                         "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"

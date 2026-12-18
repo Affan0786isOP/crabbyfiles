@@ -6325,6 +6325,32 @@ fn build_app(args: &Args) -> Result<App, String> {
             ));
         }
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        // Leap-15: scheduling messages (METHOD:...) go through
+        // the iTIP inbox — SEQUENCE ordering, organizer checks,
+        // RSVP recording — instead of plain import.
+        if crabby_calendar::extract_method(&text).is_some() {
+            if store.calendar("imported").is_none() {
+                store.add_calendar(Calendar::new("imported", "Imported", "#2563EB"));
+            }
+            let my_address = std::env::var("CRABBY_CAL_EMAIL").unwrap_or_default();
+            let outcomes = crabby_calendar::apply_itip(
+                &mut store,
+                &text,
+                "imported",
+                &my_address,
+                now_utc(),
+            )
+            .map_err(|e| format!("{path}: {e}"))?;
+            status = outcomes
+                .iter()
+                .map(|o| o.summary.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            if let Some(path) = &store_path {
+                save_store_with_meta(&store, &meta, path)
+                    .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
+            }
+        } else {
         let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
             .map_err(|e| format!("{path}: {e}"))?;
         if store_path.is_some() {
@@ -6359,6 +6385,7 @@ fn build_app(args: &Args) -> Result<App, String> {
                 store.add_event(event);
             }
             status = locale.fill(locale.imported_memory_template, &[&n.to_string(), &name]);
+        }
         }
     }
 

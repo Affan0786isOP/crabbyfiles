@@ -336,12 +336,38 @@ pub fn attendees_of(event: &Event) -> Vec<Attendee> {
         if out.len() >= MAX_ATTENDEES {
             break;
         }
-        let attendee = Attendee::new(raw.clone());
+        let mut attendee = Attendee::new(raw.clone());
+        // Leap-15: durable RSVP state stored on the event.
+        if let Some((_, partstat)) = event
+            .attendee_partstats
+            .iter()
+            .find(|(a, _)| a.eq_ignore_ascii_case(raw))
+        {
+            if let Some(parsed) = PartStat::from_ics(partstat) {
+                attendee.partstat = parsed;
+            }
+        }
         if !out.iter().any(|a: &Attendee| a.is(&attendee.address)) {
             out.push(attendee);
         }
     }
     out
+}
+
+/// Write rich attendee RSVP states back onto the event's
+/// durable storage (Leap-15). NEEDS-ACTION entries are
+/// dropped (absence means needs-action).
+pub fn store_attendee_states(event: &mut Event, attendees: &[Attendee]) {
+    event.attendees = attendees
+        .iter()
+        .take(MAX_ATTENDEES)
+        .map(|a| a.address.clone())
+        .collect();
+    event.attendee_partstats = attendees
+        .iter()
+        .filter(|a| a.partstat != PartStat::NeedsAction)
+        .map(|a| (a.address.clone(), a.partstat.ics_name().to_string()))
+        .collect();
 }
 
 /// Response tally for the event detail surface.
