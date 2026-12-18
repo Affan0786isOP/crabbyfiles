@@ -113,6 +113,10 @@ cp "$repo_root/docs/SHELL_INTEGRATION.md" "$stage_dir/docs/"
 zip_path="$dist_dir/$stage_name.zip"
 rm -f "$zip_path"
 (cd "$dist_dir" && zip -qr "$zip_path" "$stage_name")
+# Remove the stage dir like the linux/macos twins: dist/ is
+# the release directory verify-release.sh checks, and a
+# leftover stage dir reads as an unlisted asset there.
+rm -rf "$stage_dir"
 
 echo "Wrote $zip_path"
 echo "Contents: crabbyfiles.exe, crabby_shell.dll (keep them side by side), LICENSE, README.md, docs/"
