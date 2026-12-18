@@ -31,7 +31,7 @@
 # until that exists. See packaging/macos/INSTALL-MACOS.md.
 set -eu
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
 CATALOG="$ROOT/packaging/suite-apps.tsv"
 VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
     "$ROOT/crates/app/Cargo.toml" | head -n 1)
@@ -67,6 +67,71 @@ BIN=${BIN:-"$ROOT/target/release/crabbyfiles"}
 OUT=${OUT:-"$ROOT/dist"}
 [ -n "$OUT" ] || { echo "output dir must not be empty" >&2; exit 1; }
 if [ -z "$BIN_DIR" ]; then BIN_DIR=$(dirname "$BIN"); fi
+
+# The output dir receives rm -rf of each "<Display>.app" bundle
+# plus mkdir/cp writes: never a system directory, and never
+# reached through a spelling or symlink that hides where the
+# deletion lands (a planted dist/ link in a checkout would
+# delete a same-named bundle inside its target). Doubled
+# slashes and dot components are refused outright; relative
+# dirs are absolutized before the checks. The one exemption is
+# macOS's own /tmp, /var, /etc links to private/*, so mktemp
+# output dirs keep working; the resolved path is then checked
+# against the system list again (/etc/... resolves to
+# /private/etc/... and still refuses).
+check_system_out() { # $1 = absolute output dir
+    case "$1" in
+        /|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|\
+        /home|/lib|/lib/*|/lib64|/lib64/*|/opt|/opt/*|/private|\
+        /private/etc|/private/etc/*|/private/root|/private/root/*|\
+        /private/tmp|/private/var|/proc|/proc/*|/root|/root/*|\
+        /sbin|/sbin/*|/sys|/sys/*|/tmp|/usr|/usr/*|/Users|/var|\
+        /System|/System/*|/Library|/Library/*)
+            echo "error: refusing system directory as output dir: $1" >&2
+            exit 2 ;;
+    esac
+}
+guard_out_dir() { # $1 = output dir; sets GUARDED_OUT
+    _out=$1
+    case "$_out" in
+        ''|-*|*//*|.|..|./*|../*|*/.|*/..|*/./*|*/../*)
+            echo "error: refusing unsafe output dir: '$_out'" >&2; exit 2 ;;
+    esac
+    [ "$_out" = / ] || _out=${_out%/}
+    case "$_out" in
+        /*) ;;
+        *) _out="$(pwd -P)/$_out" ;;
+    esac
+    check_system_out "$_out"
+    _p=""; _rest=${_out#/}
+    while [ -n "$_rest" ]; do
+        case "$_rest" in
+            */*) _comp=${_rest%%/*}; _rest=${_rest#*/} ;;
+            *) _comp=$_rest; _rest="" ;;
+        esac
+        [ -n "$_comp" ] || continue
+        _p="$_p/$_comp"
+        if [ -L "$_p" ]; then
+            case "$_p:$(readlink "$_p")" in
+                /tmp:private/tmp|/var:private/var|/etc:private/etc) ;;
+                *) echo "error: refusing symlinked output dir component: $_p" >&2
+                   exit 2 ;;
+            esac
+        fi
+    done
+    _exist=$_out
+    while [ ! -d "$_exist" ]; do _exist=$(dirname "$_exist"); done
+    _resolved=$(cd "$_exist" 2>/dev/null && pwd -P) || {
+        echo "error: cannot resolve output dir: $_out" >&2; exit 2; }
+    check_system_out "$_resolved${_out#"$_exist"}"
+    if [ -e "$_out" ] && [ ! -d "$_out" ]; then
+        echo "error: output dir exists and is not a directory: $_out" >&2
+        exit 2
+    fi
+    GUARDED_OUT=$_out
+}
+guard_out_dir "$OUT"
+OUT=$GUARDED_OUT
 
 # Is catalog row ($1=id, $2=group) in the requested selection?
 selected() {
