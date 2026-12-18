@@ -1325,6 +1325,26 @@ fn cell_serial_day(value: &CellValue) -> Option<i64> {
     }
 }
 
+/// Inclusive day bounds for a CF time-period rule anchored
+/// at `reference_serial` (Leap-21). Weeks run Sun..Sat like
+/// Excel dynamic filters; `last7Days` is anchor-6..=anchor.
+/// No anchor (imported rule) or unknown period: `None`, so
+/// the rule matches nothing until re-anchored.
+pub fn cf_time_period_bounds(period: &str, reference_serial: Option<i64>) -> Option<(i64, i64)> {
+    let r = reference_serial?;
+    if period == "last7Days" {
+        return Some((r - 6, r));
+    }
+    let kind = DynamicFilterKind::from_xlsx_type(period)?;
+    DynamicFilter {
+        kind,
+        reference_serial: Some(r),
+        val: None,
+        max_val: None,
+    }
+    .day_bounds()
+}
+
 /// Excel serial day for a Unix timestamp at a stated UTC
 /// offset (minutes east). The model still has no clock of
 /// its own: the host/UI supplies `unix_secs` and the offset,
@@ -1740,6 +1760,188 @@ impl CfTextOp {
     }
 }
 
+/// CFVO threshold (Leap-21 colour scales / data bars / icon
+/// sets): Excel's `<cfvo type=... val=.../>`. `value` is the
+/// number/percent/percentile text or formula text; `min`/`max`
+/// carry none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfThresholdKind {
+    Min,
+    Max,
+    Num,
+    Percent,
+    Percentile,
+    Formula,
+}
+
+impl CfThresholdKind {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Num => "num",
+            Self::Percent => "percent",
+            Self::Percentile => "percentile",
+            Self::Formula => "formula",
+        }
+    }
+    pub fn from_token(text: &str) -> Option<Self> {
+        Some(match text {
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "num" => Self::Num,
+            "percent" => Self::Percent,
+            "percentile" => Self::Percentile,
+            "formula" => Self::Formula,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CfThreshold {
+    pub kind: CfThresholdKind,
+    pub value: Option<String>,
+}
+
+impl CfThreshold {
+    pub fn min() -> Self {
+        Self {
+            kind: CfThresholdKind::Min,
+            value: None,
+        }
+    }
+    pub fn max() -> Self {
+        Self {
+            kind: CfThresholdKind::Max,
+            value: None,
+        }
+    }
+    pub fn num(v: f64) -> Self {
+        Self {
+            kind: CfThresholdKind::Num,
+            value: Some(format_number(v)),
+        }
+    }
+    pub fn percent(v: f64) -> Self {
+        Self {
+            kind: CfThresholdKind::Percent,
+            value: Some(format_number(v)),
+        }
+    }
+    pub fn percentile(v: f64) -> Self {
+        Self {
+            kind: CfThresholdKind::Percentile,
+            value: Some(format_number(v)),
+        }
+    }
+    pub fn is_valid(&self) -> bool {
+        match self.kind {
+            CfThresholdKind::Min | CfThresholdKind::Max => self.value.is_none(),
+            CfThresholdKind::Formula => self
+                .value
+                .as_ref()
+                .is_some_and(|v| !v.is_empty() && v.len() <= 1_024),
+            CfThresholdKind::Percent | CfThresholdKind::Percentile => self
+                .value
+                .as_ref()
+                .and_then(|v| v.parse::<f64>().ok())
+                .is_some_and(|v| v.is_finite() && (0.0..=100.0).contains(&v)),
+            CfThresholdKind::Num => self
+                .value
+                .as_ref()
+                .and_then(|v| v.parse::<f64>().ok())
+                .is_some_and(|v| v.is_finite()),
+        }
+    }
+    /// Own-format token: `min`, `num:5`, `percent:50`, ...
+    pub fn encode(&self) -> String {
+        match &self.value {
+            Some(v) => format!("{}:{v}", self.kind.token()),
+            None => self.kind.token().to_string(),
+        }
+    }
+    pub fn decode(text: &str) -> Option<Self> {
+        let (kind, value) = match text.split_once(':') {
+            Some((k, v)) => (CfThresholdKind::from_token(k)?, Some(v.to_string())),
+            None => (CfThresholdKind::from_token(text)?, None),
+        };
+        let t = Self { kind, value };
+        t.is_valid().then_some(t)
+    }
+    pub fn label(&self) -> String {
+        self.encode()
+    }
+}
+
+/// Excel icon-set names this model carries (Leap-21).
+pub const CF_ICON_SETS: &[&str] = &[
+    "3Arrows",
+    "3ArrowsGray",
+    "3Flags",
+    "3TrafficLights1",
+    "3TrafficLights2",
+    "3Signs",
+    "3Symbols",
+    "3Symbols2",
+    "4Arrows",
+    "4ArrowsGray",
+    "4RedToBlack",
+    "4Rating",
+    "4TrafficLights",
+    "5Arrows",
+    "5ArrowsGray",
+    "5Rating",
+    "5Quarters",
+];
+
+/// Icon count of a set name, `None` for an unknown set.
+pub fn cf_icon_count(set: &str) -> Option<usize> {
+    CF_ICON_SETS
+        .contains(&set)
+        .then(|| set.as_bytes()[0] as usize - b'0' as usize)
+}
+
+/// Excel `timePeriod` values (Leap-21).
+pub const CF_TIME_PERIODS: &[&str] = &[
+    "today",
+    "yesterday",
+    "tomorrow",
+    "last7Days",
+    "thisWeek",
+    "lastWeek",
+    "nextWeek",
+    "thisMonth",
+    "lastMonth",
+    "nextMonth",
+];
+
+/// Non-format visual a cell renders with from visual CF
+/// rules (Leap-21): a data bar (fraction 0..=1, colour,
+/// show the value text) and/or an icon (set, index from the
+/// lowest bucket, bucket count, show value).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CfVisual {
+    pub bar: Option<(f64, u32, bool)>,
+    pub icon: Option<(String, usize, usize, bool)>,
+}
+
+impl CfVisual {
+    pub fn is_empty(&self) -> bool {
+        self.bar.is_none() && self.icon.is_none()
+    }
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some((fraction, colour, _)) = self.bar {
+            parts.push(format!("data bar {:.0}% #{colour:06x}", fraction * 100.0));
+        }
+        if let Some((set, index, count, _)) = &self.icon {
+            parts.push(format!("icon {set} {}/{}", index + 1, count));
+        }
+        parts.join(", ")
+    }
+}
+
 /// What a conditional-formatting rule tests (Leap-20).
 /// `CellIs` operands are formula text (`100`, `$B$1`,
 /// `AVERAGE($A$1:$A$9)`), evaluated per cell like Excel.
@@ -1769,6 +1971,37 @@ pub enum CfKind {
         equal: bool,
     },
     Formula(String),
+    /// 2- or 3-stop colour scale (Leap-21): the cell fill is
+    /// interpolated between stop colours by resolved
+    /// threshold position.
+    ColorScale {
+        stops: Vec<(CfThreshold, u32)>,
+    },
+    /// Data bar (Leap-21): bar length is the value's position
+    /// between the resolved min/max thresholds, clamped.
+    DataBar {
+        min: CfThreshold,
+        max: CfThreshold,
+        colour: u32,
+        show_value: bool,
+    },
+    /// Icon set (Leap-21): bucket index from resolved
+    /// thresholds (one per icon, Excel cfvo order).
+    IconSet {
+        set: String,
+        thresholds: Vec<CfThreshold>,
+        reverse: bool,
+        show_value: bool,
+    },
+    /// Date-period rule (Leap-21). The model has no clock:
+    /// `reference_serial` is the explicit anchor day (prompt
+    /// `@date`, UI today, or re-anchor); an imported rule
+    /// without one matches nothing until re-anchored, never
+    /// guessing today.
+    TimePeriod {
+        period: String,
+        reference_serial: Option<i64>,
+    },
 }
 
 /// One conditional-formatting rule over an inclusive range.
@@ -1831,8 +2064,51 @@ impl CfRule {
                 if *equal { " or equal" } else { "" }
             ),
             CfKind::Formula(expr) => format!("formula {expr}"),
+            CfKind::ColorScale { stops } => format!(
+                "colour scale {}",
+                stops
+                    .iter()
+                    .map(|(t, c)| format!("{} #{c:06x}", t.label()))
+                    .collect::<Vec<_>>()
+                    .join(" - ")
+            ),
+            CfKind::DataBar {
+                min,
+                max,
+                colour,
+                show_value,
+            } => format!(
+                "data bar {}..{} #{colour:06x}{}",
+                min.label(),
+                max.label(),
+                if *show_value { "" } else { " (value hidden)" }
+            ),
+            CfKind::IconSet {
+                set,
+                reverse,
+                show_value,
+                ..
+            } => format!(
+                "icon set {set}{}{}",
+                if *reverse { " reversed" } else { "" },
+                if *show_value { "" } else { " (value hidden)" }
+            ),
+            CfKind::TimePeriod {
+                period,
+                reference_serial,
+            } => match reference_serial {
+                Some(r) => {
+                    let (y, m, d) = excel_serial_ymd(*r);
+                    format!("time period {period} anchored {y:04}-{m:02}-{d:02}")
+                }
+                None => format!("time period {period} (no anchor; re-anchor to evaluate)"),
+            },
         };
         format!("{}: {what}", self.reference())
+    }
+
+    pub fn parse(text: &str, lo: CellAddr, hi: CellAddr) -> Option<Self> {
+        Self::parse_at(text, lo, hi, None)
     }
 
     /// Prompt spelling (Data > Conditional): `>100`,
@@ -1842,9 +2118,19 @@ impl CfRule {
     /// each optionally followed by style tokens
     /// `fill:FFC7CE ink:9C0006 bold italic stop`. No style
     /// token means the default light-amber highlight.
-    pub fn parse(text: &str, lo: CellAddr, hi: CellAddr) -> Option<Self> {
+    /// [`Self::parse`] with a host clock anchor for bare
+    /// `time:today` (Leap-21; explicit `@YYYY-MM-DD` wins,
+    /// no anchor refuses rather than guessing).
+    pub fn parse_at(
+        text: &str,
+        lo: CellAddr,
+        hi: CellAddr,
+        reference_serial: Option<i64>,
+    ) -> Option<Self> {
         let mut style = CfStyle::default();
         let mut stop_if_true = false;
+        let mut reverse = false;
+        let mut hide_value = false;
         let mut words: Vec<&str> = Vec::new();
         for word in text.split_whitespace() {
             if let Some(hex) = word.strip_prefix("fill:") {
@@ -1857,16 +2143,101 @@ impl CfRule {
                 style.italic = Some(true);
             } else if word == "stop" {
                 stop_if_true = true;
+            } else if word == "reverse" {
+                reverse = true;
+            } else if word == "hidevalue" {
+                hide_value = true;
             } else {
                 words.push(word);
             }
         }
-        if style.is_empty() {
+        let first = *words.first()?;
+        let visual =
+            first.starts_with("scale:") || first.starts_with("bar:") || first.starts_with("icons:");
+        if style.is_empty() && !visual {
             style.fill = Some(0xFF_E6_99);
             style.ink = Some(0x7F_60_03);
         }
-        let first = *words.first()?;
-        let kind = if let Some(rest) = first.strip_prefix("contains:") {
+        let kind = if let Some(rest) = first.strip_prefix("scale:") {
+            // scale:F8696B-63BE7B or scale:F8696B-FFEB84-63BE7B
+            let colours: Vec<u32> = rest
+                .split('-')
+                .map(|h| {
+                    (h.len() == 6)
+                        .then(|| u32::from_str_radix(h, 16).ok())
+                        .flatten()
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let stops = match colours.as_slice() {
+                [lo_c, hi_c] => vec![(CfThreshold::min(), *lo_c), (CfThreshold::max(), *hi_c)],
+                [lo_c, mid_c, hi_c] => vec![
+                    (CfThreshold::min(), *lo_c),
+                    (CfThreshold::percentile(50.0), *mid_c),
+                    (CfThreshold::max(), *hi_c),
+                ],
+                _ => return None,
+            };
+            CfKind::ColorScale { stops }
+        } else if let Some(rest) = first.strip_prefix("bar:") {
+            let colour = (rest.len() == 6)
+                .then(|| u32::from_str_radix(rest, 16).ok())
+                .flatten()?;
+            CfKind::DataBar {
+                min: CfThreshold::min(),
+                max: CfThreshold::max(),
+                colour,
+                show_value: !hide_value,
+            }
+        } else if let Some(rest) = first.strip_prefix("icons:") {
+            let set = match rest.to_ascii_lowercase().as_str() {
+                "3arrows" => "3Arrows",
+                "3flags" => "3Flags",
+                "3traffic" | "3trafficlights" => "3TrafficLights1",
+                "3symbols" => "3Symbols",
+                "4arrows" => "4Arrows",
+                "4rating" => "4Rating",
+                "4traffic" | "4trafficlights" => "4TrafficLights",
+                "5arrows" => "5Arrows",
+                "5rating" => "5Rating",
+                "5quarters" => "5Quarters",
+                _ => CF_ICON_SETS.iter().copied().find(|name| *name == rest)?,
+            };
+            let count = cf_icon_count(set)?;
+            let thresholds = (0..count)
+                .map(|i| CfThreshold::percent(i as f64 * 100.0 / count as f64))
+                .collect();
+            CfKind::IconSet {
+                set: set.to_string(),
+                thresholds,
+                reverse,
+                show_value: !hide_value,
+            }
+        } else if let Some(rest) = first.strip_prefix("time:") {
+            let (name, anchor) = match rest.split_once('@') {
+                Some((name, date)) => {
+                    let serial = cell_serial_day(&CellValue::Text(date.to_string()))?;
+                    (name, Some(serial))
+                }
+                None => (rest, reference_serial),
+            };
+            let period = match name.to_ascii_lowercase().as_str() {
+                "today" => "today",
+                "yesterday" => "yesterday",
+                "tomorrow" => "tomorrow",
+                "last7days" | "last-7-days" => "last7Days",
+                "thisweek" | "this-week" => "thisWeek",
+                "lastweek" | "last-week" => "lastWeek",
+                "nextweek" | "next-week" => "nextWeek",
+                "thismonth" | "this-month" => "thisMonth",
+                "lastmonth" | "last-month" => "lastMonth",
+                "nextmonth" | "next-month" => "nextMonth",
+                _ => return None,
+            };
+            CfKind::TimePeriod {
+                period: period.to_string(),
+                reference_serial: Some(anchor?),
+            }
+        } else if let Some(rest) = first.strip_prefix("contains:") {
             CfKind::Text {
                 op: CfTextOp::Contains,
                 text: rest.to_string(),
@@ -2508,6 +2879,23 @@ impl Sheet {
                 percent,
                 bottom,
             } => TopFilter::new(*count, *percent, *bottom).is_some(),
+            CfKind::ColorScale { stops } => {
+                (2..=3).contains(&stops.len()) && stops.iter().all(|(t, _)| t.is_valid())
+            }
+            CfKind::DataBar { min, max, .. } => min.is_valid() && max.is_valid(),
+            CfKind::IconSet {
+                set, thresholds, ..
+            } => {
+                cf_icon_count(set).is_some_and(|n| thresholds.len() == n)
+                    && thresholds.iter().all(|t| t.is_valid())
+            }
+            CfKind::TimePeriod {
+                period,
+                reference_serial,
+            } => {
+                CF_TIME_PERIODS.contains(&period.as_str())
+                    && reference_serial.is_none_or(|r| (1..=2_958_465).contains(&r))
+            }
             _ => true,
         };
         if self.cf_rules.len() >= MAX_CF_RULES || cells > MAX_CF_RANGE_CELLS || !operand_ok {
@@ -2689,7 +3077,206 @@ impl Sheet {
                 Some(v) => v.truthy().unwrap_or(false),
                 None => false,
             },
+            CfKind::ColorScale { .. } | CfKind::DataBar { .. } | CfKind::IconSet { .. } => {
+                matches!(value, CellValue::Number(n) if n.is_finite())
+            }
+            CfKind::TimePeriod {
+                period,
+                reference_serial,
+            } => {
+                let (Some(bounds), Some(serial)) = (
+                    cf_time_period_bounds(period, *reference_serial),
+                    cell_serial_day(&value),
+                ) else {
+                    return false;
+                };
+                (bounds.0..=bounds.1).contains(&serial)
+            }
         }
+    }
+
+    /// Resolve a CFVO threshold against the rule range's
+    /// numeric values (Leap-21). Percent is a position
+    /// between min and max; percentile interpolates the
+    /// sorted values (Excel PERCENTILE.INC); formula
+    /// evaluates like a CellIs operand. `None` when the
+    /// range has no numbers or the formula is not numeric.
+    fn cf_threshold_value(
+        &self,
+        rule: &CfRule,
+        threshold: &CfThreshold,
+        addr: CellAddr,
+        numbers: &[f64],
+    ) -> Option<f64> {
+        if numbers.is_empty() {
+            return None;
+        }
+        let lo = numbers.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        match threshold.kind {
+            CfThresholdKind::Min => Some(lo),
+            CfThresholdKind::Max => Some(hi),
+            CfThresholdKind::Num => threshold.value.as_ref()?.parse().ok(),
+            CfThresholdKind::Percent => {
+                let p: f64 = threshold.value.as_ref()?.parse().ok()?;
+                Some(lo + (hi - lo) * p / 100.0)
+            }
+            CfThresholdKind::Percentile => {
+                let p: f64 = threshold.value.as_ref()?.parse().ok()?;
+                let mut sorted = numbers.to_vec();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                if sorted.len() == 1 {
+                    return Some(sorted[0]);
+                }
+                let rank = p / 100.0 * (sorted.len() - 1) as f64;
+                let lower = rank.floor() as usize;
+                let frac = rank - lower as f64;
+                let upper = (lower + 1).min(sorted.len() - 1);
+                Some(sorted[lower] + (sorted[upper] - sorted[lower]) * frac)
+            }
+            CfThresholdKind::Formula => {
+                match self.cf_eval_operand(rule, addr, threshold.value.as_ref()?) {
+                    Some(CellValue::Number(n)) if n.is_finite() => Some(n),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Interpolated colour-scale fill for `addr` under
+    /// `rule`, if the rule is a scale and the cell numeric.
+    fn cf_scale_fill(&self, rule: &CfRule, addr: CellAddr) -> Option<u32> {
+        let CfKind::ColorScale { stops } = &rule.kind else {
+            return None;
+        };
+        let CellValue::Number(value) = self.value(addr) else {
+            return None;
+        };
+        if !value.is_finite() || stops.len() < 2 {
+            return None;
+        }
+        let numbers = self.cf_numbers(rule);
+        let resolved: Vec<(f64, u32)> = stops
+            .iter()
+            .filter_map(|(t, c)| {
+                self.cf_threshold_value(rule, t, addr, &numbers)
+                    .map(|v| (v, *c))
+            })
+            .collect();
+        if resolved.len() != stops.len() {
+            return None;
+        }
+        if value <= resolved[0].0 {
+            return Some(resolved[0].1 & 0xFF_FFFF);
+        }
+        for pair in resolved.windows(2) {
+            let (a, ca) = pair[0];
+            let (b, cb) = pair[1];
+            if value <= b || b == resolved[resolved.len() - 1].0 {
+                if b <= a {
+                    return Some(cb & 0xFF_FFFF);
+                }
+                let t = ((value - a) / (b - a)).clamp(0.0, 1.0);
+                let mix = |shift: u32| -> u32 {
+                    let x = f64::from((ca >> shift) & 0xFF);
+                    let y = f64::from((cb >> shift) & 0xFF);
+                    (x + (y - x) * t).round().clamp(0.0, 255.0) as u32
+                };
+                return Some((mix(16) << 16) | (mix(8) << 8) | mix(0));
+            }
+        }
+        Some(resolved[resolved.len() - 1].1 & 0xFF_FFFF)
+    }
+
+    /// Data-bar / icon visual for a cell (Leap-21): the
+    /// highest-priority matching bar and icon win
+    /// independently, honouring stop-if-true.
+    pub fn cf_visual(&self, addr: CellAddr) -> CfVisual {
+        let mut visual = CfVisual::default();
+        let CellValue::Number(value) = self.value(addr) else {
+            return visual;
+        };
+        if !value.is_finite() {
+            return visual;
+        }
+        for rule in self.cf_matching_rules(addr) {
+            match &rule.kind {
+                CfKind::DataBar {
+                    min,
+                    max,
+                    colour,
+                    show_value,
+                } if visual.bar.is_none() => {
+                    let numbers = self.cf_numbers(rule);
+                    if let (Some(lo), Some(hi)) = (
+                        self.cf_threshold_value(rule, min, addr, &numbers),
+                        self.cf_threshold_value(rule, max, addr, &numbers),
+                    ) {
+                        let fraction = if hi > lo {
+                            ((value - lo) / (hi - lo)).clamp(0.0, 1.0)
+                        } else if value >= hi {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        visual.bar = Some((fraction, colour & 0xFF_FFFF, *show_value));
+                    }
+                }
+                CfKind::IconSet {
+                    set,
+                    thresholds,
+                    reverse,
+                    show_value,
+                } if visual.icon.is_none() => {
+                    if let Some(count) = cf_icon_count(set) {
+                        let numbers = self.cf_numbers(rule);
+                        let mut index = 0usize;
+                        for threshold in thresholds.iter().skip(1) {
+                            match self.cf_threshold_value(rule, threshold, addr, &numbers) {
+                                Some(t) if value >= t => index += 1,
+                                Some(_) => {}
+                                None => {}
+                            }
+                        }
+                        index = index.min(count - 1);
+                        if *reverse {
+                            index = count - 1 - index;
+                        }
+                        visual.icon = Some((set.clone(), index, count, *show_value));
+                    }
+                }
+                _ => {}
+            }
+            if visual.bar.is_some() && visual.icon.is_some() {
+                break;
+            }
+        }
+        visual
+    }
+
+    /// Re-anchor every time-period CF rule to `serial`
+    /// (Leap-21, mirroring dynamic-filter re-anchor).
+    /// Returns how many rules changed anchor.
+    pub fn reanchor_time_period_rules(&mut self, serial: i64) -> usize {
+        if !(1..=2_958_465).contains(&serial) {
+            return 0;
+        }
+        let mut changed = 0;
+        for rule in &mut self.cf_rules {
+            if let CfKind::TimePeriod {
+                reference_serial, ..
+            } = &mut rule.kind
+            {
+                if *reference_serial != Some(serial) {
+                    *reference_serial = Some(serial);
+                    changed += 1;
+                }
+            }
+        }
+        if changed > 0 {
+            self.dirty = true;
+        }
+        changed
     }
     /// Rules matching `addr`, in priority order, honouring
     /// stop-if-true (the stopping rule is included).
@@ -2718,7 +3305,7 @@ impl Sheet {
             (false, false, false, false);
         for rule in self.cf_matching_rules(addr) {
             if !fill_set {
-                if let Some(fill) = rule.style.fill {
+                if let Some(fill) = rule.style.fill.or_else(|| self.cf_scale_fill(rule, addr)) {
                     fmt.fill = Some(fill);
                     fill_set = true;
                 }
@@ -6104,6 +6691,56 @@ impl Sheet {
                 CfKind::Formula(expr) => {
                     line.push_str(&format!("|formula|{}", esc(expr)));
                 }
+                CfKind::ColorScale { stops } => {
+                    line.push_str("|scale");
+                    for (threshold, colour) in stops {
+                        line.push_str(&format!(
+                            "|{}|{:06x}",
+                            esc(&threshold.encode()),
+                            colour & 0xFF_FFFF
+                        ));
+                    }
+                }
+                CfKind::DataBar {
+                    min,
+                    max,
+                    colour,
+                    show_value,
+                } => {
+                    line.push_str(&format!(
+                        "|bar|{}|{}|{:06x}|{}",
+                        esc(&min.encode()),
+                        esc(&max.encode()),
+                        colour & 0xFF_FFFF,
+                        *show_value as u8
+                    ));
+                }
+                CfKind::IconSet {
+                    set,
+                    thresholds,
+                    reverse,
+                    show_value,
+                } => {
+                    line.push_str(&format!(
+                        "|icons|{}|{}|{}",
+                        esc(set),
+                        *reverse as u8,
+                        *show_value as u8
+                    ));
+                    for threshold in thresholds {
+                        line.push_str(&format!("|{}", esc(&threshold.encode())));
+                    }
+                }
+                CfKind::TimePeriod {
+                    period,
+                    reference_serial,
+                } => {
+                    line.push_str(&format!(
+                        "|time|{}|{}",
+                        esc(period),
+                        reference_serial.map(|r| r.to_string()).unwrap_or_default()
+                    ));
+                }
             }
             out.push_str(&line);
             out.push('\n');
@@ -6344,6 +6981,62 @@ impl Sheet {
                                 .get(11)
                                 .filter(|v| !v.is_empty())
                                 .map(|expr| CfKind::Formula(expr.clone())),
+                            Some("scale") => (|| {
+                                let mut stops = Vec::new();
+                                let mut i = 11;
+                                while let (Some(t), Some(c)) = (f.get(i), f.get(i + 1)) {
+                                    let threshold = CfThreshold::decode(t)?;
+                                    let colour = (c.len() == 6)
+                                        .then(|| u32::from_str_radix(c, 16).ok())
+                                        .flatten()?;
+                                    stops.push((threshold, colour));
+                                    i += 2;
+                                }
+                                ((2..=3).contains(&stops.len()) && i == f.len())
+                                    .then_some(CfKind::ColorScale { stops })
+                            })(),
+                            Some("bar") => (|| {
+                                let min = f.get(11).and_then(|t| CfThreshold::decode(t))?;
+                                let max = f.get(12).and_then(|t| CfThreshold::decode(t))?;
+                                let colour = f
+                                    .get(13)
+                                    .filter(|c| c.len() == 6)
+                                    .and_then(|c| u32::from_str_radix(c, 16).ok())?;
+                                Some(CfKind::DataBar {
+                                    min,
+                                    max,
+                                    colour,
+                                    show_value: f.get(14).map(|v| v != "0").unwrap_or(true),
+                                })
+                            })(),
+                            Some("icons") => (|| {
+                                let set = f.get(11)?.clone();
+                                let count = cf_icon_count(&set)?;
+                                let thresholds: Vec<CfThreshold> = f
+                                    .iter()
+                                    .skip(14)
+                                    .map(|t| CfThreshold::decode(t))
+                                    .collect::<Option<Vec<_>>>()?;
+                                (thresholds.len() == count).then_some(CfKind::IconSet {
+                                    set,
+                                    thresholds,
+                                    reverse: f.get(12).map(|v| v == "1").unwrap_or(false),
+                                    show_value: f.get(13).map(|v| v != "0").unwrap_or(true),
+                                })
+                            })(),
+                            Some("time") => (|| {
+                                let period = f.get(11)?.clone();
+                                let reference_serial = match f.get(12) {
+                                    Some(v) if !v.is_empty() => Some(v.parse::<i64>().ok()?),
+                                    _ => None,
+                                };
+                                CF_TIME_PERIODS.contains(&period.as_str()).then_some(
+                                    CfKind::TimePeriod {
+                                        period,
+                                        reference_serial,
+                                    },
+                                )
+                            })(),
                             _ => None,
                         };
                         if let Some(kind) = kind {
@@ -9935,5 +10628,104 @@ mod tests {
         assert!(CfRule::parse("frobnicate", a("A1"), a("A2")).is_none());
         assert!(CfRule::parse("> fill:ZZZZZZ", a("A1"), a("A2")).is_none());
         assert!(CfRule::parse("top:9999", a("A1"), a("A2")).is_none());
+    }
+
+    #[test]
+    fn leap21_visual_and_time_conditional_formatting() {
+        let a = |x: &str| CellAddr::parse(x).unwrap();
+        let mut s = Sheet::new("Visual");
+        for (i, v) in ["0", "50", "100"].iter().enumerate() {
+            s.set(CellAddr::new(0, i as u32), *v);
+        }
+        // 2-stop scale: endpoints exact, midpoint interpolated.
+        assert!(s.add_cf_rule(CfRule::parse("scale:000000-FFFFFF", a("A1"), a("A3")).unwrap()));
+        assert_eq!(s.effective_format(a("A1")).fill, Some(0x000000));
+        assert_eq!(s.effective_format(a("A3")).fill, Some(0xFFFFFF));
+        assert_eq!(s.effective_format(a("A2")).fill, Some(0x808080));
+        // 3-stop scale with percentile midpoint.
+        let mut t = Sheet::new("T3");
+        for (i, v) in ["0", "10", "20", "30", "100"].iter().enumerate() {
+            t.set(CellAddr::new(0, i as u32), *v);
+        }
+        assert!(
+            t.add_cf_rule(CfRule::parse("scale:FF0000-FFFF00-00FF00", a("A1"), a("A5")).unwrap())
+        );
+        assert_eq!(t.effective_format(a("A3")).fill, Some(0xFFFF00));
+        // Data bar fractions + hidevalue.
+        assert!(s.add_cf_rule(CfRule::parse("bar:638EC6", a("A1"), a("A3")).unwrap()));
+        assert_eq!(s.cf_visual(a("A1")).bar, Some((0.0, 0x638EC6, true)));
+        assert_eq!(s.cf_visual(a("A2")).bar.map(|b| b.0), Some(0.5));
+        assert_eq!(s.cf_visual(a("A3")).bar.map(|b| b.0), Some(1.0));
+        // Icon buckets by percent thresholds; reverse flips.
+        assert!(s.add_cf_rule(CfRule::parse("icons:3traffic", a("A1"), a("A3")).unwrap()));
+        assert_eq!(s.cf_visual(a("A1")).icon.as_ref().map(|i| i.1), Some(0));
+        assert_eq!(s.cf_visual(a("A2")).icon.as_ref().map(|i| i.1), Some(1));
+        assert_eq!(s.cf_visual(a("A3")).icon.as_ref().map(|i| i.1), Some(2));
+        assert!(s.cf_visual(a("A2")).label().contains("data bar 50%"));
+        let mut r = Sheet::new("R");
+        for (i, v) in ["0", "100"].iter().enumerate() {
+            r.set(CellAddr::new(0, i as u32), *v);
+        }
+        assert!(r.add_cf_rule(
+            CfRule::parse("icons:5quarters reverse hidevalue", a("A1"), a("A2")).unwrap()
+        ));
+        assert_eq!(
+            r.cf_visual(a("A2")).icon,
+            Some(("5Quarters".into(), 0, 5, false))
+        );
+        // Priority: an earlier CellIs fill beats the scale.
+        let mut p = Sheet::new("P");
+        for (i, v) in ["0", "100"].iter().enumerate() {
+            p.set(CellAddr::new(0, i as u32), *v);
+        }
+        assert!(p.add_cf_rule(CfRule::parse(">50 fill:123456", a("A1"), a("A2")).unwrap()));
+        assert!(p.add_cf_rule(CfRule::parse("scale:000000-FFFFFF", a("A1"), a("A2")).unwrap()));
+        assert_eq!(p.effective_format(a("A2")).fill, Some(0x123456));
+        assert_eq!(p.effective_format(a("A1")).fill, Some(0x000000));
+        // Time period: explicit anchor, ISO text + serials.
+        let mut d = Sheet::new("Dates");
+        d.set(a("A1"), "2026-12-18");
+        d.set(a("A2"), "2026-11-30");
+        d.set(a("A3"), "2026-12-25");
+        assert!(
+            CfRule::parse("time:today", a("A1"), a("A3")).is_none(),
+            "no anchor, no guess"
+        );
+        assert!(d.add_cf_rule(
+            CfRule::parse("time:this-month@2026-12-18 fill:C6EFCE", a("A1"), a("A3")).unwrap()
+        ));
+        assert_eq!(d.effective_format(a("A1")).fill, Some(0xC6EFCE));
+        assert_eq!(d.effective_format(a("A2")).fill, None);
+        assert_eq!(d.effective_format(a("A3")).fill, Some(0xC6EFCE));
+        // last7Days bounds + re-anchor moves the window.
+        let serial = cell_serial_day(&CellValue::Text("2026-12-18".into())).unwrap();
+        assert_eq!(
+            cf_time_period_bounds("last7Days", Some(serial)),
+            Some((serial - 6, serial))
+        );
+        assert_eq!(cf_time_period_bounds("today", None), None);
+        assert_eq!(d.reanchor_time_period_rules(serial + 40), 1);
+        assert_eq!(d.effective_format(a("A1")).fill, None);
+        // Own-format round trip for every new kind.
+        let text = s.to_own_format();
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.cf_rules, s.cf_rules);
+        assert_eq!(back.cf_visual(a("A2")), s.cf_visual(a("A2")));
+        let dtext = d.to_own_format();
+        assert_eq!(Sheet::from_own_format(&dtext).unwrap().cf_rules, d.cf_rules);
+        // Bad forms refuse.
+        assert!(CfRule::parse("scale:FF0000", a("A1"), a("A2")).is_none());
+        assert!(CfRule::parse("bar:ZZZZZZ", a("A1"), a("A2")).is_none());
+        assert!(CfRule::parse("icons:9bogus", a("A1"), a("A2")).is_none());
+        assert!(CfRule::parse("time:someday@2026-12-18", a("A1"), a("A2")).is_none());
+        // Threshold encode/decode.
+        for th in [
+            CfThreshold::min(),
+            CfThreshold::percent(33.5),
+            CfThreshold::num(-2.0),
+        ] {
+            assert_eq!(CfThreshold::decode(&th.encode()), Some(th));
+        }
+        assert!(CfThreshold::decode("percent:101").is_none());
     }
 }

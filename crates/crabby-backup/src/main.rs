@@ -4475,7 +4475,11 @@ fn main() {
         print_once(jobs_path);
         return;
     }
-    if args.shared_store_plan.is_some() || args.shared_store_execute.is_some() {
+    if args.shared_store_plan.is_some()
+        || args.shared_store_execute.is_some()
+        || args.shared_gc_plan.is_some()
+        || args.shared_gc_execute.is_some()
+    {
         // Leap-20 shared chunk-store migration: plan prints
         // the fingerprint and writes nothing; execute needs
         // that exact fingerprint for the same shared dir.
@@ -4483,19 +4487,28 @@ fn main() {
             eprintln!("crabby-backup: {e}");
             std::process::exit(1);
         };
-        let (shared_dir, confirm) = match (&args.shared_store_plan, &args.shared_store_execute) {
-            (Some(dir), None) => (dir.clone(), None),
-            (None, Some(spec)) => match spec.rsplit_once(':') {
-                Some((dir, token)) if !dir.is_empty() && !token.is_empty() => {
-                    (dir.to_string(), Some(token.to_string()))
-                }
-                _ => {
-                    eprintln!(
-                        "crabby-backup: --shared-store-execute needs <shared-dir>:<fingerprint> from --shared-store-plan"
+        let gc_mode = args.shared_gc_plan.is_some() || args.shared_gc_execute.is_some();
+        let (shared_dir, confirm) = match (
+            &args.shared_store_plan,
+            &args.shared_store_execute,
+            &args.shared_gc_plan,
+            &args.shared_gc_execute,
+        ) {
+            (Some(dir), None, None, None) => (dir.clone(), None),
+            (None, None, Some(dir), None) => (dir.clone(), None),
+            (None, Some(spec), None, None) | (None, None, None, Some(spec)) => {
+                match spec.rsplit_once(':') {
+                    Some((dir, token)) if !dir.is_empty() && !token.is_empty() => {
+                        (dir.to_string(), Some(token.to_string()))
+                    }
+                    _ => {
+                        eprintln!(
+                        "crabby-backup: execute needs <shared-dir>:<fingerprint> from the matching plan command"
                     );
-                    std::process::exit(2);
+                        std::process::exit(2);
+                    }
                 }
-            },
+            }
             _ => unreachable!("parse_args refuses both/neither here"),
         };
         let Some(path) = &jobs_path else {
@@ -4524,6 +4537,43 @@ fn main() {
         }
         let shared = std::path::Path::new(&shared_dir);
         let policy = SharedStorePolicy::default();
+        if gc_mode {
+            match confirm {
+                None => match plan_shared_store_gc(&jobs, shared) {
+                    Ok(plan) => {
+                        for line in plan.report_lines() {
+                            println!("{line}");
+                        }
+                        println!(
+                            "nothing deleted; execute with --shared-gc-execute {}:{} {}",
+                            shared_dir,
+                            plan.fingerprint,
+                            args.shared_jobs
+                                .iter()
+                                .map(|id| format!("--shared-job {id}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        );
+                        if !plan.missing_referenced.is_empty()
+                            || !plan.corrupt_referenced.is_empty()
+                        {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => fail(e),
+                },
+                Some(token) => match execute_shared_store_gc(&jobs, shared, &token) {
+                    Ok(report) => {
+                        println!("{}", report.summary());
+                        if report.missing_referenced > 0 || report.corrupt_referenced > 0 {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => fail(e),
+                },
+            }
+            return;
+        }
         match confirm {
             None => match plan_shared_store_for_jobs(&jobs, shared, &policy) {
                 Ok(plan) => {

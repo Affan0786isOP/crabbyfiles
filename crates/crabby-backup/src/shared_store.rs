@@ -40,15 +40,17 @@
 //! verify — are per-job copies deleted. A failure before
 //! repointing deletes nothing and repoints nothing; partial
 //! shared copies are harmless content-addressed bytes. Chunk
-//! GC refuses on a repointed job (collecting a shared store
-//! needs every job's references, not one job's).
+//! Per-job GC refuses on a repointed job; Leap-21 adds
+//! shared-store GC ([`plan_shared_store_gc`] /
+//! [`execute_shared_store_gc`]) which collects only against
+//! the union of every marker-named job's references.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::dedup::{chunk_path, ChunkRef};
+use crate::dedup::{chunk_path, store_chunks, ChunkRef, GcChunk};
 use crate::lock::JobLock;
 use crate::{
     hex, invalid, read_manifest_text, verify_snapshot, BackupJob, Result, SnapshotManifest,
@@ -1021,6 +1023,348 @@ pub fn execute_shared_store_migration(
     Ok(report)
 }
 
+// ---------------------------------------------------------------- shared GC (Leap-21)
+
+/// Plan for collecting a shared chunk store: the union of
+/// every supplied job's manifest references is the keep set.
+/// Deletes nothing; [`execute_shared_store_gc`] re-plans
+/// under every job's lock and deletes only the intersection
+/// with this plan, bound by `fingerprint`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedGcPlan {
+    pub shared_store: PathBuf,
+    pub job_ids: Vec<String>,
+    pub job_dirs: Vec<PathBuf>,
+    pub snapshots_scanned: usize,
+    pub referenced_chunks: usize,
+    pub referenced_bytes: u64,
+    /// Referenced chunks absent from the shared store.
+    pub missing_referenced: Vec<String>,
+    /// Referenced chunks present at the wrong length
+    /// (corrupt; never deleted by GC, repair is the fix).
+    pub corrupt_referenced: Vec<String>,
+    pub unreferenced: Vec<GcChunk>,
+    pub reclaimable_bytes: u64,
+    /// Store entries that are not well-formed chunk files;
+    /// reported only, never deleted.
+    pub invalid_entries: Vec<String>,
+    pub fingerprint: String,
+}
+
+impl SharedGcPlan {
+    pub fn summary(&self) -> String {
+        format!(
+            "shared-store GC {}: {} job(s), {} snapshot(s), {} referenced chunk(s) ({} bytes), {} unreferenced ({} reclaimable), {} missing referenced, {} corrupt referenced, {} unrecognized entr{}",
+            self.shared_store.display(),
+            self.job_ids.len(),
+            self.snapshots_scanned,
+            self.referenced_chunks,
+            self.referenced_bytes,
+            self.unreferenced.len(),
+            self.reclaimable_bytes,
+            self.missing_referenced.len(),
+            self.corrupt_referenced.len(),
+            self.invalid_entries.len(),
+            if self.invalid_entries.len() == 1 { "y" } else { "ies" }
+        )
+    }
+    pub fn report_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.summary()];
+        for hash in self.missing_referenced.iter().take(MAX_SHARED_LISTED) {
+            lines.push(format!("missing referenced chunk {hash}"));
+        }
+        for hash in self.corrupt_referenced.iter().take(MAX_SHARED_LISTED) {
+            lines.push(format!(
+                "corrupt referenced chunk {hash} (wrong length; not deleted)"
+            ));
+        }
+        for chunk in self.unreferenced.iter().take(MAX_SHARED_LISTED) {
+            lines.push(format!(
+                "unreferenced chunk {} ({} bytes)",
+                chunk.sha256_hex, chunk.len
+            ));
+        }
+        for entry in self.invalid_entries.iter().take(MAX_SHARED_LISTED) {
+            lines.push(format!("unrecognized store entry {entry} (kept)"));
+        }
+        lines
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedGcReport {
+    pub fingerprint: String,
+    pub deleted_chunks: usize,
+    pub reclaimed_bytes: u64,
+    /// Planned candidates kept because the fresh plan found
+    /// them referenced again, changed, or already gone.
+    pub kept_chunks: usize,
+    pub missing_referenced: usize,
+    pub corrupt_referenced: usize,
+}
+
+impl SharedGcReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "shared-store GC executed: {} chunk(s) deleted, {} byte(s) reclaimed, {} planned candidate(s) kept, {} missing referenced, {} corrupt referenced",
+            self.deleted_chunks, self.reclaimed_bytes, self.kept_chunks,
+            self.missing_referenced, self.corrupt_referenced
+        )
+    }
+}
+
+fn same_store(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Validate the job set for shared GC: every job must be
+/// repointed at exactly this store by a well-formed marker,
+/// and every job any marker names must be supplied — an
+/// omitted job's references are unknowable, so collecting
+/// without it could delete its chunks.
+fn check_gc_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
+    if jobs.is_empty() {
+        return invalid("shared-store GC needs at least one job");
+    }
+    if jobs.len() > MAX_SHARED_JOBS {
+        return invalid(format!(
+            "{} jobs exceeds the {MAX_SHARED_JOBS} cap",
+            jobs.len()
+        ));
+    }
+    match fs::symlink_metadata(shared_store) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+        Ok(_) => {
+            return invalid(format!(
+                "shared store {} is not a real directory",
+                shared_store.display()
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return invalid(format!(
+                "shared store {} does not exist; nothing to collect",
+                shared_store.display()
+            ))
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let mut ids = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    let mut marker_named: BTreeSet<String> = BTreeSet::new();
+    for job in jobs {
+        if !ids.insert(job.id.clone()) {
+            return invalid(format!("duplicate job id {:?}", job.id));
+        }
+        let dir = job.job_dir();
+        if !dirs.insert(dir.clone()) {
+            return invalid(format!("jobs share the folder {}", dir.display()));
+        }
+        if shared_store.starts_with(&dir) || dir.starts_with(shared_store) {
+            return invalid(format!(
+                "shared store {} must not be inside, or contain, job folder {}",
+                shared_store.display(),
+                dir.display()
+            ));
+        }
+        match shared_store_marker(&dir) {
+            SharedStoreMarker::Absent => {
+                return invalid(format!(
+                    "job {} is not repointed at a shared store (no {SHARED_STORE_MARKER}); shared-store GC refused",
+                    job.id
+                ))
+            }
+            SharedStoreMarker::Malformed(why) => {
+                return invalid(format!(
+                    "job {} has a malformed {SHARED_STORE_MARKER} ({why}); shared-store GC refused",
+                    job.id
+                ))
+            }
+            SharedStoreMarker::Valid { store, jobs: named, .. } => {
+                if !same_store(&store, shared_store) {
+                    return invalid(format!(
+                        "job {} points at shared store {}, not {}; shared-store GC refused",
+                        job.id,
+                        store.display(),
+                        shared_store.display()
+                    ));
+                }
+                marker_named.extend(named);
+            }
+        }
+    }
+    let missing: Vec<&String> = marker_named
+        .iter()
+        .filter(|id| !ids.contains(*id))
+        .collect();
+    if !missing.is_empty() {
+        return invalid(format!(
+            "shared-store GC refused: marker(s) name job(s) {} that were not supplied; their references are unknowable",
+            missing.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Plan shared-store garbage collection (Leap-21). Read-only.
+/// Fails closed on a partial/unparseable snapshot in any job,
+/// a chunk recorded at two lengths, a malformed/absent/
+/// mismatched marker, or a marker-named job not supplied.
+pub fn plan_shared_store_gc(jobs: &[BackupJob], shared_store: &Path) -> Result<SharedGcPlan> {
+    check_gc_job_set(jobs, shared_store)?;
+    let mut referenced: BTreeMap<String, u32> = BTreeMap::new();
+    let mut snapshots_scanned = 0usize;
+    let mut total_refs = 0usize;
+    for job in jobs {
+        let loaded = load_job_manifests(&job.job_dir())?;
+        snapshots_scanned += loaded.len();
+        for (_, manifest) in &loaded {
+            for file in &manifest.files {
+                for chunk in &file.chunks {
+                    total_refs += 1;
+                    if total_refs > MAX_SHARED_CHUNK_REFS {
+                        return invalid(format!(
+                            "more than {MAX_SHARED_CHUNK_REFS} chunk references; shared-store GC refused"
+                        ));
+                    }
+                    if !valid_hash(&chunk.sha256_hex) {
+                        return invalid(format!(
+                            "job {} has a malformed chunk hash {:?}; shared-store GC refused",
+                            job.id,
+                            chunk.sha256_hex.chars().take(80).collect::<String>()
+                        ));
+                    }
+                    match referenced.get(&chunk.sha256_hex) {
+                        Some(&len) if len != chunk.len => {
+                            return invalid(format!(
+                                "chunk {} recorded at {len} and {} bytes; shared-store GC refused (corrupt inventory)",
+                                chunk.sha256_hex, chunk.len
+                            ))
+                        }
+                        _ => {
+                            referenced.insert(chunk.sha256_hex.clone(), chunk.len);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (on_disk, invalid_entries) = store_chunks(shared_store)?;
+    let mut missing_referenced = Vec::new();
+    let mut corrupt_referenced = Vec::new();
+    for (hash, len) in &referenced {
+        match on_disk.get(hash) {
+            None => missing_referenced.push(hash.clone()),
+            Some(&disk_len) if disk_len != u64::from(*len) => corrupt_referenced.push(hash.clone()),
+            _ => {}
+        }
+    }
+    let unreferenced: Vec<GcChunk> = on_disk
+        .iter()
+        .filter(|(hash, _)| !referenced.contains_key(*hash))
+        .map(|(hash, len)| GcChunk {
+            sha256_hex: hash.clone(),
+            len: *len,
+        })
+        .collect();
+    let reclaimable_bytes = unreferenced.iter().map(|c| c.len).sum();
+    let referenced_bytes = referenced.values().map(|len| u64::from(*len)).sum();
+    let mut sorted_jobs: Vec<&BackupJob> = jobs.iter().collect();
+    sorted_jobs.sort_by(|a, b| a.id.cmp(&b.id));
+    let job_ids: Vec<String> = sorted_jobs.iter().map(|j| j.id.clone()).collect();
+    let job_dirs: Vec<PathBuf> = sorted_jobs.iter().map(|j| j.job_dir()).collect();
+    let mut lines = vec![
+        format!("store|{}", shared_store.display()),
+        format!("snapshots|{snapshots_scanned}"),
+    ];
+    for (id, dir) in job_ids.iter().zip(&job_dirs) {
+        lines.push(format!("job|{id}|{}", dir.display()));
+    }
+    for (hash, len) in &referenced {
+        lines.push(format!("ref|{hash}|{len}"));
+    }
+    for chunk in &unreferenced {
+        lines.push(format!("gc|{}|{}", chunk.sha256_hex, chunk.len));
+    }
+    for hash in &missing_referenced {
+        lines.push(format!("missing|{hash}"));
+    }
+    for hash in &corrupt_referenced {
+        lines.push(format!("corrupt|{hash}"));
+    }
+    for entry in &invalid_entries {
+        lines.push(format!("invalid|{entry}"));
+    }
+    Ok(SharedGcPlan {
+        shared_store: shared_store.to_path_buf(),
+        job_ids,
+        job_dirs,
+        snapshots_scanned,
+        referenced_chunks: referenced.len(),
+        referenced_bytes,
+        missing_referenced,
+        corrupt_referenced,
+        unreferenced,
+        reclaimable_bytes,
+        invalid_entries,
+        fingerprint: fingerprint(&lines),
+    })
+}
+
+/// Execute shared-store GC (Leap-21): lock every job in id
+/// order, re-plan, refuse a fingerprint mismatch, then delete
+/// only planned candidates the fresh plan still finds
+/// unreferenced at the same length and still a regular file.
+/// Unrecognized entries and referenced/corrupt chunks are
+/// never deleted. Empty fanout dirs are pruned best-effort.
+pub fn execute_shared_store_gc(
+    jobs: &[BackupJob],
+    shared_store: &Path,
+    confirm_fingerprint: &str,
+) -> Result<SharedGcReport> {
+    check_gc_job_set(jobs, shared_store)?;
+    let mut sorted: Vec<&BackupJob> = jobs.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut locks = Vec::with_capacity(sorted.len());
+    for job in &sorted {
+        locks.push(JobLock::acquire(&job.job_dir(), "shared-store-gc")?);
+    }
+    let plan = plan_shared_store_gc(jobs, shared_store)?;
+    if plan.fingerprint != confirm_fingerprint {
+        return invalid(format!(
+            "shared-store GC plan changed since review (fingerprint {} != confirmed {confirm_fingerprint}); re-plan and confirm the new plan",
+            plan.fingerprint
+        ));
+    }
+    let mut report = SharedGcReport {
+        fingerprint: plan.fingerprint.clone(),
+        missing_referenced: plan.missing_referenced.len(),
+        corrupt_referenced: plan.corrupt_referenced.len(),
+        ..Default::default()
+    };
+    for candidate in &plan.unreferenced {
+        let path = chunk_path(shared_store, &candidate.sha256_hex)?;
+        match fs::symlink_metadata(&path) {
+            Ok(md) if md.is_file() && !md.file_type().is_symlink() && md.len() == candidate.len => {
+                fs::remove_file(&path)?;
+                report.deleted_chunks += 1;
+                report.reclaimed_bytes += candidate.len;
+                if let Some(parent) = path.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+            _ => report.kept_chunks += 1,
+        }
+    }
+    drop(locks);
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1334,5 +1678,137 @@ mod tests {
         assert!(
             plan_shared_store_for_jobs(&jobs2, &shared2, &SharedStorePolicy::default()).is_err()
         );
+    }
+
+    fn migrated(tmp: &Path) -> (Vec<BackupJob>, PathBuf) {
+        let (alpha, beta) = two_jobs(tmp);
+        let shared = tmp.join("shared-chunks");
+        let jobs = vec![alpha, beta];
+        let plan =
+            plan_shared_store_for_jobs(&jobs, &shared, &SharedStorePolicy::default()).unwrap();
+        execute_shared_store_migration(
+            &jobs,
+            &shared,
+            &SharedStorePolicy::default(),
+            &plan.fingerprint,
+            true,
+        )
+        .unwrap();
+        (jobs, shared)
+    }
+
+    #[test]
+    fn leap21_shared_gc_collects_only_union_unreferenced() {
+        let tmp = TempDir::new("gc");
+        let (jobs, shared) = migrated(&tmp.0);
+        // Plant an orphan chunk + an unrecognized entry.
+        let orphan_hash = "ab".repeat(32);
+        let orphan = chunk_path(&shared, &orphan_hash).unwrap();
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, b"orphan-bytes").unwrap();
+        fs::write(shared.join("README-unknown"), b"keep me").unwrap();
+        let plan = plan_shared_store_gc(&jobs, &shared).unwrap();
+        assert_eq!(plan.unreferenced.len(), 1, "{}", plan.summary());
+        assert_eq!(plan.unreferenced[0].sha256_hex, orphan_hash);
+        assert_eq!(plan.reclaimable_bytes, 12);
+        assert!(plan.missing_referenced.is_empty());
+        assert_eq!(plan.invalid_entries, vec!["README-unknown".to_string()]);
+        assert!(plan
+            .report_lines()
+            .iter()
+            .any(|l| l.contains("unreferenced chunk")));
+        // Wrong fingerprint deletes nothing.
+        assert!(execute_shared_store_gc(&jobs, &shared, "deadbeefdeadbeef").is_err());
+        assert!(orphan.exists());
+        let report = execute_shared_store_gc(&jobs, &shared, &plan.fingerprint).unwrap();
+        assert_eq!(report.deleted_chunks, 1);
+        assert_eq!(report.reclaimed_bytes, 12);
+        assert!(!orphan.exists());
+        assert!(
+            shared.join("README-unknown").exists(),
+            "unknown entries kept"
+        );
+        // Referenced chunks survive: both jobs still verify.
+        for job in &jobs {
+            let snaps = crate::list_snapshots(job);
+            assert!(verify_snapshot(&snaps[0].dir).unwrap().is_healthy());
+        }
+        // Second plan is clean.
+        let plan2 = plan_shared_store_gc(&jobs, &shared).unwrap();
+        assert!(plan2.unreferenced.is_empty());
+    }
+
+    #[test]
+    fn leap21_shared_gc_refuses_incomplete_or_mismatched_job_set() {
+        let tmp = TempDir::new("gc-refuse");
+        let (jobs, shared) = migrated(&tmp.0);
+        // Omitting a marker-named job refuses (its refs unknown).
+        let err = plan_shared_store_gc(&jobs[..1], &shared).unwrap_err();
+        assert!(err.to_string().contains("not supplied"), "{err}");
+        // Wrong store refuses.
+        let other = tmp.0.join("other-store");
+        fs::create_dir_all(&other).unwrap();
+        assert!(plan_shared_store_gc(&jobs, &other).is_err());
+        // Missing store refuses.
+        assert!(plan_shared_store_gc(&jobs, &tmp.0.join("nope")).is_err());
+        // Duplicate job refuses.
+        let dup = vec![jobs[0].clone(), jobs[0].clone()];
+        assert!(plan_shared_store_gc(&dup, &shared).is_err());
+        // Empty set refuses.
+        assert!(plan_shared_store_gc(&[], &shared).is_err());
+        // Malformed marker refuses.
+        fs::write(jobs[0].job_dir().join(SHARED_STORE_MARKER), "junk\n").unwrap();
+        assert!(plan_shared_store_gc(&jobs, &shared).is_err());
+    }
+
+    #[test]
+    fn leap21_shared_gc_reports_missing_and_corrupt_referenced() {
+        let tmp = TempDir::new("gc-damage");
+        let (jobs, shared) = migrated(&tmp.0);
+        let plan = plan_shared_store_gc(&jobs, &shared).unwrap();
+        assert!(plan.referenced_chunks >= 2);
+        // Damage: delete one referenced chunk, truncate another.
+        let (on_disk, _) = store_chunks(&shared).unwrap();
+        let mut hashes: Vec<String> = on_disk.keys().cloned().collect();
+        hashes.sort();
+        let missing_path = chunk_path(&shared, &hashes[0]).unwrap();
+        fs::remove_file(&missing_path).unwrap();
+        let corrupt_path = chunk_path(&shared, &hashes[1]).unwrap();
+        let orig_len = fs::metadata(&corrupt_path).unwrap().len();
+        fs::write(
+            &corrupt_path,
+            vec![0u8; (orig_len as usize).saturating_sub(1).max(1)],
+        )
+        .unwrap();
+        let plan2 = plan_shared_store_gc(&jobs, &shared).unwrap();
+        assert_eq!(plan2.missing_referenced, vec![hashes[0].clone()]);
+        if orig_len > 1 {
+            assert_eq!(plan2.corrupt_referenced, vec![hashes[1].clone()]);
+        }
+        assert!(
+            plan2.unreferenced.is_empty(),
+            "damaged referenced chunks are never GC candidates"
+        );
+        // Execute with damage present deletes nothing referenced.
+        let report = execute_shared_store_gc(&jobs, &shared, &plan2.fingerprint).unwrap();
+        assert_eq!(report.deleted_chunks, 0);
+        assert_eq!(report.missing_referenced, 1);
+        assert!(corrupt_path.exists());
+    }
+
+    #[test]
+    fn leap21_shared_gc_stale_plan_refuses_after_new_backup() {
+        let tmp = TempDir::new("gc-stale");
+        let (jobs, shared) = migrated(&tmp.0);
+        let orphan_hash = "cd".repeat(32);
+        let orphan = chunk_path(&shared, &orphan_hash).unwrap();
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, b"orphan").unwrap();
+        let plan = plan_shared_store_gc(&jobs, &shared).unwrap();
+        // New snapshot changes the referenced set/fingerprint.
+        crate::run_backup(&jobs[0], 1_700_007_200).unwrap();
+        let err = execute_shared_store_gc(&jobs, &shared, &plan.fingerprint).unwrap_err();
+        assert!(err.to_string().contains("changed since review"), "{err}");
+        assert!(orphan.exists(), "stale plan deletes nothing");
     }
 }

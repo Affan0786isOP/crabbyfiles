@@ -36,7 +36,8 @@ use std::collections::HashMap;
 use crabby_core::ZipWriter;
 
 use crate::sheet::{
-    CellAddr, CellFormat, CellValue, CfKind, CfStyle, CfTextOp, DynamicFilterKind, NumFmt, Sheet,
+    CellAddr, CellFormat, CellValue, CfKind, CfStyle, CfTextOp, CfThreshold, DynamicFilterKind,
+    NumFmt, Sheet,
 };
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Table};
 
@@ -1150,92 +1151,174 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         }
         out.push_str("</autoFilter>");
     }
-    // Conditional formatting (Leap-20): one element per rule,
+    // CFVO element for visual CF thresholds (Leap-21).
+    fn cfvo_xml(threshold: &CfThreshold) -> String {
+        match &threshold.value {
+            Some(v) => format!(
+                "<cfvo type=\"{}\" val=\"{}\"/>",
+                threshold.kind.token(),
+                esc_attr(v)
+            ),
+            None => format!("<cfvo type=\"{}\"/>", threshold.kind.token()),
+        }
+    }
+    // Conditional formatting (Leap-20, visual kinds Leap-21):
+    // one element per rule,
     // priority = model order. Text rules carry the formula
     // Excel itself writes for them; the model re-derives the
     // test from type/operator/text on import.
     for (i, rule) in sheet.cf_rules.iter().enumerate() {
-        let dxf = styles.cf_dxf_index(rule.style);
+        // Visual rules carry no dxf unless a style was also set.
+        let dxf_attr = if rule.style.is_empty()
+            && matches!(
+                rule.kind,
+                CfKind::ColorScale { .. } | CfKind::DataBar { .. } | CfKind::IconSet { .. }
+            ) {
+            String::new()
+        } else {
+            format!(" dxfId=\"{}\"", styles.cf_dxf_index(rule.style))
+        };
         let stop = if rule.stop_if_true {
             " stopIfTrue=\"1\""
         } else {
             ""
         };
-        let (rule_type, extra_attrs, formulas): (&str, String, Vec<String>) = match &rule.kind {
-            CfKind::CellIs { op, value, value2 } => (
-                "cellIs",
-                format!(" operator=\"{}\"", op.token()),
-                std::iter::once(value.clone())
-                    .chain(value2.iter().cloned())
-                    .collect(),
-            ),
-            CfKind::Text { op, text } => {
-                let quoted = format!("\"{}\"", text.replace('"', "\"\""));
-                let anchor = rule.lo.name();
-                let formula = match op {
-                    CfTextOp::Contains => {
-                        format!("NOT(ISERROR(SEARCH({quoted},{anchor})))")
-                    }
-                    CfTextOp::NotContains => {
-                        format!("ISERROR(SEARCH({quoted},{anchor}))")
-                    }
-                    CfTextOp::BeginsWith => {
-                        format!("LEFT({anchor},LEN({quoted}))={quoted}")
-                    }
-                    CfTextOp::EndsWith => {
-                        format!("RIGHT({anchor},LEN({quoted}))={quoted}")
-                    }
-                    CfTextOp::Equal => format!("{anchor}={quoted}"),
-                };
-                let rule_type = match op {
-                    CfTextOp::Equal => "cellIs",
-                    _ => "containsText",
-                };
-                let operator = match op {
-                    CfTextOp::Equal => "equal".to_string(),
-                    _ => op.token().to_string(),
-                };
-                (
-                    rule_type,
-                    format!(" operator=\"{operator}\" text=\"{}\"", esc_attr(text)),
-                    vec![formula],
-                )
-            }
-            CfKind::Duplicate { unique } => (
-                if *unique {
-                    "uniqueValues"
-                } else {
-                    "duplicateValues"
-                },
-                String::new(),
-                Vec::new(),
-            ),
-            CfKind::Top {
-                count,
-                percent,
-                bottom,
-            } => (
-                "top10",
-                format!(
-                    " rank=\"{count}\"{}{}",
-                    if *percent { " percent=\"1\"" } else { "" },
-                    if *bottom { " bottom=\"1\"" } else { "" }
+        let (rule_type, extra_attrs, formulas, inner): (&str, String, Vec<String>, String) =
+            match &rule.kind {
+                CfKind::CellIs { op, value, value2 } => (
+                    "cellIs",
+                    format!(" operator=\"{}\"", op.token()),
+                    std::iter::once(value.clone())
+                        .chain(value2.iter().cloned())
+                        .collect(),
+                    String::new(),
                 ),
-                Vec::new(),
-            ),
-            CfKind::AboveAverage { below, equal } => (
-                "aboveAverage",
-                format!(
-                    "{}{}",
-                    if *below { " aboveAverage=\"0\"" } else { "" },
-                    if *equal { " equalAverage=\"1\"" } else { "" }
+                CfKind::Text { op, text } => {
+                    let quoted = format!("\"{}\"", text.replace('"', "\"\""));
+                    let anchor = rule.lo.name();
+                    let formula = match op {
+                        CfTextOp::Contains => {
+                            format!("NOT(ISERROR(SEARCH({quoted},{anchor})))")
+                        }
+                        CfTextOp::NotContains => {
+                            format!("ISERROR(SEARCH({quoted},{anchor}))")
+                        }
+                        CfTextOp::BeginsWith => {
+                            format!("LEFT({anchor},LEN({quoted}))={quoted}")
+                        }
+                        CfTextOp::EndsWith => {
+                            format!("RIGHT({anchor},LEN({quoted}))={quoted}")
+                        }
+                        CfTextOp::Equal => format!("{anchor}={quoted}"),
+                    };
+                    let rule_type = match op {
+                        CfTextOp::Equal => "cellIs",
+                        _ => "containsText",
+                    };
+                    let operator = match op {
+                        CfTextOp::Equal => "equal".to_string(),
+                        _ => op.token().to_string(),
+                    };
+                    (
+                        rule_type,
+                        format!(" operator=\"{operator}\" text=\"{}\"", esc_attr(text)),
+                        vec![formula],
+                        String::new(),
+                    )
+                }
+                CfKind::Duplicate { unique } => (
+                    if *unique {
+                        "uniqueValues"
+                    } else {
+                        "duplicateValues"
+                    },
+                    String::new(),
+                    Vec::new(),
+                    String::new(),
                 ),
-                Vec::new(),
-            ),
-            CfKind::Formula(expr) => ("expression", String::new(), vec![expr.clone()]),
-        };
+                CfKind::Top {
+                    count,
+                    percent,
+                    bottom,
+                } => (
+                    "top10",
+                    format!(
+                        " rank=\"{count}\"{}{}",
+                        if *percent { " percent=\"1\"" } else { "" },
+                        if *bottom { " bottom=\"1\"" } else { "" }
+                    ),
+                    Vec::new(),
+                    String::new(),
+                ),
+                CfKind::AboveAverage { below, equal } => (
+                    "aboveAverage",
+                    format!(
+                        "{}{}",
+                        if *below { " aboveAverage=\"0\"" } else { "" },
+                        if *equal { " equalAverage=\"1\"" } else { "" }
+                    ),
+                    Vec::new(),
+                    String::new(),
+                ),
+                CfKind::Formula(expr) => (
+                    "expression",
+                    String::new(),
+                    vec![expr.clone()],
+                    String::new(),
+                ),
+                CfKind::ColorScale { stops } => {
+                    let mut inner = String::from("<colorScale>");
+                    for (threshold, _) in stops {
+                        inner.push_str(&cfvo_xml(threshold));
+                    }
+                    for (_, colour) in stops {
+                        inner.push_str(&format!("<color rgb=\"FF{:06X}\"/>", colour & 0xFF_FFFF));
+                    }
+                    inner.push_str("</colorScale>");
+                    ("colorScale", String::new(), Vec::new(), inner)
+                }
+                CfKind::DataBar {
+                    min,
+                    max,
+                    colour,
+                    show_value,
+                } => {
+                    let inner = format!(
+                        "<dataBar{}>{}{}<color rgb=\"FF{:06X}\"/></dataBar>",
+                        if *show_value { "" } else { " showValue=\"0\"" },
+                        cfvo_xml(min),
+                        cfvo_xml(max),
+                        colour & 0xFF_FFFF
+                    );
+                    ("dataBar", String::new(), Vec::new(), inner)
+                }
+                CfKind::IconSet {
+                    set,
+                    thresholds,
+                    reverse,
+                    show_value,
+                } => {
+                    let mut inner = format!(
+                        "<iconSet iconSet=\"{}\"{}{}>",
+                        esc_attr(set),
+                        if *show_value { "" } else { " showValue=\"0\"" },
+                        if *reverse { " reverse=\"1\"" } else { "" }
+                    );
+                    for threshold in thresholds {
+                        inner.push_str(&cfvo_xml(threshold));
+                    }
+                    inner.push_str("</iconSet>");
+                    ("iconSet", String::new(), Vec::new(), inner)
+                }
+                CfKind::TimePeriod { period, .. } => (
+                    "timePeriod",
+                    format!(" timePeriod=\"{}\"", esc_attr(period)),
+                    Vec::new(),
+                    String::new(),
+                ),
+            };
         out.push_str(&format!(
-            "<conditionalFormatting sqref=\"{}\"><cfRule type=\"{rule_type}\"{extra_attrs} priority=\"{}\" dxfId=\"{dxf}\"{stop}>",
+            "<conditionalFormatting sqref=\"{}\"><cfRule type=\"{rule_type}\"{extra_attrs} priority=\"{}\"{dxf_attr}{stop}>",
             rule.reference(),
             i + 1
         ));
@@ -1245,6 +1328,7 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
                 esc_text(&xlsx_formula_text(formula.trim().trim_start_matches('=')))
             ));
         }
+        out.push_str(&inner);
         out.push_str("</cfRule></conditionalFormatting>");
     }
     out.push_str("</worksheet>");
@@ -6871,6 +6955,65 @@ mod tests {
         assert_eq!(back[0].cf_rules, sheet.cf_rules);
         assert_eq!(back[0].effective_format(a("A2")).fill, Some(0xFFC7CE));
         assert!(back[0].effective_format(a("A2")).bold);
+        assert_eq!(back[0].effective_format(a("B1")).fill, Some(0xC6EFCE));
+    }
+
+    #[test]
+    fn leap21_visual_time_cf_round_trip_xlsx() {
+        use crate::sheet::{CfKind, CfRule};
+        let mut sheet = Sheet::new("Visual");
+        for (addr, v) in [
+            ("A1", "0"),
+            ("A2", "50"),
+            ("A3", "100"),
+            ("B1", "2026-12-18"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        let a = |x: &str| CellAddr::parse(x).unwrap();
+        assert!(sheet
+            .add_cf_rule(CfRule::parse("scale:F8696B-FFEB84-63BE7B", a("A1"), a("A3")).unwrap()));
+        assert!(sheet.add_cf_rule(CfRule::parse("bar:638EC6 hidevalue", a("A1"), a("A3")).unwrap()));
+        assert!(
+            sheet.add_cf_rule(CfRule::parse("icons:3traffic reverse", a("A1"), a("A3")).unwrap())
+        );
+        assert!(sheet.add_cf_rule(
+            CfRule::parse("time:this-month@2026-12-18 fill:C6EFCE", a("B1"), a("B1")).unwrap()
+        ));
+        let bytes = export_xlsx(std::slice::from_ref(&sheet), 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        for needle in [
+            "type=\"colorScale\"",
+            "<colorScale><cfvo type=\"min\"/><cfvo type=\"percentile\" val=\"50\"/><cfvo type=\"max\"/>",
+            "<color rgb=\"FFF8696B\"/>",
+            "type=\"dataBar\"",
+            "<dataBar showValue=\"0\">",
+            "<color rgb=\"FF638EC6\"/>",
+            "type=\"iconSet\"",
+            "<iconSet iconSet=\"3TrafficLights1\" reverse=\"1\">",
+            "type=\"timePeriod\" timePeriod=\"thisMonth\"",
+        ] {
+            assert!(xml.contains(needle), "missing {needle}: {xml}");
+        }
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport visual cf");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back[0].cf_rules.len(), 4);
+        // Visual kinds round-trip exactly; time period loses
+        // its anchor by design (Excel has none to carry).
+        assert_eq!(back[0].cf_rules[..3], sheet.cf_rules[..3]);
+        assert!(matches!(
+            back[0].cf_rules[3].kind,
+            CfKind::TimePeriod {
+                reference_serial: None,
+                ..
+            }
+        ));
+        assert_eq!(back[0].cf_visual(a("A2")).bar.map(|b| b.0), Some(0.5));
+        assert!(back[0].effective_format(a("A2")).fill.is_some());
+        // Re-anchoring the imported rule makes it evaluate.
+        let mut back = back;
+        let serial = crate::sheet::unix_to_excel_serial(1_797_609_539, 0).unwrap();
+        assert_eq!(back[0].reanchor_time_period_rules(serial), 1);
         assert_eq!(back[0].effective_format(a("B1")).fill, Some(0xC6EFCE));
     }
 }

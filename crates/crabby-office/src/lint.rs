@@ -781,6 +781,25 @@ pub fn lint_sheets(sheets: &[Sheet], policy: &LintPolicy) -> Result<LintReport, 
         // nothing at all (stale range/operand), are facts the
         // model proves; both are reported, never auto-fixed.
         for rule in &sheet.cf_rules {
+            if matches!(
+                rule.kind,
+                crate::sheet::CfKind::TimePeriod {
+                    reference_serial: None,
+                    ..
+                }
+            ) {
+                finding(
+                    &mut out,
+                    LintKind::EmptySheet,
+                    LintSeverity::Info,
+                    format!("sheet {:?} {}", sheet.name, rule.reference()),
+                    format!(
+                        "conditional rule {} has no date anchor (imported); re-anchor to evaluate it",
+                        rule.label()
+                    ),
+                );
+                continue;
+            }
             if let (Some(fill), Some(ink)) = (rule.style.fill, rule.style.ink) {
                 let a = contrast_vs_white_x100(fill).max(1);
                 let b = contrast_vs_white_x100(ink).max(1);

@@ -678,26 +678,32 @@ impl OfficeApp {
     /// (tests, host-supplied clock).
     pub fn reanchor_filters_at(&mut self, reference_serial: i64) {
         let mut total = self.sheet.reanchor_dynamic_filters(reference_serial);
+        // Leap-21: time-period CF rules re-anchor with filters.
+        let mut cf_changed = self.sheet.reanchor_time_period_rules(reference_serial);
         for (_, sheet) in &mut self.extra_sheets {
             let r = sheet.reanchor_dynamic_filters(reference_serial);
             total.changed += r.changed;
             total.already_current += r.already_current;
             total.from_imported_bounds += r.from_imported_bounds;
             total.not_date_kinds += r.not_date_kinds;
+            cf_changed += sheet.reanchor_time_period_rules(reference_serial);
         }
-        if total.changed > 0 {
+        if total.changed > 0 || cf_changed > 0 {
             self.dirty = true;
         }
         let (visible, rows) = self.sheet.filter_counts();
-        self.status =
-            if total.changed == 0 && total.already_current == 0 && total.not_date_kinds == 0 {
-                "No dynamic filters to re-anchor.".into()
-            } else {
-                format!(
-                    "Re-anchored to today (UTC): {}. {visible} of {rows} data rows visible.",
+        self.status = if total.changed == 0
+            && total.already_current == 0
+            && total.not_date_kinds == 0
+            && cf_changed == 0
+        {
+            "No dynamic filters or time-period rules to re-anchor.".into()
+        } else {
+            format!(
+                    "Re-anchored to today (UTC): {}; {cf_changed} time-period rule(s). {visible} of {rows} data rows visible.",
                     total.label()
                 )
-            };
+        };
     }
 
     /// Data > Filter (Leap-17): first press installs an
@@ -815,7 +821,7 @@ impl OfficeApp {
         self.open_error = None;
         self.cf_prompt = Some((lo, hi, String::new()));
         self.status = format!(
-            "Conditional formatting {}:{}: >100, between 10 20, contains:done, duplicate, top:10, above-average, formula:$A1>50, with fill:FFC7CE ink:9C0006 bold stop. Enter adds, Esc cancels.",
+            "Conditional formatting {}:{}: >100, contains:done, duplicate, top:10, above-average, formula:$A1>50, scale:F8696B-FFEB84-63BE7B, bar:638EC6, icons:3traffic, time:this-month, with fill:FFC7CE ink:9C0006 bold stop. Enter adds, Esc cancels.",
             lo.name(),
             hi.name()
         );
@@ -842,7 +848,7 @@ impl OfficeApp {
             );
             return;
         }
-        match crate::sheet::CfRule::parse(&buf, lo, hi) {
+        match crate::sheet::CfRule::parse_at(&buf, lo, hi, Self::today_serial()) {
             Some(rule) if self.sheet.add_cf_rule(rule.clone()) => {
                 self.cf_prompt = None;
                 self.dirty = true;
@@ -855,7 +861,7 @@ impl OfficeApp {
             }
             _ => {
                 self.status = format!(
-                    "Conditional rule not understood: {buf:?}. Use >100, between 10 20, contains:done, duplicate, top:10, above-average, formula:$A1>50, or clear."
+                    "Conditional rule not understood: {buf:?}. Use >100, between 10 20, contains:done, duplicate, top:10, above-average, formula:$A1>50, scale:F8696B-63BE7B, bar:638EC6, icons:3traffic, time:today, or clear."
                 );
             }
         }
@@ -4216,6 +4222,69 @@ fn draw_sheets(
             } else if row % 2 == 1 && merge.is_none() {
                 p.fill_rect(r, pal.chip.with_alpha(48));
             }
+            // Visual CF (Leap-21): data bar under the text,
+            // icon glyph at the left edge. Bucket colour runs
+            // red -> amber -> green; shape is down-triangle /
+            // diamond / up-triangle by bucket position.
+            let visual = match merge {
+                Some((anchor, _)) => app.sheet.cf_visual(anchor),
+                None => app.sheet.cf_visual(addr),
+            };
+            if merge.is_none() {
+                if let Some((fraction, colour, _)) = visual.bar {
+                    let bar_w = ((r.width() - 4.0) * fraction as f32).max(0.0);
+                    if bar_w > 0.5 {
+                        p.fill_rect(
+                            Rect::new(r.x() + 2.0, r.y() + 3.0, bar_w, r.height() - 6.0),
+                            hex(colour).with_alpha(150),
+                        );
+                    }
+                }
+                if let Some((_, index, count, _)) = &visual.icon {
+                    let (index, count) = (*index, *count);
+                    let t = if count > 1 {
+                        index as f32 / (count - 1) as f32
+                    } else {
+                        1.0
+                    };
+                    let colour = if t < 0.5 {
+                        hex(0xE0_3A_2E).lerp(hex(0xF2_B8_05), t * 2.0)
+                    } else {
+                        hex(0xF2_B8_05).lerp(hex(0x2E_9E_4F), (t - 0.5) * 2.0)
+                    };
+                    let cx = r.x() + 10.0;
+                    let cy = r.center().y;
+                    if t < 0.34 {
+                        p.polygon(
+                            &[
+                                Point::new(cx - 5.0, cy - 4.0),
+                                Point::new(cx + 5.0, cy - 4.0),
+                                Point::new(cx, cy + 5.0),
+                            ],
+                            colour,
+                        );
+                    } else if t > 0.66 {
+                        p.polygon(
+                            &[
+                                Point::new(cx - 5.0, cy + 4.0),
+                                Point::new(cx + 5.0, cy + 4.0),
+                                Point::new(cx, cy - 5.0),
+                            ],
+                            colour,
+                        );
+                    } else {
+                        p.polygon(
+                            &[
+                                Point::new(cx, cy - 6.0),
+                                Point::new(cx + 5.0, cy),
+                                Point::new(cx, cy + 6.0),
+                                Point::new(cx - 5.0, cy),
+                            ],
+                            colour,
+                        );
+                    }
+                }
+            }
             if merge.is_none() {
                 p.border(r, 0.0, 1.0, pal.border.with_alpha(170));
             }
@@ -4255,7 +4324,9 @@ fn draw_sheets(
                     );
                 }
             }
-            let display = if merge.is_none() {
+            let hide_value = visual.bar.is_some_and(|(_, _, show)| !show)
+                || visual.icon.as_ref().is_some_and(|(_, _, _, show)| !show);
+            let display = if merge.is_none() && !hide_value {
                 app.sheet.display(addr)
             } else {
                 String::new()
@@ -4293,10 +4364,19 @@ fn draw_sheets(
             app.hits.push_semantic(
                 r,
                 format!("cell:{}", addr.name()),
-                HitMeta::button(if display.is_empty() {
-                    format!("Cell {}, empty", addr.name())
+                HitMeta::button(if visual.is_empty() {
+                    if display.is_empty() {
+                        format!("Cell {}, empty", addr.name())
+                    } else {
+                        format!("Cell {}, {display}", addr.name())
+                    }
                 } else {
-                    format!("Cell {}, {display}", addr.name())
+                    format!(
+                        "Cell {}, {}, {}",
+                        addr.name(),
+                        app.sheet.display(addr),
+                        visual.label()
+                    )
                 })
                 .role(ui::Role::ListItem)
                 .selected(addr == app.sheet.selected)

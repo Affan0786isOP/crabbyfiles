@@ -183,6 +183,31 @@ pub struct RemoteStatusView {
     pub blockers: Vec<String>,
 }
 
+/// Outcome of a batch install (Leap-21): the unified
+/// resolution plan that was executed, what actually
+/// installed (dependencies first), what was already
+/// satisfied, and the verified byte total. Skipped
+/// recommendations/optionals ride in `plan.skipped`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchInstallReport {
+    pub plan: FullResolutionPlan,
+    pub installed: Vec<(String, String)>,
+    pub already_satisfied: Vec<String>,
+    pub total_bytes: u64,
+}
+
+impl BatchInstallReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "batch install: {} installed ({} verified byte(s)), {} already satisfied, {} skipped",
+            self.installed.len(),
+            self.total_bytes,
+            self.already_satisfied.len(),
+            self.plan.skipped.len()
+        )
+    }
+}
+
 pub struct AgentApi {
     pub catalog: Catalog,
     pub store: Store,
@@ -1585,6 +1610,13 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "install_batch",
+                "Batch install/update in dependency order over the unified resolver (all artifacts pre-verified; nothing installs on a bad batch)",
+                control_allowed,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "uninstall",
                 "Uninstall an app (state machine)",
                 self.permissions.can_control,
@@ -1936,6 +1968,226 @@ impl AgentApi {
         }
         self.log(now, "install", format!("{app_id} {} verified (signed manifest + artifact SHA-256) and marked installed; P1 state machine only, no on-disk installer yet", entry.version), true, "uninstall to undo");
         Ok(state)
+    }
+
+    /// Batch install/update (Leap-21): execute the unified
+    /// resolver's plan instead of only printing it. The
+    /// whole batch is preflighted before anything installs
+    /// — resolution must proceed, every non-satisfied app
+    /// needs exactly one artifact whose size+SHA-256 verify
+    /// against the signed manifest, no revoked/expired/
+    /// downgrade/rollout-deferred entry, no extra or
+    /// duplicate artifacts — so a bad artifact late in the
+    /// order cannot strand earlier installs. Execution then
+    /// installs dependencies first through [`Self::install`]
+    /// (each step re-checks signed relations against the
+    /// now-installed set). Already-satisfied apps need no
+    /// artifact. Control + confirmation, audited as
+    /// `install_batch` plus each `install`.
+    pub fn install_batch(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &OptionalPolicy,
+        artifacts: &[(String, Vec<u8>)],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<BatchInstallReport, String> {
+        self.gate("install_batch", confirmed, now)?;
+        let refuse = |api: &mut Self, detail: String| -> String {
+            api.log(
+                now,
+                "install_batch",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            detail
+        };
+        if artifacts.len() > crate::deps::MAX_RESOLVE_APPS {
+            return Err(refuse(
+                self,
+                format!(
+                    "refused: {} artifacts over the {} cap",
+                    artifacts.len(),
+                    crate::deps::MAX_RESOLVE_APPS
+                ),
+            ));
+        }
+        let full = match self.resolve_plan_full(requested, relations, ranged, policy, now) {
+            Ok(full) => full,
+            Err(e) => return Err(refuse(self, format!("refused: {e}"))),
+        };
+        if !full.can_proceed() {
+            return Err(refuse(
+                self,
+                format!(
+                    "refused: resolution blocked: {}",
+                    full.plan.blockers.join("; ")
+                ),
+            ));
+        }
+        // Artifact map: duplicates and extras refuse.
+        let mut by_id: std::collections::BTreeMap<&str, &[u8]> = std::collections::BTreeMap::new();
+        for (app_id, bytes) in artifacts {
+            if by_id.insert(app_id.as_str(), bytes.as_slice()).is_some() {
+                return Err(refuse(
+                    self,
+                    format!("refused: duplicate artifact for {app_id:?}"),
+                ));
+            }
+        }
+        let wanted: std::collections::BTreeSet<&str> = full
+            .plan
+            .ordered
+            .iter()
+            .filter(|a| a.action != crate::ResolveAction::AlreadySatisfied)
+            .map(|a| a.app_id.as_str())
+            .collect();
+        for app_id in by_id.keys() {
+            if !wanted.contains(app_id) {
+                return Err(refuse(
+                    self,
+                    format!(
+                        "refused: artifact for {app_id:?} is not needed by the plan (unknown, satisfied, or skipped)"
+                    ),
+                ));
+            }
+        }
+        // Preflight every install step against the signed
+        // manifest before the first state change.
+        let Some(manifest) = self.verified_manifest.clone() else {
+            return Err(refuse(self, "refused: no verified manifest loaded".into()));
+        };
+        if let ManifestFreshness::Expired { .. } =
+            assess_manifest_freshness(&manifest, now, None, i64::MAX / 2)
+        {
+            return Err(refuse(
+                self,
+                "refused: accepted manifest is past its publisher-signed expiry; load a fresh manifest".into(),
+            ));
+        }
+        let mut total_bytes = 0u64;
+        for app in &full.plan.ordered {
+            if app.action == crate::ResolveAction::AlreadySatisfied {
+                continue;
+            }
+            if self.catalog.get(&app.app_id).is_none() {
+                return Err(refuse(
+                    self,
+                    format!("refused: {:?} is not in the catalog", app.app_id),
+                ));
+            }
+            let Some(entry) = manifest.entry(&app.app_id) else {
+                return Err(refuse(
+                    self,
+                    format!("refused: no manifest entry for {:?}", app.app_id),
+                ));
+            };
+            if entry.version != app.version {
+                return Err(refuse(
+                    self,
+                    format!(
+                        "refused: plan version {} for {} does not match signed entry {}",
+                        app.version, app.app_id, entry.version
+                    ),
+                ));
+            }
+            if let Some(r) = entry.revocation(&entry.version) {
+                return Err(refuse(
+                    self,
+                    format!(
+                        "refused: {} v{} was revoked by the publisher ({})",
+                        app.app_id, entry.version, r.reason
+                    ),
+                ));
+            }
+            if let Some(installed) = self.store.state(&app.app_id).installed_version().cloned() {
+                if entry.version <= installed {
+                    return Err(refuse(
+                        self,
+                        format!(
+                            "refused: manifest version {} is not newer than installed {installed} for {} (no downgrade/reinstall)",
+                            entry.version, app.app_id
+                        ),
+                    ));
+                }
+                if let Some(reason) =
+                    self.rollout_deferral(&manifest, &app.app_id, Some(&installed))
+                {
+                    return Err(refuse(self, format!("refused: {reason}")));
+                }
+            }
+            let Some(bytes) = by_id.get(app.app_id.as_str()) else {
+                return Err(refuse(
+                    self,
+                    format!("refused: no artifact supplied for {:?}", app.app_id),
+                ));
+            };
+            if !verify_artifact(bytes, entry) {
+                return Err(refuse(
+                    self,
+                    format!(
+                        "refused: artifact for {:?} failed size/SHA-256 verification against signed manifest; nothing installed",
+                        app.app_id
+                    ),
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(entry.size_bytes);
+        }
+        // Execute in resolver order (dependencies first).
+        let mut installed = Vec::new();
+        let mut already_satisfied = Vec::new();
+        for app in &full.plan.ordered {
+            if app.action == crate::ResolveAction::AlreadySatisfied {
+                already_satisfied.push(app.app_id.clone());
+                continue;
+            }
+            let bytes = by_id[app.app_id.as_str()].to_vec();
+            match self.install(&app.app_id, &bytes, true, now) {
+                Ok(state) => installed.push((
+                    app.app_id.clone(),
+                    state
+                        .installed_version()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| app.version.to_string()),
+                )),
+                Err(e) => {
+                    let done: Vec<String> = installed
+                        .iter()
+                        .map(|(id, v)| format!("{id} {v}"))
+                        .collect();
+                    let detail = format!(
+                        "batch stopped at {}: {e}; already installed in this batch: [{}]",
+                        app.app_id,
+                        done.join(", ")
+                    );
+                    self.log(
+                        now,
+                        "install_batch",
+                        detail.clone(),
+                        false,
+                        "uninstall completed apps to undo; preflight makes this a state-machine refusal, not a verification failure",
+                    );
+                    return Err(detail);
+                }
+            }
+        }
+        let report = BatchInstallReport {
+            plan: full,
+            installed,
+            already_satisfied,
+            total_bytes,
+        };
+        self.log(
+            now,
+            "install_batch",
+            report.summary(),
+            true,
+            "uninstall each app to undo",
+        );
+        Ok(report)
     }
 
     pub fn uninstall(
@@ -3037,5 +3289,192 @@ mod tests {
         assert!(blind
             .offline_bundle_plan(&[], &[], &BundlePolicy::default(), 1)
             .is_err());
+    }
+
+    #[test]
+    fn leap21_install_batch_preflights_and_installs_in_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-batch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let store_bytes: &[u8] = b"store-artifact-bytes-v1";
+        let files_bytes: &[u8] = b"files-artifact-bytes-v1";
+        let office_bytes: &[u8] = b"office-artifact-bytes-1";
+        let entry = |app_id: &str, bytes: &[u8]| ManifestEntry {
+            app_id: app_id.into(),
+            version: Version::parse("1.0.0").unwrap(),
+            size_bytes: bytes.len() as u64,
+            sha256_hex: crate::hex_encode(&foundation::crypto::sha256(bytes)),
+            url: format!("https://crabbyfiles.com/releases/{app_id}-1.0.0.zip"),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
+        };
+        let mut files = entry("com.crabbyfiles.files", files_bytes);
+        files.depends_on = vec![crate::deps::Dependency {
+            app_id: "com.crabbyfiles.store".into(),
+            min_version: Some(Version::parse("0.9.0").unwrap()),
+        }];
+        files.range_relations = vec![crate::version_range::SignedRangeRelation::new(
+            "com.crabbyfiles.office",
+            crate::version_range::RelationKind::Recommended,
+            ">=1.0.0",
+        )
+        .unwrap()];
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries: vec![
+                entry("com.crabbyfiles.store", store_bytes),
+                files,
+                entry("com.crabbyfiles.office", office_bytes),
+            ],
+        };
+        let signed = SignedManifest::sign(manifest, &SEED).unwrap();
+        let path = dir.join("batch-manifest.txt");
+        std::fs::write(&path, signed.to_text()).unwrap();
+        let now = 1_797_379_200 + 300;
+        let requested = vec!["com.crabbyfiles.files".to_string()];
+        let artifacts = vec![
+            ("com.crabbyfiles.files".to_string(), files_bytes.to_vec()),
+            ("com.crabbyfiles.store".to_string(), store_bytes.to_vec()),
+            ("com.crabbyfiles.office".to_string(), office_bytes.to_vec()),
+        ];
+
+        // Bad artifact late in the order: preflight refuses
+        // the whole batch, nothing installs.
+        let mut api = AgentApi::new(Some(pubkey), "stable", perms);
+        api.load_manifest(&path, true, now).unwrap();
+        let mut bad = artifacts.clone();
+        bad[2].1 = b"tampered-office-bytes!!".to_vec();
+        let err = api
+            .install_batch(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &bad,
+                true,
+                now + 1,
+            )
+            .unwrap_err();
+        assert!(err.contains("nothing installed"), "{err}");
+        for id in [
+            "com.crabbyfiles.store",
+            "com.crabbyfiles.files",
+            "com.crabbyfiles.office",
+        ] {
+            assert_eq!(api.store.state(id), InstallState::NotInstalled, "{id}");
+        }
+        // Missing + extra + duplicate artifacts refuse too.
+        assert!(api
+            .install_batch(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts[..2],
+                true,
+                now + 2
+            )
+            .is_err());
+        let mut extra = artifacts.clone();
+        extra.push(("com.crabbyfiles.notes".into(), b"x".to_vec()));
+        assert!(api
+            .install_batch(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &extra,
+                true,
+                now + 3
+            )
+            .is_err());
+        // Unconfirmed refuses.
+        assert!(api
+            .install_batch(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts,
+                false,
+                now + 4
+            )
+            .is_err());
+
+        // Good batch: dependency + recommended + requested,
+        // dependencies first.
+        let report = api
+            .install_batch(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts,
+                true,
+                now + 5,
+            )
+            .unwrap();
+        let ids: Vec<&str> = report.installed.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "{}", report.summary());
+        assert!(
+            ids.iter().position(|id| *id == "com.crabbyfiles.store")
+                < ids.iter().position(|id| *id == "com.crabbyfiles.files"),
+            "{ids:?}"
+        );
+        assert_eq!(
+            report.total_bytes,
+            (store_bytes.len() + files_bytes.len() + office_bytes.len()) as u64
+        );
+        for id in ids {
+            assert_eq!(
+                api.store
+                    .state(id)
+                    .installed_version()
+                    .map(|v| v.to_string()),
+                Some("1.0.0".into())
+            );
+        }
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "install_batch" && a.allowed));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "install_batch" && e.ok));
+
+        // Re-running the batch: everything already satisfied
+        // at the offered version resolves as satisfied or
+        // blocks honestly, never reinstalls.
+        let again = api.install_batch(
+            &requested,
+            &[],
+            &[],
+            &OptionalPolicy::new(),
+            &[],
+            true,
+            now + 6,
+        );
+        match again {
+            Ok(report) => assert!(report.installed.is_empty(), "{}", report.summary()),
+            Err(e) => assert!(!e.is_empty()),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -326,7 +326,26 @@ relations; `resolve_plan_full` takes caller relations +
 policy and returns skipped reasons), and the unified update
 plan (required ranges gate/pull; recommended/optional are
 not pulled into an update). Bus registration is still owed;
-nothing here downloads or installs.
+the resolver itself downloads/installs nothing.
+
+## Batch install execution (Leap-21)
+
+Agent facade `install_batch` executes the unified plan:
+control + confirmation, resolution must proceed, then the
+whole batch is preflighted before any state change —
+exactly one artifact per non-satisfied app (missing,
+duplicate and extra artifacts refuse), each size+SHA-256
+verified against the signed manifest, revoked/expired/
+downgrade/rollout-deferred entries refuse — so a bad
+artifact late in the order cannot strand earlier installs.
+Execution installs dependencies first through the single-app
+`install` path (signed relations re-checked against the
+now-installed set); already-satisfied apps need no artifact;
+skipped recommendations/optionals ride in the report. A
+mid-batch state-machine refusal names what already
+installed. This drives the verified state machine like
+single installs; on-disk staging stays with the GUI/CLI
+verified-download path, and bus registration is still owed.
 
 ## Tests
 
