@@ -998,9 +998,14 @@ app, the testing still owed before the app can be called done.
       pkexec transport, LUKS execute blocked until passphrase
       field lands; installer 136 tests, install-step
       Light/Dark/Glass shots indexed, offline
-- [ ] LUKS passphrase field on Install step (secret consumed
-      by transport, never stored/rendered) + real polkit
-      daemon run in live session
+- [x] LUKS passphrase field on Install step (2026-12-18,
+      glint): masked passphrase + confirm entry, execute
+      blocked until ready (empty/too-short/mismatch) without
+      burning the one-shot run, secret consumed by transport
+      and entry cleared, never stored/rendered/logged;
+      installer 139 tests, install-step shots refreshed
+- [ ] Real polkit daemon run in live session (helper
+      invocation through an actual auth_admin prompt)
 - [ ] Helper real execution backend + security review;
       `execute_real` stays refused until gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,

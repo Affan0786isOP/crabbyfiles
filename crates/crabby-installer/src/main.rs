@@ -42,7 +42,9 @@ use crabby_installer::model::{
 use crabby_installer::persistence::{
     check_conf, read_conf_file, status_from_facts, Encryption, PersistencePlan, TEMPLATE_CONF,
 };
-use crabby_installer::wizard_run::{JobRowState, PkexecTransport, RunPhase, WizardRun};
+use crabby_installer::wizard_run::{
+    JobRowState, PassphraseEntry, PassphraseField, PkexecTransport, RunPhase, WizardRun,
+};
 use crabby_installer::{encode_png_argb, UpdateChannel};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -69,6 +71,10 @@ struct App {
     wizard: Option<WizardRun>,
     /// Typed target-device confirmation for the sealed run.
     typed_device: String,
+    /// LUKS passphrase entry for an encrypting plan. Held
+    /// only here, masked when drawn, consumed by the execute
+    /// dispatch, cleared on cancel/back/new run.
+    passphrase: PassphraseEntry,
 }
 
 impl App {
@@ -84,6 +90,7 @@ impl App {
             focus: None,
             wizard: None,
             typed_device: String::new(),
+            passphrase: PassphraseEntry::new(),
         }
     }
 
@@ -94,6 +101,9 @@ impl App {
     fn ensure_wizard_demo(&mut self) {
         if self.wizard.is_none() {
             self.state.erase_acknowledged = true;
+            // Demo plan encrypts so the rendered Install step
+            // shows the LUKS passphrase entry surface.
+            self.state.encrypt_root = true;
             if let Ok(mut run) = WizardRun::prepare(&self.state) {
                 let device = run.manifest().disk_device.clone();
                 let digest = run.manifest().digest_hex.clone();
@@ -140,6 +150,7 @@ impl App {
                     Ok(run) => {
                         self.wizard = Some(run);
                         self.typed_device.clear();
+                        self.passphrase.clear();
                         self.focus = Some("typed_device".into());
                         self.state.step = Step::Install;
                         self.status = "Plan sealed; confirm the target device".into();
@@ -169,19 +180,32 @@ impl App {
             }
             "run:validate" | "run:execute" => {
                 if let Some(run) = &mut self.wizard {
-                    if id == "run:execute" && run.secret_required() {
-                        // No passphrase field yet: do not burn
-                        // the run on a secret-missing refusal.
-                        self.status =
-                            "LUKS passphrase entry is not wired yet; execute not dispatched".into();
-                        return;
-                    }
+                    // Encrypting plan: the entry must be ready
+                    // before dispatch, so the one-shot run is
+                    // never burned on a secret refusal. Taking
+                    // the secret consumes and clears the entry;
+                    // validate never touches it.
+                    let secret = if id == "run:execute" && run.secret_required() {
+                        match self.passphrase.take_secret() {
+                            Ok(secret) => Some(secret),
+                            Err(message) => {
+                                self.status = message.into();
+                                self.focus = Some("luks_passphrase".into());
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let mut transport = PkexecTransport::new(default_helper_path());
                     let result = if id == "run:validate" {
                         run.run_validate(&mut transport)
                     } else {
-                        run.run_execute(&mut transport, None)
+                        run.run_execute(&mut transport, secret)
                     };
+                    if id == "run:execute" {
+                        self.passphrase.clear();
+                    }
                     self.status = match result {
                         Ok(()) => format!("Helper phase: {}", run.phase().label()),
                         Err(e) => e,
@@ -193,6 +217,7 @@ impl App {
                 return;
             }
             "run:cancel" => {
+                self.passphrase.clear();
                 if let Some(run) = &mut self.wizard {
                     self.status = match run.cancel() {
                         crabby_installer::wizard_run::CancelOutcome::Cancelled => {
@@ -208,6 +233,7 @@ impl App {
             "run:back" => {
                 self.wizard = None;
                 self.typed_device.clear();
+                self.passphrase.clear();
                 self.focus = None;
                 self.state.step = Step::Summary;
                 self.status = "Step: Summary".into();
@@ -359,6 +385,17 @@ impl App {
             }
             return;
         }
+        if focus == "luks_passphrase" || focus == "luks_confirm" {
+            let field = if focus == "luks_passphrase" {
+                PassphraseField::Passphrase
+            } else {
+                PassphraseField::Confirm
+            };
+            for c in s.chars() {
+                self.passphrase.push_char(field, c);
+            }
+            return;
+        }
         let st = &mut self.state;
         let field = match focus.as_str() {
             "full_name" => &mut st.user.full_name,
@@ -389,6 +426,15 @@ impl App {
         };
         if focus == "typed_device" {
             self.typed_device.pop();
+            return;
+        }
+        if focus == "luks_passphrase" || focus == "luks_confirm" {
+            let field = if focus == "luks_passphrase" {
+                PassphraseField::Passphrase
+            } else {
+                PassphraseField::Confirm
+            };
+            self.passphrase.backspace(field);
             return;
         }
         let st = &mut self.state;
@@ -1233,7 +1279,7 @@ fn draw_installer(
         Step::Install => {
             app.ensure_wizard_demo();
             if let Some(run) = &app.wizard {
-                let view = run.install_step_view();
+                let view = run.install_step_view_with(Some(&app.passphrase));
                 text.draw_bold(p, &view.headline, x, y + 8.0, 17.0, pal.ink);
                 let mut dy = y + 30.0;
                 for line in text.wrap(&view.detail, 13.0, cw, 3) {
@@ -1260,7 +1306,7 @@ fn draw_installer(
                 if view.secret_required {
                     text.draw(
                         p,
-                        "LUKS passphrase required at execute (entry not wired yet)",
+                        "LUKS encryption: passphrase required at execute",
                         x + 90.0,
                         dy + 58.0,
                         13.0,
@@ -1268,6 +1314,13 @@ fn draw_installer(
                     );
                 }
                 let mut jy = dy + 76.0;
+                // The passphrase block needs vertical room:
+                // job rows tighten when it is present.
+                let job_row_h = if view.passphrase.is_some() {
+                    21.0
+                } else {
+                    26.0
+                };
                 for job in &view.jobs {
                     let color = match job.state {
                         JobRowState::Done => pal.good,
@@ -1284,7 +1337,7 @@ fn draw_installer(
                         pal.muted,
                     );
                     text.draw_right(p, job.state.label(), x + cw, jy + 14.0, 12.0, color, true);
-                    jy += 26.0;
+                    jy += job_row_h;
                 }
                 for (code, message) in &view.refusals {
                     text.draw(
@@ -1315,6 +1368,44 @@ fn draw_installer(
                         "typed_device",
                     );
                     jy += 78.0;
+                }
+                if let Some(pv) = &view.passphrase {
+                    // Masked entry only: the view carries
+                    // lengths, the fields draw bullets.
+                    let masked = |n: usize| "\u{2022}".repeat(n);
+                    field(
+                        text,
+                        p,
+                        Rect::new(x, jy + 20.0, 300.0, 40.0),
+                        "LUKS passphrase",
+                        &masked(pv.passphrase_chars),
+                        false,
+                        app.focus.as_deref() == Some("luks_passphrase"),
+                        pal,
+                        &mut app.hits,
+                        "luks_passphrase",
+                    );
+                    field(
+                        text,
+                        p,
+                        Rect::new(x + 316.0, jy + 20.0, 300.0, 40.0),
+                        "Confirm passphrase",
+                        &masked(pv.confirm_chars),
+                        false,
+                        app.focus.as_deref() == Some("luks_confirm"),
+                        pal,
+                        &mut app.hits,
+                        "luks_confirm",
+                    );
+                    text.draw(
+                        p,
+                        pv.status.message(),
+                        x,
+                        jy + 80.0,
+                        12.5,
+                        if pv.ready { pal.good } else { pal.warn },
+                    );
+                    jy += 90.0;
                 }
                 // Action row: primary, secondary, cancel.
                 let mut bx = x;
