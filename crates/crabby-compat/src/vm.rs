@@ -10,6 +10,7 @@
 //! tools on Windows) — the plan lists that as an explicit step
 //! instead of pretending the host side alone is seamless.
 
+use crate::vfio::{plan_passthrough, IommuGroup, PassthroughRequest, PciAddress};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +74,19 @@ pub struct SharedFolder {
     pub backend: SharedFolderBackend,
 }
 
+/// Looking Glass IVSHMEM surface for a VM: the shared-memory
+/// file QEMU maps and the guest resolution it is sized for.
+/// `None` in the spec plans no IVSHMEM device at all. Planning
+/// the device is not a Looking Glass run: the file must be
+/// prepared at the exact size first (`looking-glass prepare`),
+/// the guest needs a passed-through GPU plus the Looking Glass
+/// host service, and the host client is started separately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookingGlassVm {
+    pub shm_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
 /// UEFI firmware (OVMF) for the guest: read-only code pflash
 /// plus a per-VM writable vars pflash. `None` in the spec plans
 /// QEMU's default BIOS (SeaBIOS), which cannot install Windows
@@ -107,9 +121,31 @@ pub struct SeamlessVmSpec {
     pub shared_clipboard: bool,
     pub drag_and_drop: bool,
     pub network: NetworkMode,
+    /// Optional SPICE server on a Unix socket instead of the
+    /// local `spice-app` display, so an external SPICE client
+    /// can attach. Unix-socket only by design: TCP would need a
+    /// ticket, and a ticket must never be persisted in a saved
+    /// spec. `None` plans no server surface.
+    pub spice_socket: Option<PathBuf>,
     /// Request KVM acceleration; validation downgrades honestly
     /// when `/dev/kvm` is absent instead of failing the plan.
     pub want_kvm: bool,
+    /// PCI devices to pass through via VFIO (empty = none).
+    /// Planning re-validates the whole IOMMU group against
+    /// probed groups; devices must be bound to `vfio-pci`
+    /// (`vfio prepare`) before QEMU starts.
+    pub vfio_devices: Vec<PciAddress>,
+    /// Device marked `x-vga=on`; must be in `vfio_devices`.
+    pub vfio_primary_gpu: Option<PciAddress>,
+    /// Optional Looking Glass IVSHMEM device; `None` (the
+    /// default) plans no shared-memory surface.
+    pub looking_glass: Option<LookingGlassVm>,
+    /// Host Unix socket for the Crabby guest-agent virtio-serial
+    /// channel (`org.crabbyfiles.guest-agent.0`). `None` (the
+    /// default) plans no guest-agent port at all: the channel is
+    /// opt-in surface, and the guest-side agent binary is still
+    /// owed, so a spec must ask for it explicitly.
+    pub guest_agent_socket: Option<PathBuf>,
     /// Optional QMP monitor Unix socket. When set, the plan adds
     /// a `socket` chardev (`server=on,wait=off`) plus
     /// `-mon mode=control`, which is what `qmp exec` /
@@ -142,7 +178,12 @@ impl SeamlessVmSpec {
             shared_clipboard: true,
             drag_and_drop: true,
             network: NetworkMode::Nat,
+            spice_socket: None,
             want_kvm: true,
+            vfio_devices: Vec::new(),
+            vfio_primary_gpu: None,
+            looking_glass: None,
+            guest_agent_socket: None,
             qmp_socket: None,
             firmware: None,
             tpm_socket: None,
@@ -354,6 +395,43 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
         v.errors
             .push("disk image path must not contain commas or newlines (argv safety)".into());
     }
+    if let Some(socket) = &spec.guest_agent_socket {
+        // Same rules as the standalone channel plan
+        // (virtio_serial.rs): the path lands in a QEMU chardev
+        // fragment and must fit sun_path.
+        let s = socket.to_string_lossy();
+        if !socket.is_absolute() {
+            v.errors
+                .push(format!("guest-agent socket path {s} must be absolute"));
+        }
+        if s.contains(',') || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            v.errors.push(format!(
+                "guest-agent socket path {s:?} contains a comma, whitespace, or \
+                 control character (argv safety)"
+            ));
+        }
+        if s.len() > 107 {
+            v.errors.push(format!(
+                "guest-agent socket path is {} bytes; sun_path allows at most 107",
+                s.len()
+            ));
+        }
+        // Path::file_name normalizes a trailing slash away
+        // ("/run/user/1000/" -> "1000"), so reject it explicitly:
+        // the socket path must name the file itself.
+        if socket.file_name().is_none() || s.ends_with('/') {
+            v.errors.push(format!(
+                "guest-agent socket path {s} must name a socket file, not a directory"
+            ));
+        }
+        if socket.exists() {
+            v.warnings.push(format!(
+                "a file already exists at the guest-agent socket path {s}; \
+                 QEMU creates the listening socket there, so remove a stale \
+                 socket before launch"
+            ));
+        }
+    }
     if let Some(socket) = &spec.qmp_socket {
         // Non-UTF-8 would be lossily mangled by display() in
         // both the length check and the emitted chardev argv:
@@ -510,6 +588,98 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
             }
         }
     }
+    if spec.vfio_devices.len() > 16 {
+        v.errors.push(format!(
+            "{} VFIO devices requested (max 16)",
+            spec.vfio_devices.len()
+        ));
+    }
+    let mut seen_vfio: Vec<PciAddress> = Vec::new();
+    for addr in &spec.vfio_devices {
+        if seen_vfio.contains(addr) {
+            v.errors.push(format!("VFIO device {addr} requested twice"));
+        }
+        seen_vfio.push(*addr);
+    }
+    if let Some(primary) = spec.vfio_primary_gpu {
+        if !spec.vfio_devices.contains(&primary) {
+            v.errors.push(format!(
+                "VFIO primary GPU {primary} is not in the passthrough device list"
+            ));
+        }
+    }
+    if !spec.vfio_devices.is_empty() && !spec.want_kvm {
+        v.errors.push(
+            "VFIO passthrough needs KVM; --no-kvm (software emulation) cannot pass devices through"
+                .into(),
+        );
+    }
+    if let Some(socket) = &spec.spice_socket {
+        match socket.to_str() {
+            None => v
+                .errors
+                .push("SPICE socket path is not valid UTF-8 (argv safety)".into()),
+            Some(s) => {
+                if !socket.is_absolute() {
+                    v.errors
+                        .push(format!("SPICE socket path {s:?} must be absolute"));
+                }
+                if s.contains(',') || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    v.errors.push(format!(
+                        "SPICE socket path {s:?} contains a comma, whitespace, or \
+                         control character (argv safety)"
+                    ));
+                }
+                if s.len() > 107 {
+                    v.errors.push(format!(
+                        "SPICE socket path is {} bytes; sun_path allows at most 107",
+                        s.len()
+                    ));
+                }
+                if s.ends_with('/') || socket.file_name().is_none() {
+                    v.errors.push(format!(
+                        "SPICE socket path {s:?} must name a socket file, not a directory"
+                    ));
+                }
+                if s.split('/').any(|part| part == "..") {
+                    v.errors.push(format!(
+                        "SPICE socket path {s:?} must not contain .. components"
+                    ));
+                }
+                match socket.parent() {
+                    Some(parent) if !parent.exists() => v.warnings.push(format!(
+                        "SPICE socket parent {} does not exist yet; QEMU will fail \
+                         to bind until it is created",
+                        parent.display()
+                    )),
+                    Some(parent) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            if let Ok(meta) = std::fs::metadata(parent) {
+                                if meta.permissions().mode() & 0o077 != 0 {
+                                    v.warnings.push(format!(
+                                        "SPICE socket parent {} is group/world-accessible; \
+                                         socket file permissions are the only access \
+                                         control (no ticket on a unix socket)",
+                                        parent.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                if socket.exists() {
+                    v.warnings.push(
+                        "a file already exists at the SPICE socket path; QEMU may \
+                         refuse to bind over a stale socket"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
     if let Some(fw) = &spec.firmware {
         if let Some(e) = firmware_path_problem("firmware code", &fw.code_path) {
             v.errors.push(e);
@@ -599,6 +769,71 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
             "qemu-system-* not found on PATH; plan cannot run until QEMU is installed".into(),
         );
     }
+    if let Some(lg) = &spec.looking_glass {
+        // Same bounds/path rules as `looking_glass::plan_looking_glass`:
+        // the size is derived from the resolution, so an out-of-range
+        // resolution or an argv-unsafe path must refuse here rather
+        // than plan a device QEMU would reject or misparse.
+        if !(640..=7680).contains(&lg.width) {
+            v.errors.push(format!(
+                "Looking Glass width {} outside 640..=7680",
+                lg.width
+            ));
+        }
+        if !(480..=4320).contains(&lg.height) {
+            v.errors.push(format!(
+                "Looking Glass height {} outside 480..=4320",
+                lg.height
+            ));
+        }
+        let shown = lg.shm_path.display().to_string();
+        if !lg.shm_path.is_absolute() {
+            v.errors
+                .push(format!("Looking Glass shm path {shown} is not absolute"));
+        }
+        if shown.contains(',') || shown.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            v.errors.push(
+                "Looking Glass shm path must not contain commas, whitespace, or \
+                 control characters (argv safety; printed prepare step must \
+                 stay shell-unambiguous)"
+                    .into(),
+            );
+        }
+        if lg.shm_path.to_str().is_none() {
+            v.errors
+                .push("Looking Glass shm path must be valid UTF-8".into());
+        }
+        if shown.ends_with('/') {
+            v.errors.push(format!(
+                "Looking Glass shm path {shown} names a directory, not a file"
+            ));
+        }
+        if lg
+            .shm_path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            v.errors.push(format!(
+                "Looking Glass shm path {shown} must not contain .. components"
+            ));
+        }
+        if lg.shm_path.file_name().is_none() {
+            v.errors
+                .push(format!("Looking Glass shm path {shown} names no file"));
+        }
+        if !lg.shm_path.starts_with("/dev/shm") {
+            v.warnings.push(format!(
+                "Looking Glass shm path {shown} is not under /dev/shm; \
+                 off tmpfs the framebuffer copy hits disk"
+            ));
+        }
+        v.warnings.push(
+            "Looking Glass needs a passed-through GPU and the host service \
+             inside the guest; planning the IVSHMEM device alone does not \
+             make frames flow"
+                .into(),
+        );
+    }
     if spec.seamless_windows && !spec.shared_clipboard {
         v.warnings.push(
             "seamless windows without shared clipboard feels broken; \
@@ -636,6 +871,20 @@ pub fn build_vm_plan(
     host: &HostCaps,
     qemu_binary: &str,
 ) -> Result<VmPlan, VmValidation> {
+    build_vm_plan_with_iommu(spec, host, qemu_binary, &[])
+}
+
+/// [`build_vm_plan`] with probed IOMMU groups. Required when the
+/// spec requests VFIO devices: the whole-group / boot-VGA rules
+/// can only be checked against the real groups, so a passthrough
+/// spec planned without groups is refused rather than planned
+/// unverified.
+pub fn build_vm_plan_with_iommu(
+    spec: &SeamlessVmSpec,
+    host: &HostCaps,
+    qemu_binary: &str,
+    iommu_groups: &[IommuGroup],
+) -> Result<VmPlan, VmValidation> {
     let validation = validate_vm_spec(spec, host);
     if !validation.is_ok() {
         return Err(validation);
@@ -667,9 +916,27 @@ pub fn build_vm_plan(
         format!("file={},format=qcow2,if=virtio", spec.disk_path.display()),
         "-vga".into(),
         "qxl".into(),
-        "-display".into(),
-        "spice-app".into(),
     ];
+    // Default console is the local spice-app window. With a
+    // SPICE socket in the spec, QEMU instead serves SPICE on
+    // that Unix socket for an external client; ticketing is
+    // disabled because socket permissions are the access
+    // control (a ticket is never persisted in a spec).
+    match &spec.spice_socket {
+        Some(socket) => {
+            argv.push("-display".into());
+            argv.push("none".into());
+            argv.push("-spice".into());
+            argv.push(format!(
+                "unix=on,addr={},disable-ticketing=on,image-compression=auto_glz",
+                socket.display()
+            ));
+        }
+        None => {
+            argv.push("-display".into());
+            argv.push("spice-app".into());
+        }
+    }
     // The vdagent channel is the seamless/clipboard/drag substrate:
     // when all three are off in the spec, do not plan the channel at
     // all — a disabled toggle must remove the surface, not just
@@ -701,9 +968,14 @@ pub fn build_vm_plan(
     }
     let vdagent_channel = spec.seamless_windows || spec.shared_clipboard || spec.drag_and_drop;
     let mut warnings = validation.warnings.clone();
-    if vdagent_channel {
+    if vdagent_channel || spec.guest_agent_socket.is_some() {
+        // One virtio-serial bus carries both ports; planning a
+        // second controller for the guest-agent port would be a
+        // needless extra PCI device.
         argv.push("-device".into());
         argv.push("virtio-serial-pci".into());
+    }
+    if vdagent_channel {
         argv.push("-chardev".into());
         argv.push("spicevmc,id=vdagent,name=vdagent".into());
         argv.push("-device".into());
@@ -721,6 +993,24 @@ pub fn build_vm_plan(
                     .into(),
             );
         }
+    }
+    if let Some(socket) = &spec.guest_agent_socket {
+        // server=off: QEMU connects as client to the socket the
+        // host validator (`guest-agent serve`) binds at 0600;
+        // server=on would collide with that bind on the same
+        // path (Remy cross-review, #399). Start the listener
+        // before QEMU. Unix socket only: a TCP chardev would
+        // expose the channel to the network.
+        argv.push("-chardev".into());
+        argv.push(format!(
+            "socket,id=crabby-agent,path={},server=off",
+            socket.display()
+        ));
+        argv.push("-device".into());
+        argv.push(format!(
+            "virtserialport,chardev=crabby-agent,name={}",
+            crate::virtio_serial::GUEST_AGENT_PORT_NAME
+        ));
     }
     if let Some(socket) = &spec.qmp_socket {
         // QMP monitor over a Unix socket: this is the endpoint
@@ -811,6 +1101,56 @@ pub fn build_vm_plan(
         }
     }
 
+    let mut vfio_steps: Vec<String> = Vec::new();
+    if !spec.vfio_devices.is_empty() {
+        if !kvm {
+            let mut v = validation.clone();
+            v.errors.push(
+                "VFIO passthrough needs KVM, but /dev/kvm is unavailable on this host".into(),
+            );
+            return Err(v);
+        }
+        let request = PassthroughRequest {
+            devices: spec.vfio_devices.clone(),
+            primary_gpu: spec.vfio_primary_gpu,
+            romfiles: Default::default(),
+        };
+        match plan_passthrough(&request, iommu_groups) {
+            Ok(passthrough) => {
+                argv.extend(passthrough.qemu_args.iter().cloned());
+                warnings.extend(passthrough.warnings.iter().cloned());
+                let addrs: Vec<String> = spec.vfio_devices.iter().map(|a| a.to_string()).collect();
+                vfio_steps.push(format!(
+                    "VFIO passthrough for {}: bind the devices to vfio-pci first \
+                     (crabby-compat vfio prepare {} --state FILE --execute), and \
+                     restore the host drivers after the VM exits \
+                     (crabby-compat vfio restore --state FILE --execute); \
+                     vm-run --execute refuses while a device is not on vfio-pci",
+                    addrs.join(", "),
+                    addrs.join(" ")
+                ));
+            }
+            Err(errors) => {
+                let mut v = validation.clone();
+                v.errors.extend(errors);
+                return Err(v);
+            }
+        }
+    }
+    if let Some(lg) = &spec.looking_glass {
+        // Same fragments `looking_glass::plan_looking_glass` emits
+        // standalone, sized from the spec resolution so the device
+        // and the prepared file cannot disagree.
+        let size = crate::looking_glass::shm_size_mib(lg.width, lg.height);
+        argv.push("-object".into());
+        argv.push(format!(
+            "memory-backend-file,id=ivshmem,share=on,mem-path={},size={size}M",
+            lg.shm_path.display()
+        ));
+        argv.push("-device".into());
+        argv.push("ivshmem-plain,memdev=ivshmem,bus=pcie.0".into());
+    }
+
     let mut steps = vec![
         format!(
             "Create the disk image if missing: qemu-img create -f qcow2 {} {}G (not run by Crabby)",
@@ -831,6 +1171,37 @@ pub fn build_vm_plan(
                 .into()
         },
     ];
+    if let Some(socket) = &spec.spice_socket {
+        steps.push(format!(
+            "Connect a SPICE client to unix socket {} (QEMU creates it; \
+             keep its parent directory owner-only, there is no ticket)",
+            socket.display()
+        ));
+    }
+    if let Some(socket) = &spec.guest_agent_socket {
+        steps.push(format!(
+            "Guest-agent channel planned on {} ({}); start the host \
+             listener BEFORE QEMU with: crabby-compat guest-agent \
+             serve {} (it binds the socket; QEMU connects as \
+             client) — the \
+             guest-side agent binary is still owed, so no live session \
+             is claimed",
+            socket.display(),
+            crate::virtio_serial::GUEST_AGENT_PORT_NAME,
+            socket.display()
+        ));
+        steps.push(match spec.guest {
+            GuestOs::Linux => format!(
+                "In the Linux guest the port appears as \
+                 /dev/virtio-ports/{}",
+                crate::virtio_serial::GUEST_AGENT_PORT_NAME
+            ),
+            GuestOs::Windows => "In the Windows guest install the virtio-win \
+                 serial driver (vioser); the port appears as a COM device \
+                 whose friendly name carries the port name"
+                .into(),
+        });
+    }
     for folder in &spec.shared_folders {
         match folder.backend {
             SharedFolderBackend::NineP => steps.push(format!(
@@ -868,6 +1239,20 @@ pub fn build_vm_plan(
     } else {
         "Drag-and-drop disabled in spec and no vdagent channel is planned".into()
     });
+    steps.extend(vfio_steps);
+    if let Some(lg) = &spec.looking_glass {
+        let size = crate::looking_glass::shm_size_mib(lg.width, lg.height);
+        steps.push(format!(
+            "Looking Glass: prepare {} at exactly {size} MiB before starting \
+             (looking-glass prepare --width {} --height {} --shm {} --execute), \
+             run the Looking Glass host service in the guest on a passed-through \
+             GPU, and start the host client separately; Crabby spawns neither",
+            lg.shm_path.display(),
+            lg.width,
+            lg.height,
+            lg.shm_path.display()
+        ));
+    }
     if spec.shared_folders.is_empty() {
         steps.push("No shared folders: guest has no host filesystem access by default".into());
     }
@@ -1231,6 +1616,97 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn looking_glass_spec_plans_ivshmem_and_validates() {
+        // Default: no IVSHMEM surface planned.
+        let spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        assert!(!plan.argv.join(" ").contains("ivshmem"));
+
+        let mut spec = spec;
+        spec.looking_glass = Some(LookingGlassVm {
+            shm_path: PathBuf::from("/dev/shm/looking-glass"),
+            width: 2560,
+            height: 1440,
+        });
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        // 2560x1440 sizes to 64 MiB, matching looking-glass plan.
+        assert!(
+            joined.contains(
+                "memory-backend-file,id=ivshmem,share=on,mem-path=/dev/shm/looking-glass,size=64M"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("ivshmem-plain,memdev=ivshmem,bus=pcie.0"));
+        assert!(plan
+            .steps
+            .iter()
+            .any(|s| s.contains("looking-glass prepare")));
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("passed-through GPU")));
+
+        // Hostile specs refuse instead of planning.
+        for bad in [
+            LookingGlassVm {
+                shm_path: PathBuf::from("relative/shm"),
+                width: 1920,
+                height: 1080,
+            },
+            LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/a,b"),
+                width: 1920,
+                height: 1080,
+            },
+            LookingGlassVm {
+                shm_path: PathBuf::from("/"),
+                width: 1920,
+                height: 1080,
+            },
+            LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/has space"),
+                width: 1920,
+                height: 1080,
+            },
+            LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/looking-glass/"),
+                width: 1920,
+                height: 1080,
+            },
+            LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/../etc/lg"),
+                width: 1920,
+                height: 1080,
+            },
+            LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/looking-glass"),
+                width: 100,
+                height: 1080,
+            },
+            LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/looking-glass"),
+                width: 1920,
+                height: 9999,
+            },
+        ] {
+            let mut spec = spec.clone();
+            spec.looking_glass = Some(bad);
+            assert!(build_vm_plan(&spec, &host(), "qemu-system-x86_64").is_err());
+        }
+
+        // Off-tmpfs path plans but warns.
+        let mut spec = spec;
+        spec.looking_glass.as_mut().unwrap().shm_path = PathBuf::from("/home/u/lg-shm");
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("not under /dev/shm")));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn all_seamless_toggles_off_omit_vdagent_channel() {
         let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
         spec.seamless_windows = false;
@@ -1366,6 +1842,63 @@ mod tests {
         assert!(plan.argv.join(" ").contains("accel=tcg"));
         assert!(plan.warnings.iter().any(|w| w.contains("KVM")));
         assert!(plan.warnings.iter().any(|w| w.contains("QEMU")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_agent_socket_plans_channel_on_shared_bus() {
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        // Default: no guest-agent surface at all.
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        assert!(!plan.argv.join(" ").contains("crabby-agent"));
+        spec.guest_agent_socket = Some(PathBuf::from("/run/user/1000/crabby-agent.sock"));
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(
+            joined.contains(
+                "socket,id=crabby-agent,path=/run/user/1000/crabby-agent.sock,server=off"
+            ),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("name=org.crabbyfiles.guest-agent.0"),
+            "{joined}"
+        );
+        // vdagent + guest-agent share one virtio-serial bus.
+        assert_eq!(joined.matches("virtio-serial-pci").count(), 1, "{joined}");
+        assert!(joined.contains("com.redhat.spice.0"), "{joined}");
+        assert!(plan.steps.iter().any(|s| s.contains("guest-agent serve")));
+        assert!(plan.steps.iter().any(|s| s.contains("still owed")));
+        // Channel survives all seamless toggles off (bus planned
+        // for the guest-agent port alone, no vdagent).
+        spec.seamless_windows = false;
+        spec.shared_clipboard = false;
+        spec.drag_and_drop = false;
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(joined.contains("org.crabbyfiles.guest-agent.0"), "{joined}");
+        assert!(!joined.contains("com.redhat.spice.0"), "{joined}");
+        assert_eq!(joined.matches("virtio-serial-pci").count(), 1, "{joined}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_agent_socket_validation_refuses_hostile_paths() {
+        for bad in [
+            "relative/agent.sock",
+            "/run/user/1000/has space.sock",
+            "/run/user/1000/comma,sock",
+            "/run/user/1000/",
+        ] {
+            let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+            spec.guest_agent_socket = Some(PathBuf::from(bad));
+            let v = validate_vm_spec(&spec, &host());
+            assert!(!v.is_ok(), "{bad}: {v:?}");
+            assert!(build_vm_plan(&spec, &host(), "qemu").is_err(), "{bad}");
+        }
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.guest_agent_socket = Some(PathBuf::from(format!("/{}.sock", "a".repeat(110))));
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
     }
 
     #[test]
@@ -1560,6 +2093,45 @@ mod tests {
     }
 
     #[test]
+    fn spice_socket_wiring_and_validation() {
+        let mut spec = SeamlessVmSpec::windows_default("vm", PathBuf::from("/vm/a.qcow2"));
+        // Default: local spice-app, no server surface.
+        let plan = build_vm_plan(&spec, &host(), "qemu").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(joined.contains("spice-app"), "{joined}");
+        assert!(!joined.contains("-spice "), "{joined}");
+        // Socket spec: -display none + unix SPICE server, no ticket.
+        spec.spice_socket = Some(PathBuf::from("/run/user/1000/crabby/spice.sock"));
+        let plan = build_vm_plan(&spec, &host(), "qemu").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(joined.contains("-display none"), "{joined}");
+        assert!(
+            joined.contains(
+                "-spice unix=on,addr=/run/user/1000/crabby/spice.sock,\
+                 disable-ticketing=on,image-compression=auto_glz"
+            ),
+            "{joined}"
+        );
+        assert!(!joined.contains("spice-app"), "{joined}");
+        assert!(plan.steps.iter().any(|s| s.contains("SPICE client")));
+        // Hostile paths are errors, never planned.
+        for bad in [
+            "relative.sock",
+            "/tmp/has space.sock",
+            "/tmp/comma,sock",
+            "/tmp/dir/",
+            "/tmp/../etc/spice.sock",
+        ] {
+            spec.spice_socket = Some(PathBuf::from(bad));
+            let v = validate_vm_spec(&spec, &host());
+            assert!(!v.is_ok(), "{bad} should be refused: {v:?}");
+            assert!(build_vm_plan(&spec, &host(), "qemu").is_err());
+        }
+        spec.spice_socket = Some(PathBuf::from(format!("/{}.sock", "a".repeat(120))));
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+    }
+
+    #[test]
     fn virtiofsd_detection_finds_path_binary() {
         let dir = crate::detection::testutil::fixture_dir("virtiofsd");
         crate::detection::testutil::make_exe(&dir.join("virtiofsd"));
@@ -1568,6 +2140,49 @@ mod tests {
             Some(dir.join("virtiofsd"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn vfio_devices_plan_through_iommu_groups() {
+        use crate::vfio::{IommuGroup, PciDevice};
+        let dev = |addr: &str, class: u32| PciDevice {
+            address: PciAddress::parse(addr).unwrap(),
+            vendor_id: 0x10de,
+            device_id: 0x1234,
+            class_code: class,
+            driver: Some("vfio-pci".into()),
+            boot_vga: false,
+        };
+        let groups = vec![IommuGroup {
+            id: 12,
+            devices: vec![dev("0000:01:00.0", 0x030000), dev("0000:01:00.1", 0x040300)],
+        }];
+        let mut spec = SeamlessVmSpec::windows_default("gpu-vm", PathBuf::from("/vm/gpu.qcow2"));
+        spec.vfio_devices = vec![
+            PciAddress::parse("01:00.0").unwrap(),
+            PciAddress::parse("01:00.1").unwrap(),
+        ];
+        spec.vfio_primary_gpu = Some(PciAddress::parse("01:00.0").unwrap());
+        // Without probed groups the passthrough spec is refused,
+        // never planned unverified.
+        assert!(build_vm_plan(&spec, &host(), "qemu").is_err());
+        let plan = build_vm_plan_with_iommu(&spec, &host(), "qemu-system-x86_64", &groups).unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(joined.contains("vfio-pci,host=01:00.0"), "{joined}");
+        assert!(joined.contains("x-vga=on"), "{joined}");
+        assert!(plan.steps.iter().any(|s| s.contains("vfio prepare")));
+        // Split group refused naming the sibling.
+        spec.vfio_devices.pop();
+        let err = build_vm_plan_with_iommu(&spec, &host(), "qemu", &groups).unwrap_err();
+        assert!(
+            err.errors.iter().any(|e| e.contains("0000:01:00.1")),
+            "{err:?}"
+        );
+        // Primary outside the list and --no-kvm are structural errors.
+        spec.vfio_primary_gpu = Some(PciAddress::parse("02:00.0").unwrap());
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+        spec.vfio_primary_gpu = None;
+        spec.want_kvm = false;
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
     }
 
     #[cfg(unix)]

@@ -452,7 +452,20 @@ def check_readme_table(manifests, readme_text=None):
 
 
 def main(argv):
-    cmd = argv[1] if len(argv) > 1 else "check"
+    # Exact argv shapes only: a typoed or extra argument must not run
+    # the default check, and `generate <slug> extra` must not write
+    # generated files while silently ignoring part of the command.
+    args = argv[1:]
+    if not args:
+        cmd = "check"
+    elif args in (["check"], ["summary"]):
+        cmd = args[0]
+    elif len(args) == 2 and args[0] == "generate":
+        cmd = "generate"
+    else:
+        print("usage: app_manifest.py [check | summary | generate <slug>]",
+              file=sys.stderr)
+        return 2
     manifests, errors = load_manifests()
     if not manifests and not errors:
         print("no manifests found under apps/*/app.toml", file=sys.stderr)

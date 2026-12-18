@@ -2,7 +2,8 @@
 
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> |
-open <program> [--execute] [--prefix DIR] [--timeout-secs N] |
+open <program> [--execute] [--prefix DIR] [--profile-store FILE]
+[--timeout-secs N] |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix create <base> <name> [--proton] [--win32]
 [--execute] | prefix plan-delete <dir> |
@@ -15,7 +16,7 @@ vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 image registry list|add|remove|orphans <registry.txt> |
-tools | run <program> [--execute] |
+tools | run <program> [--execute] [--profile-store FILE] |
 vm-run [name] [--execute] [--guest windows|linux]
 [--share-virtiofs tag=/abs/path[:ro]]... |
 vm-run --registry <registry.txt> <name> [--execute] |
@@ -74,7 +75,17 @@ refuse to launch, and `assoc decide` stays decision-only.
   symlinked target, and reads are capped at 1 MiB.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
-  KVM or honest TCG downgrade with warning, QXL + SPICE display,
+  KVM or honest TCG downgrade with warning, QXL + SPICE display
+  (local `spice-app` by default; an optional `spice_socket` in
+  the spec — CLI `--spice-socket /abs/path.sock` on
+  `vm-plan`/`vm-run`/`vm registry add`, persisted as a named
+  registry line — instead plans `-display none` plus a SPICE
+  server on that Unix socket for an external client.
+  Unix-socket only: TCP would need a ticket, and a ticket is
+  never persisted in a saved spec, so socket-parent
+  permissions are the access control and validation warns
+  when the parent is group/world-accessible, missing, or the
+  socket path is already occupied),
   vdagent channel `com.redhat.spice.0` (planned only when
   seamless windows, shared clipboard, or drag-and-drop is
   enabled in the spec — all three off removes the channel from
@@ -183,7 +194,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   file-name > extension profiles, with provenance lines explaining
   the resolution. Settings that cannot be expressed in a launch
   request (Windows version lives in the prefix registry) come back
-  as explicit notes, never silently dropped. Generic templates
+  as explicit notes, never silently dropped. `run`/`open
+  --profile-store FILE` resolve the program against a store file
+  (1 MiB capped read; a missing/non-UTF-8 store refuses the
+  launch rather than silently launching without the requested
+  settings, corrupt lines are counted) and apply the result to
+  the launch request, printing the winning profile, provenance,
+  and unexpressible-setting notes; on non-Wine/Proton `run`
+  routes the flag warns instead of applying. Generic templates
   (DX11 game, legacy app, MSI installer) are labeled unverified
   starting points, not per-title claims. The store persists to a
   local text file through the same guarded load/save as the
@@ -314,9 +332,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   is planned (`virtio_serial.rs`, CLI
   `guest-agent channel-plan`): chardev Unix-socket +
   virtio-serial-pci + virtserialport
-  (`org.crabbyfiles.guest-agent.0`) fragments with socket-path
+  (`org.crabbyfiles.guest-agent.0`) fragments (`server=off`:
+  QEMU connects as client to the socket `guest-agent serve`
+  binds — start the listener first) with socket-path
   validation and per-OS guest steps — dry-run only, no QEMU
-  spawned. What remains owed: the guest-side agent
+  spawned. The channel is also wired into the VM spec/plan:
+  an optional `guest_agent_socket` (`vm-plan`/`vm-run
+  --guest-agent-socket PATH`, `vm registry add
+  --guest-agent-socket PATH`, persisted as a named
+  `guest-agent-socket` registry line) plans the chardev + virtserialport on the same single
+  virtio-serial bus as the vdagent port, with the same
+  absolute/argv-safe/sun_path validation; unset (the default)
+  plans no guest-agent surface at all. What remains owed: the guest-side agent
   binary enumerating real guest windows/clipboard and wiring
   this session loop to a real virtio-serial/vdagent chardev;
   no live guest channel has been verified, and client
@@ -333,8 +360,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   only (`spice.rs`, CLI `spice plan`): loopback-TCP (ticket
   required) or unix-socket server fragment, QXL/virtio-gpu
   display, and the vdagent virtserialport channel are validated
-  and emitted as data — nothing spawns QEMU or opens a socket,
-  and no real SPICE session is verified. Non-loopback binds are
+  and emitted as data (`spice plan --ticket-file FILE` reads
+  the ticket from a capped regular file so it never rides in
+  argv; `--ticket PW` still works but warns) — nothing spawns
+  QEMU or opens a socket, and no real SPICE session is
+  verified. The VM plan can now carry the unix-socket variant
+  (see the seamless-VM bullet), but that is still plan-level:
+  no client has connected to a Crabby-launched VM.
+  Non-loopback binds are
   refused by construction.
 - virtiofs shared folders have a guarded daemon supervisor
   (`daemon.rs`): `vm-plan`/`vm-run --guest linux
@@ -360,7 +393,15 @@ refuse to launch, and `assoc decide` stays decision-only.
   after prepare would only see `vfio-pci`. Dry-run by default.
   Evidence is fixture sysfs trees plus a fake `modprobe`; no
   real host driver has been unbound and no real passthrough
-  run is verified.
+  run is verified. Passthrough is wired into the VM spec/plan:
+  `vm-plan`/`vm-run --vfio-device ADDR [--vfio-primary ADDR]`
+  (persisted in the VM registry as `vfio-device`/`vfio-primary`
+  lines) plans the `vfio-pci` fragments only after the
+  whole-group/boot-VGA check against probed IOMMU groups — a
+  passthrough spec planned without groups, or without KVM, is
+  refused — and `vm-run --execute` refuses while a device is
+  not yet bound to `vfio-pci`, naming the `vfio prepare` step.
+  Plan-level only; no live passthrough VM is verified.
   Looking Glass (`looking_glass.rs`, CLI `looking-glass plan`):
   IVSHMEM shared-memory sizing from resolution (1920x1080 ->
   32 MiB, 2560x1440 -> 64, 3840x2160 -> 128), the QEMU
@@ -391,6 +432,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   holding the pipe hanging capture. Evidence is a fake-client
   fixture; nothing reloads tmpfiles or installs the guest
   host service, and no real Looking Glass run is verified.
+  It only pays off with a passed-through GPU. The IVSHMEM device is also wired into
+  the VM spec/plan (`--looking-glass WxH:/abs/shm-path` on
+  `vm-plan`/`vm-run`/`vm registry add`, persisted as a
+  registry `looking-glass` line; unset plans no surface):
+  the plan emits the memory-backend-file + ivshmem-plain
+  fragments sized from the spec resolution and names the
+  prepare step, but the file must still be prepared at that
+  exact size before QEMU starts.
   It only pays off with a passed-through GPU.
 - Emulated TPM has a guarded `swtpm` supervisor (`swtpm.rs`,
   CLI `tpm plan|serve --socket PATH --state-dir DIR
@@ -456,8 +505,17 @@ refuse to launch, and `assoc decide` stays decision-only.
   notes: a native runtime, a version pin (runtime choice here is
   Proton-only/Wine-only), and the prefix path (compat settings
   reference a managed prefix id; registering the path is the
-  caller's step, via `prefix registry add`). The shell UI does
-  not call this yet.
+  caller's step, via `prefix registry add`). The converted store
+  can be merged into a profile store file (`gaming import
+  <settings.txt> --store FILE [--execute]`, dry-run merge plan by
+  default): imported profiles win by id, unrelated existing
+  profiles are kept, an import with no default profile does not
+  wipe the existing global layer (so an import that deliberately
+  resets the global layer to all-defaults cannot clear it — the
+  guard keys on a non-default imported global), a corrupt existing store
+  refuses the write rather than silently dropping lines, and the
+  write is atomic owner-only with symlinked targets refused. The
+  shell UI does not call this yet.
 
 ## Screenshots
 

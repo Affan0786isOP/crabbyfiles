@@ -30,6 +30,10 @@
 
 use std::path::PathBuf;
 
+use crate::workspace_layouts::{
+    plan_restore, CurrentWindow, Hotkey, ImportOptions, LayoutStore, MonitorProfile, Placement,
+    RestoreOptions, RestorePlan,
+};
 use crate::{
     clipboard_preview, eval_expr, exec_argv, looks_sensitive_clipboard, screenshot_dir, Calculator,
     ClipboardHistory, DesktopApp, NotificationAction, NotificationCenter, Urgency,
@@ -132,6 +136,17 @@ pub struct AccessView {
     pub area: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutView {
+    pub id: u64,
+    pub name: String,
+    pub description: String,
+    pub placements: usize,
+    pub hotkey: Option<String>,
+    pub restore_count: u64,
+    pub active: bool,
+}
+
 /// Single-use authorisation for the host to capture + save a
 /// screenshot into `dir`. The facade never captures itself.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,6 +168,10 @@ pub struct AgentApi {
     /// replaces it with the loaded settings. Agent verbs over
     /// it can only read or tighten, never grant.
     pub privacy: crate::settings_privacy_security::PrivacySecuritySettings,
+    /// Named workspace layouts (Leap-10). Host owns
+    /// persistence (save/load via `LayoutStore`); the facade
+    /// only gates + audits agent access to it.
+    pub layouts: LayoutStore,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -170,6 +189,7 @@ impl AgentApi {
             clipboard,
             calc: Calculator::default(),
             apps,
+            layouts: LayoutStore::new(),
             privacy: crate::settings_privacy_security::PrivacySecuritySettings::default(),
             permissions,
             audit: Vec::new(),
@@ -307,6 +327,33 @@ impl AgentApi {
                 "allowed for non-sensitive; sensitive refused".into()
             },
         });
+        v.push(read("List named workspace layouts"));
+        v.last_mut().unwrap().name = "list_workspace_layouts";
+        v.push(read("Diff two workspace layouts"));
+        v.last_mut().unwrap().name = "diff_workspace_layouts";
+        v.push(read("Export workspace layouts as text"));
+        v.last_mut().unwrap().name = "export_workspace_layouts";
+        for (name, desc) in [
+            ("save_workspace_layout", "Save a named workspace layout"),
+            ("rename_workspace_layout", "Rename a workspace layout"),
+            ("duplicate_workspace_layout", "Duplicate a workspace layout"),
+            ("delete_workspace_layout", "Delete a workspace layout"),
+            (
+                "set_workspace_layout_hotkey",
+                "Bind or clear a layout hotkey",
+            ),
+            (
+                "import_workspace_layouts",
+                "Import workspace layouts from text",
+            ),
+            (
+                "plan_workspace_layout_restore",
+                "Plan restoring a layout (host executes the steps)",
+            ),
+        ] {
+            v.push(control(desc));
+            v.last_mut().unwrap().name = name;
+        }
         v.push(ActionInfo {
             name: "request_screenshot",
             description: "Authorise one screenshot capture by the host",
@@ -678,6 +725,304 @@ impl AgentApi {
             "no state changed",
         );
         result
+    }
+
+    // ----- workspace layouts (Leap-10) -----
+
+    fn layout_view(&self, layout: &crate::workspace_layouts::WorkspaceLayout) -> LayoutView {
+        LayoutView {
+            id: layout.id,
+            name: layout.name.clone(),
+            description: layout.description.clone(),
+            placements: layout.placements.len(),
+            hotkey: layout.hotkey.as_ref().map(|h| h.canonical()),
+            restore_count: layout.restore_count,
+            active: self.layouts.active().map(|l| l.id) == Some(layout.id),
+        }
+    }
+
+    pub fn list_workspace_layouts(&self) -> Result<Vec<LayoutView>, String> {
+        self.read_gate("workspace layouts")?;
+        Ok(self
+            .layouts
+            .list()
+            .into_iter()
+            .map(|l| self.layout_view(l))
+            .collect())
+    }
+
+    pub fn export_workspace_layouts(&self) -> Result<String, String> {
+        self.read_gate("workspace layouts")?;
+        Ok(self.layouts.export_text())
+    }
+
+    pub fn diff_workspace_layouts(
+        &self,
+        a_name: &str,
+        b_name: &str,
+    ) -> Result<crate::workspace_layouts::LayoutDiff, String> {
+        self.read_gate("workspace layouts")?;
+        let a = self
+            .layouts
+            .get_by_name(a_name)
+            .ok_or_else(|| format!("no layout named {a_name:?}"))?;
+        let b = self
+            .layouts
+            .get_by_name(b_name)
+            .ok_or_else(|| format!("no layout named {b_name:?}"))?;
+        Ok(crate::workspace_layouts::diff_layouts(a, b))
+    }
+
+    pub fn save_workspace_layout(
+        &mut self,
+        name: &str,
+        description: &str,
+        placements: Vec<Placement>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<u64, String> {
+        self.gate("save_workspace_layout", confirmed, now)?;
+        match self.layouts.create(name, description, placements, now) {
+            Ok(id) => {
+                self.log(
+                    now,
+                    "save_workspace_layout",
+                    format!("saved layout {name:?} as {id}"),
+                    true,
+                    "delete the layout to undo",
+                );
+                Ok(id)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "save_workspace_layout",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn rename_workspace_layout(
+        &mut self,
+        name: &str,
+        new_name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("rename_workspace_layout", confirmed, now)?;
+        let id = self.layout_id(name, "rename_workspace_layout", now)?;
+        self.layouts.rename(id, new_name, now).inspect(|_| {
+            self.log(
+                now,
+                "rename_workspace_layout",
+                format!("renamed {name:?} to {new_name:?}"),
+                true,
+                "rename it back to undo",
+            );
+        })
+    }
+
+    pub fn duplicate_workspace_layout(
+        &mut self,
+        name: &str,
+        new_name: Option<&str>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<u64, String> {
+        self.gate("duplicate_workspace_layout", confirmed, now)?;
+        let id = self.layout_id(name, "duplicate_workspace_layout", now)?;
+        match self.layouts.duplicate(id, new_name, now) {
+            Ok(new_id) => {
+                self.log(
+                    now,
+                    "duplicate_workspace_layout",
+                    format!("duplicated {name:?} as {new_id}"),
+                    true,
+                    "delete the copy to undo",
+                );
+                Ok(new_id)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "duplicate_workspace_layout",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn delete_workspace_layout(
+        &mut self,
+        name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("delete_workspace_layout", confirmed, now)?;
+        let id = self.layout_id(name, "delete_workspace_layout", now)?;
+        match self.layouts.delete(id) {
+            Ok(_) => {
+                self.log(
+                    now,
+                    "delete_workspace_layout",
+                    format!("deleted layout {name:?}"),
+                    true,
+                    "layout cannot be restored unless exported earlier",
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "delete_workspace_layout",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Bind (`Some("Ctrl+Alt+1")`) or clear (`None`) a hotkey.
+    pub fn set_workspace_layout_hotkey(
+        &mut self,
+        name: &str,
+        hotkey: Option<&str>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("set_workspace_layout_hotkey", confirmed, now)?;
+        let id = self.layout_id(name, "set_workspace_layout_hotkey", now)?;
+        let parsed = match hotkey {
+            Some(h) => match Hotkey::parse(h) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    self.log(
+                        now,
+                        "set_workspace_layout_hotkey",
+                        e.clone(),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+        match self.layouts.set_hotkey(id, parsed, now) {
+            Ok(()) => {
+                self.log(
+                    now,
+                    "set_workspace_layout_hotkey",
+                    format!("layout {name:?} hotkey set to {hotkey:?}"),
+                    true,
+                    "clear or rebind the hotkey to undo",
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "set_workspace_layout_hotkey",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn import_workspace_layouts(
+        &mut self,
+        text: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("import_workspace_layouts", confirmed, now)?;
+        match self.layouts.import_text(text, ImportOptions::default()) {
+            Ok(report) => {
+                let summary = report.summary();
+                self.log(
+                    now,
+                    "import_workspace_layouts",
+                    summary.clone(),
+                    true,
+                    "delete the imported layouts to undo",
+                );
+                Ok(summary)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "import_workspace_layouts",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Plan a restore; the HOST executes the steps (moves,
+    /// launches) and calls `mark_restored` on success. The
+    /// facade itself moves/launches nothing. Control +
+    /// confirmation because the plan is one step from
+    /// rearranging the user's desktop.
+    pub fn plan_workspace_layout_restore(
+        &mut self,
+        name: &str,
+        current: &[CurrentWindow],
+        monitors: &[MonitorProfile],
+        installed_apps: &std::collections::BTreeSet<String>,
+        options: RestoreOptions,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<RestorePlan, String> {
+        self.gate("plan_workspace_layout_restore", confirmed, now)?;
+        let layout = match self.layouts.get_by_name(name) {
+            Some(l) => l.clone(),
+            None => {
+                let e = format!("no layout named {name:?}");
+                self.log(
+                    now,
+                    "plan_workspace_layout_restore",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        let plan = plan_restore(&layout, current, monitors, installed_apps, options);
+        self.log(
+            now,
+            "plan_workspace_layout_restore",
+            plan.summary(),
+            true,
+            "host has not executed the plan yet",
+        );
+        Ok(plan)
+    }
+
+    fn layout_id(&mut self, name: &str, action: &str, now: i64) -> Result<u64, String> {
+        match self.layouts.get_by_name(name) {
+            Some(l) => Ok(l.id),
+            None => {
+                let e = format!("no layout named {name:?}");
+                self.log(now, action, e.clone(), false, "no state changed");
+                Err(e)
+            }
+        }
     }
 
     /// Authorise one screenshot. Requires the separate
@@ -1094,5 +1439,86 @@ mod tests {
         assert!(api.list_apps().is_err());
         assert!(api.evaluate("1+1", 1).is_err());
         assert!(api.get_clipboard(0, 2).is_err());
+    }
+    #[test]
+    fn workspace_layout_verbs_gate_and_audit() {
+        use crate::workspace_layouts::{Placement, PlacementGeometry, RelativeGeo};
+        let placements = vec![Placement::new(
+            "code",
+            0,
+            PlacementGeometry::Relative(RelativeGeo::new(0, 0, 500, 1000)),
+        )];
+        // Read-only default: list allowed, save refused + audited.
+        let mut api = demo(AgentPermissions::default());
+        assert!(api.list_workspace_layouts().unwrap().is_empty());
+        assert!(api
+            .save_workspace_layout("Work", "", placements.clone(), true, 300)
+            .is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| !e.ok && e.action == "save_workspace_layout"));
+        // Control without confirmation refused; with it, works.
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo(perms);
+        assert!(api
+            .save_workspace_layout("Work", "", placements, false, 301)
+            .is_err());
+        api.save_workspace_layout(
+            "Work",
+            "",
+            vec![Placement::new(
+                "code",
+                0,
+                PlacementGeometry::Relative(RelativeGeo::new(0, 0, 500, 1000)),
+            )],
+            true,
+            302,
+        )
+        .unwrap();
+        api.set_workspace_layout_hotkey("Work", Some("Ctrl+Alt+1"), true, 303)
+            .unwrap();
+        assert!(api
+            .set_workspace_layout_hotkey("Work", Some("Alt+Tab"), true, 304)
+            .is_err());
+        api.duplicate_workspace_layout("Work", None, true, 305)
+            .unwrap();
+        let list = api.list_workspace_layouts().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].hotkey.as_deref(), Some("Ctrl+Alt+1"));
+        assert!(api
+            .diff_workspace_layouts("Work", "Work copy")
+            .unwrap()
+            .is_empty());
+        let exported = api.export_workspace_layouts().unwrap();
+        assert!(exported.contains("crabby-workspace-layouts"));
+        api.rename_workspace_layout("Work copy", "Focus", true, 306)
+            .unwrap();
+        api.delete_workspace_layout("Focus", true, 307).unwrap();
+        assert_eq!(api.list_workspace_layouts().unwrap().len(), 1);
+        // Plan verb needs confirmation, returns host steps.
+        assert!(api
+            .plan_workspace_layout_restore(
+                "Work",
+                &[],
+                &[],
+                &std::collections::BTreeSet::new(),
+                crate::workspace_layouts::RestoreOptions::default(),
+                false,
+                308,
+            )
+            .is_err());
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "list_workspace_layouts",
+            "save_workspace_layout",
+            "plan_workspace_layout_restore",
+            "import_workspace_layouts",
+        ] {
+            assert!(names.contains(&verb), "missing action {verb}");
+        }
     }
 }

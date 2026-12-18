@@ -17,9 +17,10 @@
 //! plan runs on, not on the stored spec.
 
 use crate::textfmt::{esc, unesc};
+use crate::vfio::PciAddress;
 use crate::vm::{
-    validate_vm_spec, FirmwareSpec, GuestOs, HostCaps, NetworkMode, SeamlessVmSpec, SharedFolder,
-    SharedFolderBackend,
+    validate_vm_spec, FirmwareSpec, GuestOs, HostCaps, LookingGlassVm, NetworkMode, SeamlessVmSpec,
+    SharedFolder, SharedFolderBackend,
 };
 use std::path::{Path, PathBuf};
 
@@ -152,6 +153,39 @@ impl VmRegistry {
                 flag(vm.want_kvm),
                 esc(&vm.disk_path.to_string_lossy()),
             ));
+            for addr in &vm.vfio_devices {
+                out.push_str(&format!("vfio-device\t{}\t{}\n", esc(&vm.name), addr));
+            }
+            if let Some(primary) = vm.vfio_primary_gpu {
+                out.push_str(&format!("vfio-primary\t{}\t{}\n", esc(&vm.name), primary));
+            }
+            if let Some(lg) = &vm.looking_glass {
+                out.push_str(&format!(
+                    "looking-glass\t{}\t{}\t{}\t{}\n",
+                    esc(&vm.name),
+                    lg.width,
+                    lg.height,
+                    esc(&lg.shm_path.to_string_lossy()),
+                ));
+            }
+            if let Some(socket) = &vm.spice_socket {
+                out.push_str(&format!(
+                    "spice-socket\t{}\t{}\n",
+                    esc(&vm.name),
+                    esc(&socket.to_string_lossy()),
+                ));
+            }
+            // Named line, not a 10th vm field: #396's qmp socket
+            // claimed that position too, and a positional union
+            // would make field 10 ambiguous (Remy, #399). Named
+            // lines union cleanly, as #402's looking-glass line.
+            if let Some(socket) = &vm.guest_agent_socket {
+                out.push_str(&format!(
+                    "guest-agent-socket\t{}\t{}\n",
+                    esc(&vm.name),
+                    esc(&socket.to_string_lossy()),
+                ));
+            }
             // Named line, not a 10th vm field: #399's guest-agent
             // socket claimed that position too, and a positional
             // union would make field 10 ambiguous (Remy, #399).
@@ -214,6 +248,26 @@ impl VmRegistry {
                     }
                     _ => skipped += 1,
                 },
+                Some("vfio-device") | Some("vfio-primary") => {
+                    if !parse_vfio_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
+                Some("looking-glass") => {
+                    if !parse_looking_glass_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
+                Some("spice-socket") => {
+                    if !parse_spice_socket_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
+                Some("guest-agent-socket") => {
+                    if !parse_guest_agent_socket_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
                 Some("qmp-socket") => {
                     if !parse_qmp_socket_line(&fields, &mut registry) {
                         skipped += 1;
@@ -282,12 +336,104 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         shared_clipboard: flag_at(1)?,
         drag_and_drop: flag_at(2)?,
         network,
+        spice_socket: None,
         want_kvm: flag_at(3)?,
+        vfio_devices: Vec::new(),
+        vfio_primary_gpu: None,
         firmware: None,
         tpm_socket: None,
         disk_path: PathBuf::from(unesc(fields[8])),
+        looking_glass: None,
+        guest_agent_socket: None,
         qmp_socket: None,
     })
+}
+
+fn parse_vfio_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    let Ok(addr) = PciAddress::parse(fields[2]) else {
+        return false;
+    };
+    match fields[0] {
+        "vfio-device" => {
+            if vm.vfio_devices.len() >= 16 || vm.vfio_devices.contains(&addr) {
+                return false;
+            }
+            vm.vfio_devices.push(addr);
+            true
+        }
+        _ => {
+            if vm.vfio_primary_gpu.is_some() {
+                return false;
+            }
+            vm.vfio_primary_gpu = Some(addr);
+            true
+        }
+    }
+}
+
+fn parse_looking_glass_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 5 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    // One IVSHMEM surface per VM; a second line is corruption,
+    // not an override. Bounds/path rules are re-checked by the
+    // structural validation pass after parsing.
+    if vm.looking_glass.is_some() {
+        return false;
+    }
+    let (Ok(width), Ok(height)) = (fields[2].parse(), fields[3].parse()) else {
+        return false;
+    };
+    vm.looking_glass = Some(LookingGlassVm {
+        shm_path: PathBuf::from(unesc(fields[4])),
+        width,
+        height,
+    });
+    true
+}
+
+fn parse_spice_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    if vm.spice_socket.is_some() || fields[2].is_empty() {
+        return false;
+    }
+    vm.spice_socket = Some(PathBuf::from(unesc(fields[2])));
+    true
+}
+
+fn parse_guest_agent_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    // One channel per VM; a second line is corruption, not an
+    // override. Path rules are re-checked by the structural
+    // validation pass after parsing.
+    if vm.guest_agent_socket.is_some() || fields[2].is_empty() {
+        return false;
+    }
+    vm.guest_agent_socket = Some(PathBuf::from(unesc(fields[2])));
+    true
 }
 
 fn parse_qmp_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
@@ -473,6 +619,7 @@ mod tests {
         linux.network = NetworkMode::HostOnly;
         linux.shared_clipboard = false;
         linux.shared_folders[0].backend = SharedFolderBackend::Virtiofs;
+        linux.spice_socket = Some(PathBuf::from("/run/user/1000/crabby/spice.sock"));
         registry.add(spec("windows-apps")).unwrap();
         registry.add(linux).unwrap();
         assert!(registry.add(spec("windows-apps")).is_err());
@@ -492,15 +639,128 @@ mod tests {
         assert_eq!(win.disk_path, PathBuf::from("/vm/windows-apps.qcow2"));
         assert_eq!(win.shared_folders.len(), 1);
         assert!(win.shared_folders[0].read_only);
+        assert!(win.vfio_devices.is_empty() && win.vfio_primary_gpu.is_none());
         let lin = loaded.get("linux-dev").unwrap();
         assert_eq!(lin.network, NetworkMode::HostOnly);
         assert!(!lin.shared_clipboard);
         assert_eq!(lin.shared_folders[0].backend, SharedFolderBackend::Virtiofs);
+        assert_eq!(
+            lin.spice_socket,
+            Some(PathBuf::from("/run/user/1000/crabby/spice.sock"))
+        );
+        assert_eq!(win.spice_socket, None);
+        // Ghost/duplicate/hostile spice-socket lines are skipped;
+        // a relative socket makes the assembled spec invalid.
+        let text = format!(
+            "{}\nspice-socket\tghost\t/tmp/x.sock\n\
+             spice-socket\tlinux-dev\t/tmp/y.sock\n",
+            registry.to_text().trim_end()
+        );
+        let (loaded2, skipped2) = VmRegistry::parse(&text);
+        assert_eq!(skipped2, 2);
+        assert_eq!(
+            loaded2.get("linux-dev").unwrap().spice_socket,
+            Some(PathBuf::from("/run/user/1000/crabby/spice.sock"))
+        );
 
         let mut registry = loaded;
         assert!(registry.remove("windows-apps").is_ok());
         assert!(registry.remove("windows-apps").is_err());
         assert_eq!(registry.vms.len(), 1);
+    }
+
+    #[test]
+    fn looking_glass_line_round_trips_and_hostile_lines_skip() {
+        let mut registry = VmRegistry::new();
+        let mut vm = spec("lg-win");
+        vm.looking_glass = Some(LookingGlassVm {
+            shm_path: PathBuf::from("/dev/shm/looking-glass"),
+            width: 2560,
+            height: 1440,
+        });
+        registry.add(vm).unwrap();
+        registry.add(spec("plain")).unwrap();
+        let (loaded, skipped) = VmRegistry::parse(&registry.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            loaded.get("lg-win").unwrap().looking_glass,
+            Some(LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/looking-glass"),
+                width: 2560,
+                height: 1440,
+            })
+        );
+        assert!(loaded.get("plain").unwrap().looking_glass.is_none());
+
+        // Duplicate line, ghost VM, and a relative-path line: the
+        // first two skip as lines; the relative path makes its
+        // spec structurally invalid, so that VM drops on load.
+        let text = format!(
+            "{}looking-glass\tlg-win\t1920\t1080\t/dev/shm/other\n\
+             looking-glass\tghost\t1920\t1080\t/dev/shm/looking-glass\n\
+             vm\tbad\twindows\t4\t8192\t64\tnat\t1111\t/vm/bad.qcow2\n\
+             looking-glass\tbad\t1920\t1080\trelative/shm\n",
+            registry.to_text()
+        );
+        let (loaded, skipped) = VmRegistry::parse(&text);
+        assert_eq!(loaded.vms.len(), 2);
+        assert!(loaded.get("bad").is_none());
+        assert_eq!(skipped, 3);
+        // The first (valid) surface wins; duplicate never overrides.
+        assert_eq!(
+            loaded
+                .get("lg-win")
+                .unwrap()
+                .looking_glass
+                .as_ref()
+                .unwrap()
+                .width,
+            2560
+        );
+    }
+
+    #[test]
+    fn guest_agent_socket_round_trips_and_hostile_is_skipped() {
+        let mut registry = VmRegistry::new();
+        let mut with_socket = spec("agent-vm");
+        with_socket.guest_agent_socket = Some(PathBuf::from("/run/user/1000/crabby-agent.sock"));
+        registry.add(with_socket).unwrap();
+        registry.add(spec("plain-vm")).unwrap();
+        let text = registry.to_text();
+        // Socket-less VM keeps the legacy 9-field line shape.
+        assert!(text
+            .lines()
+            .any(|l| l.starts_with("vm\tplain-vm\t") && l.split('\t').count() == 9));
+        let (loaded, skipped) = VmRegistry::parse(&text);
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            loaded.get("agent-vm").unwrap().guest_agent_socket,
+            Some(PathBuf::from("/run/user/1000/crabby-agent.sock"))
+        );
+        assert_eq!(loaded.get("plain-vm").unwrap().guest_agent_socket, None);
+        // Named line, never a 10th vm field (field 10 was also
+        // claimed by #396's qmp socket).
+        assert!(text.lines().any(
+            |l| l.starts_with("guest-agent-socket\tagent-vm\t/run/user/1000/crabby-agent.sock")
+        ));
+        assert!(text
+            .lines()
+            .filter(|l| l.starts_with("vm\t"))
+            .all(|l| l.split('\t').count() == 9));
+        // Hand-edited hostile lines are skipped, never repaired:
+        // relative path (structural), duplicate line, ghost VM.
+        let hostile = format!(
+            "{text}guest-agent-socket\tplain-vm\trelative.sock\n\
+             guest-agent-socket\tagent-vm\t/run/user/1000/other.sock\n\
+             guest-agent-socket\tghost\t/run/user/1000/g.sock\n"
+        );
+        let (loaded, skipped) = VmRegistry::parse(&hostile);
+        assert_eq!(loaded.vms.len(), 1);
+        assert_eq!(skipped, 3);
+        assert_eq!(
+            loaded.get("agent-vm").unwrap().guest_agent_socket,
+            Some(PathBuf::from("/run/user/1000/crabby-agent.sock"))
+        );
     }
 
     #[test]
@@ -596,6 +856,42 @@ mod tests {
         }
         assert!(save_vm_registry_file(&dir, &registry).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn vfio_lines_round_trip_and_hostile_lines_skip() {
+        let mut registry = VmRegistry::new();
+        let mut gpu = spec("gpu-vm");
+        gpu.vfio_devices = vec![
+            PciAddress::parse("01:00.0").unwrap(),
+            PciAddress::parse("01:00.1").unwrap(),
+        ];
+        gpu.vfio_primary_gpu = Some(PciAddress::parse("01:00.0").unwrap());
+        registry.add(gpu).unwrap();
+        let text = format!(
+            "{}vfio-device\tghost\t0000:03:00.0\n\
+             vfio-device\tgpu-vm\tnot-an-addr\n\
+             vfio-device\tgpu-vm\t0000:01:00.0\n\
+             vfio-primary\tgpu-vm\t0000:01:00.1\n",
+            registry.to_text()
+        );
+        let (loaded, skipped) = VmRegistry::parse(&text);
+        assert_eq!(skipped, 4, "ghost, bad addr, duplicate, second primary");
+        let vm = loaded.get("gpu-vm").unwrap();
+        assert_eq!(vm.vfio_devices.len(), 2);
+        assert_eq!(
+            vm.vfio_primary_gpu,
+            Some(PciAddress::parse("01:00.0").unwrap())
+        );
+        // A primary outside the device list invalidates the spec.
+        let text = format!(
+            "{}vfio-primary\tkeep\t0000:09:00.0\n",
+            VmRegistry {
+                vms: vec![spec("keep")]
+            }
+            .to_text()
+        );
+        let (loaded, skipped) = VmRegistry::parse(&text);
+        assert!(loaded.vms.is_empty() && skipped == 1);
     }
 
     #[cfg(unix)]

@@ -63,10 +63,19 @@ def parse_srcinfo(text):
             fields.setdefault(m.group(1), []).append(m.group(2))
     return fields
 
+class _Once(argparse.Action):
+    """Refuse a repeated flag instead of silently last-winning."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest + "_seen", False):
+            parser.error(f"{option_string} given more than once")
+        setattr(namespace, self.dest + "_seen", True)
+        setattr(namespace, self.dest, values)
+
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default=str(
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--root", action=_Once, default=str(
         pathlib.Path(__file__).resolve().parent.parent.parent))
     if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
         ap.error("--root given more than once")
@@ -76,8 +85,14 @@ def main():
     def err(msg):
         errors.append(msg)
 
-    pkgbuild = (root / "packaging/aur/PKGBUILD").read_text()
-    srcinfo = (root / "packaging/aur/.SRCINFO").read_text()
+    try:
+        pkgbuild = (root / "packaging/aur/PKGBUILD").read_text()
+        srcinfo = (root / "packaging/aur/.SRCINFO").read_text()
+        app_toml = (root / "crates/app/Cargo.toml").read_text()
+        license_head = (root / "LICENSE").read_text().splitlines()[0]
+    except (OSError, UnicodeDecodeError, IndexError) as exc:
+        print(f"check-aur: cannot read packaging tree under {root}: {exc}")
+        return 1
     pkg = parse_pkgbuild(pkgbuild)
     src = parse_srcinfo(srcinfo)
 
@@ -86,8 +101,11 @@ def main():
             err(f"{name} desync: PKGBUILD {pkg.get(name)} != "
                 f".SRCINFO {src.get(name)} (rerun makepkg --printsrcinfo)")
 
-    app_toml = (root / "crates/app/Cargo.toml").read_text()
-    version = re.search(r'^version = "([^"]+)"', app_toml, re.M).group(1)
+    version_match = re.search(r'^version = "([^"]+)"', app_toml, re.M)
+    if not version_match:
+        print("check-aur: no version in crates/app/Cargo.toml")
+        return 1
+    version = version_match.group(1)
     if pkg.get("pkgver") != [version]:
         err(f"pkgver {pkg.get('pkgver')} != crates/app version {version}")
     if pkg.get("source") != [f"crabbyfiles-{version}::git+https://"
@@ -96,7 +114,6 @@ def main():
         err(f"source does not pin the v{version} git tag: {pkg.get('source')}")
     if pkg.get("sha256sums") != ["SKIP"]:
         err("VCS source must keep sha256sums=('SKIP')")
-    license_head = (root / "LICENSE").read_text().splitlines()[0]
     if pkg.get("license") != ["MIT"] or "MIT" not in license_head:
         err(f"license {pkg.get('license')} vs LICENSE head {license_head!r}")
 
