@@ -826,3 +826,15 @@ app, the testing still owed before the app can be called done.
       round-trip for ext ids in shell_apps
 - [ ] Screen-reader/keyboard pass over search page hits;
       per-page title i18n beyond bundle/chrome labels
+## Browser Leap-2 (2026-12-17)
+- [ ] Full browser crate test + fmt/clippy + Light/Dark/Glass
+      screenshot trio (es/fr/de print/start/history/bookmarks/
+      downloads/settings) at integration, once per batch
+- [ ] Agent catalog wiring + adversarial pass for new facade
+      verbs (health/activate/pin/restore) in crabby-agent;
+      audit-redaction check over a live host session
+- [ ] Real Windows/macOS: profile 0600 equivalent/ACL, clear-
+      on-exit end to end, IPv6/localhost navigation, downloads
+      folder save, print/PDF
+- [ ] Screen-reader pass over newly localized chrome; mirrored
+      RTL (ar) layout proof
