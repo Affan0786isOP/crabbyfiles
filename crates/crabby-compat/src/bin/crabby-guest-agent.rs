@@ -29,7 +29,7 @@ usage:
   crabby-guest-agent [--socket PATH | --device PATH] [--name NAME]
                      [--windows-feed FILE] [--clipboard-file FILE]
                      [--heartbeat-secs N] [--poll-ms N] [--max-secs N]
-                     [--reconnect-secs N] [--execute]
+                     [--handshake-secs N] [--reconnect-secs N] [--execute]
   crabby-guest-agent --probe
   crabby-guest-agent --help
 
@@ -43,6 +43,8 @@ usage:
   --heartbeat-secs N   heartbeat interval (default 5)
   --poll-ms N          seam poll interval (default 250)
   --max-secs N         stop cleanly after N seconds (default: run on)
+  --handshake-secs N   wait for host hello-ack (default 30, capped
+                       by --max-secs)
   --reconnect-secs N   retry a dropped connection every N seconds
                        (default 0 = off; host shutdown never reconnects)
   --probe              print probed guest environment, connect nothing
@@ -90,7 +92,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         };
         match arg {
             "--socket" | "--device" | "--name" | "--windows-feed" | "--clipboard-file"
-            | "--heartbeat-secs" | "--poll-ms" | "--max-secs" | "--reconnect-secs" => {
+            | "--heartbeat-secs" | "--poll-ms" | "--max-secs" | "--handshake-secs"
+            | "--reconnect-secs" => {
                 if seen.contains(&arg) {
                     return Err(format!("{arg} given twice"));
                 }
@@ -103,6 +106,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     "--heartbeat-secs" => "--heartbeat-secs",
                     "--poll-ms" => "--poll-ms",
                     "--max-secs" => "--max-secs",
+                    "--handshake-secs" => "--handshake-secs",
                     _ => "--reconnect-secs",
                 });
                 let v = value(&mut i)?;
@@ -121,6 +125,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     }
                     "--max-secs" => {
                         out.config.max_runtime = Some(Duration::from_secs(parse_positive(&v, arg)?))
+                    }
+                    "--handshake-secs" => {
+                        out.config.handshake_timeout = Duration::from_secs(parse_positive(&v, arg)?)
                     }
                     _ => out.reconnect = Duration::from_secs(parse_positive(&v, arg)?),
                 }
@@ -151,6 +158,15 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         return Err("--probe and --execute are mutually exclusive".into());
     }
     Ok(out)
+}
+
+/// Reconnect wait, capped at the `--max-secs` deadline so a
+/// long reconnect interval cannot overshoot a bounded run.
+fn reconnect_sleep(reconnect: Duration, deadline: Option<Instant>, now: Instant) -> Duration {
+    match deadline {
+        Some(deadline) => reconnect.min(deadline.saturating_duration_since(now)),
+        None => reconnect,
+    }
 }
 
 fn parse_positive(v: &str, arg: &str) -> Result<u64, String> {
@@ -333,13 +349,16 @@ fn main() -> ExitCode {
             Ok(report) => {
                 println!(
                     "session ended: {} (negotiated caps {}, heartbeats {}, \
-                     window messages {}, clipboard sent {}, received {})",
+                     window messages {}, clipboard sent {}, received {}, \
+                     windows-feed error transitions {}, clipboard error transitions {})",
                     report.end_reason.label(),
                     caps_label(report.negotiated_caps),
                     report.heartbeats_sent,
                     report.window_messages_sent,
                     report.clipboard_sent,
                     report.clipboard_received,
+                    report.windows_feed_errors,
+                    report.clipboard_errors,
                 );
                 if report.end_reason == EndReason::HostShutdown
                     || report.end_reason == EndReason::MaxRuntime
@@ -355,7 +374,46 @@ fn main() -> ExitCode {
                 }
             }
         }
-        println!("reconnecting in {}s", args.reconnect.as_secs());
-        std::thread::sleep(args.reconnect);
+        let sleep = reconnect_sleep(args.reconnect, deadline, Instant::now());
+        if sleep.is_zero() {
+            println!("max runtime reached; stopping");
+            return ExitCode::SUCCESS;
+        }
+        println!("reconnecting in {sleep:?}");
+        std::thread::sleep(sleep);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_sleep_respects_max_secs_deadline() {
+        let now = Instant::now();
+        assert_eq!(
+            reconnect_sleep(Duration::from_secs(60), None, now),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            reconnect_sleep(
+                Duration::from_secs(60),
+                Some(now + Duration::from_secs(5)),
+                now
+            ),
+            Duration::from_secs(5),
+            "capped at remaining runtime"
+        );
+        assert_eq!(
+            reconnect_sleep(Duration::from_secs(5), Some(now), now),
+            Duration::ZERO,
+            "deadline reached: no sleep"
+        );
+    }
+
+    #[test]
+    fn handshake_secs_flag_parses() {
+        let args = parse_args(&["--handshake-secs".to_string(), "7".to_string()]).unwrap();
+        assert_eq!(args.config.handshake_timeout, Duration::from_secs(7));
     }
 }

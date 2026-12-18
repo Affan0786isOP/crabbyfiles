@@ -86,7 +86,7 @@ pub use guest_agent_client::{
 pub use guest_agent_daemon::{
     diff_windows, offered_caps, parse_windows_feed, probe_environment, run_guest_agent,
     DisplayKind, EndReason, GuestAgentConfig, GuestAgentReport, GuestEnvironment, GuestWindow,
-    DEFAULT_DEVICE_PATH, VIRTIO_PORT_NAME,
+    DEFAULT_DEVICE_PATH, DEFAULT_HANDSHAKE_TIMEOUT, MAX_QUEUED_INBOUND_MESSAGES, VIRTIO_PORT_NAME,
 };
 pub use guest_transport::{serve_session, TransportReport, DEFAULT_MAX_MESSAGES};
 pub use launch::{
