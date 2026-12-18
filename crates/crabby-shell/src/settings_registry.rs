@@ -1513,22 +1513,68 @@ mod tests {
 
     #[test]
     fn dispatch_targets_are_real_writable_core_rows() {
+        use crate::settings_display::{
+            ConnectorKind, DisplayMode, MonitorId, MonitorInfo, RefreshRate, Resolution,
+        };
         let s = settings::Settings::default();
-        let snap = settings::Snapshot::default();
+        // `display.resolution` is only a writable Choice when a
+        // monitor with enumerated modes exists; with no monitor it
+        // is an honest Info stub (asserted below). Give the fixture
+        // a real monitor so every dispatch target is checked in its
+        // writable form, mirroring `display_bound_to_monitor_modes`.
+        let mut snap = settings::Snapshot::default();
+        snap.monitors = vec![MonitorInfo {
+            id: MonitorId::new("HDMI-A-1"),
+            connector: ConnectorKind::Hdmi,
+            connected: true,
+            display_name: Some("DELL U2723QE".into()),
+            manufacturer: Some("DEL".into()),
+            modes: vec![
+                DisplayMode {
+                    resolution: Resolution::new(3840, 2160),
+                    refresh: RefreshRate::from_hz(60),
+                    preferred: true,
+                    interlaced: false,
+                },
+                DisplayMode::new(Resolution::new(1920, 1080), RefreshRate::from_hz(60)),
+            ],
+            diagonal_inches: None,
+        }];
+        // Same conditional-writability pattern: `printers.default`
+        // is a Choice only with >1 printer, and `default_apps.*`
+        // rows exist only for snapshot roles with candidates.
+        snap.printers = vec!["OfficeJet".into(), "LaserJet".into()];
+        snap.system_default_printer = Some("OfficeJet".into());
+        snap.default_apps = [
+            ("browser", "Web browser", "firefox.desktop"),
+            ("mail", "Email", "thunderbird.desktop"),
+            ("files", "File manager", "crabbyfiles.desktop"),
+            ("terminal", "Terminal", "crabby-terminal.desktop"),
+        ]
+        .into_iter()
+        .map(|(role, label, cand)| settings::DefaultAppRole {
+            role,
+            label,
+            candidates: vec![cand.into()],
+            ..Default::default()
+        })
+        .collect();
         let core_rows: Vec<Row> = Category::ALL
             .iter()
             .flat_map(|cat| settings::rows(*cat, &s, &snap))
             .collect();
+        // Collect every violation so one run names them all.
+        let mut bad: Vec<String> = Vec::new();
         for id in WRITABLE_CORE_IDS {
-            let row = core_rows
-                .iter()
-                .find(|r| r.id == *id)
-                .unwrap_or_else(|| panic!("{id} is not a core row"));
-            assert!(
-                !matches!(row.kind, RowKind::Info(_) | RowKind::Button { .. }),
-                "{id} must be writable"
-            );
+            match core_rows.iter().find(|r| r.id == *id) {
+                None => bad.push(format!("{id} is not a core row")),
+                Some(row) if matches!(row.kind, RowKind::Info(_) | RowKind::Button { .. }) => {
+                    bad.push(format!("{id} must be writable, got {:?}", row.kind))
+                }
+                Some(_) => {}
+            }
         }
+        assert!(bad.is_empty(), "dispatch target violations: {bad:#?}");
         for (ext, core) in CORE_ALIASES {
             assert_eq!(core_dispatch_target(ext), Some(*core));
             assert!(WRITABLE_CORE_IDS.contains(core));
@@ -1545,6 +1591,36 @@ mod tests {
         assert_eq!(core_dispatch_target("ext.gaming.mode"), None);
         assert_eq!(core_dispatch_target("ext.devices.bluetooth.scan"), None);
         assert_eq!(core_dispatch_target("display.brightness"), None);
+        // Honest degradation: with no monitor/modes the resolution
+        // row still exists but is an Info stub, never a fake
+        // writable Choice with invented options. It stays in
+        // WRITABLE_CORE_IDS so dispatch works when hardware appears.
+        let bare: Vec<Row> = Category::ALL
+            .iter()
+            .flat_map(|cat| settings::rows(*cat, &s, &settings::Snapshot::default()))
+            .collect();
+        let res = bare.iter().find(|r| r.id == "display.resolution").unwrap();
+        assert!(
+            matches!(res.kind, RowKind::Info(_)),
+            "no-monitor resolution must be Info, got {:?}",
+            res.kind
+        );
+        let printer = bare.iter().find(|r| r.id == "printers.default").unwrap();
+        assert!(
+            matches!(printer.kind, RowKind::Info(_)),
+            "no-printer default must be Info, got {:?}",
+            printer.kind
+        );
+        assert!(
+            !bare
+                .iter()
+                .any(|r| r.id.starts_with("default_apps.") && r.id != "default_apps.reset"),
+            "no snapshot roles means no default-app rows, not fake ones"
+        );
+        // notifications.dnd is unconditional: a real core toggle
+        // even on a bare snapshot.
+        let dnd = bare.iter().find(|r| r.id == "notifications.dnd").unwrap();
+        assert!(matches!(dnd.kind, RowKind::Toggle { .. }), "{:?}", dnd.kind);
     }
 
     #[test]

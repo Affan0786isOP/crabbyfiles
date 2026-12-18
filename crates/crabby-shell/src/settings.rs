@@ -2384,6 +2384,15 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     "Applied via gsettings (GNOME) when present, else stored; asks first",
                     s.system_sounds,
                 ),
+                // Was apply/reset/quick-settings only with no core
+                // row, so ext dispatch claimed a writable target
+                // that Settings never rendered.
+                toggle(
+                    "notifications.dnd",
+                    "Do not disturb",
+                    "Silences notification banners; notification server picks it up on next start",
+                    s.do_not_disturb,
+                ),
             ]
         }
         Category::Network => {

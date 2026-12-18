@@ -31,12 +31,25 @@ app, the testing still owed before the app can be called done.
 
 ## Chief 21:41 EST cycle owed (2026-12-17 night)
 
-- [ ] crabby-shell: pre-existing `settings_registry::dispatch_targets_are_real_writable_core_rows`
-  failure (expects `display.resolution` writable with no monitor; row is an honest
-  Info stub) — decide test vs row behavior, then re-run `cargo test -p crabby-shell`.
-- [ ] crabby-agent: re-run full `cargo test -p crabby-agent` after union fix `2ba1eb04`
-  (catalog 426, P1 143, mail 22 pins bumped from measured counts; suite was
-  124 passed / 8 stale-pin failures before the bump, union run showed only pin failures).
+- [x] crabby-shell: `settings_registry::dispatch_targets_are_real_writable_core_rows`
+  fixed 2026-12-17 22:11 EST chief bundle A. Root causes: fixture had no
+  monitor/printers/default-app roles, so conditionally-writable rows
+  (`display.resolution`, `printers.default`, `default_apps.*`) were honest
+  Info/absent; and `notifications.dnd` had apply/reset/quick-settings but no
+  core row at all — added the Sound-category toggle row. Test now uses a
+  realistic snapshot, collects all violations per run, and asserts honest
+  bare-snapshot degradation. Evidence: `cargo test -p crabby-shell
+  settings_registry` 11 passed; `settings::` 18 passed. Full
+  `cargo test -p crabby-shell` still owed at end gate.
+- [x] crabby-agent: full `cargo test -p crabby-agent` re-run 2026-12-17
+  22:11 EST chief bundle A on main `0057a4f4` (catalog 435 after Notes
+  Leap-2): 133 passed / 0 failed across 15 test binaries. The 8 stale-pin
+  failures are gone; pins match measured catalog truth, no assertion weakened.
+- [ ] crabby-shell: `settings_registry::core_value` reads rows with a default
+  Snapshot, so dispatched ext rows for conditionally-writable ids
+  (resolution/printers/default-apps) never get the core-value overlay even
+  when hardware exists. Plumb a real snapshot or read persisted settings
+  directly; add overlay test.
 - [ ] crabby-agent Windows IPC: malformed-frame auditing parity with Unix ipc.rs.
 - [ ] Search/Shell Leap-2: Light/Dark/Glass screenshot evidence if UI-visible states changed.
 
