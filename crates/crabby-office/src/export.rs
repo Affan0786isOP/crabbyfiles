@@ -845,7 +845,24 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
             out.push_str(&format!("<dimension ref=\"{}:{}\"/>", lo.name(), hi.name()));
         }
     }
-    out.push_str("<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>");
+    if sheet.freeze == (0, 0) {
+        out.push_str("<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>");
+    } else {
+        let (fc, fr) = sheet.freeze;
+        let active = match (fc > 0, fr > 0) {
+            (true, true) => "bottomRight",
+            (true, false) => "topRight",
+            _ => "bottomLeft",
+        };
+        out.push_str(&format!(
+            "<sheetViews><sheetView workbookViewId=\"0\">\
+             <pane xSplit=\"{fc}\" ySplit=\"{fr}\" topLeftCell=\"{}\" activePane=\"{active}\" state=\"frozen\"/>\
+             <selection pane=\"{active}\" activeCell=\"{}\" sqref=\"{}\"/></sheetView></sheetViews>",
+            CellAddr::new(fc, fr).name(),
+            CellAddr::new(fc, fr).name(),
+            CellAddr::new(fc, fr).name(),
+        ));
+    }
     out.push_str("<sheetFormatPr defaultRowHeight=\"15\"/>");
     if !sheet.col_widths.is_empty() {
         out.push_str("<cols>");
@@ -870,7 +887,11 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
             if current_row.is_some() {
                 out.push_str("</row>");
             }
-            out.push_str(&format!("<row r=\"{}\">", addr.row + 1));
+            if sheet.row_hidden(addr.row) {
+                out.push_str(&format!("<row r=\"{}\" hidden=\"1\">", addr.row + 1));
+            } else {
+                out.push_str(&format!("<row r=\"{}\">", addr.row + 1));
+            }
             current_row = Some(addr.row);
         }
         let xf = styles.xf_index(&cell.format);
@@ -936,6 +957,22 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
             out.push_str(&format!("<mergeCell ref=\"{}:{}\"/>", a.name(), b.name()));
         }
         out.push_str("</mergeCells>");
+    }
+    if let Some(f) = &sheet.filter {
+        // CT_Worksheet: autoFilter follows mergeCells.
+        out.push_str(&format!("<autoFilter ref=\"{}\">", f.reference()));
+        for (col, (allowed, blanks)) in &f.criteria {
+            out.push_str(&format!(
+                "<filterColumn colId=\"{}\"><filters{}>",
+                col - f.lo.col,
+                if *blanks { " blank=\"1\"" } else { "" }
+            ));
+            for v in allowed {
+                out.push_str(&format!("<filter val=\"{}\"/>", esc_attr(v)));
+            }
+            out.push_str("</filters></filterColumn>");
+        }
+        out.push_str("</autoFilter>");
     }
     out.push_str("</worksheet>");
     out
@@ -1688,6 +1725,51 @@ fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
         .zip(names)
         .map(|(sheet, name)| ods_table_xml(sheet, name, &mut styles))
         .collect();
+    let mut db_ranges = String::new();
+    let filtered: Vec<(&Sheet, &String)> = sheets
+        .iter()
+        .zip(names)
+        .filter(|(sh, _)| sh.filter.is_some())
+        .collect();
+    if !filtered.is_empty() {
+        db_ranges.push_str("<table:database-ranges>");
+        for (i, (sh, name)) in filtered.iter().enumerate() {
+            let f = sh.filter.as_ref().unwrap();
+            let addr = |a: CellAddr| format!("{}.{}", name, a.name());
+            db_ranges.push_str(&format!(
+                "<table:database-range table:name=\"__Anonymous_Sheet_DB__{i}\" \
+                 table:target-range-address=\"{}:{}\" \
+                 table:display-filter-buttons=\"true\">",
+                addr(f.lo),
+                addr(f.hi)
+            ));
+            if !f.criteria.is_empty() {
+                db_ranges.push_str("<table:filter><table:filter-and>");
+                for (col, (allowed, blanks)) in &f.criteria {
+                    db_ranges.push_str("<table:filter-or>");
+                    for v in allowed {
+                        db_ranges.push_str(&format!(
+                            "<table:filter-condition table:field-number=\"{}\" \
+                             table:value=\"{}\" table:operator=\"=\"/>",
+                            col - f.lo.col,
+                            esc_attr(v)
+                        ));
+                    }
+                    if *blanks {
+                        db_ranges.push_str(&format!(
+                            "<table:filter-condition table:field-number=\"{}\" \
+                             table:value=\"\" table:operator=\"empty\"/>",
+                            col - f.lo.col
+                        ));
+                    }
+                    db_ranges.push_str("</table:filter-or>");
+                }
+                db_ranges.push_str("</table:filter-and></table:filter>");
+            }
+            db_ranges.push_str("</table:database-range>");
+        }
+        db_ranges.push_str("</table:database-ranges>");
+    }
     format!(
         "{XML_DECL}<office:document-content {ODF_NS} office:version=\"1.2\">\
          <office:scripts/>\
@@ -1699,10 +1781,11 @@ fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
          <office:body><office:spreadsheet>\
          <table:calculation-settings table:case-sensitive=\"false\" \
          table:use-regular-expressions=\"false\" \
-         table:use-wildcards=\"true\"/>{}</office:spreadsheet></office:body>\
+         table:use-wildcards=\"true\"/>{}{}</office:spreadsheet></office:body>\
          </office:document-content>",
         styles.automatic_styles_xml(),
-        tables.concat()
+        tables.concat(),
+        db_ranges
     )
 }
 
@@ -6115,5 +6198,61 @@ mod tests {
         assert!(sheet.merge_cells(CellAddr::new(0, 12), CellAddr::new(3, 12)));
         let bytes = export_ods(&[sheet], 0);
         std::fs::write(path, bytes).expect("write ods fixture");
+    }
+
+    #[test]
+    fn freeze_and_filter_round_trip_xlsx_and_ods() {
+        use crate::import::import_ods_bytes;
+        use crate::sheet::AutoFilter;
+        let mut sheet = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("B4", "30"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        sheet.set_freeze(1, 1);
+        assert!(sheet.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("B4").unwrap(),
+            criteria: std::collections::BTreeMap::new(),
+        }));
+        assert!(sheet.set_filter_criterion(0, vec!["North".into()], true));
+
+        let bytes = export_xlsx(std::slice::from_ref(&sheet), 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("<pane xSplit=\"1\" ySplit=\"1\""), "{xml}");
+        assert!(xml.contains("state=\"frozen\""), "{xml}");
+        assert!(xml.contains("<autoFilter ref=\"A1:B4\">"), "{xml}");
+        assert!(
+            xml.contains("<filterColumn colId=\"0\"><filters blank=\"1\"><filter val=\"North\"/>"),
+            "{xml}"
+        );
+        assert!(xml.contains("hidden=\"1\""), "South row hidden: {xml}");
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport xlsx filter");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back[0].freeze, (1, 1));
+        assert_eq!(back[0].filter, sheet.filter);
+        assert_eq!(back[0].filter_counts(), (2, 3));
+
+        let bytes = export_ods(std::slice::from_ref(&sheet), 0);
+        let content = part(&bytes, "content.xml");
+        assert!(content.contains("<table:database-ranges>"), "{content}");
+        assert!(
+            content.contains("table:target-range-address=\"Data.A1:Data.B4\""),
+            "{content}"
+        );
+        assert!(content.contains("table:operator=\"empty\""), "{content}");
+        let (back, report) = import_ods_bytes(&bytes).expect("reimport ods filter");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back[0].filter, sheet.filter);
+        assert_eq!(back[0].filter_counts(), (2, 3));
+        // ODS freeze is settings.xml view config: not claimed.
+        assert_eq!(back[0].freeze, (0, 0));
     }
 }
