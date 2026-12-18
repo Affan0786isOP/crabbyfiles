@@ -21,14 +21,18 @@
 
 pub mod agent;
 pub mod analysis;
+pub mod conflicts;
 pub mod diff;
+pub mod editorconfig;
 pub mod encoding;
 pub mod folding;
 pub mod fuzzy;
 pub mod grapheme;
 pub mod lsp;
+pub mod marks;
 pub mod multicursor;
 pub mod outline;
+pub mod patch;
 pub mod save;
 pub mod session;
 pub mod snippet_regex;
@@ -37,6 +41,7 @@ pub mod sorting;
 pub mod spell;
 pub mod strings;
 pub mod transforms;
+pub mod unicode_audit;
 pub mod wrap;
 
 pub use agent::{
@@ -48,7 +53,15 @@ pub use analysis::{
     convert_line_endings, count_syllables, enclosing_bracket_pair, hygiene_report, rewrap_text,
     BracketReport, DocumentStats, HygieneReport, ReplacePreview, ReplacePreviewEntry,
 };
+pub use conflicts::{
+    conflict_at_line, conflict_report, next_conflict_line, resolve_all_conflicts, resolve_conflict,
+    Conflict, ConflictReport, ConflictStyle, MalformedMarker, Resolution,
+};
 pub use diff::{diff_texts, word_diff_spans, Diff, DiffOp, DiffStats, Hunk, WordSpan};
+pub use editorconfig::{
+    apply_editorconfig, glob_match as editorconfig_glob_match, long_lines, parse_editorconfig,
+    resolve_editorconfig, EcIndentStyle, EditorConfig, EditorConfigSection, ResolvedSettings,
+};
 pub use encoding::{Decoded, Encoding, LineEnding};
 pub use folding::{compute_folds, FoldKind, FoldRange, FoldState};
 pub use fuzzy::{fuzzy_match, fuzzy_rank, FuzzyMatch};
@@ -59,12 +72,21 @@ pub use lsp::{
     Range as LspRange, Severity as LspSeverity, TextEdit as LspTextEdit,
     WorkspaceEdit as LspWorkspaceEdit,
 };
+pub use marks::{Bookmark, Bookmarks, JumpHistory, JumpLocation};
 pub use multicursor::{MultiCursor, Selection};
 pub use outline::{MinimapKind, MinimapRow, OutlineItem, SymbolKind};
+pub use patch::{
+    apply_patch, is_safe_relative_path, parse_patch, ApplyOptions, ApplyOutcome, FilePatch, Patch,
+    PatchHunk, PatchLine, PatchLineKind, PatchStats,
+};
 pub use snippets::{Snippet, TabStop, TabStopSession};
 pub use sorting::{compare_lines, natural_cmp, SortMode};
 pub use spell::{
     check_text, find_repeated_words, Dictionary, Misspelling, RepeatedWord, SpellReport,
+};
+pub use unicode_audit::{
+    are_confusable, audit_unicode, skeleton as confusable_skeleton, strip_dangerous, Finding,
+    FindingKind, Severity, UnicodeAudit,
 };
 
 use std::path::{Path, PathBuf};
