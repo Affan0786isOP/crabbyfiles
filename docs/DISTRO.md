@@ -46,8 +46,9 @@ markers, workflow, package list).
   icon fallback), GRUB theme rendering on
   real UEFI firmware unverified, snapshot rollback only staged
   (`crabby-snapshot-setup` writes the snapper root config on an
-  installed btrfs root; `/.snapshots` subvolume conversion and
-  real snapshot/rollback proof still owed).
+  installed btrfs root, staged automatically at boot by
+  `crabby-snapshot-setup.service`; `/.snapshots` subvolume
+  conversion and real snapshot/rollback proof still owed).
 <!-- current-state:end -->
 
 ## Why a spin
@@ -101,16 +102,23 @@ session desktop; Openbox remains only the WM.)
   entries, skel `mimeapps.list` defaults, Crabby xsessions
   entry, Openbox autostart launching Crabby Shell and the
   first-boot hook, boot-smoke/persistence-setup/snapshot-setup/
-  update wrappers, branding (hostname `crabby`, os-release
+  update wrappers, the snapshot-setup systemd oneshot, branding
+  (hostname `crabby`, os-release
   overlay hook). `crabby-snapshot-setup` (`--status`/`--plan`/
-  `--apply`) stages the snapper `root` config and `/.snapshots`
-  on an installed btrfs root with snapper present, refusing
-  (writing nothing) a live session, a non-btrfs root, absent
-  snapper, an existing config, or symlinked paths; timeshift
-  is reported only, since configuring it needs a backup-device
-  choice. Staging is fixture-tested; converting `/.snapshots`
-  to a real btrfs subvolume and proving snapshot/rollback on a
-  real installed system are still owed.
+  `--apply`/`--boot-apply`) stages the snapper `root` config and
+  `/.snapshots` on an installed btrfs root with snapper present,
+  refusing (writing nothing) a live session, a non-btrfs root,
+  absent snapper, an existing config, or symlinked paths;
+  timeshift is reported only, since configuring it needs a
+  backup-device choice. `crabby-snapshot-setup.service` runs
+  `--boot-apply` every boot (gated off recovery/smoke boots):
+  not-applicable systems log a skip and exit 0, an installed
+  btrfs root is staged once, later boots are idempotent, and an
+  interrupted staging (config present, `/.snapshots` missing) is
+  completed without touching the config. Staging and boot
+  wiring are fixture-tested; converting `/.snapshots` to a real
+  btrfs subvolume and proving snapshot/rollback on a real
+  installed system are still owed.
 - Boot: BIOS + UEFI (live-build default), live user `crabby`
   autologin; isolinux splash + GRUB theme wired by the guarded
   0910 hook, which also derives the opt-in persistent entry

@@ -1033,11 +1033,15 @@ app, the testing still owed before the app can be called done.
       snapper/timeshift, pactl/udisksctl/upower/rfkill/
       brightnessctl userspace, locales/keyboard/tzdata),
       validator presence-pinned in validate-distro
-- [ ] Snapshot tool configuration (snapper config or
-      timeshift.json) wired into installer/first-boot so
-      crabby-update's snapshot gate can pass without the
-      --i-understand-no-snapshot override; packages ship,
-      nothing configures or restores a snapshot yet
+- [x] Snapshot tool configuration wired into first boot
+      (2026-12-18, glint): crabby-snapshot-setup.service runs
+      --boot-apply every boot (gated off recovery/smoke);
+      installed btrfs root staged once, live/ext4/absent-snapper
+      log a skip at rc0, idempotent already-ready, interrupted
+      staging repaired config-untouched; fixture-tested in
+      validate-distro.sh. Timeshift still needs the user's
+      backup-device choice; subvolume conversion + real
+      snapshot/rollback proof stay owed below
 - [x] Helper security review (2026-12-18, glint): validation
       core, sandbox executor, GUI client and wizard bridge
       reviewed; findings fixed with regression tests (see

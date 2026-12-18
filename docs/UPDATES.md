@@ -266,7 +266,16 @@ here so the gate in DISTRO_INSTALLER.md (item 6) has a concrete
 design to review.
 
 Snapshot setup staging is `crabby-snapshot-setup` in the image
-(`--status`, the default; `--plan`; `--apply`). On an installed
+(`--status`, the default; `--plan`; `--apply`; `--boot-apply`,
+run every boot by `crabby-snapshot-setup.service`, gated off
+recovery/smoke boots). `--boot-apply` is the first-boot wiring:
+on an installed btrfs root it stages the config once so
+`crabby-update`'s snapshot gate can pass without the
+`--i-understand-no-snapshot` override, on live/ext4/no-snapper
+systems it logs a skip and exits 0 (never failing the boot),
+later boots log already-ready and write nothing, and an
+interrupted staging is completed without touching the existing
+config. On an installed
 btrfs root with snapper installed, `--apply` (root only) stages
 the snapper `root` config (`SUBVOLUME="/"`, `FSTYPE="btrfs"`,
 timeline creation on) and creates `/.snapshots`; `--plan`
