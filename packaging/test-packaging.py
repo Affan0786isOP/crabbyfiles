@@ -795,6 +795,22 @@ def test_workflow_paths():
         check(not problems,
               f"{wf.name}: every referenced repo path exists"
               + (f" (missing: {', '.join(problems)})" if problems else ""))
+    # Least privilege: every workflow declares top-level
+    # permissions with no write scope, and none uses
+    # pull_request_target (fork code with a privileged token).
+    # A workflow that genuinely needs write must update this pin
+    # in the same commit, with the reason in the workflow header.
+    for wf in workflows:
+        text = wf.read_text()
+        block = re.search(r"^permissions:\n((?:  \S.*\n)+)", text,
+                          re.M)
+        check(block is not None
+              and "write" not in block.group(1)
+              and "contents: read" in block.group(1),
+              f"{wf.name}: top-level permissions are read-only")
+        check(not re.search(r"^\s*pull_request_target\s*:",
+                            text, re.M),
+              f"{wf.name}: no pull_request_target trigger")
     # The guard itself: a renamed script / dead glob is caught.
     check(workflow_path_problems(
         "run: python packaging/no-such-checker.py\n"

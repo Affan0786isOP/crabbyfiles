@@ -102,6 +102,12 @@ on:
         description: "Also build the full suite (release) and compile the real installer"
         type: boolean
         default: false
+# Least privilege: no job here pushes, releases, or comments;
+# the token only needs to read the checkout (ci.yml already does
+# this). test-packaging.py pins this for every workflow.
+permissions:
+  contents: read
+
 jobs:
   packaging:
     runs-on: ubuntu-24.04
