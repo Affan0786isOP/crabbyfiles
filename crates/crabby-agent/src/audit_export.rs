@@ -173,22 +173,119 @@ const SENSITIVE_KEYS: &[&str] = &[
     "token",
     "confirmation_token",
     "_confirmation_token",
+    "access_token",
+    "access-token",
+    "refresh_token",
+    "refresh-token",
+    "id_token",
+    "id-token",
+    "auth_token",
+    "auth-token",
     "api_key",
+    "api-key",
+    "x-api-key",
     "apikey",
     "secret",
     "client_secret",
+    "client-secret",
     "authorization",
     "auth",
     "cookie",
     "session",
     "session_id",
+    "session-id",
     "private_key",
+    "private-key",
     "access_key",
+    "access-key",
+    "credential",
+    "credentials",
     "bearer",
 ];
 
 fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=')
+    // Value characters for an unquoted secret. Deliberately
+    // wider than base64: a password like `p@ss!word#1` must
+    // redact whole, not leave a suffix behind. Delimiters
+    // that end a value in prose/URLs (`&`, `;`, `,`, brackets,
+    // quotes, whitespace) are excluded.
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '_' | '-' | '.' | '+' | '/' | '=' | '@' | ':' | '!' | '#' | '$' | '%' | '^' | '*' | '~'
+        )
+}
+
+/// Replace URL userinfo (`scheme://user:password@host`): the
+/// password is a credential even though no sensitive key
+/// names it.
+fn redact_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(idx) = rest.find("://") else {
+            out.push_str(rest);
+            break;
+        };
+        let authority_start = idx + 3;
+        let authority = &rest[authority_start..];
+        let authority_len = authority
+            .find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(authority.len());
+        let authority = &authority[..authority_len];
+        match authority.rfind('@') {
+            Some(at) if authority[..at].contains(':') => {
+                out.push_str(&rest[..authority_start]);
+                out.push_str("[redacted]@");
+                rest = &rest[authority_start + at + 1..];
+            }
+            _ => {
+                out.push_str(&rest[..authority_start]);
+                rest = &rest[authority_start..];
+            }
+        }
+    }
+    out
+}
+
+/// Replace cloud access-key ids (`AKIA…`/`ASIA…` + 16 chars)
+/// and JWT-shaped strings (`eyJ….….…`), which carry no
+/// sensitive key name to key off.
+fn redact_credential_shapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let aws = (rest.starts_with("AKIA") || rest.starts_with("ASIA"))
+            && rest.len() >= 20
+            && rest[4..20]
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+        if aws {
+            out.push_str("[redacted]");
+            i += 20;
+            continue;
+        }
+        if rest.starts_with("eyJ") {
+            let body_len = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let body = &rest[..body_len];
+            if body_len >= 40 && body.matches('.').count() == 2 {
+                out.push_str("[redacted]");
+                i += body_len;
+                continue;
+            }
+        }
+        let c = rest.chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+        let _ = bytes;
+    }
+    out
 }
 
 /// Replace `ct_<hex…>` / `sess_<hex…>` token strings.
@@ -249,18 +346,30 @@ fn redact_key_values(text: &str) -> String {
             }
             let mut i = key_end;
             let bytes = text.as_bytes();
-            // Optional closing quote (JSON), spaces, separator.
-            if bytes.get(i) == Some(&b'"') {
+            // Optional closing quote (JSON / single-quoted),
+            // spaces, separator.
+            if matches!(bytes.get(i), Some(b'"') | Some(b'\'')) {
                 i += 1;
             }
+            let spaces_start = i;
             while bytes.get(i).is_some_and(|b| *b == b' ' || *b == b'\t') {
                 i += 1;
             }
-            let is_bearer = *key == "bearer";
-            if is_bearer {
-                // `Bearer <credential>`: separator is whitespace.
-                if i == key_end {
+            // Whitespace alone separates key and value only
+            // for `Bearer <credential>` and flag style
+            // (`--password value`, the argv shape audit details
+            // actually carry). Bare prose (`token expired`)
+            // keeps its next word.
+            let flag_style = key_start >= 1 && bytes[key_start - 1] == b'-';
+            if *key == "bearer" || flag_style {
+                if i == spaces_start && !matches!(bytes.get(i), Some(b'=') | Some(b':')) {
                     continue;
+                }
+                if matches!(bytes.get(i), Some(b'=') | Some(b':')) {
+                    i += 1;
+                    while bytes.get(i).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                        i += 1;
+                    }
                 }
             } else {
                 match bytes.get(i) {
@@ -273,9 +382,10 @@ fn redact_key_values(text: &str) -> String {
             }
             // Value: quoted string, or run of token chars.
             let value_start = i;
-            let value_end = if bytes.get(i) == Some(&b'"') {
+            let mut value_end = if matches!(bytes.get(i), Some(b'"') | Some(b'\'')) {
+                let quote = bytes[i];
                 let mut j = i + 1;
-                while j < bytes.len() && bytes[j] != b'"' {
+                while j < bytes.len() && bytes[j] != quote {
                     if bytes[j] == b'\\' {
                         j += 1;
                     }
@@ -294,6 +404,31 @@ fn redact_key_values(text: &str) -> String {
                 }
                 j
             };
+            // `Authorization: Basic <credential>` /
+            // `Authorization: Bearer <credential>`: the scheme
+            // word is not the secret; extend over the
+            // credential that follows it.
+            if *key == "authorization" && value_end > value_start {
+                let scheme = &lower[value_start..value_end];
+                if scheme == "basic" || scheme == "bearer" {
+                    let mut j = value_end;
+                    while bytes.get(j).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                        j += 1;
+                    }
+                    let cred_start = j;
+                    while j < bytes.len() {
+                        let c = text[j..].chars().next().unwrap_or(' ');
+                        if is_token_char(c) {
+                            j += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if j > cred_start {
+                        value_end = j;
+                    }
+                }
+            }
             if value_end > value_start {
                 spans.push((value_start, value_end));
             }
@@ -334,19 +469,30 @@ fn redact_home_paths(text: &str) -> String {
             out = format!("{}~{}", &out[..idx], &after[user_len..]);
         }
     }
-    // Windows: C:\Users\<user>\… (any drive letter).
-    let lower = out.to_ascii_lowercase();
-    if let Some(idx) = lower.find(":\\users\\") {
-        if idx >= 1 {
-            let after = &out[idx + ":\\users\\".len()..];
+    // Windows: C:\Users\<user>\… and C:/Users/<user>/…
+    // (any drive letter, every occurrence).
+    for sep in ['\\', '/'] {
+        let needle = format!(":{sep}users{sep}");
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(idx) = lower.find(&needle) else {
+                break;
+            };
+            if idx < 1 {
+                break;
+            }
+            let after = &out[idx + needle.len()..];
             let user_len = after
                 .chars()
-                .take_while(|c| *c != '\\' && !c.is_whitespace() && !matches!(c, '"' | '\''))
+                .take_while(|c| {
+                    *c != '\\' && *c != '/' && !c.is_whitespace() && !matches!(c, '"' | '\'')
+                })
                 .map(char::len_utf8)
                 .sum::<usize>();
-            if user_len > 0 {
-                out = format!("{}~{}", &out[..idx - 1], &after[user_len..]);
+            if user_len == 0 {
+                break;
             }
+            out = format!("{}~{}", &out[..idx - 1], &after[user_len..]);
         }
     }
     out
@@ -357,6 +503,8 @@ pub fn redact_text(text: &str, options: &ExportOptions) -> String {
     let mut out = text.to_string();
     if options.redact_secrets {
         out = redact_prefixed_tokens(&out);
+        out = redact_url_userinfo(&out);
+        out = redact_credential_shapes(&out);
         out = redact_key_values(&out);
     }
     if options.redact_home_paths {
@@ -706,6 +854,52 @@ pub fn load_audit_file(path: &Path) -> Result<Vec<AuditEntry>, String> {
             continue;
         }
         let value = Json::parse(line).map_err(|e| format!("audit log line {}: {e}", i + 1))?;
+        // Strict fields: the hash chain proves these bytes are
+        // the ones written, but a missing/mistyped field must
+        // refuse the export, not silently become seq 0 / empty
+        // actor in an auditor's copy. Sequence must also be
+        // strictly increasing across the file.
+        let field_err = |field: &str| {
+            format!(
+                "audit log line {}: missing or mistyped field {field:?}",
+                i + 1
+            )
+        };
+        let seq = value
+            .get("seq")
+            .and_then(Json::as_u64)
+            .filter(|seq| *seq >= 1)
+            .ok_or_else(|| field_err("seq"))?;
+        if entries
+            .last()
+            .is_some_and(|prev: &AuditEntry| seq <= prev.seq)
+        {
+            return Err(format!(
+                "audit log line {}: seq {seq} is not increasing",
+                i + 1
+            ));
+        }
+        let unix_time = value
+            .get("ts")
+            .and_then(Json::as_i64)
+            .ok_or_else(|| field_err("ts"))?;
+        let actor = value
+            .get("actor")
+            .and_then(Json::as_str)
+            .ok_or_else(|| field_err("actor"))?
+            .to_string();
+        let action_id = value
+            .get("action")
+            .and_then(Json::as_str)
+            .filter(|action| !action.is_empty())
+            .ok_or_else(|| field_err("action"))?
+            .to_string();
+        let hash = value
+            .get("hash")
+            .and_then(Json::as_str)
+            .filter(|hash| hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| field_err("hash"))?
+            .to_string();
         let outcome_label = value.get("outcome").and_then(Json::as_str).unwrap_or("");
         let outcome = match outcome_label {
             "completed" => AuditOutcome::Completed,
@@ -723,7 +917,10 @@ pub fn load_audit_file(path: &Path) -> Result<Vec<AuditEntry>, String> {
         // Persistent detail carries "[undo_id=…]" suffixes
         // (see Registry::record); split it back out so export
         // columns stay clean.
-        let raw_detail = value.get("detail").and_then(Json::as_str).unwrap_or("");
+        let raw_detail = value
+            .get("detail")
+            .and_then(Json::as_str)
+            .ok_or_else(|| field_err("detail"))?;
         let (detail, undo_id) = match raw_detail.rsplit_once(" [undo_id=") {
             Some((head, tail)) if tail.ends_with(']') => (
                 head.to_string(),
@@ -732,22 +929,14 @@ pub fn load_audit_file(path: &Path) -> Result<Vec<AuditEntry>, String> {
             _ => (raw_detail.to_string(), None),
         };
         entries.push(AuditEntry {
-            seq: value.get("seq").and_then(Json::as_u64).unwrap_or(0),
-            unix_time: value.get("ts").and_then(Json::as_i64).unwrap_or(0),
-            actor: value
-                .get("actor")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string(),
-            action_id: value
-                .get("action")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string(),
+            seq,
+            unix_time,
+            actor,
+            action_id,
             outcome,
             detail,
             undo_id,
-            hash: value.get("hash").and_then(Json::as_str).map(str::to_string),
+            hash: Some(hash),
         });
     }
     Ok(entries)
@@ -797,5 +986,83 @@ impl Registry {
     /// Summary over the in-memory audit ring (filtered).
     pub fn audit_summary(&self, filter: &AuditFilter) -> AuditSummary {
         summarize(self.audit_log().iter().filter(|e| filter.matches(e)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn redacted(text: &str) -> String {
+        redact_text(text, &ExportOptions::default())
+    }
+
+    #[test]
+    fn redacts_flag_style_and_hyphenated_secrets() {
+        for (input, leaked) in [
+            ("run --password hunter2secret now", "hunter2secret"),
+            ("run --api-key=sk-live-abcdef", "sk-live-abcdef"),
+            ("x-api-key: abcdef123456", "abcdef123456"),
+            ("access-token=tok-abcdef", "tok-abcdef"),
+            ("'password': 'single-quoted-secret'", "single-quoted-secret"),
+            ("password = spaced-secret", "spaced-secret"),
+            (
+                "https://example.com/?token=query-secret&next=/home",
+                "query-secret",
+            ),
+        ] {
+            let out = redacted(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+        // Bare prose keeps its next word.
+        assert_eq!(
+            redacted("token expired yesterday"),
+            "token expired yesterday"
+        );
+    }
+
+    #[test]
+    fn redacts_auth_schemes_userinfo_and_credential_shapes() {
+        for (input, leaked) in [
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("Authorization: Bearer abcdef123456", "abcdef123456"),
+            ("clone https://user:p4ssw0rd@example.com/repo", "p4ssw0rd"),
+            ("key AKIAIOSFODNN7EXAMPLE end", "AKIAIOSFODNN7EXAMPLE"),
+        ] {
+            let out = redacted(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+        }
+        let jwt = format!(
+            "jwt eyJ{}.eyJ{}.{}",
+            "a".repeat(20),
+            "b".repeat(20),
+            "c".repeat(10)
+        );
+        assert!(!redacted(&jwt).contains("eyJ"));
+        // A URL without a password keeps its authority.
+        assert!(redacted("see https://example.com/docs").contains("example.com/docs"));
+    }
+
+    #[test]
+    fn redacts_punctuation_passwords_whole() {
+        let out = redacted("password=p@ss!word#1 done");
+        assert!(!out.contains("p@ss"), "{out}");
+        assert!(!out.contains("word#1"), "{out}");
+        assert!(out.ends_with("done"), "{out}");
+    }
+
+    #[test]
+    fn redacts_every_home_path_occurrence() {
+        let out =
+            redacted(r"copy C:\Users\alice\a.txt to D:\Users\bob\b.txt and C:/Users/carol/c.txt");
+        assert!(!out.contains("alice"), "{out}");
+        assert!(!out.contains("bob"), "{out}");
+        assert!(!out.contains("carol"), "{out}");
+        assert_eq!(
+            out.matches("~/").count() + out.matches("~\\").count(),
+            3,
+            "{out}"
+        );
     }
 }

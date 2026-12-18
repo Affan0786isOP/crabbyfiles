@@ -33,7 +33,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::bus::{ActionDescriptor, Registry};
+use crate::bus::{grant_pattern_matches, is_valid_grant_pattern, ActionDescriptor, Registry};
 use crate::host::RESERVED_ARGUMENT_KEYS;
 use crate::json::Json;
 
@@ -306,17 +306,12 @@ impl Simulation {
 /// verbs are never grantable; `readonly` excludes mutations
 /// and sensitive reads.
 pub fn matching_grant<'a>(grants: &'a [String], desc: &ActionDescriptor) -> Option<&'a str> {
-    if !desc.available {
-        return None;
-    }
+    // Delegates to the one bus grammar so simulation can
+    // never predict a grant the real gate would not honor
+    // (or miss one it would).
     grants
         .iter()
-        .find(|g| {
-            g.as_str() == "*"
-                || g.as_str() == desc.id
-                || (g.as_str() == "readonly" && !desc.mutates && !desc.sensitive)
-                || g.strip_suffix(".*").is_some_and(|app| app == desc.app)
-        })
+        .find(|g| grant_pattern_matches(std::slice::from_ref(g), desc))
         .map(String::as_str)
 }
 
@@ -419,6 +414,27 @@ pub fn simulate_descriptor(
             } else {
                 "caller confirmation is not trusted by this registry"
             },
+        ));
+    }
+
+    // Invalid grant patterns never match (the real gate drops
+    // them at grant time); name them so an operator typo is
+    // visible instead of reading as a mysterious denial.
+    let invalid: Vec<&str> = registry_grants
+        .iter()
+        .chain(ctx.session_grants.iter().flatten())
+        .map(String::as_str)
+        .filter(|g| !is_valid_grant_pattern(g))
+        .take(8)
+        .collect();
+    if !invalid.is_empty() {
+        checks.push(PolicyCheck::new(
+            "grant_patterns",
+            CheckStatus::Info,
+            format!(
+                "invalid grant pattern(s) {} never match anything; valid forms are                  `*`, `readonly`, an exact action id, or `app.*`",
+                invalid.join(", ")
+            ),
         ));
     }
 
@@ -865,6 +881,33 @@ impl Registry {
             .iter()
             .find(|(d, _, _)| d.id == action_id)
             .map(|(d, _, _)| d);
+        // A duplicated id is denied by the real gate as
+        // ambiguous; simulation must predict that denial, not
+        // whichever descriptor happens to be first.
+        if descriptors
+            .iter()
+            .filter(|(d, _, _)| d.id == action_id)
+            .count()
+            > 1
+        {
+            let mut sim = simulate_descriptor(
+                action_id,
+                desc,
+                None,
+                arguments,
+                &[],
+                &SimulationContext::default(),
+            );
+            sim.decision = PolicyDecision::Deny;
+            sim.reason =
+                format!("{action_id} is registered more than once (ambiguous; denied until fixed)");
+            sim.checks.push(PolicyCheck::new(
+                "duplicate_action",
+                CheckStatus::Fail,
+                "duplicate action id: the registry fails closed rather than                  dispatching to whichever facade registered first",
+            ));
+            return sim;
+        }
         let undo_desc = ctx.undo_original.as_deref().and_then(|original| {
             descriptors
                 .iter()
@@ -932,6 +975,12 @@ pub struct FacadeAudit {
     /// be consulted).
     pub host_only_without_confirmation: Vec<String>,
     pub duplicate_ids: Vec<String>,
+    /// Ids that are not `app.name` in the grant grammar, or
+    /// whose prefix disagrees with the descriptor's app: such
+    /// a verb can never be granted exactly, and an `app.*`
+    /// grant would cover it under a different name than its
+    /// id suggests.
+    pub malformed_ids: Vec<String>,
     pub empty_descriptions: Vec<String>,
     /// (app, total, available, mutating, gated) sorted by app.
     pub per_app: Vec<(String, usize, usize, usize, usize)>,
@@ -964,6 +1013,7 @@ impl FacadeAudit {
                 strings(&self.host_only_without_confirmation),
             ),
             ("duplicate_ids", strings(&self.duplicate_ids)),
+            ("malformed_ids", strings(&self.malformed_ids)),
             ("empty_descriptions", strings(&self.empty_descriptions)),
             (
                 "per_app",
@@ -1031,6 +1081,14 @@ pub fn facade_audit_of(descriptors: &[ActionDescriptor]) -> FacadeAudit {
         if desc.description.trim().is_empty() {
             audit.empty_descriptions.push(desc.id.clone());
         }
+        let well_formed = is_valid_grant_pattern(&desc.id)
+            && desc
+                .id
+                .split_once('.')
+                .is_some_and(|(app, name)| app == desc.app && name == desc.name);
+        if !well_formed {
+            audit.malformed_ids.push(desc.id.clone());
+        }
     }
     audit.duplicate_ids = seen
         .into_iter()
@@ -1042,4 +1100,84 @@ pub fn facade_audit_of(descriptors: &[ActionDescriptor]) -> FacadeAudit {
         .map(|(app, (t, a, m, g))| (app, t, a, m, g))
         .collect();
     audit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::{CallOutcome, SemanticApp, UndoToken};
+
+    fn desc(id: &str, app: &str, name: &str) -> ActionDescriptor {
+        ActionDescriptor {
+            id: id.into(),
+            app: app.into(),
+            name: name.into(),
+            description: "test".into(),
+            mutates: false,
+            requires_confirmation: false,
+            available: true,
+            sensitive: false,
+            host_confirmation_only: false,
+            input_schema: Json::obj(vec![]),
+        }
+    }
+
+    struct FakeApp(Vec<ActionDescriptor>);
+    impl SemanticApp for FakeApp {
+        fn app_id(&self) -> &'static str {
+            "files"
+        }
+        fn descriptors(&self) -> Vec<ActionDescriptor> {
+            self.0.clone()
+        }
+        fn call(
+            &mut self,
+            _action: &str,
+            _args: &Json,
+            _confirmed: bool,
+            _now: i64,
+        ) -> Result<CallOutcome, crate::bus::BusError> {
+            Ok(CallOutcome::read(Json::obj(vec![])))
+        }
+        fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, crate::bus::BusError> {
+            Ok(Json::obj(vec![]))
+        }
+    }
+
+    #[test]
+    fn simulation_names_invalid_grant_patterns() {
+        let mut reg = Registry::new();
+        reg.register(Box::new(FakeApp(vec![desc("files.list", "files", "list")])));
+        let ctx = SimulationContext::what_if(vec!["files.**".into()], vec!["files.list".into()]);
+        let sim = reg.simulate("files.list", &Json::obj(vec![]), &ctx);
+        assert_eq!(sim.decision, PolicyDecision::Deny);
+        assert!(sim
+            .checks
+            .iter()
+            .any(|c| c.name == "grant_patterns" && c.detail.contains("files.**")));
+    }
+
+    #[test]
+    fn simulation_denies_duplicate_action_ids() {
+        let mut reg = Registry::new();
+        reg.register(Box::new(FakeApp(vec![desc("files.list", "files", "list")])));
+        reg.register(Box::new(FakeApp(vec![desc("files.list", "files", "list")])));
+        reg.grant("*");
+        let ctx = SimulationContext::session(vec!["*".into()]);
+        let sim = reg.simulate("files.list", &Json::obj(vec![]), &ctx);
+        assert_eq!(sim.decision, PolicyDecision::Deny);
+        assert!(sim.reason.contains("more than once"), "{}", sim.reason);
+    }
+
+    #[test]
+    fn facade_audit_flags_malformed_ids() {
+        let audit = facade_audit_of(&[
+            desc("files.list", "files", "list"),
+            desc("files.copy", "clock", "copy"),
+            desc("Not An Id", "files", "x"),
+            desc("files.deep.name", "files", "deep"),
+        ]);
+        assert_eq!(audit.malformed_ids.len(), 3, "{:?}", audit.malformed_ids);
+        assert!(!audit.malformed_ids.contains(&"files.list".to_string()));
+    }
 }

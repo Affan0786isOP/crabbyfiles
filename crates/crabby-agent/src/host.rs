@@ -62,8 +62,14 @@
 //! remaining wiring (GUI approval prompt).
 
 use crate::bus::{
-    introspection_json, ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry,
+    grant_pattern_matches, introspection_json, sanitize_grants, ActionDescriptor, AuditOutcome,
+    BusError, CallOptions, Registry,
 };
+
+/// Re-exported: the canonical list lives in [`crate::bus`]
+/// so host stripping, registry rejection, and policy
+/// simulation can never drift apart.
+pub use crate::bus::RESERVED_ARGUMENT_KEYS;
 use crate::json::Json;
 
 pub use crabby_agent_types::SessionQuota;
@@ -81,32 +87,6 @@ pub const MAX_PENDING_CONFIRMATIONS: usize = 64;
 /// session*: one agent cannot fatigue the approver or fill
 /// the global pool and starve other sessions.
 pub const MAX_PENDING_CONFIRMATIONS_PER_SESSION: usize = 8;
-
-/// Argument keys that assert identity, authority, or approval.
-/// Stripped from every agent request before planning, hashing,
-/// or dispatch, on every transport: an agent writing these is
-/// at best confused and at worst attempting self-approval, and
-/// neither may influence the outcome. None of the suite's
-/// action schemas use these names for real arguments.
-pub const RESERVED_ARGUMENT_KEYS: &[&str] = &[
-    "_confirmed",
-    "confirmed",
-    "_approved",
-    "approved",
-    "actor",
-    "_actor",
-    "permissions",
-    "_permissions",
-    "grants",
-    "_grants",
-    "session",
-    "session_id",
-    "_session_id",
-    "_dry_run",
-    "dry_run",
-    "_confirmation_token",
-    "confirmation_token",
-];
 
 /// Remove reserved keys from an arguments object (non-objects
 /// pass through untouched; the app layer rejects them).
@@ -488,6 +468,13 @@ pub enum HostError {
     },
     ConfirmationDenied,
     TooManyPending,
+    /// Host tried to open a session with an unusable actor
+    /// label (empty/control-bearing/oversized): actor identity
+    /// scopes audit and undo ownership, so it must be a real,
+    /// unambiguous label.
+    InvalidSession {
+        reason: String,
+    },
     /// Per-session request/mutation quota or expiry reached.
     QuotaExceeded {
         reason: String,
@@ -509,6 +496,7 @@ impl HostError {
             HostError::ConfirmationNotApproved { .. } => "needs_confirmation",
             HostError::ConfirmationDenied => "confirmation_denied",
             HostError::TooManyPending => "too_many_pending_confirmations",
+            HostError::InvalidSession { .. } => "invalid_session",
             HostError::QuotaExceeded { .. } => "quota_exceeded",
             HostError::RandomnessUnavailable => "randomness_unavailable",
         }
@@ -566,6 +554,7 @@ impl std::fmt::Display for HostError {
                 f,
                 "too many pending confirmations; approve, deny, or let some expire"
             ),
+            HostError::InvalidSession { reason } => write!(f, "invalid session: {reason}"),
             HostError::QuotaExceeded { reason } => write!(f, "quota exceeded: {reason}"),
             HostError::RandomnessUnavailable => {
                 write!(f, "OS randomness unavailable; refusing to issue a token")
@@ -702,11 +691,32 @@ impl Host {
         grants: Vec<String>,
         quota: SessionQuota,
     ) -> Result<SessionId, HostError> {
+        let actor = actor.into();
+        // Actor identity scopes audit visibility and undo
+        // ownership: an empty label would make every such
+        // session share one identity, and control/bidi
+        // characters would let one label impersonate another
+        // in prompts and audit views. Host-chosen, so reject
+        // loudly instead of silently rewriting it.
+        if actor.trim().is_empty()
+            || actor.chars().count() > 128
+            || actor.chars().any(|c| {
+                (c as u32) < 0x20
+                    || (c as u32) == 0x7f
+                    || matches!(c, '\u{0085}' | '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            })
+        {
+            return Err(HostError::InvalidSession {
+                reason: "actor label must be 1-128 chars with no control characters".into(),
+            });
+        }
         let id = SessionId(format!("sess_{}", random_hex(16)?));
         self.sessions.push(Session {
             id: id.clone(),
-            actor: actor.into(),
-            grants,
+            actor,
+            grants: sanitize_grants(grants),
             revoked: false,
             quota,
             requests_done: 0,
@@ -1269,12 +1279,17 @@ impl Host {
             self.audit_denial(&actor, action_id, &e, now_unix);
             return Err(e);
         }
-        let presented_hash = token_hash(token);
-        let Some(pos) = self
-            .pending
-            .iter()
-            .position(|p| constant_time_eq(p.token_hash.as_bytes(), presented_hash.as_bytes()))
-        else {
+        let well_formed = token.len() == 67
+            && token.starts_with("ct_")
+            && token[3..].chars().all(|c| c.is_ascii_hexdigit());
+        let presented_hash = if well_formed {
+            token_hash(token)
+        } else {
+            String::new()
+        };
+        let Some(pos) = self.pending.iter().position(|p| {
+            well_formed && constant_time_eq(p.token_hash.as_bytes(), presented_hash.as_bytes())
+        }) else {
             let err = HostError::ConfirmationUnknown;
             self.audit_denial(&actor, action_id, &err, now_unix);
             return Err(err);
@@ -1428,29 +1443,76 @@ impl Host {
         status: ApprovalStatus,
         now_unix: i64,
     ) -> Result<(), HostError> {
-        let presented_hash = token_hash(token);
-        let Some(pos) = self
-            .pending
-            .iter()
-            .position(|p| constant_time_eq(p.token_hash.as_bytes(), presented_hash.as_bytes()))
-        else {
+        // A presented token is `ct_` + 64 hex chars; anything
+        // else (including an oversized string) is unknown
+        // without hashing attacker-sized input.
+        let well_formed = token.len() == 67
+            && token.starts_with("ct_")
+            && token[3..].chars().all(|c| c.is_ascii_hexdigit());
+        let pos = if well_formed {
+            let presented_hash = token_hash(token);
+            self.pending
+                .iter()
+                .position(|p| constant_time_eq(p.token_hash.as_bytes(), presented_hash.as_bytes()))
+        } else {
+            None
+        };
+        let Some(pos) = pos else {
+            // Decision attempts against unknown tokens are
+            // audited too: a host UI (or a confused transport)
+            // probing approval must leave a trail. The token
+            // itself is never recorded.
+            self.registry.record_host_event(
+                "unknown-token",
+                "bus.confirmation",
+                AuditOutcome::Denied,
+                format!("host {} for unknown confirmation token", status.label()),
+                now_unix,
+            );
             return Err(HostError::ConfirmationUnknown);
         };
         let pending = &self.pending[pos];
-        if pending.consumed {
-            return Err(HostError::ConfirmationReplayed);
-        }
-        if now_unix > pending.expires_at {
-            self.pending.remove(pos);
-            return Err(HostError::ConfirmationExpired);
-        }
-        let pending = &mut self.pending[pos];
-        pending.status = status;
         let (actor, action_id, plan_hash) = (
             pending.actor.clone(),
             pending.action_id.clone(),
             pending.plan_hash.clone(),
         );
+        let rejection = if pending.consumed {
+            Some(HostError::ConfirmationReplayed)
+        } else if now_unix > pending.expires_at {
+            Some(HostError::ConfirmationExpired)
+        } else if status == ApprovalStatus::Approved && pending.status == ApprovalStatus::Denied {
+            // Denial is terminal. Approving after a denial
+            // would let a stale GUI click (or a second approver
+            // racing the first) resurrect a mutation the host
+            // already refused; the agent must re-request and
+            // get a fresh plan, token, and decision. Denying
+            // an approved token stays allowed (revocation),
+            // and re-approving an approved token is idempotent.
+            Some(HostError::ConfirmationDenied)
+        } else {
+            None
+        };
+        if let Some(err) = rejection {
+            let expired = matches!(err, HostError::ConfirmationExpired);
+            self.registry.record_host_event(
+                &actor,
+                &action_id,
+                AuditOutcome::Denied,
+                format!(
+                    "host {} rejected ({}) for plan {}",
+                    status.label(),
+                    err.code(),
+                    &plan_hash[..12]
+                ),
+                now_unix,
+            );
+            if expired {
+                self.pending.remove(pos);
+            }
+            return Err(err);
+        }
+        self.pending[pos].status = status;
         self.registry.record_host_event(
             &actor,
             &action_id,
@@ -1490,6 +1552,25 @@ impl Host {
     }
 
     fn sweep_expired(&mut self, now_unix: i64) {
+        // Expiry of a live (unconsumed) confirmation is a
+        // security-relevant transition: audit it once, here,
+        // instead of the token silently vanishing. Consumed
+        // records are spent history and sweep silently.
+        let expired: Vec<(String, String, String)> = self
+            .pending
+            .iter()
+            .filter(|p| now_unix > p.expires_at && !p.consumed)
+            .map(|p| (p.actor.clone(), p.action_id.clone(), p.plan_hash.clone()))
+            .collect();
+        for (actor, action_id, plan_hash) in expired {
+            self.registry.record_host_event(
+                &actor,
+                &action_id,
+                AuditOutcome::Denied,
+                format!("confirmation expired for plan {}", &plan_hash[..12]),
+                now_unix,
+            );
+        }
         self.pending.retain(|p| now_unix <= p.expires_at);
     }
 }
@@ -1500,19 +1581,11 @@ fn is_meta_read(action_id: &str) -> bool {
 
 /// Session grant patterns, same grammar as registry grants.
 fn grants_allow(grants: &[String], desc: &ActionDescriptor) -> bool {
-    // Same semantics as Registry::is_granted: unavailable verbs
-    // are never grantable and `readonly` excludes sensitive
-    // reads, so a wide registry grant cannot widen a narrow
-    // session grant (or vice versa).
-    if !desc.available {
-        return false;
-    }
-    grants.iter().any(|g| {
-        g == "*"
-            || g == &desc.id
-            || (g == "readonly" && !desc.mutates && !desc.sensitive)
-            || g.strip_suffix(".*").is_some_and(|app| app == desc.app)
-    })
+    // The shared bus grammar: unavailable verbs are never
+    // grantable and `readonly` excludes sensitive reads, so a
+    // wide registry grant cannot widen a narrow session grant
+    // (or vice versa).
+    grant_pattern_matches(grants, desc)
 }
 
 /// SHA-256 over length-prefixed fields, so no field-boundary
@@ -1564,4 +1637,146 @@ fn random_hex(bytes: usize) -> Result<String, HostError> {
     let mut buf = vec![0u8; bytes];
     foundation::tls::fill_random(&mut buf).map_err(|_| HostError::RandomnessUnavailable)?;
     Ok(crabby_core::sha256::to_hex(&buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::{CallOutcome, SemanticApp, UndoToken};
+
+    struct GatedApp;
+    impl SemanticApp for GatedApp {
+        fn app_id(&self) -> &'static str {
+            "clock"
+        }
+        fn descriptors(&self) -> Vec<ActionDescriptor> {
+            vec![ActionDescriptor {
+                id: "clock.add_alarm".into(),
+                app: "clock".into(),
+                name: "add_alarm".into(),
+                description: "add an alarm".into(),
+                mutates: true,
+                requires_confirmation: true,
+                available: true,
+                sensitive: false,
+                host_confirmation_only: false,
+                input_schema: Json::obj(vec![]),
+            }]
+        }
+        fn plan(&mut self, _action: &str, args: &Json) -> Result<String, BusError> {
+            Ok(format!("add alarm {}", args.to_string_compact()))
+        }
+        fn call(
+            &mut self,
+            _action: &str,
+            _args: &Json,
+            _confirmed: bool,
+            _now: i64,
+        ) -> Result<CallOutcome, BusError> {
+            Ok(CallOutcome::read(Json::obj(vec![(
+                "added",
+                Json::Bool(true),
+            )])))
+        }
+        fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+            Ok(Json::obj(vec![]))
+        }
+    }
+
+    fn host_and_session() -> (Host, SessionId) {
+        let mut registry = Registry::new();
+        registry.register(Box::new(GatedApp));
+        registry.grant("clock.*");
+        let mut host = Host::new(registry);
+        let session = host
+            .open_session("agent", vec!["clock.*".into(), "bogus pattern".into()])
+            .unwrap();
+        (host, session)
+    }
+
+    fn request_token(host: &mut Host, session: &SessionId, now: i64) -> String {
+        match host
+            .request(session, "clock.add_alarm", &Json::obj(vec![]), false, now)
+            .unwrap()
+        {
+            RequestOutcome::Confirmation(pending) => pending.token.as_str().to_string(),
+            other => panic!("expected confirmation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn denial_is_terminal_and_decide_attempts_are_audited() {
+        let (mut host, session) = host_and_session();
+        let token = request_token(&mut host, &session, 100);
+        host.deny(&token, 101).unwrap();
+        // A later approve cannot resurrect a denied plan.
+        let err = host.approve(&token, 102).unwrap_err();
+        assert_eq!(err.code(), "confirmation_denied");
+        let err = host
+            .execute(&session, &token, "clock.add_alarm", &Json::obj(vec![]), 103)
+            .unwrap_err();
+        assert_eq!(err.code(), "confirmation_denied");
+        // Unknown-token decisions are audited, token not recorded.
+        let err = host
+            .approve(
+                "ct_0000000000000000000000000000000000000000000000000000000000000000",
+                104,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "confirmation_unknown");
+        let err = host.approve("not-a-token", 105).unwrap_err();
+        assert_eq!(err.code(), "confirmation_unknown");
+        let audit = host.registry().audit_log();
+        assert!(audit
+            .iter()
+            .any(|e| e.detail.contains("rejected (confirmation_denied)")));
+        assert!(audit.iter().any(|e| e.actor == "unknown-token"));
+        assert!(audit.iter().all(|e| !e.detail.contains(&token)));
+    }
+
+    #[test]
+    fn invalid_actor_labels_are_rejected() {
+        let (mut host, _session) = host_and_session();
+        for actor in ["", "   ", "agent\nadmin", "agent\u{202e}"] {
+            let err = host.open_session(actor, vec!["*".into()]).unwrap_err();
+            assert_eq!(err.code(), "invalid_session", "{actor:?}");
+        }
+        assert!(host.open_session("x".repeat(129), vec![]).is_err());
+        assert!(host.open_session("fine-agent", vec![]).is_ok());
+    }
+
+    #[test]
+    fn session_grants_are_sanitized() {
+        let (host, session) = host_and_session();
+        let descriptors = host.descriptors(&session);
+        let alarm = descriptors
+            .iter()
+            .find(|(d, _, _)| d.id == "clock.add_alarm")
+            .unwrap();
+        assert!(alarm.1);
+    }
+
+    #[test]
+    fn expired_confirmations_are_audited_once() {
+        let (mut host, session) = host_and_session();
+        let _token = request_token(&mut host, &session, 100);
+        let later = 100 + DEFAULT_CONFIRMATION_TTL_SECS + 1;
+        assert!(host.pending(later).is_empty());
+        let expiries = host
+            .registry()
+            .audit_log()
+            .iter()
+            .filter(|e| e.detail.contains("confirmation expired"))
+            .count();
+        assert_eq!(expiries, 1);
+        // A second sweep does not re-audit the same token.
+        assert!(host.pending(later + 10).is_empty());
+        let expiries = host
+            .registry()
+            .audit_log()
+            .iter()
+            .filter(|e| e.detail.contains("confirmation expired"))
+            .count();
+        assert_eq!(expiries, 1);
+    }
 }

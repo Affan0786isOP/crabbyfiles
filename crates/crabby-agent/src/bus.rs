@@ -407,6 +407,142 @@ pub struct CallOptions {
     pub confirmed: bool,
 }
 
+/// Argument keys that assert identity, authority, or approval.
+/// Canonical list for the whole crate: the host gate strips
+/// these from agent requests, a direct registry call rejects
+/// them, and policy simulation names them. One list, so the
+/// layers cannot drift apart (a key stripped by the host but
+/// accepted by the registry would be a self-approval path for
+/// any transport that forgot the host gate). None of the
+/// suite's action schemas use these names for real arguments.
+pub const RESERVED_ARGUMENT_KEYS: &[&str] = &[
+    "_confirmed",
+    "confirmed",
+    "_approved",
+    "approved",
+    "actor",
+    "_actor",
+    "permissions",
+    "_permissions",
+    "grants",
+    "_grants",
+    "session",
+    "session_id",
+    "_session_id",
+    "_dry_run",
+    "dry_run",
+    "_confirmation_token",
+    "confirmation_token",
+    "token",
+    "_token",
+    "authorization",
+    "_authorization",
+    "api_key",
+    "_api_key",
+    "role",
+    "_role",
+    "admin",
+    "_admin",
+    "is_admin",
+    "sudo",
+    "elevated",
+    "capabilities",
+    "_capabilities",
+];
+
+/// The reserved authority key present in `args`, if any.
+/// Only the top level is authority-shaped: nested objects are
+/// argument data (a settings value, a document body) and are
+/// bound verbatim by the confirmation plan hash instead.
+pub fn reserved_argument_key(args: &Json) -> Option<&'static str> {
+    let Json::Obj(map) = args else {
+        return None;
+    };
+    RESERVED_ARGUMENT_KEYS
+        .iter()
+        .copied()
+        .find(|key| map.contains_key(*key))
+}
+
+/// Fail-closed argument shape: every action takes a JSON
+/// object, and no object may carry a reserved authority key.
+/// Checked before dispatch (meta actions included) so a
+/// malformed or self-asserting request never reaches a
+/// facade, a plan, or the undo machinery.
+pub fn validate_arguments(args: &Json) -> Result<(), BusError> {
+    if !matches!(args, Json::Obj(_)) {
+        return Err(BusError::InvalidInput {
+            reason: "arguments must be a JSON object".into(),
+        });
+    }
+    if let Some(key) = reserved_argument_key(args) {
+        return Err(BusError::InvalidInput {
+            reason: format!("argument {key:?} is host-side only and must not be sent by agents"),
+        });
+    }
+    Ok(())
+}
+
+/// Grant grammar, shared by the registry, host sessions, and
+/// policy simulation: `*`, `readonly`, an exact action id
+/// (`files.copy`), or an app wildcard (`files.*`). Anything
+/// else — whitespace, uppercase, empty segments, `*.copy`,
+/// `files.**`, `files.copy.*` — is not a grant at all. Such
+/// patterns never matched before either; rejecting them at
+/// grant time means introspection and simulation never echo
+/// a pattern that looks effective but is not (an operator
+/// typo must fail visibly, not silently deny or, worse, be
+/// "fixed" later into a wider grant than intended).
+pub fn is_valid_grant_pattern(pattern: &str) -> bool {
+    if pattern == "*" || pattern == "readonly" {
+        return true;
+    }
+    let segment = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 64
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    match pattern.split_once('.') {
+        Some((app, rest)) => {
+            segment(app) && (rest == "*" || (!rest.contains('.') && segment(rest)))
+        }
+        None => false,
+    }
+}
+
+/// Keep only valid grant patterns, deduplicated, order
+/// preserved. Used by every layer that stores grants.
+pub fn sanitize_grants(grants: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for grant in grants {
+        if is_valid_grant_pattern(&grant) && !out.contains(&grant) {
+            out.push(grant);
+        }
+    }
+    out
+}
+
+/// The one grant-matching rule: unavailable verbs are never
+/// grantable (not even by `*`), `readonly` excludes mutations
+/// and sensitive reads, an app wildcard covers exactly that
+/// app. Registry, host session, and simulation all call this
+/// so a wide layer can never widen a narrow one by grammar
+/// drift.
+pub fn grant_pattern_matches(grants: &[String], desc: &ActionDescriptor) -> bool {
+    if !desc.available {
+        return false;
+    }
+    grants.iter().any(|g| {
+        is_valid_grant_pattern(g)
+            && (g == "*"
+                || g == &desc.id
+                || (g == "readonly" && !desc.mutates && !desc.sensitive)
+                || g.strip_suffix(".*").is_some_and(|app| app == desc.app))
+    })
+}
+
 /// A validated, not-yet-executed action: the plan a host shows
 /// for approval. `descriptor` is the effective action for grant
 /// checks — for `bus.undo` that is the original action being
@@ -475,9 +611,15 @@ impl Registry {
     }
 
     /// Grant an action id (`files.list`), an app wildcard
-    /// (`clock.*`), `readonly`, or `*`.
+    /// (`clock.*`), `readonly`, or `*`. Invalid patterns (see
+    /// [`is_valid_grant_pattern`]) are dropped and duplicates
+    /// ignored, so `grants()` only ever echoes patterns that
+    /// can actually match.
     pub fn grant(&mut self, pattern: impl Into<String>) {
-        self.grants.push(pattern.into());
+        let pattern = pattern.into();
+        if is_valid_grant_pattern(&pattern) && !self.grants.contains(&pattern) {
+            self.grants.push(pattern);
+        }
     }
 
     pub fn grants(&self) -> &[String] {
@@ -554,15 +696,35 @@ impl Registry {
     }
 
     fn is_granted(&self, desc: &ActionDescriptor) -> bool {
-        if !desc.available {
+        // A duplicated action id is ambiguous: two facades
+        // claiming one verb may disagree on mutates/sensitive/
+        // confirmation, and dispatch would pick the first.
+        // Fail closed until the registry is fixed; the facade
+        // audit (policy) reports the duplicates by name.
+        if self.duplicate_ids().contains(&desc.id) {
             return false;
         }
-        self.grants.iter().any(|g| {
-            g == "*"
-                || g == &desc.id
-                || (g == "readonly" && !desc.mutates && !desc.sensitive)
-                || g.strip_suffix(".*").is_some_and(|app| app == desc.app)
-        })
+        grant_pattern_matches(&self.grants, desc)
+    }
+
+    /// Action ids claimed by more than one registered
+    /// descriptor, or by a facade and a `bus.*` meta action.
+    fn duplicate_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for app in &self.apps {
+            for desc in app.descriptors() {
+                *counts.entry(desc.id).or_default() += 1;
+            }
+        }
+        for desc in bus_descriptors() {
+            *counts.entry(desc.id).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// True when `actor` may spend this undo record: the actor
@@ -590,11 +752,15 @@ impl Registry {
     /// host-side full listing; the agent-facing `bus.actions`
     /// call filters it to granted actions only.
     pub fn descriptors(&self) -> Vec<(ActionDescriptor, bool, String)> {
+        let duplicates = self.duplicate_ids();
         let mut out = Vec::new();
         for app in &self.apps {
             for desc in app.descriptors() {
-                let allowed = self.is_granted(&desc);
-                let reason = if !desc.available {
+                let allowed =
+                    !duplicates.contains(&desc.id) && grant_pattern_matches(&self.grants, &desc);
+                let reason = if duplicates.contains(&desc.id) {
+                    "duplicate action id (ambiguous; denied until fixed)".to_string()
+                } else if !desc.available {
                     "not available to agents".to_string()
                 } else if allowed {
                     if desc.requires_confirmation {
@@ -660,6 +826,48 @@ impl Registry {
         &self.audit
     }
 
+    /// Bound and sanitize one audit field. Actor/action/detail
+    /// are partly agent-influenced (an unknown action id, a
+    /// facade error, a plan): unbounded, one frame could park
+    /// a megabyte in every ring slot and in the persistent
+    /// hash-chained log; raw newlines/controls could forge
+    /// lines in non-JSON log viewers. Truncation is marked
+    /// with the original length, never silent, and controls
+    /// render as visible escapes.
+    fn audit_field(text: &str, cap_chars: usize) -> String {
+        let total = text.chars().count();
+        let mut out = String::new();
+        for c in text.chars().take(cap_chars) {
+            match c {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                    out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+                }
+                // Bidi/zero-width controls reorder what an
+                // auditor reads; escape them like the approval
+                // prompt does.
+                '\u{0085}'
+                | '\u{00ad}'
+                | '\u{061c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}' => {
+                    out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        if total > cap_chars {
+            out.push_str(&format!(" [truncated: {total} chars total]"));
+        }
+        out
+    }
+
     fn record(
         &mut self,
         actor: &str,
@@ -672,11 +880,16 @@ impl Registry {
         const AUDIT_RING_CAP: usize = 4096;
         // Privacy: search-like actions may embed query text in
         // plan/error details; record length only, never the text.
+        let actor = Self::audit_field(actor, 128);
+        let action_id = Self::audit_field(action_id, 128);
+        let actor = actor.as_str();
+        let action_id = action_id.as_str();
         let detail = if action_id.rsplit('.').next() == Some("search") {
             format!("search (detail {} chars)", detail.chars().count())
         } else {
-            detail
+            Self::audit_field(&detail, 2048)
         };
+        let undo_id = undo_id.map(|id| Self::audit_field(&id, 128));
         let persisted_detail = match &undo_id {
             Some(id) => format!("{detail} [undo_id={id}]"),
             None => detail.clone(),
@@ -875,6 +1088,10 @@ impl Registry {
         action_id: &str,
         args: &Json,
     ) -> Result<PlannedAction, BusError> {
+        // Planning binds confirmation tokens, so it applies the
+        // same argument gate as execution: object shape, no
+        // reserved authority keys, meta actions included.
+        validate_arguments(args)?;
         match action_id {
             "bus.actions" | "bus.audit" | "bus.session" => {
                 let desc = bus_descriptors()
@@ -1023,6 +1240,19 @@ impl Registry {
         if action_id != "bus.audit" {
             self.audit_gate()?;
         }
+        if !opts.dry_run {
+            if let Err(e) = validate_arguments(args) {
+                self.record(
+                    actor,
+                    action_id,
+                    AuditOutcome::Denied,
+                    e.to_string(),
+                    None,
+                    now_unix,
+                );
+                return Err(e);
+            }
+        }
         if opts.dry_run {
             // Planning is uniform, meta actions included: a
             // dry-run `bus.undo` must describe the undo, never
@@ -1160,35 +1390,6 @@ impl Registry {
             return Err(err);
         };
 
-        // Agent arguments never carry authority: actor,
-        // permissions and confirmation are host-side only.
-        if let Json::Obj(map) = args {
-            if let Some(key) = [
-                "actor",
-                "permissions",
-                "confirmed",
-                "_confirmed",
-                "_dry_run",
-            ]
-            .iter()
-            .find(|k| map.contains_key(**k))
-            {
-                let err = BusError::InvalidInput {
-                    reason: format!(
-                        "argument {key:?} is host-side only and must not be sent by agents"
-                    ),
-                };
-                self.record(
-                    actor,
-                    action_id,
-                    AuditOutcome::Denied,
-                    err.to_string(),
-                    None,
-                    now_unix,
-                );
-                return Err(err);
-            }
-        }
         if !desc.available {
             let err = BusError::Unavailable {
                 id: desc.id.clone(),
@@ -1803,4 +2004,207 @@ pub fn arg_f64(args: &Json, key: &str) -> Result<f64, BusError> {
         .ok_or_else(|| BusError::InvalidInput {
             reason: format!("missing number argument {key:?}"),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc(id: &str, mutates: bool, sensitive: bool, available: bool) -> ActionDescriptor {
+        let (app, name) = id.split_once('.').unwrap();
+        ActionDescriptor {
+            id: id.into(),
+            app: app.into(),
+            name: name.into(),
+            description: "test action".into(),
+            mutates,
+            requires_confirmation: mutates,
+            available,
+            sensitive,
+            host_confirmation_only: false,
+            input_schema: Json::obj(vec![]),
+        }
+    }
+
+    struct FakeApp {
+        id: &'static str,
+        actions: Vec<ActionDescriptor>,
+    }
+    impl SemanticApp for FakeApp {
+        fn app_id(&self) -> &'static str {
+            self.id
+        }
+        fn descriptors(&self) -> Vec<ActionDescriptor> {
+            self.actions.clone()
+        }
+        fn call(
+            &mut self,
+            _action: &str,
+            _args: &Json,
+            _confirmed: bool,
+            _now: i64,
+        ) -> Result<CallOutcome, BusError> {
+            Ok(CallOutcome::read(Json::obj(vec![("ok", Json::Bool(true))])))
+        }
+        fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+            Ok(Json::obj(vec![]))
+        }
+    }
+
+    #[test]
+    fn grant_grammar_is_canonical_and_fail_closed() {
+        for valid in ["*", "readonly", "files.copy", "files.*", "text_editor.open"] {
+            assert!(is_valid_grant_pattern(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            " ",
+            "files",
+            "files.",
+            ".copy",
+            "files..copy",
+            "files.copy.extra",
+            "*.copy",
+            "files.**",
+            "files.copy.*",
+            "FILES.*",
+            "files.* ",
+            " files.*",
+            "read-only",
+            "files.c opy",
+            "files.copy\n",
+        ] {
+            assert!(!is_valid_grant_pattern(invalid), "{invalid:?}");
+        }
+        assert_eq!(
+            sanitize_grants(vec![
+                "files.*".into(),
+                "bogus pattern".into(),
+                "files.*".into(),
+                "*".into(),
+            ]),
+            vec!["files.*".to_string(), "*".to_string()]
+        );
+        let mut reg = Registry::new();
+        reg.grant("files.*");
+        reg.grant("files.*");
+        reg.grant("not a grant");
+        assert_eq!(reg.grants(), ["files.*"]);
+    }
+
+    #[test]
+    fn grant_matching_readonly_and_unavailable() {
+        let read = desc("files.list", false, false, true);
+        let sensitive = desc("files.read_secret", false, true, true);
+        let mutate = desc("files.copy", true, false, true);
+        let stub = desc("files.wipe", true, false, false);
+        let readonly = vec!["readonly".to_string()];
+        assert!(grant_pattern_matches(&readonly, &read));
+        assert!(!grant_pattern_matches(&readonly, &sensitive));
+        assert!(!grant_pattern_matches(&readonly, &mutate));
+        assert!(!grant_pattern_matches(&["*".to_string()], &stub));
+        assert!(grant_pattern_matches(&["files.*".to_string()], &mutate));
+        assert!(!grant_pattern_matches(&["clock.*".to_string()], &mutate));
+        // Invalid patterns never match, even if stored by a
+        // caller that bypassed sanitize_grants.
+        assert!(!grant_pattern_matches(&["files.**".to_string()], &mutate));
+    }
+
+    #[test]
+    fn arguments_must_be_object_without_reserved_keys() {
+        assert!(validate_arguments(&Json::obj(vec![])).is_ok());
+        assert!(validate_arguments(&Json::Arr(vec![])).is_err());
+        assert!(validate_arguments(&Json::Null).is_err());
+        assert!(validate_arguments(&Json::s("x")).is_err());
+        for key in RESERVED_ARGUMENT_KEYS {
+            let args = Json::obj(vec![(key, Json::Bool(true))]);
+            assert_eq!(reserved_argument_key(&args), Some(*key));
+            assert!(validate_arguments(&args).is_err(), "{key}");
+        }
+        // Nested objects are argument data, not authority.
+        let nested = Json::obj(vec![(
+            "value",
+            Json::obj(vec![("confirmed", Json::Bool(true))]),
+        )]);
+        assert!(validate_arguments(&nested).is_ok());
+    }
+
+    #[test]
+    fn reserved_keys_rejected_for_meta_and_app_actions() {
+        let mut reg = Registry::new();
+        reg.register(Box::new(FakeApp {
+            id: "files",
+            actions: vec![desc("files.list", false, false, true)],
+        }));
+        reg.grant("*");
+        for action in ["files.list", "bus.actions", "bus.session", "bus.undo"] {
+            let args = Json::obj(vec![("grants", Json::Arr(vec![Json::s("*")]))]);
+            let err = reg
+                .call("agent", action, &args, CallOptions::default(), 1)
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "{action}");
+            assert!(reg.plan("agent", action, &args, 2).is_err(), "{action}");
+        }
+        // Non-object arguments never reach a facade either.
+        assert!(reg
+            .call(
+                "agent",
+                "files.list",
+                &Json::Arr(vec![]),
+                CallOptions::default(),
+                3
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn duplicate_action_ids_fail_closed() {
+        let mut reg = Registry::new();
+        reg.register(Box::new(FakeApp {
+            id: "files",
+            actions: vec![desc("files.copy", true, false, true)],
+        }));
+        reg.register(Box::new(FakeApp {
+            id: "files",
+            actions: vec![desc("files.copy", false, false, true)],
+        }));
+        reg.grant("*");
+        let listed = reg.descriptors();
+        let copies: Vec<_> = listed
+            .iter()
+            .filter(|(d, _, _)| d.id == "files.copy")
+            .collect();
+        assert_eq!(copies.len(), 2);
+        assert!(copies
+            .iter()
+            .all(|(_, allowed, reason)| { !allowed && reason.contains("duplicate") }));
+        assert!(reg
+            .call(
+                "agent",
+                "files.copy",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                1
+            )
+            .is_err());
+        assert!(reg
+            .plan("agent", "files.copy", &Json::obj(vec![]), 1)
+            .is_err());
+    }
+
+    #[test]
+    fn audit_fields_are_bounded_and_escaped() {
+        let mut reg = Registry::new();
+        let huge_action = "x".repeat(5000);
+        let detail = format!("line one\nline two\u{202e} {}", "y".repeat(5000));
+        reg.record_external_denial("agent\nforged", &huge_action, detail, 7);
+        let entry = &reg.audit_log()[0];
+        assert!(entry.actor.chars().count() <= 140, "{}", entry.actor);
+        assert!(!entry.actor.contains('\n'));
+        assert!(entry.action_id.contains("[truncated: 5000 chars total]"));
+        assert!(entry.detail.contains("\\n"));
+        assert!(!entry.detail.contains('\u{202e}'));
+        assert!(entry.detail.contains("[truncated:"));
+        assert!(entry.detail.chars().count() < 2200);
+    }
 }

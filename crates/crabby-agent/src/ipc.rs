@@ -93,6 +93,20 @@ pub fn handle_request(
         .session_actor(session)
         .unwrap_or("ipc-client")
         .to_string();
+    let error_reply = |code: &str, message: &str| {
+        Json::obj(vec![
+            ("ok", Json::Bool(false)),
+            (
+                "error",
+                Json::obj(vec![("code", Json::s(code)), ("message", Json::s(message))]),
+            ),
+        ])
+    };
+    // Authentication first, and it reveals nothing about
+    // envelope validity: a non-string/missing/wrong token is
+    // simply unauthenticated. The presented action is
+    // recorded for the audit trail (bounded/sanitized by the
+    // registry's audit field caps).
     let presented = request.get("token").and_then(Json::as_str).unwrap_or("");
     if expected_token.is_empty()
         || !constant_time_eq(presented.as_bytes(), expected_token.as_bytes())
@@ -107,36 +121,79 @@ pub fn handle_request(
             "unauthenticated IPC request refused".into(),
             now_unix,
         );
-        return Json::obj(vec![
-            ("ok", Json::Bool(false)),
-            (
-                "error",
-                Json::obj(vec![
-                    ("code", Json::s("unauthenticated")),
-                    (
-                        "message",
-                        Json::s("missing or invalid IPC token; request refused"),
-                    ),
-                ]),
-            ),
-        ]);
+        return error_reply(
+            "unauthenticated",
+            "missing or invalid IPC token; request refused",
+        );
     }
-    let action = request.get("action").and_then(Json::as_str).unwrap_or("");
-    let arguments = request
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| Json::obj(vec![]));
-    let dry_run = request
-        .get("dry_run")
-        .and_then(Json::as_bool)
-        .unwrap_or(false);
-    let confirmation_token = request.get("confirmation_token").and_then(Json::as_str);
-    let outcome = match confirmation_token {
+    // Authenticated: strict envelope types, fail closed. A
+    // type-confused field must never silently default into
+    // execution — `dry_run: "true"` used to mean "not a dry
+    // run", a non-string confirmation token used to be
+    // ignored and re-planned, and `dry_run: true` presented
+    // together with a token used to execute the mutation.
+    // Unknown envelope keys stay ignored (actor/confirmed/
+    // permissions assertions authorize nothing; see module
+    // docs), but every known field must be well-typed.
+    let invalid = |host: &mut Host, action: &str, message: &str| {
+        host.registry_mut().record_external_denial(
+            &actor,
+            action,
+            format!("invalid IPC envelope refused: {message}"),
+            now_unix,
+        );
+        error_reply("invalid_input", message)
+    };
+    let Some(action) = request.get("action").and_then(Json::as_str) else {
+        return invalid(host, "<none>", "action must be a string");
+    };
+    if action.is_empty()
+        || action.len() > 128
+        || !action
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_'))
+    {
+        return invalid(host, action, "action id is malformed");
+    }
+    let action = action.to_string();
+    let arguments = match request.get("arguments") {
+        None => Json::obj(vec![]),
+        Some(args @ Json::Obj(_)) => args.clone(),
+        Some(_) => return invalid(host, &action, "arguments must be a JSON object"),
+    };
+    let dry_run = match request.get("dry_run") {
+        None => false,
+        Some(value) => match value.as_bool() {
+            Some(flag) => flag,
+            None => return invalid(host, &action, "dry_run must be a boolean"),
+        },
+    };
+    let confirmation_token = match request.get("confirmation_token") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(token) if !token.is_empty() && token.len() <= 128 => Some(token.to_string()),
+            _ => {
+                return invalid(
+                    host,
+                    &action,
+                    "confirmation_token must be a non-empty string",
+                )
+            }
+        },
+    };
+    if dry_run && confirmation_token.is_some() {
+        return invalid(
+            host,
+            &action,
+            "dry_run and confirmation_token are mutually exclusive",
+        );
+    }
+    let outcome = match &confirmation_token {
         Some(token) => host
-            .execute(session, token, action, &arguments, now_unix)
+            .execute(session, token, &action, &arguments, now_unix)
             .map(|result| (false, result)),
         None => host
-            .request(session, action, &arguments, dry_run, now_unix)
+            .request(session, &action, &arguments, dry_run, now_unix)
             .map(|outcome| outcome.to_json()),
     };
     match outcome {
@@ -192,11 +249,26 @@ pub(crate) fn pipe_name_for_dir(dir: &std::path::Path) -> String {
     format!(r"\\.\pipe\crabby-agent-{}", &digest[..32])
 }
 
-/// Read the token a server wrote into its directory.
+/// Read the token a server wrote into its directory. The
+/// token file is a credential: refuse a symlink or non-file
+/// (a planted link must not redirect the read) and bound the
+/// size, so a hostile/broken directory cannot park an
+/// unbounded file in the client's memory.
 pub fn read_token(dir: &std::path::Path) -> std::io::Result<String> {
-    Ok(std::fs::read_to_string(dir.join("crabby-agent.token"))?
-        .trim()
-        .to_string())
+    use std::io::Read as _;
+    let path = dir.join("crabby-agent.token");
+    let meta = std::fs::symlink_metadata(&path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "token path is not a small regular file; refusing",
+        ));
+    }
+    let mut text = String::new();
+    std::fs::File::open(&path)?
+        .take(4097)
+        .read_to_string(&mut text)?;
+    Ok(text.trim().to_string())
 }
 
 #[cfg(unix)]
@@ -309,16 +381,35 @@ mod unix {
             std::io::BufRead::read_line(&mut limited, &mut line)?;
             let response = match Json::parse(line.trim()) {
                 Ok(request) => handle_request(host, session, &self.token, &request, now()),
-                Err(e) => Json::obj(vec![
-                    ("ok", Json::Bool(false)),
-                    (
-                        "error",
-                        Json::obj(vec![
-                            ("code", Json::s("invalid_input")),
-                            ("message", Json::s(format!("bad request frame: {e}"))),
-                        ]),
-                    ),
-                ]),
+                Err(e) => {
+                    // Malformed/oversized frames are refused
+                    // before authentication, but not silently:
+                    // probing the socket leaves an audit trail
+                    // like a bad token does. The frame content
+                    // itself is never recorded.
+                    if !line.trim().is_empty() {
+                        let actor = host
+                            .session_actor(session)
+                            .unwrap_or("ipc-client")
+                            .to_string();
+                        host.registry_mut().record_external_denial(
+                            &actor,
+                            "<malformed>",
+                            format!("malformed IPC frame refused ({} bytes)", line.len()),
+                            now(),
+                        );
+                    }
+                    Json::obj(vec![
+                        ("ok", Json::Bool(false)),
+                        (
+                            "error",
+                            Json::obj(vec![
+                                ("code", Json::s("invalid_input")),
+                                ("message", Json::s(format!("bad request frame: {e}"))),
+                            ]),
+                        ),
+                    ])
+                }
             };
             let mut writer = stream;
             writeln!(writer, "{}", response.to_string_compact())?;
@@ -391,5 +482,159 @@ mod tests {
         assert_eq!(token.len(), 64);
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(token, generate_token().unwrap());
+    }
+
+    struct GatedApp;
+    impl crate::bus::SemanticApp for GatedApp {
+        fn app_id(&self) -> &'static str {
+            "clock"
+        }
+        fn descriptors(&self) -> Vec<crate::bus::ActionDescriptor> {
+            vec![crate::bus::ActionDescriptor {
+                id: "clock.add_alarm".into(),
+                app: "clock".into(),
+                name: "add_alarm".into(),
+                description: "add an alarm".into(),
+                mutates: true,
+                requires_confirmation: true,
+                available: true,
+                sensitive: false,
+                host_confirmation_only: false,
+                input_schema: Json::obj(vec![]),
+            }]
+        }
+        fn plan(&mut self, _action: &str, _args: &Json) -> Result<String, crate::bus::BusError> {
+            Ok("add alarm".into())
+        }
+        fn call(
+            &mut self,
+            _action: &str,
+            _args: &Json,
+            _confirmed: bool,
+            _now: i64,
+        ) -> Result<crate::bus::CallOutcome, crate::bus::BusError> {
+            Ok(crate::bus::CallOutcome::read(Json::obj(vec![(
+                "added",
+                Json::Bool(true),
+            )])))
+        }
+        fn undo(
+            &mut self,
+            _token: &crate::bus::UndoToken,
+            _now: i64,
+        ) -> Result<Json, crate::bus::BusError> {
+            Ok(Json::obj(vec![]))
+        }
+    }
+
+    fn host_and_session() -> (Host, SessionId) {
+        let mut registry = crate::bus::Registry::new();
+        registry.register(Box::new(GatedApp));
+        registry.grant("clock.*");
+        let mut host = Host::new(registry);
+        let session = host.open_session("agent", vec!["clock.*".into()]).unwrap();
+        (host, session)
+    }
+
+    fn error_code(reply: &Json) -> &str {
+        reply
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+    }
+
+    #[test]
+    fn envelope_type_confusion_fails_closed() {
+        let (mut host, session) = host_and_session();
+        // dry_run as a string must not silently mean "execute".
+        for frame in [
+            r#"{"token":"right","action":"clock.add_alarm","arguments":{},"dry_run":"true"}"#,
+            r#"{"token":"right","action":"clock.add_alarm","arguments":[],"dry_run":false}"#,
+            r#"{"token":"right","action":"clock.add_alarm","arguments":{},"confirmation_token":42}"#,
+            r#"{"token":"right","action":"Clock Add!","arguments":{}}"#,
+            r#"{"token":"right","arguments":{}}"#,
+        ] {
+            let request = Json::parse(frame).unwrap();
+            let reply = handle_request(&mut host, &session, "right", &request, 100);
+            assert_eq!(
+                reply.get("ok").and_then(Json::as_bool),
+                Some(false),
+                "{frame}"
+            );
+            assert_eq!(error_code(&reply), "invalid_input", "{frame}");
+        }
+        // Every refusal was audited.
+        assert!(
+            host.registry()
+                .audit_log()
+                .iter()
+                .filter(|e| e.detail.contains("invalid IPC envelope"))
+                .count()
+                >= 5
+        );
+        // A non-string bearer token is unauthenticated, not invalid.
+        let request =
+            Json::parse(r#"{"token":42,"action":"clock.add_alarm","arguments":{}}"#).unwrap();
+        let reply = handle_request(&mut host, &session, "right", &request, 101);
+        assert_eq!(error_code(&reply), "unauthenticated");
+    }
+
+    #[test]
+    fn dry_run_with_token_does_not_execute() {
+        let (mut host, session) = host_and_session();
+        let request = request_json("right", "clock.add_alarm", Json::obj(vec![]), false, None);
+        let reply = handle_request(&mut host, &session, "right", &request, 100);
+        let token = reply
+            .get("error")
+            .and_then(|e| e.get("confirmation_token"))
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_string();
+        host.approve(&token, 101).unwrap();
+        // Ambiguous frame: refused, token not consumed.
+        let ambiguous = request_json(
+            "right",
+            "clock.add_alarm",
+            Json::obj(vec![]),
+            true,
+            Some(&token),
+        );
+        let reply = handle_request(&mut host, &session, "right", &ambiguous, 102);
+        assert_eq!(error_code(&reply), "invalid_input");
+        // The same token still executes exactly once afterwards.
+        let execute = request_json(
+            "right",
+            "clock.add_alarm",
+            Json::obj(vec![]),
+            false,
+            Some(&token),
+        );
+        let reply = handle_request(&mut host, &session, "right", &execute, 103);
+        assert_eq!(
+            reply.get("ok").and_then(Json::as_bool),
+            Some(true),
+            "{reply:?}"
+        );
+        let replay = handle_request(&mut host, &session, "right", &execute, 104);
+        assert_eq!(error_code(&replay), "confirmation_replayed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_token_refuses_symlink_and_oversize() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-ipc-token-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("crabby-agent.token"), "abc123\n").unwrap();
+        assert_eq!(read_token(&dir).unwrap(), "abc123");
+        std::fs::remove_file(dir.join("crabby-agent.token")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("crabby-agent.token")).unwrap();
+        assert!(read_token(&dir).is_err());
+        std::fs::remove_file(dir.join("crabby-agent.token")).unwrap();
+        std::fs::write(dir.join("crabby-agent.token"), "x".repeat(5000)).unwrap();
+        assert!(read_token(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
