@@ -143,26 +143,45 @@ is granted. Installed-version history with known-good marking
 targets.
 
 Dependency/conflict resolution planning (`src/deps.rs`,
-Leap-2): pure planner over caller-declared relations (the
-signed manifest carries no dependency lines yet) — deterministic
+Leap-2; signed manifest lines Leap-8): deterministic
 dependencies-first order, minimum versions, cycle/conflict/
 missing/revoked blockers, satisfied dependencies not
 force-updated, batch download/peak totals with disk preflight
 (`preflight::assess_batch`). It installs and removes nothing; a
 conflict with an installed app blocks instead of proposing an
-uninstall. Leap-6 wired it into the CLI
-(`--resolve-install --request <app>... [--depends
+uninstall. The signed manifest now carries the relations
+itself: `depends: <app>|<dependency>|<min-version-or-empty>`
+and `conflicts: <app>|<other>` lines inside the signed
+canonical bytes (emitted only when set, so manifests signed
+before Leap-8 keep byte-identical bytes and still verify;
+stripping or weakening a line after signing breaks the
+signature). Validation refuses self-relations, duplicates, a
+target that is both dependency and conflict, malformed or
+reserved ids, and more than 64 of either per app; dependency
+targets need not be offered by the same manifest, since an
+installed build can satisfy them. Leap-6 wired the planner
+into the CLI (`--resolve-install --request <app>... [--depends
 <app>:<dep>[@<min>] ...] [--conflicts <app>:<other> ...]
 [--manifest-file <signed> --pubkey <hex>] [--installed ...]
 [--free-disk-bytes <n>]`, plan only, exits nonzero when
 blocked or short on disk) and the agent facade
 (`resolve_plan`, read-only, audited, oversized inputs
-refused). Offered versions/sizes/revocation come solely from
-the signature-verified manifest — with none loaded that is an
+refused). Signed relations always apply in both; caller
+`--depends`/`--conflicts` (or facade relations) may add or
+tighten but never drop or weaken what the publisher signed
+(`deps::merge_relations`, stricter minimum wins). Offered
+versions/sizes/revocation come solely from the
+signature-verified manifest — with none loaded that is an
 explicit blocker and only already-satisfied installed apps
-resolve; relations stay caller-declared until the signed
-manifest carries dependency lines. GUI wiring and bus
-registration are still owed. Agent `health` verb reports catalog/install counts,
+resolve. Single-app agent installs enforce the same signed
+lines directly (`deps::signed_install_blockers` in
+`install_plan` and `install`): dependencies must already be
+installed at their minimum and conflicts absent, otherwise
+the install refuses and names what to install/uninstall
+first. GUI wiring (detail-page relation display, GUI install
+gate) and bus registration are still owed; no optional or
+recommended dependencies and no version ranges beyond a
+minimum. Agent `health` verb reports catalog/install counts,
 update/revocation state and honest blockers (no pinned key / no
 verified manifest / expired manifest). Manifest validation caps
 aggregate artifact bytes (32 GiB), artifact URL length, and

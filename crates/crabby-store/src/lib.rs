@@ -96,7 +96,8 @@ pub use preflight::{
 pub mod channels;
 pub mod deps;
 pub use deps::{
-    resolve_install, AppRelations, Dependency, ResolutionPlan, ResolveAction, ResolvedApp,
+    merge_relations, relations_from_manifest, resolve_install, signed_install_blockers,
+    AppRelations, Dependency, ResolutionPlan, ResolveAction, ResolvedApp,
 };
 pub mod delta;
 pub mod library;
@@ -1317,6 +1318,19 @@ pub struct ManifestEntry {
     /// Empty (every manifest signed before this field existed)
     /// = nothing revoked. See [`RevokedVersion`].
     pub revoked: Vec<RevokedVersion>,
+    /// Signed hard dependencies (`depends:` lines, Leap-8):
+    /// each named app must be present at `min_version` or newer
+    /// (any version when `None`) before this app installs.
+    /// Empty (every manifest signed before this field existed)
+    /// = no dependencies. Targets need not be offered by this
+    /// manifest: an already-installed build can satisfy one.
+    /// See [`deps::relations_from_manifest`].
+    pub depends_on: Vec<deps::Dependency>,
+    /// Signed conflicts (`conflicts:` lines, Leap-8): apps
+    /// that must not be installed alongside this one. Empty =
+    /// no conflicts. A conflict is never resolved by removing
+    /// the other app automatically.
+    pub conflicts_with: Vec<String>,
 }
 
 /// One signed revocation: an exact version the publisher has
@@ -1337,6 +1351,11 @@ pub struct RevokedVersion {
 pub const MAX_REVOKED_PER_APP: usize = 64;
 /// Bound on a revocation reason's length, in chars.
 pub const MAX_REVOKE_REASON_CHARS: usize = 200;
+/// Bounds on signed `depends:` / `conflicts:` lines per app,
+/// matching the resolution planner's per-app cap so a signed
+/// manifest can never describe a graph the planner refuses.
+pub const MAX_DEPENDS_PER_APP: usize = deps::MAX_DEPS_PER_APP;
+pub const MAX_CONFLICTS_PER_APP: usize = deps::MAX_DEPS_PER_APP;
 
 /// One signed delta descriptor: patch `from_version`'s artifact
 /// (identified by hash, not just version) up to the parent entry.
@@ -1446,6 +1465,30 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, ManifestError> {
 
 fn field_ok(s: &str) -> bool {
     !s.is_empty() && !s.contains(['|', '\n', '\r'])
+}
+
+/// The strict app-id charset shared by `app:` ids and signed
+/// `depends:`/`conflicts:` targets: ids become directory names
+/// at install time, so no separators, no "..", no leading or
+/// trailing dot, and no Windows reserved device name.
+fn app_id_ok(id: &str) -> bool {
+    if !field_ok(id)
+        || id.len() > 128
+        || id.starts_with('.')
+        || id.ends_with('.')
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return false;
+    }
+    let stem = id.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !(matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0'))
 }
 
 /// https, loopback http (local fixtures/dev servers only), or a
@@ -1580,41 +1623,11 @@ impl Manifest {
         }
         let mut seen = std::collections::BTreeSet::new();
         for e in &self.entries {
-            // App ids become directory names at install time, so
-            // they are a strict reverse-DNS-ish charset: no path
-            // separators, no "..", no leading/trailing dot.
-            if !field_ok(&e.app_id)
-                || e.app_id.len() > 128
-                || e.app_id.starts_with('.')
-                || e.app_id.ends_with('.')
-                || e.app_id.contains("..")
-                || !e
-                    .app_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            {
+            if !app_id_ok(&e.app_id) {
                 return invalid(format!("bad app id {:?}", e.app_id));
             }
             if !seen.insert(e.app_id.clone()) {
                 return invalid(format!("duplicate app id {}", e.app_id));
-            }
-            // App id becomes a directory name: Windows reserved
-            // device names are not directories there.
-            {
-                let stem = e
-                    .app_id
-                    .split('.')
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
-                if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                    || (stem.len() == 4
-                        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                        && stem.as_bytes()[3].is_ascii_digit()
-                        && stem.as_bytes()[3] != b'0')
-                {
-                    return invalid(format!("app id {} is a reserved device name", e.app_id));
-                }
             }
             if e.size_bytes == 0 || e.size_bytes > MAX_ARTIFACT_BYTES {
                 return invalid(format!("implausible size for {}", e.app_id));
@@ -1719,6 +1732,56 @@ impl Manifest {
                     ));
                 }
             }
+            if e.depends_on.len() > MAX_DEPENDS_PER_APP {
+                return invalid(format!(
+                    "too many dependencies for {} (max {MAX_DEPENDS_PER_APP})",
+                    e.app_id
+                ));
+            }
+            if e.conflicts_with.len() > MAX_CONFLICTS_PER_APP {
+                return invalid(format!(
+                    "too many conflicts for {} (max {MAX_CONFLICTS_PER_APP})",
+                    e.app_id
+                ));
+            }
+            let mut dep_seen: Vec<&str> = Vec::new();
+            for dep in &e.depends_on {
+                if !app_id_ok(&dep.app_id) {
+                    return invalid(format!(
+                        "bad dependency id {:?} for {}",
+                        dep.app_id, e.app_id
+                    ));
+                }
+                if dep.app_id == e.app_id {
+                    return invalid(format!("{} depends on itself", e.app_id));
+                }
+                if dep_seen.contains(&dep.app_id.as_str()) {
+                    return invalid(format!(
+                        "duplicate dependency {} for {}",
+                        dep.app_id, e.app_id
+                    ));
+                }
+                dep_seen.push(dep.app_id.as_str());
+            }
+            let mut conflict_seen: Vec<&str> = Vec::new();
+            for conflict in &e.conflicts_with {
+                if !app_id_ok(conflict) {
+                    return invalid(format!("bad conflict id {conflict:?} for {}", e.app_id));
+                }
+                if conflict == &e.app_id {
+                    return invalid(format!("{} conflicts with itself", e.app_id));
+                }
+                if dep_seen.contains(&conflict.as_str()) {
+                    return invalid(format!(
+                        "{} both depends on and conflicts with {conflict}",
+                        e.app_id
+                    ));
+                }
+                if conflict_seen.contains(&conflict.as_str()) {
+                    return invalid(format!("duplicate conflict {conflict} for {}", e.app_id));
+                }
+                conflict_seen.push(conflict.as_str());
+            }
             if e.release_notes.contains(['|', '\n', '\r']) || e.release_notes.chars().count() > 500
             {
                 return invalid(format!(
@@ -1788,6 +1851,28 @@ impl Manifest {
                     "revoked: {}|{}|{}\n",
                     e.app_id, r.version.raw, r.reason
                 ));
+            }
+            // Emitted only when set (pre-Leap-8 manifests keep
+            // byte-identical canonical bytes), sorted by target
+            // id so signer and verifier agree regardless of
+            // authoring order; stripping or weakening a line
+            // after signing breaks the signature, so a server
+            // cannot drop a dependency or a conflict. An empty
+            // third field means any version satisfies.
+            let mut depends: Vec<&deps::Dependency> = e.depends_on.iter().collect();
+            depends.sort_by(|a, b| a.app_id.cmp(&b.app_id));
+            for dep in depends {
+                out.push_str(&format!(
+                    "depends: {}|{}|{}\n",
+                    e.app_id,
+                    dep.app_id,
+                    dep.min_version.as_ref().map_or("", |v| v.raw.as_str())
+                ));
+            }
+            let mut conflicts: Vec<&String> = e.conflicts_with.iter().collect();
+            conflicts.sort();
+            for conflict in conflicts {
+                out.push_str(&format!("conflicts: {}|{conflict}\n", e.app_id));
             }
             let mut deltas: Vec<&DeltaEntry> = e.deltas.iter().collect();
             deltas.sort_by(|a, b| a.from_version.cmp(&b.from_version));
@@ -1889,6 +1974,8 @@ impl SignedManifest {
         let mut pending_deltas: Vec<(String, DeltaEntry)> = Vec::new();
         let mut pending_floors: Vec<(String, Version)> = Vec::new();
         let mut pending_revoked: Vec<(String, RevokedVersion)> = Vec::new();
+        let mut pending_depends: Vec<(String, deps::Dependency)> = Vec::new();
+        let mut pending_conflicts: Vec<(String, String)> = Vec::new();
         let mut signature = None;
         for line in lines {
             if line.is_empty() {
@@ -1957,6 +2044,8 @@ impl SignedManifest {
                     deltas: Vec::new(),
                     security_floor: None,
                     revoked: Vec::new(),
+                    depends_on: Vec::new(),
+                    conflicts_with: Vec::new(),
                 });
             } else if let Some(v) = line.strip_prefix("floor: ") {
                 let f: Vec<&str> = v.split('|').collect();
@@ -1992,6 +2081,36 @@ impl SignedManifest {
                         reason: f[2].to_string(),
                     },
                 ));
+            } else if let Some(v) = line.strip_prefix("depends: ") {
+                let f: Vec<&str> = v.split('|').collect();
+                if f.len() != 3 {
+                    return invalid(format!("depends line needs 3 fields: {line:?}"));
+                }
+                let min_version = if f[2].is_empty() {
+                    None
+                } else {
+                    let version = Version::parse(f[2]).ok_or_else(|| {
+                        ManifestError::Invalid(format!("bad dependency minimum {:?}", f[2]))
+                    })?;
+                    // Canonical form only, as with floor lines.
+                    if version.raw != f[2] {
+                        return invalid(format!("dependency minimum must be canonical: {line:?}"));
+                    }
+                    Some(version)
+                };
+                pending_depends.push((
+                    f[0].to_string(),
+                    deps::Dependency {
+                        app_id: f[1].to_string(),
+                        min_version,
+                    },
+                ));
+            } else if let Some(v) = line.strip_prefix("conflicts: ") {
+                let f: Vec<&str> = v.split('|').collect();
+                if f.len() != 2 {
+                    return invalid(format!("conflicts line needs 2 fields: {line:?}"));
+                }
+                pending_conflicts.push((f[0].to_string(), f[1].to_string()));
             } else if let Some(v) = line.strip_prefix("delta: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 6 {
@@ -2048,6 +2167,18 @@ impl SignedManifest {
                 return invalid(format!("revoked version for unknown app {app_id}"));
             };
             entry.revoked.push(revoked);
+        }
+        for (app_id, dep) in pending_depends {
+            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+                return invalid(format!("dependency for unknown app {app_id}"));
+            };
+            entry.depends_on.push(dep);
+        }
+        for (app_id, conflict) in pending_conflicts {
+            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+                return invalid(format!("conflict for unknown app {app_id}"));
+            };
+            entry.conflicts_with.push(conflict);
         }
         for (app_id, delta) in pending_deltas {
             let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
@@ -3041,6 +3172,8 @@ mod tests {
                     deltas: Vec::new(),
                     security_floor: None,
                     revoked: Vec::new(),
+                    depends_on: Vec::new(),
+                    conflicts_with: Vec::new(),
                 },
                 ManifestEntry {
                     app_id: "com.crabbyfiles.terminal".into(),
@@ -3052,6 +3185,8 @@ mod tests {
                     deltas: Vec::new(),
                     security_floor: None,
                     revoked: Vec::new(),
+                    depends_on: Vec::new(),
+                    conflicts_with: Vec::new(),
                 },
             ],
         }
@@ -3065,6 +3200,120 @@ mod tests {
         let parsed = SignedManifest::parse(&signed.to_text()).unwrap();
         assert_eq!(parsed, signed);
         parsed.verify(&pubkey).unwrap();
+    }
+
+    #[test]
+    fn signed_depends_and_conflicts_roundtrip_and_tamper_breaks() {
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        // Absent (every manifest signed before Leap-8): no
+        // canonical lines, so old signatures still verify.
+        let signed = SignedManifest::sign(demo_manifest(), &TEST_SEED).unwrap();
+        assert!(!signed.to_text().contains("depends:"));
+        assert!(!signed.to_text().contains("conflicts:"));
+
+        // Present, authored out of order: canonical bytes sort
+        // by target id, round-trip exactly, and verify. A
+        // dependency target need not be offered by this
+        // manifest (an installed build can satisfy it).
+        let mut m = demo_manifest();
+        m.entries[0].depends_on = vec![
+            deps::Dependency {
+                app_id: "com.crabbyfiles.terminal".into(),
+                min_version: Some(v("0.1.2")),
+            },
+            deps::Dependency {
+                app_id: "com.example.runtime".into(),
+                min_version: None,
+            },
+        ];
+        m.entries[0].conflicts_with = vec!["com.example.legacy-files".into()];
+        let signed = SignedManifest::sign(m, &TEST_SEED).unwrap();
+        let text = signed.to_text();
+        let runtime = text
+            .find("depends: com.crabbyfiles.files|com.example.runtime|\n")
+            .unwrap();
+        let terminal = text
+            .find("depends: com.crabbyfiles.files|com.crabbyfiles.terminal|0.1.2\n")
+            .unwrap();
+        assert!(terminal < runtime, "canonical depends lines sort by target");
+        assert!(text.contains("conflicts: com.crabbyfiles.files|com.example.legacy-files\n"));
+        let parsed = SignedManifest::parse(&text).unwrap();
+        assert_eq!(parsed.manifest.entries[0].depends_on.len(), 2);
+        parsed.verify(&pubkey).unwrap();
+        // Re-signing the parsed form reproduces identical bytes
+        // (authoring order does not change the signed form).
+        let resigned = SignedManifest::sign(parsed.manifest.clone(), &TEST_SEED).unwrap();
+        assert_eq!(resigned.to_text(), text);
+
+        // Stripping, weakening, or retargeting a signed line
+        // after signing breaks the signature.
+        for tampered in [
+            text.replace(
+                "depends: com.crabbyfiles.files|com.crabbyfiles.terminal|0.1.2\n",
+                "",
+            ),
+            text.replace(
+                "depends: com.crabbyfiles.files|com.crabbyfiles.terminal|0.1.2",
+                "depends: com.crabbyfiles.files|com.crabbyfiles.terminal|",
+            ),
+            text.replace(
+                "conflicts: com.crabbyfiles.files|com.example.legacy-files\n",
+                "",
+            ),
+        ] {
+            let parsed = SignedManifest::parse(&tampered).unwrap();
+            assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
+        }
+
+        // Strict parse: unknown app, non-canonical minimum,
+        // wrong field counts, and duplicates fail closed.
+        for bad in [
+            "depends: com.example.unknown|com.crabbyfiles.terminal|",
+            "depends: com.crabbyfiles.files|com.crabbyfiles.terminal|v0.1.2",
+            "depends: com.crabbyfiles.files|com.crabbyfiles.terminal",
+            "depends: com.crabbyfiles.files|com.crabbyfiles.terminal|0.1.2|extra",
+            "depends: com.crabbyfiles.files|com.example.runtime|",
+            "conflicts: com.example.unknown|com.example.legacy-files",
+            "conflicts: com.crabbyfiles.files",
+            "conflicts: com.crabbyfiles.files|com.example.legacy-files",
+        ] {
+            let dup = text.replace(
+                "conflicts: com.crabbyfiles.files|com.example.legacy-files\n",
+                &format!("conflicts: com.crabbyfiles.files|com.example.legacy-files\n{bad}\n"),
+            );
+            assert!(SignedManifest::parse(&dup).is_err(), "{bad}");
+        }
+
+        // Validation refuses self-relations, a target that is
+        // both dependency and conflict, malformed/reserved ids,
+        // and over-cap lists at signing time.
+        let mut bad = demo_manifest();
+        bad.entries[0].depends_on = vec![deps::Dependency {
+            app_id: "com.crabbyfiles.files".into(),
+            min_version: None,
+        }];
+        assert!(SignedManifest::sign(bad, &TEST_SEED).is_err());
+        let mut bad = demo_manifest();
+        bad.entries[0].depends_on = vec![deps::Dependency {
+            app_id: "com.crabbyfiles.terminal".into(),
+            min_version: None,
+        }];
+        bad.entries[0].conflicts_with = vec!["com.crabbyfiles.terminal".into()];
+        assert!(SignedManifest::sign(bad, &TEST_SEED).is_err());
+        let mut bad = demo_manifest();
+        bad.entries[0].conflicts_with = vec!["../escape".into()];
+        assert!(SignedManifest::sign(bad, &TEST_SEED).is_err());
+        let mut bad = demo_manifest();
+        bad.entries[0].depends_on = vec![deps::Dependency {
+            app_id: "con".into(),
+            min_version: None,
+        }];
+        assert!(SignedManifest::sign(bad, &TEST_SEED).is_err());
+        let mut bad = demo_manifest();
+        bad.entries[0].conflicts_with = (0..=MAX_CONFLICTS_PER_APP)
+            .map(|i| format!("com.example.app{i}"))
+            .collect();
+        assert!(SignedManifest::sign(bad, &TEST_SEED).is_err());
     }
 
     #[test]
@@ -3500,6 +3749,8 @@ mod tests {
             deltas: Vec::new(),
             security_floor: None,
             revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
         });
         // Planned local app listed in a signed manifest.
         m.entries.push(ManifestEntry {
@@ -3512,6 +3763,8 @@ mod tests {
             deltas: Vec::new(),
             security_floor: None,
             revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
         });
         let merged = merge_remote_catalog(&builtin_catalog(), &m, "Remote store manifest");
         let files = merged.get("com.crabbyfiles.files").unwrap();
@@ -3662,6 +3915,8 @@ mod tests {
                 deltas: Vec::new(),
                 security_floor: None,
                 revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
             })
             .collect();
         assert!(m.validate().is_err());
