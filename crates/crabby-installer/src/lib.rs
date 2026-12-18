@@ -10,6 +10,10 @@
 //!   confirmation, conf checker twin of check-persistence.py.
 //! * [`firstboot`] — once-per-home OOBE wizard model
 //!   (appearance, defaults, privacy, updates).
+//! * [`focus`] — pure keyboard focus model over the same
+//!   action ids the GUI registers as click regions (Tab /
+//!   Shift+Tab / arrows / Enter / Space, disabled skipping,
+//!   label-only announcements; no AT bridge claimed).
 //!
 //! Safety contract: the distro installer is a dry-run
 //! prototype — nothing in this crate opens, partitions,
@@ -27,6 +31,7 @@
 pub mod app_install;
 pub mod configgen;
 pub mod firstboot;
+pub mod focus;
 pub mod hardware;
 pub mod helper;
 pub mod helper_client;
