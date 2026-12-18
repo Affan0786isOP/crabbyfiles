@@ -1372,6 +1372,25 @@ def test_smoke_scripts():
           f"(got {len(fixture)} problems)")
 
 
+def test_render_tools_strict():
+    # Screenshot render tools take no arguments (suite takes app
+    # names); a typoed flag must refuse rc2 before any cargo build
+    # or render, and an unknown suite app must not silently
+    # render nothing and exit 0.
+    cases = [
+        ["python3", "tools/render-compat-screenshots.py", "--bogus"],
+        ["sh", "tools/render-density-screenshots.sh", "--bogus"],
+        ["sh", "tools/render-os-screenshots.sh", "--bogus"],
+        ["bash", "tools/render-scale-screenshots.sh", "--bogus"],
+        ["bash", "tools/render-suite-screenshots.sh", "--bogus"],
+        ["bash", "tools/render-suite-screenshots.sh", "nosuchapp"],
+    ]
+    for argv in cases:
+        r = subprocess.run(argv, cwd=ROOT, capture_output=True,
+                           text=True, timeout=60)
+        check(r.returncode == 2 and "Traceback" not in r.stderr,
+              f"{' '.join(argv[1:])} refuses rc2 "
+              f"(got rc={r.returncode})")
 def test_checker_strict_args(tmp):
     # Bogus/repeated flags are usage errors (rc2), never silently
     # ignored -- a typoed flag must not run the default check,
@@ -1428,6 +1447,7 @@ def main():
         test_gitignore_secrets()
         test_gitattributes(tmp)
         test_smoke_scripts()
+        test_render_tools_strict()
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)
