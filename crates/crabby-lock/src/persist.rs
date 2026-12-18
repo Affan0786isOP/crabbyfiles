@@ -67,7 +67,9 @@ impl LockPrefs {
              media\t{}\n\
              switching\t{}\n\
              a11y\t{}\t{}\t{}\t{}\t{}\n",
-            p.idle_minutes.map(|m| m.to_string()).unwrap_or_else(|| "never".into()),
+            p.idle_minutes
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "never".into()),
             flag(p.lock_on_suspend),
             flag(p.lock_on_lid_close),
             p.grace_secs,
@@ -105,9 +107,7 @@ impl LockPrefs {
                 Some("suspend") if parts.len() == 2 => {
                     prefs.policy.lock_on_suspend = parts[1] == "1"
                 }
-                Some("lid") if parts.len() == 2 => {
-                    prefs.policy.lock_on_lid_close = parts[1] == "1"
-                }
+                Some("lid") if parts.len() == 2 => prefs.policy.lock_on_lid_close = parts[1] == "1",
                 Some("grace") if parts.len() == 2 => {
                     if let Ok(g) = parts[1].parse::<i64>() {
                         prefs.policy.grace_secs = g.clamp(0, 300);
@@ -252,17 +252,14 @@ impl IdleTracker {
         }
         let idle = self.idle_secs(now);
         let limit = mins as i64 * 60;
-        if should_lock(
-            policy,
-            LockTrigger::IdleTimeout,
-            idle,
-            now - self.woke_at,
-        ) {
+        if should_lock(policy, LockTrigger::IdleTimeout, idle, now - self.woke_at) {
             return IdleDecision::LockNow;
         }
         let remaining = limit - idle;
         if remaining <= WARN_BEFORE_LOCK_SECS && now - self.woke_at > policy.grace_secs {
-            IdleDecision::Warn { in_secs: remaining.max(0) }
+            IdleDecision::Warn {
+                in_secs: remaining.max(0),
+            }
         } else {
             IdleDecision::KeepUnlocked
         }
@@ -280,9 +277,8 @@ mod tests {
         prefs.policy.privacy = NotificationPrivacy::HideAll;
         prefs.accessibility.large_text = true;
         assert_eq!(LockPrefs::deserialize(&prefs.serialize()), prefs);
-        let forged = LockPrefs::deserialize(
-            "crabby-lock\t1\nidle\t0\ngrace\t99999\nprivacy\tbogus\n",
-        );
+        let forged =
+            LockPrefs::deserialize("crabby-lock\t1\nidle\t0\ngrace\t99999\nprivacy\tbogus\n");
         assert_eq!(forged.policy.idle_minutes, Some(1));
         assert_eq!(forged.policy.grace_secs, 300);
         assert_eq!(forged.policy.privacy, NotificationPrivacy::HideBody);

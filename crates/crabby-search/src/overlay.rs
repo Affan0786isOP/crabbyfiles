@@ -54,7 +54,11 @@ impl HotkeyChord {
             meta: false,
             key: String::new(),
         };
-        let parts: Vec<&str> = text.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+        let parts: Vec<&str> = text
+            .split('+')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
         if parts.is_empty() {
             return Err("empty hotkey chord".into());
         }
@@ -126,9 +130,7 @@ impl HotkeyChord {
         };
         if bare(true, false, false, false, "L") {
             Some("Lock")
-        } else if bare(false, false, true, false, "Tab")
-            || bare(false, false, true, true, "Tab")
-        {
+        } else if bare(false, false, true, false, "Tab") || bare(false, false, true, true, "Tab") {
             Some("Alt-Tab window switcher")
         } else if bare(false, true, true, false, "Delete") {
             Some("Secure attention (Ctrl+Alt+Delete)")
@@ -151,7 +153,9 @@ fn normalize_key(part: &str) -> String {
         "backspace" => "Backspace".into(),
         _ if lower.len() >= 2
             && lower.starts_with('f')
-            && lower[1..].parse::<u32>().is_ok_and(|n| (1..=12).contains(&n)) =>
+            && lower[1..]
+                .parse::<u32>()
+                .is_ok_and(|n| (1..=12).contains(&n)) =>
         {
             lower.to_ascii_uppercase()
         }
@@ -391,7 +395,11 @@ impl RecentQueries {
     pub fn serialize(&self) -> String {
         let mut out = String::from("crabby-search-queries\t1\n");
         for q in &self.queries {
-            out.push_str(&q.replace('%', "%25").replace('\t', "%09").replace('\n', "%0A"));
+            out.push_str(
+                &q.replace('%', "%25")
+                    .replace('\t', "%09")
+                    .replace('\n', "%0A"),
+            );
             out.push('\n');
         }
         out
@@ -438,7 +446,10 @@ mod tests {
         let lock = HotkeyChord::parse("super+l").unwrap();
         assert_eq!(lock.reserved_owner(), Some("Lock"));
         let alttab = HotkeyChord::parse("alt+tab").unwrap();
-        assert_eq!(hotkey_conflict(&alttab, &[]), Some("Alt-Tab window switcher"));
+        assert_eq!(
+            hotkey_conflict(&alttab, &[]),
+            Some("Alt-Tab window switcher")
+        );
         let mine = HotkeyChord::parse("ctrl+space").unwrap();
         let bindings = vec![("Search", HotkeyChord::default_search())];
         assert_eq!(hotkey_conflict(&mine, &bindings), Some("Search"));
@@ -482,11 +493,8 @@ mod tests {
         assert!(empty_state_message("", 0, &health)
             .unwrap()
             .contains("Start typing"));
-        let unwired_only = ProviderHealth::from_notes(&[(
-            "Files".into(),
-            SourceStatus::NotWired,
-            String::new(),
-        )]);
+        let unwired_only =
+            ProviderHealth::from_notes(&[("Files".into(), SourceStatus::NotWired, String::new())]);
         assert!(empty_state_message("x", 0, &unwired_only)
             .unwrap()
             .contains("not proof nothing exists"));

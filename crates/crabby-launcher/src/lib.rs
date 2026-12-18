@@ -45,13 +45,13 @@ pub use png::{encode_png_argb, encode_png_rgba};
 pub use ranking::{
     acronym, frecency_boost, frecency_score, fuzzy_subsequence_score, within_one_edit,
 };
-pub use start::{
-    letter_index, power_menu, recommended, PinGroup, PowerMenuItem, RecentFile,
-    RecommendedItem, RecommendedKind, StartFocus, StartLayout, StartSection,
-};
 pub use registry::{
     known_suite_slugs, slugify, suite_entries, AppEntry, AppSource, Category, IconGlyph, Registry,
     Usage, DEFAULT_PINNED,
+};
+pub use start::{
+    letter_index, power_menu, recommended, PinGroup, PowerMenuItem, RecentFile, RecommendedItem,
+    RecommendedKind, StartFocus, StartLayout, StartSection,
 };
 
 /// Wall-clock Unix seconds.

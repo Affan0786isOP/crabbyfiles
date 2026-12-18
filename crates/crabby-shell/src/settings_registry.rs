@@ -197,7 +197,8 @@ fn header(page: &Page) -> Row {
     Row {
         id: format!("ext.{}.__header", page.module),
         label: page.title.to_string(),
-        desc: "Advanced rows: shared core settings apply live; the rest are stored preferences".into(),
+        desc: "Advanced rows: shared core settings apply live; the rest are stored preferences"
+            .into(),
         kind: RowKind::Info("More".into()),
     }
 }
@@ -898,7 +899,6 @@ pub fn category_for_ext_id(id: &str) -> Option<Category> {
     page_for_module(module).map(|p| p.category)
 }
 
-
 // ---------- ext -> core backend dispatch (LEAP 3) ----------
 
 /// Writable core row ids an extension row may duplicate. Kept in
@@ -907,38 +907,73 @@ pub fn category_for_ext_id(id: &str) -> Option<Category> {
 /// `sound.muted`, default-app dynamic choices); a test asserts
 /// every id here is a real core row.
 pub const WRITABLE_CORE_IDS: &[&str] = &[
-    "display.brightness", "display.scale", "display.night_light",
-    "display.resolution", "display.orientation",
-    "sound.volume", "sound.muted", "sound.system_sounds",
+    "display.brightness",
+    "display.scale",
+    "display.night_light",
+    "display.resolution",
+    "display.orientation",
+    "sound.volume",
+    "sound.muted",
+    "sound.system_sounds",
     "notifications.dnd",
-    "network.wifi", "network.airplane", "network.metered",
-    "power.plan", "power.battery_saver", "power.screen_off",
-    "power.sleep", "power.lid_action",
-    "storage.sense", "storage.cleanup_schedule",
-    "bluetooth.enabled", "bluetooth.discoverable",
+    "network.wifi",
+    "network.airplane",
+    "network.metered",
+    "power.plan",
+    "power.battery_saver",
+    "power.screen_off",
+    "power.sleep",
+    "power.lid_action",
+    "storage.sense",
+    "storage.cleanup_schedule",
+    "bluetooth.enabled",
+    "bluetooth.discoverable",
     "bluetooth.auto_connect",
-    "printers.default", "printers.duplex", "printers.color",
-    "default_apps.browser", "default_apps.mail",
-    "default_apps.files", "default_apps.terminal",
-    "personalization.theme", "personalization.accent",
-    "personalization.wallpaper", "personalization.density_preset",
-    "personalization.ui_scale", "personalization.padding",
-    "personalization.icon_scale", "personalization.radius",
-    "personalization.taskbar_size", "personalization.sidebar_size",
+    "printers.default",
+    "printers.duplex",
+    "printers.color",
+    "default_apps.browser",
+    "default_apps.mail",
+    "default_apps.files",
+    "default_apps.terminal",
+    "personalization.theme",
+    "personalization.accent",
+    "personalization.wallpaper",
+    "personalization.density_preset",
+    "personalization.ui_scale",
+    "personalization.padding",
+    "personalization.icon_scale",
+    "personalization.radius",
+    "personalization.taskbar_size",
+    "personalization.sidebar_size",
     "personalization.taskbar_clock",
-    "gaming.game_mode", "gaming.fps_overlay", "gaming.capture",
+    "gaming.game_mode",
+    "gaming.fps_overlay",
+    "gaming.capture",
     "gaming.capture_quality",
-    "accounts.auto_login", "accounts.lock_after",
+    "accounts.auto_login",
+    "accounts.lock_after",
     "accounts.require_password_on_wake",
-    "time.timezone", "time.language", "time.keyboard_layout",
-    "time.time_format", "time.date_format", "time.first_day",
-    "update.channel", "update.auto",
-    "privacy.location", "privacy.microphone", "privacy.camera",
-    "privacy.activity_history", "privacy.nearby_discoverable",
+    "time.timezone",
+    "time.language",
+    "time.keyboard_layout",
+    "time.time_format",
+    "time.date_format",
+    "time.first_day",
+    "update.channel",
+    "update.auto",
+    "privacy.location",
+    "privacy.microphone",
+    "privacy.camera",
+    "privacy.activity_history",
+    "privacy.nearby_discoverable",
     "privacy.agent_access",
-    "accessibility.text_scale", "accessibility.high_contrast",
-    "accessibility.reduce_motion", "accessibility.large_cursor",
-    "accessibility.sticky_keys", "accessibility.screen_reader",
+    "accessibility.text_scale",
+    "accessibility.high_contrast",
+    "accessibility.reduce_motion",
+    "accessibility.large_cursor",
+    "accessibility.sticky_keys",
+    "accessibility.screen_reader",
 ];
 
 /// Extension rows whose native id names the same preference as a
@@ -947,9 +982,18 @@ pub const WRITABLE_CORE_IDS: &[&str] = &[
 const CORE_ALIASES: &[(&str, &str)] = &[
     ("ext.display.night_light.enabled", "display.night_light"),
     ("ext.storage.storage_sense.enabled", "storage.sense"),
-    ("ext.accessibility.vision.reduce_motion", "accessibility.reduce_motion"),
-    ("ext.accessibility.mobility.sticky_keys", "accessibility.sticky_keys"),
-    ("ext.personalization.personalization.effects.reduce_motion", "accessibility.reduce_motion"),
+    (
+        "ext.accessibility.vision.reduce_motion",
+        "accessibility.reduce_motion",
+    ),
+    (
+        "ext.accessibility.mobility.sticky_keys",
+        "accessibility.sticky_keys",
+    ),
+    (
+        "ext.personalization.personalization.effects.reduce_motion",
+        "accessibility.reduce_motion",
+    ),
 ];
 
 /// If this extension row duplicates a core setting, the core id
@@ -976,12 +1020,8 @@ fn core_value(core_id: &str, cfg: &Config) -> Option<String> {
         for row in settings::rows(cat, &core_settings, &snap) {
             if row.id == core_id {
                 return match row.kind {
-                    RowKind::Toggle { on, .. } => {
-                        Some(if on { "on".into() } else { "off".into() })
-                    }
-                    RowKind::Choice { options, selected } => {
-                        options.get(selected).cloned()
-                    }
+                    RowKind::Toggle { on, .. } => Some(if on { "on".into() } else { "off".into() }),
+                    RowKind::Choice { options, selected } => options.get(selected).cloned(),
                     RowKind::Stepper { label, .. } => Some(label),
                     _ => None,
                 };
@@ -1004,18 +1044,30 @@ fn apply_core_overlay(cfg: &Config, r: &mut Row) {
     };
     let applied = match &mut r.kind {
         RowKind::Toggle { on, .. } => match value.as_str() {
-            "on" => { *on = true; true }
-            "off" => { *on = false; true }
+            "on" => {
+                *on = true;
+                true
+            }
+            "off" => {
+                *on = false;
+                true
+            }
             _ => false,
         },
         RowKind::Choice { options, selected } => {
             match options.iter().position(|o| o.eq_ignore_ascii_case(&value)) {
-                Some(i) => { *selected = i; true }
+                Some(i) => {
+                    *selected = i;
+                    true
+                }
                 None => false,
             }
         }
         RowKind::Stepper { label, frac } => {
-            match value.strip_suffix('%').and_then(|n| n.trim().parse::<i64>().ok()) {
+            match value
+                .strip_suffix('%')
+                .and_then(|n| n.trim().parse::<i64>().ok())
+            {
                 Some(n) if (0..=100).contains(&n) => {
                     *label = format!("{n}%");
                     *frac = n as f32 / 100.0;
@@ -1117,7 +1169,10 @@ fn apply_dispatched_write(
             let cfg = settings::load_config_file();
             let current_on = core_value(core_id, &cfg).as_deref() == Some("on");
             if current_on == !on {
-                (settings::Effect::None, format!("{} already {}", row.label, if *on { "off" } else { "on" }))
+                (
+                    settings::Effect::None,
+                    format!("{} already {}", row.label, if *on { "off" } else { "on" }),
+                )
             } else {
                 settings::apply(&mut s, core_id, Action::Toggle)
             }
@@ -1166,7 +1221,10 @@ fn apply_dispatched_write(
                         || o.replace(' ', "-").eq_ignore_ascii_case(&value)
                 })
                 .ok_or_else(|| {
-                    format!("{value} has no equivalent in {core_id}: {}", core_options.join(", "))
+                    format!(
+                        "{value} has no equivalent in {core_id}: {}",
+                        core_options.join(", ")
+                    )
                 })?;
             settings::apply(&mut s, core_id, Action::Choice(index))
         }
@@ -1501,7 +1559,10 @@ mod tests {
         );
         let page = page_for_module("devices").unwrap();
         let rows = module_rows_with(page, &cfg);
-        if let Some(row) = rows.iter().find(|r| r.id == "ext.devices.bluetooth.enabled") {
+        if let Some(row) = rows
+            .iter()
+            .find(|r| r.id == "ext.devices.bluetooth.enabled")
+        {
             assert!(
                 matches!(row.kind, RowKind::Toggle { on: false, .. }),
                 "core value (off) wins over override/model default: {:?}",
@@ -1516,7 +1577,10 @@ mod tests {
             id: "ext.gaming.mode".into(),
             label: "Mode".into(),
             desc: String::new(),
-            kind: RowKind::Toggle { on: false, locked: false },
+            kind: RowKind::Toggle {
+                on: false,
+                locked: false,
+            },
         };
         let conf = confirmation_for(&stored, Action::Toggle);
         assert!(conf.body.contains("No system backend"), "{}", conf.body);

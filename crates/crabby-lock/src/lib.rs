@@ -24,10 +24,6 @@ pub use crabby_auth::time;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LockSnapshot};
-pub use persist::{
-    IdleDecision, IdleTracker, LockInhibitor, LockPrefs, MAX_INHIBITOR_SECS,
-    WARN_BEFORE_LOCK_SECS,
-};
 pub use model::{
     caps_lock_hint, format_media_time, preview_notification, relative_age, shake_offset_ms,
     should_lock, AccessibilitySettings, AuthOutcome, Authenticator, AutoLockPolicy, BatteryState,
@@ -35,6 +31,9 @@ pub use model::{
     LockController, LockNotification, LockPhase, LockTrigger, LockoutPolicy, LockoutState,
     MediaSession, NetworkKind, NetworkStatus, NotificationPreview, NotificationPrivacy,
     PlaybackState, SubmitResult, UnavailableAuthenticator, UserAccount,
+};
+pub use persist::{
+    IdleDecision, IdleTracker, LockInhibitor, LockPrefs, MAX_INHIBITOR_SECS, WARN_BEFORE_LOCK_SECS,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use time::{

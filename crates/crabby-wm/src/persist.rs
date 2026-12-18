@@ -20,8 +20,8 @@
 use std::path::Path;
 
 use crate::model::{
-    FocusPolicy, Geo, LayoutConfig, LayoutKind, Monitor, Placement, SnapZone, Window,
-    WindowState, Wm, Workspace,
+    FocusPolicy, Geo, LayoutConfig, LayoutKind, Monitor, Placement, SnapZone, Window, WindowState,
+    Wm, Workspace,
 };
 
 pub const WM_SESSION_HEADER: &str = "crabby-wm-session\t1";
@@ -603,9 +603,7 @@ pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
                 return true;
             }
             match wm.window(*id) {
-                Some(w) => {
-                    w.title.to_lowercase().contains(&q) || w.app.to_lowercase().contains(&q)
-                }
+                Some(w) => w.title.to_lowercase().contains(&q) || w.app.to_lowercase().contains(&q),
                 None => false,
             }
         })

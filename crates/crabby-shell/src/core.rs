@@ -519,9 +519,7 @@ impl DesktopLayout {
     pub fn assign_missing(&mut self, ids: &[&str], cols: u16, rows: u16) -> usize {
         let mut placed = 0;
         for id in ids {
-            if !self.positions.contains_key(*id)
-                && self.place(id, 0, 0, cols, rows).is_some()
-            {
+            if !self.positions.contains_key(*id) && self.place(id, 0, 0, cols, rows).is_some() {
                 placed += 1;
             }
         }
@@ -532,7 +530,8 @@ impl DesktopLayout {
     /// how many were pruned.
     pub fn prune(&mut self, existing: &[&str]) -> usize {
         let before = self.positions.len();
-        self.positions.retain(|id, _| existing.contains(&id.as_str()));
+        self.positions
+            .retain(|id, _| existing.contains(&id.as_str()));
         before - self.positions.len()
     }
 
@@ -553,7 +552,8 @@ impl DesktopLayout {
             } else {
                 // Temporarily remove so place() can search.
                 self.positions.remove(&id);
-                if let Some(cell) = self.place(&id, col.min(cols - 1), row.min(rows - 1), cols, rows)
+                if let Some(cell) =
+                    self.place(&id, col.min(cols - 1), row.min(rows - 1), cols, rows)
                 {
                     seen.push(cell);
                     moved += 1;
@@ -1145,7 +1145,10 @@ const EN: &[(&str, &str)] = &[
 const FR: &[(&str, &str)] = &[
     ("start", "Démarrer"),
     ("search", "Rechercher"),
-    ("search.placeholder", "Rechercher des applications, fichiers et paramètres"),
+    (
+        "search.placeholder",
+        "Rechercher des applications, fichiers et paramètres",
+    ),
     ("pinned", "Épinglé"),
     ("recommended", "Recommandé"),
     ("all_apps", "Toutes les applications"),
@@ -1157,7 +1160,10 @@ const FR: &[(&str, &str)] = &[
     ("approvals", "Approbations d'agent"),
     ("approve", "Approuver"),
     ("deny", "Refuser"),
-    ("no_approvals", "Aucune action d'agent en attente d'approbation"),
+    (
+        "no_approvals",
+        "Aucune action d'agent en attente d'approbation",
+    ),
     ("lock", "Verrouiller"),
     ("switch_user", "Changer d'utilisateur"),
     ("sign_out", "Se déconnecter"),
@@ -1178,7 +1184,10 @@ const FR: &[(&str, &str)] = &[
 const ES: &[(&str, &str)] = &[
     ("start", "Inicio"),
     ("search", "Buscar"),
-    ("search.placeholder", "Buscar aplicaciones, archivos y configuración"),
+    (
+        "search.placeholder",
+        "Buscar aplicaciones, archivos y configuración",
+    ),
     ("pinned", "Anclado"),
     ("recommended", "Recomendado"),
     ("all_apps", "Todas las aplicaciones"),
@@ -1190,7 +1199,10 @@ const ES: &[(&str, &str)] = &[
     ("approvals", "Aprobaciones del agente"),
     ("approve", "Aprobar"),
     ("deny", "Denegar"),
-    ("no_approvals", "Ninguna acción del agente espera aprobación"),
+    (
+        "no_approvals",
+        "Ninguna acción del agente espera aprobación",
+    ),
     ("lock", "Bloquear"),
     ("switch_user", "Cambiar de usuario"),
     ("sign_out", "Cerrar sesión"),
@@ -1211,7 +1223,10 @@ const ES: &[(&str, &str)] = &[
 const DE: &[(&str, &str)] = &[
     ("start", "Start"),
     ("search", "Suchen"),
-    ("search.placeholder", "Apps, Dateien und Einstellungen suchen"),
+    (
+        "search.placeholder",
+        "Apps, Dateien und Einstellungen suchen",
+    ),
     ("pinned", "Angeheftet"),
     ("recommended", "Empfohlen"),
     ("all_apps", "Alle Apps"),
@@ -1223,7 +1238,10 @@ const DE: &[(&str, &str)] = &[
     ("approvals", "Agenten-Genehmigungen"),
     ("approve", "Genehmigen"),
     ("deny", "Ablehnen"),
-    ("no_approvals", "Keine Agentenaktionen warten auf Genehmigung"),
+    (
+        "no_approvals",
+        "Keine Agentenaktionen warten auf Genehmigung",
+    ),
     ("lock", "Sperren"),
     ("switch_user", "Benutzer wechseln"),
     ("sign_out", "Abmelden"),
@@ -1313,7 +1331,10 @@ impl ShellA11yNode {
         if self.state.is_empty() {
             out.push(format!("{indent}{}: {}", self.role, self.label));
         } else {
-            out.push(format!("{indent}{}: {} [{}]", self.role, self.label, self.state));
+            out.push(format!(
+                "{indent}{}: {} [{}]",
+                self.role, self.label, self.state
+            ));
         }
         for child in &self.children {
             child.write_lines(depth + 1, out);
@@ -1336,10 +1357,13 @@ pub fn shell_a11y_tree(
     workspace_count: usize,
 ) -> ShellA11yNode {
     let mut bar = ShellA11yNode::new("toolbar", "Taskbar");
-    bar = bar.child(
-        ShellA11yNode::new("button", locale.t("start"))
-            .state(if panels.is_open(Panel::Start) { "expanded" } else { "collapsed" }),
-    );
+    bar = bar.child(ShellA11yNode::new("button", locale.t("start")).state(
+        if panels.is_open(Panel::Start) {
+            "expanded"
+        } else {
+            "collapsed"
+        },
+    ));
     bar = bar.child(ShellA11yNode::new("searchbox", locale.t("search")));
     for item in taskbar {
         let mut states: Vec<&str> = Vec::new();
@@ -1424,8 +1448,15 @@ pub fn shell_a11y_tree(
             Panel::ConfirmDialog => "Confirm",
         };
         root = root.child(
-            ShellA11yNode::new(if top.is_modal() { "alertdialog" } else { "dialog" }, label)
-                .state("open"),
+            ShellA11yNode::new(
+                if top.is_modal() {
+                    "alertdialog"
+                } else {
+                    "dialog"
+                },
+                label,
+            )
+            .state("open"),
         );
     }
     root
@@ -1630,8 +1661,12 @@ mod tests {
     #[test]
     fn approval_inbox_decide_and_audit() {
         let mut inbox = ApprovalInbox::new();
-        inbox.enqueue(req("r1", ApprovalRisk::High, 500), 100).unwrap();
-        inbox.enqueue(req("r2", ApprovalRisk::Low, 200), 100).unwrap();
+        inbox
+            .enqueue(req("r1", ApprovalRisk::High, 500), 100)
+            .unwrap();
+        inbox
+            .enqueue(req("r2", ApprovalRisk::Low, 200), 100)
+            .unwrap();
         // Highest risk first regardless of expiry.
         assert_eq!(inbox.pending_sorted()[0].id, "r1");
         assert_eq!(
@@ -1644,19 +1679,26 @@ mod tests {
         );
         assert_eq!(inbox.audit().len(), 2);
         assert!(inbox.decide("r1", true, 150).is_err());
-        assert_eq!(inbox.summary_line(), "No agent actions waiting for approval");
+        assert_eq!(
+            inbox.summary_line(),
+            "No agent actions waiting for approval"
+        );
     }
 
     #[test]
     fn approval_expiry_is_denial_never_approval() {
         let mut inbox = ApprovalInbox::new();
-        inbox.enqueue(req("r1", ApprovalRisk::Critical, 200), 100).unwrap();
+        inbox
+            .enqueue(req("r1", ApprovalRisk::Critical, 200), 100)
+            .unwrap();
         // Approving after expiry records Expired, not Approved.
         assert_eq!(
             inbox.decide("r1", true, 250).unwrap(),
             ApprovalDecision::Expired
         );
-        inbox.enqueue(req("r2", ApprovalRisk::Normal, 200), 100).unwrap();
+        inbox
+            .enqueue(req("r2", ApprovalRisk::Normal, 200), 100)
+            .unwrap();
         assert_eq!(inbox.expire_due(200), vec!["r2".to_string()]);
         assert_eq!(inbox.pending_count(), 0);
     }
@@ -1667,16 +1709,26 @@ mod tests {
         let mut bad = req("r1", ApprovalRisk::Low, 500);
         bad.summary = "  ".into();
         assert!(inbox.enqueue(bad, 100).is_err());
-        assert!(inbox.enqueue(req("r1", ApprovalRisk::Low, 50), 100).is_err());
-        inbox.enqueue(req("r1", ApprovalRisk::Low, 500), 100).unwrap();
-        assert!(inbox.enqueue(req("r1", ApprovalRisk::Low, 500), 100).is_err());
+        assert!(inbox
+            .enqueue(req("r1", ApprovalRisk::Low, 50), 100)
+            .is_err());
+        inbox
+            .enqueue(req("r1", ApprovalRisk::Low, 500), 100)
+            .unwrap();
+        assert!(inbox
+            .enqueue(req("r1", ApprovalRisk::Low, 500), 100)
+            .is_err());
     }
 
     #[test]
     fn approval_serialize_round_trip() {
         let mut inbox = ApprovalInbox::new();
-        inbox.enqueue(req("r\t1", ApprovalRisk::High, 500), 100).unwrap();
-        inbox.enqueue(req("r2", ApprovalRisk::Low, 500), 100).unwrap();
+        inbox
+            .enqueue(req("r\t1", ApprovalRisk::High, 500), 100)
+            .unwrap();
+        inbox
+            .enqueue(req("r2", ApprovalRisk::Low, 500), 100)
+            .unwrap();
         inbox.decide("r2", false, 120).unwrap();
         let back = ApprovalInbox::deserialize(&inbox.serialize());
         assert_eq!(back, inbox);
@@ -1724,7 +1776,9 @@ mod tests {
         files.badge = 2;
         let tree = shell_a11y_tree(ShellLocale::Fr, &panels, &[files], 3, 1, 1, 4);
         let lines = tree.lines();
-        assert!(lines.iter().any(|l| l.contains("Démarrer") && l.contains("expanded")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Démarrer") && l.contains("expanded")));
         assert!(lines
             .iter()
             .any(|l| l.contains("Files") && l.contains("focused") && l.contains("2 non lues")));

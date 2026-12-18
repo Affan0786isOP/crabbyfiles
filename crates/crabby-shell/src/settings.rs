@@ -5453,11 +5453,7 @@ impl AgentApi {
                         format!("{} already {}", desc.label, desc.value),
                     ));
                 }
-                let index = desc
-                    .options
-                    .iter()
-                    .position(|o| o == &matched)
-                    .unwrap_or(0);
+                let index = desc.options.iter().position(|o| o == &matched).unwrap_or(0);
                 (Action::Choice(index), Some(matched))
             }
             "stepper" => {
@@ -5485,18 +5481,11 @@ impl AgentApi {
             }
             _ => return Err(format!("{id} is not writable ({})", desc.kind)),
         };
-        if !self.apply_system_writes
-            && crate::settings_registry::core_dispatch_target(id).is_some()
+        if !self.apply_system_writes && crate::settings_registry::core_dispatch_target(id).is_some()
         {
-            return Err(
-                "system writes disabled for agent: dispatched setting not changed".into(),
-            );
+            return Err("system writes disabled for agent: dispatched setting not changed".into());
         }
-        let status = crate::settings_registry::apply_write(
-            &row,
-            action,
-            choice_value.as_deref(),
-        )?;
+        let status = crate::settings_registry::apply_write(&row, action, choice_value.as_deref())?;
         // Keep the in-process core settings in sync for
         // dispatched writes so later reads in this session agree.
         if crate::settings_registry::core_dispatch_target(id).is_some() {
@@ -5564,13 +5553,9 @@ impl AgentApi {
                 if crate::settings_registry::is_ext_id(id) {
                     // Dispatched rows reset the shared core
                     // setting; stored rows clear their override.
-                    if let Some(core_id) =
-                        crate::settings_registry::core_dispatch_target(id)
-                    {
+                    if let Some(core_id) = crate::settings_registry::core_dispatch_target(id) {
                         if reset_setting(&mut self.settings, core_id) {
-                            return Ok(format!(
-                                "Reset {id} (shared {core_id}) to its default"
-                            ));
+                            return Ok(format!("Reset {id} (shared {core_id}) to its default"));
                         }
                         return Err(format!("{id} is not a resettable preference"));
                     }

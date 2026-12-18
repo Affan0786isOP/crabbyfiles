@@ -51,12 +51,18 @@ impl StartLayout {
             return Err("group name is empty".into());
         }
         if name.chars().count() > MAX_GROUP_NAME_CHARS {
-            return Err(format!("group name is longer than {MAX_GROUP_NAME_CHARS} characters"));
+            return Err(format!(
+                "group name is longer than {MAX_GROUP_NAME_CHARS} characters"
+            ));
         }
         if self.groups.len() >= MAX_PIN_GROUPS {
             return Err(format!("at most {MAX_PIN_GROUPS} pin groups"));
         }
-        if self.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name)) {
+        if self
+            .groups
+            .iter()
+            .any(|g| g.name.eq_ignore_ascii_case(name))
+        {
             return Err(format!("a group named {name:?} already exists"));
         }
         self.groups.push(PinGroup {
@@ -414,8 +420,18 @@ pub struct PowerMenuItem {
 /// (logind/Win32), never this crate's.
 pub fn power_menu(can_switch_user: bool) -> Vec<PowerMenuItem> {
     let mut items = vec![
-        PowerMenuItem { id: "lock", label: "Lock", requires_confirm: false, destructive: false },
-        PowerMenuItem { id: "sleep", label: "Sleep", requires_confirm: false, destructive: false },
+        PowerMenuItem {
+            id: "lock",
+            label: "Lock",
+            requires_confirm: false,
+            destructive: false,
+        },
+        PowerMenuItem {
+            id: "sleep",
+            label: "Sleep",
+            requires_confirm: false,
+            destructive: false,
+        },
     ];
     if can_switch_user {
         items.push(PowerMenuItem {
@@ -426,9 +442,24 @@ pub fn power_menu(can_switch_user: bool) -> Vec<PowerMenuItem> {
         });
     }
     items.extend([
-        PowerMenuItem { id: "sign-out", label: "Sign out", requires_confirm: true, destructive: false },
-        PowerMenuItem { id: "restart", label: "Restart", requires_confirm: true, destructive: true },
-        PowerMenuItem { id: "shut-down", label: "Shut down", requires_confirm: true, destructive: true },
+        PowerMenuItem {
+            id: "sign-out",
+            label: "Sign out",
+            requires_confirm: true,
+            destructive: false,
+        },
+        PowerMenuItem {
+            id: "restart",
+            label: "Restart",
+            requires_confirm: true,
+            destructive: true,
+        },
+        PowerMenuItem {
+            id: "shut-down",
+            label: "Shut down",
+            requires_confirm: true,
+            destructive: true,
+        },
     ]);
     items
 }
@@ -481,21 +512,41 @@ mod tests {
         let some_id = reg.apps[0].id.clone();
         reg.usage.insert(
             some_id.clone(),
-            Usage { launches: 10, last_launched_unix: 1_000 },
+            Usage {
+                launches: 10,
+                last_launched_unix: 1_000,
+            },
         );
         let files = vec![
-            RecentFile { path: "/home/u/Documents/Report.pdf".into(), opened_unix: 2_000 },
-            RecentFile { path: String::new(), opened_unix: 3_000 },
-            RecentFile { path: "C:\\Users\\u\\Notes.txt".into(), opened_unix: 500 },
+            RecentFile {
+                path: "/home/u/Documents/Report.pdf".into(),
+                opened_unix: 2_000,
+            },
+            RecentFile {
+                path: String::new(),
+                opened_unix: 3_000,
+            },
+            RecentFile {
+                path: "C:\\Users\\u\\Notes.txt".into(),
+                opened_unix: 500,
+            },
         ];
         let rec = recommended(&reg, &files, 10_000, 10, false);
         assert_eq!(rec.len(), 3);
         assert_eq!(rec[0].title, "Report.pdf");
         assert_eq!(rec[0].kind, RecommendedKind::File);
-        assert!(rec.iter().any(|r| r.id == some_id && r.kind == RecommendedKind::App));
+        assert!(rec
+            .iter()
+            .any(|r| r.id == some_id && r.kind == RecommendedKind::App));
         // Future timestamps clamp to now.
-        let future = vec![RecentFile { path: "/x/y.txt".into(), opened_unix: 99_999 }];
-        assert_eq!(recommended(&reg, &future, 10_000, 5, false)[0].at_unix, 10_000);
+        let future = vec![RecentFile {
+            path: "/x/y.txt".into(),
+            opened_unix: 99_999,
+        }];
+        assert_eq!(
+            recommended(&reg, &future, 10_000, 5, false)[0].at_unix,
+            10_000
+        );
     }
 
     #[test]
@@ -520,8 +571,19 @@ mod tests {
     fn power_menu_confirm_rules() {
         let menu = power_menu(true);
         assert_eq!(menu.len(), 6);
-        assert!(menu.iter().find(|i| i.id == "shut-down").unwrap().destructive);
-        assert!(!menu.iter().find(|i| i.id == "lock").unwrap().requires_confirm);
+        assert!(
+            menu.iter()
+                .find(|i| i.id == "shut-down")
+                .unwrap()
+                .destructive
+        );
+        assert!(
+            !menu
+                .iter()
+                .find(|i| i.id == "lock")
+                .unwrap()
+                .requires_confirm
+        );
         assert_eq!(power_menu(false).len(), 5);
     }
 }

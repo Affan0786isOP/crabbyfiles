@@ -64,7 +64,10 @@ impl BackendOutcome {
                 format!("backend unavailable: {reason}; hardware untouched")
             }
             BackendOutcome::Failed { argv, reason } => {
-                format!("{} failed: {reason}; hardware may be unchanged", argv.join(" "))
+                format!(
+                    "{} failed: {reason}; hardware may be unchanged",
+                    argv.join(" ")
+                )
             }
         }
     }
@@ -96,7 +99,10 @@ impl CommandRunner for SystemRunner {
             Ok(out) => Err(RunnerError {
                 message: format!(
                     "exit {}: {}",
-                    out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()),
+                    out.status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".into()),
                     String::from_utf8_lossy(&out.stderr).trim()
                 ),
                 not_found: false,
@@ -115,15 +121,22 @@ impl CommandRunner for SystemRunner {
 pub fn argv_for_change(change: &Change) -> Option<Vec<String>> {
     let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     match change {
-        Change::Toggle(Toggle::Wifi, on) => {
-            Some(argv(&["nmcli", "radio", "wifi", if *on { "on" } else { "off" }]))
-        }
-        Change::Toggle(Toggle::Bluetooth, on) => {
-            Some(argv(&["bluetoothctl", "power", if *on { "on" } else { "off" }]))
-        }
-        Change::Toggle(Toggle::Airplane, on) => {
-            Some(argv(&["rfkill", if *on { "block" } else { "unblock" }, "all"]))
-        }
+        Change::Toggle(Toggle::Wifi, on) => Some(argv(&[
+            "nmcli",
+            "radio",
+            "wifi",
+            if *on { "on" } else { "off" },
+        ])),
+        Change::Toggle(Toggle::Bluetooth, on) => Some(argv(&[
+            "bluetoothctl",
+            "power",
+            if *on { "on" } else { "off" },
+        ])),
+        Change::Toggle(Toggle::Airplane, on) => Some(argv(&[
+            "rfkill",
+            if *on { "block" } else { "unblock" },
+            "all",
+        ])),
         Change::Toggle(_, _) => None,
         Change::Slider(Slider::Volume, v) => Some(vec![
             "wpctl".into(),
@@ -131,9 +144,11 @@ pub fn argv_for_change(change: &Change) -> Option<Vec<String>> {
             "@DEFAULT_AUDIO_SINK@".into(),
             format!("{}%", v.min(&100)),
         ]),
-        Change::Slider(Slider::Brightness, v) => {
-            Some(vec!["brightnessctl".into(), "set".into(), format!("{}%", v.min(&100))])
-        }
+        Change::Slider(Slider::Brightness, v) => Some(vec![
+            "brightnessctl".into(),
+            "set".into(),
+            format!("{}%", v.min(&100)),
+        ]),
         Change::Muted(m) => Some(argv(&[
             "wpctl",
             "set-mute",
@@ -155,7 +170,10 @@ fn validate_argv(argv: &[String]) -> Result<(), String> {
             "{base:?} is not an allowlisted unprivileged backend; refusing to run it"
         ));
     }
-    if argv.iter().any(|a| a == "sudo" || a == "doas" || a == "pkexec") {
+    if argv
+        .iter()
+        .any(|a| a == "sudo" || a == "doas" || a == "pkexec")
+    {
         return Err("privilege escalation is never used by Quick Settings".into());
     }
     Ok(())
@@ -323,8 +341,13 @@ mod tests {
         let mut state = QuickState::default();
         let p = plan(&state, Change::Toggle(Toggle::Wifi, false));
         let mut runner = FakeRunner::default();
-        let (outcome, inverse) =
-            execute_and_apply(&mut state, &p, &mut runner, Path::new("/nonexistent"), false);
+        let (outcome, inverse) = execute_and_apply(
+            &mut state,
+            &p,
+            &mut runner,
+            Path::new("/nonexistent"),
+            false,
+        );
         assert!(outcome.hardware_changed());
         assert!(!state.wifi);
         assert!(inverse.is_some());
@@ -334,11 +357,19 @@ mod tests {
         let mut state = QuickState::default();
         let p = plan(&state, Change::Toggle(Toggle::Wifi, false));
         let mut runner = FakeRunner {
-            fail: Some(RunnerError { message: "nope".into(), not_found: false }),
+            fail: Some(RunnerError {
+                message: "nope".into(),
+                not_found: false,
+            }),
             ..Default::default()
         };
-        let (outcome, inverse) =
-            execute_and_apply(&mut state, &p, &mut runner, Path::new("/nonexistent"), false);
+        let (outcome, inverse) = execute_and_apply(
+            &mut state,
+            &p,
+            &mut runner,
+            Path::new("/nonexistent"),
+            false,
+        );
         assert!(matches!(outcome, BackendOutcome::Failed { .. }));
         assert!(state.wifi, "model unchanged on backend failure");
         assert!(inverse.is_none());
@@ -349,7 +380,10 @@ mod tests {
         let state = QuickState::default();
         let p = plan(&state, Change::Muted(true));
         let mut runner = FakeRunner {
-            fail: Some(RunnerError { message: "not found".into(), not_found: true }),
+            fail: Some(RunnerError {
+                message: "not found".into(),
+                not_found: true,
+            }),
             ..Default::default()
         };
         let outcome = execute_plan(&p, &mut runner, Path::new("/nonexistent"), false);
@@ -373,10 +407,7 @@ mod tests {
         assert_eq!(brightness_value(50, 255), 128);
         assert_eq!(brightness_value(1, 1000), 10);
         assert_eq!(brightness_value(1, 10), 1); // never black for nonzero
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-qs-backlight-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crabby-qs-backlight-{}", std::process::id()));
         let device = dir.join("intel_backlight");
         std::fs::create_dir_all(&device).unwrap();
         std::fs::write(device.join("max_brightness"), "200").unwrap();
