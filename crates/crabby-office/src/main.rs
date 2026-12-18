@@ -33,7 +33,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crabby_office::import::{import_path, ImportedOffice};
+use crabby_office::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintSeverity};
 use crabby_office::ui::{draw, AppMode, OfficeApp};
+use crabby_office::{Deck, Document, Sheet};
 use crabby_suite_ui::chrome::{self, Text};
 use foundation::Point;
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -56,6 +59,11 @@ struct Args {
     /// (screenshot QA / keyboard-first launch).
     find_prompt: Option<String>,
     render: Option<String>,
+    /// `--lint <file>`: headless document lint (Leap-15 wiring
+    /// of the Leap-14 lint planner), exit 1 on lint errors.
+    lint: Option<String>,
+    lint_policy: Option<String>,
+    lint_limit: Option<usize>,
     help: bool,
     version: bool,
 }
@@ -74,6 +82,9 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         open_prompt: None,
         find_prompt: None,
         render: None,
+        lint: None,
+        lint_policy: None,
+        lint_limit: None,
         help: false,
         version: false,
     };
@@ -106,6 +117,15 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             }
             "--open" => a.open = Some(value("--open", inline, &mut it)?),
             "--render" => a.render = Some(value("--render", inline, &mut it)?),
+            "--lint" => a.lint = Some(value("--lint", inline, &mut it)?),
+            "--lint-policy" => a.lint_policy = Some(value("--lint-policy", inline, &mut it)?),
+            "--lint-limit" => {
+                let v = value("--lint-limit", inline, &mut it)?;
+                a.lint_limit = Some(
+                    v.parse()
+                        .map_err(|_| format!("--lint-limit needs a row count, got {v:?}"))?,
+                );
+            }
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
             }
@@ -123,6 +143,11 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
+    }
+    // Lint companions without --lint would be silently
+    // ignored on the way into the window; refuse instead.
+    if a.lint.is_none() && (a.lint_policy.is_some() || a.lint_limit.is_some()) {
+        return Err("--lint-policy/--lint-limit need --lint <file>".into());
     }
     Ok(a)
 }
@@ -152,6 +177,18 @@ Usage: crabby-office [--app writer|sheets|slides]
                   optionally prefilled (screenshot QA)
   --render <path> Render one frame headlessly to a PNG and exit
                   (demo state; env CRABBY_OFFICE_RENDER too)
+  --lint <file>   Lint one document headlessly and exit:
+                  .docx/.xlsx/.pptx/.odt/.ods/.odp via the
+                  read-only importer, Crabby own formats
+                  (.crabdoc/.crabsheet/.crabworkbook/.crabdeck)
+                  and .md/.txt/.csv directly. Prints score and
+                  findings (accessibility + draft quality);
+                  exit 1 when any error-severity finding exists,
+                  2 on unreadable input. Writes nothing
+  --lint-policy <file>
+                  Lint policy text file (with --lint)
+  --lint-limit <n>
+                  Bound printed findings (default 100)
   --help          This text
   --version       Print version and exit
 
@@ -165,6 +202,153 @@ Honest limits: Office import is read-only and partial, and
 .docx/.odt/.xlsx/.ods/.pptx/.odp export covers only the Crabby models — see
 crates/crabby-office/GAPS.md.
 ";
+
+/// Bounded text read for `--lint` own-format inputs and the
+/// policy file: a hostile file cannot force an unbounded
+/// allocation in a headless check.
+fn read_lint_text(path: &str, max: u64) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    if buf.len() as u64 > max {
+        return Err(format!("{path} exceeds {max} byte cap"));
+    }
+    String::from_utf8(buf).map_err(|_| format!("{path} is not UTF-8 text"))
+}
+
+/// Strip terminal control characters from document-derived
+/// text before printing: a hostile document must not smuggle
+/// ANSI escapes (or fake extra report lines) into the lint
+/// output a script or human reads.
+fn term_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// Leap-15: headless `--lint` over the Leap-14 lint planner.
+/// Returns the process exit code: 0 clean (warnings allowed),
+/// 1 error-severity findings, 2 unreadable/refused input.
+fn run_lint(args: &Args) -> i32 {
+    let Some(path) = &args.lint else { return 2 };
+    let policy = match &args.lint_policy {
+        Some(policy_path) => {
+            let text = match read_lint_text(
+                policy_path,
+                crabby_office::lint::MAX_LINT_POLICY_TEXT_BYTES as u64,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("crabby-office: {e}");
+                    return 2;
+                }
+            };
+            match LintPolicy::from_text(&text) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("crabby-office: bad lint policy {policy_path}: {e}");
+                    return 2;
+                }
+            }
+        }
+        None => LintPolicy::default(),
+    };
+    let ext = std::path::Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".into());
+    // Own/interchange text formats parse directly (same loaders
+    // as the window's Open); OOXML/ODF goes through the
+    // read-only importer with its package caps and warnings.
+    let report = if matches!(
+        ext.as_str(),
+        "crabdoc" | "crabsheet" | "crabworkbook" | "crabdeck" | "md" | "markdown" | "txt" | "csv"
+    ) {
+        let text = match read_lint_text(path, 16 * 1024 * 1024) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("crabby-office: {e}");
+                return 2;
+            }
+        };
+        match ext.as_str() {
+            "crabdoc" => {
+                Document::from_own_format(&text).and_then(|doc| lint_writer(&doc, &policy))
+            }
+            "crabsheet" => {
+                Sheet::from_own_format(&text).and_then(|sheet| lint_sheets(&[sheet], &policy))
+            }
+            "crabworkbook" => Sheet::workbook_from_own_format(&text)
+                .and_then(|(sheets, _active)| lint_sheets(&sheets, &policy)),
+            "crabdeck" => Deck::from_own_format(&text).and_then(|deck| lint_deck(&deck, &policy)),
+            "md" | "markdown" => lint_writer(&Document::from_markdown(&stem, &text), &policy),
+            "txt" => lint_writer(&Document::from_plain_text(&stem, &text), &policy),
+            _ => lint_sheets(&[Sheet::from_csv(&stem, &text)], &policy),
+        }
+    } else {
+        match import_path(std::path::Path::new(path)) {
+            Ok(imported) => {
+                let warnings = &imported.report().warnings;
+                if !warnings.is_empty() {
+                    println!(
+                        "import note: {} unsupported feature(s) not imported: {}",
+                        warnings.len(),
+                        term_safe(&warnings.join("; "))
+                    );
+                }
+                match &imported {
+                    ImportedOffice::Writer { document, .. } => lint_writer(document, &policy),
+                    ImportedOffice::Sheets { sheets, .. } => lint_sheets(sheets, &policy),
+                    ImportedOffice::Slides { deck, .. } => lint_deck(deck, &policy),
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-office: cannot lint {path}: {e}");
+                return 2;
+            }
+        }
+    };
+    match report {
+        Ok(report) => {
+            println!("{}: {}", term_safe(path), report.summary());
+            let limit = args.lint_limit.unwrap_or(100);
+            for finding in report.findings.iter().take(limit) {
+                let severity = match finding.severity {
+                    LintSeverity::Error => "error",
+                    LintSeverity::Warning => "warning",
+                    LintSeverity::Info => "info",
+                };
+                println!(
+                    "[{severity}] {}: {}",
+                    term_safe(&finding.location),
+                    term_safe(&finding.detail)
+                );
+            }
+            if report.findings.len() > limit {
+                println!(
+                    "... and {} more finding(s) (raise --lint-limit)",
+                    report.findings.len() - limit
+                );
+            }
+            if report.errors > 0 {
+                1
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("crabby-office: lint refused {path}: {e}");
+            2
+        }
+    }
+}
 
 fn main() {
     platform::enable_dpi_awareness();
@@ -182,6 +366,9 @@ fn main() {
     if args.version {
         println!("crabby-office {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if args.lint.is_some() {
+        std::process::exit(run_lint(&args));
     }
     let mode = args
         .app
@@ -413,6 +600,9 @@ fn main() {
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'h') => {
                         app.activate("act:replace")
                     }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'l') => {
+                        app.activate("act:lint")
+                    }
                     PKey::F(5) => app.activate("act:present"),
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'b') => {
                         app.activate("act:bold")
@@ -549,6 +739,14 @@ mod tests {
     #[test]
     fn version_flag() {
         assert!(parse_argv(argv(&["--version"])).unwrap().version);
+        let a = parse_argv(argv(&["--lint", "report.docx", "--lint-limit", "5"])).unwrap();
+        assert_eq!(a.lint.as_deref(), Some("report.docx"));
+        assert_eq!(a.lint_limit, Some(5));
+        assert!(parse_argv(argv(&["--lint"])).is_err());
+        assert!(parse_argv(argv(&["--lint-limit", "many"])).is_err());
+        assert!(parse_argv(argv(&["--lint-limit", "5"])).is_err());
+        assert!(parse_argv(argv(&["--lint-policy", "p.txt"])).is_err());
+        assert_eq!(term_safe("a\u{1b}[31mred\nnext"), "a?[31mred?next");
         assert!(parse_argv(argv(&["-V"])).unwrap().version);
         assert!(!parse_argv(argv(&[])).unwrap().version);
     }

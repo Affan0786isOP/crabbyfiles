@@ -195,9 +195,13 @@ struct JobView {
     links: usize,
     size_bytes: u64,
     diff: Diff,
+    /// Restore-drill cadence line (Leap-15 GUI wiring),
+    /// computed once per load/refresh from the recorded
+    /// drill history — never IO per frame.
+    drill: String,
 }
 
-fn demo_views() -> Vec<JobView> {
+fn demo_views(locale: &BackupLocale) -> Vec<JobView> {
     demo_jobs()
         .into_iter()
         .map(|d| JobView {
@@ -209,8 +213,58 @@ fn demo_views() -> Vec<JobView> {
             links: d.links,
             size_bytes: d.size_bytes,
             diff: d.diff,
+            drill: tr(locale, "detail.drill_demo", &[]),
         })
         .collect()
+}
+
+/// One-line drill state for the detail panel: cadence from
+/// the job's recorded drill history (same planner + points
+/// as `--drill-plan` and the agent verb), the rotation-
+/// selected point and its scratch budget. Plan only.
+fn drill_summary(job: &BackupJob, snapshots: &[SnapshotInfo]) -> String {
+    let mut points: Vec<DrillPoint> = snapshots
+        .iter()
+        .map(|s| DrillPoint {
+            id: s.id.clone(),
+            created_unix: s.manifest.created_unix,
+            logical_bytes: s.manifest.total_bytes(),
+            file_count: s.manifest.files.len() as u64,
+            verified: None,
+            location: LocationClass::Unknown,
+            last_drill_unix: None,
+            last_drill_ok: None,
+        })
+        .collect();
+    apply_drill_history(&mut points, &load_drill_history(&job.job_dir()));
+    match plan_drill(&points, &DrillPolicy::default(), now_unix()) {
+        Ok(plan) => {
+            let due = match plan.due {
+                DrillDue::NeverDrilled => "never drilled".to_string(),
+                DrillDue::RetryAfterFailure { failed_unix } => format!(
+                    "retry due after failed drill {}",
+                    &format_unix(failed_unix)[..16]
+                ),
+                DrillDue::Due { since_unix } => {
+                    format!("due since {}", &format_unix(since_unix)[..16])
+                }
+                DrillDue::Overdue { since_unix, .. } => {
+                    format!("overdue since {}", &format_unix(since_unix)[..16])
+                }
+                DrillDue::NotDue { next_due_unix } => {
+                    format!("not due until {}", &format_unix(next_due_unix)[..16])
+                }
+            };
+            match (&plan.selected_id, plan.verdict) {
+                (Some(id), _) => format!(
+                    "{due} - next point {id}, scratch {} (plan only; --drill-plan for the checklist)",
+                    human_bytes(plan.scratch_needed_bytes)
+                ),
+                (None, _) => format!("{due} - no eligible snapshot to drill yet"),
+            }
+        }
+        Err(e) => format!("drill plan unavailable: {e}"),
+    }
 }
 
 fn real_view(job: BackupJob, locale: &BackupLocale) -> JobView {
@@ -257,6 +311,7 @@ fn real_view(job: BackupJob, locale: &BackupLocale) -> JobView {
         files: last.map(|snap| snap.manifest.files.len()).unwrap_or(0),
         links: last.map(|snap| snap.manifest.symlinks.len()).unwrap_or(0),
         size_bytes: last.map(|snap| snap.manifest.total_bytes()).unwrap_or(0),
+        drill: drill_summary(&job, &snapshots),
         job,
         status,
         diff,
@@ -398,7 +453,7 @@ impl App {
         locale: BackupLocale,
     ) -> Self {
         let mut real = false;
-        let mut jobs = demo_views();
+        let mut jobs = demo_views(&locale);
         let mut status = tr(&locale, "status.demo_shown", &[]);
         if let Some(path) = &jobs_path {
             if path.is_file() {
@@ -568,7 +623,7 @@ impl App {
                     .unwrap_or(0);
             }
             _ => {
-                self.jobs = demo_views();
+                self.jobs = demo_views(&self.locale.clone());
                 self.real = false;
                 self.selected = 0;
             }
@@ -1148,6 +1203,7 @@ impl App {
                         ("snapshot", &view.last_snapshot),
                         ("files", &view.files.to_string()),
                         ("size", &human_bytes(view.size_bytes)),
+                        ("drill", &view.drill),
                     ],
                 ))
                 .role(ui::Role::Label)
@@ -2747,7 +2803,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .map(|s| s.display().to_string())
         .collect::<Vec<_>>()
         .join("   ");
-    let rows: [(String, String); 7] = [
+    let rows: [(String, String); 8] = [
         (tr(&app.locale, "detail.sources", &[]), sources),
         (
             tr(&app.locale, "detail.destination", &[]),
@@ -2799,9 +2855,13 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 .map(format_unix)
                 .unwrap_or_else(|| tr(&app.locale, "detail.manual_only", &[])),
         ),
+        (tr(&app.locale, "detail.drill", &[]), demo.drill.clone()),
     ];
     for (i, (label, value)) in rows.iter().enumerate() {
-        let y = r.y() + 62.0 + i as f32 * 21.0;
+        // Eight rows (Leap-15 drill row) at 19px pitch: last
+        // baseline r.y()+191, stat cards start r.bottom()-92
+        // (r.y()+208 at the 300px detail height) — no overlap.
+        let y = r.y() + 58.0 + i as f32 * 19.0;
         // Long locale labels (fr "Prochaine exécution") must not
         // run into the value column.
         text.draw(p, &text.fit(label, 12.5, 112.0), x, y, 12.5, pal.faint);
@@ -3815,6 +3875,8 @@ fn main() {
         || args.timeline.is_some()
         || args.diff.is_some()
         || args.restore_plan.is_some()
+        || args.drill_plan.is_some()
+        || args.drill_record.is_some()
     {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
@@ -3968,6 +4030,138 @@ fn main() {
                 limit: args.timeline_limit.unwrap_or(20),
             }) {
                 println!("{line}");
+            }
+            return;
+        }
+        if args.drill_plan.is_some() || args.drill_record.is_some() {
+            // Leap-15: Leap-14 drill planner over real snapshots
+            // + recorded drill history. --drill-plan writes
+            // nothing; --drill-record appends one assessed
+            // outcome line (fail-closed: unmeasured is
+            // inconclusive, never a pass).
+            let policy = match &args.drill_policy {
+                Some(path) => {
+                    let text = match std::fs::read_to_string(path) {
+                        Ok(t) if t.len() <= MAX_DRILL_POLICY_TEXT_BYTES => t,
+                        Ok(_) => {
+                            eprintln!(
+                                "crabby-backup: drill policy {path} exceeds {MAX_DRILL_POLICY_TEXT_BYTES} bytes"
+                            );
+                            std::process::exit(2);
+                        }
+                        Err(e) => {
+                            eprintln!("crabby-backup: cannot read drill policy {path}: {e}");
+                            std::process::exit(2);
+                        }
+                    };
+                    match DrillPolicy::from_text(&text) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("crabby-backup: bad drill policy {path}: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                None => DrillPolicy::default(),
+            };
+            let jobs = match load_jobs_file(path) {
+                Ok(jobs) => jobs,
+                Err(e) => fail(e),
+            };
+            if let Some(id) = &args.drill_plan {
+                let Some(job) = jobs.iter().find(|j| &j.id == id) else {
+                    eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+                    std::process::exit(2);
+                };
+                let points = drill_points_for_job(job);
+                match plan_drill(&points, &policy, now_unix()) {
+                    Ok(plan) => {
+                        for line in plan.explain_lines() {
+                            println!("{line}");
+                        }
+                        println!(
+                            "scratch needed: {} byte(s); estimated duration: {}; sample: {} file(s)",
+                            plan.scratch_needed_bytes,
+                            plan.estimated_secs
+                                .map(|n| format!("{n}s"))
+                                .unwrap_or_else(|| "unknown (no restore rate stated)".into()),
+                            plan.sample_files
+                        );
+                        println!("plan only: nothing was restored, copied or deleted");
+                        if plan.verdict != DrillVerdict::NotDue {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("crabby-backup: drill plan failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            let Some(spec) = args.drill_record.as_ref() else {
+                return;
+            };
+            let Some((job_id, snapshot_id)) = spec.split_once(':') else {
+                eprintln!("crabby-backup: --drill-record needs <job-id>:<snapshot-id>");
+                std::process::exit(2);
+            };
+            let Some(job) = jobs.iter().find(|j| j.id == job_id) else {
+                eprintln!(
+                    "crabby-backup: no job with id {job_id:?} in {}",
+                    path.display()
+                );
+                std::process::exit(2);
+            };
+            let snapshots = list_snapshots(job);
+            let Some(snap) = snapshots.iter().find(|s| s.id == snapshot_id) else {
+                eprintln!(
+                    "crabby-backup: job {job_id:?} has no snapshot {snapshot_id:?} to record a drill against"
+                );
+                std::process::exit(2);
+            };
+            let outcome = DrillOutcome {
+                point_id: snap.id.clone(),
+                finished_unix: args.drill_finished.unwrap_or_else(now_unix),
+                expected_files: snap.manifest.files.len() as u64,
+                restored_files: args.drill_restored_files,
+                expected_bytes: snap.manifest.total_bytes(),
+                restored_bytes: args.drill_restored_bytes,
+                checksum_mismatches: args.drill_mismatches,
+                sample_checked: args.drill_sample_checked.unwrap_or(0),
+                sample_failed: args.drill_sample_failed.unwrap_or(0),
+                duration_secs: args.drill_duration_secs,
+            };
+            match assess_drill_outcome(&outcome, &policy, now_unix()) {
+                Ok(assessment) => {
+                    let record = DrillRecord::from_outcome(&outcome, &assessment);
+                    if let Err(e) = append_drill_record(&job.job_dir(), &record) {
+                        eprintln!("crabby-backup: cannot record drill outcome: {e}");
+                        std::process::exit(1);
+                    }
+                    println!(
+                        "{}: drill of {} {:?}: {}",
+                        job.id,
+                        snap.id,
+                        assessment.verdict,
+                        assessment.reasons.join("; ")
+                    );
+                    match assessment.next_due_unix {
+                        Some(next) => {
+                            println!("recorded; next drill due at {next} (epoch seconds)")
+                        }
+                        None => {
+                            println!("recorded; cadence not reset (only a pass counts as proof)")
+                        }
+                    }
+                    if assessment.verdict != DrillOutcomeVerdict::Passed {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: drill outcome refused: {e}");
+                    std::process::exit(2);
+                }
             }
             return;
         }
@@ -4440,6 +4634,7 @@ mod gui_wiring_tests {
                 links: 0,
                 size_bytes: 0,
                 diff: Diff::default(),
+                drill: "never drilled".into(),
             });
         }
         app.jobs.truncate(count);
@@ -4861,6 +5056,63 @@ mod gui_wiring_tests {
         assert!(app.backup_task.is_none());
         assert!(app.status.contains("Snapshot"), "{}", app.status);
         assert_eq!(app.jobs[0].files, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drill_row_in_detail_semantics_and_real_summary() {
+        // Demo detail names the drill row honestly as demo.
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        drawn(&mut app);
+        let label = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "job-detail")
+            .map(|(_, _, meta)| meta.label.clone())
+            .expect("job-detail semantic");
+        assert!(label.contains("restore drill:"), "{label}");
+        assert!(label.contains("demo data"), "{label}");
+        // Real job with no snapshots: blocked honestly, and a
+        // recorded pass drives the summary once a snapshot
+        // exists (planner over recorded history, GUI row).
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-drill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "alpha").unwrap();
+        let job = BackupJob::new("Docs", vec![src], dir.join("backups"));
+        assert!(drill_summary(&job, &[]).contains("no eligible snapshot"));
+        let report = run_backup(&job, now_unix()).unwrap();
+        let snapshots = list_snapshots(&job);
+        assert_eq!(snapshots.len(), 1);
+        assert!(
+            drill_summary(&job, &snapshots).contains("never drilled"),
+            "{}",
+            drill_summary(&job, &snapshots)
+        );
+        append_drill_record(
+            &job.job_dir(),
+            &DrillRecord {
+                point_id: report.snapshot_id.clone(),
+                finished_unix: now_unix(),
+                verdict: DrillOutcomeVerdict::Passed,
+                expected_files: 1,
+                restored_files: Some(1),
+                expected_bytes: 5,
+                restored_bytes: Some(5),
+                checksum_mismatches: Some(0),
+                sample_checked: 1,
+                sample_failed: 0,
+                duration_secs: Some(3),
+            },
+        )
+        .unwrap();
+        assert!(
+            drill_summary(&job, &snapshots).contains("not due until"),
+            "{}",
+            drill_summary(&job, &snapshots)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
