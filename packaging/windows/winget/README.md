@@ -10,6 +10,10 @@ no `crabbyfiles-<version>-setup.exe` has been published as a
 GitHub release asset yet (releases so far ship portable zips).
 Do not submit the draft, a placeholder hash, or a zip URL dressed
 up as an installer; regenerate from the published asset (below).
+`check-winget.py` (run by `packaging/test-packaging.py`) statically
+pins both manifest sets against drift — identifier/version/locale
+agreement, draft version vs `crates/app/Cargo.toml`, and draft
+placeholders staying placeholders; it is not `winget validate`.
 
 ## Blockers, in order
 

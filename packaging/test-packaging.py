@@ -17,6 +17,9 @@ where:
   core Info.plist version is hardcoded instead of the
   __VERSION__ token (static check only -- Gatekeeper/real-Mac
   smoke still owed);
+- packaging/nix/check-nix.py passes, and fails on a version-
+  desynced package.nix fixture (static check only -- nix build
+  still owed on a real Nix host);
 - Linux install.sh --suite=all into a temp CRABBY_PREFIX:
   every catalog binary + .desktop, shell surfaces and the
   headless agent tools NoDisplay,
@@ -132,6 +135,53 @@ def test_checker(rows, tmp):
     proc = macos_on_fixture()
     check(proc.returncode == 1 and "__VERSION__" in proc.stdout,
           "macOS check fails on hardcoded plist version (drift guard)")
+    proc = run([sys.executable, "packaging/windows/winget/check-winget.py"])
+    check(proc.returncode == 0,
+          f"winget static check passes ({proc.stdout.strip()})")
+    winget = tmp / "winget-fixture"
+    shutil.copytree(ROOT / "packaging/windows/winget",
+                    winget / "packaging/windows/winget")
+    (winget / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml",
+                winget / "crates/app/Cargo.toml")
+    def winget_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "packaging/windows/winget/check-winget.py"),
+                    "--root", str(winget)])
+    check(winget_on_fixture().returncode == 0,
+          "winget check passes on unmutated fixture")
+    draft = next((winget / "packaging/windows/winget").glob(
+        "draft-*/*.installer.yaml"))
+    draft.write_text(draft.read_text().replace(
+        "REPLACE_WITH_SHA256_OF_PUBLISHED_SETUP_EXE", "abc123"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "placeholder" in proc.stdout,
+          "winget check fails on fake draft hash (drift guard)")
+    proc = run([sys.executable, "packaging/nix/check-nix.py"])
+    check(proc.returncode == 0,
+          f"Nix static check passes ({proc.stdout.strip()})")
+    nix = tmp / "nix-fixture"
+    shutil.copytree(ROOT / "packaging/nix", nix / "packaging/nix")
+    (nix / "packaging/linux").mkdir(parents=True)
+    shutil.copy(ROOT / "packaging/linux/crabbyfiles.desktop",
+                nix / "packaging/linux/crabbyfiles.desktop")
+    (nix / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml", nix / "crates/app/Cargo.toml")
+    for name in ("LICENSE", "Cargo.lock", "flake.nix"):
+        shutil.copy(ROOT / name, nix / name)
+    shutil.copytree(ROOT / "assets", nix / "assets",
+                    ignore=shutil.ignore_patterns("suite", "*.ico"))
+    def nix_on_fixture():
+        return run([sys.executable, str(ROOT / "packaging/nix/check-nix.py"),
+                    "--root", str(nix)])
+    check(nix_on_fixture().returncode == 0,
+          "Nix check passes on unmutated fixture")
+    pkg_nix = nix / "packaging/nix/package.nix"
+    pkg_nix.write_text(pkg_nix.read_text().replace(
+        'version = "0.2.0";', 'version = "0.1.0";'))
+    proc = nix_on_fixture()
+    check(proc.returncode == 1 and "desync" in proc.stdout,
+          "Nix check fails on desynced version (drift guard)")
     proc = run([sys.executable,
                 "packaging/linux/check-shell-integration.py"])
     check(proc.returncode == 0,
