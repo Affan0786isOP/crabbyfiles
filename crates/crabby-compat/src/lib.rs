@@ -30,12 +30,16 @@ pub mod association;
 pub mod detection;
 pub mod exec;
 pub mod gaming;
+pub mod guest_agent;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
+pub mod looking_glass;
+pub mod media;
 pub mod prefix;
 pub mod probe;
 pub mod profile;
+pub mod qmp;
 mod textfmt;
 pub mod vfio;
 pub mod vm;
@@ -59,6 +63,10 @@ pub use gaming::{
     expand_prefix_path, gaming_import_to_store, gaming_profile_to_settings, parse_gaming_compat,
     GamingCompatImport, GamingCompatProfile, GamingGameAssignment, GamingRuntime, GamingSync,
 };
+pub use guest_agent::{
+    decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
+    SessionState,
+};
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
     RuntimeChoice,
@@ -70,6 +78,10 @@ pub use learning::{
 pub use lifecycle::{
     observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,
 };
+pub use looking_glass::{
+    client_present_in, plan_looking_glass, shm_size_mib, LookingGlassPlan, LookingGlassRequest,
+};
+pub use media::{inspect_iso, IsoEntry, IsoInspection};
 pub use prefix::{
     execute_delete_prefix, inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix,
     PrefixArch, PrefixDeleteReport, PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan,
@@ -83,6 +95,10 @@ pub use profile::{
     apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode, DllOverride,
     ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
 };
+pub use qmp::{
+    parse_json, parse_message, parse_outbound, Json, QmpCommand, QmpMessage, QmpSession,
+    MAX_QMP_DEPTH, MAX_QMP_LINE_BYTES, MAX_QMP_PENDING,
+};
 pub use vfio::{
     plan_passthrough, probe_iommu_groups, IommuGroup, PassthroughPlan, PassthroughRequest,
     PciAddress, PciDevice, VfioStep,
@@ -94,9 +110,9 @@ pub use vm::{
     SeamlessVmSpec, SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
 };
 pub use vmimage::{
-    execute_image_plan, image_command_plan, inspect_image, parse_qcow2_header,
-    parse_qemu_snapshot_list, plan_clone_image, plan_resize_image, plan_snapshot_create,
-    plan_snapshot_delete, plan_snapshot_revert, reconcile_internal_snapshots, valid_snapshot_name,
-    validate_backing_chain, ImageFormat, ImageInspection, ImagePlan, ParsedSnapshot, Snapshot,
-    SnapshotKind, SnapshotReconcileReport, VmImage, VmImageRegistry,
+    execute_image_plan, image_command_plan, inspect_image, parse_image_size, parse_qcow2_header,
+    parse_qemu_snapshot_list, plan_clone_image, plan_create_image, plan_resize_image,
+    plan_snapshot_create, plan_snapshot_delete, plan_snapshot_revert, reconcile_internal_snapshots,
+    valid_snapshot_name, validate_backing_chain, ImageFormat, ImageInspection, ImagePlan,
+    ParsedSnapshot, Snapshot, SnapshotKind, SnapshotReconcileReport, VmImage, VmImageRegistry,
 };

@@ -802,6 +802,152 @@ pub fn plan_resize_image(
     })
 }
 
+/// Smallest image worth planning: below this no guest OS fits and
+/// the request is almost certainly a unit mistake.
+pub const MIN_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// Largest image worth planning (16 TiB): beyond this is almost
+/// certainly a unit mistake, and qcow2 cluster addressing gets
+/// exotic. Refused rather than planned.
+pub const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+
+/// Parse a qemu-img-style size: plain bytes, or an integer with a
+/// binary suffix `K`/`M`/`G`/`T` (optionally followed by `B` or
+/// `iB`). Decimals, signs, and unknown suffixes are refused —
+/// silently rounding a disk size is how guests lose filesystems.
+pub fn parse_image_size(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("empty size".into());
+    }
+    // Optional trailing B / iB ("20GB", "20GiB", "20G" all mean
+    // 20 GiB here — binary, like qemu-img).
+    let t = t.strip_suffix(['B', 'b']).unwrap_or(t);
+    let t = t.strip_suffix('i').unwrap_or(t);
+    let (digits, mult): (&str, u64) = match t.chars().last() {
+        Some('0'..='9') => (t, 1),
+        Some(c) => {
+            let mult = match c.to_ascii_uppercase() {
+                'K' => 1024,
+                'M' => 1024 * 1024,
+                'G' => 1024 * 1024 * 1024,
+                'T' => 1024 * 1024 * 1024 * 1024,
+                _ => return Err(format!("unknown size suffix in {text:?} (use K/M/G/T)")),
+            };
+            (&t[..t.len() - c.len_utf8()], mult)
+        }
+        None => return Err(format!("size {text:?} has no number")),
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!(
+            "size {text:?} is not a non-negative integer with optional K/M/G/T suffix"
+        ));
+    }
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| format!("size {text:?} is too large"))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("size {text:?} overflows"))
+}
+
+/// Plan creating a fresh disk image (`qemu-img create`). Plan-only,
+/// like every other image operation here: nothing is created, and
+/// an existing destination (including a dangling symlink) is
+/// refused so a later executor can never overwrite a disk by
+/// following this plan. Only qcow2/raw creation is planned;
+/// VDI/VMDK are inspect-only in this subset.
+pub fn plan_create_image(
+    dest: &Path,
+    format: ImageFormat,
+    size_bytes: u64,
+    qemu_img: &str,
+) -> Result<ImagePlan, Vec<String>> {
+    let mut errors = Vec::new();
+    if !matches!(format, ImageFormat::Qcow2 | ImageFormat::Raw) {
+        errors.push(format!(
+            "creating {} images is not supported in this subset (qcow2 or raw only)",
+            format.label()
+        ));
+    }
+    if !dest.is_absolute() {
+        errors.push(format!(
+            "image path {} is not absolute; refusing to plan a relative disk path",
+            dest.display()
+        ));
+    }
+    if dest.to_string_lossy().chars().any(|c| c.is_control()) {
+        errors.push("image path contains control characters".into());
+    }
+    match dest.parent() {
+        Some(parent) if parent.is_dir() => {}
+        _ => errors.push(format!(
+            "parent directory of {} does not exist; create it first (the plan never makes directories)",
+            dest.display()
+        )),
+    }
+    if std::fs::symlink_metadata(dest).is_ok() {
+        errors.push(format!(
+            "destination {} already exists; refusing to overwrite",
+            dest.display()
+        ));
+    }
+    let by_ext = ImageFormat::from_extension(dest);
+    if by_ext != ImageFormat::Unknown && by_ext != format {
+        errors.push(format!(
+            "extension implies {} but format {} was requested; refusing a mislabelled disk",
+            by_ext.label(),
+            format.label()
+        ));
+    }
+    if size_bytes < MIN_IMAGE_BYTES {
+        errors.push(format!(
+            "size {size_bytes} bytes is below the {} MiB minimum (unit mistake?)",
+            MIN_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    if size_bytes > MAX_IMAGE_BYTES {
+        errors.push(format!(
+            "size {size_bytes} bytes exceeds the {} TiB maximum (unit mistake?)",
+            MAX_IMAGE_BYTES / (1024 * 1024 * 1024 * 1024)
+        ));
+    }
+    if size_bytes % 512 != 0 {
+        errors.push(format!(
+            "size {size_bytes} is not a multiple of the 512-byte sector size"
+        ));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut warnings = Vec::new();
+    if format == ImageFormat::Raw {
+        warnings.push(
+            "raw images have no internal snapshots or compression, and host \
+             usage grows toward the full virtual size"
+                .into(),
+        );
+    }
+    Ok(ImagePlan {
+        argv: Some(vec![
+            qemu_img.into(),
+            "create".into(),
+            "-f".into(),
+            format.label().into(),
+            dest.to_string_lossy().into_owned(),
+            size_bytes.to_string(),
+        ]),
+        steps: vec![
+            "Dry run: argv below is not executed by Crabby".into(),
+            format!(
+                "Creates a blank {} image of {} GiB; no guest OS, ISO, or licence is included",
+                format.label(),
+                size_bytes / (1024 * 1024 * 1024)
+            ),
+            "Register the image and install a guest before first boot".into(),
+        ],
+        warnings,
+    })
+}
+
 // ------------------------------------------------------- execution
 
 /// Convert an [`ImagePlan`] into a validated [`CommandPlan`].
@@ -1251,6 +1397,98 @@ mod tests {
         assert!(plan_resize_image(&image, 32, VmState::Stopped, "qemu-img").is_err());
         assert!(plan_resize_image(&image, 128, VmState::Stopped, "qemu-img").is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_image_plan_is_guarded() {
+        let dir = fixture_dir("image-create");
+        let dest = dir.join("win.qcow2");
+        let plan = plan_create_image(&dest, ImageFormat::Qcow2, 20 << 30, "qemu-img").unwrap();
+        assert_eq!(
+            plan.argv.unwrap(),
+            vec![
+                "qemu-img",
+                "create",
+                "-f",
+                "qcow2",
+                dest.to_str().unwrap(),
+                "21474836480"
+            ]
+        );
+        assert!(!dest.exists(), "planning must create nothing");
+        // Existing destination (even empty) refused.
+        std::fs::write(&dest, b"").unwrap();
+        assert!(plan_create_image(&dest, ImageFormat::Qcow2, 20 << 30, "qemu-img").is_err());
+        // Mislabelled extension, unsupported format, relative path,
+        // missing parent, tiny/huge/unaligned sizes all refused.
+        assert!(plan_create_image(
+            &dir.join("x.vmdk"),
+            ImageFormat::Qcow2,
+            20 << 30,
+            "qemu-img"
+        )
+        .is_err());
+        assert!(
+            plan_create_image(&dir.join("x.vdi"), ImageFormat::Vdi, 20 << 30, "qemu-img").is_err()
+        );
+        assert!(plan_create_image(
+            Path::new("rel.qcow2"),
+            ImageFormat::Qcow2,
+            20 << 30,
+            "qemu-img"
+        )
+        .is_err());
+        assert!(plan_create_image(
+            &dir.join("nope/x.qcow2"),
+            ImageFormat::Qcow2,
+            20 << 30,
+            "qemu-img"
+        )
+        .is_err());
+        assert!(
+            plan_create_image(&dir.join("s.qcow2"), ImageFormat::Qcow2, 1024, "qemu-img").is_err()
+        );
+        assert!(plan_create_image(
+            &dir.join("s.qcow2"),
+            ImageFormat::Qcow2,
+            MAX_IMAGE_BYTES + 512,
+            "qemu-img"
+        )
+        .is_err());
+        assert!(plan_create_image(
+            &dir.join("s.qcow2"),
+            ImageFormat::Qcow2,
+            (20 << 30) + 1,
+            "qemu-img"
+        )
+        .is_err());
+        // Raw plans carry the no-snapshots warning.
+        let raw =
+            plan_create_image(&dir.join("r.img"), ImageFormat::Raw, 1 << 30, "qemu-img").unwrap();
+        assert!(raw
+            .warnings
+            .iter()
+            .any(|w| w.contains("no internal snapshots")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_image_size_is_strict() {
+        assert_eq!(parse_image_size("20G").unwrap(), 20 << 30);
+        assert_eq!(parse_image_size("20GiB").unwrap(), 20 << 30);
+        assert_eq!(parse_image_size("512M").unwrap(), 512 << 20);
+        assert_eq!(parse_image_size("1073741824").unwrap(), 1 << 30);
+        for bad in [
+            "",
+            "G",
+            "1.5G",
+            "-20G",
+            "20X",
+            "20 G",
+            "99999999999999999999T",
+        ] {
+            assert!(parse_image_size(bad).is_err(), "{bad:?} must refuse");
+        }
     }
 
     #[test]

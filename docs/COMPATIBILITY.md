@@ -5,11 +5,13 @@ Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix plan-delete <dir> |
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
-image inspect <disk> |
+image inspect <disk> | media inspect <install.iso> |
 profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] | vm-run [name] [--execute] |
-gaming import <settings.txt> [--program <exe>]`.
+gaming import <settings.txt> [--program <exe>] |
+ guest-agent check <capture.bin> | qmp plan <command> [tag]
+  [vmstate] | qmp check <transcript.txt>`.
 `run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
 ## What is real
@@ -160,8 +162,25 @@ gaming import <settings.txt> [--program <exe>]`.
   foreign/missing/shallow targets are refused, and symlinks
   inside the tree are unlinked, never followed. Evidence is
   fixture trees only; no real user prefix has been deleted.
-- No disk-image creation, ISO download, Windows licensing, or
-  guest-agent communication. Snapshot reconciliation against a
+- Disk-image creation is planning only (`image create`, dry-run:
+  qcow2/raw, size bounds, no-overwrite/mislabelled-extension
+  refusals; nothing is created). No ISO download, Windows
+  licensing, or guest-agent communication. A user-supplied ISO
+  can be checked read-only (`media inspect`): ISO9660 volume
+  label, declared vs actual size (truncation named), El Torito
+  boot record, bounded root listing with Windows install-media
+  markers (`setup.exe`/`sources`/`bootmgr`/`efi`). Nothing is
+  downloaded, mounted, or executed, and structural validity is
+  not an authenticity claim; UDF-only images are refused. The
+  guest-agent *protocol* exists (`guest_agent.rs`:
+  length-prefixed capped framing, versioned hello/capability
+  handshake, window/clipboard/drag-drop/heartbeat messages, a
+  host-side session validator holding every message to the
+  negotiated caps and `ClipboardPolicy`, and a
+  `guest-agent check <capture.bin>` CLI) — but there is no
+  socket, no guest binary, and no live channel; a real
+  transport (virtio-serial / vdagent-style) and the guest-side
+  agent remain owed. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
@@ -179,7 +198,26 @@ gaming import <settings.txt> [--program <exe>]`.
   are enforced, and the plan carries `vfio-pci` QEMU fragments
   plus prepare/restore steps — but nothing unbinds a host
   driver or writes sysfs, and no real passthrough run is
-  verified. No Looking Glass.
+  verified.
+  Looking Glass is planning only (`looking_glass.rs`, CLI
+  `looking-glass plan`): IVSHMEM shared-memory sizing from
+  resolution (1920x1080 -> 32 MiB, 2560x1440 -> 64,
+  3840x2160 -> 128), the QEMU `ivshmem-plain` fragment, a
+  tmpfiles.d line for the shared file (0660, kvm group), and
+  the host `client.ini` — but nothing creates the shared
+  file, installs the guest host service, or spawns the
+  client, and no real Looking Glass run is verified. It
+  only pays off with a passed-through GPU.
+- QMP is planning/validation only (`qmp.rs`, CLI `qmp plan` /
+  `qmp check`): an allowlist of commands (capabilities,
+  query-status, stop/cont, system_powerdown, quit,
+  snapshot-save/load/delete — no human-monitor escape hatch)
+  encodes to JSON lines, inbound greeting/return/error/event
+  messages parse under size/depth caps, and a session validator
+  enforces greeting-first, capabilities-first negotiation, and
+  id-matched responses. No socket is opened and no live QMP
+  session has been verified; `system_powerdown` is an ACPI
+  request the guest may ignore, and `quit` is a hard stop.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
 - Settings gaming profiles are importable (`gaming.rs`): the
