@@ -50,6 +50,7 @@ pub mod vfio;
 pub mod virtio_serial;
 pub mod vm;
 pub mod vmimage;
+pub mod vmstore;
 
 pub use association::{
     decide_open, install_association, parse_lnk_target, AssociationTable, Handler, OpenDecision,
@@ -135,4 +136,8 @@ pub use vmimage::{
     plan_snapshot_create, plan_snapshot_delete, plan_snapshot_revert, reconcile_internal_snapshots,
     valid_snapshot_name, validate_backing_chain, ImageFormat, ImageInspection, ImagePlan,
     ParsedSnapshot, Snapshot, SnapshotKind, SnapshotReconcileReport, VmImage, VmImageRegistry,
+};
+pub use vmstore::{
+    load_vm_registry_file, save_vm_registry_file, VmRegistry, MAX_REGISTERED_VMS,
+    MAX_SHARED_FOLDERS_PER_VM, MAX_VM_REGISTRY_BYTES,
 };

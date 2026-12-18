@@ -8,7 +8,8 @@ prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--execute] | prefix plan-delete <dir> |
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
 image inspect <disk> | media inspect <install.iso> |
-profile templates | vm-plan [name] [--guest windows|linux]
+profile templates | vm registry list|add|remove|show <registry.txt> |
+vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name>
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] |
@@ -85,7 +86,17 @@ refuse to launch, and `assoc decide` stays decision-only.
   host OS until a real probe lands, manual/no plan), and TCG.
   Shared folders reject sensitive host roots (`/`, `/etc`, a whole
   home) and argv-unsafe paths; no shares means no host filesystem
-  access by default. Clipboard policy (direction + 1 MiB cap),
+  access by default. Specs persist in a VM registry
+  (`vmstore.rs`, CLI `vm registry list|add|remove|show
+  <registry.txt>`, `vm-plan --registry <registry.txt> <name>`):
+  guest, vCPUs/RAM/disk, network, seamless toggles, and shared
+  folders round-trip as capped text, re-validated with the same
+  structural rules on add and on load (duplicate names and
+  sensitive-root shares refused; malformed lines skipped and
+  counted), saved atomically at 0600 with symlinked targets
+  refused; list/show never create the file and remove
+  unregisters only. A stored spec is not proof the disk or
+  guest was ever installed. Clipboard policy (direction + 1 MiB cap),
   per-guest-window lifecycle, and snapshot/rollback gating on a
   stopped VM are modeled; enforcement lives in the guest agent.
 
