@@ -1311,6 +1311,7 @@ mod tests {
             date_unix: NOW,
             attachments: Vec::new(),
             pgp_mime_content_type: None,
+            imip_content_type: None,
             autocrypt_header: None,
         };
         let mut q = QueuedMessage::new("q1", "acct", "d1", &msg, NOW).unwrap();

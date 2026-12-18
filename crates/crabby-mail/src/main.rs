@@ -110,6 +110,112 @@ fn load_autocrypt_peers() -> AutocryptPeers {
         .unwrap_or_default()
 }
 
+/// Leap-17 own mutual-preference toggle, persisted next to
+/// the peer state. Default off (nopref).
+fn load_autocrypt_preference() -> AutocryptPreference {
+    let path = app_data_dir().join("autocrypt-preference.txt");
+    std::fs::read_to_string(&path)
+        .map(|t| AutocryptPreference::deserialize(&t))
+        .unwrap_or_default()
+}
+
+fn save_autocrypt_preference(pref: AutocryptPreference) {
+    let dir = app_data_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let tmp = dir.join("autocrypt-preference.txt.tmp");
+        if std::fs::write(&tmp, pref.serialize()).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("autocrypt-preference.txt"));
+        }
+    }
+}
+
+/// Leap-17 harvest watermark: already-processed Autocrypt
+/// headers are skipped on later receipt sweeps.
+fn load_harvest_watermark() -> HarvestWatermark {
+    let path = app_data_dir().join("autocrypt-harvest-watermark.txt");
+    std::fs::read_to_string(&path)
+        .map(|t| HarvestWatermark::deserialize(&t))
+        .unwrap_or_default()
+}
+
+fn save_harvest_watermark(watermark: &HarvestWatermark) {
+    let dir = app_data_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let tmp = dir.join("autocrypt-harvest-watermark.txt.tmp");
+        if std::fs::write(&tmp, watermark.serialize()).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("autocrypt-harvest-watermark.txt"));
+        }
+    }
+}
+
+/// Where a Calendar iTIP reply handoff is looked for by the
+/// key dialog's iTIP button: `CRABBY_ITIP_HANDOFF` when set,
+/// else `itip-reply.handoff` in the Mail app-data dir.
+fn itip_handoff_path() -> std::path::PathBuf {
+    std::env::var("CRABBY_ITIP_HANDOFF")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| app_data_dir().join("itip-reply.handoff"))
+}
+
+/// Leap-17: consume a Calendar iTIP `ReadyToQueue` handoff
+/// into the Outbox from the command line:
+/// `crabby-mail --queue-itip-reply <handoff-file>` reviews
+/// and queues nothing; adding `--confirm-itip-queue` is the
+/// explicit Mail-side confirmation that queues it (sending
+/// still waits for SMTP acceptance on the next sync).
+fn itip_cli(args: &[String]) -> Option<i32> {
+    if args.first().map(|s| s.as_str()) != Some("--queue-itip-reply") {
+        return None;
+    }
+    let confirmed = args.iter().any(|a| a == "--confirm-itip-queue");
+    let result: Result<String, String> = (|| {
+        let file = args
+            .get(1)
+            .filter(|a| !a.starts_with("--"))
+            .ok_or("usage: --queue-itip-reply <handoff-file> [--confirm-itip-queue]")?;
+        let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+        let request = parse_itip_handoff(&text)?;
+        let store_path = store_path_in(&app_data_dir());
+        let (mut store, _note) = load_or_seed(&store_path, || demo_mailbox(now_unix()));
+        let account = store
+            .active_account()
+            .or_else(|| store.accounts.first())
+            .cloned()
+            .ok_or("no mail account exists to queue the scheduling reply from")?;
+        if !account_is_configured(Some(&account)) {
+            return Err(format!(
+                "scheduling reply is ready but NOT queued: account {} is not configured in Crabby Mail. Configure it, then re-run with --confirm-itip-queue.",
+                account.email
+            ));
+        }
+        request.validate(&account.email)?;
+        if !confirmed {
+            return Ok(format!(
+                "Scheduling reply ({}) for event {} to {} is ready to queue. Nothing was queued or sent. Re-run with --confirm-itip-queue to queue it in the Outbox.",
+                request.method.to_ascii_uppercase(),
+                request.uid,
+                request.to
+            ));
+        }
+        let from = Address::new(Some(&account.display_name), &account.email);
+        let outcome = queue_itip_reply(&mut store, &account.id, from, &request, true, now_unix())?;
+        store
+            .save_to_path(&store_path)
+            .map_err(|e| format!("queued in memory but could not save store: {e}"))?;
+        Ok(outcome.detail)
+    })();
+    match result {
+        Ok(out) => {
+            println!("{out}");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("crabby-mail: {e}");
+            Some(2)
+        }
+    }
+}
+
 fn save_autocrypt_peers(peers: &AutocryptPeers) {
     let dir = app_data_dir();
     if std::fs::create_dir_all(&dir).is_ok() {
@@ -503,6 +609,15 @@ struct App {
     key_manager: KeyManager,
     /// Leap-16 Autocrypt peer state (harvested on receipt).
     autocrypt_peers: AutocryptPeers,
+    /// Leap-17 harvest watermark (skip already-processed
+    /// Autocrypt headers on receipt sweeps).
+    harvest_watermark: HarvestWatermark,
+    /// Leap-17 background WKD/keyserver fetch result:
+    /// (report or honest failure, updated keyring clone).
+    lookup_rx: Option<Receiver<(Result<KeyLookupFetchReport, String>, Keyring)>>,
+    /// Leap-17 iTIP handoff reviewed in the dialog and
+    /// awaiting the confirming second click to queue.
+    itip_armed: Option<ItipQueueRequest>,
 }
 
 impl App {
@@ -605,12 +720,26 @@ impl App {
             pgp_revealed: None,
             pgp_cache: RefCell::new(None),
             keys_open: false,
-            key_manager: KeyManager::new(),
+            key_manager: {
+                let mut mgr = KeyManager::new();
+                mgr.pager.per_page = 4;
+                if persist {
+                    mgr.own_prefer_encrypt = load_autocrypt_preference().prefer_encrypt;
+                }
+                mgr
+            },
             autocrypt_peers: if persist {
                 load_autocrypt_peers()
             } else {
                 AutocryptPeers::new()
             },
+            harvest_watermark: if persist {
+                load_harvest_watermark()
+            } else {
+                HarvestWatermark::new()
+            },
+            lookup_rx: None,
+            itip_armed: None,
         }
     }
 
@@ -835,19 +964,21 @@ impl App {
                 // newly received mail (stored header fields).
                 // Imported keys are unverified; failures are
                 // reported, never silently trusted.
-                let harvested = harvest_store(
+                let harvested = harvest_store_watermarked(
                     &self.store.messages,
                     &mut self.keyring,
                     &mut self.autocrypt_peers,
+                    &mut self.harvest_watermark,
                     now_unix().max(0) as u32,
                 );
                 let imported = harvested
                     .iter()
                     .filter(|h| h.action == HarvestAction::Imported)
                     .count();
-                if imported > 0 && self.persist {
+                if self.persist && !harvested.is_empty() {
                     let _ = save_keyring(&self.keyring);
                     save_autocrypt_peers(&self.autocrypt_peers);
+                    save_harvest_watermark(&self.harvest_watermark);
                 }
                 let account_id = self.account_id.clone();
                 self.session
@@ -2202,14 +2333,16 @@ impl App {
     /// the undo window, or Send now).
     fn queue_draft_now(&mut self, draft: ComposeDraft) {
         let mut outgoing = OutgoingMessage::from_draft(&draft, self.from_address(), now_unix());
-        // Leap-16: distribute our public key via Autocrypt on
-        // outgoing mail when we hold an own key. Preference
-        // stays nopref until the user opts into mutual in the
-        // key dialog (no silent encryption expectation).
+        // Leap-16/17: distribute our public key via
+        // Autocrypt on outgoing mail when we hold an own
+        // key, carrying the user's mutual-preference toggle
+        // from the key dialog (off/nopref by default; no
+        // silent encryption expectation).
         let now = now_unix().max(0) as u32;
         if let Some(own) = self.keyring.own_signing_key(now) {
             let from = self.from_address().email;
-            outgoing.autocrypt_header = build_autocrypt_header(own, &from, false).ok();
+            outgoing.autocrypt_header =
+                build_autocrypt_header(own, &from, self.key_manager.own_prefer_encrypt).ok();
         }
         match QueuedMessage::new(
             &format!("queue-{}", draft.id),
@@ -2252,6 +2385,281 @@ impl App {
         } else {
             self.status = "Queued in Outbox - configure an account via Account to send.".into();
         }
+    }
+
+    /// Leap-17: flip the own Autocrypt mutual-preference
+    /// toggle and persist it. This only changes the header
+    /// we send and the recommendation table; it never
+    /// auto-encrypts anything.
+    fn toggle_mutual_preference(&mut self) {
+        self.key_manager.own_prefer_encrypt = !self.key_manager.own_prefer_encrypt;
+        let pref = AutocryptPreference {
+            prefer_encrypt: self.key_manager.own_prefer_encrypt,
+        };
+        if self.persist {
+            save_autocrypt_preference(pref);
+        }
+        self.key_manager.notice = format!(
+            "Autocrypt preference: {}. Outgoing mail now carries prefer-encrypt={} with your key.",
+            pref.label(),
+            pref.header_value()
+        );
+        self.status = self.key_manager.notice.clone();
+    }
+
+    fn save_keyring_notice(&mut self) -> bool {
+        if !self.persist {
+            return true;
+        }
+        match save_keyring(&self.keyring) {
+            Ok(_) => true,
+            Err(e) => {
+                self.key_manager.notice = format!("Keyring changed in memory but not saved: {e}");
+                self.status = self.key_manager.notice.clone();
+                false
+            }
+        }
+    }
+
+    /// Leap-17 key-dialog form action (Generate / Import /
+    /// Lookup review+confirm), dispatched by the dialog's
+    /// action button and Enter.
+    fn keys_form_action(&mut self) {
+        let now = now_unix().max(0) as u32;
+        match self.key_manager.form.mode {
+            KeyFormMode::List => self.itip_dialog_action(),
+            KeyFormMode::Generate => {
+                // Kept only to unlock the new key for this
+                // session after the protected keyring saves.
+                let passphrase = self.key_manager.form.passphrase.clone();
+                match self.key_manager.form.generate_into(&mut self.keyring, now) {
+                    Ok(fingerprint) => {
+                        if self.save_keyring_notice() {
+                            if let Some(key) = self.keyring.by_fingerprint_mut(&fingerprint) {
+                                let _ = unlock_key(key, passphrase.as_bytes());
+                            }
+                            let rows = key_rows(&self.keyring, now);
+                            if let Some(i) = rows.iter().position(|r| r.fingerprint == fingerprint)
+                            {
+                                self.key_manager.select(i, rows.len());
+                            }
+                            self.key_manager.notice = format!(
+                                "Generated own key {} (secret stored passphrase-protected, unlocked for this session). Share the public key via Export public.",
+                                fingerprint_grouped(
+                                    &self
+                                        .keyring
+                                        .by_fingerprint(&fingerprint)
+                                        .map(|k| k.primary.fingerprint)
+                                        .unwrap_or([0u8; 20])
+                                )
+                            );
+                        }
+                    }
+                    Err(e) => self.key_manager.notice = e,
+                }
+                self.status = self.key_manager.notice.clone();
+            }
+            KeyFormMode::Import => {
+                let raw = self.key_manager.form.import_path.trim().to_string();
+                if raw.is_empty() {
+                    self.key_manager.notice =
+                        "Type the path of a key file (.asc), then Import key.".into();
+                    self.status = self.key_manager.notice.clone();
+                    return;
+                }
+                let path = if let Some(rest) = raw.strip_prefix("~/") {
+                    std::env::var("HOME")
+                        .map(|h| std::path::PathBuf::from(h).join(rest))
+                        .unwrap_or_else(|_| std::path::PathBuf::from(&raw))
+                } else {
+                    std::path::PathBuf::from(&raw)
+                };
+                match std::fs::read(&path) {
+                    Ok(data) => match self
+                        .key_manager
+                        .form
+                        .import_bytes_into(&data, &mut self.keyring)
+                    {
+                        Ok(summary) => {
+                            if self.save_keyring_notice() {
+                                self.key_manager.notice = summary;
+                            }
+                        }
+                        Err(e) => self.key_manager.notice = e,
+                    },
+                    Err(e) => {
+                        self.key_manager.notice = format!("Could not read {}: {e}", path.display())
+                    }
+                }
+                self.status = self.key_manager.notice.clone();
+            }
+            KeyFormMode::Lookup => {
+                if self.lookup_rx.is_some() {
+                    self.key_manager.notice =
+                        "A key lookup is already running; wait for it to finish.".into();
+                    self.status = self.key_manager.notice.clone();
+                    return;
+                }
+                if self.key_manager.form.lookup_armed_url.is_none() {
+                    // First click only reviews: no network.
+                    match self.key_manager.form.arm_lookup() {
+                        Ok(plan) => {
+                            self.key_manager.notice = format!(
+                                "Review lookup: {} via {} would query {} - a lookup tells that server whose key you want. No request has been made. Click Confirm fetch to run it over HTTPS; the returned key is validated and imported unverified.",
+                                plan.query,
+                                plan.source.label(),
+                                plan.url
+                            );
+                        }
+                        Err(e) => self.key_manager.notice = e,
+                    }
+                    self.status = self.key_manager.notice.clone();
+                    return;
+                }
+                // Second click: confirmed fetch on a worker
+                // thread (WKD advanced falls back to direct,
+                // then keyserver; other sources fetch alone).
+                let source = self.key_manager.form.lookup_source;
+                let query = self.key_manager.form.lookup_query.clone();
+                match self.key_manager.form.confirm_lookup() {
+                    Ok(_plan) => {
+                        let plans = if source == LookupSource::WkdAdvanced {
+                            plan_key_lookup_chain(&query, None, true)
+                        } else {
+                            plan_key_lookup(&query, source, None, true).map(|p| vec![p])
+                        };
+                        match plans {
+                            Ok(plans) => {
+                                let mut ring = self.keyring.clone();
+                                let (tx, rx) = channel();
+                                self.lookup_rx = Some(rx);
+                                self.key_manager.notice = format!(
+                                    "Fetching key for {query} over HTTPS (user-confirmed lookup)..."
+                                );
+                                self.status = self.key_manager.notice.clone();
+                                std::thread::spawn(move || {
+                                    let result = fetch_key_lookup_chain(
+                                        &plans,
+                                        &HttpsKeyFetchTransport,
+                                        &mut ring,
+                                        now,
+                                    );
+                                    let _ = tx.send((result, ring));
+                                });
+                            }
+                            Err(e) => {
+                                self.key_manager.notice = e;
+                                self.status = self.key_manager.notice.clone();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.key_manager.notice = e;
+                        self.status = self.key_manager.notice.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collect a finished background key lookup, if any.
+    fn poll_lookup(&mut self) -> bool {
+        let Some(rx) = &self.lookup_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((result, ring)) => {
+                self.lookup_rx = None;
+                self.key_manager.form.lookup_confirmed = false;
+                self.key_manager.form.lookup_armed_url = None;
+                match result {
+                    Ok(report) => {
+                        self.keyring = ring;
+                        if self.save_keyring_notice() {
+                            let rows = key_rows(&self.keyring, now_unix().max(0) as u32);
+                            if let Some(i) = rows
+                                .iter()
+                                .position(|r| r.fingerprint == report.fingerprint)
+                            {
+                                self.key_manager.select(i, rows.len());
+                            }
+                            self.key_manager.form.mode = KeyFormMode::List;
+                            self.key_manager.notice = report.detail;
+                        }
+                    }
+                    Err(e) => {
+                        self.key_manager.notice = e;
+                    }
+                }
+                self.status = self.key_manager.notice.clone();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.lookup_rx = None;
+                self.key_manager.notice =
+                    "Key lookup worker stopped unexpectedly; nothing was imported.".into();
+                self.status = self.key_manager.notice.clone();
+                true
+            }
+        }
+    }
+
+    /// Leap-17 iTIP reply button: first click reviews the
+    /// Calendar handoff (queues nothing), second click is
+    /// the Mail-side confirmation that queues it into the
+    /// Outbox. Sending still waits for SMTP acceptance.
+    fn itip_dialog_action(&mut self) {
+        if let Some(request) = self.itip_armed.take() {
+            let from = self.from_address();
+            match queue_itip_reply(
+                &mut self.store,
+                &self.account_id.clone(),
+                from,
+                &request,
+                true,
+                now_unix(),
+            ) {
+                Ok(outcome) => {
+                    self.save();
+                    if self.persist {
+                        let path = itip_handoff_path();
+                        let _ = std::fs::rename(&path, path.with_extension("handoff.queued"));
+                    }
+                    self.refresh_session();
+                    self.key_manager.notice = outcome.detail;
+                }
+                Err(e) => self.key_manager.notice = e,
+            }
+            self.status = self.key_manager.notice.clone();
+            return;
+        }
+        let path = itip_handoff_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match parse_itip_handoff(&text) {
+                Ok(request) => match request.validate(&self.from_address().email) {
+                    Ok(()) => {
+                        self.key_manager.notice = format!(
+                            "Review scheduling reply ({}): event {} to {} - subject {:?}. Nothing is queued yet. Click Queue iTIP reply again to queue it in the Outbox; it is sent only when the SMTP server accepts it.",
+                            request.method.to_ascii_uppercase(),
+                            request.uid,
+                            request.to,
+                            request.subject
+                        );
+                        self.itip_armed = Some(request);
+                    }
+                    Err(e) => self.key_manager.notice = e,
+                },
+                Err(e) => self.key_manager.notice = e,
+            },
+            Err(_) => {
+                self.key_manager.notice = format!(
+                    "No Calendar iTIP reply handoff found at {}. Calendar writes one when an imported invitation owes a reply; or run: crabby-mail --queue-itip-reply <handoff-file> --confirm-itip-queue",
+                    path.display()
+                );
+            }
+        }
+        self.status = self.key_manager.notice.clone();
     }
 
     /// Attach the file named in the compose attach-path field.
@@ -4733,27 +5141,69 @@ fn setup_field_mut<'a>(form: &'a mut AccountSetupForm, field: usize) -> &'a mut 
     }
 }
 
-// ---------- OpenPGP key-management dialog (Leap-16) ----------
+// ---------- OpenPGP key-management dialog (Leap-16/17) ----------
 
 fn keys_card(w: f32, h: f32) -> Rect {
-    let cw = 820.0f32.min(w - 48.0);
-    let ch = 600.0f32.min(h - 48.0);
+    let cw = 860.0f32.min(w - 48.0);
+    let ch = 660.0f32.min(h - 48.0);
     Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
 }
 
-/// (row rects for up to 6 visible keys, action buttons:
-/// Verify, Unverify, Export public, Lookup (WKD plan),
-/// Remove, Close)
-fn keys_rects(card: Rect, row_count: usize) -> (Vec<Rect>, [Rect; 6]) {
+/// (visible row rects for the current page, primary buttons:
+/// Verify, Unverify, Export public, Lookup, Remove, Close;
+/// secondary buttons: Generate, Import, Mutual toggle,
+/// Prev page, Next page, form/iTIP action)
+fn keys_rects(card: Rect, visible_rows: usize) -> (Vec<Rect>, [Rect; 6], [Rect; 6]) {
     let x = card.x() + 28.0;
     let w = card.width() - 56.0;
-    let rows = (0..row_count.min(6))
-        .map(|i| Rect::new(x, card.y() + 104.0 + i as f32 * 58.0, w, 50.0))
+    let rows = (0..visible_rows.min(4))
+        .map(|i| Rect::new(x, card.y() + 92.0 + i as f32 * 58.0, w, 50.0))
         .collect();
-    let by = card.bottom() - 60.0;
     let bw = (w - 5.0 * 10.0) / 6.0;
-    let buttons = std::array::from_fn(|i| Rect::new(x + i as f32 * (bw + 10.0), by, bw, 38.0));
-    (rows, buttons)
+    let secondary = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 110.0, bw, 36.0)
+    });
+    let primary = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0)
+    });
+    (rows, primary, secondary)
+}
+
+/// Form field rects inside the panel below the key list.
+fn keys_form_rects(card: Rect, field_count: usize) -> Vec<Rect> {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    (0..field_count)
+        .map(|i| Rect::new(x, card.y() + 392.0 + i as f32 * 44.0, w, 36.0))
+        .collect()
+}
+
+/// Lookup-source cycle button (lookup form only).
+fn keys_source_rect(card: Rect) -> Rect {
+    Rect::new(card.right() - 288.0, card.y() + 338.0, 260.0, 34.0)
+}
+
+fn keys_action_label(app: &App) -> &'static str {
+    match app.key_manager.form.mode {
+        KeyFormMode::List => {
+            if app.itip_armed.is_some() {
+                "Queue iTIP reply"
+            } else {
+                "iTIP reply"
+            }
+        }
+        KeyFormMode::Generate => "Generate key",
+        KeyFormMode::Import => "Import key",
+        KeyFormMode::Lookup => {
+            if app.lookup_rx.is_some() {
+                "Fetching..."
+            } else if app.key_manager.form.lookup_armed_url.is_some() {
+                "Confirm fetch"
+            } else {
+                "Review lookup"
+            }
+        }
+    }
 }
 
 fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -4781,7 +5231,7 @@ fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     text.draw(
         p,
         &text.fit(
-            "Harvested keys stay unverified until you check a fingerprint out of band.",
+            "Harvested and fetched keys stay unverified until you check a fingerprint out of band.",
             12.5,
             card.width() - 56.0,
         ),
@@ -4804,26 +5254,29 @@ fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 
     let rows = key_rows(&app.keyring, now_unix().max(0) as u32);
-    let (row_rects, buttons) = keys_rects(card, rows.len());
+    let (start, end) = app.key_manager.pager.range(rows.len());
+    let (row_rects, buttons, secondary) = keys_rects(card, end - start);
     if rows.is_empty() {
         text.draw(
             p,
-            "Keyring is empty. Generate one with: crabby-mail --pgp-generate \"Your Name\" you@example.com",
+            "Keyring is empty. Use Generate below to create your own key, or Import for a key file.",
             card.x() + 28.0,
-            card.y() + 140.0,
+            card.y() + 128.0,
             13.5,
             t.text_muted,
         );
         text.draw(
             p,
-            "Peer keys also arrive automatically (unverified) from Autocrypt headers on received mail.",
+            "Peer keys also arrive (unverified) from Autocrypt headers, or via a confirmed WKD/keyserver lookup.",
             card.x() + 28.0,
-            card.y() + 166.0,
+            card.y() + 154.0,
             13.5,
             t.text_muted,
         );
     }
-    for (i, (row, rect)) in rows.iter().zip(&row_rects).enumerate() {
+    for (offset, rect) in row_rects.iter().enumerate() {
+        let i = start + offset;
+        let row = &rows[i];
         let selected = i == app.key_manager.selected.min(rows.len().saturating_sub(1));
         p.rounded_rect(
             *rect,
@@ -4877,26 +5330,36 @@ fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             t.text_muted,
         );
     }
-    if rows.len() > row_rects.len() {
-        text.draw(
-            p,
-            &format!(
-                "... and {} more key(s); use Up/Down to move",
-                rows.len() - row_rects.len()
-            ),
-            card.x() + 28.0,
-            card.y() + 104.0 + row_rects.len() as f32 * 58.0 + 16.0,
-            12.0,
-            t.text_muted,
-        );
-    }
+    // Pager + preference status line under the list.
+    text.draw(
+        p,
+        &format!(
+            "{}   Autocrypt preference: {}",
+            app.key_manager.pager.label(rows.len()),
+            AutocryptPreference {
+                prefer_encrypt: app.key_manager.own_prefer_encrypt
+            }
+            .label()
+        ),
+        card.x() + 28.0,
+        card.y() + 92.0 + 4.0 * 58.0 + 6.0,
+        12.0,
+        t.text_muted,
+    );
 
-    // Selected-key detail panel (fills the dialog and shows
-    // exactly what Verify would be trusting).
-    if let Some(row) = rows.get(app.key_manager.selected.min(rows.len().saturating_sub(1))) {
-        let dy = card.y() + 104.0 + row_rects.len() as f32 * 58.0 + 26.0;
-        if dy < card.bottom() - 150.0 {
-            text.draw_bold(p, "Selected key", card.x() + 28.0, dy, 13.5, t.text);
+    let panel_y = card.y() + 92.0 + 4.0 * 58.0 + 22.0;
+    if app.key_manager.form.mode == KeyFormMode::List {
+        // Selected-key detail panel (exactly what Verify
+        // would be trusting).
+        if let Some(row) = rows.get(app.key_manager.selected.min(rows.len().saturating_sub(1))) {
+            text.draw_bold(
+                p,
+                "Selected key",
+                card.x() + 28.0,
+                panel_y + 14.0,
+                13.5,
+                t.text,
+            );
             let peer_note = row
                 .emails
                 .first()
@@ -4927,42 +5390,121 @@ fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     if row.can_encrypt { "encrypt" } else { "" }
                 ),
                 peer_note,
-                "Outgoing mail carries your Autocrypt header when an own key exists.".into(),
             ];
             for (i, line) in lines.iter().enumerate() {
                 text.draw(
                     p,
                     &text.fit(line, 12.5, card.width() - 56.0),
                     card.x() + 28.0,
-                    dy + 24.0 + i as f32 * 20.0,
+                    panel_y + 38.0 + i as f32 * 20.0,
                     12.5,
                     t.text_muted,
                 );
             }
         }
-    }
-
-    // Notice / exported armor area above the buttons.
-    let notice_y = card.bottom() - 118.0;
-    if let Some(armor) = &app.key_manager.exported_public_key {
-        let mut ly = notice_y - 64.0;
-        for line in armor.lines().take(4) {
+    } else {
+        // Generate / Import / Lookup form panel.
+        let form = &app.key_manager.form;
+        text.draw_bold(
+            p,
+            form.mode.label(),
+            card.x() + 28.0,
+            panel_y + 14.0,
+            13.5,
+            t.text,
+        );
+        if form.mode == KeyFormMode::Lookup {
+            let rect = keys_source_rect(card);
+            button(
+                text,
+                p,
+                rect,
+                &format!("Source: {}", form.lookup_source.label()),
+                suite::Btn::Normal,
+                app.hover,
+                app.theme.kind,
+            );
+        }
+        for (i, rect) in keys_form_rects(card, form.field_count()).iter().enumerate() {
+            let focused = i == form.field;
+            p.rounded_rect(*rect, 9.0, t.dialog_card());
+            p.border(
+                *rect,
+                9.0,
+                if focused { 1.6 } else { 1.0 },
+                if focused { BRAND } else { t.border },
+            );
+            let label = form.field_label(i);
+            let value = form.field_value(i);
+            let shown = if value.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label}: {value}")
+            };
             text.draw(
                 p,
-                &text.fit(line, 11.0, card.width() - 56.0),
+                &text.fit(&shown, 13.0, rect.width() - 24.0),
+                rect.x() + 12.0,
+                rect.y() + 23.0,
+                13.0,
+                if value.is_empty() {
+                    t.text_muted
+                } else {
+                    t.text
+                },
+            );
+        }
+        let hint = match form.mode {
+            KeyFormMode::Generate => {
+                "Tab moves between fields. The secret key is stored passphrase-protected; the passphrase is never saved."
+            }
+            KeyFormMode::Import => {
+                "Public keys import unverified. A secret-key file needs the passphrase field so it is stored protected."
+            }
+            KeyFormMode::Lookup => {
+                "Review shows the exact URL first; only Confirm fetch makes an HTTPS request. Fetched keys import unverified."
+            }
+            KeyFormMode::List => "",
+        };
+        if app.key_manager.notice.is_empty() {
+            text.draw(
+                p,
+                &text.fit(hint, 12.0, card.width() - 56.0),
                 card.x() + 28.0,
-                ly,
-                11.0,
+                card.bottom() - 126.0,
+                12.0,
                 t.text_muted,
             );
-            ly += 15.0;
+        }
+    }
+
+    // Notice / exported armor above the buttons (list mode).
+    if app.key_manager.form.mode == KeyFormMode::List {
+        if let Some(armor) = &app.key_manager.exported_public_key {
+            let mut ly = card.bottom() - 176.0;
+            for line in armor.lines().take(1) {
+                text.draw(
+                    p,
+                    &text.fit(line, 11.0, card.width() - 56.0),
+                    card.x() + 28.0,
+                    ly,
+                    11.0,
+                    t.text_muted,
+                );
+                ly += 15.0;
+            }
         }
     }
     if !app.key_manager.notice.is_empty() {
+        let (notice_y, max_lines) = if app.key_manager.form.mode == KeyFormMode::List {
+            (card.bottom() - 158.0, 3)
+        } else {
+            (card.bottom() - 140.0, 2)
+        };
         for (i, line) in text
             .wrap(&app.key_manager.notice, 12.5, card.width() - 56.0)
             .iter()
-            .take(3)
+            .take(max_lines)
             .enumerate()
         {
             text.draw(
@@ -4976,11 +5518,42 @@ fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         }
     }
 
+    let secondary_labels = [
+        "Generate",
+        "Import",
+        if app.key_manager.own_prefer_encrypt {
+            "Mutual: on"
+        } else {
+            "Mutual: off"
+        },
+        "Prev page",
+        "Next page",
+        keys_action_label(app),
+    ];
+    for (i, (rect, label)) in secondary.iter().zip(secondary_labels).enumerate() {
+        let active = (i == 0 && app.key_manager.form.mode == KeyFormMode::Generate)
+            || (i == 1 && app.key_manager.form.mode == KeyFormMode::Import)
+            || (i == 2 && app.key_manager.own_prefer_encrypt)
+            || i == 5;
+        button(
+            text,
+            p,
+            *rect,
+            label,
+            if active {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
+    }
     let labels = [
         "Verify",
         "Unverify",
         "Export public",
-        "Lookup plan",
+        "Lookup",
         if app.key_manager.confirm_remove {
             "Confirm remove"
         } else {
@@ -5694,8 +6267,10 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
     if app.keys_open {
         let card = keys_card(w, h);
         let rows = key_rows(&app.keyring, now_unix().max(0) as u32);
-        let (row_rects, buttons) = keys_rects(card, rows.len());
-        for (i, r) in row_rects.iter().enumerate() {
+        let (start, end) = app.key_manager.pager.range(rows.len());
+        let (row_rects, buttons, secondary) = keys_rects(card, end - start);
+        for (offset, r) in row_rects.iter().enumerate() {
+            let i = start + offset;
             hits.push_semantic(
                 *r,
                 format!("key-row-{i}"),
@@ -5708,11 +6283,57 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
                 .group("keys"),
             );
         }
+        if app.key_manager.form.mode != KeyFormMode::List {
+            for (i, r) in keys_form_rects(card, app.key_manager.form.field_count())
+                .iter()
+                .enumerate()
+            {
+                btn(
+                    &mut hits,
+                    *r,
+                    format!("keys-field-{i}"),
+                    app.key_manager.form.field_label(i).to_string(),
+                );
+            }
+            if app.key_manager.form.mode == KeyFormMode::Lookup {
+                btn(
+                    &mut hits,
+                    keys_source_rect(card),
+                    "keys-lookup-source".into(),
+                    format!(
+                        "Lookup source: {}",
+                        app.key_manager.form.lookup_source.label()
+                    ),
+                );
+            }
+        }
+        for (i, label) in [
+            "Generate own key",
+            "Import key file",
+            if app.key_manager.own_prefer_encrypt {
+                "Autocrypt mutual preference on"
+            } else {
+                "Autocrypt mutual preference off"
+            },
+            "Previous keys page",
+            "Next keys page",
+            keys_action_label(app),
+        ]
+        .iter()
+        .enumerate()
+        {
+            btn(
+                &mut hits,
+                secondary[i],
+                format!("keys-secondary-{i}"),
+                label.to_string(),
+            );
+        }
         for (i, label) in [
             "Verify key",
             "Unverify key",
             "Export public key",
-            "Plan WKD lookup",
+            "Look up key via WKD or keyserver",
             "Remove key",
             "Close key dialog",
         ]
@@ -6186,10 +6807,77 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if app.keys_open {
         let card = keys_card(w, h);
         let rows = key_rows(&app.keyring, now_unix().max(0) as u32);
-        let (row_rects, buttons) = keys_rects(card, rows.len());
-        for (i, r) in row_rects.iter().enumerate() {
+        let (start, end) = app.key_manager.pager.range(rows.len());
+        let (row_rects, buttons, secondary) = keys_rects(card, end - start);
+        for (offset, r) in row_rects.iter().enumerate() {
             if r.contains(pt) {
-                app.key_manager.select(i, rows.len());
+                app.key_manager.select(start + offset, rows.len());
+                return;
+            }
+        }
+        // Form fields + lookup source selector.
+        if app.key_manager.form.mode != KeyFormMode::List {
+            for (i, r) in keys_form_rects(card, app.key_manager.form.field_count())
+                .iter()
+                .enumerate()
+            {
+                if r.contains(pt) {
+                    app.key_manager.form.field = i;
+                    return;
+                }
+            }
+            if app.key_manager.form.mode == KeyFormMode::Lookup
+                && keys_source_rect(card).contains(pt)
+            {
+                app.key_manager.form.cycle_lookup_source();
+                app.key_manager.notice = format!(
+                    "Lookup source: {}. Review the lookup to see the exact URL before any fetch.",
+                    app.key_manager.form.lookup_source.label()
+                );
+                app.status = app.key_manager.notice.clone();
+                return;
+            }
+        }
+        for (i, r) in secondary.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 | 1 => {
+                        let mode = if i == 0 {
+                            KeyFormMode::Generate
+                        } else {
+                            KeyFormMode::Import
+                        };
+                        if app.key_manager.form.mode == mode {
+                            app.key_manager.form.close();
+                        } else {
+                            let prefill = app.from_address().email;
+                            app.key_manager.form.open(mode, Some(&prefill));
+                            app.key_manager.notice = match mode {
+                                KeyFormMode::Generate => {
+                                    "Generate your own OpenPGP key. The secret is stored passphrase-protected.".into()
+                                }
+                                _ => {
+                                    "Import a key file. Peer keys stay unverified until you check a fingerprint out of band.".into()
+                                }
+                            };
+                        }
+                        app.status = app.key_manager.notice.clone();
+                    }
+                    2 => app.toggle_mutual_preference(),
+                    3 => {
+                        if app.key_manager.pager.prev_page(rows.len()) {
+                            let (s, _) = app.key_manager.pager.range(rows.len());
+                            app.key_manager.selected = s;
+                        }
+                    }
+                    4 => {
+                        if app.key_manager.pager.next_page(rows.len()) {
+                            let (s, _) = app.key_manager.pager.range(rows.len());
+                            app.key_manager.selected = s;
+                        }
+                    }
+                    _ => app.keys_form_action(),
+                }
                 return;
             }
         }
@@ -6209,47 +6897,38 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                             &mut app.keyring,
                             now_unix().max(0) as u32,
                         );
-                        if changed && app.persist {
-                            match save_keyring(&app.keyring) {
-                                Ok(_) => {}
-                                Err(e) => {
-                                    app.key_manager.notice =
-                                        format!("Keyring changed in memory but not saved: {e}")
-                                }
-                            }
+                        if changed {
+                            app.save_keyring_notice();
+                            app.key_manager.pager.clamp(app.keyring.keys.len());
                         }
                         app.status = app.key_manager.notice.clone();
                     }
                     3 => {
-                        // Lookup plan only: honest gate, no fetch.
+                        // Open the lookup form (review first,
+                        // confirmed HTTPS fetch second).
                         let email = rows
                             .get(app.key_manager.selected.min(rows.len().saturating_sub(1)))
                             .and_then(|r| r.emails.first().cloned());
-                        app.key_manager.notice = match email {
-                            Some(email) => match plan_key_lookup(
-                                &email,
-                                LookupSource::WkdAdvanced,
-                                None,
-                                false,
-                            ) {
-                                Ok(plan) => format!(
-                                    "WKD lookup for {} would query {} - {}",
-                                    plan.query, plan.url, plan.transport_gate
-                                ),
-                                Err(e) => e,
-                            },
-                            None => {
-                                "Select a key with an email address to plan a WKD lookup.".into()
-                            }
-                        };
+                        app.key_manager
+                            .form
+                            .open(KeyFormMode::Lookup, email.as_deref());
+                        app.key_manager.notice =
+                            "Look up a key via WKD or a keyserver. Review shows the exact URL; only Confirm fetch makes an HTTPS request, and the key imports unverified."
+                                .into();
                         app.status = app.key_manager.notice.clone();
                     }
-                    _ => app.keys_open = false,
+                    _ => {
+                        app.key_manager.form.close();
+                        app.itip_armed = None;
+                        app.keys_open = false;
+                    }
                 }
                 return;
             }
         }
         if !card.contains(pt) {
+            app.key_manager.form.close();
+            app.itip_armed = None;
             app.keys_open = false;
         }
         return;
@@ -6394,10 +7073,39 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
         if pgp_rects[1].contains(pt) {
+            // Leap-17: surface the Autocrypt recommendation
+            // (own mutual toggle + peer preference) when the
+            // user turns encryption on. It recommends only;
+            // encryption itself is this explicit toggle.
+            let recipients: Vec<String> = app
+                .compose
+                .as_ref()
+                .map(|state| {
+                    state
+                        .draft
+                        .to
+                        .iter()
+                        .chain(state.draft.cc.iter())
+                        .chain(state.draft.bcc.iter())
+                        .flat_map(|t| parse_address_list(t))
+                        .map(|a| a.email)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let recommendation = encryption_recommendation(
+                &recipients,
+                app.key_manager.own_prefer_encrypt,
+                &app.keyring,
+                &app.autocrypt_peers,
+                now_unix().max(0) as u32,
+            );
             if let Some(state) = &mut app.compose {
                 state.pgp_encrypt = !state.pgp_encrypt;
                 state.note = if state.pgp_encrypt {
-                    "OpenPGP encryption on: every recipient needs a key; attachments ride inside the PGP/MIME envelope.".into()
+                    format!(
+                        "OpenPGP encryption on ({}): every recipient needs a key; attachments ride inside the PGP/MIME envelope.",
+                        recommendation.label()
+                    )
                 } else {
                     "OpenPGP encryption off.".into()
                 };
@@ -6596,7 +7304,9 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.smart_open && app.import_focused {
+    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+        app.key_manager.form.push_text(s);
+    } else if app.smart_open && app.import_focused {
         app.import_path
             .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
     } else if app.setup.is_some() {
@@ -6650,7 +7360,9 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.smart_open && app.import_focused {
+    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+        app.key_manager.form.backspace();
+    } else if app.smart_open && app.import_focused {
         app.import_path.pop();
     } else if app.setup.is_some() {
         let field = app.setup.as_ref().unwrap().field;
@@ -6753,6 +7465,9 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = pgp_cli(&argv) {
+        std::process::exit(code);
+    }
+    if let Some(code) = itip_cli(&argv) {
         std::process::exit(code);
     }
     platform::enable_dpi_awareness();
@@ -6924,9 +7639,34 @@ fn main() {
                     via_gossip: false,
                 });
             }
+            for (name, email) in [
+                ("Jonas Weber", "jonas@example.com"),
+                ("Priya Nair", "priya@example.com"),
+                ("Sam Ortiz", "sam@example.com"),
+                ("Lee Park", "lee@example.com"),
+            ] {
+                if let Ok(peer) = generate_key(name, email, now, 0) {
+                    let _ = app.keyring.import(export_public_key(&peer).as_bytes());
+                }
+            }
+            app.key_manager.own_prefer_encrypt = true;
+            // Render-only form state for screenshot QA:
+            // CRABBY_MAIL_KEYS_FORM=generate|import|lookup.
+            match std::env::var("CRABBY_MAIL_KEYS_FORM").as_deref() {
+                Ok("generate") => app
+                    .key_manager
+                    .form
+                    .open(KeyFormMode::Generate, Some("demo@example.com")),
+                Ok("import") => app.key_manager.form.open(KeyFormMode::Import, None),
+                Ok("lookup") => app
+                    .key_manager
+                    .form
+                    .open(KeyFormMode::Lookup, Some("maya@example.com")),
+                _ => {}
+            }
             app.keys_open = true;
             app.key_manager.notice =
-                "Demo keyring: own key plus an unverified harvested peer key (screenshot demo)."
+                "Demo keyring: own key plus unverified peer keys, mutual preference on (screenshot demo)."
                     .into();
             app.status = "OpenPGP key management (screenshot demo, demo keys).".into();
         }
@@ -7000,7 +7740,8 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     loop {
-        let mut dirty = app.poll_sync()
+        let mut dirty = app.poll_lookup()
+            || app.poll_sync()
             || app.poll_refetch()
             || app.poll_idle()
             || app.poll_oauth()
@@ -7043,7 +7784,10 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.keys_open {
+                    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+                        app.key_manager.form.close();
+                    } else if app.keys_open {
+                        app.itip_armed = None;
                         app.keys_open = false;
                     } else if app.accounts_open {
                         app.accounts_open = false;
@@ -7064,7 +7808,9 @@ fn main() {
                 }
                 Key::Backspace => handle_backspace(&mut app),
                 Key::Tab => {
-                    if let Some(state) = &mut app.setup {
+                    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+                        app.key_manager.form.next_field();
+                    } else if let Some(state) = &mut app.setup {
                         state.field = (state.field + 1) % 9;
                     } else if let Some(state) = &mut app.compose {
                         state.field = (state.field + 1) % 6;
@@ -7079,7 +7825,9 @@ fn main() {
                     }
                 }
                 Key::Enter => {
-                    if app.smart_open && app.import_focused {
+                    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+                        app.keys_form_action();
+                    } else if app.smart_open && app.import_focused {
                         app.import_from_path();
                     } else if app.setup.is_none()
                         && app.compose.is_none()
@@ -7109,6 +7857,18 @@ fn main() {
                 Key::Up if app.keys_open => {
                     let n = app.keyring.keys.len();
                     app.key_manager.move_selection(-1, n);
+                }
+                Key::PageDown if app.keys_open => {
+                    let n = app.keyring.keys.len();
+                    if app.key_manager.pager.next_page(n) {
+                        app.key_manager.selected = app.key_manager.pager.range(n).0;
+                    }
+                }
+                Key::PageUp if app.keys_open => {
+                    let n = app.keyring.keys.len();
+                    if app.key_manager.pager.prev_page(n) {
+                        app.key_manager.selected = app.key_manager.pager.range(n).0;
+                    }
                 }
                 Key::Down if app.compose.is_none() => app.move_selection(1),
                 Key::Up if app.compose.is_none() => app.move_selection(-1),

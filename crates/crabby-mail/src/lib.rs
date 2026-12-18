@@ -162,6 +162,11 @@ pub use quota::{
     QuotaSnapshot, MAX_QUOTA_RESOURCES, MAX_QUOTA_ROOTS, MAX_QUOTA_SNAPSHOTS,
     QUOTA_STALE_AFTER_SECS,
 };
+pub mod itip_queue;
+pub use itip_queue::{
+    parse_itip_handoff, queue_itip_reply, serialize_itip_handoff, ItipQueueOutcome,
+    ItipQueueRequest, ItipQueueState, ITIP_HANDOFF_VERSION, MAX_ITIP_HANDOFF_BYTES,
+};
 pub mod openpgp;
 pub mod pgp_surface;
 pub use openpgp::{
@@ -177,11 +182,17 @@ pub use openpgp::{
     Signature as PgpSignature, Subkey, UserId,
 };
 pub use pgp_surface::{
-    build_compose_pgp_mime, build_inner_mime_part, encryption_recommendation, harvest_message,
-    harvest_store, import_fetched_key, key_rows, parse_keyserver_index, plan_key_lookup,
-    resolve_recipient_keys, wkd_url, zbase32_encode, AutocryptPeer, AutocryptPeers, ComposePgpMode,
-    EncryptionRecommendation, HarvestAction, HarvestOutcome, KeyAction, KeyLookupPlan, KeyManager,
-    KeyRow, KeyserverIndexEntry, LookupSource, MAX_AUTOCRYPT_PEERS,
+    build_compose_pgp_mime, build_inner_mime_part, build_key_get_request,
+    encryption_recommendation, fetch_key_lookup, fetch_key_lookup_chain, harvest_message,
+    harvest_message_fingerprint, harvest_store, harvest_store_watermarked, import_fetched_key,
+    key_rows, parse_key_http_response, parse_key_https_url, parse_keyserver_index, plan_key_lookup,
+    plan_key_lookup_chain, resolve_key_redirect, resolve_recipient_keys, wkd_url, zbase32_encode,
+    AutocryptPeer, AutocryptPeers, AutocryptPreference, ComposePgpMode, EncryptionRecommendation,
+    HarvestAction, HarvestOutcome, HarvestWatermark, HttpsKeyFetchTransport, KeyAction,
+    KeyFetchResponse, KeyFetchTransport, KeyFormMode, KeyFormState, KeyLookupAttempt,
+    KeyLookupFetchReport, KeyLookupPlan, KeyManager, KeyPager, KeyRow, KeyserverIndexEntry,
+    LookupSource, MAX_AUTOCRYPT_PEERS, MAX_HARVEST_WATERMARK, MAX_KEY_FETCH_BYTES,
+    MAX_KEY_FETCH_REDIRECTS,
 };
 pub mod safety;
 pub use safety::{
