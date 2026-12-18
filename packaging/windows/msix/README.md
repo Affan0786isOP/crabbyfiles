@@ -97,7 +97,7 @@ $19 individual / $99 company fees are waived). Conditions:
 ## Honest gaps before submitting
 
 - Identity values are placeholders until the name is reserved.
-- Only the core explorer ships in this package (not the 39-binary
+- Only the core explorer ships in this package (not the 40-binary
   suite); suite apps can be added as extra `<Application>` entries
   in a later submission once each is Store-ready.
 - MSIX runs per-user/non-elevated and its install folder is
