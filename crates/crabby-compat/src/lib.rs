@@ -67,7 +67,7 @@ pub use gaming::{
 };
 pub use guest_agent::{
     decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
-    SessionState,
+    SessionState, MAX_STREAM_MESSAGES,
 };
 pub use guest_transport::{serve_session, TransportReport, DEFAULT_MAX_MESSAGES};
 pub use launch::{

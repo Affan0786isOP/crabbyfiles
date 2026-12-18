@@ -55,8 +55,7 @@ fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<Option<Vec<u
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat classify <exit-code> <stderr text...>"
-    );
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat classify <exit-code> <stderr text...>"    );
     ExitCode::from(2)
 }
 
@@ -1137,19 +1136,30 @@ fn main() -> ExitCode {
             }
         }
         Some("image") if args.get(1).map(String::as_str) == Some("create") => {
-            // Dry-run creation plan only; nothing is created.
+            // Guarded creation: dry-run plan by default; --execute
+            // spawns the probed qemu-img after the executor
+            // re-checks that the destination still does not exist.
             let (Some(path), Some(size)) = (args.get(2), args.get(3)) else {
                 return usage();
             };
-            let format = match (
-                args.get(4).map(String::as_str),
-                args.get(5).map(String::as_str),
-            ) {
-                (None, None) => None,
-                (Some("--format"), Some("qcow2")) if args.len() == 6 => Some(ImageFormat::Qcow2),
-                (Some("--format"), Some("raw")) if args.len() == 6 => Some(ImageFormat::Raw),
-                _ => return usage(),
-            };
+            let mut format = None;
+            let mut execute_flag = false;
+            let mut i = 4;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--execute" => execute_flag = true,
+                    "--format" => {
+                        format = match args.get(i + 1).map(String::as_str) {
+                            Some("qcow2") => Some(ImageFormat::Qcow2),
+                            Some("raw") => Some(ImageFormat::Raw),
+                            _ => return usage(),
+                        };
+                        i += 1;
+                    }
+                    _ => return usage(),
+                }
+                i += 1;
+            }
             let dest = PathBuf::from(path);
             let format = format.unwrap_or_else(|| {
                 if path.to_ascii_lowercase().ends_with(".img")
@@ -1167,7 +1177,18 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match plan_create_image(&dest, format, size_bytes, "qemu-img") {
+            let tools = probe_tools(&roots.path_dirs);
+            let probed = tools
+                .qemu_img
+                .path
+                .as_ref()
+                .map(|f| f.to_string_lossy().into_owned());
+            if execute_flag && probed.is_none() {
+                eprintln!("{}", tools.qemu_img.describe());
+                return ExitCode::from(1);
+            }
+            let qemu_img = probed.clone().unwrap_or_else(|| "qemu-img".to_string());
+            match plan_create_image(&dest, format, size_bytes, &qemu_img) {
                 Ok(plan) => {
                     for s in &plan.steps {
                         println!("{s}");
@@ -1178,7 +1199,34 @@ fn main() -> ExitCode {
                     for w in &plan.warnings {
                         println!("warning: {w}");
                     }
-                    ExitCode::SUCCESS
+                    if probed.is_none() {
+                        // No qemu-img to validate against; the plan
+                        // above is the dry-run output.
+                        println!(
+                            "dry run: nothing created (qemu-img not found; --execute would refuse)"
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    let mode = if execute_flag {
+                        ExecMode::Execute
+                    } else {
+                        ExecMode::DryRun
+                    };
+                    match execute_image_plan(&plan, mode) {
+                        Ok(outcome) => {
+                            print_outcome(&outcome);
+                            if !execute_flag {
+                                println!(
+                                    "dry run: nothing created (pass --execute to run qemu-img)"
+                                );
+                            }
+                            outcome_exit_code(&outcome)
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            ExitCode::from(1)
+                        }
+                    }
                 }
                 Err(errors) => {
                     for e in &errors {

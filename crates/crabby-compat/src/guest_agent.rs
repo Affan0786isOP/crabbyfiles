@@ -27,6 +27,9 @@ use std::collections::BTreeSet;
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Hard frame cap regardless of policy: kind byte + body.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024 + 4096;
+/// Cap on messages materialized by [`decode_stream`], so a capture
+/// of minimum-size frames cannot expand into millions of messages.
+pub const MAX_STREAM_MESSAGES: usize = 65_536;
 pub const MAX_WINDOWS: usize = 256;
 pub const MAX_TITLE_BYTES: usize = 512;
 pub const MAX_NAME_BYTES: usize = 128;
@@ -555,11 +558,21 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
 }
 
 /// Decode a whole captured stream; the first bad frame fails
-/// the stream with its index named.
+/// the stream with its index named, and more than
+/// [`MAX_STREAM_MESSAGES`] frames are refused rather than
+/// materialized. Decoding is structural only: consumers must
+/// still run messages through [`AgentSession::accept`], which
+/// enforces negotiated caps, clipboard policy, and name/window
+/// lifecycle — a decoded message is not a trusted one.
 pub fn decode_stream(buf: &[u8]) -> Result<Vec<AgentMessage>, String> {
     let mut messages = Vec::new();
     let mut rest = buf;
     while !rest.is_empty() {
+        if messages.len() >= MAX_STREAM_MESSAGES {
+            return Err(format!(
+                "stream exceeds the {MAX_STREAM_MESSAGES}-message cap"
+            ));
+        }
         let (msg, consumed) =
             decode_frame(rest).map_err(|e| format!("frame {}: {e}", messages.len()))?;
         messages.push(msg);
@@ -843,6 +856,11 @@ mod tests {
         let mut stream = encode_message(&hello(caps::KNOWN)).unwrap();
         stream.push(0);
         assert!(decode_stream(&stream).unwrap_err().contains("frame 1"));
+        // A flood of minimum-size frames hits the message cap
+        // instead of materializing without bound.
+        let beat = encode_message(&AgentMessage::Heartbeat { seq: 1 }).unwrap();
+        let flood = beat.repeat(MAX_STREAM_MESSAGES + 1);
+        assert!(decode_stream(&flood).unwrap_err().contains("message cap"));
     }
 
     #[test]

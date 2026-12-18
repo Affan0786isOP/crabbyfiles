@@ -849,12 +849,12 @@ pub fn parse_image_size(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("size {text:?} overflows"))
 }
 
-/// Plan creating a fresh disk image (`qemu-img create`). Plan-only,
-/// like every other image operation here: nothing is created, and
-/// an existing destination (including a dangling symlink) is
-/// refused so a later executor can never overwrite a disk by
-/// following this plan. Only qcow2/raw creation is planned;
-/// VDI/VMDK are inspect-only in this subset.
+/// Plan creating a fresh disk image (`qemu-img create`). The plan
+/// itself creates nothing; execution goes through the guarded
+/// [`execute_image_plan`] (dry-run by default), which re-checks at
+/// spawn time that the destination (including a dangling symlink)
+/// still does not exist, so it can never overwrite a disk. Only
+/// qcow2/raw creation is planned; VDI/VMDK are inspect-only here.
 pub fn plan_create_image(
     dest: &Path,
     format: ImageFormat,
@@ -936,7 +936,7 @@ pub fn plan_create_image(
             size_bytes.to_string(),
         ]),
         steps: vec![
-            "Dry run: argv below is not executed by Crabby".into(),
+            "Dry run by default: argv below runs only on explicit --execute, after destination absence is re-checked".into(),
             format!(
                 "Creates a blank {} image of {} GiB; no guest OS, ISO, or licence is included",
                 format.label(),
@@ -1017,6 +1017,46 @@ pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
                 )));
             }
             require_image(&argv[4])?;
+        }
+        Some("create") if argv.len() == 6 => {
+            // Fresh image: create -f qcow2|raw <dest> <size-bytes>.
+            // Re-validate everything plan_create_image checked, so a
+            // hand-built plan cannot smuggle a tiny/huge/mislabelled
+            // disk or a relative path past the spawn gate.
+            if argv[2] != "-f" || !matches!(argv[3].as_str(), "qcow2" | "raw") {
+                return Err(bad_shape("create -f qcow2|raw <dest> <size-bytes>"));
+            }
+            let dest = Path::new(&argv[4]);
+            if !dest.is_absolute() || argv[4].chars().any(|c| c.is_control()) {
+                return Err(ExecError::InvalidPlan(format!(
+                    "image path {:?} is not an absolute, control-free path",
+                    argv[4]
+                )));
+            }
+            let format = if argv[3] == "qcow2" {
+                ImageFormat::Qcow2
+            } else {
+                ImageFormat::Raw
+            };
+            let by_ext = ImageFormat::from_extension(dest);
+            if by_ext != ImageFormat::Unknown && by_ext != format {
+                return Err(ExecError::InvalidPlan(format!(
+                    "extension implies {} but format {} was requested; refusing a mislabelled disk",
+                    by_ext.label(),
+                    format.label()
+                )));
+            }
+            let size: u64 = argv[5]
+                .parse()
+                .map_err(|_| bad_shape("create -f qcow2|raw <dest> <size-bytes>"))?;
+            if !(MIN_IMAGE_BYTES..=MAX_IMAGE_BYTES).contains(&size) || size % 512 != 0 {
+                return Err(ExecError::InvalidPlan(format!(
+                    "image size {size} is outside the {} MiB..={} TiB, 512-aligned bounds",
+                    MIN_IMAGE_BYTES / (1024 * 1024),
+                    MAX_IMAGE_BYTES / (1024 * 1024 * 1024 * 1024)
+                )));
+            }
+            require_fresh_dest(&argv[4])?;
         }
         Some("create") => {
             if argv.len() != 9
@@ -1574,7 +1614,7 @@ mod tests {
         let fake = dir.join("qemu-img");
         std::fs::write(
             &fake,
-            "#!/bin/sh\necho \"fake qemu-img: $*\"\ncase \"$1\" in create|convert) : > \"$(eval echo \\$$#)\";; esac\n",
+            "#!/bin/sh\necho \"fake qemu-img: $*\"\ncase \"$1\" in create) if [ $# -eq 5 ]; then : > \"$4\"; else : > \"$(eval echo \\$$#)\"; fi;; convert) : > \"$(eval echo \\$$#)\";; esac\n",
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1629,6 +1669,26 @@ mod tests {
         assert!(dest.is_file());
         let err = execute_image_plan(&clone, ExecMode::Execute).unwrap_err();
         assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+        // Fresh-image creation: dry-run creates nothing, execute
+        // runs qemu-img create and the destination appears, and a
+        // second execute refuses to overwrite it.
+        let fresh = dir.join("fresh.qcow2");
+        let create = plan_create_image(&fresh, ImageFormat::Qcow2, 20 << 30, &fake).unwrap();
+        assert!(matches!(
+            execute_image_plan(&create, ExecMode::DryRun).unwrap(),
+            ExecOutcome::NotRun { .. }
+        ));
+        assert!(!fresh.exists());
+        assert!(matches!(
+            execute_image_plan(&create, ExecMode::Execute).unwrap(),
+            ExecOutcome::Completed {
+                exit_code: Some(0),
+                ..
+            }
+        ));
+        assert!(fresh.is_file());
+        let err = execute_image_plan(&create, ExecMode::Execute).unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"), "{err}");
         // Hand-built hostile plans are refused before any spawn:
         // wrong program, unallowlisted subcommand, missing image,
         // overlay file-op plan (no argv).
@@ -1661,6 +1721,58 @@ mod tests {
         ])))
         .unwrap_err();
         assert!(err.to_string().contains("does not exist"), "{err}");
+        // Hand-built fresh-create plans are re-validated at the
+        // spawn gate: tiny size, mislabelled extension, relative
+        // path, and unallowlisted format all refuse.
+        for (argv, want) in [
+            (
+                vec![
+                    fake.clone(),
+                    "create".into(),
+                    "-f".into(),
+                    "qcow2".into(),
+                    dir.join("tiny.qcow2").to_string_lossy().into_owned(),
+                    "512".into(),
+                ],
+                "outside",
+            ),
+            (
+                vec![
+                    fake.clone(),
+                    "create".into(),
+                    "-f".into(),
+                    "raw".into(),
+                    dir.join("label.qcow2").to_string_lossy().into_owned(),
+                    (20u64 << 30).to_string(),
+                ],
+                "mislabelled",
+            ),
+            (
+                vec![
+                    fake.clone(),
+                    "create".into(),
+                    "-f".into(),
+                    "qcow2".into(),
+                    "relative.qcow2".into(),
+                    (20u64 << 30).to_string(),
+                ],
+                "not an absolute",
+            ),
+            (
+                vec![
+                    fake.clone(),
+                    "create".into(),
+                    "-f".into(),
+                    "vmdk".into(),
+                    dir.join("x.vmdk").to_string_lossy().into_owned(),
+                    (20u64 << 30).to_string(),
+                ],
+                "does not match",
+            ),
+        ] {
+            let err = image_command_plan(&hostile(Some(argv))).unwrap_err();
+            assert!(err.to_string().contains(want), "{want}: {err}");
+        }
         let err = image_command_plan(&hostile(None)).unwrap_err();
         assert!(err.to_string().contains("file operation"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
