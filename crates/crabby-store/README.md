@@ -210,7 +210,7 @@ facts panel shows the same plan state (verified-manifest
 pinned or honestly blocked); bus registration is still
 owed. Nothing is downloaded, copied or installed.
 
-## Install transaction journal + recovery (Leap-16)
+## Install transaction journal + recovery (Leap-16, GUI Leap-17)
 
 `src/txn.rs`: `begin_install` durably journals a pending
 install (`install-txn.txt`: app, from/to versions, pinned
@@ -223,9 +223,33 @@ installed artifact verifies against the pinned hash (records
 state), rolls back only the partial to-version when it is
 missing/corrupt, clears an already-recorded journal, and
 refuses (journal kept) on a malformed journal or a third
-recorded version. One transaction at a time. GUI install
-path wiring to begin/commit is still owed; nothing downloads
-or executes.
+recorded version. One transaction at a time. Leap-17 wired
+the GUI: verified installs/updates/rollbacks begin the
+journal before the worker starts (a pending journal refuses
+a new install), commit only after the recorded state saves
+(a failed save keeps the journal for roll-forward), abort on
+failure/cancel when nothing recoverable landed
+(`abort_install` refuses when verified bytes did land, and
+the GUI then recovers instead), and GUI load runs recovery
+before reading state, surfacing the outcome in the status
+line. The CLI `--download --install-dir` path installs into
+an arbitrary root without recording store state, so it does
+not journal. Nothing executes an installer.
+
+## Version ranges and optional dependencies (BOS refill)
+
+`src/version_range.rs` adds the layer the signed relations
+stopped short of: npm-style version ranges (comparators,
+partial/wildcard, caret/tilde with the 0.x rules, hyphen
+ranges, `||` unions, the prerelease gate) and a pure
+optional/recommended dependency planner over verified offers
+(required blocks, recommended skips with a named reason,
+optional only on opt-in, conflicts/cycles handled, download
+budget drops optional then recommended and never required).
+Ranges are not signed manifest lines yet: a publisher-declared
+range needs a new signed line kind, and GUI/bus wiring is
+still owed. Nothing here downloads or installs.
+
 
 ## Tests
 

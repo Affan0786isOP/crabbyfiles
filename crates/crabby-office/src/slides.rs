@@ -212,6 +212,44 @@ impl Slide {
 
 const UNDO_CAP: usize = 100;
 
+/// One row of [`Deck::timing_plan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlideTiming {
+    pub slide: usize,
+    pub title: String,
+    pub notes_words: usize,
+    pub slide_words: usize,
+    pub speak_secs: u32,
+    pub total_secs: u32,
+    pub has_notes: bool,
+}
+
+/// Non-overlapping case-insensitive char-offset hits, using
+/// per-char lowercase comparison (offset-safe for characters
+/// whose lowercase form changes char count).
+fn find_ci(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let hay: Vec<char> = haystack.chars().collect();
+    let needle_c: Vec<char> = needle.chars().collect();
+    if needle_c.is_empty() || hay.len() < needle_c.len() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    while i + needle_c.len() <= hay.len() {
+        if hay[i..i + needle_c.len()]
+            .iter()
+            .zip(needle_c.iter())
+            .all(|(h, n)| h.to_lowercase().eq(n.to_lowercase()))
+        {
+            hits.push((i, i + needle_c.len()));
+            i += needle_c.len();
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
 #[derive(Clone, Debug)]
 pub struct Deck {
     pub title: String,
@@ -640,6 +678,101 @@ impl Deck {
             .sum()
     }
 
+    /// Case-insensitive find across shape text and speaker
+    /// notes: (slide, shape id or `None` for notes, char
+    /// start, char end), non-overlapping, in deck order.
+    /// Chart labels are data, not prose, and are not searched.
+    pub fn find(&self, needle: &str) -> Vec<(usize, Option<u64>, usize, usize)> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for (si, slide) in self.slides.iter().enumerate() {
+            for shape in &slide.shapes {
+                for (start, end) in find_ci(&shape.text, needle) {
+                    hits.push((si, Some(shape.id), start, end));
+                }
+            }
+            for (start, end) in find_ci(&slide.notes, needle) {
+                hits.push((si, None, start, end));
+            }
+        }
+        hits
+    }
+    /// Replace all find hits (shape text + notes) as one undo
+    /// step; returns the replacement count. No hits = no
+    /// checkpoint, so undo history is not polluted.
+    pub fn replace_all(&mut self, needle: &str, replacement: &str) -> usize {
+        let hits = self.find(needle);
+        if hits.is_empty() {
+            return 0;
+        }
+        self.checkpoint();
+        // Back-to-front per text field keeps offsets valid;
+        // hits are in deck order, so reverse overall works
+        // because fields never share offsets.
+        for (si, shape_id, start, end) in hits.iter().rev() {
+            let slide = &mut self.slides[*si];
+            let text = match shape_id {
+                Some(id) => match slide.shapes.iter_mut().find(|sh| sh.id == *id) {
+                    Some(sh) => &mut sh.text,
+                    None => continue,
+                },
+                None => &mut slide.notes,
+            };
+            let mut chars: Vec<char> = text.chars().collect();
+            if *end > chars.len() {
+                continue;
+            }
+            chars.splice(*start..*end, replacement.chars());
+            *text = chars.into_iter().collect();
+        }
+        hits.len()
+    }
+    /// Per-slide presenter timing estimate: speaker-notes
+    /// words at `wpm` (clamped 60..=240, default speech is
+    /// ~130), plus a fixed per-slide transition allowance.
+    /// Slides without notes get the transition allowance only
+    /// and are flagged, so a rehearsal plan can spot them.
+    /// This is an estimate from word counts, not a rehearsal
+    /// recording.
+    pub fn timing_plan(&self, wpm: u32, transition_secs: u32) -> Vec<SlideTiming> {
+        let wpm = wpm.clamp(60, 240) as usize;
+        self.slides
+            .iter()
+            .enumerate()
+            .map(|(i, slide)| {
+                let notes_words = slide.notes.split_whitespace().count();
+                let slide_words: usize = slide
+                    .shapes
+                    .iter()
+                    .map(|sh| sh.text.split_whitespace().count())
+                    .sum();
+                let speak_secs = if notes_words == 0 {
+                    0
+                } else {
+                    (notes_words * 60).div_ceil(wpm) as u32
+                };
+                SlideTiming {
+                    slide: i,
+                    title: slide.title(),
+                    notes_words,
+                    slide_words,
+                    speak_secs,
+                    total_secs: speak_secs + transition_secs,
+                    has_notes: notes_words > 0,
+                }
+            })
+            .collect()
+    }
+    /// Total estimated talk seconds from [`Deck::timing_plan`].
+    pub fn estimated_talk_secs(&self, wpm: u32, transition_secs: u32) -> u32 {
+        self.timing_plan(wpm, transition_secs)
+            .iter()
+            .map(|t| t.total_secs)
+            .sum()
+    }
+
     // ---------- IO ----------
     pub fn to_own_format(&self) -> String {
         let mut out = format!("CRABDECK 1\ntitle|{}\n", esc(&self.title));
@@ -997,5 +1130,36 @@ mod tests {
         assert!(deck.set_notes(1, "say this"));
         assert_eq!(deck.slides[1].notes, "say this");
         assert!(!deck.set_shape_text(999_999, "x"));
+    }
+
+    #[test]
+    fn find_replace_and_timing() {
+        let mut deck = Deck::demo();
+        let hits = deck.find("crabby");
+        assert!(!hits.is_empty());
+        let n = deck.replace_all("Crabby", "CrabbyFiles");
+        assert_eq!(n, hits.len());
+        assert!(deck.find("CrabbyFiles").len() >= n);
+        assert_eq!(deck.replace_all("no-such-text-xyz", "x"), 0);
+        assert!(deck.undo());
+        assert_eq!(deck.find("crabby").len(), hits.len());
+        // Timing: 130 notes words at 130 wpm = 60s + transition.
+        let mut d = Deck::new("t");
+        let idx = d.add_slide(Layout::TitleContent);
+        let notes = vec!["word"; 130].join(" ");
+        assert!(d.set_notes(idx, notes));
+        let idx2 = d.add_slide(Layout::TitleContent);
+        let _ = idx2;
+        let plan = d.timing_plan(130, 5);
+        let timed = plan.iter().find(|t| t.notes_words == 130).unwrap();
+        assert_eq!(timed.speak_secs, 60);
+        assert_eq!(timed.total_secs, 65);
+        assert!(plan.iter().any(|t| !t.has_notes));
+        assert_eq!(
+            d.estimated_talk_secs(130, 5),
+            plan.iter().map(|t| t.total_secs).sum::<u32>()
+        );
+        // wpm clamps instead of dividing by zero.
+        assert!(!d.timing_plan(0, 0).is_empty());
     }
 }

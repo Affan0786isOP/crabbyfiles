@@ -167,3 +167,18 @@ tokens live in the OS keychain; access tokens stay in memory.
   Agent facade: `assess_message_safety` (read, audited; body
   links only with the body grant). GUI banner wiring in the
   reading pane is owed.
+- **IMAP quota** (`src/quota.rs`, Leap-15): RFC 2087 with
+  RFC 9208 `QUOTA=RES-*` capabilities. Bounded no-panic
+  `QUOTAROOT`/`QUOTA` parsing (unknown resources preserved,
+  malformed lines refused whole), pressure classification
+  (warning 80%, critical 95%, over), headroom/reclaim math
+  (`STORAGE` KiB; `MESSAGE`/`MAILBOX` counts; other units
+  never guessed), validated `SETQUOTA`. Client verbs
+  `get_quota_root`/`get_quota`/`set_quota` refuse locally
+  when quota is known unadvertised; server refusals surface.
+  Sync refreshes the INBOX root best-effort when advertised
+  and persists snapshots (stale after 24h); a quota failure
+  is reported and never fails sync. Agent facade:
+  `mailbox_quota` (read, audited; empty means unknown, never
+  assumed ok; no live fetch). No real-server proof or GUI
+  quota surface yet.

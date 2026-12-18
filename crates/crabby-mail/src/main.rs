@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -53,6 +53,174 @@ const LIST_W: f32 = 376.0;
 /// Density-scaled (was const 78.0 at 100%).
 fn row_h() -> f32 {
     78.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+
+/// Load the OpenPGP keyring from the app-data dir. A missing
+/// or unreadable file is an empty keyring (the reading pane
+/// then honestly reports unknown keys), never a crash.
+fn load_keyring() -> Keyring {
+    let path = app_data_dir().join("pgp-keyring.txt");
+    let mut ring = Keyring::new();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let _ = ring.import_keyring(&text);
+    }
+    // Opt-in unlock for signing/decryption in the window: the
+    // passphrase comes from the environment only (never argv,
+    // never stored). A wrong passphrase leaves keys locked and
+    // the reading pane/compose say so; it is not an error.
+    if let Ok(pass) = std::env::var("CRABBY_PGP_PASSPHRASE") {
+        if !pass.is_empty() {
+            for key in &mut ring.keys {
+                if key.has_secret() {
+                    let _ = unlock_key(key, pass.as_bytes());
+                }
+            }
+        }
+    }
+    ring
+}
+
+/// Persist the keyring next to the mailbox. Refuses to write
+/// an unlocked secret unprotected (`export_keyring(false)`),
+/// writes via a temp file + rename, and tightens permissions
+/// on Unix. Callers lock/protect before saving.
+fn save_keyring(ring: &Keyring) -> Result<std::path::PathBuf, String> {
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let text = ring
+        .export_keyring(false)
+        .map_err(|e| format!("refusing to save keyring: {e}"))?;
+    let path = dir.join("pgp-keyring.txt");
+    let tmp = dir.join("pgp-keyring.txt.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// OpenPGP key management from the command line (Leap-15):
+/// the window can use keys but, until a key dialog lands,
+/// this is how keys get into the keyring — no hand-editing
+/// `pgp-keyring.txt`. Passphrases come from
+/// `CRABBY_PGP_PASSPHRASE` only, never argv. Returns
+/// `Some(exit_code)` when a `--pgp-*` command ran.
+fn pgp_cli(args: &[String]) -> Option<i32> {
+    let cmd = args.first().map(|s| s.as_str())?;
+    if !cmd.starts_with("--pgp-") {
+        return None;
+    }
+    let now = now_unix().max(0) as u32;
+    let mut ring = Keyring::new();
+    let path = app_data_dir().join("pgp-keyring.txt");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Err(e) = ring.import_keyring(&text) {
+            eprintln!("crabby-mail: existing keyring unreadable: {e}");
+            return Some(2);
+        }
+    }
+    let passphrase = std::env::var("CRABBY_PGP_PASSPHRASE").unwrap_or_default();
+    let result: Result<String, String> = (|| {
+        match cmd {
+            "--pgp-list" => {
+                if ring.keys.is_empty() {
+                    return Ok("OpenPGP keyring is empty. Generate one with:\n  CRABBY_PGP_PASSPHRASE=... crabby-mail --pgp-generate \"Your Name\" you@example.com".into());
+                }
+                let mut out = String::new();
+                for key in &ring.keys {
+                    out.push_str(&key_summary(key, now));
+                    out.push_str(&format!("\n  {}", fingerprint_grouped(&key.primary.fingerprint)));
+                    out.push('\n');
+                }
+                Ok(out.trim_end().to_string())
+            }
+            "--pgp-generate" => {
+                let (name, email) = match (args.get(1), args.get(2)) {
+                    (Some(n), Some(e)) => (n.clone(), e.clone()),
+                    _ => return Err("usage: --pgp-generate \"Your Name\" you@example.com (passphrase via CRABBY_PGP_PASSPHRASE)".into()),
+                };
+                if passphrase.is_empty() {
+                    return Err("set CRABBY_PGP_PASSPHRASE first: generated secret keys are never stored unprotected".into());
+                }
+                let mut key = generate_key(&name, &email, now, 0).map_err(|e| e.to_string())?;
+                protect_key(&mut key, passphrase.as_bytes()).map_err(|e| e.to_string())?;
+                let fpr = fingerprint_grouped(&key.primary.fingerprint);
+                ring.keys.push(key);
+                let saved = save_keyring(&ring)?;
+                Ok(format!("generated OpenPGP key {fpr} for {email}; keyring saved to {}", saved.display()))
+            }
+            "--pgp-import" => {
+                let Some(file) = args.get(1) else {
+                    return Err("usage: --pgp-import <key-file.asc>".into());
+                };
+                let data = std::fs::read(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+                let report = ring.import(&data).map_err(|e| e.to_string())?;
+                let saved = save_keyring(&ring)?;
+                Ok(format!(
+                    "imported OpenPGP key(s): {} added, {} updated; keyring saved to {} (trust unchanged: verify fingerprints out of band, then --pgp-trust)",
+                    report.added,
+                    report.updated,
+                    saved.display()
+                ))
+            }
+            "--pgp-export" => {
+                let Some(want) = args.get(1) else {
+                    return Err("usage: --pgp-export <fingerprint-or-email>".into());
+                };
+                let key = ring
+                    .by_fingerprint(want)
+                    .or_else(|| ring.by_email(want).into_iter().next())
+                    .ok_or_else(|| format!("no OpenPGP key matches {want}"))?;
+                Ok(export_public_key(key).trim_end().to_string())
+            }
+            "--pgp-trust" => {
+                let (Some(want), Some(label)) = (args.get(1), args.get(2)) else {
+                    return Err("usage: --pgp-trust <fingerprint> verified|unverified|revoked".into());
+                };
+                let trust = match label.as_str() {
+                    "verified" => KeyTrust::Verified,
+                    "unverified" | "unknown" => KeyTrust::Unknown,
+                    "revoked" => KeyTrust::Revoked,
+                    other => return Err(format!("unknown trust label {other:?}")),
+                };
+                let key = ring
+                    .by_fingerprint_mut(want)
+                    .ok_or_else(|| format!("no OpenPGP key with fingerprint {want}"))?;
+                if key.has_secret() && trust != KeyTrust::Revoked {
+                    return Err("that is an own key (secret held); trust stays 'own'".into());
+                }
+                key.trust = trust;
+                let saved = save_keyring(&ring)?;
+                Ok(format!("trust updated; keyring saved to {}", saved.display()))
+            }
+            "--pgp-remove" => {
+                let Some(want) = args.get(1) else {
+                    return Err("usage: --pgp-remove <fingerprint>".into());
+                };
+                if !ring.remove(want) {
+                    return Err(format!("no OpenPGP key with fingerprint {want}"));
+                }
+                let saved = save_keyring(&ring)?;
+                Ok(format!("key removed; keyring saved to {}", saved.display()))
+            }
+            other => Err(format!(
+                "unknown OpenPGP command {other:?} (--pgp-list|--pgp-generate|--pgp-import|--pgp-export|--pgp-trust|--pgp-remove)"
+            )),
+        }
+    })();
+    match result {
+        Ok(out) => {
+            println!("{out}");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("crabby-mail: {e}");
+            Some(2)
+        }
+    }
 }
 
 fn now_unix() -> i64 {
@@ -202,6 +370,10 @@ enum Filter {
 
 struct ComposeState {
     draft: ComposeDraft,
+    /// OpenPGP toggles (Leap-15): sign with the own key /
+    /// encrypt to every recipient's key at queue time.
+    pgp_sign: bool,
+    pgp_encrypt: bool,
     /// 0 = To, 1 = Cc, 2 = Bcc, 3 = Subject, 4 = Body,
     /// 5 = attach-a-file path.
     field: usize,
@@ -296,6 +468,16 @@ struct App {
     import_focused: bool,
     /// Last status announced to assistive technology.
     announced_status: String,
+    /// OpenPGP keyring (Leap-15), loaded from
+    /// `pgp-keyring.txt` in the app-data dir when persisting.
+    keyring: Keyring,
+    /// Message id whose decrypted/cleartext body the user
+    /// chose to reveal in the reading pane. Decrypted text
+    /// is never written back to the store.
+    pgp_revealed: Option<String>,
+    /// Cached assessment for the selected message (decrypt
+    /// once, not per frame): (message id, body hash, result).
+    pgp_cache: RefCell<Option<(String, u64, MessageSecurity)>>,
 }
 
 impl App {
@@ -390,6 +572,13 @@ impl App {
             import_path: String::new(),
             import_focused: false,
             announced_status: String::new(),
+            keyring: if persist {
+                load_keyring()
+            } else {
+                Keyring::new()
+            },
+            pgp_revealed: None,
+            pgp_cache: RefCell::new(None),
         }
     }
 
@@ -1672,6 +1861,8 @@ impl App {
     fn open_compose(&mut self, draft: ComposeDraft, field: usize) {
         self.compose = Some(ComposeState {
             draft,
+            pgp_sign: false,
+            pgp_encrypt: false,
             field,
             attach_path: String::new(),
             note: String::new(),
@@ -1800,11 +1991,94 @@ impl App {
         }
     }
 
+    /// Apply the compose OpenPGP toggles to the draft body.
+    fn pgp_transform_draft(&self, state: &ComposeState) -> Result<String, String> {
+        let now = now_unix().max(0) as u32;
+        let own = self.keyring.own_signing_key(now);
+        if state.pgp_encrypt {
+            let mut recipients: Vec<&PgpKey> = Vec::new();
+            for entry in state
+                .draft
+                .to
+                .iter()
+                .chain(state.draft.cc.iter())
+                .chain(state.draft.bcc.iter())
+            {
+                let email = entry
+                    .rsplit('<')
+                    .next()
+                    .unwrap_or(entry)
+                    .trim()
+                    .trim_end_matches('>')
+                    .trim()
+                    .to_ascii_lowercase();
+                match self.keyring.encryption_key_for(&email, now) {
+                    Some(key) => {
+                        if !recipients.iter().any(|k| k.fingerprint_hex() == key.fingerprint_hex())
+                        {
+                            recipients.push(key);
+                        }
+                    }
+                    None => {
+                        return Err(format!(
+                            "no usable OpenPGP key in the keyring for {email};                              import their public key first (mail was not queued)"
+                        ))
+                    }
+                }
+            }
+            if recipients.is_empty() {
+                return Err("OpenPGP encryption needs at least one recipient".into());
+            }
+            let sign_with = if state.pgp_sign {
+                Some(own.ok_or_else(|| {
+                    "OpenPGP signing needs an own unlocked key in the keyring".to_string()
+                })?)
+            } else {
+                None
+            };
+            encrypt_to(
+                &recipients,
+                state.draft.body.as_bytes(),
+                sign_with,
+                &EncryptOptions {
+                    created: now,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())
+        } else {
+            let own = own.ok_or_else(|| {
+                "OpenPGP signing needs an own unlocked key in the keyring".to_string()
+            })?;
+            clearsign(own, &state.draft.body, now).map_err(|e| e.to_string())
+        }
+    }
+
     /// Queue button: validate, persist as a draft, then hold
     /// for the undo-send window before it joins the Outbox.
     /// Closing the app inside the window leaves a saved draft,
     /// never a half-sent message.
     fn queue_compose(&mut self) {
+        let Some(state) = &self.compose else { return };
+        // OpenPGP transform (Leap-15) happens before queueing
+        // so what is queued/sent is exactly the armored body.
+        // Any failure refuses to queue: mail the user asked to
+        // encrypt/sign is never sent in the clear by accident.
+        if state.pgp_sign || state.pgp_encrypt {
+            match self.pgp_transform_draft(state) {
+                Ok(body) => {
+                    if let Some(state) = &mut self.compose {
+                        state.draft.body = body;
+                        state.pgp_sign = false;
+                        state.pgp_encrypt = false;
+                    }
+                }
+                Err(detail) => {
+                    self.status = format!("Cannot queue: {detail}");
+                    return;
+                }
+            }
+        }
         let Some(state) = &self.compose else { return };
         match state.draft.queue_outbox(now_unix()) {
             Ok(_entry) => {
@@ -2183,6 +2457,47 @@ fn invite_rects(app: &App, l: &Layout) -> Option<(Rect, [Rect; 3])> {
 
 /// Top of the thread strip / body, below actions + secondary
 /// row + invite card when present.
+/// OpenPGP assessment for a message, cached per message id +
+/// body hash so decryption/verification runs once, not per
+/// frame.
+fn pgp_assessment(app: &App, msg: &Message) -> MessageSecurity {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in msg.body_text.bytes().chain(msg.subject.bytes()) {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if let Some((id, cached_hash, result)) = app.pgp_cache.borrow().as_ref() {
+        if id == &msg.id && *cached_hash == hash {
+            return result.clone();
+        }
+    }
+    let result = assess_message(msg, &app.keyring, None, now_unix().max(0) as u32);
+    *app.pgp_cache.borrow_mut() = Some((msg.id.clone(), hash, result.clone()));
+    result
+}
+
+/// Reading-pane OpenPGP banner geometry, shared by draw and
+/// click. `None` when the selected message has no OpenPGP
+/// content.
+fn pgp_banner_rect(app: &App, l: &Layout) -> Option<Rect> {
+    let msg = app.selected_message()?;
+    if pgp_assessment(app, &msg).kind == MessageSecurityKind::None {
+        return None;
+    }
+    let x = l.reading.x() + 28.0;
+    let content_w = l.reading.width() - 56.0;
+    let threads = app.store.threads_in_folder(&app.folder_id);
+    let in_thread = threads
+        .iter()
+        .any(|th| th.message_ids.contains(&msg.id) && th.count() > 1);
+    let body_top = if in_thread {
+        reading_body_top(app, l) + 56.0
+    } else {
+        reading_body_top(app, l) + 6.0
+    };
+    Some(Rect::new(x, body_top - 4.0, content_w, 54.0))
+}
+
 fn reading_body_top(app: &App, l: &Layout) -> f32 {
     match invite_rects(app, l) {
         Some((card, _)) => card.bottom() + 14.0,
@@ -2315,6 +2630,16 @@ fn compose_rects(card: Rect, attachment_count: usize) -> ([Rect; 6], [Rect; 4]) 
     let discard = Rect::new(x, card.bottom() - 60.0, 104.0, 38.0);
     let attach = Rect::new(x + w - 104.0, card.y() + 266.0, 104.0, 38.0);
     (fields, [discard, save, queue, attach])
+}
+
+/// OpenPGP sign/encrypt toggle rects on the compose footer,
+/// right of Discard.
+fn compose_pgp_rects(card: Rect) -> [Rect; 2] {
+    let x = card.x() + 28.0;
+    [
+        Rect::new(x + 116.0, card.bottom() - 60.0, 104.0, 38.0),
+        Rect::new(x + 228.0, card.bottom() - 60.0, 118.0, 38.0),
+    ]
 }
 
 fn compose_chip_rects(card: Rect, count: usize) -> Vec<Rect> {
@@ -3603,6 +3928,57 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         t.border,
     );
 
+    // OpenPGP banner (Leap-15): signature verdict / encrypted
+    // state, with click-to-reveal for decrypted text. The
+    // recovered text is shown only after the click and is
+    // never written back to the store.
+    let pgp = pgp_assessment(app, &msg);
+    if pgp.kind != MessageSecurityKind::None {
+        if let Some(note) = pgp_banner_rect(app, l) {
+            p.rounded_rect(note, 8.0, t.control);
+            let valid = pgp.verdicts.iter().any(|v| v.is_valid());
+            let invalid = pgp
+                .verdicts
+                .iter()
+                .any(|v| v.kind == SigVerdictKind::Invalid);
+            let edge = if invalid {
+                t.danger
+            } else if valid || pgp.recovered_text.is_some() {
+                BRAND
+            } else {
+                t.border
+            };
+            p.border(note, 8.0, 1.0, edge);
+            // Lock glyph: shackle + body.
+            let lx = note.x() + 18.0;
+            let ly = note.center().y;
+            p.border(Rect::new(lx - 5.0, ly - 12.0, 10.0, 12.0), 5.0, 2.0, edge);
+            p.rounded_rect(Rect::new(lx - 8.0, ly - 3.0, 16.0, 13.0), 3.0, edge);
+            let lines = text.wrap(&pgp.banner, 12.5, content_w - 60.0);
+            let mut ty = note.y() + 20.0;
+            for line in lines.iter().take(2) {
+                text.draw_bold(p, line, note.x() + 38.0, ty, 12.5, t.text);
+                ty += 16.0;
+            }
+            if pgp.recovered_text.is_some() {
+                let revealed = app.pgp_revealed.as_deref() == Some(msg.id.as_str());
+                text.draw(
+                    p,
+                    if revealed {
+                        app.t("pgp_hide")
+                    } else {
+                        app.t("pgp_reveal")
+                    },
+                    note.x() + 38.0,
+                    note.bottom() - 8.0,
+                    11.5,
+                    BRAND,
+                );
+            }
+            body_top = note.bottom() + 14.0;
+        }
+    }
+
     // Sender-authentication banner (Leap-8): only failed /
     // caution verdicts banner; verified and unknown mail
     // stays quiet. Detail line is the recorded SPF/DKIM/DMARC
@@ -3656,8 +4032,18 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         body_top = note.bottom() + 14.0;
     }
 
-    // Body.
-    let lines = text.wrap(&msg.display_body(), 14.5, content_w);
+    // Body. Revealed OpenPGP text replaces the armor only in
+    // the pane, only after the user's click on the banner.
+    let revealed_body = if app.pgp_revealed.as_deref() == Some(msg.id.as_str()) {
+        pgp.recovered_text.clone()
+    } else {
+        None
+    };
+    let lines = text.wrap(
+        revealed_body.as_deref().unwrap_or(&msg.display_body()),
+        14.5,
+        content_w,
+    );
     let max_lines = ((l.reading.bottom() - body_top - 84.0) / 21.0)
         .floor()
         .max(0.0) as usize;
@@ -4021,10 +4407,38 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         format!("To queue: {}", errors.join("; "))
     };
+    // OpenPGP toggles (Leap-15).
+    for (rect, label, on) in [
+        (
+            compose_pgp_rects(card)[0],
+            app.t("pgp_sign"),
+            state.pgp_sign,
+        ),
+        (
+            compose_pgp_rects(card)[1],
+            app.t("pgp_encrypt"),
+            state.pgp_encrypt,
+        ),
+    ] {
+        p.rounded_rect(rect, 9.0, if on { BRAND } else { t.control });
+        p.border(rect, 9.0, 1.0, if on { BRAND } else { t.border });
+        text.draw_center(
+            p,
+            label,
+            rect.center().x,
+            rect.center().y + 4.5,
+            12.5,
+            if on { Color::WHITE } else { t.text },
+        );
+    }
     text.draw(
         p,
-        &text.fit(&note, 12.0, buttons[1].x() - buttons[0].right() - 24.0),
-        buttons[0].right() + 16.0,
+        &text.fit(
+            &note,
+            12.0,
+            (buttons[1].x() - compose_pgp_rects(card)[1].right() - 24.0).max(40.0),
+        ),
+        compose_pgp_rects(card)[1].right() + 16.0,
         buttons[0].center().y + 4.0,
         12.0,
         t.text_muted,
@@ -5402,6 +5816,29 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
+        let pgp_rects = compose_pgp_rects(card);
+        if pgp_rects[0].contains(pt) {
+            if let Some(state) = &mut app.compose {
+                state.pgp_sign = !state.pgp_sign;
+                state.note = if state.pgp_sign {
+                    "OpenPGP signing on: the body will be clearsigned at queue time.".into()
+                } else {
+                    "OpenPGP signing off.".into()
+                };
+            }
+            return;
+        }
+        if pgp_rects[1].contains(pt) {
+            if let Some(state) = &mut app.compose {
+                state.pgp_encrypt = !state.pgp_encrypt;
+                state.note = if state.pgp_encrypt {
+                    "OpenPGP encryption on: every recipient needs a key in the keyring.".into()
+                } else {
+                    "OpenPGP encryption off.".into()
+                };
+            }
+            return;
+        }
         if buttons[0].contains(pt) {
             app.compose = None;
             app.status = "Compose discarded".into();
@@ -5413,6 +5850,26 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             app.attach_from_path();
         }
         return;
+    }
+
+    // OpenPGP banner click toggles decrypted-text reveal.
+    if let Some(rect) = pgp_banner_rect(app, &l) {
+        if rect.contains(pt) {
+            if let Some(msg) = app.selected_message().cloned() {
+                let assessed = pgp_assessment(app, &msg);
+                if assessed.recovered_text.is_some() {
+                    app.pgp_revealed = if app.pgp_revealed.as_deref() == Some(msg.id.as_str()) {
+                        None
+                    } else {
+                        Some(msg.id.clone())
+                    };
+                    app.status = assessed.banner.clone();
+                } else {
+                    app.status = assessed.banner.clone();
+                }
+            }
+            return;
+        }
     }
 
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
@@ -5724,6 +6181,10 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = pgp_cli(&argv) {
+        std::process::exit(code);
+    }
     platform::enable_dpi_awareness();
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
@@ -5845,6 +6306,33 @@ fn main() {
                 app.selected = Some(id);
             }
             app.status = "Calendar invite - RSVP opens a reply draft (screenshot demo).".into();
+        }
+        if args.view == ViewChoice::Pgp {
+            // Render-only: generate a demo key in memory, sign
+            // a message with it, and select it so the OpenPGP
+            // verification banner is visible. Nothing is
+            // contacted and no real key material exists.
+            let now = now_unix().max(0) as u32;
+            if let Ok(key) = generate_key("Demo Signer", "signer@example.com", now, 0) {
+                let _ = app.keyring.import(export_public_key(&key).as_bytes());
+                if let Ok(signed) = clearsign(
+                    &key,
+                    "This demo message is OpenPGP-signed.\nThe banner above verifies it against the demo key in the keyring.",
+                    now,
+                ) {
+                    if let Some(id) = app.selected.clone() {
+                        if let Some(msg) = app.store.message_mut(&id) {
+                            msg.from = Address::new(Some("Demo Signer"), "signer@example.com");
+                            msg.subject = "Signed demo message".into();
+                            msg.body_text = signed;
+                            msg.body_html = None;
+                            msg.attachments = Vec::new();
+                        }
+                    }
+                }
+            }
+            app.status =
+                "OpenPGP signed message - verification banner (screenshot demo, demo key).".into();
         }
         if args.view == ViewChoice::Compose {
             let mut draft = ComposeDraft::new("demo-compose", &app.account_id, now_unix());

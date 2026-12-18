@@ -1,7 +1,8 @@
 # Crabby Browser service workers design
 
 Status: **wired (Leap-17), clients/messaging/sync/preload
-(Leap-18)** -- phases 1-4 of the plan below landed: `navigator.serviceWorker`
+(Leap-18), MessageChannel ports + statechange/updatefound
+(Leap-19)** -- phases 1-4 of the plan below landed: `navigator.serviceWorker`
 (register/getRegistration(s)/ready/controller) in secure
 contexts, script fetch with interception bypass + JS
 content-type/scope/`Service-Worker-Allowed` validation,
@@ -28,11 +29,9 @@ id/url/type/frameType/focused/visibilityState/focus;
 `client.navigate`/`clients.openWindow` reject
 NotSupportedError, labeled), `postMessage` both ways
 (page -> worker `message` event with `data`/`origin`/
-`source`/`ports: []`, worker -> client over a bounded
-per-client mailbox delivered at page synchronous checkpoints
--- register/postMessage/`startMessages` return -- with a
-JSON-shaped structured-clone subset and DataCloneError
-otherwise), `updatefound` queueing, background sync
+`source`, worker -> client over a bounded per-client
+mailbox delivered at page synchronous checkpoints --
+register/postMessage/`startMessages` return), background sync
 (`registration.sync.register/getTags`, tags persisted and
 de-duplicated, `sync` event dispatched on the next online
 opportunity in this synchronous subset -- register call,
@@ -51,20 +50,69 @@ spec), agent-facade registration listing behind the history
 grant plus a confirmed unregister verb, and the `--page sw`
 screenshot fixture (seeded offline worker, labeled).
 
+Leap-19 landed: `MessageChannel`/`MessagePort` in page
+and worker realms (entangled endpoints, `start()`/
+`close()`, `onmessage` implicit start vs `addEventListener`
+requiring `start()`, `once`/remove, transfer validation --
+source/duplicate/detached/non-port are `DataCloneError`,
+a failed clone does not neuter -- and neutering with
+silent post on a neutered/closed port), transferred ports
+in both SW `postMessage` directions (`event.ports`
+materialized in the receiving realm, identity shared with
+a port nested in the data), worker `statechange` and
+registration `updatefound` firing over identity-cached
+facades (same object across registration reads, live
+`state` and live `controller`; `updatefound` fires while
+the new worker is `installing` so the canonical
+statechange-attach pattern works; transitions fire
+installed/activating/activated and `redundant` for
+superseded, replaced, install-failed and unregistered
+workers; handlers only run under their own realm's
+interpreter, queueing for that realm's drain otherwise),
+container `onmessage`/`oncontrollerchange`/
+`removeEventListener`, `skipWaiting()` promotion from a
+waiting worker dispatching `activate` at the next
+checkpoint with the retained realm (and its ports)
+carrying over, and one structured-clone core for
+`structuredClone`, `BroadcastChannel` (same name+origin,
+page and worker realms, sender excluded, closed-channel
+post throws) and origin-checked `window.postMessage`.
+Payloads travel as the owned `Send` clone graph in
+`src/message_clone.rs` (container node table: cycles and
+shared identity survive; `undefined`/`NaN`/`Infinity`/`-0`,
+`Map`/`Set`/`Date`/`RegExp` round-trip, getters are read,
+class instances clone plain, functions/host objects are
+`DataCloneError`) -- the payload half of the `Send` value
+model a worker thread needs. Message tasks deliver
+realm-correctly at the synchronous drain/checkpoints
+(load finish, page-event dispatch, register/postMessage/
+`startMessages` return, worker-event drain); a task for a
+worker-owned port/channel spins the retained realm, a
+task for another page document waits for its drain.
+Ports/channels a killed worker realm owned disentangle/
+close with it. Bounds, labeled: 64 KiB message payloads,
+1 MiB `structuredClone`, 4096 ports, 1024 broadcast
+channels, 256 queued messages per port/mailbox, 4096
+message tasks; array holes clone as `undefined`.
+
 Still not done, labeled: synchronous dispatch on the
-calling (navigation) thread -- a worker thread needs a
-`Send` JS value model first (today's interpreter values are
-`Rc`-based) and an async engine fetch; no push service,
+calling (navigation) thread -- a worker thread still needs
+the interpreter value model itself to be `Send` (today's
+values are `Rc`-based; only message payloads cross as
+`Send` data) and an async engine fetch; no push service,
 periodic sync, or notifications (`PushManager`,
 `registration.pushManager`, `registration.periodicSync`
-are absent, pages feature-detect); no MessageChannel ports
-(`ports` is always `[]`); worker `statechange` listeners
-are accepted but not fired; `updateViaCache` bypasses the
-HTTP cache for the main script and imports alike;
-register() settles after install/activate in the
-synchronous subset; one page document per thread is the
+are absent, pages feature-detect); `messageerror` never
+fires (clone failures throw at post time instead);
+`updateViaCache` bypasses the HTTP cache for the main
+script and imports alike; register() settles after
+install/activate in the synchronous subset (so a first
+registration's installing->activated sequence is only
+observable via `updatefound` on an already-held
+registration object); one page document per thread is the
 client model (the shell may report more clients through
-`service_worker::sw_client_open` directly).
+`service_worker::sw_client_open` directly); real-site
+proof against a production service worker is still owed.
 
 ## Why this is a big slice, in dependency order
 
@@ -217,8 +265,12 @@ is worse than no worker (sites then assume offline support).
    `respondWith` fallthrough; navigation preload still owed.
 4. **Clients/messaging**: DONE (Leap-18) -- live registry,
    `clients.claim/matchAll/get`, `postMessage` both ways,
-   `controllerchange`/`updatefound`, background sync tags,
-   navigation preload, retained killable realm.
+   `controllerchange`, background sync tags, navigation
+   preload, retained killable realm. Leap-19 completes the
+   messaging surface: MessageChannel ports, transferred
+   ports, `statechange`/`updatefound` firing,
+   structuredClone/BroadcastChannel/window.postMessage on
+   the `Send` clone graph.
 5. Later, with permission UX and a push service: push,
    periodic sync, notifications. Not before; the APIs stay
    absent until then.
@@ -234,8 +286,10 @@ is worse than no worker (sites then assume offline support).
   intercept `/other/`); insecure/cross-origin registration
   rejects with the modeled errors; clear-data removes
   registrations + caches.
-- Screenshot fixture (`--page sw`, Leap-18): seeded offline
-  worker on a fixture origin, rows computed by the page
-  script from the real registration/controller/cache/fetch
-  interception, labeled as a fixture. Gallery trio remains
-  a shared-lane step.
+- Screenshot fixture (`--page sw`, Leap-18/19): seeded
+  offline worker on a fixture origin, rows computed by the
+  page script from the real registration/controller/cache/
+  fetch interception/postMessage/MessageChannel port echo/
+  structuredClone/BroadcastChannel reply/worker identity,
+  labeled as a fixture. Gallery trio remains a shared-lane
+  step.

@@ -30,3 +30,24 @@ with the Crabby UI engine.
   `presence_ooo_conflicts`, `presence_next_up` (read-only,
   audited). GUI surfaces for presence settings and the day
   brief, plus store persistence of the profile, are owed.
+
+## Availability documents (`src/vavailability.rs`, Leap-15)
+
+- RFC 7953 `VAVAILABILITY` with nested `AVAILABLE` periods:
+  bounded parse/write (`BUSYTYPE`, `PRIORITY`, organizer,
+  categories, TZID preserved as written, unknown properties
+  verbatim), recurrence via the same RRULE text/expansion as
+  events with EXDATE/RDATE applied.
+- Merged free-span expansion clipped to the document window,
+  busy complement, `is_available_at`/next-available, and
+  validation diagnostics (inverted/overlapping/out-of-window
+  periods). No periods means available for the whole window;
+  neither means empty, never invented.
+- `parse_ics` surfaces documents on `IcsImport::availability`;
+  `--ics` import persists them in the store file
+  (`meta-availability`, dedupe by UID). Agent facade:
+  `preview_availability` (stateless ICS preview, audited;
+  bus catalog wiring owed outside this crate).
+- Honest limits: wall-clock frame as written (TZID not
+  converted, like tasks/journal), no GUI surface, no CalDAV
+  availability-collection wiring, no real-server proof.

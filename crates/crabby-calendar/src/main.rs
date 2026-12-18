@@ -6325,40 +6325,76 @@ fn build_app(args: &Args) -> Result<App, String> {
             ));
         }
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-        let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
-            .map_err(|e| format!("{path}: {e}"))?;
-        if store_path.is_some() {
-            let report = merge_import(&mut store, imp);
-            for warning in &report.warnings {
-                eprintln!("crabby-calendar: {warning}");
+        // Leap-15: scheduling messages (METHOD:...) go through
+        // the iTIP inbox — SEQUENCE ordering, organizer checks,
+        // RSVP recording — instead of plain import.
+        if crabby_calendar::extract_method(&text).is_some() {
+            if store.calendar("imported").is_none() {
+                store.add_calendar(Calendar::new("imported", "Imported", "#2563EB"));
             }
-            status = locale.fill(
-                locale.imported_store_template,
-                &[
-                    &report.added.to_string(),
-                    &report.updated.to_string(),
-                    &if report.warnings.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; {}", report.warnings.join("; "))
-                    },
-                ],
-            );
+            let my_address = std::env::var("CRABBY_CAL_EMAIL").unwrap_or_default();
+            let outcomes =
+                crabby_calendar::apply_itip(&mut store, &text, "imported", &my_address, now_utc())
+                    .map_err(|e| format!("{path}: {e}"))?;
+            status = outcomes
+                .iter()
+                .map(|o| o.summary.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
             if let Some(path) = &store_path {
                 save_store_with_meta(&store, &meta, path)
                     .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
             }
         } else {
-            for warning in &imp.warnings {
-                eprintln!("crabby-calendar: {warning}");
+            let mut imp = parse_ics(&text, "imported", "Imported", "#2563EB")
+                .map_err(|e| format!("{path}: {e}"))?;
+            // VAVAILABILITY documents persist in store meta
+            // (dedupe by UID, imported copy wins).
+            if !imp.availability.is_empty() {
+                let mut docs = parse_vavailability(&meta.availability_ics);
+                for doc in imp.availability.drain(..) {
+                    if let Some(existing) = docs.iter_mut().find(|d| d.uid == doc.uid) {
+                        *existing = doc;
+                    } else {
+                        docs.push(doc);
+                    }
+                }
+                meta.availability_ics =
+                    write_vavailability_ics(&docs, DateTime::midnight(today));
             }
-            let name = imp.calendar.name.clone();
-            let n = imp.events.len();
-            store.add_calendar(imp.calendar);
-            for event in imp.events {
-                store.add_event(event);
+            if store_path.is_some() {
+                let report = merge_import(&mut store, imp);
+                for warning in &report.warnings {
+                    eprintln!("crabby-calendar: {warning}");
+                }
+                status = locale.fill(
+                    locale.imported_store_template,
+                    &[
+                        &report.added.to_string(),
+                        &report.updated.to_string(),
+                        &if report.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; {}", report.warnings.join("; "))
+                        },
+                    ],
+                );
+                if let Some(path) = &store_path {
+                    save_store_with_meta(&store, &meta, path)
+                        .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
+                }
+            } else {
+                for warning in &imp.warnings {
+                    eprintln!("crabby-calendar: {warning}");
+                }
+                let name = imp.calendar.name.clone();
+                let n = imp.events.len();
+                store.add_calendar(imp.calendar);
+                for event in imp.events {
+                    store.add_event(event);
+                }
+                status = locale.fill(locale.imported_memory_template, &[&n.to_string(), &name]);
             }
-            status = locale.fill(locale.imported_memory_template, &[&n.to_string(), &name]);
         }
     }
 

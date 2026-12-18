@@ -961,13 +961,42 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     if let Some(f) = &sheet.filter {
         // CT_Worksheet: autoFilter follows mergeCells.
         out.push_str(&format!("<autoFilter ref=\"{}\">", f.reference()));
-        for (col, (allowed, blanks)) in &f.criteria {
+        for (col, column) in &f.criteria {
+            if column.is_custom() {
+                // Excel Custom AutoFilter (Leap-17): at most
+                // two criteria in the file format; the model
+                // accepts more for own-format use, export
+                // writes the first two (the UI prompt produces
+                // at most two, matching Excel).
+                out.push_str(&format!(
+                    "<filterColumn colId=\"{}\"><customFilters{}>",
+                    col - f.lo.col,
+                    if column.custom_and && column.custom.len() > 1 {
+                        " and=\"1\""
+                    } else {
+                        ""
+                    }
+                ));
+                for c in column.custom.iter().take(2) {
+                    out.push_str(&format!(
+                        "<customFilter operator=\"{}\" val=\"{}\"/>",
+                        c.op.xlsx_operator(),
+                        esc_attr(&c.xlsx_value())
+                    ));
+                }
+                out.push_str("</customFilters></filterColumn>");
+                continue;
+            }
             out.push_str(&format!(
                 "<filterColumn colId=\"{}\"><filters{}>",
                 col - f.lo.col,
-                if *blanks { " blank=\"1\"" } else { "" }
+                if column.include_blanks {
+                    " blank=\"1\""
+                } else {
+                    ""
+                }
             ));
-            for v in allowed {
+            for v in &column.allowed {
                 out.push_str(&format!("<filter val=\"{}\"/>", esc_attr(v)));
             }
             out.push_str("</filters></filterColumn>");
@@ -1045,6 +1074,13 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "VAR.S"
                         | "VAR.P"
                         | "FORECAST.LINEAR"
+                        | "SWITCH"
+                        | "XOR"
+                        | "CEILING.MATH"
+                        | "FLOOR.MATH"
+                        | "ISFORMULA"
+                        | "FORMULATEXT"
+                        | "CONCAT"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -1716,6 +1752,36 @@ fn ods_table_xml(sheet: &Sheet, name: &str, styles: &mut OdsStyles) -> String {
 /// wildcards, no regular expressions); without
 /// `use-wildcards` LibreOffice recalcs COUNTIF "ap*" to 0
 /// (checked headless 2026-12-17).
+/// ODF `table:filter-condition` operator+value for one
+/// custom criterion. Text tests use `match`/`not-match`
+/// regular expressions with the literal value escaped, so a
+/// value containing `.` or `*` cannot widen the test.
+fn ods_filter_condition(c: &crate::sheet::CustomCriterion) -> (&'static str, String) {
+    use crate::sheet::FilterOp;
+    let regex_esc = |v: &str| {
+        let mut out = String::new();
+        for ch in v.chars() {
+            if ".^$*+?()[]{}|\\".contains(ch) {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    };
+    match c.op {
+        FilterOp::Equal => ("=", c.value.clone()),
+        FilterOp::NotEqual => ("!=", c.value.clone()),
+        FilterOp::GreaterThan => (">", c.value.clone()),
+        FilterOp::GreaterOrEqual => (">=", c.value.clone()),
+        FilterOp::LessThan => ("<", c.value.clone()),
+        FilterOp::LessOrEqual => ("<=", c.value.clone()),
+        FilterOp::Contains => ("match", format!(".*{}.*", regex_esc(&c.value))),
+        FilterOp::NotContains => ("not-match", format!(".*{}.*", regex_esc(&c.value))),
+        FilterOp::BeginsWith => ("match", format!("{}.*", regex_esc(&c.value))),
+        FilterOp::EndsWith => ("match", format!(".*{}", regex_esc(&c.value))),
+    }
+}
+
 fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
     let mut styles = OdsStyles::default();
     // Tables first so every referenced style is collected,
@@ -1745,21 +1811,43 @@ fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
             ));
             if !f.criteria.is_empty() {
                 db_ranges.push_str("<table:filter><table:filter-and>");
-                for (col, (allowed, blanks)) in &f.criteria {
+                for (col, column) in &f.criteria {
+                    let field = col - f.lo.col;
+                    if column.is_custom() {
+                        // Comparison/custom criteria (Leap-17):
+                        // ODF operators =, !=, >, >=, <, <= and
+                        // match/not-match (regular expressions,
+                        // value regex-escaped) for text tests.
+                        let wrap = if column.custom_and {
+                            "filter-and"
+                        } else {
+                            "filter-or"
+                        };
+                        db_ranges.push_str(&format!("<table:{wrap}>"));
+                        for c in &column.custom {
+                            let (op, value) = ods_filter_condition(c);
+                            db_ranges.push_str(&format!(
+                                "<table:filter-condition table:field-number=\"{field}\" \
+                                 table:value=\"{}\" table:operator=\"{}\"/>",
+                                esc_attr(&value),
+                                esc_attr(op)
+                            ));
+                        }
+                        db_ranges.push_str(&format!("</table:{wrap}>"));
+                        continue;
+                    }
                     db_ranges.push_str("<table:filter-or>");
-                    for v in allowed {
+                    for v in &column.allowed {
                         db_ranges.push_str(&format!(
-                            "<table:filter-condition table:field-number=\"{}\" \
+                            "<table:filter-condition table:field-number=\"{field}\" \
                              table:value=\"{}\" table:operator=\"=\"/>",
-                            col - f.lo.col,
                             esc_attr(v)
                         ));
                     }
-                    if *blanks {
+                    if column.include_blanks {
                         db_ranges.push_str(&format!(
-                            "<table:filter-condition table:field-number=\"{}\" \
-                             table:value=\"\" table:operator=\"empty\"/>",
-                            col - f.lo.col
+                            "<table:filter-condition table:field-number=\"{field}\" \
+                             table:value=\"\" table:operator=\"empty\"/>"
                         ));
                     }
                     db_ranges.push_str("</table:filter-or>");
@@ -1830,7 +1918,63 @@ fn odf_meta_xml(title: &str) -> String {
     )
 }
 
-fn ods_settings_xml(active_name: &str) -> String {
+/// ODS `settings.xml`: the active table plus per-table view
+/// config. Frozen panes (Leap-17) use the LibreOffice split
+/// config: `HorizontalSplitMode`/`VerticalSplitMode` 2 =
+/// frozen (0 none, 1 split), positions are the frozen
+/// column/row counts, `ActiveSplitRange` names the scrollable
+/// pane (0 top-left, 1 top-right, 2 bottom-left, 3
+/// bottom-right), and Position* are the first visible
+/// column/row of each pane.
+fn ods_settings_xml(sheets: &[Sheet], names: &[String], active: usize) -> String {
+    let mut tables = String::new();
+    let frozen: Vec<(&Sheet, &String)> = sheets
+        .iter()
+        .zip(names)
+        .filter(|(sh, _)| sh.freeze != (0, 0))
+        .collect();
+    if !frozen.is_empty() {
+        tables.push_str("<config:config-item-map-named config:name=\"Tables\">");
+        for (sheet, name) in frozen {
+            let (fc, fr) = sheet.freeze;
+            let active_range = match (fc > 0, fr > 0) {
+                (true, true) => 3,
+                (true, false) => 1,
+                _ => 2,
+            };
+            let item = |key: &str, ty: &str, value: String| {
+                format!(
+                    "<config:config-item config:name=\"{key}\" \
+                     config:type=\"{ty}\">{value}</config:config-item>"
+                )
+            };
+            tables.push_str(&format!(
+                "<config:config-item-map-entry config:name=\"{}\">",
+                esc_attr(name)
+            ));
+            tables.push_str(&item("CursorPositionX", "int", fc.to_string()));
+            tables.push_str(&item("CursorPositionY", "int", fr.to_string()));
+            tables.push_str(&item(
+                "HorizontalSplitMode",
+                "short",
+                if fc > 0 { "2".into() } else { "0".into() },
+            ));
+            tables.push_str(&item(
+                "VerticalSplitMode",
+                "short",
+                if fr > 0 { "2".into() } else { "0".into() },
+            ));
+            tables.push_str(&item("HorizontalSplitPosition", "int", fc.to_string()));
+            tables.push_str(&item("VerticalSplitPosition", "int", fr.to_string()));
+            tables.push_str(&item("ActiveSplitRange", "short", active_range.to_string()));
+            tables.push_str(&item("PositionLeft", "int", "0".into()));
+            tables.push_str(&item("PositionRight", "int", fc.to_string()));
+            tables.push_str(&item("PositionTop", "int", "0".into()));
+            tables.push_str(&item("PositionBottom", "int", fr.to_string()));
+            tables.push_str("</config:config-item-map-entry>");
+        }
+        tables.push_str("</config:config-item-map-named>");
+    }
     format!(
         "{XML_DECL}<office:document-settings {ODF_NS} \
          xmlns:config=\"urn:oasis:names:tc:opendocument:xmlns:config:1.0\" \
@@ -1839,11 +1983,11 @@ fn ods_settings_xml(active_name: &str) -> String {
          <config:config-item-map-indexed config:name=\"Views\">\
          <config:config-item-map-entry>\
          <config:config-item config:name=\"ActiveTable\" \
-         config:type=\"string\">{}</config:config-item>\
+         config:type=\"string\">{}</config:config-item>{tables}\
          </config:config-item-map-entry></config:config-item-map-indexed>\
          </config:config-item-set></office:settings>\
          </office:document-settings>",
-        esc_text(active_name)
+        esc_text(&names[active])
     )
 }
 
@@ -1868,7 +2012,8 @@ fn odf_manifest_xml(mime: &str) -> String {
 
 /// Export a workbook (one or more sheets) as `.ods` bytes.
 /// `active` is the initially selected tab index (written to
-/// `settings.xml` as the view's `ActiveTable`).
+/// `settings.xml` as the view's `ActiveTable`, alongside
+/// per-table frozen-pane split config).
 pub fn export_ods(sheets: &[Sheet], active: usize) -> Vec<u8> {
     let fallback;
     let sheets: &[Sheet] = if sheets.is_empty() {
@@ -1899,7 +2044,7 @@ pub fn export_ods(sheets: &[Sheet], active: usize) -> Vec<u8> {
     zip.add_file("meta.xml", odf_meta_xml(&title).as_bytes(), true);
     zip.add_file(
         "settings.xml",
-        ods_settings_xml(&names[active]).as_bytes(),
+        ods_settings_xml(sheets, &names, active).as_bytes(),
         true,
     );
     zip.finish()
@@ -5142,7 +5287,7 @@ mod tests {
         // String literals and longer identifiers are untouched.
         assert_eq!(
             xlsx_formula_text("CONCAT(\"XLOOKUP(\",A1)"),
-            "CONCAT(\"XLOOKUP(\",A1)"
+            "_xlfn.CONCAT(\"XLOOKUP(\",A1)"
         );
         assert_eq!(xlsx_formula_text("MYXLOOKUP(A1)"), "MYXLOOKUP(A1)");
         assert_eq!(
@@ -6252,7 +6397,72 @@ mod tests {
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(back[0].filter, sheet.filter);
         assert_eq!(back[0].filter_counts(), (2, 3));
-        // ODS freeze is settings.xml view config: not claimed.
-        assert_eq!(back[0].freeze, (0, 0));
+        // ODS freeze round-trips through settings.xml split
+        // config (Leap-17).
+        let settings = part(&bytes, "settings.xml");
+        assert!(
+            settings.contains("HorizontalSplitMode") && settings.contains(">2<"),
+            "{settings}"
+        );
+        assert_eq!(back[0].freeze, (1, 1));
+    }
+
+    #[test]
+    fn custom_filter_round_trip_xlsx_and_ods() {
+        use crate::import::import_ods_bytes;
+        use crate::sheet::AutoFilter;
+        let mut sheet = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("A4", "Northwest"),
+            ("B4", "30"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        sheet.set_freeze(0, 1);
+        assert!(sheet.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("B4").unwrap(),
+            criteria: std::collections::BTreeMap::new(),
+        }));
+        assert!(sheet.set_filter_column_text(0, "contains:north"));
+        assert!(sheet.set_filter_column_text(1, ">=20 and <=30"));
+        assert_eq!(sheet.filter_counts(), (1, 3), "Northwest/30 only");
+
+        let bytes = export_xlsx(std::slice::from_ref(&sheet), 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            xml.contains("<customFilters><customFilter operator=\"equal\" val=\"*north*\"/>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<customFilters and=\"1\">")
+                && xml.contains("operator=\"greaterThanOrEqual\" val=\"20\"")
+                && xml.contains("operator=\"lessThanOrEqual\" val=\"30\""),
+            "{xml}"
+        );
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport xlsx custom");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back[0].filter, sheet.filter);
+        assert_eq!(back[0].filter_counts(), (1, 3));
+
+        let bytes = export_ods(std::slice::from_ref(&sheet), 0);
+        let content = part(&bytes, "content.xml");
+        assert!(
+            content.contains("table:operator=\"match\"")
+                && content.contains("table:value=\".*north.*\""),
+            "{content}"
+        );
+        assert!(content.contains("table:operator=\"&gt;=\""), "{content}");
+        let (back, report) = import_ods_bytes(&bytes).expect("reimport ods custom");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back[0].filter, sheet.filter);
+        assert_eq!(back[0].freeze, (0, 1));
+        assert_eq!(back[0].filter_counts(), (1, 3));
     }
 }

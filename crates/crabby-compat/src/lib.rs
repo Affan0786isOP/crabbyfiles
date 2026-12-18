@@ -32,6 +32,7 @@ pub mod daemon;
 pub mod detection;
 pub mod drag_drop;
 pub mod exec;
+pub mod file_transfer;
 pub mod gaming;
 pub mod guest_agent;
 pub mod guest_agent_client;

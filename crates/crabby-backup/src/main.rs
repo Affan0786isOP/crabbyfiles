@@ -427,6 +427,11 @@ struct App {
     /// Real demo snapshot (temp folder), once the user runs one.
     demo_snapshot: Option<PathBuf>,
     demo_summary: Option<String>,
+    /// Repair plan awaiting the confirming second press
+    /// (Leap-17 GUI wiring): (job id, plan). Cleared on job
+    /// selection change; execution re-plans fresh under the
+    /// job lock and runs only the intersection.
+    pending_repair: Option<(String, integrity::RepairPlan)>,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -504,6 +509,7 @@ impl App {
             policy: ConflictPolicy::KeepBoth,
             demo_snapshot: None,
             demo_summary: None,
+            pending_repair: None,
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -549,6 +555,9 @@ impl App {
             return;
         }
         self.selected = index.min(self.jobs.len() - 1);
+        // A repair plan is bound to its job; changing the
+        // selection discards it rather than confirming blind.
+        self.pending_repair = None;
         self.ensure_selected_visible();
     }
 
@@ -1267,6 +1276,20 @@ impl App {
             "toggle-job",
             HitMeta::button(tr(&self.locale, toggle_key, &[])).disabled(!self.real),
         );
+        self.hits.push_semantic(
+            l.repair_btn,
+            "repair",
+            HitMeta::button(tr(
+                &self.locale,
+                if self.pending_repair.is_some() {
+                    "action.repair_confirm"
+                } else {
+                    "action.repair"
+                },
+                &[],
+            ))
+            .access_key('x'),
+        );
         if self.backup_task.is_some() {
             let progress = &self.backup_task.as_ref().unwrap().progress;
             self.hits.push_semantic(
@@ -1362,6 +1385,7 @@ impl App {
             }
             "run-backup" | "backup-now" => self.run_backup_action(),
             "verify" => self.verify_action(),
+            "repair" => self.repair_action(),
             "restore-open" => {
                 self.dialog = true;
                 let i = POLICIES.iter().position(|p| *p == self.policy).unwrap_or(0);
@@ -1915,6 +1939,76 @@ impl App {
         }
     }
 
+    /// Two-step snapshot repair (Leap-17): first press plans
+    /// against the latest snapshot (writes nothing, status
+    /// shows the plan); the confirming second press executes
+    /// exactly that stored plan through the lock-held,
+    /// fresh-plan-intersection engine and reports the
+    /// post-repair verify. A healthy snapshot and a snapshot
+    /// with only unrecoverable damage store no plan.
+    fn repair_action(&mut self) {
+        let job = if self.real {
+            self.selected_job()
+        } else {
+            Self::demo_job()
+        };
+        if let Some((job_id, plan)) = self.pending_repair.take() {
+            if job_id == job.id {
+                match integrity::execute_repair(&job, &plan) {
+                    Ok(report) => {
+                        self.status = tr(
+                            &self.locale,
+                            "status.repair_done",
+                            &[("summary", &report.summary())],
+                        );
+                        if self.real {
+                            self.refresh_real();
+                        }
+                    }
+                    Err(e) => {
+                        self.status = tr(
+                            &self.locale,
+                            "status.repair_failed",
+                            &[("error", &e.to_string())],
+                        );
+                    }
+                }
+                return;
+            }
+            // Stale plan for another job: dropped, re-plan below.
+        }
+        let Some(latest) = list_snapshots(&job).last().cloned() else {
+            self.status = tr(&self.locale, "status.repair_no_snapshot", &[]);
+            return;
+        };
+        match integrity::plan_repair(&job, &latest.id) {
+            Ok(plan) => {
+                let executable = !plan.actions.is_empty()
+                    || !plan.empty_dirs_to_recreate.is_empty()
+                    || !plan.symlinks_to_recreate.is_empty();
+                if !executable && plan.unrecoverable.is_empty() {
+                    self.status = tr(&self.locale, "status.repair_healthy", &[("id", &latest.id)]);
+                } else {
+                    self.status = tr(
+                        &self.locale,
+                        "status.repair_plan",
+                        &[("summary", &plan.summary())],
+                    );
+                    if executable {
+                        self.pending_repair = Some((job.id.clone(), plan));
+                    }
+                }
+            }
+            Err(e) => {
+                self.status = tr(
+                    &self.locale,
+                    "status.repair_failed",
+                    &[("error", &e.to_string())],
+                );
+            }
+        }
+    }
+
     fn restore_plan_summary(&self) -> String {
         match self.active_snapshot() {
             None => tr(
@@ -2133,6 +2227,7 @@ struct Layout {
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
+    repair_btn: Rect,
 }
 fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
     let margin = 24.0;
@@ -2163,6 +2258,7 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         new_job_btn: Rect::new(340.0, 448.0, 200.0, 36.0),
         edit_job_btn: Rect::new(552.0, 448.0, 190.0, 36.0),
         toggle_job_btn: Rect::new(754.0, 448.0, 196.0, 36.0),
+        repair_btn: Rect::new(962.0, 448.0, 194.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -2492,6 +2588,23 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         l.toggle_job_btn,
         &tr(&app.locale, toggle_key, &[]),
         app.real,
+    );
+
+    button(
+        app,
+        text,
+        &mut p,
+        l.repair_btn,
+        &tr(
+            &app.locale,
+            if app.pending_repair.is_some() {
+                "action.repair_confirm"
+            } else {
+                "action.repair"
+            },
+            &[],
+        ),
+        app.pending_repair.is_some(),
     );
 
     draw_history(app, text, &mut p, &l);
@@ -5113,6 +5226,52 @@ mod gui_wiring_tests {
         assert!(app.backup_task.is_none());
         assert!(app.status.contains("Snapshot"), "{}", app.status);
         assert_eq!(app.jobs[0].files, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_button_is_two_step_plan_then_confirm() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("docs");
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        std::fs::write(src.join("a.txt"), "alpha").unwrap();
+        let job = BackupJob::new("Docs", vec![src], dir.join("backups"));
+        let jobs_path = dir.join("jobs.txt");
+        save_jobs_file(&jobs_path, std::slice::from_ref(&job)).unwrap();
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path));
+        // No snapshot yet: honest refusal, no pending plan.
+        app.activate("repair");
+        assert!(app.status.contains("no snapshot yet"), "{}", app.status);
+        assert!(app.pending_repair.is_none());
+        app.run_backup_action();
+        // Healthy: first press says so and stores nothing.
+        app.activate("repair");
+        assert!(app.status.contains("healthy"), "{}", app.status);
+        assert!(app.pending_repair.is_none());
+        // Damage the recorded empty directory, then plan.
+        let snap = list_snapshots(&job).last().unwrap().clone();
+        let empty = snap.dir.join("files/0-docs/empty");
+        std::fs::remove_dir(&empty).unwrap();
+        app.activate("repair");
+        assert!(app.status.contains("Repair plan"), "{}", app.status);
+        assert!(app.pending_repair.is_some());
+        assert!(!empty.exists(), "planning wrote nothing");
+        // The button now reads Confirm repair in semantics.
+        drawn(&mut app);
+        let label = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "repair")
+            .map(|(_, _, meta)| meta.label.clone())
+            .expect("repair semantic");
+        assert_eq!(label, "Confirm repair");
+        // Confirming press executes and reports post-verify.
+        app.activate("repair");
+        assert!(app.status.contains("recreated 1 empty"), "{}", app.status);
+        assert!(empty.is_dir());
+        assert!(app.pending_repair.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

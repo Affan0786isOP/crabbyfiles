@@ -708,19 +708,303 @@ pub fn valid_defined_name(name: &str) -> bool {
     true
 }
 
-/// AutoFilter over a header row plus data rows (Leap-16).
-/// Criteria are per-column allowed *display* values
-/// (case-insensitive exact match, the Excel checkbox-filter
-/// form) plus an include-blanks flag. A row is hidden when any
-/// criterion column's display value is not allowed. The header
-/// row itself is never hidden. Comparison/custom filters
-/// (>, contains, top-10) are not modelled yet.
+/// One comparison/custom AutoFilter criterion (Leap-17):
+/// `>100`, `<>done`, contains/begins/ends text tests. This is
+/// the Excel Custom AutoFilter form; a column carries either
+/// checkbox values or custom criteria, never both (Excel's
+/// own rule, enforced by [`ColumnFilter::matches`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterOp {
+    Equal,
+    NotEqual,
+    GreaterThan,
+    GreaterOrEqual,
+    LessThan,
+    LessOrEqual,
+    Contains,
+    NotContains,
+    BeginsWith,
+    EndsWith,
+}
+
+impl FilterOp {
+    /// Own-format / prompt token.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Equal => "=",
+            Self::NotEqual => "<>",
+            Self::GreaterThan => ">",
+            Self::GreaterOrEqual => ">=",
+            Self::LessThan => "<",
+            Self::LessOrEqual => "<=",
+            Self::Contains => "contains",
+            Self::NotContains => "notcontains",
+            Self::BeginsWith => "begins",
+            Self::EndsWith => "ends",
+        }
+    }
+    pub fn from_token(t: &str) -> Option<Self> {
+        Some(match t {
+            "=" => Self::Equal,
+            "<>" | "!=" => Self::NotEqual,
+            ">" => Self::GreaterThan,
+            ">=" => Self::GreaterOrEqual,
+            "<" => Self::LessThan,
+            "<=" => Self::LessOrEqual,
+            "contains" => Self::Contains,
+            "notcontains" => Self::NotContains,
+            "begins" => Self::BeginsWith,
+            "ends" => Self::EndsWith,
+            _ => return None,
+        })
+    }
+    /// XLSX `customFilter operator` spelling. Text tests ride
+    /// on equal/notEqual with `*` wildcards, as Excel writes
+    /// them; see [`CustomCriterion::xlsx_value`].
+    pub fn xlsx_operator(self) -> &'static str {
+        match self {
+            Self::Equal | Self::Contains | Self::BeginsWith | Self::EndsWith => "equal",
+            Self::NotEqual | Self::NotContains => "notEqual",
+            Self::GreaterThan => "greaterThan",
+            Self::GreaterOrEqual => "greaterThanOrEqual",
+            Self::LessThan => "lessThan",
+            Self::LessOrEqual => "lessThanOrEqual",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomCriterion {
+    pub op: FilterOp,
+    pub value: String,
+}
+
+impl CustomCriterion {
+    pub fn new(op: FilterOp, value: impl Into<String>) -> Self {
+        Self {
+            op,
+            value: value.into(),
+        }
+    }
+    /// COUNTIF-style criteria string evaluated by the same
+    /// type-aware matcher the formula engine uses, so `>100`
+    /// never matches the text "many" and `=North` is
+    /// case-insensitive with `*`/`?` wildcards. Literal
+    /// wildcard characters in text tests are `~`-escaped.
+    fn criteria_string(&self) -> String {
+        let esc = |v: &str| v.replace('~', "~~").replace('*', "~*").replace('?', "~?");
+        match self.op {
+            FilterOp::Equal => format!("={}", self.value),
+            FilterOp::NotEqual => format!("<>{}", self.value),
+            FilterOp::GreaterThan => format!(">{}", self.value),
+            FilterOp::GreaterOrEqual => format!(">={}", self.value),
+            FilterOp::LessThan => format!("<{}", self.value),
+            FilterOp::LessOrEqual => format!("<={}", self.value),
+            FilterOp::Contains => format!("=*{}*", esc(&self.value)),
+            FilterOp::NotContains => format!("<>*{}*", esc(&self.value)),
+            FilterOp::BeginsWith => format!("={}*", esc(&self.value)),
+            FilterOp::EndsWith => format!("=*{}", esc(&self.value)),
+        }
+    }
+    pub fn matches(&self, value: &CellValue) -> bool {
+        criteria_matches(value, &CellValue::Text(self.criteria_string()))
+    }
+    /// XLSX `customFilter val`: text tests become wildcard
+    /// patterns, exactly as Excel stores them.
+    pub fn xlsx_value(&self) -> String {
+        match self.op {
+            FilterOp::Contains | FilterOp::NotContains => format!("*{}*", self.value),
+            FilterOp::BeginsWith => format!("{}*", self.value),
+            FilterOp::EndsWith => format!("*{}", self.value),
+            _ => self.value.clone(),
+        }
+    }
+    /// Decode an XLSX `customFilter` operator+val pair back
+    /// into a criterion, recognising Excel's wildcard text
+    /// tests. `None` for operators we do not model.
+    pub fn from_xlsx(operator: &str, val: &str) -> Option<Self> {
+        let unesc = |v: &str| v.replace("~*", "*").replace("~?", "?").replace("~~", "~");
+        Some(match operator {
+            "equal" => {
+                if val.len() >= 2 && val.starts_with('*') && val.ends_with('*') {
+                    Self::new(FilterOp::Contains, unesc(&val[1..val.len() - 1]))
+                } else if let Some(rest) = val.strip_suffix('*') {
+                    Self::new(FilterOp::BeginsWith, unesc(rest))
+                } else if let Some(rest) = val.strip_prefix('*') {
+                    Self::new(FilterOp::EndsWith, unesc(rest))
+                } else {
+                    Self::new(FilterOp::Equal, val)
+                }
+            }
+            "notEqual" => {
+                if val.len() >= 2 && val.starts_with('*') && val.ends_with('*') {
+                    Self::new(FilterOp::NotContains, unesc(&val[1..val.len() - 1]))
+                } else {
+                    Self::new(FilterOp::NotEqual, val)
+                }
+            }
+            "greaterThan" => Self::new(FilterOp::GreaterThan, val),
+            "greaterThanOrEqual" => Self::new(FilterOp::GreaterOrEqual, val),
+            "lessThan" => Self::new(FilterOp::LessThan, val),
+            "lessThanOrEqual" => Self::new(FilterOp::LessOrEqual, val),
+            _ => return None,
+        })
+    }
+    /// Human/prompt spelling, e.g. `>100`, `contains:foo`.
+    pub fn label(&self) -> String {
+        match self.op {
+            FilterOp::Contains
+            | FilterOp::NotContains
+            | FilterOp::BeginsWith
+            | FilterOp::EndsWith => format!("{}:{}", self.op.token(), self.value),
+            op => format!("{}{}", op.token(), self.value),
+        }
+    }
+}
+
+/// One filter column: checkbox values *or* custom criteria
+/// (Leap-17). When `custom` is non-empty it decides and the
+/// checkbox fields are ignored, mirroring Excel where a
+/// column holds one filter form at a time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColumnFilter {
+    /// Allowed display values (case-insensitive exact match).
+    pub allowed: Vec<String>,
+    pub include_blanks: bool,
+    /// Comparison/custom criteria; at most two in Excel, the
+    /// model accepts a bounded list joined by AND/OR.
+    pub custom: Vec<CustomCriterion>,
+    /// Join custom criteria with AND (true) or OR (false).
+    pub custom_and: bool,
+}
+
+impl ColumnFilter {
+    pub fn values(allowed: Vec<String>, include_blanks: bool) -> Self {
+        Self {
+            allowed,
+            include_blanks,
+            custom: Vec::new(),
+            custom_and: true,
+        }
+    }
+    pub fn custom(criteria: Vec<CustomCriterion>, and: bool) -> Self {
+        Self {
+            allowed: Vec::new(),
+            include_blanks: false,
+            // Canonical: the join is meaningless for a single
+            // criterion (ODS groups it under filter-or, XLSX
+            // omits `and`), so round-trips compare equal.
+            custom_and: and || criteria.len() <= 1,
+            custom: criteria,
+        }
+    }
+    pub fn is_custom(&self) -> bool {
+        !self.custom.is_empty()
+    }
+    /// Does a cell pass this column? `display` is the
+    /// formatted text (checkbox form), `value` the typed
+    /// value (custom form, so numbers compare numerically).
+    pub fn matches(&self, display: &str, value: &CellValue) -> bool {
+        if self.is_custom() {
+            if self.custom_and {
+                self.custom.iter().all(|c| c.matches(value))
+            } else {
+                self.custom.iter().any(|c| c.matches(value))
+            }
+        } else if display.is_empty() {
+            self.include_blanks
+        } else {
+            self.allowed.iter().any(|a| a.eq_ignore_ascii_case(display))
+        }
+    }
+    /// Prompt spelling of the whole column criterion:
+    /// `>10 and <20`, `contains:foo`, or `North,South,(blanks)`.
+    pub fn label(&self) -> String {
+        if self.is_custom() {
+            let joiner = if self.custom_and { " and " } else { " or " };
+            self.custom
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join(joiner)
+        } else {
+            let mut parts = self.allowed.clone();
+            if self.include_blanks {
+                parts.push("(blanks)".into());
+            }
+            parts.join(",")
+        }
+    }
+    /// Parse the prompt spelling back. Empty text is `None`
+    /// (clear the column). Comparison forms: `>100`, `>=`,
+    /// `<`, `<=`, `<>x`, `=x`, two joined by ` and `/` or `;
+    /// text forms `contains:`, `notcontains:`, `begins:`,
+    /// `ends:`; anything else is a comma-separated checkbox
+    /// value list with an optional `(blanks)` token.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        for (joiner, and) in [(" and ", true), (" or ", false)] {
+            if let Some((a, b)) = text.split_once(joiner) {
+                let (Some(a), Some(b)) = (Self::parse(a), Self::parse(b)) else {
+                    return None;
+                };
+                if a.is_custom() && b.is_custom() {
+                    let mut custom = a.custom;
+                    custom.extend(b.custom);
+                    if custom.len() <= 8 {
+                        return Some(Self::custom(custom, and));
+                    }
+                }
+                return None;
+            }
+        }
+        for (prefix, op) in [
+            ("contains:", FilterOp::Contains),
+            ("notcontains:", FilterOp::NotContains),
+            ("begins:", FilterOp::BeginsWith),
+            ("ends:", FilterOp::EndsWith),
+            (">=", FilterOp::GreaterOrEqual),
+            ("<=", FilterOp::LessOrEqual),
+            ("<>", FilterOp::NotEqual),
+            (">", FilterOp::GreaterThan),
+            ("<", FilterOp::LessThan),
+            ("=", FilterOp::Equal),
+        ] {
+            if let Some(rest) = text.strip_prefix(prefix) {
+                let value = rest.trim();
+                if value.is_empty() {
+                    return None;
+                }
+                return Some(Self::custom(vec![CustomCriterion::new(op, value)], true));
+            }
+        }
+        let mut allowed = Vec::new();
+        let mut blanks = false;
+        for part in text.split(',') {
+            let part = part.trim();
+            if part.eq_ignore_ascii_case("(blanks)") {
+                blanks = true;
+            } else if !part.is_empty() && allowed.len() < 10_000 {
+                allowed.push(part.to_string());
+            }
+        }
+        Some(Self::values(allowed, blanks))
+    }
+}
+
+/// AutoFilter over a header row plus data rows (Leap-16,
+/// custom criteria Leap-17). A row is hidden when any
+/// criterion column rejects it. The header row itself is
+/// never hidden. Top-10/dynamic/colour filters are not
+/// modelled and are reported on import, never faked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoFilter {
     pub lo: CellAddr,
     pub hi: CellAddr,
-    /// column -> (allowed display values, include blanks)
-    pub criteria: BTreeMap<u32, (Vec<String>, bool)>,
+    pub criteria: BTreeMap<u32, ColumnFilter>,
 }
 
 impl AutoFilter {
@@ -915,7 +1199,56 @@ impl Sheet {
         if col < f.lo.col || col > f.hi.col || allowed.len() > 10_000 {
             return false;
         }
-        f.criteria.insert(col, (allowed, include_blanks));
+        f.criteria
+            .insert(col, ColumnFilter::values(allowed, include_blanks));
+        self.dirty = true;
+        true
+    }
+    /// Set one column's comparison/custom criteria (Leap-17),
+    /// replacing any checkbox criterion on that column.
+    /// Bounded to 8 criteria with bounded values.
+    pub fn set_filter_custom(
+        &mut self,
+        col: u32,
+        criteria: Vec<CustomCriterion>,
+        and: bool,
+    ) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col
+            || col > f.hi.col
+            || criteria.is_empty()
+            || criteria.len() > 8
+            || criteria.iter().any(|c| c.value.len() > 1_024)
+        {
+            return false;
+        }
+        f.criteria.insert(col, ColumnFilter::custom(criteria, and));
+        self.dirty = true;
+        true
+    }
+    /// Set/replace/remove one column's whole criterion from
+    /// its prompt spelling (see [`ColumnFilter::parse`]);
+    /// empty text clears the column. Returns false when
+    /// there is no filter, the column is outside it, or the
+    /// text does not parse.
+    pub fn set_filter_column_text(&mut self, col: u32, text: &str) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col || col > f.hi.col {
+            return false;
+        }
+        if text.trim().is_empty() {
+            f.criteria.remove(&col);
+            self.dirty = true;
+            return true;
+        }
+        let Some(column) = ColumnFilter::parse(text) else {
+            return false;
+        };
+        f.criteria.insert(col, column);
         self.dirty = true;
         true
     }
@@ -946,13 +1279,9 @@ impl Sheet {
         if row <= f.lo.row || row > f.hi.row {
             return false;
         }
-        f.criteria.iter().any(|(col, (allowed, blanks))| {
-            let v = self.display(CellAddr::new(*col, row));
-            if v.is_empty() {
-                !blanks
-            } else {
-                !allowed.iter().any(|a| a.eq_ignore_ascii_case(&v))
-            }
+        f.criteria.iter().any(|(col, column)| {
+            let addr = CellAddr::new(*col, row);
+            !column.matches(&self.display(addr), &self.value(addr))
         })
     }
     /// (visible, total) data rows under the filter.
@@ -1815,6 +2144,103 @@ impl Sheet {
                     _ => matches!(v, CellValue::Bool(_)),
                 }));
             }
+            "CHOOSE" => {
+                // CHOOSE(index, value1, ...): lazy, only the
+                // selected branch evaluates; index truncates.
+                if args.len() < 2 || args.len() > 255 {
+                    return Err("#VALUE!".into());
+                }
+                let idx = self.eval(&args[0], visiting)?.as_number()? as i64;
+                if idx < 1 || idx as usize >= args.len() {
+                    return Err("#VALUE!".into());
+                }
+                return self.eval(&args[idx as usize], visiting);
+            }
+            "SWITCH" => {
+                // SWITCH(expr, value1, result1, ..., [default]):
+                // lazy results; no match and no default is #N/A.
+                if args.len() < 3 || args.len() > 255 {
+                    return Err("#VALUE!".into());
+                }
+                let subject = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &subject {
+                    return Err(e.clone());
+                }
+                let mut i = 1usize;
+                while i + 1 < args.len() {
+                    let candidate = self.eval(&args[i], visiting)?;
+                    if lookup_eq(&candidate, &subject) {
+                        return self.eval(&args[i + 1], visiting);
+                    }
+                    i += 2;
+                }
+                if i < args.len() {
+                    return self.eval(&args[i], visiting);
+                }
+                return Err("#N/A".into());
+            }
+            "ROW" | "COLUMN" | "ROWS" | "COLUMNS" => {
+                // Reference geometry. ROW()/COLUMN() with no
+                // argument would need the host cell, which the
+                // evaluator does not carry: honest #VALUE!
+                // rather than a guessed 1. A scalar is 1x1 for
+                // ROWS/COLUMNS and #VALUE! for ROW/COLUMN.
+                if args.len() > 1 {
+                    return Err("#VALUE!".into());
+                }
+                let Some(arg) = args.first() else {
+                    return Err("#VALUE!".into());
+                };
+                let n = match (name, arg, self.resolve_range(arg)?) {
+                    ("ROW", Expr::Ref(a), _) => a.row as f64 + 1.0,
+                    ("COLUMN", Expr::Ref(a), _) => a.col as f64 + 1.0,
+                    ("ROW", _, Some((lo, _))) => lo.row as f64 + 1.0,
+                    ("COLUMN", _, Some((lo, _))) => lo.col as f64 + 1.0,
+                    ("ROWS", _, Some((lo, hi))) => (hi.row - lo.row + 1) as f64,
+                    ("COLUMNS", _, Some((lo, hi))) => (hi.col - lo.col + 1) as f64,
+                    ("ROWS" | "COLUMNS", _, None) => 1.0,
+                    _ => return Err("#VALUE!".into()),
+                };
+                return Ok(CellValue::Number(n));
+            }
+            "ISREF" => {
+                if args.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let is_ref = match &args[0] {
+                    Expr::Ref(_) | Expr::Range(..) => true,
+                    Expr::Name(n) => self.named_range(n).is_some(),
+                    _ => false,
+                };
+                return Ok(CellValue::Bool(is_ref));
+            }
+            "ISFORMULA" | "FORMULATEXT" => {
+                // Inspect the referenced cell's stored input.
+                // FORMULATEXT of a non-formula is #N/A, as in
+                // Excel; a defined name resolves to its top-left.
+                if args.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let addr = match &args[0] {
+                    Expr::Ref(a) => Some(*a),
+                    Expr::Range(a, _) => Some(*a),
+                    Expr::Name(n) => self.named_range(n).map(|r| r.lo),
+                    _ => None,
+                };
+                let Some(addr) = addr else {
+                    return Err("#VALUE!".into());
+                };
+                let formula = self
+                    .cells
+                    .get(&addr)
+                    .filter(|c| c.is_formula())
+                    .map(|c| c.input.clone());
+                return match (name, formula) {
+                    ("ISFORMULA", f) => Ok(CellValue::Bool(f.is_some())),
+                    (_, Some(f)) => Ok(CellValue::Text(f)),
+                    _ => Err("#N/A".into()),
+                };
+            }
             "INDEX" => {
                 // INDEX(array, row_num[, column_num[, area_num]]),
                 // 1-based, as in Excel. With one index a single
@@ -2512,7 +2938,15 @@ impl Sheet {
                 if b == 0.0 {
                     Err("#DIV/0!".into())
                 } else {
-                    Ok(CellValue::Number(a % b))
+                    // Excel MOD takes the divisor's sign
+                    // (MOD(-3,2)=1); Rust `%` takes the
+                    // dividend's, so adjust.
+                    let r = a % b;
+                    Ok(CellValue::Number(if r != 0.0 && (r < 0.0) != (b < 0.0) {
+                        r + b
+                    } else {
+                        r
+                    }))
                 }
             }
             "AND" => {
@@ -3473,6 +3907,382 @@ impl Sheet {
                     None => Err("#VALUE!".into()),
                 }
             }
+            // --- Math / trig family (Leap: BOS refill) ---
+            // Domain errors are #NUM! and non-finite results
+            // are #NUM!, never an infinity leaking into a cell.
+            "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "SINH" | "COSH" | "TANH"
+            | "ASINH" | "ACOSH" | "ATANH" | "EXP" | "LN" | "LOG10" | "SQRTPI" | "DEGREES"
+            | "RADIANS" | "EVEN" | "ODD" => {
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let n = one_num(&values)?;
+                let domain_ok = match name {
+                    "ASIN" | "ACOS" => (-1.0..=1.0).contains(&n),
+                    "ACOSH" => n >= 1.0,
+                    "ATANH" => n > -1.0 && n < 1.0,
+                    "LN" | "LOG10" => n > 0.0,
+                    "SQRTPI" => n >= 0.0,
+                    _ => true,
+                };
+                if !domain_ok {
+                    return Err("#NUM!".into());
+                }
+                let r = match name {
+                    "SIN" => n.sin(),
+                    "COS" => n.cos(),
+                    "TAN" => n.tan(),
+                    "ASIN" => n.asin(),
+                    "ACOS" => n.acos(),
+                    "ATAN" => n.atan(),
+                    "SINH" => n.sinh(),
+                    "COSH" => n.cosh(),
+                    "TANH" => n.tanh(),
+                    "ASINH" => n.asinh(),
+                    "ACOSH" => n.acosh(),
+                    "ATANH" => n.atanh(),
+                    "EXP" => n.exp(),
+                    "LN" => n.ln(),
+                    "LOG10" => n.log10(),
+                    "SQRTPI" => (n * std::f64::consts::PI).sqrt(),
+                    "DEGREES" => n * 180.0 / std::f64::consts::PI,
+                    "RADIANS" => n * std::f64::consts::PI / 180.0,
+                    // EVEN/ODD round away from zero to the next
+                    // even/odd integer; EVEN(0)=0, ODD(0)=1.
+                    "EVEN" => {
+                        let a = n.abs().ceil();
+                        let a = if (a as i64) % 2 == 0 { a } else { a + 1.0 };
+                        if n < 0.0 {
+                            -a
+                        } else {
+                            a
+                        }
+                    }
+                    _ => {
+                        let a = n.abs().ceil();
+                        let a = if (a as i64) % 2 == 1 { a } else { a + 1.0 };
+                        if n < 0.0 {
+                            -a
+                        } else {
+                            a
+                        }
+                    }
+                };
+                if r.is_finite() {
+                    Ok(CellValue::Number(r))
+                } else {
+                    Err("#NUM!".into())
+                }
+            }
+            "ATAN2" => {
+                // Excel ATAN2(x_num, y_num) — note the order.
+                if values.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let x = values[0].as_number()?;
+                let y = values[1].as_number()?;
+                if x == 0.0 && y == 0.0 {
+                    Err("#DIV/0!".into())
+                } else {
+                    Ok(CellValue::Number(y.atan2(x)))
+                }
+            }
+            "LOG" => {
+                if values.is_empty() || values.len() > 2 {
+                    return Err("#VALUE!".into());
+                }
+                let n = one_num(&values)?;
+                let base = match values.get(1) {
+                    Some(v) => v.as_number()?,
+                    None => 10.0,
+                };
+                if n <= 0.0 || base <= 0.0 || base == 1.0 {
+                    Err("#NUM!".into())
+                } else {
+                    Ok(CellValue::Number(n.log(base)))
+                }
+            }
+            "MROUND" => {
+                if values.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let n = values[0].as_number()?;
+                let m = values[1].as_number()?;
+                if m == 0.0 {
+                    Ok(CellValue::Number(0.0))
+                } else if (n < 0.0) != (m < 0.0) && n != 0.0 {
+                    Err("#NUM!".into())
+                } else {
+                    Ok(CellValue::Number((n / m).round() * m))
+                }
+            }
+            "QUOTIENT" => {
+                if values.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let a = values[0].as_number()?;
+                let b = values[1].as_number()?;
+                if b == 0.0 {
+                    Err("#DIV/0!".into())
+                } else {
+                    Ok(CellValue::Number((a / b).trunc()))
+                }
+            }
+            "CEILING.MATH" | "FLOOR.MATH" => {
+                // (number[, significance[, mode]]): significance
+                // defaults to 1 and its sign is ignored; mode
+                // only flips negative-number direction.
+                if values.is_empty() || values.len() > 3 {
+                    return Err("#VALUE!".into());
+                }
+                let n = one_num(&values)?;
+                let sig = match values.get(1) {
+                    Some(v) => v.as_number()?.abs(),
+                    None => 1.0,
+                };
+                let mode = match values.get(2) {
+                    Some(v) => v.as_number()? != 0.0,
+                    None => false,
+                };
+                if sig == 0.0 {
+                    return Ok(CellValue::Number(0.0));
+                }
+                let q = n / sig;
+                let r = if name == "CEILING.MATH" {
+                    if n < 0.0 && mode {
+                        q.floor()
+                    } else {
+                        q.ceil()
+                    }
+                } else if n < 0.0 && mode {
+                    q.ceil()
+                } else {
+                    q.floor()
+                };
+                Ok(CellValue::Number(r * sig))
+            }
+            "XOR" => {
+                if values.is_empty() {
+                    return Err("#VALUE!".into());
+                }
+                let mut acc = false;
+                for v in &values {
+                    acc ^= v.truthy()?;
+                }
+                Ok(CellValue::Bool(acc))
+            }
+            "TRUE" => {
+                if values.is_empty() {
+                    Ok(CellValue::Bool(true))
+                } else {
+                    Err("#VALUE!".into())
+                }
+            }
+            "FALSE" => {
+                if values.is_empty() {
+                    Ok(CellValue::Bool(false))
+                } else {
+                    Err("#VALUE!".into())
+                }
+            }
+            "NA" => {
+                if values.is_empty() {
+                    Err("#N/A".into())
+                } else {
+                    Err("#VALUE!".into())
+                }
+            }
+            // --- Text / information family ---
+            "CONCATENATE" => {
+                if values.is_empty() || values.len() > 255 {
+                    return Err("#VALUE!".into());
+                }
+                let mut s = String::new();
+                for v in &values {
+                    s.push_str(&text_of(v)?);
+                    if s.chars().count() > 32_767 {
+                        return Err("#VALUE!".into());
+                    }
+                }
+                Ok(CellValue::Text(s))
+            }
+            "TEXT" => {
+                // TEXT(value, format): documented subset in
+                // `text_format_value` (numeric sections,
+                // percent/currency/thousands, ISO-style date
+                // and time codes, quoted literals). An
+                // unrecognised format is returned as-is for
+                // text values and #VALUE! for numbers rather
+                // than a silently wrong rendering.
+                if values.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let fmt = text_of(&values[1])?;
+                match &values[0] {
+                    CellValue::Error(e) => Err(e.clone()),
+                    CellValue::Text(s) => Ok(CellValue::Text(s.clone())),
+                    CellValue::Bool(b) => {
+                        Ok(CellValue::Text(if *b { "TRUE" } else { "FALSE" }.into()))
+                    }
+                    v => {
+                        let n = v.as_number()?;
+                        match text_format_value(n, &fmt) {
+                            Some(s) => Ok(CellValue::Text(s)),
+                            None => Err("#VALUE!".into()),
+                        }
+                    }
+                }
+            }
+            "FIXED" => {
+                // FIXED(number[, decimals[, no_commas]])
+                if values.is_empty() || values.len() > 3 {
+                    return Err("#VALUE!".into());
+                }
+                let n = one_num(&values)?;
+                let decimals = match values.get(1) {
+                    Some(v) => v.as_number()? as i32,
+                    None => 2,
+                };
+                if !(-30..=30).contains(&decimals) {
+                    return Err("#VALUE!".into());
+                }
+                let no_commas = match values.get(2) {
+                    Some(v) => v.truthy()?,
+                    None => false,
+                };
+                let f = 10f64.powi(decimals);
+                let rounded = (n * f).round() / f;
+                Ok(CellValue::Text(fixed_text(rounded, decimals, !no_commas)))
+            }
+            "DOLLAR" => {
+                if values.is_empty() || values.len() > 2 {
+                    return Err("#VALUE!".into());
+                }
+                let n = one_num(&values)?;
+                let decimals = match values.get(1) {
+                    Some(v) => v.as_number()? as i32,
+                    None => 2,
+                };
+                if !(-30..=30).contains(&decimals) {
+                    return Err("#VALUE!".into());
+                }
+                let f = 10f64.powi(decimals);
+                let rounded = (n * f).round() / f;
+                let body = fixed_text(rounded.abs(), decimals, true);
+                Ok(CellValue::Text(if rounded < 0.0 {
+                    format!("(${body})")
+                } else {
+                    format!("${body}")
+                }))
+            }
+            "T" => {
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                match &values[0] {
+                    CellValue::Text(s) => Ok(CellValue::Text(s.clone())),
+                    CellValue::Error(e) => Err(e.clone()),
+                    _ => Ok(CellValue::Text(String::new())),
+                }
+            }
+            "N" => {
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                match &values[0] {
+                    CellValue::Number(n) => Ok(CellValue::Number(*n)),
+                    CellValue::Bool(b) => Ok(CellValue::Number(if *b { 1.0 } else { 0.0 })),
+                    CellValue::Error(e) => Err(e.clone()),
+                    _ => Ok(CellValue::Number(0.0)),
+                }
+            }
+            "TYPE" => {
+                // 1 number, 2 text, 4 logical, 16 error,
+                // 64 array (no array values here). Empty is 1
+                // in Excel (it reads as 0 in numeric context).
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Number(match &values[0] {
+                    CellValue::Number(_) | CellValue::Empty => 1.0,
+                    CellValue::Text(_) => 2.0,
+                    CellValue::Bool(_) => 4.0,
+                    CellValue::Error(_) => 16.0,
+                }))
+            }
+            "ISNONTEXT" => {
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Bool(!matches!(values[0], CellValue::Text(_))))
+            }
+            "CLEAN" => {
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let s = text_of(&values[0])?;
+                Ok(CellValue::Text(
+                    s.chars().filter(|c| !c.is_control()).collect(),
+                ))
+            }
+            "ADDRESS" => {
+                // ADDRESS(row, col[, abs_num[, a1[, sheet]]]):
+                // abs 1 $A$1, 2 A$1, 3 $A1, 4 A1. R1C1 form
+                // (a1=FALSE) is supported; sheet name is
+                // quoted when it needs it.
+                if values.len() < 2 || values.len() > 5 {
+                    return Err("#VALUE!".into());
+                }
+                let row = values[0].as_number()? as i64;
+                let col = values[1].as_number()? as i64;
+                if row < 1 || col < 1 || row > 1_048_576 || col > 16_384 {
+                    return Err("#VALUE!".into());
+                }
+                let abs = match values.get(2) {
+                    Some(v) => v.as_number()? as i64,
+                    None => 1,
+                };
+                if !(1..=4).contains(&abs) {
+                    return Err("#VALUE!".into());
+                }
+                let a1 = match values.get(3) {
+                    Some(v) => v.truthy()?,
+                    None => true,
+                };
+                let mut out = String::new();
+                if let Some(v) = values.get(4) {
+                    let sheet = text_of(v)?;
+                    if sheet.is_empty() {
+                        return Err("#VALUE!".into());
+                    }
+                    if sheet.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        out.push_str(&sheet);
+                    } else {
+                        out.push('\'');
+                        out.push_str(&sheet.replace('\'', "''"));
+                        out.push('\'');
+                    }
+                    out.push('!');
+                }
+                if a1 {
+                    if abs == 1 || abs == 3 {
+                        out.push('$');
+                    }
+                    out.push_str(&CellAddr::col_letters(col as u32 - 1));
+                    if abs == 1 || abs == 2 {
+                        out.push('$');
+                    }
+                    out.push_str(&row.to_string());
+                } else if abs == 1 {
+                    out.push_str(&format!("R{row}C{col}"));
+                } else {
+                    // Bracket-relative R1C1 forms are relative
+                    // to a host cell this evaluator does not
+                    // carry: honest #VALUE!, not a guess.
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Text(out))
+            }
             "PI" => Ok(CellValue::Number(std::f64::consts::PI)),
             _ => Err("#NAME?".into()),
         }
@@ -3565,10 +4375,19 @@ impl Sheet {
                 "filter|{}|{}|{}|{}\n",
                 f.lo.col, f.lo.row, f.hi.col, f.hi.row
             ));
-            for (col, (allowed, blanks)) in &f.criteria {
-                out.push_str(&format!("filtercol|{col}|{}\n", *blanks as u8));
-                for v in allowed {
+            for (col, column) in &f.criteria {
+                out.push_str(&format!(
+                    "filtercol|{col}|{}\n",
+                    column.include_blanks as u8
+                ));
+                for v in &column.allowed {
                     out.push_str(&format!("filterval|{}\n", esc(v)));
+                }
+                if column.is_custom() {
+                    out.push_str(&format!("filtercustom|{}\n", column.custom_and as u8));
+                    for c in &column.custom {
+                        out.push_str(&format!("filtercrit|{}|{}\n", c.op.token(), esc(&c.value)));
+                    }
                 }
             }
         }
@@ -3671,9 +4490,33 @@ impl Sheet {
                 Some("filterval") => {
                     if let (Some(c), Some(v)) = (pending_filter_col, f.get(1)) {
                         if let Some(flt) = &mut sheet.filter {
-                            if let Some((allowed, _)) = flt.criteria.get_mut(&c) {
-                                if allowed.len() < 10_000 {
-                                    allowed.push(v.clone());
+                            if let Some(column) = flt.criteria.get_mut(&c) {
+                                if column.allowed.len() < 10_000 {
+                                    column.allowed.push(v.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("filtercustom") => {
+                    if let Some(c) = pending_filter_col {
+                        if let Some(flt) = &mut sheet.filter {
+                            if let Some(column) = flt.criteria.get_mut(&c) {
+                                column.custom_and = f.get(1).map(|v| v == "1").unwrap_or(true);
+                            }
+                        }
+                    }
+                }
+                Some("filtercrit") => {
+                    if let (Some(c), Some(op), Some(v)) = (
+                        pending_filter_col,
+                        f.get(1).and_then(|t| FilterOp::from_token(t)),
+                        f.get(2),
+                    ) {
+                        if let Some(flt) = &mut sheet.filter {
+                            if let Some(column) = flt.criteria.get_mut(&c) {
+                                if column.custom.len() < 8 {
+                                    column.custom.push(CustomCriterion::new(op, v.clone()));
                                 }
                             }
                         }
@@ -3955,6 +4798,330 @@ impl Sheet {
         s.dirty = false;
         s
     }
+}
+
+/// FIXED/DOLLAR body: `decimals` fractional digits (negative
+/// decimals round left of the point, already applied by the
+/// caller), optional thousands commas.
+fn fixed_text(n: f64, decimals: i32, commas: bool) -> String {
+    let neg = n < 0.0;
+    let places = decimals.max(0) as usize;
+    let raw = format!("{:.*}", places, n.abs());
+    let (int, frac) = match raw.split_once('.') {
+        Some((i, f)) => (i.to_string(), Some(f.to_string())),
+        None => (raw, None),
+    };
+    let int = if commas && int.len() > 3 {
+        let mut out = String::new();
+        for (i, c) in int.chars().enumerate() {
+            if i > 0 && (int.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out
+    } else {
+        int
+    };
+    let mut out = if neg { "-".to_string() } else { String::new() };
+    out.push_str(&int);
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(&f);
+    }
+    out
+}
+
+/// TEXT(value, format) subset. Sections split on unquoted `;`
+/// (positive;negative;zero, negative/zero fall back to the
+/// positive section with a minus / as-is). A section is either
+/// a date/time pattern (yyyy yy mmm mm m dd d hh h mm ss with
+/// the usual m=month vs minute-after-h rule, AM/PM), or a
+/// numeric pattern built from one `0`/`#` core with optional
+/// `,` grouping, `.` fraction digits, `%`, a leading `$`, and
+/// quoted or bare literal prefix/suffix text. Anything else
+/// returns `None` so TEXT can refuse honestly.
+fn text_format_value(n: f64, fmt: &str) -> Option<String> {
+    if !n.is_finite() || fmt.len() > 256 {
+        return None;
+    }
+    // Split sections on ';' outside quotes.
+    let mut sections: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    for c in fmt.chars() {
+        match c {
+            '"' => {
+                in_q = !in_q;
+                cur.push(c);
+            }
+            ';' if !in_q => {
+                sections.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    if in_q {
+        return None;
+    }
+    sections.push(cur);
+    if sections.len() > 3 {
+        return None;
+    }
+    let (section, neg_prefix) = if n < 0.0 {
+        match sections.get(1) {
+            Some(s) => (s.clone(), false),
+            None => (sections[0].clone(), true),
+        }
+    } else if n == 0.0 {
+        (sections.get(2).unwrap_or(&sections[0]).clone(), false)
+    } else {
+        (sections[0].clone(), false)
+    };
+    let value = if sections.len() > 1 && n < 0.0 {
+        n.abs()
+    } else {
+        n
+    };
+    let rendered = text_format_section(value, &section)?;
+    Some(if neg_prefix && !rendered.starts_with('-') {
+        format!("-{rendered}")
+    } else {
+        rendered
+    })
+}
+
+fn text_format_section(n: f64, section: &str) -> Option<String> {
+    // Tokenise: quoted literals stay literal; runs of format
+    // letters are codes; everything else is literal text.
+    #[derive(Debug)]
+    enum Tok {
+        Lit(String),
+        Code(String),
+    }
+    let chars: Vec<char> = section.chars().collect();
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                i += 1;
+                let mut lit = String::new();
+                while i < chars.len() && chars[i] != '"' {
+                    lit.push(chars[i]);
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return None;
+                }
+                i += 1;
+                toks.push(Tok::Lit(lit));
+            }
+            c if "ymdhHsS".contains(c) => {
+                let start = i;
+                while i < chars.len() && chars[i].eq_ignore_ascii_case(&c) {
+                    i += 1;
+                }
+                toks.push(Tok::Code(
+                    chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase(),
+                ));
+            }
+            c if c.is_ascii_alphabetic() => {
+                // AM/PM marker, else an unknown letter code.
+                let rest: String = chars[i..].iter().collect();
+                if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("am/pm") {
+                    toks.push(Tok::Code("am/pm".into()));
+                    i += 5;
+                } else {
+                    return None;
+                }
+            }
+            c => {
+                // Numeric core and literal punctuation are
+                // handled by the numeric path below; collect
+                // the raw run as a literal for now.
+                let start = i;
+                while i < chars.len() && !chars[i].is_ascii_alphabetic() && chars[i] != '"' {
+                    i += 1;
+                }
+                let _ = c;
+                toks.push(Tok::Lit(chars[start..i].iter().collect()));
+            }
+        }
+    }
+    let is_date = toks.iter().any(|t| matches!(t, Tok::Code(_)));
+    if is_date {
+        // Serial must be a plausible Excel date/time.
+        if !(0.0..=2_958_465.0).contains(&n) {
+            return None;
+        }
+        let serial = n.floor() as i64;
+        let (year, month, day) = excel_serial_ymd(serial.max(1));
+        let secs = ((n - n.floor()) * 86_400.0).round() as i64 % 86_400;
+        let (mut hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+        let ampm = toks
+            .iter()
+            .any(|t| matches!(t, Tok::Code(c) if c == "am/pm"));
+        let pm = hour >= 12;
+        if ampm {
+            hour %= 12;
+            if hour == 0 {
+                hour = 12;
+            }
+        }
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let mut out = String::new();
+        let mut prev_was_hour = false;
+        for tok in &toks {
+            match tok {
+                Tok::Lit(l) => {
+                    if l.chars().any(|c| "0#".contains(c)) {
+                        return None; // mixed numeric+date core
+                    }
+                    out.push_str(l);
+                }
+                Tok::Code(code) => {
+                    let c = code.chars().next().unwrap();
+                    let len = code.len();
+                    match c {
+                        'y' if len >= 4 => out.push_str(&format!("{year:04}")),
+                        'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                        'd' if len >= 2 => out.push_str(&format!("{day:02}")),
+                        'd' => out.push_str(&day.to_string()),
+                        'h' if len >= 2 => out.push_str(&format!("{hour:02}")),
+                        'h' => out.push_str(&hour.to_string()),
+                        's' if len >= 2 => out.push_str(&format!("{second:02}")),
+                        's' => out.push_str(&second.to_string()),
+                        'm' if prev_was_hour => {
+                            if len >= 2 {
+                                out.push_str(&format!("{minute:02}"));
+                            } else {
+                                out.push_str(&minute.to_string());
+                            }
+                        }
+                        'm' if len >= 3 => out.push_str(MONTHS[(month.clamp(1, 12) - 1) as usize]),
+                        'm' if len == 2 => out.push_str(&format!("{month:02}")),
+                        'm' => out.push_str(&month.to_string()),
+                        'a' => out.push_str(if pm { "PM" } else { "AM" }),
+                        _ => return None,
+                    }
+                    prev_was_hour = c == 'h';
+                }
+            }
+        }
+        return Some(out);
+    }
+    // Numeric section: literals around one 0/# core.
+    let raw: String = toks
+        .iter()
+        .map(|t| match t {
+            Tok::Lit(l) => l.clone(),
+            Tok::Code(_) => String::new(),
+        })
+        .collect();
+    // Find the core span (first to last 0/#/./,/%) and keep
+    // prefix/suffix literal, unquoting quoted parts: quoted
+    // literals were merged into Lit, so recover by scanning
+    // the original section for the core characters.
+    let sec_chars: Vec<char> = section.chars().collect();
+    let Some(core_start) = sec_chars.iter().position(|c| "0#".contains(*c)) else {
+        // Literal-only section (e.g. the zero section
+        // `"zero"`): quoted text and punctuation, no core.
+        // Bare letters were already refused by the tokeniser.
+        let mut out = String::new();
+        let mut j = 0usize;
+        while j < sec_chars.len() {
+            if sec_chars[j] == '"' {
+                j += 1;
+                while j < sec_chars.len() && sec_chars[j] != '"' {
+                    out.push(sec_chars[j]);
+                    j += 1;
+                }
+                j += 1;
+            } else {
+                out.push(sec_chars[j]);
+                j += 1;
+            }
+        }
+        return Some(out);
+    };
+    let core_end = sec_chars.iter().rposition(|c| "0#%".contains(*c))? + 1;
+    let unquote = |s: &[char]| -> String {
+        let mut out = String::new();
+        let mut j = 0usize;
+        while j < s.len() {
+            if s[j] == '"' {
+                j += 1;
+                while j < s.len() && s[j] != '"' {
+                    out.push(s[j]);
+                    j += 1;
+                }
+                j += 1;
+            } else {
+                out.push(s[j]);
+                j += 1;
+            }
+        }
+        out
+    };
+    let prefix = unquote(&sec_chars[..core_start]);
+    let suffix = unquote(&sec_chars[core_end..]);
+    let core: String = sec_chars[core_start..core_end].iter().collect();
+    let _ = raw;
+    let percent = core.ends_with('%');
+    let core = core.trim_end_matches('%');
+    if core.matches('.').count() > 1 || !core.chars().all(|c| "0#,.".contains(c)) || core.is_empty()
+    {
+        return None;
+    }
+    let (int_pat, frac_pat) = match core.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (core, ""),
+    };
+    if frac_pat.contains(',') {
+        return None;
+    }
+    let grouping = int_pat.contains(',');
+    let int_zeros = int_pat.chars().filter(|c| *c == '0').count();
+    let frac_digits = frac_pat.len();
+    let scaled = if percent { n * 100.0 } else { n };
+    let mut body = fixed_text(scaled, frac_digits as i32, grouping);
+    // Honour mandatory integer zeros (e.g. 000.00) and trim
+    // optional fraction zeros for '#' fraction digits.
+    let neg = body.starts_with('-');
+    let unsigned = body.trim_start_matches('-').to_string();
+    let (mut int_part, mut frac_part) = match unsigned.split_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (unsigned, String::new()),
+    };
+    let int_digits = int_part.chars().filter(|c| c.is_ascii_digit()).count();
+    if int_digits < int_zeros {
+        int_part = format!("{}{}", "0".repeat(int_zeros - int_digits), int_part);
+    }
+    while frac_part.len() > frac_pat.chars().filter(|c| *c == '0').count()
+        && frac_part.ends_with('0')
+    {
+        frac_part.pop();
+    }
+    body = format!(
+        "{}{}{}",
+        if neg { "-" } else { "" },
+        int_part,
+        if frac_part.is_empty() {
+            String::new()
+        } else {
+            format!(".{frac_part}")
+        }
+    );
+    Some(format!(
+        "{prefix}{body}{}{suffix}",
+        if percent { "%" } else { "" }
+    ))
 }
 
 fn literal_value(input: &str) -> CellValue {
@@ -6434,5 +7601,214 @@ mod tests {
         assert!(s.clear_filter());
         assert_eq!(s.filter_counts(), (0, 0));
         assert!(!s.row_hidden(2));
+    }
+
+    #[test]
+    fn custom_filter_criteria_model_and_own_format() {
+        let mut s = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("A4", "Northwest"),
+            ("B4", "many"),
+            ("A5", "East"),
+            ("B5", "30"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        assert!(s.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("B5").unwrap(),
+            criteria: BTreeMap::new(),
+        }));
+        // Comparison: numeric only, text "many" never passes >15.
+        assert!(s.set_filter_column_text(1, ">15"));
+        assert!(s.row_hidden(1), "10 filtered out");
+        assert!(!s.row_hidden(2), "20 passes");
+        assert!(s.row_hidden(3), "text does not pass a numeric test");
+        assert!(!s.row_hidden(4));
+        assert_eq!(s.filter_counts(), (2, 4));
+        // Two criteria joined by AND, via the prompt spelling.
+        assert!(s.set_filter_column_text(1, ">=20 and <30"));
+        assert_eq!(s.filter_counts(), (1, 4));
+        assert!(!s.row_hidden(2));
+        // Text test on the other column combines (both must pass).
+        assert!(s.set_filter_column_text(0, "contains:north"));
+        assert_eq!(s.filter_counts(), (0, 4), "South/20 fails contains");
+        assert!(s.set_filter_column_text(1, ""));
+        assert_eq!(s.filter_counts(), (2, 4), "North + Northwest");
+        // Begins/ends/not-contains and label round trip.
+        let col = ColumnFilter::parse("begins:nor").unwrap();
+        assert_eq!(col.label(), "begins:nor");
+        assert!(ColumnFilter::parse("").is_none());
+        assert!(ColumnFilter::parse(">").is_none());
+        assert!(ColumnFilter::parse(">1 and North,South").is_none());
+        let values = ColumnFilter::parse("North,South,(blanks)").unwrap();
+        assert_eq!(values.label(), "North,South,(blanks)");
+        assert!(values.matches("", &CellValue::Empty));
+        // Own-format round trip keeps custom criteria + join.
+        assert!(s.set_filter_column_text(1, "<15 or >25"));
+        let text = s.to_own_format();
+        assert!(text.contains("filtercustom|0"), "{text}");
+        assert!(text.contains("filtercrit|<|15"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.filter, s.filter);
+        assert_eq!(back.filter_counts(), s.filter_counts());
+        // Bounds: too many criteria / outside column refused.
+        assert!(!s.set_filter_custom(
+            9,
+            vec![CustomCriterion::new(FilterOp::GreaterThan, "1")],
+            true
+        ));
+        assert!(!s.set_filter_custom(0, Vec::new(), true));
+    }
+
+    #[test]
+    fn math_trig_text_info_family() {
+        let mut s = Sheet::new("t");
+        let cases: &[(&str, f64)] = &[
+            ("=SIN(PI()/2)", 1.0),
+            ("=COS(0)", 1.0),
+            ("=TAN(0)", 0.0),
+            ("=ASIN(1)", std::f64::consts::FRAC_PI_2),
+            ("=ACOS(1)", 0.0),
+            ("=ATAN(1)", std::f64::consts::FRAC_PI_4),
+            ("=ATAN2(1,1)", std::f64::consts::FRAC_PI_4),
+            ("=SINH(0)", 0.0),
+            ("=COSH(0)", 1.0),
+            ("=TANH(0)", 0.0),
+            ("=ASINH(0)", 0.0),
+            ("=ACOSH(1)", 0.0),
+            ("=ATANH(0)", 0.0),
+            ("=EXP(1)", std::f64::consts::E),
+            ("=LN(EXP(2))", 2.0),
+            ("=LOG(1000)", 3.0),
+            ("=LOG(8,2)", 3.0),
+            ("=LOG10(100)", 2.0),
+            ("=SQRTPI(1)", std::f64::consts::PI.sqrt()),
+            ("=DEGREES(PI())", 180.0),
+            ("=RADIANS(180)", std::f64::consts::PI),
+            ("=EVEN(1.5)", 2.0),
+            ("=EVEN(-1)", -2.0),
+            ("=EVEN(0)", 0.0),
+            ("=ODD(2)", 3.0),
+            ("=ODD(-2)", -3.0),
+            ("=ODD(0)", 1.0),
+            ("=MROUND(10,3)", 9.0),
+            ("=MROUND(-10,-3)", -9.0),
+            ("=QUOTIENT(-7,2)", -3.0),
+            ("=CEILING.MATH(4.1)", 5.0),
+            ("=CEILING.MATH(-4.1)", -4.0),
+            ("=CEILING.MATH(-4.1,1,1)", -5.0),
+            ("=FLOOR.MATH(4.9)", 4.0),
+            ("=FLOOR.MATH(-4.1,1,1)", -4.0),
+            ("=MOD(-3,2)", 1.0),
+            ("=MOD(3,-2)", -1.0),
+            ("=TYPE(1)", 1.0),
+            ("=TYPE(\"x\")", 2.0),
+            ("=TYPE(TRUE())", 4.0),
+            ("=N(TRUE())", 1.0),
+            ("=N(\"x\")", 0.0),
+            ("=ROW(B5)", 5.0),
+            ("=COLUMN(B5)", 2.0),
+            ("=ROWS(A1:C4)", 4.0),
+            ("=COLUMNS(A1:C4)", 3.0),
+            ("=CHOOSE(2,10,20,30)", 20.0),
+            ("=SWITCH(2,1,10,2,20,99)", 20.0),
+            ("=SWITCH(7,1,10,99)", 99.0),
+        ];
+        for (i, (formula, want)) in cases.iter().enumerate() {
+            let addr = CellAddr::new(0, i as u32);
+            s.set(addr, *formula);
+            match s.value(addr) {
+                CellValue::Number(n) => {
+                    assert!((n - want).abs() < 1e-9, "{formula} = {n}, want {want}")
+                }
+                other => panic!("{formula} = {other:?}"),
+            }
+        }
+        // Lazy branches: untaken errors never surface.
+        s.set(CellAddr::parse("B1").unwrap(), "=CHOOSE(1,5,1/0)");
+        assert_eq!(num(&s, "B1"), 5.0);
+        s.set(CellAddr::parse("B2").unwrap(), "=SWITCH(1,1,5,2,1/0)");
+        assert_eq!(num(&s, "B2"), 5.0);
+        s.set(
+            CellAddr::parse("B3").unwrap(),
+            "=XOR(TRUE(),FALSE(),TRUE())",
+        );
+        assert_eq!(val(&s, "B3"), CellValue::Bool(false));
+        s.set(CellAddr::parse("B4").unwrap(), "=TRUE()");
+        assert_eq!(val(&s, "B4"), CellValue::Bool(true));
+        s.set(CellAddr::parse("B5").unwrap(), "=ISREF(A1)");
+        assert_eq!(val(&s, "B5"), CellValue::Bool(true));
+        s.set(CellAddr::parse("B6").unwrap(), "=ISREF(1+1)");
+        assert_eq!(val(&s, "B6"), CellValue::Bool(false));
+        s.set(CellAddr::parse("C1").unwrap(), "=1+2");
+        s.set(CellAddr::parse("B7").unwrap(), "=ISFORMULA(C1)");
+        assert_eq!(val(&s, "B7"), CellValue::Bool(true));
+        s.set(CellAddr::parse("B8").unwrap(), "=FORMULATEXT(C1)");
+        assert_eq!(val(&s, "B8"), CellValue::Text("=1+2".into()));
+        s.set(CellAddr::parse("B9").unwrap(), "=FORMULATEXT(A100)");
+        assert_eq!(val(&s, "B9"), CellValue::Error("#N/A".into()));
+        let texts: &[(&str, &str)] = &[
+            ("=CONCATENATE(\"a\",1,\"b\")", "a1b"),
+            ("=T(\"x\")", "x"),
+            ("=T(5)", ""),
+            ("=ADDRESS(2,3)", "$C$2"),
+            ("=ADDRESS(2,3,4)", "C2"),
+            ("=ADDRESS(2,3,2)", "C$2"),
+            ("=ADDRESS(2,3,1,FALSE(),\"My Sheet\")", "'My Sheet'!R2C3"),
+            ("=FIXED(1234.567,2)", "1,234.57"),
+            ("=FIXED(1234.567,2,TRUE())", "1234.57"),
+            ("=FIXED(1234,-2)", "1,200"),
+            ("=DOLLAR(-1234.5)", "($1,234.50)"),
+            ("=DOLLAR(5,0)", "$5"),
+            ("=TEXT(0.1234,\"0.0%\")", "12.3%"),
+            ("=TEXT(1234.5,\"#,##0.00\")", "1,234.50"),
+            ("=TEXT(-5,\"0;(0)\")", "(5)"),
+            ("=TEXT(0,\"0;-0;\"\"zero\"\"\")", "zero"),
+            ("=TEXT(5,\"000\")", "005"),
+            ("=TEXT(DATE(2026,12,18),\"yyyy-mm-dd\")", "2026-12-18"),
+            ("=TEXT(DATE(2026,1,5),\"d-mmm-yy\")", "5-Jan-26"),
+            ("=TEXT(TIME(13,5,9),\"hh:mm:ss\")", "13:05:09"),
+            ("=TEXT(TIME(13,5,0),\"h:mm AM/PM\")", "1:05 PM"),
+            ("=TEXT(5,\"\"\"$\"\"0.00\")", "$5.00"),
+        ];
+        for (i, (formula, want)) in texts.iter().enumerate() {
+            let addr = CellAddr::new(3, i as u32);
+            s.set(addr, *formula);
+            assert_eq!(
+                s.value(addr),
+                CellValue::Text(want.to_string()),
+                "{formula}"
+            );
+        }
+        let errors: &[(&str, &str)] = &[
+            ("=ASIN(2)", "#NUM!"),
+            ("=LN(0)", "#NUM!"),
+            ("=LOG(10,1)", "#NUM!"),
+            ("=ATAN2(0,0)", "#DIV/0!"),
+            ("=MROUND(10,-3)", "#NUM!"),
+            ("=QUOTIENT(1,0)", "#DIV/0!"),
+            ("=CHOOSE(9,1)", "#VALUE!"),
+            ("=SWITCH(9,1,10)", "#N/A"),
+            ("=NA()", "#N/A"),
+            ("=ROW()", "#VALUE!"),
+            ("=TEXT(5,\"bogus\")", "#VALUE!"),
+            ("=ADDRESS(0,1)", "#VALUE!"),
+        ];
+        for (i, (formula, want)) in errors.iter().enumerate() {
+            let addr = CellAddr::new(4, i as u32);
+            s.set(addr, *formula);
+            assert_eq!(
+                s.value(addr),
+                CellValue::Error(want.to_string()),
+                "{formula}"
+            );
+        }
     }
 }

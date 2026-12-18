@@ -225,6 +225,39 @@ pub fn commit_install(home: &Path, app_id: &str, to_version: &Version) -> Result
     }
 }
 
+/// Abort a transaction whose install failed or was
+/// cancelled before anything recoverable landed (Leap-17
+/// GUI wiring): clears the journal only when it matches
+/// `app_id`/`to_version` *and* the to-version artifact does
+/// not verify against the journal pin. If verified bytes
+/// did land, abort refuses — the caller must run
+/// [`recover_installs`] so the install is rolled forward
+/// and recorded instead of silently forgotten.
+pub fn abort_install(home: &Path, app_id: &str, to_version: &Version) -> Result<bool, String> {
+    match pending_txn(home)? {
+        None => Ok(false),
+        Some(txn) if txn.app_id == app_id && txn.to_version == *to_version => {
+            let artifact = home
+                .join("install")
+                .join(&txn.app_id)
+                .join(&txn.to_version.raw)
+                .join("artifact.bin");
+            if artifact_verifies(&artifact, &txn.sha256_hex, txn.size_bytes) {
+                return Err(format!(
+                    "{} v{} artifact already landed and verifies; recover the install instead of aborting",
+                    txn.app_id, txn.to_version
+                ));
+            }
+            fs::remove_file(txn_path(home)).map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+        Some(txn) => Err(format!(
+            "pending install transaction is for {} v{}, not {app_id} v{to_version}",
+            txn.app_id, txn.to_version
+        )),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryOutcome {
     NoJournal,
@@ -584,5 +617,35 @@ mod tests {
         let (report, _) = recover_installs(&tmp.0, 1).unwrap();
         assert!(matches!(report.outcome, RecoveryOutcome::Refused(_)));
         assert!(txn_path(&tmp.0).exists(), "malformed journal kept");
+    }
+
+    #[test]
+    fn abort_only_when_nothing_recoverable_landed() {
+        let tmp = TempDir::new("abort");
+        let home = &tmp.0;
+        seed_state(home, "0.1.3");
+        let v14 = Version::parse("0.1.4").unwrap();
+        // No journal: abort is a no-op.
+        assert!(!abort_install(home, "com.crabbyfiles.files", &v14).unwrap());
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        // Mismatched abort refuses and keeps the journal.
+        assert!(abort_install(
+            home,
+            "com.crabbyfiles.files",
+            &Version::parse("9.9.9").unwrap()
+        )
+        .is_err());
+        assert!(pending_txn(home).unwrap().is_some());
+        // Nothing landed: abort clears.
+        assert!(abort_install(home, "com.crabbyfiles.files", &v14).unwrap());
+        assert!(pending_txn(home).unwrap().is_none());
+        // Verified bytes landed: abort refuses, recovery
+        // rolls forward instead.
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        write_artifact(home, "0.1.4", b"new-bytes");
+        assert!(abort_install(home, "com.crabbyfiles.files", &v14).is_err());
+        assert!(pending_txn(home).unwrap().is_some());
+        let (report, _) = recover_installs(home, 1).unwrap();
+        assert_eq!(report.outcome, RecoveryOutcome::RolledForward);
     }
 }

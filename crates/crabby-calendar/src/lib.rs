@@ -45,9 +45,11 @@ pub mod i18n;
 pub mod ics;
 pub mod itip;
 pub use itip::{
-    apply_proposal, build_cancel_document, build_refresh_request, event_changes, parse_itip,
-    plan_itip, ItipMessage, ItipMethod, ItipProposal, ProposalKind as ItipProposalKind, MAX_ITIP_BYTES,
-    MAX_ITIP_EVENTS,
+    accept_counter, apply_itip, apply_proposal, build_add, build_cancel, build_cancel_document,
+    build_counter, build_decline_counter, build_imip_body, build_publish, build_refresh,
+    build_refresh_request, build_request, event_changes, extract_imip, extract_method,
+    imip_subject, parse_itip, plan_itip, ItipAction, ItipMessage, ItipMethod, ItipOutcome,
+    ItipProposal, ProposalKind as ItipProposalKind, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
 pub mod journal;
 pub use journal::{
@@ -83,8 +85,8 @@ pub use series_split::{
 pub mod sharing;
 pub use sharing::{
     apply_rsvp, attendees_of, build_rsvp_reply, find_conflicts, parse_attendee_line, redact_event,
-    rsvp_tally, write_freebusy, Attendee, AttendeeRole, Conflict, CutType, PartStat, RsvpTally,
-    ShareGrant, ShareList, SharePermission,
+    rsvp_tally, store_attendee_states, write_freebusy, Attendee, AttendeeRole, Conflict, CutType,
+    PartStat, RsvpTally, ShareGrant, ShareList, SharePermission,
 };
 pub mod sync_session;
 pub mod tasks;
@@ -105,14 +107,19 @@ pub use transition_planner::{
     MAX_TRANSITION_GAP_MINUTES, MAX_TRAVEL_MINUTES, MAX_TRAVEL_MODE_CHARS, MAX_TRAVEL_OVERRIDES,
 };
 pub mod tz;
+pub mod vavailability;
+pub use vavailability::{
+    combined_free_spans, parse_vavailability, write_vavailability_ics, AvailabilityDoc,
+    AvailablePeriod, BusyType, MAX_AVAILABLE_PERIODS, MAX_AVAILABILITY_DOCS,
+};
 pub mod vtimezone;
 pub use crabby_suite_ui::png;
 pub mod views;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    EventSummary, FreeBusySummary, Invitation, JournalSummary, TaskDependencySummary,
-    TaskOccurrenceSummary,
+    AvailabilitySummary, EventSummary, FreeBusySummary, Invitation, JournalSummary,
+    TaskDependencySummary, TaskOccurrenceSummary,
 };
 pub use caldav::{
     calendar_list_request, calendar_multiget_request, calendar_query_request,

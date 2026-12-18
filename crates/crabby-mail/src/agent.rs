@@ -42,11 +42,15 @@ use crate::interop::{
     message_invite, message_to_eml, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport,
     Rsvp, UnsubscribeAction,
 };
+use crate::openpgp::{
+    assess_message, key_summary, ImportReport as PgpImportReport, Keyring, MessageSecurity,
+};
 use crate::outbox_planner::{plan_outbox, snapshots_from_queue, OutboxPlan, OutboxPolicy};
-use crate::safety::{assess_message_safety, MessageSafety};
+use crate::quota::QuotaSnapshot;
 use crate::retention::{
     plan_retention, storage_report, RetentionConfig, RetentionPlan, RetentionPolicy, StorageReport,
 };
+use crate::safety::{assess_message_safety, MessageSafety};
 use crate::sieve::{
     evaluate_sieve, parse_sieve, rules_to_sieve, validate_sieve, GeneratedSieve, SieveContext,
     SieveTest,
@@ -205,6 +209,11 @@ pub struct SievePreview {
 
 pub struct AgentApi {
     pub store: MailStore,
+    /// OpenPGP keyring (Leap-15). Empty unless the host loads
+    /// one (`with_keyring`); this facade never reads the
+    /// keyring file or a passphrase itself, and secret-key
+    /// export/generation are deliberately not agent verbs.
+    pub keyring: Keyring,
     /// Drafts queued through this API, in queue order. Their
     /// messages also sit in the account Outbox folder, labelled
     /// queued; nothing here has been sent.
@@ -219,6 +228,7 @@ impl AgentApi {
     pub fn new(store: MailStore, permissions: AgentPermissions) -> Self {
         Self {
             store,
+            keyring: Keyring::new(),
             outbox: Vec::new(),
             permissions,
             next_draft: 1,
@@ -243,6 +253,12 @@ impl AgentApi {
             ok,
             undo_note: undo.to_string(),
         });
+    }
+
+    /// Attach a host-loaded OpenPGP keyring (builder).
+    pub fn with_keyring(mut self, keyring: Keyring) -> Self {
+        self.keyring = keyring;
+        self
     }
 
     pub fn audit_dropped(&self) -> usize {
@@ -1208,7 +1224,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<MessageSafety, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "assess_message_safety", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "assess_message_safety",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let Some(message) = self.store.messages.iter().find(|m| m.id == message_id) else {
@@ -1222,9 +1244,17 @@ impl AgentApi {
         }
         let mut report = assess_message_safety(&scoped);
         if !body_scanned {
-            report.summary.push_str("; body links not scanned (no body permission)");
+            report
+                .summary
+                .push_str("; body links not scanned (no body permission)");
         }
-        self.log(now, "assess_message_safety", report.summary.clone(), true, "read-only assessment");
+        self.log(
+            now,
+            "assess_message_safety",
+            report.summary.clone(),
+            true,
+            "read-only assessment",
+        );
         Ok(report)
     }
 
@@ -1335,6 +1365,48 @@ impl AgentApi {
                 Err(msg)
             }
         }
+    }
+
+    /// Server-reported mailbox quota (Leap-15): the snapshots
+    /// the sync cycle last fetched (RFC 2087/9208), with
+    /// pressure and staleness in each summary. Read-only and
+    /// audited; empty means quota is unknown for the account
+    /// (server does not advertise QUOTA, or never synced) —
+    /// never presented as "ok". This facade holds no transport,
+    /// so it cannot fetch quota live.
+    pub fn mailbox_quota(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<Vec<QuotaSnapshot>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "mailbox_quota",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let snapshots: Vec<QuotaSnapshot> = self
+            .store
+            .quota
+            .for_account(account_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        let detail = if snapshots.is_empty() {
+            format!("quota unknown for account {account_id}")
+        } else {
+            snapshots
+                .iter()
+                .map(|s| s.summary(now))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        self.log(now, "mailbox_quota", detail, true, "read-only report");
+        Ok(snapshots)
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
@@ -1500,7 +1572,28 @@ impl AgentApi {
                 "Parsed calendar invite on a message, if any (audited body read)",
                 p.can_read_body,
                 false,
-                body_reason,
+                body_reason.clone(),
+            ),
+            info(
+                "pgp_key_summaries",
+                "OpenPGP keyring summaries (key id, user id, trust, status; no secret material)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "pgp_assess_message",
+                "OpenPGP verdict for a message: signature validity / decryption against the keyring (audited body read; recovered text only under body grant)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "pgp_import_key",
+                "Import an OpenPGP public/secret key block into the keyring (trust never silently changed; always confirms)",
+                p.can_control,
+                true,
+                control_reason.clone(),
             ),
             info(
                 "create_rsvp_draft",
@@ -1610,6 +1703,13 @@ impl AgentApi {
             info(
                 "assess_message_safety",
                 "Assess a message for attachment risk, link/phishing heuristics, and sender-spoof signals with reasons; body links only with body permission; nothing opened or fetched",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "mailbox_quota",
+                "Server-reported IMAP quota snapshots (RFC 2087/9208) with pressure and staleness; empty means unknown, never assumed ok; no live fetch in this facade",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2311,6 +2411,121 @@ impl AgentApi {
         Ok(draft_id)
     }
 
+    /// OpenPGP keyring summaries (Leap-15). Metadata only:
+    /// key id, algorithm, user id, trust and status flags —
+    /// never secret material, so `can_read` suffices.
+    pub fn pgp_key_summaries(&self, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate()?;
+        let now_u32 = now.max(0) as u32;
+        Ok(self
+            .keyring
+            .keys
+            .iter()
+            .take(crate::openpgp::MAX_KEYRING_KEYS)
+            .map(|k| key_summary(k, now_u32))
+            .collect())
+    }
+
+    /// OpenPGP assessment of one message against the keyring:
+    /// signature verdicts and, when a held key allows,
+    /// decrypted/cleartext body. That is a body read, so the
+    /// body grant is required and the call is audited; the
+    /// audit detail carries only the message id and outcome
+    /// kind, never recovered text. No passphrase is accepted
+    /// here — a locked key reports `needs_passphrase`.
+    pub fn pgp_assess_message(&mut self, id: &str, now: i64) -> Result<MessageSecurity, String> {
+        self.body_gate("pgp_assess_message", format!("message {id}"), now)?;
+        let Some(msg) = self.store.message(id).cloned() else {
+            self.log(
+                now,
+                "pgp_assess_message",
+                format!("no message {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no message with id {id}"));
+        };
+        let result = assess_message(&msg, &self.keyring, None, now.max(0) as u32);
+        self.log(
+            now,
+            "pgp_assess_message",
+            format!("message {id} assessed: {:?}", result.kind),
+            true,
+            "assessment is read-only; message unchanged",
+        );
+        Ok(result)
+    }
+
+    /// Import an OpenPGP key block (armored or binary) into
+    /// the facade keyring. Importing a key is a trust
+    /// decision, so it always confirms even when the host
+    /// disabled ordinary confirmation; the import itself
+    /// never silently changes an existing key's trust.
+    /// Returns the merge report; persisting the keyring is
+    /// the host's job (this facade holds no file path).
+    pub fn pgp_import_key(
+        &mut self,
+        key_block: &[u8],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<PgpImportReport, String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                "pgp_import_key",
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                "pgp_import_key",
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        if key_block.len() > crate::openpgp::MAX_PGP_BYTES {
+            self.log(
+                now,
+                "pgp_import_key",
+                "refused: key block too large".into(),
+                false,
+                "no state changed",
+            );
+            return Err("OpenPGP key block too large".into());
+        }
+        match self.keyring.import(key_block) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "pgp_import_key",
+                    format!(
+                        "imported OpenPGP key(s): {} added, {} updated",
+                        report.added, report.updated
+                    ),
+                    true,
+                    "remove the key from the keyring to undo",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "pgp_import_key",
+                    "refused: unparseable key block".into(),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("cannot import OpenPGP key: {e}"))
+            }
+        }
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2330,6 +2545,68 @@ mod tests {
             .id
             .clone();
         (AgentApi::new(store, perms), account, inbox)
+    }
+
+    #[test]
+    fn pgp_verbs_are_gated_and_round_trip() {
+        use crate::openpgp::{clearsign, export_public_key, generate_key, MessageSecurityKind};
+        let now = 1_700_000_100i64;
+        let key = generate_key("Agent Test", "agent@example.com", now as u32, 0).unwrap();
+        let public = export_public_key(&key);
+        let signed = clearsign(&key, "hello agent", now as u32).unwrap();
+
+        // Default grant: summaries readable (empty), assess and
+        // import refused and audited.
+        let (mut api, _a, inbox) = demo_api(AgentPermissions::default());
+        assert!(api.pgp_key_summaries(now).unwrap().is_empty());
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        assert!(api.pgp_assess_message(&id, now).is_err());
+        assert!(api.pgp_import_key(public.as_bytes(), true, now).is_err());
+
+        // Control+body grant: import needs explicit confirm,
+        // then a clearsigned body verifies against the keyring.
+        let perms = AgentPermissions {
+            can_read_body: true,
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, _a, inbox) = demo_api(perms);
+        assert!(api.pgp_import_key(public.as_bytes(), false, now).is_err());
+        let report = api.pgp_import_key(public.as_bytes(), true, now).unwrap();
+        assert_eq!(report.added, 1);
+        let summaries = api.pgp_key_summaries(now).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(
+            summaries[0].contains("agent@example.com"),
+            "{}",
+            summaries[0]
+        );
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        api.store
+            .messages
+            .iter_mut()
+            .find(|m| m.id == id)
+            .unwrap()
+            .body_text = signed;
+        let assessed = api.pgp_assess_message(&id, now).unwrap();
+        assert_eq!(assessed.kind, MessageSecurityKind::Clearsigned);
+        assert!(assessed.verdicts.iter().any(|v| v.is_valid()));
+        assert!(assessed
+            .recovered_text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("hello agent"));
+        // Audit never carries recovered body text.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("hello agent")));
+        for name in ["pgp_key_summaries", "pgp_assess_message", "pgp_import_key"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
     }
 
     #[test]
