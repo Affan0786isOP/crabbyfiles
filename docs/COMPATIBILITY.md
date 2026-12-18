@@ -257,15 +257,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   plus prepare/restore steps — but nothing unbinds a host
   driver or writes sysfs, and no real passthrough run is
   verified.
-  Looking Glass is planning only (`looking_glass.rs`, CLI
-  `looking-glass plan`): IVSHMEM shared-memory sizing from
-  resolution (1920x1080 -> 32 MiB, 2560x1440 -> 64,
-  3840x2160 -> 128), the QEMU `ivshmem-plain` fragment, a
-  tmpfiles.d line for the shared file (0660, kvm group), and
-  the host `client.ini` — but nothing creates the shared
-  file, installs the guest host service, or spawns the
-  client, and no real Looking Glass run is verified. It
-  only pays off with a passed-through GPU.
+  Looking Glass (`looking_glass.rs`, CLI `looking-glass plan`):
+  IVSHMEM shared-memory sizing from resolution (1920x1080 ->
+  32 MiB, 2560x1440 -> 64, 3840x2160 -> 128), the QEMU
+  `ivshmem-plain` fragment, a tmpfiles.d line for the shared
+  file (0660, kvm group), and the host `client.ini`. The
+  shared file itself can be created guarded (`looking-glass
+  prepare [--execute]`, dry-run by default): exact planned
+  size, mode 0660, parent must exist, and an existing path or
+  symlink is refused rather than replaced or truncated. But
+  nothing installs the tmpfiles.d entry or the guest host
+  service, or spawns the client, and no real Looking Glass
+  run is verified. It only pays off with a passed-through GPU.
 - QMP planning/validation (`qmp.rs`, CLI `qmp plan` /
   `qmp check`) plus a Unix-socket client transport
   (`qmp_transport.rs`, CLI `qmp exec <socket> <command>

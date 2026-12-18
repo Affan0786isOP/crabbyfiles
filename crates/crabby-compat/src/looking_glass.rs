@@ -7,9 +7,11 @@
 //! passed-through GPU (see the VFIO planning slice) and the
 //! Looking Glass host service running inside the guest. This
 //! module sizes and validates that setup and emits the pieces as
-//! data. It does not create the shared file, load the kvmfr
-//! module, install anything in the guest, or spawn the client;
-//! no real Looking Glass run is verified.
+//! data. [`prepare_shm_file`] creates the shared file itself,
+//! guarded (exact size, 0660, existing path/symlink refused);
+//! nothing loads the kvmfr module, installs anything in the
+//! guest, or spawns the client, and no real Looking Glass run
+//! is verified.
 
 use crate::vm::GuestOs;
 use std::path::{Path, PathBuf};
@@ -205,6 +207,80 @@ pub fn plan_looking_glass(req: &LookingGlassRequest) -> Result<LookingGlassPlan,
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedShm {
+    pub path: PathBuf,
+    pub size_mib: u32,
+    pub size_bytes: u64,
+}
+
+/// Create the IVSHMEM shared file for a validated request: exact
+/// planned size, mode 0660 on Unix (the file is a live
+/// framebuffer; other local users get nothing). Guarded: the
+/// request must plan cleanly, the parent directory must already
+/// exist, and an existing target — file, directory, or symlink,
+/// dangling or not — is refused, never replaced or truncated
+/// (a running VM/client may be mapping it). A partial file is
+/// removed if sizing or permissions fail. Creates nothing else:
+/// no tmpfiles.d entry, no client.ini, no client spawn.
+pub fn prepare_shm_file(req: &LookingGlassRequest) -> Result<PreparedShm, Vec<String>> {
+    let plan = plan_looking_glass(req)?;
+    let path = &req.shm_path;
+    let shown = path.display().to_string();
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    match parent {
+        Some(parent) if parent.is_dir() => {}
+        _ => {
+            return Err(vec![format!(
+                "shm parent directory of {shown} does not exist; create it (or use /dev/shm) first"
+            )])
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            return Err(vec![format!(
+                "shm path {shown} already exists; refusing to replace or truncate it \
+                 (remove it yourself once no VM/client is using it)"
+            )])
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(vec![format!("cannot inspect shm path {shown}: {e}")]),
+    }
+    let size_bytes = u64::from(plan.shm_size_mib) * 1024 * 1024;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o660);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| vec![format!("cannot create shm file {shown}: {e}")])?;
+    let finish = |file: &std::fs::File| -> Result<(), String> {
+        file.set_len(size_bytes)
+            .map_err(|e| format!("cannot size shm file {shown} to {size_bytes} bytes: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Creation mode is masked by umask; set 0660 exactly.
+            file.set_permissions(std::fs::Permissions::from_mode(0o660))
+                .map_err(|e| format!("cannot set shm file {shown} mode 0660: {e}"))?;
+        }
+        Ok(())
+    };
+    if let Err(e) = finish(&file) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(vec![e]);
+    }
+    Ok(PreparedShm {
+        path: path.clone(),
+        size_mib: plan.shm_size_mib,
+        size_bytes,
+    })
+}
+
 /// Honest presence probe: is an executable named `name` in any of
 /// `dirs`? Executes nothing.
 pub fn client_present_in(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -301,6 +377,68 @@ mod tests {
         let plan = plan_looking_glass(&req).unwrap();
         assert_eq!(plan.warnings.len(), 3, "{:?}", plan.warnings);
         assert!(!plan.client_ini.contains("[spice]"));
+    }
+
+    #[test]
+    fn prepare_creates_exact_size_and_refuses_existing() {
+        let dir = std::env::temp_dir().join(format!("crabby-lg-prepare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let req = LookingGlassRequest {
+            shm_path: dir.join("looking-glass"),
+            ..Default::default()
+        };
+        let prepared = prepare_shm_file(&req).unwrap();
+        assert_eq!(prepared.size_mib, 32);
+        assert_eq!(prepared.size_bytes, 32 * 1024 * 1024);
+        assert_eq!(
+            std::fs::metadata(&prepared.path).unwrap().len(),
+            prepared.size_bytes
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&prepared.path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o660
+            );
+        }
+        // Second run refuses and leaves the file untouched.
+        let errors = prepare_shm_file(&req).unwrap_err();
+        assert!(errors[0].contains("already exists"), "{errors:?}");
+        assert_eq!(
+            std::fs::metadata(&prepared.path).unwrap().len(),
+            prepared.size_bytes
+        );
+        // Missing parent and invalid request are refused, nothing created.
+        let missing = LookingGlassRequest {
+            shm_path: dir.join("nope").join("lg"),
+            ..Default::default()
+        };
+        assert!(prepare_shm_file(&missing).unwrap_err()[0].contains("parent"));
+        let invalid = LookingGlassRequest {
+            width: 320,
+            shm_path: dir.join("lg2"),
+            ..Default::default()
+        };
+        assert!(prepare_shm_file(&invalid).is_err());
+        assert!(!dir.join("lg2").exists());
+        #[cfg(unix)]
+        {
+            // A dangling symlink at the target is refused, not followed.
+            std::os::unix::fs::symlink(dir.join("gone"), dir.join("lg3")).unwrap();
+            let linked = LookingGlassRequest {
+                shm_path: dir.join("lg3"),
+                ..Default::default()
+            };
+            assert!(prepare_shm_file(&linked).unwrap_err()[0].contains("already exists"));
+            assert!(!dir.join("gone").exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
