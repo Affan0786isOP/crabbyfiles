@@ -6333,14 +6333,9 @@ fn build_app(args: &Args) -> Result<App, String> {
                 store.add_calendar(Calendar::new("imported", "Imported", "#2563EB"));
             }
             let my_address = std::env::var("CRABBY_CAL_EMAIL").unwrap_or_default();
-            let outcomes = crabby_calendar::apply_itip(
-                &mut store,
-                &text,
-                "imported",
-                &my_address,
-                now_utc(),
-            )
-            .map_err(|e| format!("{path}: {e}"))?;
+            let outcomes =
+                crabby_calendar::apply_itip(&mut store, &text, "imported", &my_address, now_utc())
+                    .map_err(|e| format!("{path}: {e}"))?;
             status = outcomes
                 .iter()
                 .map(|o| o.summary.clone())
@@ -6351,41 +6346,41 @@ fn build_app(args: &Args) -> Result<App, String> {
                     .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
             }
         } else {
-        let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
-            .map_err(|e| format!("{path}: {e}"))?;
-        if store_path.is_some() {
-            let report = merge_import(&mut store, imp);
-            for warning in &report.warnings {
-                eprintln!("crabby-calendar: {warning}");
+            let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
+                .map_err(|e| format!("{path}: {e}"))?;
+            if store_path.is_some() {
+                let report = merge_import(&mut store, imp);
+                for warning in &report.warnings {
+                    eprintln!("crabby-calendar: {warning}");
+                }
+                status = locale.fill(
+                    locale.imported_store_template,
+                    &[
+                        &report.added.to_string(),
+                        &report.updated.to_string(),
+                        &if report.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; {}", report.warnings.join("; "))
+                        },
+                    ],
+                );
+                if let Some(path) = &store_path {
+                    save_store_with_meta(&store, &meta, path)
+                        .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
+                }
+            } else {
+                for warning in &imp.warnings {
+                    eprintln!("crabby-calendar: {warning}");
+                }
+                let name = imp.calendar.name.clone();
+                let n = imp.events.len();
+                store.add_calendar(imp.calendar);
+                for event in imp.events {
+                    store.add_event(event);
+                }
+                status = locale.fill(locale.imported_memory_template, &[&n.to_string(), &name]);
             }
-            status = locale.fill(
-                locale.imported_store_template,
-                &[
-                    &report.added.to_string(),
-                    &report.updated.to_string(),
-                    &if report.warnings.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; {}", report.warnings.join("; "))
-                    },
-                ],
-            );
-            if let Some(path) = &store_path {
-                save_store_with_meta(&store, &meta, path)
-                    .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
-            }
-        } else {
-            for warning in &imp.warnings {
-                eprintln!("crabby-calendar: {warning}");
-            }
-            let name = imp.calendar.name.clone();
-            let n = imp.events.len();
-            store.add_calendar(imp.calendar);
-            for event in imp.events {
-                store.add_event(event);
-            }
-            status = locale.fill(locale.imported_memory_template, &[&n.to_string(), &name]);
-        }
         }
     }
 

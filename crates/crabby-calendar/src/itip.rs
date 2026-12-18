@@ -91,7 +91,7 @@ impl ItipMethod {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ItipMessage {
     pub method: ItipMethod,
     pub events: Vec<Event>,

@@ -948,7 +948,10 @@ mod tests {
         );
         assert!(doc.contains("BEGIN:VFREEBUSY"));
         // The all-day Birthday is busy, so spans merge to the day.
-        assert!(doc.contains("FREEBUSY;FBTYPE=BUSY:20261220T000000Z/20261221T000000Z"), "{doc}");
+        assert!(
+            doc.contains("FREEBUSY;FBTYPE=BUSY:20261220T000000Z/20261221T000000Z"),
+            "{doc}"
+        );
         // Transparent Focus block must not appear as busy.
         assert!(!doc.contains("T100000Z/20261220T110000Z"));
 

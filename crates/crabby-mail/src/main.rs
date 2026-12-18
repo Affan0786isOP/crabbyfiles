@@ -64,7 +64,163 @@ fn load_keyring() -> Keyring {
     if let Ok(text) = std::fs::read_to_string(&path) {
         let _ = ring.import_keyring(&text);
     }
+    // Opt-in unlock for signing/decryption in the window: the
+    // passphrase comes from the environment only (never argv,
+    // never stored). A wrong passphrase leaves keys locked and
+    // the reading pane/compose say so; it is not an error.
+    if let Ok(pass) = std::env::var("CRABBY_PGP_PASSPHRASE") {
+        if !pass.is_empty() {
+            for key in &mut ring.keys {
+                if key.has_secret() {
+                    let _ = unlock_key(key, pass.as_bytes());
+                }
+            }
+        }
+    }
     ring
+}
+
+/// Persist the keyring next to the mailbox. Refuses to write
+/// an unlocked secret unprotected (`export_keyring(false)`),
+/// writes via a temp file + rename, and tightens permissions
+/// on Unix. Callers lock/protect before saving.
+fn save_keyring(ring: &Keyring) -> Result<std::path::PathBuf, String> {
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let text = ring
+        .export_keyring(false)
+        .map_err(|e| format!("refusing to save keyring: {e}"))?;
+    let path = dir.join("pgp-keyring.txt");
+    let tmp = dir.join("pgp-keyring.txt.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// OpenPGP key management from the command line (Leap-15):
+/// the window can use keys but, until a key dialog lands,
+/// this is how keys get into the keyring — no hand-editing
+/// `pgp-keyring.txt`. Passphrases come from
+/// `CRABBY_PGP_PASSPHRASE` only, never argv. Returns
+/// `Some(exit_code)` when a `--pgp-*` command ran.
+fn pgp_cli(args: &[String]) -> Option<i32> {
+    let cmd = args.first().map(|s| s.as_str())?;
+    if !cmd.starts_with("--pgp-") {
+        return None;
+    }
+    let now = now_unix().max(0) as u32;
+    let mut ring = Keyring::new();
+    let path = app_data_dir().join("pgp-keyring.txt");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Err(e) = ring.import_keyring(&text) {
+            eprintln!("crabby-mail: existing keyring unreadable: {e}");
+            return Some(2);
+        }
+    }
+    let passphrase = std::env::var("CRABBY_PGP_PASSPHRASE").unwrap_or_default();
+    let result: Result<String, String> = (|| {
+        match cmd {
+            "--pgp-list" => {
+                if ring.keys.is_empty() {
+                    return Ok("OpenPGP keyring is empty. Generate one with:\n  CRABBY_PGP_PASSPHRASE=... crabby-mail --pgp-generate \"Your Name\" you@example.com".into());
+                }
+                let mut out = String::new();
+                for key in &ring.keys {
+                    out.push_str(&key_summary(key, now));
+                    out.push_str(&format!("\n  {}", fingerprint_grouped(&key.primary.fingerprint)));
+                    out.push('\n');
+                }
+                Ok(out.trim_end().to_string())
+            }
+            "--pgp-generate" => {
+                let (name, email) = match (args.get(1), args.get(2)) {
+                    (Some(n), Some(e)) => (n.clone(), e.clone()),
+                    _ => return Err("usage: --pgp-generate \"Your Name\" you@example.com (passphrase via CRABBY_PGP_PASSPHRASE)".into()),
+                };
+                if passphrase.is_empty() {
+                    return Err("set CRABBY_PGP_PASSPHRASE first: generated secret keys are never stored unprotected".into());
+                }
+                let mut key = generate_key(&name, &email, now, 0).map_err(|e| e.to_string())?;
+                protect_key(&mut key, passphrase.as_bytes()).map_err(|e| e.to_string())?;
+                let fpr = fingerprint_grouped(&key.primary.fingerprint);
+                ring.keys.push(key);
+                let saved = save_keyring(&ring)?;
+                Ok(format!("generated OpenPGP key {fpr} for {email}; keyring saved to {}", saved.display()))
+            }
+            "--pgp-import" => {
+                let Some(file) = args.get(1) else {
+                    return Err("usage: --pgp-import <key-file.asc>".into());
+                };
+                let data = std::fs::read(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+                let report = ring.import(&data).map_err(|e| e.to_string())?;
+                let saved = save_keyring(&ring)?;
+                Ok(format!(
+                    "imported OpenPGP key(s): {} added, {} updated; keyring saved to {} (trust unchanged: verify fingerprints out of band, then --pgp-trust)",
+                    report.added,
+                    report.updated,
+                    saved.display()
+                ))
+            }
+            "--pgp-export" => {
+                let Some(want) = args.get(1) else {
+                    return Err("usage: --pgp-export <fingerprint-or-email>".into());
+                };
+                let key = ring
+                    .by_fingerprint(want)
+                    .or_else(|| ring.by_email(want).into_iter().next())
+                    .ok_or_else(|| format!("no OpenPGP key matches {want}"))?;
+                Ok(export_public_key(key).trim_end().to_string())
+            }
+            "--pgp-trust" => {
+                let (Some(want), Some(label)) = (args.get(1), args.get(2)) else {
+                    return Err("usage: --pgp-trust <fingerprint> verified|unverified|revoked".into());
+                };
+                let trust = match label.as_str() {
+                    "verified" => KeyTrust::Verified,
+                    "unverified" | "unknown" => KeyTrust::Unknown,
+                    "revoked" => KeyTrust::Revoked,
+                    other => return Err(format!("unknown trust label {other:?}")),
+                };
+                let key = ring
+                    .by_fingerprint_mut(want)
+                    .ok_or_else(|| format!("no OpenPGP key with fingerprint {want}"))?;
+                if key.has_secret() && trust != KeyTrust::Revoked {
+                    return Err("that is an own key (secret held); trust stays 'own'".into());
+                }
+                key.trust = trust;
+                let saved = save_keyring(&ring)?;
+                Ok(format!("trust updated; keyring saved to {}", saved.display()))
+            }
+            "--pgp-remove" => {
+                let Some(want) = args.get(1) else {
+                    return Err("usage: --pgp-remove <fingerprint>".into());
+                };
+                if !ring.remove(want) {
+                    return Err(format!("no OpenPGP key with fingerprint {want}"));
+                }
+                let saved = save_keyring(&ring)?;
+                Ok(format!("key removed; keyring saved to {}", saved.display()))
+            }
+            other => Err(format!(
+                "unknown OpenPGP command {other:?} (--pgp-list|--pgp-generate|--pgp-import|--pgp-export|--pgp-trust|--pgp-remove)"
+            )),
+        }
+    })();
+    match result {
+        Ok(out) => {
+            println!("{out}");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("crabby-mail: {e}");
+            Some(2)
+        }
+    }
 }
 
 fn now_unix() -> i64 {
@@ -2325,7 +2481,7 @@ fn pgp_assessment(app: &App, msg: &Message) -> MessageSecurity {
 /// content.
 fn pgp_banner_rect(app: &App, l: &Layout) -> Option<Rect> {
     let msg = app.selected_message()?;
-    if pgp_assessment(app, msg).kind == MessageSecurityKind::None {
+    if pgp_assessment(app, &msg).kind == MessageSecurityKind::None {
         return None;
     }
     let x = l.reading.x() + 28.0;
@@ -3776,7 +3932,7 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
     // state, with click-to-reveal for decrypted text. The
     // recovered text is shown only after the click and is
     // never written back to the store.
-    let pgp = pgp_assessment(app, msg);
+    let pgp = pgp_assessment(app, &msg);
     if pgp.kind != MessageSecurityKind::None {
         if let Some(note) = pgp_banner_rect(app, l) {
             p.rounded_rect(note, 8.0, t.control);
@@ -4253,7 +4409,11 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     };
     // OpenPGP toggles (Leap-15).
     for (rect, label, on) in [
-        (compose_pgp_rects(card)[0], app.t("pgp_sign"), state.pgp_sign),
+        (
+            compose_pgp_rects(card)[0],
+            app.t("pgp_sign"),
+            state.pgp_sign,
+        ),
         (
             compose_pgp_rects(card)[1],
             app.t("pgp_encrypt"),
@@ -5672,8 +5832,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             if let Some(state) = &mut app.compose {
                 state.pgp_encrypt = !state.pgp_encrypt;
                 state.note = if state.pgp_encrypt {
-                    "OpenPGP encryption on: every recipient needs a key in the keyring."
-                        .into()
+                    "OpenPGP encryption on: every recipient needs a key in the keyring.".into()
                 } else {
                     "OpenPGP encryption off.".into()
                 };
@@ -6022,6 +6181,10 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = pgp_cli(&argv) {
+        std::process::exit(code);
+    }
     platform::enable_dpi_awareness();
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
@@ -6151,9 +6314,7 @@ fn main() {
             // contacted and no real key material exists.
             let now = now_unix().max(0) as u32;
             if let Ok(key) = generate_key("Demo Signer", "signer@example.com", now, 0) {
-                let _ = app
-                    .keyring
-                    .import(export_public_key(&key).as_bytes());
+                let _ = app.keyring.import(export_public_key(&key).as_bytes());
                 if let Ok(signed) = clearsign(
                     &key,
                     "This demo message is OpenPGP-signed.\nThe banner above verifies it against the demo key in the keyring.",

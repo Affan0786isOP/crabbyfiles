@@ -655,6 +655,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     rdates: Vec::new(),
                     reminders: Vec::new(),
                     attendees: Vec::new(),
+                    attendee_partstats: Vec::new(),
                     uid: id.clone(),
                     recurrence_id: None,
                     recurrence_id_timezone: TimeZone::floating(),
@@ -836,11 +837,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 let id = event_mut(&mut store, fields[1])?;
                 let address = unescape(fields[2]).map_err(&at)?;
                 let partstat = unescape(fields[3]).map_err(&at)?;
-                let event = store
-                    .events
-                    .iter_mut()
-                    .find(|e| e.id == id)
-                    .unwrap();
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
                 if event.attendee_partstats.len() < 5_000 {
                     event.attendee_partstats.push((address, partstat));
                 }

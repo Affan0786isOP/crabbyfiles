@@ -154,9 +154,10 @@ pub use openpgp::{
     key_summary, parse_armor, parse_autocrypt_header, parse_keys, parse_packets, parse_pgp_mime,
     protect_key, revoke_key, sign_detached, sign_inline, unlock_key, verify_clearsigned,
     verify_detached, verify_signed_mime, AeadMode, ArmorBlock, ArmorKind, AutocryptHeader,
-    DecryptedMessage, EncryptOptions, ImportReport, KeyComponent, KeyStatus, KeyTrust, Keyring,
-    MessageSecurity, MessageSecurityKind, MimeSecurity, Packet, PgpCipher, PgpError, PgpHash,
-    PgpKey, PgpResult, PublicMaterial, SigVerdict, SigVerdictKind, Signature, Subkey, UserId,
+    DecryptedMessage, EncryptOptions, ImportReport as PgpImportReport, KeyComponent, KeyStatus,
+    KeyTrust, Keyring, MessageSecurity, MessageSecurityKind, MimeSecurity, Packet, PgpCipher,
+    PgpError, PgpHash, PgpKey, PgpResult, PublicMaterial, SigVerdict, SigVerdictKind,
+    Signature as PgpSignature, Subkey, UserId,
 };
 pub mod search_index;
 pub mod threading;
@@ -5924,6 +5925,14 @@ Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
                    unsupported tags error; env CRABBY_LOCALE /
                    LC_ALL / LANG stay lenient)
   --once           Print a one-shot mailbox summary and exit
+  --pgp-list       List OpenPGP keys in the keyring and exit
+  --pgp-generate 'Name' you@example.com
+                   Generate an own OpenPGP key (passphrase
+                   from CRABBY_PGP_PASSPHRASE, required)
+  --pgp-import <file.asc>   Import a public/secret key block
+  --pgp-export <fingerprint-or-email>  Print a public key
+  --pgp-trust <fingerprint> verified|unverified|revoked
+  --pgp-remove <fingerprint>
   --version, -V    Print version and exit
   --help           This text
 

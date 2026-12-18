@@ -2316,12 +2316,7 @@ fn write_ics_method(
                 .find(|(a, _)| a.eq_ignore_ascii_case(attendee))
                 .map(|(_, p)| p.as_str());
             let partstat_param = match partstat {
-                Some(p)
-                    if matches!(
-                        p,
-                        "ACCEPTED" | "DECLINED" | "TENTATIVE" | "DELEGATED"
-                    ) =>
-                {
+                Some(p) if matches!(p, "ACCEPTED" | "DECLINED" | "TENTATIVE" | "DELEGATED") => {
                     format!(";PARTSTAT={p}")
                 }
                 _ => String::new(),
@@ -2329,10 +2324,7 @@ fn write_ics_method(
             if attendee.contains('@') {
                 push_prop(
                     &mut out,
-                    format!(
-                        "ATTENDEE{partstat_param}:mailto:{}",
-                        sanitize_uri(attendee)
-                    ),
+                    format!("ATTENDEE{partstat_param}:mailto:{}", sanitize_uri(attendee)),
                 );
             } else {
                 push_prop(

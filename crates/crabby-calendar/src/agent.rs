@@ -52,6 +52,9 @@ use crate::conflict_planner::{
 use crate::datetime::DateTime;
 use crate::exceptions::OccurrenceEdit;
 use crate::ics::{parse_ics, write_ics, write_invitation_ics};
+use crate::itip::{
+    apply_itip, build_cancel, build_counter, build_publish, build_request, ItipMethod, ItipOutcome,
+};
 use crate::journal::{search_journal, sorted_journal, JournalEntry, JournalStatus};
 use crate::model::{Calendar, CalendarStore, Event, EventStatus, Occurrence};
 use crate::scheduling::{
@@ -1760,6 +1763,24 @@ impl AgentApi {
                     "permission denied: needs details and control grants".into()
                 },
             ),
+            info(
+                "apply_itip_message",
+                "Apply an inbound iTIP scheduling message (REQUEST/REPLY/CANCEL/ADD/COUNTER/REFRESH/PUBLISH) with SEQUENCE + organizer checks; always confirms; any reply document is returned, never sent",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "build_itip_message",
+                "Build an outbound iTIP document (REQUEST/CANCEL/COUNTER/PUBLISH) for an event; returned in-band, never sent (no transport)",
+                p.can_read_details && p.can_control,
+                true,
+                if p.can_read_details && p.can_control {
+                    "allowed with explicit confirmation on every call; result is sent=false".into()
+                } else {
+                    "permission denied: needs details and control grants".into()
+                },
+            ),
         ]
     }
 
@@ -2217,6 +2238,186 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Apply an inbound iTIP scheduling message (RFC 5546,
+    /// Leap-15) to the store: SEQUENCE ordering (stale
+    /// updates reported, never applied), organizer identity
+    /// checks, attendee PARTSTAT recording on REPLY, instance
+    /// CANCEL/ADD, COUNTER recorded without mutating the
+    /// event. Always confirms (it can move or cancel
+    /// meetings); input is size-capped like `import_ics`.
+    /// Any reply document in the outcomes is returned to the
+    /// caller, never sent — this facade has no transport.
+    pub fn apply_itip_message(
+        &mut self,
+        calendar_id: &str,
+        ics_text: &str,
+        my_address: &str,
+        dtstamp_utc: DateTime,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<ItipOutcome>, String> {
+        self.gate_inner("apply_itip_message", confirmed, now, true)?;
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "apply_itip_message", detail, false, "no state changed");
+            err
+        };
+        if ics_text.len() > MAX_IMPORT_BYTES {
+            return Err(refuse(
+                self,
+                format!("refused iTIP into {calendar_id}: input too large"),
+                format!("iTIP input too large (max {MAX_IMPORT_BYTES} bytes)"),
+            ));
+        }
+        if self.store.calendar(calendar_id).is_none() {
+            return Err(refuse(
+                self,
+                format!("no calendar {calendar_id}"),
+                format!("no calendar with id {calendar_id}"),
+            ));
+        }
+        match apply_itip(
+            &mut self.store,
+            ics_text,
+            calendar_id,
+            my_address,
+            dtstamp_utc,
+        ) {
+            Ok(outcomes) => {
+                let summary = outcomes
+                    .iter()
+                    .map(|o| format!("{:?}/{:?}", o.method, o.action))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.log(
+                    now,
+                    "apply_itip_message",
+                    format!("applied iTIP into {calendar_id}: {summary}"),
+                    true,
+                    "edit or delete the affected events to undo",
+                );
+                Ok(outcomes)
+            }
+            Err(e) => Err(refuse(
+                self,
+                format!("refused iTIP into {calendar_id}: unparseable"),
+                format!("cannot apply iTIP message: {e}"),
+            )),
+        }
+    }
+
+    /// Build an outbound iTIP document for one event
+    /// (REQUEST, CANCEL, COUNTER or PUBLISH) and return it
+    /// in-band with `sent: false`, like `send_invitation`:
+    /// details + control grants, always confirms, audit
+    /// carries the event id and method, never addresses.
+    /// `counter_start`/`counter_end` are required for COUNTER
+    /// (the proposed new time) and ignored otherwise.
+    pub fn build_itip_message(
+        &mut self,
+        id: &str,
+        method: &str,
+        proposer: &str,
+        counter_start: Option<DateTime>,
+        counter_end: Option<DateTime>,
+        dtstamp_utc: DateTime,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Invitation, String> {
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "build_itip_message", detail, false, "no state changed");
+            err
+        };
+        if !self.permissions.can_read_details {
+            return Err(refuse(
+                self,
+                format!("refused iTIP build for {id}: no details permission"),
+                "permission denied: agent may not read attendee addresses".into(),
+            ));
+        }
+        if !self.permissions.can_control {
+            return Err(refuse(
+                self,
+                format!("refused iTIP build for {id}: read-only"),
+                "permission denied: agent has read-only access".into(),
+            ));
+        }
+        if !confirmed {
+            return Err(refuse(
+                self,
+                format!("refused iTIP build for {id}: confirmation required"),
+                "confirmation required for this action".into(),
+            ));
+        }
+        let Some(parsed) = ItipMethod::from_ics(method) else {
+            return Err(refuse(
+                self,
+                format!("refused iTIP build for {id}: unknown method"),
+                format!("unknown iTIP method {method:?}"),
+            ));
+        };
+        let Some(event) = self.store.event(id).cloned() else {
+            return Err(refuse(
+                self,
+                format!("no event {id}"),
+                format!("no event with id {id}"),
+            ));
+        };
+        let Some(calendar) = self.store.calendar(&event.calendar_id).cloned() else {
+            return Err(refuse(
+                self,
+                format!("no calendar {} for event {id}", event.calendar_id),
+                format!("no calendar with id {}", event.calendar_id),
+            ));
+        };
+        let ics = match parsed {
+            ItipMethod::Request => build_request(&calendar, &event, dtstamp_utc),
+            ItipMethod::Cancel => build_cancel(&calendar, &event, dtstamp_utc),
+            ItipMethod::Publish => build_publish(&calendar, &event, dtstamp_utc),
+            ItipMethod::Counter => match (counter_start, counter_end) {
+                (Some(start), Some(end)) => {
+                    build_counter(&event, proposer, start, end, None, dtstamp_utc)
+                }
+                _ => {
+                    return Err(refuse(
+                        self,
+                        format!("refused COUNTER for {id}: no proposed time"),
+                        "COUNTER needs a proposed start and end".into(),
+                    ))
+                }
+            },
+            other => {
+                return Err(refuse(
+                    self,
+                    format!("refused iTIP build for {id}: method not buildable here"),
+                    format!(
+                        "method {} is built from a reply/refresh flow, not an event",
+                        other.ics_name()
+                    ),
+                ))
+            }
+        };
+        self.log(
+            now,
+            "build_itip_message",
+            format!(
+                "prepared iTIP {} for {id} ({} attendee(s), not sent)",
+                parsed.ics_name(),
+                event.attendees.len()
+            ),
+            true,
+            "nothing was sent; nothing to undo",
+        );
+        Ok(Invitation {
+            event_id: event.id.clone(),
+            attendees: event.attendees.clone(),
+            ics,
+            sent: false,
+            warnings: vec![
+                "not sent: no mail transport in this facade; send the ICS yourself".into(),
+            ],
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2235,6 +2436,141 @@ mod tests {
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime {
         DateTime::at(Date::new(y, mo, d).unwrap(), h, mi)
+    }
+
+    #[test]
+    fn itip_verbs_are_gated_and_apply_scheduling_rules() {
+        use crate::itip::ItipAction;
+        let now = 1_700_000_100;
+        let request = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n\
+            BEGIN:VEVENT\r\nUID:agent-itip-1\r\nDTSTAMP:20261220T120000Z\r\n\
+            DTSTART:20261221T140000Z\r\nDTEND:20261221T150000Z\r\n\
+            SUMMARY:Agent invite\r\nSEQUENCE:0\r\n\
+            ORGANIZER:mailto:organizer@example.com\r\n\
+            ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.com\r\n\
+            END:VEVENT\r\nEND:VCALENDAR\r\n";
+        // Default grant: both verbs refused.
+        let mut api = demo_api(AgentPermissions::default());
+        assert!(api
+            .apply_itip_message(
+                "work",
+                request,
+                "me@example.com",
+                at(2026, 12, 20, 12, 0),
+                true,
+                now
+            )
+            .is_err());
+        let id = api.store.events[0].id.clone();
+        assert!(api
+            .build_itip_message(
+                &id,
+                "CANCEL",
+                "me@example.com",
+                None,
+                None,
+                at(2026, 12, 20, 12, 0),
+                true,
+                now
+            )
+            .is_err());
+
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_details: true,
+            can_control: true,
+            require_confirmation: false,
+        };
+        let mut api = demo_api(perms);
+        // Always confirms even with require_confirmation off.
+        assert!(api
+            .apply_itip_message(
+                "work",
+                request,
+                "me@example.com",
+                at(2026, 12, 20, 12, 0),
+                false,
+                now
+            )
+            .is_err());
+        let outcomes = api
+            .apply_itip_message(
+                "work",
+                request,
+                "me@example.com",
+                at(2026, 12, 20, 12, 0),
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(outcomes[0].action, ItipAction::Created);
+        assert!(outcomes[0]
+            .reply_ics
+            .as_deref()
+            .unwrap_or_default()
+            .contains("METHOD:REPLY"));
+        assert!(api.store.events.iter().any(|e| e.id == "agent-itip-1"));
+        // Outbound documents are built, never sent.
+        let cancel = api
+            .build_itip_message(
+                "agent-itip-1",
+                "CANCEL",
+                "me@example.com",
+                None,
+                None,
+                at(2026, 12, 20, 12, 0),
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(!cancel.sent);
+        assert!(cancel.ics.contains("METHOD:CANCEL"));
+        assert!(cancel.ics.contains("STATUS:CANCELLED"));
+        // COUNTER without a proposed time, and REPLY as a
+        // build method, are refused by name.
+        assert!(api
+            .build_itip_message(
+                "agent-itip-1",
+                "COUNTER",
+                "me@example.com",
+                None,
+                None,
+                at(2026, 12, 20, 12, 0),
+                true,
+                now
+            )
+            .is_err());
+        let counter = api
+            .build_itip_message(
+                "agent-itip-1",
+                "COUNTER",
+                "me@example.com",
+                Some(at(2026, 12, 21, 16, 0)),
+                Some(at(2026, 12, 21, 17, 0)),
+                at(2026, 12, 20, 12, 0),
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(counter.ics.contains("METHOD:COUNTER"));
+        assert!(api
+            .build_itip_message(
+                "agent-itip-1",
+                "REPLY",
+                "me@example.com",
+                None,
+                None,
+                at(2026, 12, 20, 12, 0),
+                true,
+                now
+            )
+            .is_err());
+        for name in ["apply_itip_message", "build_itip_message"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
     }
 
     #[test]
@@ -2434,7 +2770,13 @@ mod tests {
         assert!(find("health").allowed && !find("health").requires_confirmation);
         assert!(find("upcoming_reminders").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 29); // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split
+        assert!(
+            !find("apply_itip_message").allowed && find("apply_itip_message").requires_confirmation
+        );
+        assert!(
+            !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
+        );
+        assert_eq!(actions.len(), 31); // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split, +Leap-15 iTIP apply/build
     }
 
     #[test]
