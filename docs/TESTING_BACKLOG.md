@@ -1329,6 +1329,14 @@ app, the testing still owed before the app can be called done.
       defrag via privileged helper on real SSD/HDD,
       troubleshooter probes + confirmed fix plans on a
       real host) — pure-model unit evidence only so far
+- [ ] Complete-OS later applet models round 2 (storage
+      spaces/policy/config editor/color/fonts/charmap,
+      2026-12-18): rendered page Light/Dark/Glass for the
+      six new core pages; backend wiring proof (pool create
+      via privileged helper, policy apply, config file write,
+      ICC assignment to display backend, font install/enable,
+      glyph rendering + clipboard copy) — pure-model unit
+      evidence only so far
 
 ## Compat guest-agent binary (2026-12-18, glint)
 - [x] `crabby-guest-agent` session loop vs fixture host over

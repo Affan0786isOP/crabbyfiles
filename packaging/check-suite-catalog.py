@@ -86,6 +86,9 @@ EXCLUDED_BINARIES = {
     # Quarantined rustls prototype (excluded from the workspace,
     # ADR 0002 step 2); never shipped.
     "probe": "tls-rustls prototype, excluded from workspace",
+    # Compat guest-side agent: runs inside a VM guest over the
+    # virtio-serial channel, never as a host suite app.
+    "crabby-guest-agent": "VM guest agent, not a host suite app",
 }
 
 # Checked-in packaging/linux/suite/*.desktop files that are not

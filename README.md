@@ -72,7 +72,7 @@ real-LAN proof are still owed. Counts re-measured on `main` 2026-12-18.
 | <img src="assets/icons/suite/crabby-clipboard.svg" width="28" alt=""> | **Crabby Clipboard** | Clipboard history with search, pins, kind detection and sensitive-entry masking. | Companion | Merged in suite · Standalone pending | [crabbyfiles.com/apps/clipboard](https://crabbyfiles.com/apps/clipboard) |
 
 Plus the **shell** (taskbar, launcher, notifications, quick settings,
-widgets, login/lock), **Settings** (46 core pages), **system tools**
+widgets, login/lock), **Settings** (52 core pages), **system tools**
 (Device Manager, Disk Management, Event Viewer, Services, Firewall,
 Security Center, Recovery) and the **agent-native API** — typed semantic
 actions behind deny-by-default permissions, confirmation tokens, audit
