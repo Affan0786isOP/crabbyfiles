@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Chief 23:11 EST cycle (2026-12-17 night)
+- **Task Manager Leap-2** (Tejaswi PR #283, union-integrated):
+  Insights health tab, pause/refresh interval, subtree rollup,
+  findings CSV, `--health` exit codes, agent
+  `task_manager.health`/`process_tree`/`resource_summary`
+  (+3 catalog, now **446**) and `list_startup_apps`
+  bus-reachable; Viewer Leap-2 verbs preserved and wired in
+  the same union. Remy cross-review: approve with union.
+- **Gallery index exact**: 39 unindexed Leap-2 Light/Dark/Glass
+  screenshots indexed (Archive/Viewer/Notes/PDF/Task Manager);
+  refs == disk at 1,967 PNGs.
+- **Fourth agent**: Glint (@crabbyfiles-glint) accepted write
+  access; lane Leaps 5-8 + packaging, first bundle Leap 6
+  distro, branch + PR.
+
 ### Chief 22:11 EST cycle (2026-12-17 night)
 - **Worker integration**: Terminal Leap-2 (#280, `c41ebdb8`),
   Viewer Leap-2 (#281, `d558235a`), Clock Leap-2 (#282,

@@ -907,3 +907,20 @@ app, the testing still owed before the app can be called done.
       i18n expansions
 - [ ] Real-server IMAP/SMTP + CalDAV interop; real
       Windows/macOS path-case semantics for Backup restore
+
+## Chief 23:11 EST cycle (2026-12-17 night)
+- [ ] Task Manager Leap-2 (#283 union): full task-manager +
+      crabby-agent suites, fmt/clippy at integration batch;
+      Remy mediums in Tejaswi lane (resource_summary stale
+      cache, process_tree pid u32 wrap); real Windows/macOS
+      sampler/startup verification
+- [ ] Viewer Leap-2 mediums (Remy post-merge review of #281):
+      XMP 1 MiB multibyte-straddle panic, legacy zero-alpha
+      ICO + AND mask, CRLF PAM/PFM mis-decode, per-draw
+      clones, stale analysis after frame-step, dHash
+      flat-image collisions, draw_star regression, prefs
+      sort/empty-HOME, 7 unwired i18n strings,
+      read_color_profile gating mismatch
+- [ ] Gallery 1,967 refs == disk verified by script at
+      landing; visual Light/Dark/Glass inspection of the 39
+      newly indexed Leap-2 shots still owed

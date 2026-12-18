@@ -443,11 +443,32 @@ Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` reg
 ### archive-locale-fr-light.png
 <img src="apps/archive/archive-locale-fr-light.png" width="720" alt="archive-locale-fr-light.png">
 
+### archive-deb-inspect-dark.png
+<img src="apps/archive/archive-deb-inspect-dark.png" width="720" alt="archive-deb-inspect-dark.png">
 
+### archive-deb-inspect-glass.png
+<img src="apps/archive/archive-deb-inspect-glass.png" width="720" alt="archive-deb-inspect-glass.png">
 
+### archive-deb-inspect-light.png
+<img src="apps/archive/archive-deb-inspect-light.png" width="720" alt="archive-deb-inspect-light.png">
 
+### archive-filtered-glob-dark.png
+<img src="apps/archive/archive-filtered-glob-dark.png" width="720" alt="archive-filtered-glob-dark.png">
 
+### archive-filtered-glob-glass.png
+<img src="apps/archive/archive-filtered-glob-glass.png" width="720" alt="archive-filtered-glob-glass.png">
 
+### archive-filtered-glob-light.png
+<img src="apps/archive/archive-filtered-glob-light.png" width="720" alt="archive-filtered-glob-light.png">
+
+### archive-tarxz-create-dark.png
+<img src="apps/archive/archive-tarxz-create-dark.png" width="720" alt="archive-tarxz-create-dark.png">
+
+### archive-tarxz-create-glass.png
+<img src="apps/archive/archive-tarxz-create-glass.png" width="720" alt="archive-tarxz-create-glass.png">
+
+### archive-tarxz-create-light.png
+<img src="apps/archive/archive-tarxz-create-light.png" width="720" alt="archive-tarxz-create-light.png">
 
 ## apps/backup
 
@@ -2198,6 +2219,24 @@ Crabby Image Viewer and EXIF. Suite polish round 2: `image-viewer-light/dark/gla
 ### viewer-locale-fr-light.png
 <img src="apps/image-viewer/viewer-locale-fr-light.png" width="720" alt="viewer-locale-fr-light.png">
 
+### viewer-analysis-dark.png
+<img src="apps/image-viewer/viewer-analysis-dark.png" width="720" alt="viewer-analysis-dark.png">
+
+### viewer-analysis-glass.png
+<img src="apps/image-viewer/viewer-analysis-glass.png" width="720" alt="viewer-analysis-glass.png">
+
+### viewer-analysis-light.png
+<img src="apps/image-viewer/viewer-analysis-light.png" width="720" alt="viewer-analysis-light.png">
+
+### viewer-compare-dark.png
+<img src="apps/image-viewer/viewer-compare-dark.png" width="720" alt="viewer-compare-dark.png">
+
+### viewer-compare-glass.png
+<img src="apps/image-viewer/viewer-compare-glass.png" width="720" alt="viewer-compare-glass.png">
+
+### viewer-compare-light.png
+<img src="apps/image-viewer/viewer-compare-light.png" width="720" alt="viewer-compare-light.png">
+
 ## apps/installer
 
 Crabby Installer prototype welcome step (Calamares-style, dry-run only, demo data; Light/Dark/Glass).
@@ -2869,6 +2908,33 @@ Crabby Notes. Suite polish round 2: `notes-light/dark/glass.png` regenerate with
 
 ### notes-unfiled-light.png
 <img src="apps/notes/notes-unfiled-light.png" width="720" alt="notes-unfiled-light.png">
+
+### notes-organize-dark.png
+<img src="apps/notes/notes-organize-dark.png" width="720" alt="notes-organize-dark.png">
+
+### notes-organize-glass.png
+<img src="apps/notes/notes-organize-glass.png" width="720" alt="notes-organize-glass.png">
+
+### notes-organize-light.png
+<img src="apps/notes/notes-organize-light.png" width="720" alt="notes-organize-light.png">
+
+### notes-sort-title-dark.png
+<img src="apps/notes/notes-sort-title-dark.png" width="720" alt="notes-sort-title-dark.png">
+
+### notes-sort-title-glass.png
+<img src="apps/notes/notes-sort-title-glass.png" width="720" alt="notes-sort-title-glass.png">
+
+### notes-sort-title-light.png
+<img src="apps/notes/notes-sort-title-light.png" width="720" alt="notes-sort-title-light.png">
+
+### notes-template-dark.png
+<img src="apps/notes/notes-template-dark.png" width="720" alt="notes-template-dark.png">
+
+### notes-template-glass.png
+<img src="apps/notes/notes-template-glass.png" width="720" alt="notes-template-glass.png">
+
+### notes-template-light.png
+<img src="apps/notes/notes-template-light.png" width="720" alt="notes-template-light.png">
 
 ## apps/notifications
 
@@ -3596,8 +3662,23 @@ Crabby PDF reader. Suite polish round 2: `pdf-light/dark/glass.png` regenerate w
 ### pdf-locale-fr-light.png
 <img src="apps/pdf/pdf-locale-fr-light.png" width="720" alt="pdf-locale-fr-light.png">
 
+### pdf-links-dark.png
+<img src="apps/pdf/pdf-links-dark.png" width="720" alt="pdf-links-dark.png">
 
+### pdf-links-glass.png
+<img src="apps/pdf/pdf-links-glass.png" width="720" alt="pdf-links-glass.png">
 
+### pdf-links-light.png
+<img src="apps/pdf/pdf-links-light.png" width="720" alt="pdf-links-light.png">
+
+### pdf-properties-dark.png
+<img src="apps/pdf/pdf-properties-dark.png" width="720" alt="pdf-properties-dark.png">
+
+### pdf-properties-glass.png
+<img src="apps/pdf/pdf-properties-glass.png" width="720" alt="pdf-properties-glass.png">
+
+### pdf-properties-light.png
+<img src="apps/pdf/pdf-properties-light.png" width="720" alt="pdf-properties-light.png">
 
 ## apps/quicksettings
 
@@ -4228,6 +4309,33 @@ Crabby Task Manager. Suite polish round 2: `task-manager-light/dark/glass.png` r
 
 ### task-manager-startup-windows-light.png
 <img src="apps/task-manager/task-manager-startup-windows-light.png" width="720" alt="task-manager-startup-windows-light.png">
+
+### task-manager-insights-alerts-dark.png
+<img src="apps/task-manager/task-manager-insights-alerts-dark.png" width="720" alt="task-manager-insights-alerts-dark.png">
+
+### task-manager-insights-alerts-glass.png
+<img src="apps/task-manager/task-manager-insights-alerts-glass.png" width="720" alt="task-manager-insights-alerts-glass.png">
+
+### task-manager-insights-alerts-light.png
+<img src="apps/task-manager/task-manager-insights-alerts-light.png" width="720" alt="task-manager-insights-alerts-light.png">
+
+### task-manager-insights-dark.png
+<img src="apps/task-manager/task-manager-insights-dark.png" width="720" alt="task-manager-insights-dark.png">
+
+### task-manager-insights-glass.png
+<img src="apps/task-manager/task-manager-insights-glass.png" width="720" alt="task-manager-insights-glass.png">
+
+### task-manager-insights-light.png
+<img src="apps/task-manager/task-manager-insights-light.png" width="720" alt="task-manager-insights-light.png">
+
+### task-manager-paused-dark.png
+<img src="apps/task-manager/task-manager-paused-dark.png" width="720" alt="task-manager-paused-dark.png">
+
+### task-manager-paused-glass.png
+<img src="apps/task-manager/task-manager-paused-glass.png" width="720" alt="task-manager-paused-glass.png">
+
+### task-manager-paused-light.png
+<img src="apps/task-manager/task-manager-paused-light.png" width="720" alt="task-manager-paused-light.png">
 
 ## apps/terminal
 
