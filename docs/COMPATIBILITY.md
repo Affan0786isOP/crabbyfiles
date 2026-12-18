@@ -10,7 +10,8 @@ profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] | vm-run [name] [--execute] |
 gaming import <settings.txt> [--program <exe>] |
-guest-agent check <capture.bin>`.
+ guest-agent check <capture.bin> | qmp plan <command> [tag]
+  [vmstate] | qmp check <transcript.txt>`.
 `run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
 ## What is real
@@ -207,6 +208,16 @@ guest-agent check <capture.bin>`.
   file, installs the guest host service, or spawns the
   client, and no real Looking Glass run is verified. It
   only pays off with a passed-through GPU.
+- QMP is planning/validation only (`qmp.rs`, CLI `qmp plan` /
+  `qmp check`): an allowlist of commands (capabilities,
+  query-status, stop/cont, system_powerdown, quit,
+  snapshot-save/load/delete — no human-monitor escape hatch)
+  encodes to JSON lines, inbound greeting/return/error/event
+  messages parse under size/depth caps, and a session validator
+  enforces greeting-first, capabilities-first negotiation, and
+  id-matched responses. No socket is opened and no live QMP
+  session has been verified; `system_powerdown` is an ACPI
+  request the guest may ignore, and `quit` is a hard stop.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
 - Settings gaming profiles are importable (`gaming.rs`): the
