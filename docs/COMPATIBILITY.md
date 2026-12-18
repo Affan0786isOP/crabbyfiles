@@ -155,7 +155,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   `version` file), health states (missing / empty / initialized /
   partial with the missing markers named / foreign directory),
   inferred arch (`syswow64`), configured Windows version parsed
-  from `user.reg`, drive mappings read from `dosdevices` symlinks
+  from `user.reg` (bounded 16 MiB read; the Proton `version`
+  file reads are capped at 4 KiB), drive mappings read from
+  `dosdevices` symlinks
   (with a warning when `z:` maps to `/`), and a bounded size walk
   that never follows links out of the prefix. A managed-prefix
   registry persists as local text (duplicate id/path rejected,

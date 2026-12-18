@@ -21,7 +21,7 @@
 //!   reported as a mismatch and does **not** silently overwrite the
 //!   detected label; only a missing label is filled in.
 
-use crate::detection::{parse_version_key, RuntimeInstall, RuntimeKind};
+use crate::detection::{parse_version_key, read_bounded_text, RuntimeInstall, RuntimeKind};
 use std::path::PathBuf;
 
 /// A dry-run plan for asking a runtime its version. Argv is a
@@ -98,7 +98,7 @@ pub fn read_proton_version_file(install: &RuntimeInstall) -> Option<String> {
         return None;
     }
     let path = install.executable.parent()?.join("version");
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_bounded_text(&path, 4096).ok()?;
     let version = text.trim().to_string();
     if version.is_empty() {
         None
@@ -345,6 +345,9 @@ mod tests {
             &dir.join("proton").to_string_lossy(),
         );
         assert_eq!(read_proton_version_file(&proton).as_deref(), Some("9.0-4"));
+        // Oversized version file: bounded read, honest None.
+        std::fs::write(dir.join("version"), "9".repeat(8192)).unwrap();
+        assert!(read_proton_version_file(&proton).is_none());
         // Missing file / Wine install: honest None.
         std::fs::remove_file(dir.join("version")).unwrap();
         assert!(read_proton_version_file(&proton).is_none());
