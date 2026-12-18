@@ -337,6 +337,14 @@ impl Player {
     }
 
     /// Upcoming ids in play order (after the cursor), for "Up next".
+    /// Number of tracks after the cursor (no allocation).
+    pub fn up_next_len(&self) -> usize {
+        match self.cursor {
+            Some(cursor) => self.order.len().saturating_sub(cursor + 1),
+            None => 0,
+        }
+    }
+
     pub fn up_next(&self, limit: usize) -> Vec<u64> {
         let Some(cursor) = self.cursor else {
             return Vec::new();

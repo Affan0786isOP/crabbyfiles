@@ -1,8 +1,12 @@
 //! Library: recursive folder scan, in-memory catalog, search/filter,
 //! and album/artist grouping. Scanning is synchronous in P1 (callers
-//! can run it on a worker thread); it never follows symlinked
-//! directories, caps depth, and reports per-entry errors as counts
-//! instead of failing the whole scan.
+//! can run it on a worker thread); it never follows symlinks found
+//! inside a scanned tree (files or directories — counted in
+//! [`ScanReport::skipped_symlinks`], so a planted link cannot pull
+//! files from outside the roots the user chose; an explicitly
+//! named root itself may be a symlink), caps depth, entries
+//! scanned, and files collected, and reports per-entry errors as
+//! counts instead of failing the whole scan.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,14 +39,26 @@ impl Default for ScanOptions {
     }
 }
 
+/// Hard ceilings applied to [`ScanOptions`] regardless of
+/// caller values, so no caller (or agent) can request an
+/// unbounded walk.
+pub const MAX_SCAN_DEPTH: usize = 32;
+pub const MAX_SCAN_FILES: usize = 1_000_000;
+/// Entries examined per scan (media or not) before the walk
+/// stops and reports `truncated`.
+pub const MAX_SCAN_ENTRIES: usize = 2_000_000;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScanReport {
     pub audio: usize,
     pub video: usize,
     pub skipped_non_media: usize,
+    /// Symlinks inside the tree, never followed.
+    pub skipped_symlinks: usize,
     pub errors: usize,
     pub duplicates: usize,
-    /// True when `max_files` stopped collection early.
+    /// True when a cap (`max_files` / entries) stopped
+    /// collection early; the catalog may be incomplete.
     pub truncated: bool,
 }
 
@@ -100,16 +116,36 @@ impl Library {
     /// Scan folders (recursively) into the library. Existing tracks
     /// are kept; paths already present are counted as duplicates.
     pub fn scan(&mut self, roots: &[PathBuf], options: &ScanOptions) -> ScanReport {
+        let options = &ScanOptions {
+            max_depth: options.max_depth.min(MAX_SCAN_DEPTH),
+            max_files: options.max_files.min(MAX_SCAN_FILES),
+            ..options.clone()
+        };
         let mut report = ScanReport::default();
-        let mut seen: HashSet<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
+        // Dedupe on the lexically normalized path so the same
+        // file reached as `a/./b.mp3`, `a/x/../b.mp3`, and
+        // `a/b.mp3` (overlapping roots) enters once.
+        let mut seen: HashSet<PathBuf> = self
+            .tracks
+            .iter()
+            .map(|t| normalize_lexical(&t.path))
+            .collect();
         let mut found: Vec<PathBuf> = Vec::new();
+        let mut entries_scanned = 0usize;
         for root in roots {
-            collect_media(root, 0, options, &mut found, &mut report);
+            collect_media(
+                root,
+                0,
+                options,
+                &mut found,
+                &mut report,
+                &mut entries_scanned,
+            );
         }
         // Deterministic catalog order regardless of filesystem order.
         found.sort();
         for path in found {
-            if !seen.insert(path.clone()) {
+            if !seen.insert(normalize_lexical(&path)) {
                 report.duplicates += 1;
                 continue;
             }
@@ -179,15 +215,18 @@ fn collect_media(
     options: &ScanOptions,
     found: &mut Vec<PathBuf>,
     report: &mut ScanReport,
+    entries_scanned: &mut usize,
 ) {
     if depth > options.max_depth {
         return;
     }
-    if found.len() >= options.max_files {
+    if found.len() >= options.max_files || *entries_scanned >= MAX_SCAN_ENTRIES {
         report.truncated = true;
         return;
     }
-    // A root may be a single media file.
+    // A root may be a single media file (an explicitly named
+    // root may itself be a symlink; links *inside* the tree
+    // are never followed, below).
     if depth == 0 && dir.is_file() {
         if classify_path(dir).is_some() {
             found.push(dir.to_path_buf());
@@ -204,6 +243,14 @@ fn collect_media(
         }
     };
     for entry in entries {
+        // Caps are enforced inside the loop too: one flooded
+        // directory must not collect unboundedly before the
+        // next recursion-level check.
+        if found.len() >= options.max_files || *entries_scanned >= MAX_SCAN_ENTRIES {
+            report.truncated = true;
+            return;
+        }
+        *entries_scanned += 1;
         let entry = match entry {
             Ok(e) => e,
             Err(_) => {
@@ -223,10 +270,10 @@ fn collect_media(
                 continue;
             }
         };
-        if file_type.is_dir() {
-            // Symlinked dirs report is_dir()==false for file_type of
-            // the link itself, so loops through links cannot occur.
-            collect_media(&path, depth + 1, options, found, report);
+        if file_type.is_symlink() {
+            report.skipped_symlinks += 1;
+        } else if file_type.is_dir() {
+            collect_media(&path, depth + 1, options, found, report, entries_scanned);
         } else if file_type.is_file() {
             if classify_path(&path).is_some() {
                 found.push(path);
@@ -235,6 +282,34 @@ fn collect_media(
             }
         }
     }
+}
+
+/// Lexical path normalization for dedupe keys only (the
+/// stored track path is untouched): collapses `.` and
+/// resolvable `..` components without touching the
+/// filesystem (no symlink resolution, no existence check).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last_is_parent = out
+                    .components()
+                    .next_back()
+                    .map(|c| c.as_os_str() == "..")
+                    .unwrap_or(false);
+                if last_is_parent || !out.pop() {
+                    if !out.has_root() {
+                        out.push("..");
+                    }
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -436,6 +511,45 @@ mod tests {
         assert_eq!(song.album, "Kind of Blue");
         assert_eq!(song.duration_secs, Some(187.0));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_never_follows_symlinks_inside_tree_and_caps_collection() {
+        let dir = temp_dir("links");
+        let outside = temp_dir("outside");
+        fs::write(outside.join("secret.mp3"), b"x").unwrap();
+        fs::write(dir.join("real.mp3"), b"x").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.mp3"), dir.join("link.mp3")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("linkdir")).unwrap();
+        let mut lib = Library::new();
+        let report = lib.scan(&[dir.clone()], &ScanOptions::default());
+        assert_eq!(report.audio, 1);
+        assert_eq!(report.skipped_symlinks, 2);
+        assert_eq!(lib.len(), 1);
+        // Overlapping roots via ./ and ../ spellings dedupe.
+        let report = lib.scan(
+            &[dir.join("."), dir.join("sub/../")],
+            &ScanOptions::default(),
+        );
+        assert_eq!(report.duplicates, 1);
+        assert_eq!(lib.len(), 1);
+        // max_files is enforced inside one flooded directory.
+        for i in 0..20 {
+            fs::write(dir.join(format!("f{i:02}.mp3")), b"x").unwrap();
+        }
+        let mut lib2 = Library::new();
+        let report = lib2.scan(
+            &[dir.clone()],
+            &ScanOptions {
+                max_files: 5,
+                ..ScanOptions::default()
+            },
+        );
+        assert!(report.truncated);
+        assert_eq!(lib2.len(), 5);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]

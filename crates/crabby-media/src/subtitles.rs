@@ -156,7 +156,17 @@ pub fn discover_sidecars(media_path: &Path) -> Vec<SubtitleTrack> {
     };
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
+        for entry in entries.flatten().take(MAX_SIDECAR_SCAN_ENTRIES) {
+            if out.len() >= MAX_SIDECAR_TRACKS {
+                break;
+            }
+            // A planted sidecar symlink must not pull an
+            // arbitrary file into the cue display; real
+            // sidecars are regular files in the media folder.
+            match entry.file_type() {
+                Ok(t) if t.is_file() => {}
+                _ => continue,
+            }
             let path = entry.path();
             let Some(file_stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
                 continue;
@@ -333,6 +343,16 @@ pub struct Cue {
     pub text: String,
 }
 
+/// Hard cap on cues kept from one track (sidecar text is
+/// already byte-capped; embedded extraction is bounded by
+/// container size). Excess cues are dropped, first wins.
+pub const MAX_CUES: usize = 100_000;
+/// Caps for sidecar discovery in one directory: entries
+/// scanned and tracks returned, so a flooded/hostile folder
+/// cannot stall library scan or flood the track menu.
+pub const MAX_SIDECAR_SCAN_ENTRIES: usize = 8192;
+pub const MAX_SIDECAR_TRACKS: usize = 64;
+
 /// Parsed cues for one subtitle track, sorted by start time.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CueSheet {
@@ -348,6 +368,7 @@ impl CueSheet {
             // (from_matroska), not from text parsing.
             SubtitleFormat::Embedded => Vec::new(),
         };
+        cues.truncate(MAX_CUES);
         cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
         Self { cues }
     }
@@ -365,7 +386,7 @@ impl CueSheet {
     ) -> Self {
         let is_ass = track.codec_id != "S_TEXT/UTF8";
         let mut cues = Vec::new();
-        for (i, cue) in track.cues.iter().enumerate() {
+        for (i, cue) in track.cues.iter().take(MAX_CUES).enumerate() {
             let text = if is_ass {
                 clean_ass_text(&cue.text)
             } else {
@@ -417,7 +438,7 @@ impl CueSheet {
         container_duration_secs: Option<f64>,
     ) -> Self {
         let mut cues = Vec::new();
-        for (i, cue) in track.cues.iter().enumerate() {
+        for (i, cue) in track.cues.iter().take(MAX_CUES).enumerate() {
             let text = strip_markup(&cue.text);
             if text.is_empty() || !cue.start_secs.is_finite() || cue.start_secs < 0.0 {
                 continue;
@@ -653,8 +674,11 @@ fn parse_ass(text: &str) -> Vec<Cue> {
 }
 
 fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&line[prefix.len()..])
+    // `get` not indexing: a multibyte char straddling
+    // prefix.len() in a hostile sidecar must not panic.
+    let head = line.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        line.get(prefix.len()..)
     } else {
         None
     }
@@ -747,6 +771,39 @@ impl SubtitleSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ass_multibyte_straddle_does_not_panic() {
+        // Regression (Leap-5 sweep): strip_prefix_ci sliced
+        // at prefix.len() and panicked when a multibyte char
+        // straddled it in a hostile sidecar.
+        let text = "[Events]\nFormat: Layer, Start, End, Text\n\
+                    Dialogue: 0,0:00:01.00,0:00:02.00,Hi\n\
+                    Dial\u{fffd}gue: junk\n\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\n";
+        let sheet = CueSheet::parse(SubtitleFormat::Ass, text);
+        assert_eq!(sheet.cues.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_sidecar_is_not_discovered() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-media-subs-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "secret").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("movie.srt")).unwrap();
+        std::fs::write(
+            dir.join("movie.en.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nHi\n",
+        )
+        .unwrap();
+        let tracks = discover_sidecars(&dir.join("movie.mp4"));
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].language, "en");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sidecar_language_and_flags() {
