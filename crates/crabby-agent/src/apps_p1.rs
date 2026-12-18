@@ -38,11 +38,6 @@
 //! Extras beyond the facades' catalogs (real facade methods the
 //! catalogs omit, registered so the registry is complete):
 //! `pdf.add_highlight`, `backup.list_snapshots`, `backup.history`.
-//! The browser reading-list verbs are extras too: the Leap-4
-//! `crabby_browser::ReadingList` model has no facade catalog
-//! yet, so the adapter holds it directly (persisted beside the
-//! browser profile when the host wired a profile dir; the
-//! browser UI does not read that file yet).
 
 use std::path::PathBuf;
 
@@ -240,14 +235,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         (app, name),
         (
             "browser",
-            "search_history"
-                | "top_sites"
-                | "list_tabs"
-                | "list_bookmarks"
-                | "list_downloads"
-                // Saved URLs/titles/notes/tags: history by
-                // another name, never a readonly freebie.
-                | "list_reading_list"
+            "search_history" | "top_sites" | "list_tabs" | "list_bookmarks" | "list_downloads"
         ) | (
             "mail",
             "read_message"
@@ -258,12 +246,6 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "export_folder_mbox"
                 | "unsubscribe_actions"
                 | "calendar_invite"
-                // Sieve preview outcome can reveal body-test
-                // matches; generated script carries rule
-                // names/conditions. Facade still gates body
-                // tests behind can_read_body and audits.
-                | "sieve_preview"
-                | "generate_sieve_from_rules"
         ) | (
             "calendar",
             "get_event"
@@ -276,15 +258,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // like the other title-bearing calendar reads.
                 // (`health` is counts-only and stays readonly.)
                 | "upcoming_reminders"
-                // Journal titles/categories, excerpts under
-                // the details grant (facade-gated/audited).
-                | "search_journal"
         ) | (
             "notes",
             "read_note"
                 | "search_notes"
                 | "export_notes"
                 | "list_notes"
+                | "list_reminders"
                 | "list_revisions"
                 | "read_revision"
                 | "diff_revision"
@@ -302,9 +282,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         ) | (
             "backup",
             "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
-        ) | ("media", "search" | "player_info" | "queue" | "settings")
-            // Install/uninstall journal with timestamps.
-            | ("store", "history")
+        ) | ("media", "search" | "player_info" | "queue")
     )
 }
 
@@ -423,11 +401,6 @@ fn ensure_parent(path: &std::path::Path) -> Result<(), String> {
 pub struct BrowserApp {
     api: crabby_browser::AgentApi,
     store: Option<PathBuf>,
-    /// Leap-4 reading list, held by the adapter (no facade
-    /// catalog verb exists yet). Persisted to
-    /// `reading-list.txt` beside the browser profile when a
-    /// profile dir is wired; session-only otherwise.
-    reading: crabby_browser::ReadingList,
 }
 
 impl BrowserApp {
@@ -441,7 +414,6 @@ impl BrowserApp {
     ) -> BrowserApp {
         BrowserApp {
             store: None,
-            reading: crabby_browser::ReadingList::new(),
             api: crabby_browser::AgentApi::new(
                 session,
                 history,
@@ -479,20 +451,7 @@ impl BrowserApp {
     /// directory after every mutation/undo — the same
     /// `profile.txt` Crabby Browser itself loads.
     pub fn with_profile_dir(mut self, dir: PathBuf) -> BrowserApp {
-        // Load the agent-persisted reading list beside the
-        // profile, if one exists. Deserialize is tolerant:
-        // corrupt/hostile lines drop, never fatal.
-        if let Ok(text) = std::fs::read_to_string(dir.join(READING_LIST_FILE)) {
-            self.reading = crabby_browser::ReadingList::deserialize(&text);
-        }
         self.store = Some(dir);
-        self
-    }
-
-    /// Host-supplied reading-list state (tests, hosts owning
-    /// the list). Replaces whatever was loaded.
-    pub fn with_reading_list(mut self, reading: crabby_browser::ReadingList) -> BrowserApp {
-        self.reading = reading;
         self
     }
 }
@@ -516,77 +475,6 @@ fn history_json(h: &crabby_browser::HistoryEntry) -> Json {
         ("last_visited", Json::Num(h.last_visited as f64)),
         ("visit_count", Json::Num(h.visit_count as f64)),
     ])
-}
-
-/// Reading-list file beside `profile.txt` in the profile dir.
-const READING_LIST_FILE: &str = "reading-list.txt";
-
-fn reading_item_json(item: &crabby_browser::ReadingItem) -> Json {
-    Json::obj(vec![
-        ("id", Json::Num(item.id as f64)),
-        ("url", Json::s(&item.url)),
-        ("title", Json::s(&item.title)),
-        ("host", Json::s(item.host())),
-        ("tags", strs_json(&item.tags)),
-        ("note", Json::s(&item.note)),
-        ("added_unix", Json::Num(item.added_unix as f64)),
-        (
-            "read_unix",
-            item.read_unix
-                .map(|t| Json::Num(t as f64))
-                .unwrap_or(Json::Null),
-        ),
-        ("unread", Json::Bool(item.is_unread())),
-    ])
-}
-
-/// Exact snapshot for undo payloads (id excluded: a restored
-/// item gets a fresh id, like a restored bookmark).
-fn reading_snapshot_json(item: &crabby_browser::ReadingItem) -> Json {
-    reading_item_json(item)
-}
-
-impl BrowserApp {
-    /// Re-save a snapshot (undo of remove/clear/save-refresh).
-    /// Original added time and read state are restored; the id
-    /// is new. Refuses if the URL is back on the list already
-    /// (undo would clobber the newer entry).
-    fn restore_reading_snapshot(&mut self, snap: &Json) -> Result<u64, BusError> {
-        let url = snap.get("url").and_then(Json::as_str).unwrap_or("");
-        if self.reading.contains_url(url) {
-            return Err(BusError::Failed {
-                reason: format!("reading item {url} is already back on the list"),
-            });
-        }
-        let tags: Vec<String> = snap
-            .get("tags")
-            .and_then(Json::as_arr)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|t| t.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-        let added = snap.get("added_unix").and_then(Json::as_u64).unwrap_or(0);
-        let id = self
-            .reading
-            .save(
-                url,
-                snap.get("title").and_then(Json::as_str).unwrap_or(""),
-                &tag_refs,
-                snap.get("note").and_then(Json::as_str).unwrap_or(""),
-                added,
-            )
-            .ok_or_else(|| BusError::Failed {
-                reason: format!("reading item {url} could not be restored"),
-            })?;
-        if let Some(read) = snap.get("read_unix").and_then(Json::as_u64) {
-            self.reading.mark_read(id, read);
-        }
-        Ok(id)
-    }
 }
 
 impl SemanticApp for BrowserApp {
@@ -639,61 +527,7 @@ impl SemanticApp for BrowserApp {
                 destructive("start_download", &[("url", "string", true)]),
                 destructive("set_privacy_settings", &[]),
             ],
-            // Reading-list extras (Leap-4 model, no facade
-            // catalog yet). List is sensitive like bookmarks;
-            // remove/clear are confirmation-gated destructive.
-            vec![
-                extra(
-                    "browser",
-                    "list_reading_list",
-                    "List/search the reading list (saved URLs, titles, tags, notes, read state) with tag counts and unread total",
-                    false,
-                    false,
-                    &[
-                        ("query", "string", false),
-                        ("tag", "string", false),
-                        ("unread_only", "boolean", false),
-                        ("limit", "integer", false),
-                    ],
-                ),
-                extra(
-                    "browser",
-                    "save_reading_item",
-                    "Save a page to the reading list (http/https/file URLs only; re-saving refreshes and marks unread)",
-                    true,
-                    false,
-                    &[
-                        ("url", "string", true),
-                        ("title", "string", false),
-                        ("tags", "array", false),
-                        ("note", "string", false),
-                    ],
-                ),
-                extra(
-                    "browser",
-                    "mark_reading_item",
-                    "Mark a reading-list item read or unread by id",
-                    true,
-                    false,
-                    &[("id", "integer", true), ("read", "boolean", true)],
-                ),
-                extra(
-                    "browser",
-                    "remove_reading_item",
-                    "Remove a reading-list item by id (undoable)",
-                    true,
-                    true,
-                    &[("id", "integer", true)],
-                ),
-                extra(
-                    "browser",
-                    "clear_read_reading_items",
-                    "Remove every read item from the reading list (undoable)",
-                    true,
-                    true,
-                    &[],
-                ),
-            ],
+            vec![],
         )
     }
     fn call(
@@ -1113,181 +947,6 @@ impl SemanticApp for BrowserApp {
                     "delete the saved file to undo the download",
                 )
             }
-            "list_reading_list" => {
-                let query = opt_str(args, "query").unwrap_or("");
-                let tag = opt_str(args, "tag").unwrap_or("").to_lowercase();
-                let unread_only = opt_bool(args, "unread_only", false);
-                let limit = (opt_u64(args, "limit").unwrap_or(100) as usize).clamp(1, 500);
-                let matched: Vec<&crabby_browser::ReadingItem> = self
-                    .reading
-                    .search(query)
-                    .into_iter()
-                    .filter(|i| !unread_only || i.is_unread())
-                    .filter(|i| tag.is_empty() || i.tags.iter().any(|t| t == &tag))
-                    .collect();
-                let total = matched.len();
-                let items: Vec<Json> = matched
-                    .iter()
-                    .take(limit)
-                    .map(|i| reading_item_json(i))
-                    .collect();
-                ok_read(Json::obj(vec![
-                    ("items", Json::Arr(items)),
-                    ("total", Json::Num(total as f64)),
-                    ("unread", Json::Num(self.reading.unread_count() as f64)),
-                    (
-                        "tags",
-                        Json::Arr(
-                            self.reading
-                                .tag_counts()
-                                .iter()
-                                .map(|(tag, count)| {
-                                    Json::obj(vec![
-                                        ("tag", Json::s(tag)),
-                                        ("count", Json::Num(*count as f64)),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                    ),
-                ]))
-            }
-            "save_reading_item" => {
-                let url = arg_str(args, "url")?.to_string();
-                // Snapshot any existing entry for this URL
-                // (normalized form may differ from raw input)
-                // so undo restores it instead of just removing.
-                let normalized = crabby_browser::storable_url(&url, false);
-                let previous = normalized
-                    .as_ref()
-                    .and_then(|n| self.reading.items().iter().find(|i| &i.url == n).cloned());
-                let tags: Vec<String> = match args.get("tags") {
-                    Some(_) => str_arr(args, "tags")?,
-                    None => Vec::new(),
-                };
-                let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                let now_u = now.max(0) as u64;
-                let Some(id) = self.reading.save(
-                    &url,
-                    opt_str(args, "title").unwrap_or(""),
-                    &tag_refs,
-                    opt_str(args, "note").unwrap_or(""),
-                    now_u,
-                ) else {
-                    return Err(BusError::InvalidInput {
-                        reason: "invalid reading-list URL (only http/https/file URLs                                  without credentials are storable) or list is full"
-                            .into(),
-                    });
-                };
-                let item = self
-                    .reading
-                    .items()
-                    .iter()
-                    .find(|i| i.id == id)
-                    .map(reading_item_json)
-                    .unwrap_or(Json::Null);
-                let payload = match previous {
-                    Some(prev) => Json::obj(vec![
-                        ("op", Json::s("restore_reading_snapshot_over")),
-                        ("id", Json::Num(id as f64)),
-                        ("snapshot", reading_snapshot_json(&prev)),
-                    ]),
-                    None => Json::obj(vec![
-                        ("op", Json::s("remove_reading_item_id")),
-                        ("id", Json::Num(id as f64)),
-                    ]),
-                };
-                ok_undoable(
-                    Json::obj(vec![("item", item)]),
-                    format!("Undo reading-list save of {url}"),
-                    payload,
-                )
-            }
-            "mark_reading_item" => {
-                let id = arg_u64(args, "id")?;
-                let read = args.get("read").and_then(Json::as_bool).ok_or_else(|| {
-                    BusError::InvalidInput {
-                        reason: "missing boolean argument \"read\"".into(),
-                    }
-                })?;
-                let previous = self
-                    .reading
-                    .items()
-                    .iter()
-                    .find(|i| i.id == id)
-                    .map(|i| i.read_unix);
-                let Some(previous) = previous else {
-                    return Err(BusError::NotFound {
-                        reason: format!("no reading-list item {id}"),
-                    });
-                };
-                if read {
-                    self.reading.mark_read(id, now.max(0) as u64);
-                } else {
-                    self.reading.mark_unread(id);
-                }
-                ok_undoable(
-                    Json::obj(vec![
-                        ("id", Json::Num(id as f64)),
-                        ("read", Json::Bool(read)),
-                    ]),
-                    format!("Restore reading item {id} read state"),
-                    Json::obj(vec![
-                        ("op", Json::s("set_reading_read_state")),
-                        ("id", Json::Num(id as f64)),
-                        (
-                            "read_unix",
-                            previous.map(|t| Json::Num(t as f64)).unwrap_or(Json::Null),
-                        ),
-                    ]),
-                )
-            }
-            "remove_reading_item" => {
-                if !confirmed {
-                    return Err(classify(
-                        "confirmation required to remove a reading-list item".into(),
-                    ));
-                }
-                let id = arg_u64(args, "id")?;
-                let snapshot = self.reading.items().iter().find(|i| i.id == id).cloned();
-                let Some(snapshot) = snapshot else {
-                    return Err(BusError::NotFound {
-                        reason: format!("no reading-list item {id}"),
-                    });
-                };
-                self.reading.remove(id);
-                ok_undoable(
-                    Json::obj(vec![("removed", reading_item_json(&snapshot))]),
-                    format!("Restore reading item {:?}", snapshot.title),
-                    Json::obj(vec![
-                        ("op", Json::s("restore_reading_snapshot")),
-                        ("snapshot", reading_snapshot_json(&snapshot)),
-                    ]),
-                )
-            }
-            "clear_read_reading_items" => {
-                if !confirmed {
-                    return Err(classify(
-                        "confirmation required to clear read reading-list items".into(),
-                    ));
-                }
-                let removed: Vec<Json> = self
-                    .reading
-                    .items()
-                    .iter()
-                    .filter(|i| !i.is_unread())
-                    .map(reading_snapshot_json)
-                    .collect();
-                let count = self.reading.clear_read();
-                ok_undoable(
-                    Json::obj(vec![("removed", Json::Num(count as f64))]),
-                    format!("Restore {count} cleared reading item(s)"),
-                    Json::obj(vec![
-                        ("op", Json::s("restore_reading_snapshots")),
-                        ("snapshots", Json::Arr(removed)),
-                    ]),
-                )
-            }
             "set_privacy_settings" => Err(unavailable(
                 "browser",
                 action,
@@ -1320,15 +979,6 @@ impl SemanticApp for BrowserApp {
                     skipped_lines: 0,
                 }
                 .save_to(dir)
-                .and_then(|()| {
-                    // Reading list beside the profile, atomic
-                    // tmp+rename like the profile itself.
-                    let path = dir.join(READING_LIST_FILE);
-                    let tmp = dir.join(format!("{READING_LIST_FILE}.tmp"));
-                    std::fs::create_dir_all(dir)
-                        .and_then(|()| std::fs::write(&tmp, self.reading.serialize()))
-                        .and_then(|()| std::fs::rename(&tmp, &path))
-                })
             }
             .map_err(|e| format!("save browser profile {}: {e}", dir.display())),
         }
@@ -1480,58 +1130,6 @@ impl SemanticApp for BrowserApp {
                 );
                 self.api.history.restore(entries);
                 Ok(Json::obj(vec![("url", Json::s(url))]))
-            }
-            Some("remove_reading_item_id") => {
-                let id = arg_u64(payload, "id")?;
-                if !self.reading.remove(id) {
-                    return Err(BusError::Failed {
-                        reason: format!("reading item {id} is already gone"),
-                    });
-                }
-                Ok(Json::obj(vec![("removed_id", Json::Num(id as f64))]))
-            }
-            Some("restore_reading_snapshot") => {
-                let snap = payload.get("snapshot").cloned().unwrap_or(Json::Null);
-                let id = self.restore_reading_snapshot(&snap)?;
-                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
-            }
-            Some("restore_reading_snapshot_over") => {
-                // Undo of a re-save refresh: drop the refreshed
-                // entry, then restore the prior snapshot.
-                let id = arg_u64(payload, "id")?;
-                self.reading.remove(id);
-                let snap = payload.get("snapshot").cloned().unwrap_or(Json::Null);
-                let restored = self.restore_reading_snapshot(&snap)?;
-                Ok(Json::obj(vec![("id", Json::Num(restored as f64))]))
-            }
-            Some("restore_reading_snapshots") => {
-                let snaps = payload
-                    .get("snapshots")
-                    .and_then(Json::as_arr)
-                    .map(<[Json]>::to_vec)
-                    .unwrap_or_default();
-                let mut restored = 0usize;
-                for snap in &snaps {
-                    // Skip any already back on the list rather
-                    // than failing the whole undo.
-                    if self.restore_reading_snapshot(snap).is_ok() {
-                        restored += 1;
-                    }
-                }
-                Ok(Json::obj(vec![("restored", Json::Num(restored as f64))]))
-            }
-            Some("set_reading_read_state") => {
-                let id = arg_u64(payload, "id")?;
-                let ok = match payload.get("read_unix").and_then(Json::as_u64) {
-                    Some(t) => self.reading.mark_read(id, t),
-                    None => self.reading.mark_unread(id),
-                };
-                if !ok {
-                    return Err(BusError::Failed {
-                        reason: format!("reading item {id} no longer exists"),
-                    });
-                }
-                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
             }
             _ => Err(BusError::Failed {
                 reason: "unknown browser undo token".into(),
@@ -1691,12 +1289,6 @@ impl SemanticApp for MailApp {
                     true,
                     &[("id", "string", true), ("rsvp", "string", true)],
                 ),
-                verb(
-                    "sieve_preview",
-                    false,
-                    &[("script", "string", true), ("id", "string", true)],
-                ),
-                verb("generate_sieve_from_rules", false, &[]),
                 destructive("send_message", &[("draft_id", "string", true)]),
                 destructive("delete_permanently", &[("id", "string", true)]),
                 destructive("sync_account", &[("account_id", "string", false)]),
@@ -2125,30 +1717,6 @@ impl SemanticApp for MailApp {
                     Json::obj(vec![("op", Json::s("discard_draft")), ("id", Json::s(id))]),
                 )
             }
-            "sieve_preview" => {
-                // Facade gates body tests behind can_read_body
-                // and audits either way; preview files/sends
-                // nothing.
-                let preview = self
-                    .api
-                    .sieve_preview(arg_str(args, "script")?, arg_str(args, "id")?, now)
-                    .map_err(classify)?;
-                ok_read(Json::obj(vec![
-                    ("diagnostics", strs_json(&preview.diagnostics)),
-                    ("outcome_lines", strs_json(&preview.outcome_lines)),
-                    ("implicit_keep", Json::Bool(preview.implicit_keep)),
-                    ("stopped", Json::Bool(preview.stopped)),
-                ]))
-            }
-            "generate_sieve_from_rules" => {
-                // Never uploaded; unmapped list is part of the
-                // result (non-empty = not equivalent).
-                let generated = self.api.generate_sieve_from_rules(now).map_err(classify)?;
-                ok_read(Json::obj(vec![
-                    ("script", Json::s(&generated.script)),
-                    ("unmapped", strs_json(&generated.unmapped)),
-                ]))
-            }
             // Always refuses in the facade (no SMTP transport);
             // dispatch anyway so the refusal is facade-audited.
             "send_message" => {
@@ -2400,7 +1968,6 @@ impl SemanticApp for CalendarApp {
                     false,
                     &[("query", "string", true), ("from_unix", "integer", false)],
                 ),
-                verb("search_journal", false, &[("query", "string", false)]),
                 verb(
                     "upcoming_reminders",
                     false,
@@ -2599,36 +2166,6 @@ impl SemanticApp for CalendarApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("events", Json::Arr(items))]))
-            }
-            "search_journal" => {
-                // Empty query lists newest first; description
-                // text/excerpts only under the details grant,
-                // facade-gated and audited.
-                let excerpts_included = self.api.permissions.can_read_details;
-                let items: Vec<Json> = self
-                    .api
-                    .search_journal(opt_str(args, "query").unwrap_or(""), now)
-                    .map_err(classify)?
-                    .iter()
-                    .map(|e| {
-                        Json::obj(vec![
-                            ("uid", Json::s(&e.uid)),
-                            ("calendar_id", Json::s(&e.calendar_id)),
-                            ("summary", Json::s(&e.summary)),
-                            ("status", Json::s(e.status.ics_name())),
-                            ("starts", e.starts.map(dt_json).unwrap_or(Json::Null)),
-                            ("categories", strs_json(&e.categories)),
-                            (
-                                "excerpt",
-                                e.excerpt.as_ref().map(Json::s).unwrap_or(Json::Null),
-                            ),
-                        ])
-                    })
-                    .collect();
-                ok_read(Json::obj(vec![
-                    ("entries", Json::Arr(items)),
-                    ("excerpts_included", Json::Bool(excerpts_included)),
-                ]))
             }
             "upcoming_reminders" => {
                 let from = match opt_i64(args, "from_unix") {
@@ -2995,6 +2532,13 @@ fn note_summary_json(n: &crabby_notes::NoteSummary) -> Json {
         ("updated_at", Json::Num(n.updated_at as f64)),
         ("word_count", Json::Num(n.word_count as f64)),
         ("excerpt", Json::s(&n.excerpt)),
+        (
+            "reminder_at",
+            n.reminder_at
+                .map(|at| Json::Num(at as f64))
+                .unwrap_or(Json::Null),
+        ),
+        ("reminder_done", Json::Bool(n.reminder_done)),
     ])
 }
 
@@ -3116,6 +2660,18 @@ impl SemanticApp for NotesApp {
                         ("notebook_id", "integer", false),
                         ("date", "string", false),
                     ],
+                ),
+                verb("list_reminders", false, &[]),
+                verb(
+                    "set_reminder",
+                    true,
+                    &[("id", "integer", true), ("at", "integer", true)],
+                ),
+                verb("clear_reminder", true, &[("id", "integer", true)]),
+                verb(
+                    "set_reminder_done",
+                    true,
+                    &[("id", "integer", true), ("done", "boolean", true)],
                 ),
                 destructive("purge_note", &[("id", "integer", true)]),
                 verb(
@@ -3665,6 +3221,8 @@ impl SemanticApp for NotesApp {
                     ("attachments", num(stats.attachments)),
                     ("attachment_bytes", Json::Num(stats.attachment_bytes as f64)),
                     ("revisions", num(stats.revisions)),
+                    ("reminders_pending", num(stats.reminders_pending)),
+                    ("reminders_done", num(stats.reminders_done)),
                     ("broken_links", num(broken)),
                     ("orphan_notes", num(orphans)),
                 ]))
@@ -3814,6 +3372,85 @@ impl SemanticApp for NotesApp {
                     Json::obj(vec![
                         ("op", Json::s("trash_note")),
                         ("id", Json::Num(id as f64)),
+                    ]),
+                )
+            }
+            "list_reminders" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_reminders(now)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("id", Json::Num(r.summary.id as f64)),
+                            ("title", Json::s(&r.summary.title)),
+                            ("at", Json::Num(r.at as f64)),
+                            ("state", Json::s(r.state)),
+                            (
+                                "notebook_id",
+                                r.summary
+                                    .notebook_id
+                                    .map(|i| Json::Num(i as f64))
+                                    .unwrap_or(Json::Null),
+                            ),
+                            ("tags", strs_json(&r.summary.tags)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("reminders", Json::Arr(items))]))
+            }
+            "set_reminder" | "clear_reminder" | "set_reminder_done" => {
+                let id = arg_u64(args, "id")?;
+                // Snapshot for an exact undo (previous reminder,
+                // including its done flag, or none).
+                let previous = self.api.store.note(id).and_then(|n| n.reminder);
+                match action {
+                    "set_reminder" => self
+                        .api
+                        .set_reminder(id, arg_i64(args, "at")?, confirmed, now)
+                        .map_err(classify)?,
+                    "clear_reminder" => self
+                        .api
+                        .clear_reminder(id, confirmed, now)
+                        .map_err(classify)?,
+                    _ => {
+                        let done = match args.get("done") {
+                            Some(Json::Bool(b)) => *b,
+                            _ => {
+                                return Err(BusError::InvalidInput {
+                                    reason: "missing boolean argument \"done\"".into(),
+                                })
+                            }
+                        };
+                        self.api
+                            .set_reminder_done(id, done, confirmed, now)
+                            .map_err(classify)?
+                    }
+                }
+                let current = self.api.store.note(id).and_then(|n| n.reminder);
+                ok_undoable(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        (
+                            "reminder_at",
+                            current
+                                .map(|r| Json::Num(r.at as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        ("reminder_done", Json::Bool(current.is_some_and(|r| r.done))),
+                    ]),
+                    format!("Restore previous reminder on note {id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_reminder")),
+                        ("id", Json::Num(id as f64)),
+                        (
+                            "at",
+                            previous
+                                .map(|r| Json::Num(r.at as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        ("done", Json::Bool(previous.is_some_and(|r| r.done))),
                     ]),
                 )
             }
@@ -3991,6 +3628,29 @@ impl SemanticApp for NotesApp {
                     .move_note(id, notebook_id, true, now)
                     .map_err(classify)?;
             }
+            Some("restore_reminder") => {
+                // Exact inverse of set/clear/set-done: restore the
+                // snapshotted reminder (or its absence).
+                match token.payload.get("at").and_then(Json::as_i64) {
+                    Some(at) => {
+                        self.api.set_reminder(id, at, true, now).map_err(classify)?;
+                        let done = token
+                            .payload
+                            .get("done")
+                            .and_then(Json::as_bool)
+                            .unwrap_or(false);
+                        if done {
+                            self.api
+                                .set_reminder_done(id, true, true, now)
+                                .map_err(classify)?;
+                        }
+                    }
+                    None => {
+                        // Already-clear is the desired end state.
+                        let _ = self.api.clear_reminder(id, true, now);
+                    }
+                }
+            }
             Some("delete_notebook") => {
                 if self
                     .api
@@ -4092,26 +3752,6 @@ impl SemanticApp for MediaApp {
                 destructive("clear_playlist", &[("name", "string", true)]),
                 destructive("remove_from_library", &[("id", "integer", true)]),
                 destructive("scan", &[("roots", "array", true)]),
-                verb("settings", false, &[]),
-                verb(
-                    "set_setting",
-                    true,
-                    &[("key", "string", true), ("value", "string", true)],
-                ),
-                verb(
-                    "ab_loop",
-                    true,
-                    &[("a_secs", "number", false), ("b_secs", "number", false)],
-                ),
-                verb(
-                    "bookmark",
-                    true,
-                    &[
-                        ("id", "integer", true),
-                        ("position_secs", "number", true),
-                        ("label", "string", false),
-                    ],
-                ),
             ],
             vec![],
         )
@@ -4376,69 +4016,6 @@ impl SemanticApp for MediaApp {
                         ("truncated", Json::Bool(report.truncated)),
                     ]),
                     "scan only adds catalog entries",
-                )
-            }
-            "settings" => {
-                let pairs = self.api.settings().map_err(classify)?;
-                ok_read(Json::obj(
-                    pairs.iter().map(|(k, v)| (*k, Json::s(v))).collect(),
-                ))
-            }
-            "set_setting" => {
-                self.api
-                    .set_setting(arg_str(args, "key")?, arg_str(args, "value")?, now)
-                    .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![]),
-                    "setting applied; set_setting back to undo",
-                )
-            }
-            "ab_loop" => {
-                let set = self
-                    .api
-                    .set_ab_loop(
-                        args.get("a_secs").and_then(Json::as_f64),
-                        args.get("b_secs").and_then(Json::as_f64),
-                        now,
-                    )
-                    .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![("ab_loop_set", Json::Bool(set))]),
-                    "call ab_loop with no a/b to clear",
-                )
-            }
-            "bookmark" => {
-                let pos = args
-                    .get("position_secs")
-                    .and_then(Json::as_f64)
-                    .ok_or_else(|| BusError::InvalidInput {
-                        reason: "missing number argument \"position_secs\"".into(),
-                    })?;
-                let all = self
-                    .api
-                    .add_bookmark(
-                        arg_u64(args, "id")?,
-                        pos,
-                        opt_str(args, "label").unwrap_or(""),
-                        now,
-                    )
-                    .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![(
-                        "bookmarks",
-                        Json::Arr(
-                            all.iter()
-                                .map(|(id, pos, label)| {
-                                    Json::obj(vec![
-                                        ("id", Json::Num(*id as f64)),
-                                        ("position_secs", Json::Num(*pos)),
-                                        ("label", Json::s(label)),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                    )]),
-                    "bookmarks are additive",
                 )
             }
             other => Err(BusError::UnknownAction {
@@ -5001,31 +4578,6 @@ impl SemanticApp for PdfApp {
 
 // ---------------------------------------------------------------- archive
 
-fn parse_archive_format(value: Option<&str>) -> Result<crabby_archive::CreateFormat, BusError> {
-    match value.unwrap_or("zip") {
-        "zip" => Ok(crabby_archive::CreateFormat::Zip),
-        "tar" => Ok(crabby_archive::CreateFormat::Tar),
-        "tar_gz" | "targz" => Ok(crabby_archive::CreateFormat::TarGz),
-        "tar_xz" | "tarxz" => Ok(crabby_archive::CreateFormat::TarXz),
-        "7z" | "sevenzip" => Ok(crabby_archive::CreateFormat::SevenZip),
-        other => Err(BusError::InvalidInput {
-            reason: format!("format must be zip|tar|tar_gz|tar_xz|7z, got {other:?}"),
-        }),
-    }
-}
-
-fn parse_archive_level(value: Option<&str>) -> Result<crabby_archive::CompressionLevel, BusError> {
-    match value.unwrap_or("normal") {
-        "store" => Ok(crabby_archive::CompressionLevel::Store),
-        "fast" => Ok(crabby_archive::CompressionLevel::Fast),
-        "normal" => Ok(crabby_archive::CompressionLevel::Normal),
-        "maximum" => Ok(crabby_archive::CompressionLevel::Maximum),
-        other => Err(BusError::InvalidInput {
-            reason: format!("level must be store|fast|normal|maximum, got {other:?}"),
-        }),
-    }
-}
-
 pub struct ArchiveApp {
     api: crabby_archive::agent::AgentApi,
 }
@@ -5104,15 +4656,6 @@ impl SemanticApp for ArchiveApp {
                     &[
                         ("paths", "array", true),
                         ("out", "string", true),
-                        ("format", "string", false),
-                        ("level", "string", false),
-                    ],
-                ),
-                destructive(
-                    "convert",
-                    &[
-                        ("out", "string", true),
-                        ("indices", "array", false),
                         ("format", "string", false),
                         ("level", "string", false),
                     ],
@@ -5361,8 +4904,33 @@ impl SemanticApp for ArchiveApp {
                 }
             }
             "create_archive" => {
-                let format = parse_archive_format(opt_str(args, "format"))?;
-                let level = parse_archive_level(opt_str(args, "level"))?;
+                let format = match opt_str(args, "format").unwrap_or("zip") {
+                    "zip" => crabby_archive::CreateFormat::Zip,
+                    "tar" => crabby_archive::CreateFormat::Tar,
+                    "tar_gz" | "targz" => crabby_archive::CreateFormat::TarGz,
+                    "tar_xz" | "tarxz" => crabby_archive::CreateFormat::TarXz,
+                    "7z" | "sevenzip" => crabby_archive::CreateFormat::SevenZip,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "format must be zip|tar|tar_gz|tar_xz|7z, got {other:?}"
+                            ),
+                        })
+                    }
+                };
+                let level = match opt_str(args, "level").unwrap_or("normal") {
+                    "store" => crabby_archive::CompressionLevel::Store,
+                    "fast" => crabby_archive::CompressionLevel::Fast,
+                    "normal" => crabby_archive::CompressionLevel::Normal,
+                    "maximum" => crabby_archive::CompressionLevel::Maximum,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "level must be store|fast|normal|maximum, got {other:?}"
+                            ),
+                        })
+                    }
+                };
                 let paths: Vec<PathBuf> = str_arr(args, "paths")?
                     .into_iter()
                     .map(PathBuf::from)
@@ -5398,43 +4966,6 @@ impl SemanticApp for ArchiveApp {
                         ]),
                     )
                 }
-            }
-            "convert" => {
-                let format = parse_archive_format(opt_str(args, "format"))?;
-                let level = parse_archive_level(opt_str(args, "level"))?;
-                let indices = opt_u64_arr(args, "indices");
-                let out = PathBuf::from(arg_str(args, "out")?);
-                // Convert never overwrites (facade-enforced), so
-                // undo is always a plain delete of the new file.
-                let report = self
-                    .api
-                    .convert(
-                        indices.as_deref(),
-                        &out,
-                        crabby_archive::CreateSpec { format, level },
-                        confirmed,
-                        now,
-                    )
-                    .map_err(classify)?;
-                ok_undoable(
-                    Json::obj(vec![
-                        ("out", Json::s(out.to_string_lossy())),
-                        ("format", Json::s(format.label())),
-                        ("files", Json::Num(report.files as f64)),
-                        ("directories", Json::Num(report.directories as f64)),
-                        ("bytes_in", Json::Num(report.bytes_in as f64)),
-                        ("bytes_out", Json::Num(report.bytes_out as f64)),
-                        (
-                            "verified_entries",
-                            Json::Num(report.verified_entries as f64),
-                        ),
-                    ]),
-                    format!("Delete converted archive {}", out.display()),
-                    Json::obj(vec![
-                        ("op", Json::s("delete_created_archive")),
-                        ("out", Json::s(out.to_string_lossy())),
-                    ]),
-                )
             }
             other => Err(BusError::UnknownAction {
                 id: format!("archive.{other}"),
@@ -6174,9 +5705,6 @@ impl SemanticApp for StoreApp {
                 verb("installed", false, &[]),
                 verb("update_offers", false, &[]),
                 verb("revoked_installed", false, &[]),
-                // Catalogued by the facade but previously
-                // missing here, which panicked descriptors().
-                verb("history", false, &[("limit", "integer", false)]),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
@@ -6398,37 +5926,6 @@ impl SemanticApp for StoreApp {
                         Json::Bool(plan.requires_confirmation),
                     ),
                 ]))
-            }
-            "history" => {
-                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
-                let items: Vec<Json> = self
-                    .api
-                    .history(limit)
-                    .map_err(classify)?
-                    .iter()
-                    .map(|e| {
-                        Json::obj(vec![
-                            ("epoch", Json::Num(e.epoch as f64)),
-                            ("kind", Json::s(e.kind.code())),
-                            ("app_id", Json::s(&e.app_id)),
-                            (
-                                "from_version",
-                                e.from_version
-                                    .as_ref()
-                                    .map(|v| Json::s(v.to_string()))
-                                    .unwrap_or(Json::Null),
-                            ),
-                            (
-                                "to_version",
-                                e.to_version
-                                    .as_ref()
-                                    .map(|v| Json::s(v.to_string()))
-                                    .unwrap_or(Json::Null),
-                            ),
-                        ])
-                    })
-                    .collect();
-                ok_read(Json::obj(vec![("history", Json::Arr(items))]))
             }
             "installed" => {
                 let items: Vec<Json> = self
@@ -6727,194 +6224,98 @@ mod notes_leap2_bus_tests {
 }
 
 #[cfg(test)]
-mod reading_list_bus_tests {
+mod notes_leap3_bus_tests {
     use super::*;
-    use crate::bus::{CallOptions, Registry};
-
-    fn browser_app() -> BrowserApp {
-        BrowserApp::new(
-            crabby_browser::Session::new(),
-            crabby_browser::History::new(),
-            crabby_browser::Bookmarks::new(),
-            crabby_browser::Downloads::new(),
-            crabby_browser::PrivacySettings::default(),
-            false,
-        )
-    }
 
     #[test]
-    fn reading_list_verbs_described_called_and_undone() {
-        let mut app = browser_app();
-        let descriptors = app.descriptors();
+    fn notes_reminder_verbs_described_called_and_undone() {
+        let mut store = crabby_notes::Store::new();
+        let id = store.create_note("Call bank", "body", None, 100);
+        let mut app = NotesApp::new(store, false);
+        let ids: Vec<String> = app.descriptors().into_iter().map(|d| d.id).collect();
         for verb in [
-            "list_reading_list",
-            "save_reading_item",
-            "mark_reading_item",
-            "remove_reading_item",
-            "clear_read_reading_items",
+            "list_reminders",
+            "set_reminder",
+            "clear_reminder",
+            "set_reminder_done",
         ] {
             assert!(
-                descriptors
-                    .iter()
-                    .any(|d| d.id == format!("browser.{verb}")),
-                "descriptor browser.{verb}"
+                ids.contains(&format!("notes.{verb}")),
+                "descriptor notes.{verb}"
             );
         }
-        let list_desc = descriptors
-            .iter()
-            .find(|d| d.id == "browser.list_reading_list")
-            .unwrap();
-        assert!(list_desc.sensitive && !list_desc.mutates);
-        let remove_desc = descriptors
-            .iter()
-            .find(|d| d.id == "browser.remove_reading_item")
-            .unwrap();
-        assert!(remove_desc.mutates && remove_desc.requires_confirmation);
-
-        let now = 1_797_372_330;
-        // Hostile URLs refuse, nothing stored.
-        let err = app
+        let now = 1_767_744_000i64;
+        // Set in the past: list shows it overdue, title only.
+        let set = app
             .call(
-                "save_reading_item",
-                &Json::obj(vec![("url", Json::s("javascript:alert(1)"))]),
-                false,
-                now,
-            )
-            .err()
-            .expect("hostile URL must refuse");
-        assert_eq!(err.code(), "invalid_input");
-        assert!(app.reading.is_empty());
-
-        let saved = app
-            .call(
-                "save_reading_item",
-                &Json::obj(vec![
-                    ("url", Json::s("https://example.com/article")),
-                    ("title", Json::s("Article")),
-                    ("tags", Json::Arr(vec![Json::s("Rust")])),
-                    ("note", Json::s("later")),
-                ]),
-                false,
-                now,
-            )
-            .unwrap();
-        let id = saved
-            .result
-            .get("item")
-            .and_then(|i| i.get("id"))
-            .and_then(Json::as_u64)
-            .unwrap();
-        let listed = app
-            .call(
-                "list_reading_list",
-                &Json::obj(vec![("tag", Json::s("rust"))]),
-                false,
-                now,
-            )
-            .unwrap();
-        assert_eq!(listed.result.get("total").and_then(Json::as_u64), Some(1));
-        assert_eq!(listed.result.get("unread").and_then(Json::as_u64), Some(1));
-
-        // Mark read + undo restores unread exactly.
-        let marked = app
-            .call(
-                "mark_reading_item",
+                "set_reminder",
                 &Json::obj(vec![
                     ("id", Json::Num(id as f64)),
-                    ("read", Json::Bool(true)),
+                    ("at", Json::Num((now - 2 * 86_400) as f64)),
                 ]),
-                false,
-                now + 10,
-            )
-            .unwrap();
-        assert_eq!(app.reading.unread_count(), 0);
-        app.undo(&marked.undo.unwrap(), now + 11).unwrap();
-        assert_eq!(app.reading.unread_count(), 1);
-
-        // Remove needs confirmation; confirmed remove undoes.
-        let err = app
-            .call(
-                "remove_reading_item",
-                &Json::obj(vec![("id", Json::Num(id as f64))]),
-                false,
+                true,
                 now,
             )
-            .err()
-            .expect("unconfirmed remove must refuse");
-        assert_eq!(err.code(), "needs_confirmation");
-        let removed = app
+            .unwrap();
+        let list = app
+            .call("list_reminders", &Json::obj(vec![]), false, now)
+            .unwrap();
+        let text = list.result.to_string_compact();
+        assert!(text.contains("overdue"), "{text}");
+        assert!(text.contains("Call bank"), "{text}");
+        assert!(!text.contains("body"), "no body in reminder list: {text}");
+        // Undo of set restores no-reminder.
+        app.undo(&set.undo.unwrap(), now).unwrap();
+        assert_eq!(app.api.store.note(id).unwrap().reminder, None);
+        // Set again, mark done, undo of done restores pending.
+        app.call(
+            "set_reminder",
+            &Json::obj(vec![
+                ("id", Json::Num(id as f64)),
+                ("at", Json::Num((now + 3_600) as f64)),
+            ]),
+            true,
+            now,
+        )
+        .unwrap();
+        let done = app
             .call(
-                "remove_reading_item",
+                "set_reminder_done",
+                &Json::obj(vec![
+                    ("id", Json::Num(id as f64)),
+                    ("done", Json::Bool(true)),
+                ]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(app.api.store.note(id).unwrap().reminder.unwrap().done);
+        app.undo(&done.undo.unwrap(), now).unwrap();
+        assert!(!app.api.store.note(id).unwrap().reminder.unwrap().done);
+        // Clear + undo restores the exact previous reminder.
+        let cleared = app
+            .call(
+                "clear_reminder",
                 &Json::obj(vec![("id", Json::Num(id as f64))]),
                 true,
                 now,
             )
             .unwrap();
-        assert!(app.reading.is_empty());
-        app.undo(&removed.undo.unwrap(), now).unwrap();
-        assert_eq!(app.reading.len(), 1);
-        assert_eq!(app.reading.items()[0].title, "Article");
-        assert_eq!(app.reading.items()[0].added_unix, now as u64);
-
-        // Clear-read + undo restores the cleared items.
-        let restored_id = app.reading.items()[0].id;
-        app.reading.mark_read(restored_id, now as u64 + 5);
-        let cleared = app
-            .call("clear_read_reading_items", &Json::obj(vec![]), true, now)
-            .unwrap();
-        assert_eq!(
-            cleared.result.get("removed").and_then(Json::as_u64),
-            Some(1)
-        );
-        assert!(app.reading.is_empty());
+        assert_eq!(app.api.store.note(id).unwrap().reminder, None);
         app.undo(&cleared.undo.unwrap(), now).unwrap();
-        assert_eq!(app.reading.len(), 1);
-        assert!(!app.reading.items()[0].is_unread());
-    }
-
-    #[test]
-    fn reading_list_readonly_denied_and_persists_beside_profile() {
-        // Deny-by-default: readonly covers neither the sensitive
-        // list nor the mutations.
-        let mut registry = Registry::new();
-        registry.register(Box::new(browser_app()));
-        registry.grant("readonly");
-        for (action, args) in [
-            ("browser.list_reading_list", Json::obj(vec![])),
-            (
-                "browser.save_reading_item",
-                Json::obj(vec![("url", Json::s("https://example.com/"))]),
-            ),
-        ] {
-            let err = registry
-                .call("agent", action, &args, CallOptions::default(), 1)
-                .unwrap_err();
-            assert_eq!(err.code(), "permission_denied", "{action}");
-        }
-
-        // Persistence: save through a profile-dir app, reload.
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-agent-reading-list-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut app = browser_app().with_profile_dir(dir.clone());
-        app.call(
-            "save_reading_item",
-            &Json::obj(vec![
-                ("url", Json::s("https://example.com/kept")),
-                ("title", Json::s("Kept")),
-            ]),
-            false,
-            1_797_372_330,
-        )
-        .unwrap();
-        app.persist().unwrap();
-        let reloaded = browser_app().with_profile_dir(dir.clone());
-        assert_eq!(reloaded.reading.len(), 1);
-        assert_eq!(reloaded.reading.items()[0].title, "Kept");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            app.api.store.note(id).unwrap().reminder.map(|r| r.at),
+            Some(now + 3_600)
+        );
+        // Missing done boolean is invalid input, not a default.
+        assert!(app
+            .call(
+                "set_reminder_done",
+                &Json::obj(vec![("id", Json::Num(id as f64))]),
+                true,
+                now,
+            )
+            .is_err());
     }
 }
 
