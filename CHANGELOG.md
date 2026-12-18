@@ -22,6 +22,21 @@ version (currently 0.2.0, pre-release; packaging prep on
   title counted unapplied, never guessed). Fixture
   fake-hyprctl/fake-agent evidence; live Hyprland guest
   proof owed.
+### Managed VM guest-agent channel (2026-12-18)
+- **`vm guest` registry bridge**: `crabby-compat vm guest
+  <registry.txt> <name> plan|status|serve [--execute]
+  [guest-agent serve flags...]` resolves a registered
+  spec's guest-agent socket like `vm control` resolves its
+  QMP socket. `plan` prints the channel, toggles, and the
+  spec-derived clipboard policy (raw `guest-agent serve`
+  has no spec and always allows shared clipboard; a
+  `--no-clipboard` spec is honoured here); `status` probes
+  the socket path without connecting; `serve` dry-runs by
+  default and on `--execute` runs the identical session
+  machinery under the spec policy. Specs without
+  `--guest-agent-socket` are refused with the re-register
+  remedy. Fixture/socket evidence; live QEMU guest proof
+  owed.
 
 ### Native Wayland window-control apply (2026-12-18)
 - **Guest focus/close on Wayland feeds, title-matched**:
