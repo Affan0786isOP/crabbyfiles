@@ -80,7 +80,15 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         (app, name),
         (
             "shell",
-            "get_clipboard" | "list_clipboard" | "request_screenshot" | "list_notifications"
+            "get_clipboard"
+                | "list_clipboard"
+                | "request_screenshot"
+                | "list_notifications"
+                // Unified search returns settings labels/links and
+                // the installed-apps inventory: same disclosure
+                // class as settings.search / search.query, never
+                // a readonly freebie.
+                | "search_overlay"
         ) | ("notifications", "list" | "search")
             | ("wm", "list_windows")
             // search.query returns file names/paths and (when
@@ -276,6 +284,10 @@ impl SemanticApp for ShellApp {
                     "list_clipboard" => (false, schema(&[("query", "string", false)])),
                     "get_clipboard" => (false, schema(&[("index", "integer", true)])),
                     "evaluate" => (false, schema(&[("expr", "string", true)])),
+                    "search_overlay" => (
+                        false,
+                        schema(&[("query", "string", true), ("filter", "string", false)]),
+                    ),
                     "push_notification" => (
                         true,
                         schema(&[
@@ -509,6 +521,61 @@ impl SemanticApp for ShellApp {
                     .evaluate(arg_str(args, "expr")?, now)
                     .map_err(err)?;
                 read(Json::obj(vec![("value", Json::Num(value))]))
+            }
+            "search_overlay" => {
+                use crabby_shell::search_overlay_model::SearchFilter;
+                let filter = match opt_str(args, "filter") {
+                    None => SearchFilter::All,
+                    Some(id) => {
+                        SearchFilter::from_id(id).ok_or_else(|| BusError::InvalidInput {
+                            reason: format!(
+                            "unknown filter {id:?}: use all, apps, settings, actions or recents"
+                        ),
+                        })?
+                    }
+                };
+                let groups = self
+                    .api
+                    .search_overlay(arg_str(args, "query")?, filter, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    (
+                        "best",
+                        crabby_shell::search_overlay_model::best_match(&groups)
+                            .map(|r| Json::s(&r.id))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "groups",
+                        Json::Arr(
+                            groups
+                                .iter()
+                                .map(|g| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(g.kind.id())),
+                                        ("total", Json::Num(g.total as f64)),
+                                        (
+                                            "results",
+                                            Json::Arr(
+                                                g.results
+                                                    .iter()
+                                                    .map(|r| {
+                                                        Json::obj(vec![
+                                                            ("id", Json::s(&r.id)),
+                                                            ("title", Json::s(&r.title)),
+                                                            ("subtitle", Json::s(&r.subtitle)),
+                                                            ("score", Json::Num(r.score as f64)),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
             }
             "request_screenshot" => {
                 let grant = self.api.request_screenshot(confirmed, now).map_err(err)?;
@@ -5129,6 +5196,53 @@ mod tests {
             )
             .unwrap();
         assert!(added.to_string_compact().contains("\"id\":1"));
+    }
+
+    #[test]
+    fn search_overlay_is_sensitive_and_grouped() {
+        // Settings labels/links + installed-apps inventory:
+        // readonly must refuse, explicit grant returns groups.
+        let mut registry = registry_with("readonly");
+        let err = registry
+            .call(
+                "agent",
+                "shell.search_overlay",
+                &Json::obj(vec![("query", Json::s("brightness"))]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "permission_denied");
+
+        let mut registry = registry_with("*");
+        let result = registry
+            .call(
+                "agent",
+                "shell.search_overlay",
+                &Json::obj(vec![("query", Json::s("brightness"))]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(result.contains("\"kind\":\"settings\""), "{result}");
+        assert!(result.contains("settings://"), "{result}");
+        // No setting values, recents, or exec strings leak.
+        assert!(!result.contains("\"kind\":\"recents\""), "{result}");
+        // Unknown filter is typed input error, not a panic.
+        let err = registry
+            .call(
+                "agent",
+                "shell.search_overlay",
+                &Json::obj(vec![
+                    ("query", Json::s("brightness")),
+                    ("filter", Json::s("nope")),
+                ]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
     }
 
     #[test]

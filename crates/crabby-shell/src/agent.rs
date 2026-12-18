@@ -234,6 +234,7 @@ impl AgentApi {
             read("List clipboard history (sensitive masked)"),
             read("List launchable apps by name (no exec strings)"),
             read("Evaluate an arithmetic expression"),
+            read("Unified shell search: grouped apps/settings/actions (labels and links only, no values or recents)"),
             control("Post a notification (app label forced to Agent)"),
             control("Dismiss or clear notifications"),
             control("Activate a notification action (host dispatches the id)"),
@@ -245,6 +246,7 @@ impl AgentApi {
             "list_clipboard",
             "list_apps",
             "evaluate",
+            "search_overlay",
             "push_notification",
             "dismiss_notification",
             "activate_notification_action",
@@ -256,7 +258,7 @@ impl AgentApi {
         }
         // Posting needs control but not confirmation (visible,
         // dismissible); say so honestly.
-        v[4].requires_confirmation = false;
+        v[5].requires_confirmation = false;
         v.push(ActionInfo {
             name: "get_clipboard",
             description: "Read one clipboard entry; sensitive needs extra permission",
@@ -572,6 +574,38 @@ impl AgentApi {
             "close the launched app to undo",
         );
         Ok(argv)
+    }
+
+    /// Unified shell search (Leap-8 overlay model): grouped
+    /// suite/installed apps, registry settings rows, and shell
+    /// actions. Labels, ids and `settings://` links only: no
+    /// setting values, no recents, no file names, no exec
+    /// strings, so this cannot launder `settings.search` or
+    /// `search.query`. The bus still classifies it sensitive.
+    pub fn search_overlay(
+        &self,
+        query: &str,
+        filter: crate::search_overlay_model::SearchFilter,
+        now: i64,
+    ) -> Result<Vec<crate::search_overlay_model::ResultGroup>, String> {
+        self.read_gate("shell search")?;
+        let mut corpus = crate::search_overlay_model::SearchCorpus::builtin();
+        corpus.installed_apps = self
+            .apps
+            .iter()
+            .map(|a| crate::search_overlay_model::InstalledApp {
+                id: if a.id.is_empty() {
+                    a.name.clone()
+                } else {
+                    a.id.clone()
+                },
+                name: a.name.clone(),
+                keywords: a.categories.clone(),
+            })
+            .collect();
+        Ok(crate::search_overlay_model::search(
+            &corpus, query, filter, now,
+        ))
     }
 
     pub fn evaluate(&mut self, expr: &str, now: i64) -> Result<f64, String> {
