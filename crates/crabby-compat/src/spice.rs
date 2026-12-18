@@ -15,7 +15,8 @@
 //! auth is required for TCP.
 
 use crate::vm::{ClipboardPolicy, GuestOs};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 /// How the SPICE server listens. There is deliberately no
 /// non-loopback TCP variant.
@@ -284,6 +285,45 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
     })
 }
 
+/// Read a SPICE ticket from a file so it never rides in argv
+/// (visible in `ps` and shell history). Capped at 4 KiB; one
+/// trailing newline (LF or CRLF) is trimmed. Errors never echo
+/// the file contents.
+pub fn read_ticket_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat ticket file {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "ticket file {} must be a regular file, not a symlink or special file",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(4097).read_to_end(&mut buf))
+        .map_err(|e| format!("cannot read ticket file {}: {e}", path.display()))?;
+    if buf.len() > 4096 {
+        return Err(format!(
+            "ticket file {} is over the 4 KiB cap",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| format!("ticket file {} is not valid UTF-8", path.display()))?;
+    let ticket = text.strip_suffix('\n').unwrap_or(&text);
+    let ticket = ticket.strip_suffix('\r').unwrap_or(ticket);
+    if ticket.is_empty() {
+        return Err(format!("ticket file {} is empty", path.display()));
+    }
+    if ticket.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "ticket file {} contains control characters (one line only)",
+            path.display()
+        ));
+    }
+    Ok(ticket.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +433,33 @@ mod tests {
             };
             assert!(plan_spice(&req).is_err());
         }
+    }
+    #[test]
+    fn ticket_file_read_trims_newline_and_refuses_hostile() {
+        let dir = std::env::temp_dir().join(format!("crabby-spice-ticket-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("ticket");
+        std::fs::write(&good, "correct-horse\n").unwrap();
+        assert_eq!(read_ticket_file(&good).unwrap(), "correct-horse");
+        std::fs::write(&good, "correct-horse\r\n").unwrap();
+        assert_eq!(read_ticket_file(&good).unwrap(), "correct-horse");
+        std::fs::write(&good, "two\nlines\n").unwrap();
+        assert!(read_ticket_file(&good).unwrap_err().contains("control"));
+        std::fs::write(&good, "").unwrap();
+        assert!(read_ticket_file(&good).unwrap_err().contains("empty"));
+        std::fs::write(&good, "x".repeat(4097)).unwrap();
+        assert!(read_ticket_file(&good).unwrap_err().contains("cap"));
+        assert!(read_ticket_file(&dir.join("missing")).is_err());
+        assert!(read_ticket_file(&dir).unwrap_err().contains("regular file"));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&good, &link).unwrap();
+            assert!(read_ticket_file(&link)
+                .unwrap_err()
+                .contains("regular file"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
