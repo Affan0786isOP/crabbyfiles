@@ -78,6 +78,7 @@ use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome::{self as suite, HitMeta, Hits};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
+use crabby_terminal::i18n::{tr, trf, Locale};
 use crabby_terminal::links::{find_links, link_at, LinkKind};
 use crabby_terminal::panes::{PaneDirection, PaneFocus, SplitLayout, SplitOrientation};
 use crabby_terminal::persistence::{
@@ -234,15 +235,16 @@ fn chrome_theme(kind: ThemeKind) -> ChromeTheme {
         ThemeKind::Glass => ChromeTheme::Glass,
     }
 }
-fn theme_label(kind: ThemeKind) -> &'static str {
+fn theme_label(locale: Locale, kind: ThemeKind) -> &'static str {
     match kind {
-        ThemeKind::Light => "Light",
-        ThemeKind::Dark => "Dark",
-        ThemeKind::Glass => "Glass",
+        ThemeKind::Light => tr(locale, "theme_light"),
+        ThemeKind::Dark => tr(locale, "theme_dark"),
+        ThemeKind::Glass => tr(locale, "theme_glass"),
     }
 }
 
 struct App {
+    locale: Locale,
     theme: Theme,
     tabs: TabSet<TabSession>,
     /// Optional second pane (own PTY session) beside/below the
@@ -305,7 +307,10 @@ impl App {
             Ok("glass") => ThemeKind::Glass,
             _ => ThemeKind::Dark,
         };
+        let locale = Locale::from_env();
+        crabby_terminal::i18n::set_current(locale);
         let mut app = Self {
+            locale,
             theme: a11y.theme(kind),
             tabs: TabSet::new(),
             split: None,
@@ -346,18 +351,22 @@ impl App {
     /// a status notice instead of a dead click/keypress.
     fn open_tab(&mut self, kind: ProfileKind, cols: usize, rows: usize) -> bool {
         if self.tabs.len() >= MAX_TABS {
-            self.notice = Some(format!(
-                "Tab limit reached ({MAX_TABS} tabs) \u{b7} close a tab before opening another"
+            self.notice = Some(trf(
+                self.locale,
+                "tab_limit_notice",
+                &[("max", &MAX_TABS.to_string())],
             ));
             return false;
         }
         let tab = TabSession::spawn(kind, resolve_current(kind), &self.cwd, cols, rows);
         self.tabs.push(tab);
-        if self
-            .notice
-            .as_deref()
-            .is_some_and(|n| n.starts_with("Tab limit reached"))
-        {
+        if self.notice.as_deref().is_some_and(|n| {
+            *n == trf(
+                self.locale,
+                "tab_limit_notice",
+                &[("max", &MAX_TABS.to_string())],
+            )
+        }) {
             self.notice = None;
         }
         true
@@ -644,14 +653,15 @@ impl App {
     fn set_font_size(&mut self, size: f32) {
         self.font_size = clamp_font_size(size);
         self.session_save_pending = true;
-        self.notice = Some(if self.font_size == FONT_SIZE {
-            format!("Font size {:.0}pt (saved)", self.font_size)
-        } else {
-            format!(
-                "Font size {:.0}pt (saved) \u{b7} Ctrl+0 resets",
-                self.font_size
-            )
-        });
+        self.notice = Some(trf(
+            self.locale,
+            if self.font_size == FONT_SIZE {
+                "font_notice"
+            } else {
+                "font_notice_reset"
+            },
+            &[("size", &format!("{:.0}", self.font_size))],
+        ));
     }
     /// The one theme path: Ctrl+Shift+L and the settings
     /// panel both land here, so the notice and session
@@ -659,9 +669,10 @@ impl App {
     fn set_theme(&mut self, theme: ChromeTheme) {
         self.theme = self.a11y.theme(theme_kind(theme));
         self.session_save_pending = true;
-        self.notice = Some(format!(
-            "Theme: {} (saved) \u{b7} Ctrl+Shift+L cycles",
-            theme_label(self.theme.kind)
+        self.notice = Some(trf(
+            self.locale,
+            "theme_notice",
+            &[("theme", theme_label(self.locale, self.theme.kind))],
         ));
     }
     fn cycle_theme(&mut self) {
@@ -768,7 +779,7 @@ impl App {
                 self.notice =
                     Some("Chrome focus: Tab/arrows move, Enter activates, Esc returns".into());
             } else {
-                self.notice = Some("Terminal focus".into());
+                self.notice = Some(tr(self.locale, "terminal_focus").into());
             }
             return true;
         }
@@ -778,11 +789,11 @@ impl App {
         if key == Key::Escape {
             if self.settings_open {
                 self.settings_open = false;
-                self.notice = Some("Settings closed".into());
+                self.notice = Some(tr(self.locale, "settings_closed").into());
                 return true;
             }
             self.chrome_focus = false;
-            self.notice = Some("Terminal focus".into());
+            self.notice = Some(tr(self.locale, "terminal_focus").into());
             return true;
         }
         let nav = match key {
@@ -1269,10 +1280,10 @@ fn find_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
 
 fn split_rect(i: usize, w: f32) -> Rect {
     // Split buttons sit left of Settings + the profile launchers.
-    Rect::new(w - 556.0 + i as f32 * 110.0, 8.0, 104.0, 32.0)
+    Rect::new(w - 584.0 + i as f32 * 110.0, 8.0, 104.0, 32.0)
 }
 fn settings_button_rect(w: f32) -> Rect {
-    Rect::new(w - 336.0, 8.0, 76.0, 32.0)
+    Rect::new(w - 364.0, 8.0, 104.0, 32.0)
 }
 
 /// Settings card geometry: (card, decrease, increase, reset,
@@ -1284,8 +1295,9 @@ fn settings_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
     let btn_y = card.y() + 62.0;
     let decrease = Rect::new(card.x() + 16.0, btn_y, 44.0, 36.0);
     let increase = Rect::new(card.x() + 68.0, btn_y, 44.0, 36.0);
-    let reset = Rect::new(card.x() + 120.0, btn_y, 76.0, 36.0);
-    let theme = Rect::new(card.x() + 16.0, card.y() + 108.0, 180.0, 36.0);
+    // Wide enough for fr/de/es reset labels without ellipsis.
+    let reset = Rect::new(card.x() + 120.0, btn_y, 140.0, 36.0);
+    let theme = Rect::new(card.x() + 16.0, card.y() + 108.0, 220.0, 36.0);
     let close = Rect::new(card.right() - 44.0, card.y() + 10.0, 32.0, 32.0);
     (card, decrease, increase, reset, theme, close)
 }
@@ -1412,13 +1424,20 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             },
         );
         let mut meta = HitMeta::button(format!(
-            "{} tab: {}{}",
-            tab.kind.label(),
-            shown_title,
-            if tab.exited { " (exited)" } else { "" }
+            "{}{}",
+            trf(
+                app.locale,
+                "tab_label",
+                &[("profile", tab.kind.label()), ("title", &shown_title)]
+            ),
+            if tab.exited {
+                tr(app.locale, "exited_suffix")
+            } else {
+                ""
+            }
         ))
         .role(Role::Tab)
-        .group("Terminal tabs")
+        .group(tr(app.locale, "terminal_tabs"))
         .selected(active);
         if i < 9 {
             meta = meta.shortcut(format!("Alt+{}", i + 1));
@@ -1428,7 +1447,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.hits.push_semantic(
             cr,
             format!("tab-close:{i}"),
-            HitMeta::button(format!("Close tab: {shown_title}")),
+            HitMeta::button(trf(app.locale, "close_tab", &[("title", &shown_title)])),
         );
         if cr.contains(app.hover) {
             p.rounded_rect(cr, 5.0, t.surface_hover);
@@ -1451,14 +1470,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             "tabs-prev",
             "\u{2039}",
             strip.hidden_before(),
-            "earlier",
+            ("show_earlier", "no_earlier"),
         ),
         (
             strip.next,
             "tabs-next",
             "\u{203a}",
             strip.hidden_after(),
-            "later",
+            ("show_later", "no_later"),
         ),
     ] {
         let Some(r) = rect else { continue };
@@ -1467,9 +1486,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             r,
             id,
             HitMeta::button(if enabled {
-                format!("Show {what} tabs ({hidden} hidden)")
+                trf(app.locale, what.0, &[("hidden", &hidden.to_string())])
             } else {
-                format!("No {what} tabs hidden")
+                tr(app.locale, what.1).to_string()
             })
             .disabled(!enabled),
         );
@@ -1511,9 +1530,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             nr,
             "new-tab",
             HitMeta::button(if at_cap {
-                format!("New tab (limit of {MAX_TABS} reached)")
+                trf(
+                    app.locale,
+                    "new_tab_limit",
+                    &[("max", &MAX_TABS.to_string())],
+                )
             } else {
-                "New tab".to_string()
+                tr(app.locale, "new_tab").to_string()
             })
             .access_key('n')
             .shortcut("Ctrl+Shift+T"),
@@ -1572,23 +1595,36 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 SplitOrientation::SideBySide => "split-right",
                 SplitOrientation::Stacked => "split-down",
             },
-            HitMeta::button(format!("Split {}", orientation.label().to_lowercase()))
-                .role(Role::ToggleButton)
-                .checked(active_split)
-                .access_key(match orientation {
-                    SplitOrientation::SideBySide => 'r',
-                    SplitOrientation::Stacked => 'd',
-                })
-                .shortcut(match orientation {
-                    SplitOrientation::SideBySide => "Alt+Shift+=",
-                    SplitOrientation::Stacked => "Alt+Shift+-",
-                }),
+            HitMeta::button(tr(
+                app.locale,
+                match orientation {
+                    SplitOrientation::SideBySide => "split_right",
+                    SplitOrientation::Stacked => "split_down",
+                },
+            ))
+            .role(Role::ToggleButton)
+            .checked(active_split)
+            .access_key(match orientation {
+                SplitOrientation::SideBySide => 'r',
+                SplitOrientation::Stacked => 'd',
+            })
+            .shortcut(match orientation {
+                SplitOrientation::SideBySide => "Alt+Shift+=",
+                SplitOrientation::Stacked => "Alt+Shift+-",
+            }),
         );
-        let label = orientation.label();
+        let label = tr(
+            app.locale,
+            match orientation {
+                SplitOrientation::SideBySide => "split_right",
+                SplitOrientation::Stacked => "split_down",
+            },
+        );
+        let label = text.fit(label, 13.0, r.width() - 10.0);
         text.draw(
             &mut p,
-            label,
-            r.center().x - text.width(label, 13.0) / 2.0,
+            &label,
+            r.center().x - text.width(&label, 13.0) / 2.0,
             r.center().y + 4.5,
             13.0,
             if active_split { Color::WHITE } else { t.text },
@@ -1614,16 +1650,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.hits.push_semantic(
             r,
             "settings",
-            HitMeta::button("Settings")
+            HitMeta::button(tr(app.locale, "settings"))
                 .role(Role::ToggleButton)
                 .checked(app.settings_open)
                 .access_key('s')
                 .shortcut("Ctrl+,"),
         );
+        let settings_label = tr(app.locale, "settings");
         text.draw(
             &mut p,
-            "Settings",
-            r.center().x - text.width("Settings", 13.0) / 2.0,
+            settings_label,
+            r.center().x - text.width(settings_label, 13.0) / 2.0,
             r.center().y + 4.5,
             13.0,
             if app.settings_open {
@@ -1658,11 +1695,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 ProfileKind::PowerShell => "profile:powershell",
                 ProfileKind::Bash => "profile:bash",
             },
-            HitMeta::button(if installed {
-                format!("New {} tab", kind.label())
-            } else {
-                format!("New {} tab (not installed)", kind.label())
-            })
+            HitMeta::button(trf(
+                app.locale,
+                if installed {
+                    "new_profile_tab"
+                } else {
+                    "new_profile_tab_missing"
+                },
+                &[("profile", kind.label())],
+            ))
             .access_key(match kind {
                 ProfileKind::PowerShell => 'p',
                 ProfileKind::Bash => 'b',
@@ -1818,7 +1859,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             p.rounded_rect(field, 6.0, t.content);
             p.border(field, 6.0, 2.0, ACCENT);
             let shown = if app.find_query.is_empty() {
-                "Find in scrollback".to_string()
+                tr(app.locale, "find_placeholder").to_string()
             } else {
                 text.fit(&app.find_query, 13.5, field.width() - 92.0)
             };
@@ -1846,12 +1887,18 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             let count = if app.find_query.trim().is_empty() {
                 String::new()
             } else if app.find_matches.is_empty() {
-                "No results".to_string()
+                tr(app.locale, "no_results").to_string()
             } else {
-                format!(
-                    "{} of {}",
-                    app.find_current.map(|i| i + 1).unwrap_or(0),
-                    app.find_matches.len()
+                trf(
+                    app.locale,
+                    "match_of",
+                    &[
+                        (
+                            "current",
+                            &app.find_current.map(|i| i + 1).unwrap_or(0).to_string(),
+                        ),
+                        ("total", &app.find_matches.len().to_string()),
+                    ],
                 )
             };
             let cw2 = text.width(&count, 12.0);
@@ -1867,27 +1914,33 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 field,
                 "find-query",
                 HitMeta::button(if app.find_query.is_empty() {
-                    "Find in scrollback".to_string()
+                    tr(app.locale, "find_placeholder").to_string()
                 } else {
-                    format!("Find in scrollback: {}", app.find_query)
+                    trf(
+                        app.locale,
+                        "find_query_label",
+                        &[("query", &app.find_query)],
+                    )
                 })
                 .role(Role::TextField)
                 .access_key('f')
                 .shortcut("Ctrl+Shift+F"),
             );
-            for (r, id, name) in [
-                (prev, "find-prev", "Previous match"),
-                (next, "find-next", "Next match"),
-                (close, "find-close", "Close find"),
+            for (r, id, name_key) in [
+                (prev, "find-prev", "prev_match"),
+                (next, "find-next", "next_match"),
+                (close, "find-close", "close_find"),
             ] {
-                app.hits.push_semantic(r, id, HitMeta::button(name));
+                app.hits
+                    .push_semantic(r, id, HitMeta::button(tr(app.locale, name_key)));
             }
             app.hits.push_semantic(
                 case_btn,
                 "find-case",
-                HitMeta::button(format!(
-                    "Find case: {} (Alt+C cycles smart, match, ignore)",
-                    app.find_case.label()
+                HitMeta::button(trf(
+                    app.locale,
+                    "find_case",
+                    &[("mode", app.find_case.label())],
                 ))
                 .role(Role::ToggleButton)
                 .checked(app.find_case == CaseMode::Sensitive)
@@ -1896,7 +1949,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             app.hits.push_semantic(
                 word_btn,
                 "find-word",
-                HitMeta::button("Match whole word (Alt+W)")
+                HitMeta::button(tr(app.locale, "whole_word"))
                     .role(Role::ToggleButton)
                     .checked(app.find_whole_word)
                     .shortcut("Alt+W"),
@@ -1960,25 +2013,34 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             app.hits.push_semantic(
                 card,
                 "settings-dialog",
-                HitMeta::button(format!(
-                    "Terminal settings: font size {:.0} points, {} theme",
-                    app.font_size,
-                    theme_label(app.theme.kind)
+                HitMeta::button(trf(
+                    app.locale,
+                    "settings_dialog",
+                    &[
+                        ("size", &format!("{:.0}", app.font_size)),
+                        ("theme", theme_label(app.locale, app.theme.kind)),
+                    ],
                 ))
                 .role(Role::Dialog)
                 .disabled(true),
             );
             text.draw(
                 &mut p,
-                "Settings",
+                tr(app.locale, "settings"),
                 card.x() + 16.0,
                 card.y() + 28.0,
                 16.0,
                 t.text,
             );
-            let size_label = format!(
-                "Font size: {:.0}pt  ({:.0}\u{2013}{:.0}pt, default {:.0}pt)",
-                app.font_size, MIN_FONT_SIZE, MAX_FONT_SIZE, FONT_SIZE
+            let size_label = trf(
+                app.locale,
+                "font_size_label",
+                &[
+                    ("size", &format!("{:.0}", app.font_size)),
+                    ("min", &format!("{:.0}", MIN_FONT_SIZE)),
+                    ("max", &format!("{:.0}", MAX_FONT_SIZE)),
+                    ("default", &format!("{:.0}", FONT_SIZE)),
+                ],
             );
             text.draw(
                 &mut p,
@@ -1988,40 +2050,41 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 13.5,
                 t.text,
             );
+            let theme_btn_label = trf(
+                app.locale,
+                "theme_button",
+                &[("theme", theme_label(app.locale, app.theme.kind))],
+            );
             for (r, id, name, label, shortcut) in [
                 (
                     decrease,
                     "settings-font-decrease",
-                    "Decrease font size",
+                    "decrease_font",
                     "-",
                     "Ctrl+-",
                 ),
                 (
                     increase,
                     "settings-font-increase",
-                    "Increase font size",
+                    "increase_font",
                     "+",
                     "Ctrl+=",
                 ),
                 (
                     reset,
                     "settings-font-reset",
-                    "Reset font size",
-                    "Reset",
+                    "reset_font",
+                    tr(app.locale, "reset"),
                     "Ctrl+0",
                 ),
                 (
                     theme_btn,
                     "settings-theme-cycle",
-                    "Cycle theme",
-                    match app.theme.kind {
-                        ThemeKind::Light => "Theme: Light",
-                        ThemeKind::Dark => "Theme: Dark",
-                        ThemeKind::Glass => "Theme: Glass",
-                    },
+                    "cycle_theme",
+                    theme_btn_label.as_str(),
                     "Ctrl+Shift+L",
                 ),
-                (close, "settings-close", "Close settings", "\u{d7}", "Esc"),
+                (close, "settings-close", "close_settings", "\u{d7}", "Esc"),
             ] {
                 let at_limit = (id == "settings-font-decrease" && app.font_size <= MIN_FONT_SIZE)
                     || (id == "settings-font-increase" && app.font_size >= MAX_FONT_SIZE)
@@ -2043,12 +2106,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 app.hits.push_semantic(
                     r,
                     id,
-                    HitMeta::button(name).shortcut(shortcut).disabled(at_limit),
+                    HitMeta::button(tr(app.locale, name))
+                        .shortcut(shortcut)
+                        .disabled(at_limit),
                 );
+                let label = text.fit(label, 14.0, r.width() - 8.0);
                 text.draw(
                     &mut p,
-                    label,
-                    r.center().x - text.width(label, 14.0) / 2.0,
+                    &label,
+                    r.center().x - text.width(&label, 14.0) / 2.0,
                     r.center().y + 5.0,
                     14.0,
                     if at_limit { t.text_faint } else { t.text },
@@ -2056,7 +2122,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             }
             text.draw(
                 &mut p,
-                "Saved in the session file on change, restored on start.",
+                tr(app.locale, "saved_note"),
                 card.x() + 16.0,
                 card.y() + 168.0,
                 12.0,
@@ -2088,13 +2154,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 secondary.status.clone(),
                 secondary.cols(),
                 secondary.rows(),
-                " · pane 2 focused",
+                tr(app.locale, "pane_focused_2"),
             ),
             Some(_) => (
                 tab.status.clone(),
                 tab.cols(),
                 tab.rows(),
-                " · pane 1 focused",
+                tr(app.locale, "pane_focused_1"),
             ),
             None => (tab.status.clone(), tab.cols(), tab.rows(), ""),
         };
@@ -2119,8 +2185,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             _ => tab,
         };
         let exit_note = match focused_tab.shell.last_exit_code() {
-            Some(0) => " \u{b7} last exit 0".to_string(),
-            Some(code) => format!(" \u{b7} last exit {code}"),
+            Some(code) => trf(app.locale, "last_exit", &[("code", &code.to_string())]),
             None => String::new(),
         };
         let link_count: usize = (0..focused_tab.rows())
@@ -2131,17 +2196,23 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             })
             .sum();
         let link_note = if link_count > 0 {
-            format!(" \u{b7} {link_count} links")
+            trf(
+                app.locale,
+                "links_count",
+                &[("count", &link_count.to_string())],
+            )
         } else {
             String::new()
         };
         let right = if app.split.is_some() {
             format!(
-                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} drag select \u{b7} Ctrl+Shift+C/V copy/paste \u{b7} Ctrl+click link"
+                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} {}",
+                tr(app.locale, "status_hints")
             )
         } else {
             format!(
-                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} drag select \u{b7} Ctrl+Shift+C/V copy/paste \u{b7} Ctrl+click link \u{b7} Ctrl+Shift+F find"
+                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} {}",
+                tr(app.locale, "status_hints_find")
             )
         };
         let rw = text.width(&right, 12.0);
@@ -2790,7 +2861,7 @@ fn click(
             open_link(app, link.kind, &link.target, &cwd);
             return true;
         }
-        app.notice = Some("No link under the cursor \u{b7} Ctrl+click a URL or path".into());
+        app.notice = Some(tr(app.locale, "no_link").into());
         return true;
     }
     // Alt+drag starts a block (rectangular) selection, like
@@ -2815,7 +2886,7 @@ fn click(
             sel.extend_to(CellPos::new(pos.line, to));
             sel.finish();
             app.selection = Some(sel);
-            app.notice = Some("Word selected \u{b7} Ctrl+Shift+C copies".into());
+            app.notice = Some(tr(app.locale, "word_selected").into());
             return true;
         }
     }
@@ -2825,16 +2896,17 @@ fn click(
 }
 
 const USAGE: &str = "Crabby Terminal \u{2014} tabbed PowerShell/bash on the Crabby engine\n\
-Usage: crabby-terminal [--profile powershell|bash] [--cwd DIR] [DIR]\n\
+Usage: crabby-terminal [--profile powershell|bash] [--cwd DIR] [--locale en|fr|de|es] [DIR]\n\
        crabby-terminal --import-profiles FILE\n\
        crabby-terminal --help | --version\n\
 Session persistence: on by default (per-OS config dir);\n\
 CRABBY_TERMINAL_SESSION=<path> relocates it, =off disables it.";
 
-fn parse_args() -> (ProfileKind, PathBuf) {
+fn parse_args() -> (ProfileKind, PathBuf, Option<Locale>) {
     let mut profile = ProfileKind::default_for(Os::current());
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let mut positional: Option<PathBuf> = None;
+    let mut locale: Option<Locale> = None;
     let mut args = std::env::args().skip(1);
     let fail = |msg: String| -> ! {
         eprintln!("crabby-terminal: {msg}\n{USAGE}");
@@ -2858,6 +2930,15 @@ fn parse_args() -> (ProfileKind, PathBuf) {
                     )),
                 },
                 None => fail("--profile needs a value (powershell or bash)".into()),
+            },
+            "--locale" => match args.next() {
+                Some(v) => match Locale::try_from_tag(&v) {
+                    Some(l) => locale = Some(l),
+                    None => fail(format!(
+                        "unsupported locale {v:?} (expected en, fr, de or es)"
+                    )),
+                },
+                None => fail("--locale needs a value (en, fr, de or es)".into()),
             },
             "--cwd" => match args.next() {
                 Some(v) => cwd = PathBuf::from(v),
@@ -2888,7 +2969,7 @@ fn parse_args() -> (ProfileKind, PathBuf) {
     if !cwd.is_dir() {
         cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     }
-    (profile, cwd)
+    (profile, cwd, locale)
 }
 
 /// Strip controls/bidi/zero-width from imported-profile text
@@ -3000,7 +3081,11 @@ fn main() {
             }
         }
     }
-    let (profile, cwd) = parse_args();
+    let (profile, cwd, cli_locale) = parse_args();
+    if let Some(locale) = cli_locale {
+        // --locale beats env; publish before App::new reads it.
+        std::env::set_var("CRABBY_TERMINAL_LOCALE", locale.code());
+    }
     let text = Text::load();
     let (w0, h0) = (1100u32, 700u32);
     let (mut cols, mut rows) = grid_size(&text, w0 as f32, h0 as f32, FONT_SIZE);
@@ -3717,7 +3802,7 @@ fn main() {
                                 "Block selected {lines} lines \u{d7} {cols} columns \u{b7} Ctrl+Shift+C copies the column"
                             ));
                         } else {
-                            app.notice = Some("Text selected \u{b7} Ctrl+Shift+C copies".into());
+                            app.notice = Some(tr(app.locale, "text_selected").into());
                         }
                     }
                 }
@@ -3817,7 +3902,7 @@ fn main() {
                     match key {
                         Key::Escape => {
                             app.settings_open = false;
-                            app.notice = Some("Settings closed".into());
+                            app.notice = Some(tr(app.locale, "settings_closed").into());
                             handled = true;
                         }
                         Key::Char(c)
@@ -4127,6 +4212,7 @@ mod tests {
             30,
         ));
         App {
+            locale: Locale::En,
             theme: Theme::dark(),
             tabs,
             split: None,

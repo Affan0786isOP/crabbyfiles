@@ -504,10 +504,15 @@ app, the testing still owed before the app can be called done.
       OSC payload cap, profile-import caps, settings +
       split-down Light/Dark/Glass screenshots with exact
       gallery recount — evidenced in the PR end gate
+- [x] Leap-1 (remy/terminal-leap1): manifest hand-written
+      long description + generated JSON, chrome i18n
+      en/fr/de/es with completeness test and locale-fr trio,
+      terminal.health counts-only verb (catalog 393 after Office union), agent
+      bidi/zero-width sanitisation — evidenced in PR end gate
 - [ ] Whole-app run leftovers needing real hardware/other
       lanes: chdir-failure/NUL-arg/Drop-wedged-reader fault
-      injection, Windows ConPTY write path, standalone
-      i18n (suite catalog extraction is chief lane)
+      injection, Windows ConPTY write path; native-speaker
+      review of fr/de/es chrome
 - [ ] Real Windows ConPTY + PowerShell (pwsh → powershell → cmd
       preference) on Roshan's machine
 - [ ] XTWINOPS/selection/scrollback behavior against reference
