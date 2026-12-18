@@ -34,11 +34,18 @@
 //! and vacation replies queueable as real Outbox drafts with
 //! a persistent per-sender suppression ledger.
 //!
+//! Leap-7: the automatic vacation trigger
+//! ([`VacationConfig`] + [`run_vacation_trigger`]): stored
+//! config with an active window and `:addresses` filter,
+//! bounded idempotent passes over newly arrived mail that
+//! queue Outbox drafts and record the suppression ledger.
+//!
 //! Honest limits: nothing has run against a real ManageSieve
 //! server (port 4190 interop, TLS upgrade on a real socket,
-//! and server-side execution are owed); vacation sending goes
-//! through the normal Outbox/SMTP path once queued, but no
-//! automatic trigger fires it yet. Envelope addresses come
+//! and server-side execution are owed); vacation replies go
+//! through the normal Outbox/SMTP path once queued, and the
+//! host must call the trigger on arrival (no background
+//! daemon lives in this crate). Envelope addresses come
 //! from the caller, never guessed from headers.
 
 use crate::{base64_encode, ComposeDraft, Condition, MatchMode, Message, Rule, RuleAction};
@@ -1832,6 +1839,278 @@ pub fn vacation_reply_draft(
     draft
 }
 
+// ---------------- automatic vacation trigger (Leap-7) ----------------
+
+/// Stored vacation (auto-reply) configuration: the local
+/// equivalent of a server `vacation` action. The trigger
+/// ([`run_vacation_trigger`]) fires it on newly arrived mail;
+/// replies are queued to the Outbox, never sent directly, and
+/// every RFC 5230/3834 suppression in [`plan_vacation_reply`]
+/// still applies. Disabled by default; an empty `message`
+/// never fires.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VacationConfig {
+    pub enabled: bool,
+    /// RFC 5230 `:days` suppression window (clamped 1..=365).
+    pub days: u32,
+    pub subject: Option<String>,
+    pub message: String,
+    /// Fire only at/after this unix time (0 = no lower bound).
+    /// Mail dated before it is backlog and never answered.
+    pub from_unix: i64,
+    /// Fire only before this unix time (0 = no upper bound).
+    pub until_unix: i64,
+    /// RFC 5230 `:addresses`: when non-empty, only mail
+    /// addressed (To/Cc) to one of these gets a reply.
+    pub addresses: Vec<String>,
+}
+
+impl Default for VacationConfig {
+    fn default() -> Self {
+        VacationConfig {
+            enabled: false,
+            days: 7,
+            subject: None,
+            message: String::new(),
+            from_unix: 0,
+            until_unix: 0,
+            addresses: Vec::new(),
+        }
+    }
+}
+
+pub const MAX_VACATION_ADDRESSES: usize = 32;
+pub const MAX_VACATION_TRIGGER_BATCH: usize = 100;
+
+impl VacationConfig {
+    /// Human-readable problems; empty means fireable shape
+    /// (enabled/window are runtime state, not shape).
+    pub fn validate(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.message.trim().is_empty() {
+            problems.push("vacation message is empty".into());
+        }
+        if self.message.len() > 8192 {
+            problems.push("vacation message over 8192 bytes".into());
+        }
+        if self
+            .subject
+            .as_deref()
+            .is_some_and(|s| s.len() > 512 || s.chars().any(|c| c.is_control()))
+        {
+            problems.push("vacation subject too long or contains controls".into());
+        }
+        if self.from_unix != 0 && self.until_unix != 0 && self.until_unix <= self.from_unix {
+            problems.push("vacation window ends before it starts".into());
+        }
+        if self.addresses.len() > MAX_VACATION_ADDRESSES {
+            problems.push(format!(
+                "more than {MAX_VACATION_ADDRESSES} vacation addresses"
+            ));
+        }
+        for a in &self.addresses {
+            if !a.contains('@')
+                || a.len() > 320
+                || a.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                problems.push(format!("vacation address {a:?} is not a usable address"));
+            }
+        }
+        problems
+    }
+
+    /// Why the trigger cannot fire at `now_unix`, if so.
+    pub fn inactive_reason(&self, now_unix: i64) -> Option<String> {
+        if !self.enabled {
+            return Some("vacation replies are disabled".into());
+        }
+        if self.from_unix != 0 && now_unix < self.from_unix {
+            return Some("vacation window has not started".into());
+        }
+        if self.until_unix != 0 && now_unix >= self.until_unix {
+            return Some("vacation window has ended".into());
+        }
+        let problems = self.validate();
+        if !problems.is_empty() {
+            return Some(problems.join("; "));
+        }
+        None
+    }
+
+    fn esc(s: &str) -> String {
+        s.replace('\\', "\\\\")
+            .replace('\t', "\\t")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    }
+    fn unesc(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Line format like the other store queues; hostile-input
+    /// safe on read (unknown/malformed lines dropped, caps
+    /// enforced, never panics).
+    pub fn serialize(&self) -> String {
+        let mut lines = vec![
+            format!("enabled\t{}", u8::from(self.enabled)),
+            format!("days\t{}", self.days.clamp(1, 365)),
+            format!("from\t{}", self.from_unix),
+            format!("until\t{}", self.until_unix),
+            format!("message\t{}", Self::esc(&self.message)),
+        ];
+        if let Some(subject) = &self.subject {
+            lines.push(format!("subject\t{}", Self::esc(subject)));
+        }
+        for a in self.addresses.iter().take(MAX_VACATION_ADDRESSES) {
+            lines.push(format!("address\t{}", Self::esc(a)));
+        }
+        lines.join("\n")
+    }
+
+    pub fn deserialize(text: &str) -> VacationConfig {
+        let mut cfg = VacationConfig::default();
+        for line in text.lines().take(128) {
+            let Some((key, value)) = line.split_once('\t') else {
+                continue;
+            };
+            match key {
+                "enabled" => cfg.enabled = value.trim() == "1",
+                "days" => {
+                    if let Ok(d) = value.trim().parse::<u32>() {
+                        cfg.days = d.clamp(1, 365);
+                    }
+                }
+                "from" => cfg.from_unix = value.trim().parse().unwrap_or(0),
+                "until" => cfg.until_unix = value.trim().parse().unwrap_or(0),
+                "message" => cfg.message = Self::unesc(value).chars().take(8192).collect(),
+                "subject" => {
+                    let s = Self::unesc(value);
+                    cfg.subject = if s.trim().is_empty() {
+                        None
+                    } else {
+                        Some(s.chars().take(512).collect())
+                    };
+                }
+                "address" => {
+                    let a = Self::unesc(value).trim().to_string();
+                    if a.contains('@') && cfg.addresses.len() < MAX_VACATION_ADDRESSES {
+                        cfg.addresses.push(a);
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+}
+
+/// Outcome of one automatic-trigger pass. `queued` drafts are
+/// returned separately by [`run_vacation_trigger`]; this
+/// report names every decision so a host/GUI can show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VacationTriggerReport {
+    /// Set when the whole pass did nothing (disabled/window/
+    /// invalid config); per-message lists are then empty.
+    pub inactive: Option<String>,
+    /// (message id, recipient) pairs queued this pass.
+    pub queued: Vec<(String, String)>,
+    /// (message id, suppression reason) pairs refused.
+    pub suppressed: Vec<(String, String)>,
+    /// Messages skipped without a plan attempt: backlog dated
+    /// before the window, future-dated beyond clock skew, or
+    /// not addressed to a configured `:addresses` entry.
+    pub skipped: usize,
+    /// True when the batch cap cut the pass short; the host
+    /// should run again (ledger makes re-runs idempotent).
+    pub truncated: bool,
+}
+
+/// Fire the stored vacation config over newly arrived mail
+/// (Leap-7, closing the Leap-6 "no automatic trigger" gap
+/// locally). Bounded to [`MAX_VACATION_TRIGGER_BATCH`]
+/// messages per pass; each queued reply records the sender in
+/// `ledger` immediately, so re-running over the same mail
+/// suppresses instead of double-replying. Returns compose
+/// drafts for the caller to push + queue to the Outbox —
+/// nothing is sent here. `draft_id` mints unique draft ids.
+pub fn run_vacation_trigger(
+    config: &VacationConfig,
+    messages: &[Message],
+    own_addresses: &[&str],
+    ledger: &mut VacationLedger,
+    account_id: &str,
+    now_unix: i64,
+    mut draft_id: impl FnMut() -> String,
+) -> (Vec<ComposeDraft>, VacationTriggerReport) {
+    let mut report = VacationTriggerReport::default();
+    if let Some(reason) = config.inactive_reason(now_unix) {
+        report.inactive = Some(reason);
+        return (Vec::new(), report);
+    }
+    let mut drafts = Vec::new();
+    for msg in messages.iter().take(MAX_VACATION_TRIGGER_BATCH) {
+        // Backlog from before the window and implausibly
+        // future-dated mail are never auto-answered.
+        if (config.from_unix != 0 && msg.date_unix < config.from_unix)
+            || msg.date_unix > now_unix.saturating_add(86_400)
+        {
+            report.skipped += 1;
+            continue;
+        }
+        if !config.addresses.is_empty() {
+            let addressed = msg.to.iter().chain(msg.cc.iter()).any(|a| {
+                config
+                    .addresses
+                    .iter()
+                    .any(|want| want.trim().eq_ignore_ascii_case(a.email.trim()))
+            });
+            if !addressed {
+                report.skipped += 1;
+                continue;
+            }
+        }
+        let last = ledger.last_reply_unix(&msg.from.email);
+        match plan_vacation_reply(
+            Some(config.days),
+            config.subject.as_deref(),
+            &config.message,
+            msg,
+            own_addresses,
+            last,
+            now_unix,
+        ) {
+            Ok(plan) => {
+                let id = draft_id();
+                drafts.push(vacation_reply_draft(&plan, &id, account_id, now_unix));
+                ledger.record(&plan.to, now_unix);
+                report.queued.push((msg.id.clone(), plan.to));
+            }
+            Err(suppressed) => {
+                report
+                    .suppressed
+                    .push((msg.id.clone(), suppressed.to_string()));
+            }
+        }
+    }
+    report.truncated = messages.len() > MAX_VACATION_TRIGGER_BATCH;
+    (drafts, report)
+}
+
 // ---------------- generation from local rules ----------------
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3298,5 +3577,122 @@ mod tests {
             Err(ManageSieveError::Refused(_))
         ));
         assert!(s.into_inner().written.is_empty());
+    }
+
+    fn vacation_cfg() -> VacationConfig {
+        VacationConfig {
+            enabled: true,
+            days: 7,
+            subject: None,
+            message: "Away until Monday.".into(),
+            from_unix: 1_700_000_000,
+            until_unix: 0,
+            addresses: vec![],
+        }
+    }
+
+    #[test]
+    fn leap7_vacation_trigger_queues_once_and_suppresses_rerun() {
+        let now = 1_700_100_000;
+        let mut human = msg("person@example.com", "Question");
+        human.list_id = None;
+        human.date_unix = now - 60;
+        let mut list = msg("list@example.com", "Digest");
+        list.date_unix = now - 60; // list_id set by helper
+        let mut backlog = msg("old@example.com", "Old");
+        backlog.list_id = None;
+        backlog.date_unix = 1_699_000_000; // before window
+        let msgs = vec![human, list, backlog];
+        let mut ledger = VacationLedger::default();
+        let mut n = 0;
+        let (drafts, report) = run_vacation_trigger(
+            &vacation_cfg(),
+            &msgs,
+            &["me@example.com"],
+            &mut ledger,
+            "a",
+            now,
+            || {
+                n += 1;
+                format!("vac-{n}")
+            },
+        );
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].to, vec!["person@example.com".to_string()]);
+        assert!(drafts[0]
+            .extra_headers
+            .iter()
+            .any(|(k, v)| k == "Auto-Submitted" && v == "auto-replied"));
+        assert_eq!(report.queued.len(), 1);
+        assert_eq!(
+            report.suppressed.len(),
+            1,
+            "list mail suppressed: {:?}",
+            report.suppressed
+        );
+        assert_eq!(report.skipped, 1, "backlog skipped");
+        // Idempotent re-run: ledger suppresses the same sender.
+        let (drafts2, report2) = run_vacation_trigger(
+            &vacation_cfg(),
+            &msgs,
+            &["me@example.com"],
+            &mut ledger,
+            "a",
+            now + 3600,
+            || "vac-x".to_string(),
+        );
+        assert!(drafts2.is_empty());
+        assert!(report2
+            .suppressed
+            .iter()
+            .any(|(_, r)| r.contains("already replied")));
+    }
+
+    #[test]
+    fn leap7_vacation_config_inactive_addresses_and_roundtrip() {
+        let now = 1_700_100_000;
+        let mut cfg = vacation_cfg();
+        cfg.enabled = false;
+        let mut ledger = VacationLedger::default();
+        let (drafts, report) =
+            run_vacation_trigger(&cfg, &[], &[], &mut ledger, "a", now, || "x".into());
+        assert!(drafts.is_empty() && report.inactive.is_some());
+        // :addresses filter: mail to another address is skipped.
+        cfg.enabled = true;
+        cfg.addresses = vec!["work@example.com".into()];
+        let mut m = msg("person@example.com", "Hi");
+        m.list_id = None;
+        m.date_unix = now - 10;
+        let (drafts, report) = run_vacation_trigger(
+            &cfg,
+            &[m.clone()],
+            &["me@example.com"],
+            &mut ledger,
+            "a",
+            now,
+            || "x".into(),
+        );
+        assert!(drafts.is_empty() && report.skipped == 1);
+        m.to = vec![Address::new(None, "Work@Example.com")];
+        let (drafts, _) = run_vacation_trigger(
+            &cfg,
+            &[m],
+            &["me@example.com"],
+            &mut ledger,
+            "a",
+            now,
+            || "x".into(),
+        );
+        assert_eq!(drafts.len(), 1);
+        // Serialize round-trip incl. tabs/newlines in message.
+        cfg.message = "Line one\tTabbed\nLine two \\ end".into();
+        cfg.subject = Some("Away".into());
+        let back = VacationConfig::deserialize(&cfg.serialize());
+        assert_eq!(back, cfg);
+        // Hostile text never panics and stays disabled-safe.
+        let junk =
+            VacationConfig::deserialize("enabled\tyes\ndays\t99999\naddress\tnope\n\x00\t\x01");
+        assert!(!junk.enabled && junk.days == 365 && junk.addresses.is_empty());
+        assert!(!VacationConfig::default().validate().is_empty());
     }
 }
