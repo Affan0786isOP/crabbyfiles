@@ -7,7 +7,8 @@ prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 image inspect <disk> |
 profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
-tools | run <program> [--execute] | vm-run [name] [--execute]`.
+tools | run <program> [--execute] | vm-run [name] [--execute] |
+gaming import <settings.txt> [--program <exe>]`.
 `run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
 ## What is real
@@ -156,8 +157,16 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   Looking Glass, snapshot execution.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
-- The Settings gaming profiles (`settings_gaming.rs`) are not yet
-  wired to this crate; that integration is a separate step.
+- Settings gaming profiles are importable (`gaming.rs`): the
+  compat-relevant lines of the GamingSettings text form
+  (`compat=`/`game=`/`default_compat_profile_id=`) are parsed and
+  re-validated with the Settings model's rules, then converted to
+  compat settings (default profile = global layer, per-game
+  assignment = file-name profile). Unexpressible fields surface as
+  notes: a native runtime, a version pin (runtime choice here is
+  Proton-only/Wine-only), and the prefix path (compat settings
+  reference a managed prefix id; registering the path is still the
+  caller's step). The shell UI does not call this yet.
 
 ## Screenshots
 
