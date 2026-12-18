@@ -317,6 +317,36 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and fails == known,
           "store listing live failures are exactly the 4 known "
           f"undersized screenshots (got {fails})")
+    for argv, label in [
+            (["packaging/windows/msix/test-msix.py", "--bogus"],
+             "test-msix.py refuses unknown args"),
+            (["packaging/linux/check-shell-integration.py",
+              "--bogus"],
+             "check-shell-integration.py refuses unknown args"),
+            (["packaging/linux/check-shell-integration.py",
+              "--root"],
+             "check-shell-integration.py refuses bare --root"),
+            (["packaging/linux/check-shell-integration.py",
+              "--root", str(ROOT), "--root", str(ROOT)],
+             "check-shell-integration.py refuses repeated --root"),
+            (["packaging/windows/store-listing/"
+              "validate-store-listing.py", "--bogus"],
+             "validate-store-listing.py refuses flag-shaped path"),
+            (["packaging/windows/store-listing/"
+              "validate-store-listing.py", "a.json", "b.json"],
+             "validate-store-listing.py refuses extra args")]:
+        proc = run([sys.executable] + argv)
+        check(proc.returncode == 2
+              and "Traceback" not in proc.stderr,
+              f"{label} (rc={proc.returncode})")
+    proc = run([sys.executable,
+                "packaging/windows/store-listing/"
+                "validate-store-listing.py",
+                str(tmp / "no-such-listing.json")])
+    check(proc.returncode == 1
+          and "Traceback" not in proc.stderr,
+          "validate-store-listing.py missing file is a clean "
+          f"rc1 (rc={proc.returncode})")
     proc = run([sys.executable, "examples/check-examples.py"])
     check(proc.returncode == 0,
           f"example plugin lockstep check passes ({proc.stdout.strip()})")
