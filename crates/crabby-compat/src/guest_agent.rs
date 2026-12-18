@@ -7,11 +7,11 @@
 //! protocol — framing, message set, and a host-side session
 //! validator — as pure encode/decode over byte slices.
 //!
-//! Honest limits: there is no socket, no guest binary, and
-//! nothing here spawns or connects. A real channel (virtio-serial
-//! / SPICE vdagent-style) and a guest-side agent remain owed;
-//! this is the contract both sides would be tested against, and
-//! the host refuses anything outside it.
+//! Honest limits: this module is the contract only — the
+//! host-side socket transport lives in `guest_transport.rs`;
+//! a guest-side agent binary and virtio-serial/vdagent wiring
+//! remain owed, and the host refuses anything outside the
+//! contract.
 //!
 //! Wire format: `u32` little-endian payload length (kind byte
 //! included), one kind byte, then the body. Strings are `u16`

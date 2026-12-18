@@ -180,15 +180,22 @@ gaming import <settings.txt> [--program <exe>] |
   handshake, window/clipboard/drag-drop/heartbeat messages, a
   host-side session validator holding every message to the
   negotiated caps and `ClipboardPolicy`, and a
-  `guest-agent check <capture.bin>` CLI) — but there is no
-  socket, no guest binary, and no live channel; a real
-  transport (virtio-serial / vdagent-style) and the guest-side
-  agent remain owed. The virtio-serial wiring is planned
+  `guest-agent check <capture.bin>` CLI). The host-side
+  transport now exists (`guest_transport.rs`,
+  `guest-agent serve <socket-path>`): a 0600 Unix socket,
+  existing path refused, frame length refused from the
+  header before allocation, every frame session-validated,
+  one best-effort `Error` frame on violation, message cap,
+  socket removed on exit — proven against a fake guest over
+  a real socket. The virtio-serial wiring is planned
   (`virtio_serial.rs`, CLI `guest-agent channel-plan`): chardev
   Unix-socket + virtio-serial-pci + virtserialport
   (`org.crabbyfiles.guest-agent.0`) fragments with socket-path
   validation and per-OS guest steps — dry-run only, no QEMU
-  spawned and no live channel verified. Snapshot reconciliation against a
+  spawned. What remains owed: the guest-side agent
+  binary and wiring this session loop to a real
+  virtio-serial/vdagent chardev; no live guest channel has
+  been verified. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
