@@ -1957,7 +1957,15 @@ impl SemanticApp for ImageViewerApp {
         descriptors("image_viewer", actions, &|name| match name {
             "list_images" => Some(read(schema(&[("limit", "integer", false)]))),
             "view_state" => Some(read(schema(&[]))),
+            "health" => Some(read(schema(&[]))),
+            "search_images" => Some(read(schema(&[
+                ("query", "string", false),
+                ("limit", "integer", false),
+            ]))),
             "read_exif" => Some(sensitive_read(schema(&[("index", "integer", false)]))),
+            "read_color_profile" => Some(read(schema(&[("index", "integer", false)]))),
+            "read_metadata" => Some(sensitive_read(schema(&[("index", "integer", false)]))),
+            "analyze_image" => Some(sensitive_read(schema(&[("index", "integer", false)]))),
             "next_image" | "previous_image" | "rotate_view" => Some(control(schema(&[]))),
             "select_image" => Some(control(schema(&[("index", "integer", true)]))),
             "set_scale" => Some(control(schema(&[("scale", "number", true)]))),
@@ -1987,6 +1995,8 @@ impl SemanticApp for ImageViewerApp {
                 ("temperature", "number", false),
                 ("tint", "number", false),
                 ("vignette", "number", false),
+                ("blacks", "number", false),
+                ("whites", "number", false),
                 ("reset", "boolean", false),
             ]))),
             // Without a host-wired shared clipboard history the
@@ -2004,6 +2014,10 @@ impl SemanticApp for ImageViewerApp {
                 basename(arg_str(args, "path")?)
             ),
             "read_exif" => "Read EXIF fields (GPS withheld without the location grant)".into(),
+            "read_metadata" => "Read XMP title/keywords/rating (audited)".into(),
+            "analyze_image" => {
+                "Analyse image palette/sharpness/hashes (aggregate only, audited)".into()
+            }
             "rename_image" => format!(
                 "Rename image {} to {:?} (same directory, never overwrites)",
                 opt_usize(args, "index")
@@ -2065,6 +2079,146 @@ impl SemanticApp for ImageViewerApp {
             "view_state" => Ok(CallOutcome::read(view_json(
                 &self.api.view_state().map_err(classify)?,
             ))),
+            "health" => {
+                let h = self.api.health().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("total", Json::Num(h.total as f64)),
+                    ("index", Json::Num(h.index as f64)),
+                    ("has_current", Json::Bool(h.has_current)),
+                    ("scale", Json::Num(h.scale as f64)),
+                    ("rotation_degrees", Json::Num(h.rotation_degrees as f64)),
+                    ("fit_mode", Json::Bool(h.fit_mode)),
+                    ("slideshow", Json::Bool(h.slideshow)),
+                    ("audit_entries", Json::Num(h.audit_entries as f64)),
+                    ("can_read", Json::Bool(h.can_read)),
+                    ("can_read_exif", Json::Bool(h.can_read_exif)),
+                    ("can_read_location", Json::Bool(h.can_read_location)),
+                    ("can_control", Json::Bool(h.can_control)),
+                    ("require_confirmation", Json::Bool(h.require_confirmation)),
+                    ("consistent", Json::Bool(h.consistent)),
+                ])))
+            }
+            "search_images" => {
+                let query = opt_str(args, "query").unwrap_or("");
+                if query.chars().count() > 256 {
+                    return Err(BusError::InvalidInput {
+                        reason: "query too long (256 chars max)".into(),
+                    });
+                }
+                let images = self
+                    .api
+                    .search_images(query, opt_usize(args, "limit").unwrap_or(usize::MAX))
+                    .map_err(classify)?;
+                let images: Vec<Json> = images
+                    .iter()
+                    .map(|i| {
+                        Json::obj(vec![
+                            ("index", Json::Num(i.index as f64)),
+                            ("current", Json::Bool(i.current)),
+                            ("name", Json::s(&i.name)),
+                            ("path", Json::s(&i.path)),
+                            ("extension", Json::s(&i.extension)),
+                            (
+                                "size_bytes",
+                                i.size_bytes
+                                    .map(|n| Json::Num(n as f64))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "images",
+                    Json::Arr(images),
+                )])))
+            }
+            "read_color_profile" => {
+                let info = self
+                    .api
+                    .read_color_profile(opt_usize(args, "index"), now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(match info {
+                    Some(info) => Json::obj(vec![
+                        ("name", Json::s(&info.name)),
+                        ("source", Json::s(info.source)),
+                        ("conversion", Json::s(info.conversion.label())),
+                        ("summary", Json::s(info.summary())),
+                    ]),
+                    None => Json::obj(vec![("name", Json::Null)]),
+                }))
+            }
+            "read_metadata" => {
+                let report = self
+                    .api
+                    .read_metadata(opt_usize(args, "index"), now)
+                    .map_err(classify)?;
+                let m = &report.metadata;
+                let opt = |v: &Option<String>| v.as_ref().map(|s| Json::s(s)).unwrap_or(Json::Null);
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("name", Json::s(&report.name)),
+                    ("format", Json::s(report.format)),
+                    ("title", opt(&m.title)),
+                    ("description", opt(&m.description)),
+                    ("creator", opt(&m.creator)),
+                    ("rights", opt(&m.rights)),
+                    (
+                        "keywords",
+                        Json::Arr(m.keywords.iter().map(Json::s).collect()),
+                    ),
+                    (
+                        "rating",
+                        m.rating.map(|r| Json::Num(r as f64)).unwrap_or(Json::Null),
+                    ),
+                    ("label", opt(&m.label)),
+                    ("create_date", opt(&m.create_date)),
+                ])))
+            }
+            "analyze_image" => {
+                let report = self
+                    .api
+                    .analyze_image(opt_usize(args, "index"), now)
+                    .map_err(classify)?;
+                let a = &report.analysis;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("name", Json::s(&report.name)),
+                    ("format", Json::s(report.format)),
+                    ("width", Json::Num(a.width as f64)),
+                    ("height", Json::Num(a.height as f64)),
+                    ("megapixels", Json::Num(a.megapixels)),
+                    ("aspect_ratio", Json::Num(a.aspect_ratio as f64)),
+                    ("orientation", Json::s(a.orientation)),
+                    ("mean_luma", Json::Num(a.mean_luma as f64)),
+                    (
+                        "mean_rgb",
+                        Json::Arr(a.mean_rgb.iter().map(|v| Json::Num(*v as f64)).collect()),
+                    ),
+                    ("clipped_black", Json::Num(a.clipped_black as f64)),
+                    ("clipped_white", Json::Num(a.clipped_white as f64)),
+                    (
+                        "transparent_fraction",
+                        Json::Num(a.transparent_fraction as f64),
+                    ),
+                    ("sharpness", Json::Num(a.sharpness as f64)),
+                    ("entropy_bits", Json::Num(a.entropy_bits as f64)),
+                    (
+                        "palette",
+                        Json::Arr(
+                            a.palette
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("hex", Json::s(c.hex())),
+                                        ("share", Json::Num(c.share as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("dhash", Json::s(format!("{:016x}", a.dhash))),
+                    ("ahash", Json::s(format!("{:016x}", a.ahash))),
+                    ("summary", Json::s(a.summary())),
+                ])))
+            }
             "read_exif" => {
                 let report = self
                     .api
@@ -2326,6 +2480,12 @@ impl SemanticApp for ImageViewerApp {
                 }
                 if let Some(v) = opt_f32(args, "vignette")? {
                     stack.adj.vignette = v;
+                }
+                if let Some(v) = opt_f32(args, "blacks")? {
+                    stack.adj.blacks = v;
+                }
+                if let Some(v) = opt_f32(args, "whites")? {
+                    stack.adj.whites = v;
                 }
                 let outcome = self
                     .api
