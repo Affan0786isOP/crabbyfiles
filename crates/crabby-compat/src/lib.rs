@@ -93,8 +93,9 @@ pub use lifecycle::{
     PrefixLifecycle, ReconcileReport, MAX_LEDGER_BYTES,
 };
 pub use looking_glass::{
-    client_present_in, config_contents, plan_looking_glass, prepare_shm_file, shm_size_mib,
-    write_looking_glass_config, LookingGlassPlan, LookingGlassRequest, PreparedShm, WrittenConfig,
+    client_present_in, config_contents, plan_client_spawn, plan_looking_glass, prepare_shm_file,
+    shm_size_mib, spawn_client, write_looking_glass_config, ClientOutcome, ClientSpawnPlan,
+    LookingGlassPlan, LookingGlassRequest, PreparedShm, WrittenConfig,
 };
 pub use media::{inspect_iso, IsoEntry, IsoInspection};
 pub use prefix::{

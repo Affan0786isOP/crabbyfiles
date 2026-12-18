@@ -375,10 +375,22 @@ refuse to launch, and `assoc decide` stays decision-only.
   only, validated login name in the tmpfiles line, both
   targets preflighted before either write, symlinked targets
   and differing existing files refused (never clobbered),
-  identical files left untouched, atomic 0644 writes. But
-  nothing reloads tmpfiles, installs the guest host service,
-  or spawns the client, and no real Looking Glass run is
-  verified. It only pays off with a passed-through GPU.
+  identical files left untouched, atomic 0644 writes. The
+  client can be spawned guarded (`looking-glass client
+  --client-dir DIR [--client PATH] [--timeout-secs N]
+  [--execute]`, dry-run by default): preflight requires the
+  explicit `.../looking-glass` config dir with `client.ini`
+  holding exactly the planned contents, the shm file present
+  as a regular non-symlink file of exactly the planned size,
+  and a detected executable client binary; the spawn pins
+  `XDG_CONFIG_HOME` to the config parent, passes only
+  display/session variables through (loader-injection env
+  never reaches the client), captures output capped, and
+  kills the direct child on timeout without a grandchild
+  holding the pipe hanging capture. Evidence is a fake-client
+  fixture; nothing reloads tmpfiles or installs the guest
+  host service, and no real Looking Glass run is verified.
+  It only pays off with a passed-through GPU.
 - QMP planning/validation (`qmp.rs`, CLI `qmp plan` /
   `qmp check`) plus a Unix-socket client transport
   (`qmp_transport.rs`, CLI `qmp exec <socket> <command>
