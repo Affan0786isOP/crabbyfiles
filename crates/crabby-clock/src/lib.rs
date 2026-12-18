@@ -7,6 +7,11 @@
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! is a tabbed clock window on the shared Crabby UI engine.
 //!
+//! Leap-2 adds schedule planning: multi-occurrence alarm
+//! previews, timer finish projection across repeat cycles,
+//! a back-to-back focus plan, DST transition lists, and
+//! civil dawn/dusk plus solar noon in the daylight summary.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -25,12 +30,14 @@ pub mod time;
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CityDetail, HealthInfo};
 pub use dst::{
     business_overlap, cities_by_offset, effective_offset, is_dst, minutes_until_transition,
-    next_transition, resolve_local, rule_for_city, DstRule, LocalResolution,
+    next_transition, next_transitions, resolve_local, rule_for_city, transitions_between, DstRule,
+    LocalResolution,
 };
 pub use model::{
     day_part, fold_search_text, missed_alarms, parse_duration, pinned_first, relative_day_label,
-    search_cities, Alarm, CountdownTimer, DayPart, FocusPhase, FocusSession, Lap, Stopwatch,
-    TimerState, WorldCity, TIMER_PRESETS, WORLD_CITIES,
+    search_cities, upcoming_alarms, Alarm, CountdownTimer, DayPart, FocusPhase, FocusPlanEntry,
+    FocusSession, Lap, Stopwatch, TimerState, WorldCity, MAX_PLAN_ENTRIES, TIMER_PRESETS,
+    WORLD_CITIES,
 };
 pub use persist::{
     backup_path, deserialize_alarms, deserialize_store, deserialize_store_at, load_alarms,
@@ -38,11 +45,15 @@ pub use persist::{
     serialize_store, serialize_store_full, ClockPrefs, Store, MAX_STORE_BYTES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
-pub use solar::{format_sun_minute, sun_times, sun_times_at, SunTimes};
+pub use solar::{
+    daylight_summary, daylight_summary_at, format_sun_minute, sun_times, sun_times_at,
+    DaylightSummary, SunTimes,
+};
 pub use strings::{Locale, Strings};
 pub use time::{
     civil_from_unix, discover_offset_min, format_date_long, format_duration_ms, format_offset,
-    format_remaining, format_time, parse_hhmm, unix_from_civil, Civil, OffsetSource,
+    format_relative_secs, format_remaining, format_time, parse_hhmm, unix_from_civil, Civil,
+    OffsetSource,
 };
 
 /// Wall-clock Unix seconds.

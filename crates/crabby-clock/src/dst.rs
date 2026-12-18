@@ -529,9 +529,92 @@ pub fn cities_by_offset<'a>(cities: &[&'a WorldCity], unix: i64) -> Vec<&'a Worl
     out
 }
 
+/// The next `count` DST transitions after `unix`, soonest
+/// first: `(instant, dst_after)` pairs, strictly increasing.
+/// `count` is capped at 24 (twelve years of twice-yearly
+/// changes); no-DST/abolished cities and pre-era instants
+/// yield whatever [`next_transition`] yields — possibly
+/// fewer than `count`, possibly none — rather than invented
+/// transitions.
+pub fn next_transitions(city: &WorldCity, unix: i64, count: usize) -> Vec<(i64, bool)> {
+    let count = count.min(24);
+    let mut out = Vec::new();
+    let mut cursor = unix;
+    while out.len() < count {
+        let Some((instant, after)) = next_transition(city, cursor) else {
+            break;
+        };
+        if instant <= cursor {
+            break; // defensive: transitions must move forward
+        }
+        out.push((instant, after));
+        cursor = instant;
+    }
+    out
+}
+
+/// DST transitions in `(from_unix, to_unix]`, soonest first,
+/// capped at 64 entries. An empty or reversed window yields
+/// nothing. Same coverage honesty as [`next_transition`]: a
+/// window starting before the modelled era reports no
+/// transitions rather than guessing the pre-era ones.
+pub fn transitions_between(city: &WorldCity, from_unix: i64, to_unix: i64) -> Vec<(i64, bool)> {
+    let mut out = Vec::new();
+    if to_unix <= from_unix {
+        return out;
+    }
+    let mut cursor = from_unix;
+    while out.len() < 64 {
+        let Some((instant, after)) = next_transition(city, cursor) else {
+            break;
+        };
+        if instant <= cursor || instant > to_unix {
+            break;
+        }
+        out.push((instant, after));
+        cursor = instant;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transition_lists() {
+        let london = city("London");
+        let jan_2026 = utc(2026, 1, 15, 12);
+        let next = next_transitions(london, jan_2026, 4);
+        assert_eq!(next.len(), 4);
+        // EU rule: last Sun of Mar / Oct, 01:00 UTC.
+        assert_eq!(next[0], (utc(2026, 3, 29, 1), true));
+        assert_eq!(next[1], (utc(2026, 10, 25, 1), false));
+        assert_eq!(next[2], (utc(2027, 3, 28, 1), true));
+        assert!(next.windows(2).all(|w| w[0].0 < w[1].0));
+        // Cap and zero count.
+        assert_eq!(next_transitions(london, jan_2026, usize::MAX).len(), 24);
+        assert!(next_transitions(london, jan_2026, 0).is_empty());
+        // No-DST city: empty, not invented transitions.
+        assert!(next_transitions(city("Tokyo"), jan_2026, 4).is_empty());
+        // Southern hemisphere alternates the other way round.
+        let sydney = next_transitions(city("Sydney"), jan_2026, 2);
+        assert_eq!(sydney.len(), 2);
+        assert!(!sydney[0].1 && sydney[1].1, "{sydney:?}");
+
+        // Window form: (from, to] — inclusive end, exclusive start.
+        let window = transitions_between(london, jan_2026, utc(2026, 12, 31, 0));
+        assert_eq!(window, next[..2].to_vec());
+        assert_eq!(
+            transitions_between(london, utc(2026, 3, 29, 1), utc(2026, 10, 25, 1)),
+            vec![(utc(2026, 10, 25, 1), false)]
+        );
+        assert!(transitions_between(london, jan_2026, jan_2026).is_empty());
+        assert!(transitions_between(london, utc(2027, 1, 1, 0), jan_2026).is_empty());
+        assert!(transitions_between(city("Tokyo"), jan_2026, utc(2030, 1, 1, 0)).is_empty());
+        // Pre-era start: honest empty rather than guessed history.
+        assert!(transitions_between(london, utc(1980, 1, 1, 0), utc(2030, 1, 1, 0)).is_empty());
+    }
     use crate::model::WORLD_CITIES;
     use crate::time::Civil;
 

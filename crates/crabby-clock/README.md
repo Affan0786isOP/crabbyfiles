@@ -86,8 +86,17 @@ world clock filters by accent-insensitive city/country/
 alias search (`sao paulo`, `nyc`, `uk`; Enter selects the
 first match); stopwatch laps show the gap to the fastest lap with
 spread and a projected 10-lap total; the alarm editor lists
-the next-up schedule and a ringing alarm snoozes 5, 10 or
-30 minutes. Space
+the next-up schedule as merged occurrences across alarms (a
+repeating alarm appears once per occurrence, snooze first)
+and a ringing alarm snoozes 5, 10 or 30 minutes. Planning
+depth (Leap-2): the selected city also shows the DST
+transition after next plus civil dawn/dusk and solar noon
+(white nights report no dusk rather than inventing one);
+timer cards show the projected finish across all remaining
+repeat cycles, labelled as a resume/start-now projection
+when not running; the focus tab plans the coming phases
+back to back with the set-finish time (an earliest-finish
+projection, since real phases wait to be started). Space
 starts/pauses the stopwatch or focus phase, L records a lap
 (only while running). Alarms that come due while another is
 ringing queue and ring next after snooze/dismiss, including
@@ -146,22 +155,28 @@ through instead of truncating or wrapping it.
   date/datetime format and parse, fixed-offset formatting,
   offset discovery, durations.
 - `model` — stopwatch (laps, stats, CSV/text export),
-  countdown timers (incl. repeat cycles without drift),
-  alarms (next trigger, repeat days, snooze,
+  countdown timers (incl. repeat cycles without drift and
+  finish projection across cycles), alarms (next trigger,
+  multi-occurrence previews, repeat days, snooze,
   triggered-between window), focus cycles (lifetime and
-  daily totals), 85 world cities with coordinates and
-  search aliases. All state machines take `now` as a
-  parameter for deterministic tests.
+  daily totals, back-to-back phase plan and set finish),
+  85 world cities with coordinates and search aliases. All
+  state machines take `now` as a parameter for
+  deterministic tests; previews are capped at 64 entries.
 - `solar` — NOAA sunrise/sunset estimate and daylight
   test for world cities, with polar day/night reported
-  honestly.
+  honestly; `daylight_summary` adds civil dawn/dusk and
+  solar noon, refusing invalid dates/coordinates/offsets
+  instead of extrapolating.
 - `strings` — UI chrome strings and long-date formatting
   for en/es/de/fr/pt, locale detection and hour-format
   defaults. Self-contained until a shared suite strings
   module exists.
 - `dst` — era-aware DST rule families, effective offset,
-  next transition, local-time gap/repeat resolution, and
-  checked variants that refuse pre-era instants.
+  next transition and bounded transition lists
+  (`next_transitions`, `transitions_between`), local-time
+  gap/repeat resolution, and checked variants that refuse
+  pre-era instants.
 - `persist` — strict line-oriented v5 store (alarms, timers
   incl. repeat cycles, focus incl. running/paused phase and
   daily totals, stopwatch, pins, prefs incl. locale and
@@ -170,8 +185,9 @@ through instead of truncating or wrapping it.
   and older builds refuse v5 as a future version instead of
   dropping the new fields.
 - `agent` — semantic facade: list/next-alarm/next-timer/
-  world-clock/city-search/city-detail/focus/stopwatch
-  reads, add/update/enable/snooze/delete alarm, timer
+  upcoming-alarms/world-clock/city-search/city-detail
+  (incl. dawn/dusk/solar noon)/city-transitions/focus/
+  focus-plan/stopwatch reads, add/update/enable/snooze/delete alarm, timer
   add/start/pause/reset/delete/extend/set-cycles, focus
   start/pause/reset/skip/configure and stopwatch
   start/pause/lap/reset behind permissions + confirmation

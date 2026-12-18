@@ -221,6 +221,11 @@ pub struct Strings {
     pub focus_cycle: &'static str,
     pub totals: &'static str,
     pub next_up: &'static str,
+    pub dawn: &'static str,
+    pub dusk: &'static str,
+    pub solar_noon: &'static str,
+    pub finishes: &'static str,
+    pub plan: &'static str,
     pub start: &'static str,
     pub pause: &'static str,
     pub resume: &'static str,
@@ -260,6 +265,11 @@ static EN: Strings = Strings {
     focus_cycle: "Focus cycle",
     totals: "Totals",
     next_up: "Next up",
+    dawn: "Dawn",
+    dusk: "Dusk",
+    solar_noon: "Solar noon",
+    finishes: "Finishes",
+    plan: "Plan",
     start: "Start",
     pause: "Pause",
     resume: "Resume",
@@ -326,6 +336,11 @@ static ES: Strings = Strings {
     focus_cycle: "Ciclo de concentración",
     totals: "Totales",
     next_up: "Siguientes",
+    dawn: "Amanecer",
+    dusk: "Anochecer",
+    solar_noon: "Mediodía solar",
+    finishes: "Termina",
+    plan: "Plan",
     start: "Iniciar",
     pause: "Pausar",
     resume: "Continuar",
@@ -386,6 +401,11 @@ static DE: Strings = Strings {
     focus_cycle: "Fokuszyklus",
     totals: "Summen",
     next_up: "Als Nächstes",
+    dawn: "Morgendämmerung",
+    dusk: "Abenddämmerung",
+    solar_noon: "Sonnenmittag",
+    finishes: "Endet",
+    plan: "Plan",
     start: "Start",
     pause: "Pause",
     resume: "Weiter",
@@ -452,6 +472,11 @@ static FR: Strings = Strings {
     focus_cycle: "Cycle de concentration",
     totals: "Totaux",
     next_up: "À venir",
+    dawn: "Aube",
+    dusk: "Crépuscule",
+    solar_noon: "Midi solaire",
+    finishes: "Se termine",
+    plan: "Plan",
     start: "Démarrer",
     pause: "Pause",
     resume: "Reprendre",
@@ -506,6 +531,11 @@ static PT: Strings = Strings {
     focus_cycle: "Ciclo de foco",
     totals: "Totais",
     next_up: "Seguintes",
+    dawn: "Amanhecer",
+    dusk: "Entardecer",
+    solar_noon: "Meio-dia solar",
+    finishes: "Termina",
+    plan: "Plano",
     start: "Iniciar",
     pause: "Pausar",
     resume: "Continuar",
@@ -550,6 +580,23 @@ static PT: Strings = Strings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planning_strings_present_in_every_locale() {
+        for locale in Locale::all() {
+            let s = locale.strings();
+            for value in [s.dawn, s.dusk, s.solar_noon, s.finishes, s.plan] {
+                assert!(!value.trim().is_empty(), "{locale:?} has a blank string");
+            }
+        }
+        // Actually localised, not English copies everywhere.
+        assert_ne!(Locale::Fr.strings().dawn, Locale::En.strings().dawn);
+        assert_ne!(
+            Locale::De.strings().solar_noon,
+            Locale::En.strings().solar_noon
+        );
+        assert_ne!(Locale::Pt.strings().plan, Locale::En.strings().plan);
+    }
 
     #[test]
     fn parse_and_detect() {
