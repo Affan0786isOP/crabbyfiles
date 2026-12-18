@@ -1753,10 +1753,21 @@ app, the testing still owed before the app can be called done.
       0600 to inbox and never materialized; producer/
       consumer CLI strict args, dry-run default; compat
       223 lib tests incl. fake-host session
+- [x] Drag-drop service-unit sync loop (2026-12-18, glint):
+      watched drop directory bridge (`drag_drop.rs`
+      scan/sync + `drag-drop --sync-drop`, sync script
+      `--drag-drop watch|none` default watch, agent unit
+      `--drag-drop-dir`, checker + test-packaging pins);
+      sorted regular file/dir base names offered, dotfile/
+      symlink/other skipped+counted, hostile/over-64/
+      over-256 listings refuse whole, torn seam untouched,
+      inbox mirrored to `received.names`, names only;
+      fixture/fake-agent evidence
 - [ ] Drag-drop seam against a real guest file manager /
       host drop target inside a live guest (fixture hosts
-      only so far); service-unit loop bridging real drag
-      start/drop events to the seam
+      only so far); real drag start/drop event capture
+      (the watched directory is an operator bridge, not a
+      display-protocol drag source)
 - [x] Guest-agent file transfer (2026-12-18, glint):
       protocol kinds 12-17 + `FILE_TRANSFER` cap
       (offer = base name/size/SHA-256, accept before
