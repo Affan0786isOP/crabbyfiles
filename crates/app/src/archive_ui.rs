@@ -119,6 +119,9 @@ pub(crate) fn format_label(format: ArchiveFormat) -> &'static str {
         ArchiveFormat::Zstd => "zstd",
         ArchiveFormat::SevenZip => "7z",
         ArchiveFormat::Rar => "RAR",
+        ArchiveFormat::Ar => "ar",
+        ArchiveFormat::Cpio => "cpio",
+        ArchiveFormat::Iso => "ISO",
     }
 }
 
