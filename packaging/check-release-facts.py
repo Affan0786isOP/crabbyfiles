@@ -716,7 +716,12 @@ def self_test():
 
 
 if __name__ == "__main__":
-    if "--self-test" in sys.argv:
+    args = sys.argv[1:]
+    if args not in ([], ["--self-test"]):
+        print("usage: check-release-facts.py [--self-test]",
+              file=sys.stderr)
+        sys.exit(2)
+    if args == ["--self-test"]:
         self_test()
         print("check-release-facts self-test: OK")
     problems = check(ROOT)

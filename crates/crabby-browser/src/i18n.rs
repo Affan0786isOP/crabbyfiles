@@ -582,6 +582,27 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("groups_by_site_done", ["Tabs grouped by site", "Pestañas agrupadas por sitio", "Onglets groupés par site", "Tabs nach Website gruppiert", "تم تجميع علامات التبويب حسب الموقع"]),
     ("no_groups_by_site", ["No site has two or more ungrouped tabs", "Ningún sitio tiene dos o más pestañas sin agrupar", "Aucun site n'a deux onglets non groupés ou plus", "Keine Website hat zwei oder mehr ungruppierte Tabs", "لا يوجد موقع به علامتا تبويب غير مجمعتين أو أكثر"]),
     ("pinned_not_grouped", ["Pinned tabs cannot be grouped", "Las pestañas fijadas no se pueden agrupar", "Les onglets épinglés ne peuvent pas être groupés", "Angeheftete Tabs können nicht gruppiert werden", "لا يمكن تجميع علامات التبويب المثبتة"]),
+    // Leap-9 site permissions.
+    ("site_permissions", ["Site permissions", "Permisos de sitios", "Autorisations des sites", "Website-Berechtigungen", "أذونات المواقع"]),
+    ("permissions_note", ["Decide what sites may use. Those requests are not implemented yet; decisions are stored and will apply when they are.", "Decide qué pueden usar los sitios. Las solicitudes de cámara, micrófono, ubicación, notificaciones y portapapeles aún no están implementadas; tus decisiones se guardan y se aplicarán cuando lo estén.", "Décidez ce que les sites peuvent utiliser. Les demandes de caméra, micro, position, notifications et presse-papiers ne sont pas encore implémentées ; vos décisions sont enregistrées et s'appliqueront alors.", "Entscheiden Sie, was Websites nutzen dürfen. Kamera-, Mikrofon-, Standort-, Benachrichtigungs- und Zwischenablage-Anfragen sind noch nicht umgesetzt; Ihre Entscheidungen werden gespeichert und gelten dann.", "قرر ما يمكن للمواقع استخدامه. طلبات الكاميرا والميكروفون والموقع والإشعارات والحافظة غير منفذة بعد؛ قراراتك محفوظة وستسري عند تنفيذها."]),
+    ("perm_defaults", ["Defaults for new sites", "Valores predeterminados para sitios nuevos", "Valeurs par défaut pour les nouveaux sites", "Standard für neue Websites", "الإعدادات الافتراضية للمواقع الجديدة"]),
+    ("perm_sites", ["Sites with their own decision", "Sitios con decisión propia", "Sites avec leur propre décision", "Websites mit eigener Entscheidung", "مواقع لها قرار خاص"]),
+    ("perm_camera", ["Camera", "Cámara", "Caméra", "Kamera", "الكاميرا"]),
+    ("perm_microphone", ["Microphone", "Micrófono", "Microphone", "Mikrofon", "الميكروفون"]),
+    ("perm_location", ["Location", "Ubicación", "Position", "Standort", "الموقع"]),
+    ("perm_notifications", ["Notifications", "Notificaciones", "Notifications", "Benachrichtigungen", "الإشعارات"]),
+    ("perm_clipboard", ["Clipboard", "Portapapeles", "Presse-papiers", "Zwischenablage", "الحافظة"]),
+    ("perm_autoplay", ["Autoplay", "Reproducción automática", "Lecture automatique", "Automatische Wiedergabe", "التشغيل التلقائي"]),
+    ("perm_allow", ["Allow", "Permitir", "Autoriser", "Erlauben", "السماح"]),
+    ("perm_ask", ["Ask", "Preguntar", "Demander", "Fragen", "السؤال"]),
+    ("perm_block", ["Block", "Bloquear", "Bloquer", "Blockieren", "الحظر"]),
+    ("no_site_permissions", ["No site has its own decision yet", "Ningún sitio tiene decisión propia aún", "Aucun site n'a encore sa propre décision", "Keine Website hat bisher eine eigene Entscheidung", "لا موقع له قرار خاص بعد"]),
+    ("no_site_permissions_sub", ["Sites you decide for will appear here; until then the defaults above apply.", "Los sitios sobre los que decidas aparecerán aquí; hasta entonces se aplican los valores predeterminados.", "Les sites pour lesquels vous décidez apparaîtront ici ; en attendant, les valeurs par défaut s'appliquent.", "Websites, für die Sie entscheiden, erscheinen hier; bis dahin gilt der Standard oben.", "المواقع التي تقرر بشأنها ستظهر هنا؛ وحتى ذلك الحين تسري الإعدادات الافتراضية أعلاه."]),
+    ("search_permissions_hint", ["Search site permissions", "Buscar permisos de sitios", "Rechercher des autorisations", "Website-Berechtigungen suchen", "بحث في أذونات المواقع"]),
+    ("perm_reset", ["Reset", "Restablecer", "Réinitialiser", "Zurücksetzen", "إعادة تعيين"]),
+    ("perm_reset_all", ["Reset all sites", "Restablecer todos los sitios", "Réinitialiser tous les sites", "Alle Websites zurücksetzen", "إعادة تعيين كل المواقع"]),
+    ("perm_saved", ["Site permission saved", "Permiso de sitio guardado", "Autorisation enregistrée", "Website-Berechtigung gespeichert", "تم حفظ إذن الموقع"]),
+    ("perm_reset_done", ["Site decisions reset to defaults", "Decisiones de sitios restablecidas", "Décisions des sites réinitialisées", "Website-Entscheidungen zurückgesetzt", "أعيد تعيين قرارات المواقع"]),
 ];
 
 fn catalog() -> MessageCatalog {
@@ -762,6 +783,31 @@ mod tests {
         assert_eq!(tr(&Locale::english(), "group_this_tab"), "Group this tab");
         assert_ne!(tr(&Locale::parse("ar"), "tab_group"), "Tab group");
         assert_eq!(tr(&Locale::parse("pt"), "tab_group"), "Tab group");
+    }
+
+    #[test]
+    fn leap9_permission_keys_translate() {
+        assert_eq!(
+            tr(&Locale::parse("es"), "site_permissions"),
+            "Permisos de sitios"
+        );
+        assert_eq!(tr(&Locale::parse("de"), "perm_block"), "Blockieren");
+        assert_eq!(tr(&Locale::parse("fr"), "perm_allow"), "Autoriser");
+        assert_eq!(tr(&Locale::english(), "perm_camera"), "Camera");
+        assert_ne!(
+            tr(&Locale::parse("ar"), "site_permissions"),
+            "Site permissions"
+        );
+        assert_eq!(tr(&Locale::parse("pt"), "perm_ask"), "Ask");
+        for key in ["perm_defaults", "perm_sites", "permissions_note"] {
+            for loc in ["es", "fr", "de", "ar"] {
+                assert_ne!(
+                    tr(&Locale::parse(loc), key),
+                    tr(&Locale::english(), key),
+                    "{key} {loc}"
+                );
+            }
+        }
     }
 
     #[test]

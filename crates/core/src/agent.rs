@@ -322,6 +322,20 @@ pub enum AgentRequest {
     /// failures and are never hashed, so a manifest cannot
     /// become a content oracle.
     ChecksumVerify { path: PathBuf },
+    /// Find duplicate files under a folder (Leap-9, read-only):
+    /// size pre-filter, then SHA-256, grouped with a keep/remove
+    /// plan under `rule`. Returns the plan preview only — nothing
+    /// is removed; an agent that wants cleanup trashes individual
+    /// `remove` paths through the trash verb (separate grant,
+    /// undoable), so there is still no bulk-delete verb.
+    /// Credential-named, denied-subtree, and (unless asked)
+    /// hidden copies are excluded and counted, never disclosed;
+    /// a group left with fewer than two visible copies is dropped.
+    DuplicatesFind {
+        path: PathBuf,
+        include_hidden: bool,
+        rule: crate::dup_plan::KeepRule,
+    },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -346,6 +360,7 @@ impl AgentRequest {
             AgentRequest::CreateDir { .. } => "create_dir",
             AgentRequest::ChecksumCreate { .. } => "checksum_create",
             AgentRequest::ChecksumVerify { .. } => "checksum_verify",
+            AgentRequest::DuplicatesFind { .. } => "duplicates_find",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -363,6 +378,7 @@ impl AgentRequest {
                 | AgentRequest::Hash { .. }
                 | AgentRequest::Usage { .. }
                 | AgentRequest::ChecksumVerify { .. }
+                | AgentRequest::DuplicatesFind { .. }
         )
     }
 
@@ -376,6 +392,7 @@ impl AgentRequest {
             | AgentRequest::CreateDir { path }
             | AgentRequest::ChecksumCreate { path, .. }
             | AgentRequest::ChecksumVerify { path }
+            | AgentRequest::DuplicatesFind { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
             AgentRequest::Search { root, .. } => vec![root.clone()],
             AgentRequest::Copy { src, dest, .. } | AgentRequest::Move { src, dest, .. } => {
@@ -418,6 +435,16 @@ impl From<&Entry> for AgentEntry {
             extension: e.extension.clone(),
         }
     }
+}
+
+/// One duplicate group in a `DuplicatesFind` plan preview: the
+/// copy the rule keeps and the copies a cleanup would trash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDuplicateGroup {
+    pub size: u64,
+    pub sha256_hex: String,
+    pub keep: PathBuf,
+    pub remove: Vec<PathBuf>,
 }
 
 /// Typed result of a successful request.
@@ -506,6 +533,26 @@ pub enum AgentResponse {
         /// manifest was non-empty.
         clean: bool,
         failures: Vec<String>,
+    },
+    /// Outcome of `DuplicatesFind` (read-only plan preview).
+    DuplicatesFound {
+        root: PathBuf,
+        rule: crate::dup_plan::KeepRule,
+        groups: Vec<AgentDuplicateGroup>,
+        /// Files collected by the bounded scan.
+        files_scanned: usize,
+        /// Copies excluded by policy (sensitive/denied/hidden),
+        /// counted only, never named.
+        excluded_copies: usize,
+        /// Bytes reclaimable by trashing every `remove` copy.
+        reclaimable_bytes: u64,
+        /// Scan hit the policy file cap or the group list was
+        /// capped: results may be incomplete.
+        truncated: bool,
+        /// Fingerprint of the full plan (see
+        /// `dup_plan::DuplicatePlan::fingerprint`), so a host can
+        /// bind a confirmation prompt to this exact preview.
+        plan_fingerprint: String,
     },
     Trashed {
         original: PathBuf,
@@ -636,6 +683,11 @@ enum Validated {
         root: PathBuf,
         manifest: PathBuf,
     },
+    DuplicatesFind {
+        root: PathBuf,
+        include_hidden: bool,
+        rule: crate::dup_plan::KeepRule,
+    },
     Trash {
         path: PathBuf,
     },
@@ -703,6 +755,14 @@ impl Validated {
                     root.display()
                 ),
                 vec![root.clone(), manifest.clone()],
+            ),
+            Validated::DuplicatesFind { root, rule, .. } => (
+                format!(
+                    "Find duplicates under {} (keep {}, read-only plan preview)",
+                    root.display(),
+                    rule.label()
+                ),
+                vec![root.clone()],
             ),
             Validated::Trash { path } => (
                 format!("Move {} to trash", path.display()),
@@ -1160,6 +1220,16 @@ impl Agent {
                         failed,
                         ..
                     } => format!("Verify {} ({ok} ok, {failed} failed)", manifest.display()),
+                    AgentResponse::DuplicatesFound {
+                        root,
+                        groups,
+                        reclaimable_bytes,
+                        ..
+                    } => format!(
+                        "Find duplicates under {} ({} groups, {reclaimable_bytes} bytes reclaimable)",
+                        root.display(),
+                        groups.len()
+                    ),
                     AgentResponse::Trashed { original, trashed } => {
                         format!("Trash {} -> {}", original.display(), trashed.display())
                     }
@@ -1805,6 +1875,24 @@ impl Agent {
                 self.check_not_sensitive(&manifest)?;
                 Ok(Validated::ChecksumVerify { root, manifest })
             }
+            AgentRequest::DuplicatesFind {
+                path,
+                include_hidden,
+                rule,
+            } => {
+                let root = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&root)?;
+                if !root.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", root.display()),
+                    });
+                }
+                Ok(Validated::DuplicatesFind {
+                    root,
+                    include_hidden: *include_hidden,
+                    rule: *rule,
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -2018,6 +2106,11 @@ impl Agent {
             Validated::ChecksumVerify { root, manifest } => {
                 self.run_checksum_verify(root, manifest)
             }
+            Validated::DuplicatesFind {
+                root,
+                include_hidden,
+                rule,
+            } => Ok(self.run_duplicates_find(root, include_hidden, rule)),
             Validated::Trash { path } => {
                 let trashed = self.move_into_trash(&path)?;
                 self.push_record(Record::Trash {
@@ -2255,6 +2348,96 @@ impl Agent {
             clean: failed == 0 && ok > 0 && !report.cancelled,
             failures,
         })
+    }
+
+    /// Bounded duplicate scan + plan preview. The finder walks the
+    /// whole subtree, so policy filtering happens on its groups:
+    /// any copy that list/search would hide (credential-named
+    /// component, denied subtree, Windows-unsafe name, hidden
+    /// unless asked) is excluded and counted, never named, and a
+    /// group left with fewer than two visible copies is dropped —
+    /// the response must not become a content/existence oracle for
+    /// files the agent may not see.
+    fn run_duplicates_find(
+        &self,
+        root: PathBuf,
+        include_hidden: bool,
+        rule: crate::dup_plan::KeepRule,
+    ) -> AgentResponse {
+        let report = crate::duplicates::find_duplicates_with(
+            std::slice::from_ref(&root),
+            &crate::duplicates::DuplicateOptions {
+                include_empty: false,
+                max_files: self.policy.max_search_visited,
+            },
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        );
+        let visible = |path: &Path| -> bool {
+            let Ok(relative) = path.strip_prefix(&root) else {
+                return false;
+            };
+            for part in relative.components() {
+                let name = part.as_os_str().to_string_lossy();
+                if !include_hidden && name.starts_with('.') && name.len() > 1 {
+                    return false;
+                }
+                if !self.policy.allow_sensitive_read
+                    && crabby_agent_types::is_sensitive_file_name(&name)
+                {
+                    return false;
+                }
+                if crabby_agent_types::windows_unsafe_name_reason(&name).is_some() {
+                    return false;
+                }
+            }
+            self.access_for(path)
+                .is_some_and(|a| a.allows(Access::ReadOnly))
+        };
+        let mut excluded_copies = 0usize;
+        let mut groups = Vec::new();
+        for group in report.groups {
+            let total = group.paths.len();
+            let paths: Vec<PathBuf> = group.paths.into_iter().filter(|p| visible(p)).collect();
+            excluded_copies += total - paths.len();
+            if paths.len() >= 2 {
+                groups.push(crate::duplicates::DuplicateGroup { paths, ..group });
+            }
+        }
+        let plan = crate::dup_plan::build_plan(
+            &groups,
+            &crate::dup_plan::PlanOptions {
+                rule,
+                ..Default::default()
+            },
+        );
+        let reclaimable_bytes = plan.reclaimable_bytes();
+        let plan_fingerprint = plan.fingerprint();
+        let mut truncated = report.truncated;
+        let mut groups: Vec<AgentDuplicateGroup> = plan
+            .groups
+            .into_iter()
+            .map(|g| AgentDuplicateGroup {
+                size: g.size,
+                sha256_hex: g.sha256_hex,
+                keep: g.keep,
+                remove: g.remove,
+            })
+            .collect();
+        if groups.len() > self.policy.max_entries {
+            groups.truncate(self.policy.max_entries);
+            truncated = true;
+        }
+        AgentResponse::DuplicatesFound {
+            root,
+            rule,
+            groups,
+            files_scanned: report.files_scanned,
+            excluded_copies,
+            reclaimable_bytes,
+            truncated,
+            plan_fingerprint,
+        }
     }
 
     fn run_usage(&self, root: PathBuf, include_hidden: bool) -> AgentResponse {
@@ -3950,6 +4133,65 @@ mod tests {
         agent.execute(AgentRequest::Undo).unwrap();
         assert_eq!(agent.health().redo_depth, 1);
         assert!(agent.peek_redo().is_some());
+    }
+
+    #[test]
+    fn duplicates_find_is_read_only_plan_preview() {
+        let f = fixture("agent-duplicates");
+        fs::write(f.root.join("a.txt"), b"same content here").unwrap();
+        fs::create_dir(f.root.join("sub")).unwrap();
+        fs::write(f.root.join("sub/b.txt"), b"same content here").unwrap();
+        fs::write(f.root.join("unique.txt"), b"different content!").unwrap();
+        // A credential-named copy must never be disclosed, and
+        // must not keep the group alive on its own.
+        fs::write(f.root.join(".env"), b"same content here").unwrap();
+        let mut agent =
+            Agent::new("test-agent", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        let request = AgentRequest::DuplicatesFind {
+            path: f.root.clone(),
+            include_hidden: true,
+            rule: crate::dup_plan::KeepRule::FirstPath,
+        };
+        assert!(!request.is_mutation());
+        assert_eq!(request.kind(), "duplicates_find");
+        let plan = agent.plan(&request).unwrap();
+        assert!(!plan.mutates && !plan.requires_confirmation);
+        match agent.execute(request).unwrap() {
+            AgentResponse::DuplicatesFound {
+                groups,
+                excluded_copies,
+                reclaimable_bytes,
+                truncated,
+                plan_fingerprint,
+                ..
+            } => {
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].keep, f.root.join("a.txt"));
+                assert_eq!(groups[0].remove, vec![f.root.join("sub/b.txt")]);
+                assert_eq!(excluded_copies, 1, ".env copy excluded, unnamed");
+                assert_eq!(reclaimable_bytes, 17);
+                assert!(!truncated);
+                assert_eq!(plan_fingerprint.len(), 64);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Read-only preview removed nothing.
+        assert!(f.root.join("sub/b.txt").exists());
+        // Outside the grant is denied; a file is not a folder.
+        assert!(agent
+            .execute(AgentRequest::DuplicatesFind {
+                path: f.outside.clone(),
+                include_hidden: false,
+                rule: crate::dup_plan::KeepRule::Newest,
+            })
+            .is_err());
+        assert!(agent
+            .execute(AgentRequest::DuplicatesFind {
+                path: f.root.join("a.txt"),
+                include_hidden: false,
+                rule: crate::dup_plan::KeepRule::Newest,
+            })
+            .is_err());
     }
 
     #[test]

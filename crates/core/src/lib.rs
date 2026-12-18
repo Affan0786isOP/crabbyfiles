@@ -23,6 +23,8 @@
 //! - [`rename`]: batch rename with pattern placeholders and find/replace
 //! - [`sha256`]: SHA-256 file hashing (delegates to foundation crypto)
 //! - [`duplicates`]: duplicate finder (size grouping, then hashing)
+//! - [`dup_plan`]: duplicate cleanup plans (keep rules, confirmation-
+//!   fingerprint + re-validated trash-only execution)
 //! - [`search`]: in-memory instant name index with query operators
 //! - [`index`]: persistent search index (own binary format,
 //!   incremental mtime-pruned updates, folder sizes)
@@ -71,6 +73,7 @@ pub mod archive;
 pub mod bzip2;
 pub mod checksum;
 pub mod containers;
+pub mod dup_plan;
 pub mod duplicates;
 pub mod entry;
 pub mod grouping;
@@ -107,7 +110,7 @@ pub mod zipcrypto;
 pub mod zstd;
 
 pub use agent::{
-    validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentEntry, AgentError,
+    validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentDuplicateGroup, AgentEntry, AgentError,
     AgentHealth, AgentPlan, AgentPolicy, AgentRequest, AgentResponse, AgentResult, AuditEntry,
     AuditOutcome, RootGrant,
 };
@@ -121,6 +124,11 @@ pub use archive::{
     ZipWriter,
 };
 pub use bzip2::{decode_bzip2, is_bzip2};
+pub use dup_plan::{
+    build_plan, execute_plan, format_plan_text, reclaimable_report, set_modified_unix,
+    validate_plan, DuplicatePlan, ExecutionReport, KeepRule, PlanGroup, PlanOptions, PlanProblem,
+    ReclaimableReport, RemovalOutcome,
+};
 pub use duplicates::{
     find_duplicates, find_duplicates_with, DuplicateGroup, DuplicateOptions, DuplicateReport,
 };

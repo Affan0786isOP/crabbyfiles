@@ -35,6 +35,16 @@ pub use journal::{
 pub mod model;
 pub mod persist;
 pub mod reminders;
+pub mod scheduling;
+pub use scheduling::{
+    availability_from_freebusy, availability_from_store_assuming_utc, explain_slot,
+    find_meeting_slots, merge_busy_periods, parse_freebusy, write_freebusy_document,
+    zone_supports_scheduling, AttendeeAvailability, AttendeeState, AttendeeVerdict, BusyPeriod,
+    FbType, FreeBusyDocument, HoldBook, HoldStatus, SchedulingAssistantModel, SchedulingRequest,
+    SchedulingRow, SlotCandidate, TentativeHold, MAX_ATTENDEES, MAX_BUSY_PERIODS_PER_ATTENDEE,
+    MAX_CANDIDATES_EVALUATED, MAX_FREEBUSY_BYTES, MAX_FREEBUSY_COMPONENTS, MAX_FREEBUSY_PERIODS,
+    MAX_HOLDS, MAX_SCHEDULING_WINDOW_DAYS, MAX_SLOTS_RETURNED,
+};
 pub mod sharing;
 pub use sharing::{
     apply_rsvp, attendees_of, build_rsvp_reply, find_conflicts, parse_attendee_line, redact_event,
@@ -57,7 +67,8 @@ pub mod views;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    EventSummary, Invitation, JournalSummary, TaskDependencySummary, TaskOccurrenceSummary,
+    EventSummary, FreeBusySummary, Invitation, JournalSummary, TaskDependencySummary,
+    TaskOccurrenceSummary,
 };
 pub use caldav::{
     calendar_list_request, calendar_multiget_request, calendar_query_request,
