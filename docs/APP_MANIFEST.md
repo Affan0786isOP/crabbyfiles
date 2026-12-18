@@ -168,14 +168,16 @@ tool together.
   MIME types are well-formed `type/subtype`; `default_for` entries
   are extensions the app lists, claimed by at most one app.
 - Committed `generated/*.json` must match the generator byte for
-  byte; drift (hand-edits, stale regeneration) fails `check`.
+  byte for every app (a missing generated pair is drift too);
+  hand-edits and stale regeneration fail `check`.
+- The README app table agrees with the manifests: one row per app,
+  name/pitch/tier/status/icon/page slug exactly as manifested.
 
 ## What this does not do yet (owed, testing-at-end)
 
 Recorded here and in the PR; per the testing-at-end rule these are
 owed before the pipeline is called done:
 
-- CI job running `app_manifest.py check` so manifests can't drift.
 - Icon generation: SVG master → ico/icns/png size sets per app.
 - Installer generation from manifests (Inno/MSIX, AppImage/deb/AUR,
   dmg) + SHA256SUMS — Phase C proof on one Tier 2 app first.
