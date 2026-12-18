@@ -2,7 +2,11 @@
 
 Month/week/day/agenda/year views, recurrence with exceptions,
 reminders, ICS import/export (events, tasks, journal,
-free/busy), CalDAV protocol and sync planning, scheduling
+free/busy), CalDAV protocol and sync (auth negotiation:
+Auto/Basic/Digest RFC 7616/Bearer RFC 6750 in
+`src/dav_auth.rs`, plus RFC 6764 `/.well-known/caldav`
+discovery; mock/loopback-tested, no live provider proof yet),
+scheduling
 assistant, availability and conflict planning, sharing/RSVP,
 and a semantic agent facade. Pure Rust; the binary renders
 with the Crabby UI engine.
@@ -71,3 +75,5 @@ with the Crabby UI engine.
   loading yet.
 
 PARTICIPANT: `crates/crabby-calendar/src/participant.rs` parses/writes RFC 9073 PARTICIPANT components (unknown types/properties preserved) and plans a de-duplicated roster against ATTENDEE lines. Library/planner only; GUI roster and CalDAV server proof owed.
+
+VALARM extensions: `crates/crabby-calendar/src/alarm_ext.rs` parses/writes RFC 9074 ACKNOWLEDGED, PROXIMITY and RELATED-TO (snooze) alarms and plans delivery (acknowledged never re-fires, proximity never fires on time alone, snooze cycles invalid). Library/planner only; no location source, OS notification, GUI surface, or CalDAV server proof yet.

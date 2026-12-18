@@ -38,6 +38,7 @@ pub mod guest_agent;
 pub mod guest_agent_client;
 pub mod guest_agent_daemon;
 pub mod guest_transport;
+pub mod hyprland_window_control;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;

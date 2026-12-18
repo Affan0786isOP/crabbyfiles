@@ -8824,6 +8824,41 @@ mod gui_wiring_tests {
         assert!(app.status.contains("preserved untouched"), "{}", app.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_sidecar_is_refused_not_replaced() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-pdf-main-dangling-sidecar-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&pdf, crabby_pdf::sample::sample_pdf()).unwrap();
+        let sidecar = sidecar_path(&pdf);
+        let target = dir.join("gone.json");
+        std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+        let mut app = app();
+        app.open_path(pdf.clone());
+        assert!(app.annotations_load_failed);
+        assert!(app.status.contains("dangling symlink"), "{}", app.status);
+        app.annotations
+            .add_note(0, (10.0, 10.0), "fresh note".into(), 0);
+        app.annotations_dirty = true;
+        app.save_annotations();
+        // No bytes to back up, so the save refuses honestly
+        // and the link is left exactly as found.
+        assert!(app.annotations_dirty, "still unsaved");
+        assert!(
+            app.status.contains("Refusing to overwrite"),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains("dangling symlink"), "{}", app.status);
+        assert_eq!(std::fs::read_link(&sidecar).unwrap(), target);
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn links_follow_internal_report_external_and_carry_link_role() {
         let mut app = app();

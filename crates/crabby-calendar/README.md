@@ -354,3 +354,5 @@ duplicate UID/address warnings, contacts/sponsors marked as not
 expecting RSVP, display labels never leak raw calendar-address
 URIs). Honest limits: library/planner only, no GUI roster or
 invitation sending, no CalDAV server proof for RFC 9073.
+
+RFC 9074 VALARM extensions (ACKNOWLEDGED/PROXIMITY/snooze RELATED-TO) parse/write/planning live in `src/alarm_ext.rs`; library/planner only, no location source or OS notifications yet.

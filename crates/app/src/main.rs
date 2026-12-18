@@ -866,6 +866,9 @@ struct App {
     /// Folder highlighted under an external drag (DragOver), so a
     /// drop from another app shows its destination before release.
     external_drop_dest: Option<PathBuf>,
+    /// Negotiated action of the external drag currently over the
+    /// window (DragOver), for the destination highlight/status.
+    external_drop_action: Option<crabby_core::DropEffect>,
     paste_as_file_pending: bool,
     paste_text_as_file_pending: bool,
     ops: OpsUi,
@@ -1062,6 +1065,7 @@ impl App {
             drag: None,
             pending_external_drag: None,
             external_drop_dest: None,
+            external_drop_action: None,
             paste_as_file_pending: false,
             paste_text_as_file_pending: false,
             ops: OpsUi::new(),
@@ -1859,19 +1863,30 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        let plain: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-        window.set_primary_text(plain.join("\n"));
-        // Marker text through the text-only platform clipboard;
-        // core clipboard_formats also encodes uri-list/GNOME/
-        // CF_HDROP/plist for when the platform offers file targets.
-        window.set_clipboard_text(crabby_core::encode_crabby_marker(
+        // Multi-target ownership: the core offer validates and
+        // dedupes the selection; the platform backend owns every
+        // file target (GNOME copied-files with cut, uri-list,
+        // CF_HDROP + Preferred DropEffect, NSFilenames) plus
+        // plain paths as text, so other file managers paste
+        // files instead of marker prose.
+        let offer = crabby_core::clipboard_formats::FileClipboardOffer::new(
             &paths,
             if cut {
                 crabby_core::ClipboardEffect::Move
             } else {
                 crabby_core::ClipboardEffect::Copy
             },
-        ));
+        );
+        if offer.is_empty() {
+            return;
+        }
+        let plain: Vec<String> = offer
+            .paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        window.set_primary_text(plain.join("\n"));
+        window.set_clipboard_files(&offer.paths, cut);
         self.tab().status = i18n::tf(
             if cut {
                 "main.cut_items"
@@ -1907,6 +1922,18 @@ impl App {
             return;
         }
         let dest_dir = self.tab_ref().current.clone();
+        if clip.effect == crabby_core::ClipboardEffect::Link {
+            // Preferred DropEffect LINK: paste creates links,
+            // validated like a link drop.
+            let plan = crabby_core::drag_drop::plan_drop_with_effect(
+                &sources,
+                &dest_dir,
+                crabby_core::DropEffect::Link,
+            );
+            let status = self.execute_drop_plan(plan);
+            self.tab().status = status;
+            return;
+        }
         let kind = if clip.effect.is_cut() {
             crabby_core::JobKind::Move
         } else {
@@ -3956,7 +3983,7 @@ impl App {
                 self.tab().status = i18n::t("status.refreshed");
             }
             "new-folder" => self.new_folder(),
-            "paste" => window.request_clipboard_text(),
+            "paste" => window.request_clipboard_files(),
             "tags" => self.open_tag_dialog(),
             "pin" => self.toggle_pin_selected(),
             "compare" => self.open_compare(),
@@ -4690,7 +4717,7 @@ impl App {
                         return false;
                     }
                     'v' if self.focus == Focus::None => {
-                        window.request_clipboard_text();
+                        window.request_clipboard_files();
                         return false;
                     }
                     'n' if mods.shift => {
@@ -5665,28 +5692,47 @@ fn main() {
                     app.paste_image(&mime, &bytes, &mut *window);
                     dirty = true;
                 }
-                Some(Event::DragOver { x, y }) => {
+                Some(Event::DragOver { x, y, action }) => {
                     app.hover = Point::new(x as f32, y as f32);
                     app.external_drop_dest =
                         app.drop_dest_at(x as f32, y as f32, width as f32, height as f32);
+                    app.external_drop_action = action.map(|a| match a {
+                        platform::dnd::DropAction::Move => crabby_core::DropEffect::Move,
+                        platform::dnd::DropAction::Link => crabby_core::DropEffect::Link,
+                        _ => crabby_core::DropEffect::Copy,
+                    });
                     dirty = true;
                 }
                 Some(Event::DragLeave) => {
                     app.external_drop_dest = None;
+                    app.external_drop_action = None;
                     dirty = true;
                 }
-                Some(Event::DropFiles { paths, x, y }) => {
+                Some(Event::DropFiles {
+                    paths,
+                    x,
+                    y,
+                    action,
+                    source_deletes,
+                }) => {
                     if app.archive.prompt.is_some() {
-                        // Modal password prompt: drops are ignored.
+                        // Modal password prompt: drops are ignored,
+                        // and the source is told so (a Move source
+                        // must keep its originals).
                         app.external_drop_dest = None;
+                        app.external_drop_action = None;
+                        window.confirm_external_drop(false);
                     } else {
-                        app.drop_external_files(
+                        let accepted = app.drop_external_files(
                             paths,
                             x as f32,
                             y as f32,
                             width as f32,
                             height as f32,
+                            action,
+                            source_deletes,
                         );
+                        window.confirm_external_drop(accepted);
                     }
                     dirty = true;
                 }

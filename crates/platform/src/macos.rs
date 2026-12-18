@@ -668,6 +668,48 @@ unsafe fn pasteboard_file_paths(pasteboard: Id) -> Vec<PathBuf> {
     out
 }
 
+/// Negotiate the NSDragOperation we will perform: intersect the
+/// source's operation mask with copy/move/link, modifiers win
+/// (Option copy, Command move, Command+Option link/alias), copy
+/// is the safe default. Returns (mask, action).
+unsafe fn negotiated_drag_operation(sender: Id) -> (u64, Option<crate::dnd::DropAction>) {
+    let source_mask: u64 = msg!(
+        sender,
+        sel("draggingSourceOperationMask"),
+        unsafe extern "C" fn(Id, Sel) -> u64
+    );
+    // NSDragOperationCopy=1, Link=2, Generic=4, Move=16.
+    let offered_copy = source_mask & (1 | 4) != 0;
+    let offered_link = source_mask & 2 != 0;
+    let offered_move = source_mask & 16 != 0;
+    let modifiers = state().lock().unwrap().modifiers;
+    let wanted = if modifiers.meta && modifiers.alt {
+        Some(crate::dnd::DropAction::Link)
+    } else if modifiers.alt {
+        Some(crate::dnd::DropAction::Copy)
+    } else if modifiers.meta {
+        Some(crate::dnd::DropAction::Move)
+    } else {
+        None
+    };
+    let action = match wanted {
+        Some(crate::dnd::DropAction::Link) if offered_link => Some(crate::dnd::DropAction::Link),
+        Some(crate::dnd::DropAction::Move) if offered_move => Some(crate::dnd::DropAction::Move),
+        Some(crate::dnd::DropAction::Copy) if offered_copy => Some(crate::dnd::DropAction::Copy),
+        _ if offered_copy => Some(crate::dnd::DropAction::Copy),
+        _ if offered_move => Some(crate::dnd::DropAction::Move),
+        _ if offered_link => Some(crate::dnd::DropAction::Link),
+        _ => None,
+    };
+    let mask = match action {
+        Some(crate::dnd::DropAction::Copy) => 1,
+        Some(crate::dnd::DropAction::Link) => 2,
+        Some(crate::dnd::DropAction::Move) => 16,
+        _ => 0,
+    };
+    (mask, action)
+}
+
 extern "C" fn imp_dragging_entered(this: Id, _cmd: Sel, sender: Id) -> u64 {
     unsafe {
         let pb: Id = msg!(
@@ -690,11 +732,13 @@ extern "C" fn imp_dragging_entered(this: Id, _cmd: Sel, sender: Id) -> u64 {
             loc,
             NIL
         );
+        let (mask, action) = negotiated_drag_operation(sender);
         push(Event::DragOver {
             x: p.x as i32,
             y: p.y as i32,
+            action,
         });
-        1 // NSDragOperationCopy
+        mask
     }
 }
 extern "C" fn imp_dragging_exited(_this: Id, _cmd: Sel, _sender: Id) {
@@ -723,10 +767,14 @@ extern "C" fn imp_perform_drag_operation(this: Id, _cmd: Sel, sender: Id) -> Boo
             loc,
             NIL
         );
+        let (_mask, action) = negotiated_drag_operation(sender);
         push(Event::DropFiles {
             paths,
             x: p.x as i32,
             y: p.y as i32,
+            action,
+            // NSDragging Move is performed by the destination.
+            source_deletes: false,
         });
         YES
     }
@@ -1651,6 +1699,119 @@ impl Window for MacWindow {
                 NSPasteboardTypeString
             );
         }
+    }
+
+    fn set_clipboard_files(&mut self, paths: &[PathBuf], cut: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        unsafe {
+            let pb: Id = msg!(
+                cls("NSPasteboard"),
+                sel("generalPasteboard"),
+                unsafe extern "C" fn(Id, Sel) -> Id
+            );
+            // Multi-type ownership: NSFilenamesPboardType (Finder
+            // and legacy apps), plain string paths, and our
+            // private marker carrying the cut flag — the macOS
+            // pasteboard itself has no cut effect (Finder's
+            // move-on-paste is a paste-time modifier), so cut is
+            // preserved for CrabbyFiles paste and honestly copy
+            // for other apps.
+            let filenames_type = nsstring("NSFilenamesPboardType");
+            let marker_type = nsstring(crate::clipboard::CRABBY_CLIP_TARGET);
+            let types: Id = msg!(
+                cls("NSMutableArray"),
+                sel("array"),
+                unsafe extern "C" fn(Id, Sel) -> Id
+            );
+            for ty in [filenames_type, NSPasteboardTypeString, marker_type] {
+                msg!(
+                    types,
+                    sel("addObject:"),
+                    unsafe extern "C" fn(Id, Sel, Id),
+                    ty
+                );
+            }
+            msg!(
+                pb,
+                sel("declareTypes:owner:"),
+                unsafe extern "C" fn(Id, Sel, Id, Id) -> i64,
+                types,
+                NIL
+            );
+            let filenames: Id = msg!(
+                cls("NSMutableArray"),
+                sel("array"),
+                unsafe extern "C" fn(Id, Sel) -> Id
+            );
+            for path in paths.iter().take(crate::dnd::MAX_DROP_PATHS) {
+                msg!(
+                    filenames,
+                    sel("addObject:"),
+                    unsafe extern "C" fn(Id, Sel, Id),
+                    nsstring(&path.display().to_string())
+                );
+            }
+            msg!(
+                pb,
+                sel("setPropertyList:forType:"),
+                unsafe extern "C" fn(Id, Sel, Id, Id) -> Bool,
+                filenames,
+                filenames_type
+            );
+            let plain = paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            msg!(
+                pb,
+                sel("setString:forType:"),
+                unsafe extern "C" fn(Id, Sel, Id, Id) -> Bool,
+                nsstring(&plain),
+                NSPasteboardTypeString
+            );
+            msg!(
+                pb,
+                sel("setString:forType:"),
+                unsafe extern "C" fn(Id, Sel, Id, Id) -> Bool,
+                nsstring(&crate::clipboard::encode_marker(paths, cut)),
+                marker_type
+            );
+        }
+    }
+
+    fn request_clipboard_files(&mut self) {
+        unsafe {
+            let pb: Id = msg!(
+                cls("NSPasteboard"),
+                sel("generalPasteboard"),
+                unsafe extern "C" fn(Id, Sel) -> Id
+            );
+            // Our marker first (cut preserved), then Finder file
+            // URLs as a copy marker, then plain text.
+            let marker: Id = msg!(
+                pb,
+                sel("stringForType:"),
+                unsafe extern "C" fn(Id, Sel, Id) -> Id,
+                nsstring(crate::clipboard::CRABBY_CLIP_TARGET)
+            );
+            if let Some(text) = rust_string(marker) {
+                if text.starts_with("crabbyfiles-clipboard-v1:") {
+                    push(Event::PasteText(text));
+                    return;
+                }
+            }
+            let paths = pasteboard_file_paths(pb);
+            if !paths.is_empty() {
+                push(Event::PasteText(crate::clipboard::encode_marker(
+                    &paths, false,
+                )));
+                return;
+            }
+        }
+        self.request_clipboard_text();
     }
 
     fn request_clipboard_text(&mut self) {

@@ -1189,20 +1189,26 @@ pub fn preview_document_file(path: &Path, max_lines: usize) -> Option<PreviewDoc
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let head = read_head(path, 8192)?;
     let handler = preview_handler_for(&name, &head);
-    let cap: usize = match handler {
-        PreviewHandlerKind::Archive | PreviewHandlerKind::Office => 64 * 1024 * 1024,
-        PreviewHandlerKind::Table
-        | PreviewHandlerKind::Structured
-        | PreviewHandlerKind::Markdown
-        | PreviewHandlerKind::Text
-        | PreviewHandlerKind::Binary
-        | PreviewHandlerKind::Email
-        | PreviewHandlerKind::Calendar
-        | PreviewHandlerKind::Contact
-        | PreviewHandlerKind::Shortcut
-        | PreviewHandlerKind::Certificate
-        | PreviewHandlerKind::Torrent => 256 * 1024,
-        _ => 4 * 1024 * 1024,
+    // .msg is a compound file: directory/FAT sectors can sit past
+    // the 256 KiB text cap, so it gets a container-sized cap.
+    let cap: usize = if extension_of(&name) == "msg" {
+        16 * 1024 * 1024
+    } else {
+        match handler {
+            PreviewHandlerKind::Archive | PreviewHandlerKind::Office => 64 * 1024 * 1024,
+            PreviewHandlerKind::Table
+            | PreviewHandlerKind::Structured
+            | PreviewHandlerKind::Markdown
+            | PreviewHandlerKind::Text
+            | PreviewHandlerKind::Binary
+            | PreviewHandlerKind::Email
+            | PreviewHandlerKind::Calendar
+            | PreviewHandlerKind::Contact
+            | PreviewHandlerKind::Shortcut
+            | PreviewHandlerKind::Certificate
+            | PreviewHandlerKind::Torrent => 256 * 1024,
+            _ => 4 * 1024 * 1024,
+        }
     };
     if matches!(
         handler,
@@ -1893,45 +1899,194 @@ fn be_u32(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// WOFF2 known table tags, in spec index order (flags low 6 bits;
+/// 63 means a literal 4-byte tag follows).
+const WOFF2_KNOWN_TAGS: [&str; 63] = [
+    "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "cvt ", "fpgm", "glyf", "loca",
+    "prep", "CFF ", "VORG", "EBDT", "EBLC", "gasp", "hdmx", "kern", "LTSH", "PCLT", "VDMX", "vhea",
+    "vmtx", "BASE", "GDEF", "GPOS", "GSUB", "EBSC", "JSTF", "MATH", "CBDT", "CBLC", "COLR", "CPAL",
+    "SVG ", "sbix", "acnt", "avar", "bdat", "bloc", "bsln", "cvar", "fdsc", "feat", "fmtx", "fvar",
+    "gvar", "hsty", "just", "lcar", "mort", "morx", "opbd", "prop", "trak", "Zapf", "Silf", "Glat",
+    "Gloc", "Feat", "Sill",
+];
+
+/// WOFF2 UIntBase128: 1-5 bytes, 7 bits each, no leading zero
+/// byte, value must fit u32. Returns (value, bytes consumed).
+fn woff2_base128(data: &[u8], at: usize) -> Option<(u32, usize)> {
+    let mut value: u64 = 0;
+    for i in 0..5 {
+        let byte = *data.get(at + i)?;
+        if i == 0 && byte == 0x80 {
+            return None; // leading zero group is invalid
+        }
+        value = (value << 7) | u64::from(byte & 0x7f);
+        if value > u64::from(u32::MAX) {
+            return None;
+        }
+        if byte & 0x80 == 0 {
+            return Some((value as u32, i + 1));
+        }
+    }
+    None // more than 5 bytes
+}
+
+/// WOFF/WOFF2 metadata: full header + table directory (tags and
+/// original lengths), metadata/private-data presence, and honest
+/// truncation notes. Table *data* is zlib- (WOFF) or Brotli-
+/// compressed (WOFF2) and is not decompressed here, so no family
+/// name is claimed from the compressed `name` table.
+fn woff_metadata(data: &[u8], meta: &mut Metadata) {
+    let woff2 = data.starts_with(b"wOF2");
+    meta.push(
+        "Format",
+        if woff2 {
+            "WOFF2 web font"
+        } else {
+            "WOFF web font"
+        },
+    );
+    if let Some(flavor) = data.get(4..8) {
+        meta.push(
+            "Flavor",
+            match flavor {
+                b"OTTO" => "OpenType/CFF".to_string(),
+                [0, 1, 0, 0] => "TrueType".to_string(),
+                b"true" => "TrueType (Apple)".to_string(),
+                other => String::from_utf8_lossy(other).trim().to_string(),
+            },
+        );
+    }
+    let declared_len = be_u32(data, 8).unwrap_or(0) as usize;
+    if declared_len > 0 {
+        meta.push("File size", format!("{declared_len} bytes"));
+        if declared_len > data.len() {
+            meta.push(
+                "Truncated",
+                format!(
+                    "header declares {declared_len} bytes, preview has {}",
+                    data.len()
+                ),
+            );
+        }
+    }
+    let num_tables = be_u16(data, 12).unwrap_or(0) as usize;
+    meta.push("Tables", num_tables.to_string());
+    if let Some(total) = be_u32(data, 16) {
+        meta.push("Uncompressed size", format!("{total} bytes"));
+    }
+    // Header layouts differ after totalSfntSize (offset 16):
+    // WOFF:  major/minor at 20, meta/priv at 24..44.
+    // WOFF2: totalCompressedSize at 20, major/minor at 24,
+    //        meta/priv at 28..48.
+    let (version_at, meta_at) = if woff2 { (24, 28) } else { (20, 24) };
+    if woff2 {
+        if let Some(compressed) = be_u32(data, 20) {
+            meta.push("Compressed table data", format!("{compressed} bytes"));
+        }
+    }
+    if let (Some(major), Some(minor)) = (be_u16(data, version_at), be_u16(data, version_at + 2)) {
+        if major > 0 || minor > 0 {
+            meta.push("Version", format!("{major}.{minor}"));
+        }
+    }
+    let meta_offset = be_u32(data, meta_at).unwrap_or(0);
+    let meta_len = be_u32(data, meta_at + 4).unwrap_or(0);
+    let meta_orig_len = be_u32(data, meta_at + 8).unwrap_or(0);
+    if meta_offset > 0 && meta_len > 0 {
+        meta.push(
+            "Metadata block",
+            format!("{meta_len} bytes compressed, {meta_orig_len} bytes XML"),
+        );
+    }
+    let priv_offset = be_u32(data, meta_at + 12).unwrap_or(0);
+    let priv_len = be_u32(data, meta_at + 16).unwrap_or(0);
+    if priv_offset > 0 && priv_len > 0 {
+        meta.push("Private data", format!("{priv_len} bytes"));
+    }
+    // Table directory.
+    let mut tags: Vec<String> = Vec::new();
+    let mut directory_truncated = false;
+    if woff2 {
+        let mut at = 48usize;
+        for _ in 0..num_tables.min(512) {
+            let Some(&flags) = data.get(at) else {
+                directory_truncated = true;
+                break;
+            };
+            at += 1;
+            let tag_index = flags & 0x3f;
+            let transform = flags >> 6;
+            let tag = if tag_index == 63 {
+                let Some(raw) = data.get(at..at + 4) else {
+                    directory_truncated = true;
+                    break;
+                };
+                at += 4;
+                String::from_utf8_lossy(raw).trim().to_string()
+            } else {
+                WOFF2_KNOWN_TAGS[tag_index as usize].trim().to_string()
+            };
+            let Some((orig_len, used)) = woff2_base128(data, at) else {
+                directory_truncated = true;
+                break;
+            };
+            at += used;
+            // Transformed glyf/loca carry a transformLength;
+            // version 3 is the null transform (no length follows).
+            if (tag == "glyf" || tag == "loca") && transform != 3 {
+                let Some((_transform_len, used)) = woff2_base128(data, at) else {
+                    directory_truncated = true;
+                    break;
+                };
+                at += used;
+            }
+            tags.push(format!("{tag} ({orig_len})"));
+        }
+    } else {
+        // WOFF table directory: 20-byte records after the
+        // 44-byte header (tag, offset, compLength, origLength,
+        // origChecksum).
+        for i in 0..num_tables.min(512) {
+            let rec = 44 + i * 20;
+            let Some(raw_tag) = data.get(rec..rec + 4) else {
+                directory_truncated = true;
+                break;
+            };
+            let tag = String::from_utf8_lossy(raw_tag).trim().to_string();
+            let orig_len = be_u32(data, rec + 12).unwrap_or(0);
+            tags.push(format!("{tag} ({orig_len})"));
+        }
+    }
+    if !tags.is_empty() {
+        meta.push("Table directory", tags.join(", "));
+    }
+    if directory_truncated || num_tables > 512 {
+        meta.push(
+            "Directory",
+            "truncated or implausible table count; listing is partial".to_string(),
+        );
+    }
+    meta.push(
+        "Table data",
+        if woff2 {
+            "Brotli-compressed; directory read, tables not decompressed".to_string()
+        } else {
+            "zlib-compressed; directory read, tables not decompressed".to_string()
+        },
+    );
+}
+
 /// Font metadata: sfnt (TTF/OTF/TTC) table directory + `name` table
 /// family/full/version, `head` units-per-em, `maxp` glyph count;
-/// WOFF/WOFF2 headers (no decompression — flavor and table count
-/// only, stated as such).
+/// WOFF/WOFF2 header + table directory (compressed table data is
+/// not decompressed, stated as such).
 pub fn font_metadata(data: &[u8]) -> Option<Metadata> {
     if !is_font_magic(data) {
         return None;
     }
     let mut meta = Metadata::new("Font");
     if data.starts_with(b"wOFF") || data.starts_with(b"wOF2") {
-        let woff2 = data.starts_with(b"wOF2");
-        meta.push(
-            "Format",
-            if woff2 {
-                "WOFF2 web font"
-            } else {
-                "WOFF web font"
-            },
-        );
-        if let Some(flavor) = data.get(4..8) {
-            meta.push(
-                "Flavor",
-                match flavor {
-                    b"OTTO" => "OpenType/CFF".to_string(),
-                    [0, 1, 0, 0] => "TrueType".to_string(),
-                    other => String::from_utf8_lossy(other).trim().to_string(),
-                },
-            );
-        }
-        if let Some(n) = be_u16(data, 12) {
-            meta.push("Tables", n.to_string());
-        }
-        if woff2 {
-            if let Some(total) = be_u32(data, 16) {
-                meta.push("Uncompressed size", format!("{total} bytes"));
-            }
-        } else if let Some(total) = be_u32(data, 16) {
-            meta.push("Uncompressed size", format!("{total} bytes"));
-        }
+        woff_metadata(data, &mut meta);
         return Some(meta);
     }
     // TTC: first font offset at byte 12; parse that font.
@@ -2459,11 +2614,500 @@ fn decode_encoded_words(value: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Outlook .msg: OLE Compound File Binary (CFB) container + MAPI
+// property streams. Bounded and inert: FAT/miniFAT chains are
+// cycle-checked and capped, attachment payloads are inventoried
+// by name/size and never dumped, compressed RTF is named rather
+// than decoded.
+// ---------------------------------------------------------------------------
+
+const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+const CFB_FREE_SECTOR: u32 = 0xFFFF_FFFF;
+
+#[derive(Debug, Clone)]
+struct CfbEntry {
+    name: String,
+    kind: u8, // 1 storage, 2 stream, 5 root
+    left: u32,
+    right: u32,
+    child: u32,
+    start: u32,
+    size: u64,
+}
+
+struct Cfb<'a> {
+    data: &'a [u8],
+    sector_size: usize,
+    mini_sector_size: usize,
+    mini_cutoff: usize,
+    fat: Vec<u32>,
+    minifat: Vec<u32>,
+    entries: Vec<CfbEntry>,
+    mini_stream: Vec<u8>,
+}
+
+fn le_u16(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?))
+}
+fn le_u32(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+fn le_u64(data: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+}
+
+impl<'a> Cfb<'a> {
+    fn parse(data: &'a [u8]) -> Option<Self> {
+        if data.len() < 512 || data[..8] != CFB_MAGIC {
+            return None;
+        }
+        let sector_shift = le_u16(data, 30)?;
+        let mini_shift = le_u16(data, 32)?;
+        if !(7..=16).contains(&sector_shift) || !(4..=12).contains(&mini_shift) {
+            return None;
+        }
+        let sector_size = 1usize << sector_shift;
+        let mini_sector_size = 1usize << mini_shift;
+        let mini_cutoff = le_u32(data, 56)? as usize;
+        let first_dir = le_u32(data, 48)?;
+        let first_minifat = le_u32(data, 60)?;
+        let first_difat = le_u32(data, 68)?;
+        // DIFAT: 109 FAT sector ids in the header, then a chain.
+        let mut fat_sectors: Vec<u32> = Vec::new();
+        for i in 0..109 {
+            let id = le_u32(data, 76 + i * 4)?;
+            if id < 0xFFFF_FFFA {
+                fat_sectors.push(id);
+            }
+        }
+        let mut difat = first_difat;
+        let mut difat_seen = std::collections::HashSet::new();
+        while difat < 0xFFFF_FFFA && difat_seen.insert(difat) && fat_sectors.len() < 65_536 {
+            let sector = Self::sector(data, sector_size, difat)?;
+            let per_sector = sector_size / 4;
+            for i in 0..per_sector.saturating_sub(1) {
+                let id = le_u32(sector, i * 4)?;
+                if id < 0xFFFF_FFFA {
+                    fat_sectors.push(id);
+                }
+            }
+            difat = le_u32(sector, (per_sector - 1) * 4)?;
+        }
+        let mut fat: Vec<u32> = Vec::new();
+        for id in fat_sectors.iter().take(65_536) {
+            let sector = Self::sector(data, sector_size, *id)?;
+            for i in 0..sector_size / 4 {
+                fat.push(le_u32(sector, i * 4)?);
+            }
+            if fat.len() > 16_777_216 {
+                break;
+            }
+        }
+        let mut cfb = Self {
+            data,
+            sector_size,
+            mini_sector_size,
+            mini_cutoff: if mini_cutoff == 0 { 4096 } else { mini_cutoff },
+            fat,
+            minifat: Vec::new(),
+            entries: Vec::new(),
+            mini_stream: Vec::new(),
+        };
+        // Directory chain: 128-byte entries.
+        let dir_bytes = cfb.read_chain(first_dir, 8 * 1024 * 1024)?;
+        for chunk in dir_bytes.chunks_exact(128).take(8192) {
+            let name_len = le_u16(chunk, 64).unwrap_or(0) as usize;
+            let name = if name_len >= 2 && name_len <= 64 {
+                let units: Vec<u16> = chunk[..name_len - 2]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                String::new()
+            };
+            cfb.entries.push(CfbEntry {
+                name,
+                kind: chunk[66],
+                left: le_u32(chunk, 68).unwrap_or(CFB_FREE_SECTOR),
+                right: le_u32(chunk, 72).unwrap_or(CFB_FREE_SECTOR),
+                child: le_u32(chunk, 76).unwrap_or(CFB_FREE_SECTOR),
+                start: le_u32(chunk, 116).unwrap_or(CFB_END_OF_CHAIN),
+                size: le_u64(chunk, 120).unwrap_or(0),
+            });
+        }
+        if cfb.entries.is_empty() {
+            return None;
+        }
+        // MiniFAT chain.
+        if first_minifat < 0xFFFF_FFFA {
+            let bytes = cfb
+                .read_chain(first_minifat, 8 * 1024 * 1024)
+                .unwrap_or_default();
+            cfb.minifat = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+        }
+        // Root entry's stream is the mini stream container.
+        if let Some(root) = cfb.entries.iter().find(|e| e.kind == 5).cloned() {
+            let cap = (root.size as usize).min(32 * 1024 * 1024);
+            let mut bytes = cfb.read_chain(root.start, cap).unwrap_or_default();
+            bytes.truncate(root.size as usize);
+            cfb.mini_stream = bytes;
+        }
+        Some(cfb)
+    }
+
+    fn sector(data: &[u8], sector_size: usize, id: u32) -> Option<&[u8]> {
+        let offset = (id as usize).checked_add(1)?.checked_mul(sector_size)?;
+        data.get(offset..offset + sector_size)
+    }
+
+    /// Follow a FAT chain, capped and cycle-checked.
+    fn read_chain(&self, start: u32, cap: usize) -> Option<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut id = start;
+        let mut seen = std::collections::HashSet::new();
+        while id < 0xFFFF_FFFA && seen.insert(id) {
+            let sector = Self::sector(self.data, self.sector_size, id)?;
+            let take = (cap - out.len()).min(self.sector_size);
+            out.extend_from_slice(&sector[..take]);
+            if out.len() >= cap {
+                break;
+            }
+            id = *self.fat.get(id as usize)?;
+        }
+        Some(out)
+    }
+
+    /// Read one stream (mini stream below the cutoff, regular FAT
+    /// chain at/above it), capped at `cap` bytes.
+    fn read_stream(&self, entry: &CfbEntry, cap: usize) -> Vec<u8> {
+        let want = (entry.size as usize).min(cap);
+        if want == 0 {
+            return Vec::new();
+        }
+        if (entry.size as usize) < self.mini_cutoff && entry.kind == 2 {
+            let mut out: Vec<u8> = Vec::new();
+            let mut id = entry.start;
+            let mut seen = std::collections::HashSet::new();
+            while id < 0xFFFF_FFFA && seen.insert(id) && out.len() < want {
+                let offset = id as usize * self.mini_sector_size;
+                let Some(sector) = self.mini_stream.get(offset..offset + self.mini_sector_size)
+                else {
+                    break;
+                };
+                let take = (want - out.len()).min(self.mini_sector_size);
+                out.extend_from_slice(&sector[..take]);
+                let Some(&next) = self.minifat.get(id as usize) else {
+                    break;
+                };
+                id = next;
+            }
+            out.truncate(want);
+            out
+        } else {
+            let mut out = self.read_chain(entry.start, want).unwrap_or_default();
+            out.truncate(want);
+            out
+        }
+    }
+
+    /// Directory tree as (path, entry) pairs. Sibling pointers
+    /// form a red-black tree; walk it iteratively with a visited
+    /// set so a hostile file cannot loop or blow the stack.
+    fn walk(&self) -> Vec<(Vec<String>, CfbEntry)> {
+        let mut out: Vec<(Vec<String>, CfbEntry)> = Vec::new();
+        let Some(root_idx) = self.entries.iter().position(|e| e.kind == 5) else {
+            return out;
+        };
+        let mut visited = std::collections::HashSet::new();
+        // Stack of (entry index, parent path).
+        let mut stack: Vec<(u32, Vec<String>)> = vec![(self.entries[root_idx].child, Vec::new())];
+        while let Some((idx, parent)) = stack.pop() {
+            if idx as usize >= self.entries.len() || !visited.insert(idx) || out.len() >= 4096 {
+                continue;
+            }
+            let entry = self.entries[idx as usize].clone();
+            if entry.kind == 0 {
+                continue;
+            }
+            let mut path = parent.clone();
+            path.push(entry.name.clone());
+            if entry.child < 0xFFFF_FFFA && path.len() < 16 {
+                stack.push((entry.child, path.clone()));
+            }
+            if entry.left < 0xFFFF_FFFA {
+                stack.push((entry.left, parent.clone()));
+            }
+            if entry.right < 0xFFFF_FFFA {
+                stack.push((entry.right, parent));
+            }
+            out.push((path, entry));
+        }
+        out
+    }
+}
+
+/// Decode a MAPI string stream by its property type suffix
+/// (`001F` UTF-16LE, `001E` ANSI); control characters are
+/// neutralized so a crafted subject cannot spoof preview lines.
+fn msg_string(bytes: &[u8], prop_type: u16) -> String {
+    let text = if prop_type == 0x001F {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() && !matches!(c, '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned.trim().trim_matches('\0').trim().to_string()
+}
+
+/// FILETIME (100ns ticks since 1601) as `YYYY-MM-DD HH:MM UTC`.
+fn filetime_label(ticks: u64) -> Option<String> {
+    // Seconds between 1601-01-01 and 1970-01-01.
+    const EPOCH_DELTA: u64 = 11_644_473_600;
+    let secs = ticks / 10_000_000;
+    if secs < EPOCH_DELTA {
+        return None;
+    }
+    let unix = secs - EPOCH_DELTA;
+    let days = (unix / 86_400) as i64;
+    let (hour, minute) = ((unix % 86_400) / 3600, (unix % 3600) / 60);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC"
+    ))
+}
+
+/// Outlook `.msg` preview from the CFB container. Returns false
+/// when the bytes are not a compound file at all.
+fn msg_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) -> bool {
+    let Some(cfb) = Cfb::parse(data) else {
+        return false;
+    };
+    doc.field("Format", "Outlook MSG message");
+    let entries = cfb.walk();
+    // Property lookup: (parent storage prefix, prop id) -> text.
+    let prop_text = |parent: Option<&str>, want: u16, cap: usize| -> Option<String> {
+        for (path, entry) in &entries {
+            if entry.kind != 2 {
+                continue;
+            }
+            let parent_ok = match parent {
+                None => path.len() == 1,
+                Some(prefix) => path.len() == 2 && path[0].starts_with(prefix),
+            };
+            if !parent_ok {
+                continue;
+            }
+            let Some(suffix) = entry.name.strip_prefix("__substg1.0_") else {
+                continue;
+            };
+            if suffix.len() != 8 {
+                continue;
+            }
+            let Ok(prop) = u16::from_str_radix(&suffix[..4], 16) else {
+                continue;
+            };
+            let prop_type = u16::from_str_radix(&suffix[4..], 16).unwrap_or(0);
+            if prop == want {
+                let text = msg_string(&cfb.read_stream(entry, cap), prop_type);
+                if !text.is_empty() {
+                    // Header fields stay short; the body cap is
+                    // the caller's byte cap, not 1024 chars.
+                    return Some(text.chars().take(cap.max(1024)).collect());
+                }
+            }
+        }
+        None
+    };
+    if let Some(class) = prop_text(None, 0x001A, 4096) {
+        doc.field("Message class", class);
+    }
+    if let Some(subject) = prop_text(None, 0x0037, 8192) {
+        doc.field("Subject", subject);
+    }
+    let sender_name = prop_text(None, 0x0C1A, 4096);
+    let sender_email = prop_text(None, 0x0C1F, 4096);
+    match (sender_name, sender_email) {
+        (Some(name), Some(email)) if name != email => {
+            doc.field("From", format!("{name} <{email}>"))
+        }
+        (Some(name), _) => doc.field("From", name),
+        (None, Some(email)) => doc.field("From", email),
+        (None, None) => {}
+    }
+    for (prop, label) in [(0x0E04, "To"), (0x0E03, "Cc"), (0x0E02, "Bcc")] {
+        if let Some(value) = prop_text(None, prop, 8192) {
+            doc.field(label, value);
+        }
+    }
+    // Recipients: one storage each (__recip_version1.0_#...).
+    let mut recipients: Vec<String> = Vec::new();
+    let mut recip_storages: Vec<String> = entries
+        .iter()
+        .filter(|(path, e)| {
+            path.len() == 1 && e.kind == 1 && path[0].starts_with("__recip_version1.0_")
+        })
+        .map(|(path, _)| path[0].clone())
+        .collect();
+    recip_storages.sort();
+    for storage in recip_storages.iter().take(64) {
+        let name = prop_text(Some(storage), 0x3001, 4096);
+        let email = prop_text(Some(storage), 0x39FE, 4096)
+            .or_else(|| prop_text(Some(storage), 0x3003, 4096));
+        match (name, email) {
+            (Some(n), Some(e)) if n != e => recipients.push(format!("{n} <{e}>")),
+            (Some(n), _) => recipients.push(n),
+            (None, Some(e)) => recipients.push(e),
+            (None, None) => {}
+        }
+    }
+    if !recipients.is_empty() {
+        doc.field("Recipients", recipients.join("; "));
+    }
+    // Fixed-size properties: delivery/submit FILETIMEs live in
+    // __properties_version1.0 after a 32-byte top-level header.
+    for (path, entry) in &entries {
+        if path.len() == 1 && entry.name == "__properties_version1.0" {
+            let bytes = cfb.read_stream(entry, 256 * 1024);
+            for record in bytes.get(32..).unwrap_or(&[]).chunks_exact(16) {
+                let a = le_u16(record, 0).unwrap_or(0);
+                let b = le_u16(record, 2).unwrap_or(0);
+                let (prop, prop_type) = if b == 0x0040 { (a, b) } else { (b, a) };
+                if prop_type != 0x0040 {
+                    continue;
+                }
+                let label = match prop {
+                    0x0E06 => "Delivered",
+                    0x0039 => "Submitted",
+                    _ => continue,
+                };
+                if let Some(ticks) = le_u64(record, 8) {
+                    if let Some(when) = filetime_label(ticks) {
+                        doc.field(label, when);
+                    }
+                }
+            }
+        }
+    }
+    // Attachments: inventoried, never dumped.
+    let mut attachments: Vec<String> = Vec::new();
+    let mut attach_storages: Vec<String> = entries
+        .iter()
+        .filter(|(path, e)| {
+            path.len() == 1 && e.kind == 1 && path[0].starts_with("__attach_version1.0_")
+        })
+        .map(|(path, _)| path[0].clone())
+        .collect();
+    attach_storages.sort();
+    for storage in attach_storages.iter().take(64) {
+        let filename = prop_text(Some(storage), 0x3707, 4096)
+            .or_else(|| prop_text(Some(storage), 0x3704, 4096))
+            .unwrap_or_else(|| "attachment".to_string());
+        let size = entries
+            .iter()
+            .find(|(path, e)| {
+                path.len() == 2 && &path[0] == storage && e.name.starts_with("__substg1.0_3701")
+            })
+            .map(|(_, e)| e.size);
+        match size {
+            Some(bytes) => attachments.push(format!("{filename} ({bytes} bytes)")),
+            None => attachments.push(filename),
+        }
+    }
+    if !attachments.is_empty() {
+        doc.field("Attachments", attachments.len().to_string());
+    }
+    // Body: plain text stream first, HTML stripped second,
+    // compressed RTF named honestly instead of decoded.
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(body) = prop_text(None, 0x1000, 1024 * 1024) {
+        lines = body.lines().map(str::to_string).collect();
+    } else if let Some(html) = prop_text(None, 0x1013, 1024 * 1024) {
+        let mut text = String::new();
+        let mut in_tag = false;
+        for c in html.chars() {
+            match c {
+                '<' => in_tag = true,
+                '>' => {
+                    in_tag = false;
+                    text.push(' ');
+                }
+                _ if !in_tag => text.push(c),
+                _ => {}
+            }
+        }
+        lines = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .chunks(12)
+            .map(|chunk| chunk.join(" "))
+            .collect();
+        if !lines.is_empty() {
+            doc.field("Body", "HTML part (tags stripped)");
+        }
+    }
+    if lines.is_empty() {
+        let has_rtf = entries
+            .iter()
+            .any(|(path, e)| path.len() == 1 && e.name.starts_with("__substg1.0_1009"));
+        if has_rtf {
+            lines.push(
+                "Body is compressed RTF and is not decoded in preview; open it in a mail app."
+                    .to_string(),
+            );
+        }
+    }
+    if lines.is_empty() && !attachments.is_empty() {
+        lines = attachments
+            .iter()
+            .map(|a| format!("Attachment: {a}"))
+            .collect();
+    }
+    doc.set_lines(lines, max_lines);
+    true
+}
+
 fn email_preview(name: &str, data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
-    if extension_of(name) == "msg" {
-        doc.field("Format", "Outlook MSG message");
-        doc.lines = vec!["Outlook .msg preview is not decoded; open it in a mail app.".to_string()];
-        return;
+    if extension_of(name) == "msg" || data.starts_with(&CFB_MAGIC) {
+        if msg_preview(data, max_lines, doc) {
+            return;
+        }
+        if extension_of(name) == "msg" {
+            doc.field("Format", "Outlook MSG message");
+            doc.lines = vec![
+                "This .msg file is not a readable OLE compound file; open it in a mail app."
+                    .to_string(),
+            ];
+            return;
+        }
     }
     let text = decode_text(data, detect_encoding(data));
     // mbox: count messages, preview the first.
@@ -3498,6 +4142,319 @@ mod tests {
         let meta = image_metadata(&ico).unwrap();
         assert_eq!(meta.get("Images"), Some("2"));
         assert_eq!(meta.get("Dimensions"), Some("32 × 32 px"));
+    }
+
+    #[test]
+    #[test]
+    fn woff2_table_directory_and_woff1_records() {
+        // WOFF2: cmap (known tag), glyf (transformed, carries a
+        // transformLength), and a custom literal tag.
+        let mut woff2 = vec![0u8; 48];
+        woff2[0..4].copy_from_slice(b"wOF2");
+        woff2[4..8].copy_from_slice(&[0, 1, 0, 0]);
+        woff2[12..14].copy_from_slice(&3u16.to_be_bytes());
+        woff2[16..20].copy_from_slice(&9000u32.to_be_bytes());
+        woff2[20..24].copy_from_slice(&1234u32.to_be_bytes());
+        woff2[24..26].copy_from_slice(&1u16.to_be_bytes());
+        woff2[26..28].copy_from_slice(&2u16.to_be_bytes());
+        woff2.push(0); // cmap, transform 0
+        woff2.push(100); // origLength base128
+        woff2.push(10); // glyf
+        woff2.extend_from_slice(&[0xA7, 0x08]); // origLength 5000
+        woff2.extend_from_slice(&[0x9F, 0x20]); // transformLength 4000
+        woff2.push(63); // custom tag follows
+        woff2.extend_from_slice(b"zzzz");
+        woff2.push(7);
+        let total = woff2.len() as u32;
+        woff2[8..12].copy_from_slice(&total.to_be_bytes());
+        let meta = font_metadata(&woff2).unwrap();
+        assert_eq!(meta.get("Format"), Some("WOFF2 web font"));
+        assert_eq!(meta.get("Flavor"), Some("TrueType"));
+        assert_eq!(meta.get("Version"), Some("1.2"));
+        assert_eq!(meta.get("Compressed table data"), Some("1234 bytes"));
+        let directory = meta.get("Table directory").unwrap();
+        assert!(directory.contains("cmap (100)"), "{directory}");
+        assert!(directory.contains("glyf (5000)"), "{directory}");
+        assert!(directory.contains("zzzz (7)"), "{directory}");
+        assert!(meta.get("Table data").unwrap().contains("Brotli"));
+        // Truncated directory is named, not invented.
+        let meta = font_metadata(&woff2[..50]).unwrap();
+        assert!(meta.get("Directory").is_some() || meta.get("Truncated").is_some());
+
+        // WOFF1: 44-byte header + 20-byte table records.
+        let mut woff = vec![0u8; 44];
+        woff[0..4].copy_from_slice(b"wOFF");
+        woff[4..8].copy_from_slice(b"OTTO");
+        woff[12..14].copy_from_slice(&2u16.to_be_bytes());
+        woff[16..20].copy_from_slice(&4000u32.to_be_bytes());
+        for (tag, orig) in [(b"name", 300u32), (b"head", 54u32)] {
+            woff.extend_from_slice(tag);
+            woff.extend_from_slice(&0u32.to_be_bytes()); // offset
+            woff.extend_from_slice(&100u32.to_be_bytes()); // compLength
+            woff.extend_from_slice(&orig.to_be_bytes());
+            woff.extend_from_slice(&0u32.to_be_bytes()); // checksum
+        }
+        let total = woff.len() as u32;
+        woff[8..12].copy_from_slice(&total.to_be_bytes());
+        let meta = font_metadata(&woff).unwrap();
+        assert_eq!(meta.get("Format"), Some("WOFF web font"));
+        assert!(meta.get("Table directory").unwrap().contains("name (300)"));
+        assert!(meta.get("Table data").unwrap().contains("zlib"));
+    }
+
+    /// Build a minimal but real CFB compound file holding MSG
+    /// property streams (mini-stream for small props, a regular
+    /// FAT chain for the >4KiB body).
+    fn build_msg_fixture() -> Vec<u8> {
+        fn utf16(text: &str) -> Vec<u8> {
+            text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+        }
+        // (name, kind, content, children indices into this list)
+        struct Node {
+            name: &'static str,
+            kind: u8,
+            content: Vec<u8>,
+            #[allow(dead_code)] // documented tree shape; pointers built explicitly
+            children: Vec<usize>,
+        }
+        let body = format!("Hello Bob\n{}", "line of body text\n".repeat(300));
+        let delivered_unix: u64 = 1_767_225_600 + 351 * 86_400 + 15 * 3600;
+        let mut properties = vec![0u8; 32];
+        properties.extend_from_slice(&0x0040u16.to_le_bytes()); // type FILETIME
+        properties.extend_from_slice(&0x0E06u16.to_le_bytes()); // delivery time
+        properties.extend_from_slice(&0u32.to_le_bytes()); // flags
+        properties
+            .extend_from_slice(&((delivered_unix + 11_644_473_600) * 10_000_000).to_le_bytes());
+        let nodes = vec![
+            Node {
+                name: "Root Entry",
+                kind: 5,
+                content: Vec::new(),
+                children: vec![1, 2, 3, 4, 5, 6, 9],
+            },
+            Node {
+                name: "__substg1.0_0037001F",
+                kind: 2,
+                content: utf16("Quarterly report"),
+                children: vec![],
+            },
+            Node {
+                name: "__substg1.0_0C1A001F",
+                kind: 2,
+                content: utf16("Ada"),
+                children: vec![],
+            },
+            Node {
+                name: "__substg1.0_0C1F001F",
+                kind: 2,
+                content: utf16("ada@example.com"),
+                children: vec![],
+            },
+            Node {
+                name: "__substg1.0_0E04001F",
+                kind: 2,
+                content: utf16("Bob"),
+                children: vec![],
+            },
+            Node {
+                name: "__substg1.0_1000001F",
+                kind: 2,
+                content: utf16(&body),
+                children: vec![],
+            },
+            Node {
+                name: "__properties_version1.0",
+                kind: 2,
+                content: properties,
+                children: vec![],
+            },
+            Node {
+                name: "__recip_version1.0_#00000000",
+                kind: 1,
+                content: Vec::new(),
+                children: vec![8],
+            },
+            Node {
+                name: "__substg1.0_3001001F",
+                kind: 2,
+                content: utf16("Bob"),
+                children: vec![],
+            },
+            Node {
+                name: "__attach_version1.0_#00000000",
+                kind: 1,
+                content: Vec::new(),
+                children: vec![10, 11],
+            },
+            Node {
+                name: "__substg1.0_3707001F",
+                kind: 2,
+                content: utf16("report.pdf"),
+                children: vec![],
+            },
+            Node {
+                name: "__substg1.0_37010102",
+                kind: 2,
+                content: vec![1, 2, 3, 4, 5],
+                children: vec![],
+            },
+        ];
+        // Note: recipient storage (7) is reached via root's child
+        // chain through node 6's right sibling below.
+        const SECTOR: usize = 512;
+        // Mini-stream allocation for small streams.
+        let mut mini_stream: Vec<u8> = Vec::new();
+        let mut minifat: Vec<u32> = Vec::new();
+        let mut starts: Vec<u32> = vec![0xFFFF_FFFE; nodes.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            if node.kind == 2 && !node.content.is_empty() && node.content.len() < 4096 {
+                let first = minifat.len() as u32;
+                starts[i] = first;
+                let count = node.content.len().div_ceil(64);
+                for k in 0..count {
+                    minifat.push(if k + 1 < count {
+                        first + k as u32 + 1
+                    } else {
+                        0xFFFF_FFFE
+                    });
+                    let chunk = &node.content[k * 64..((k + 1) * 64).min(node.content.len())];
+                    mini_stream.extend_from_slice(chunk);
+                    mini_stream.resize(mini_stream.len() + (64 - chunk.len()), 0);
+                }
+            }
+        }
+        // Regular sectors: mini stream, body, minifat, directory, FAT.
+        let body_sectors = nodes[5].content.len().div_ceil(SECTOR);
+        let mini_sectors = mini_stream.len().div_ceil(SECTOR).max(1);
+        let dir_sectors = (nodes.len() * 128).div_ceil(SECTOR);
+        let minifat_sector = (mini_sectors + body_sectors) as u32;
+        let dir_start = minifat_sector + 1;
+        let fat_sector = dir_start + dir_sectors as u32;
+        let total_sectors = fat_sector + 1;
+        starts[0] = 0; // root mini stream at sector 0
+        starts[5] = mini_sectors as u32; // body chain
+        let mut fat = vec![0xFFFF_FFFFu32; SECTOR / 4];
+        let chain = |fat: &mut Vec<u32>, start: u32, count: usize| {
+            for k in 0..count {
+                fat[start as usize + k] = if k + 1 < count {
+                    start + k as u32 + 1
+                } else {
+                    0xFFFF_FFFE
+                };
+            }
+        };
+        chain(&mut fat, 0, mini_sectors);
+        chain(&mut fat, mini_sectors as u32, body_sectors);
+        fat[minifat_sector as usize] = 0xFFFF_FFFE;
+        chain(&mut fat, dir_start, dir_sectors);
+        fat[fat_sector as usize] = 0xFFFF_FFFD;
+        // Directory entries with sibling/child pointers.
+        let mut right: Vec<u32> = vec![0xFFFF_FFFF; nodes.len()];
+        let mut child: Vec<u32> = vec![0xFFFF_FFFF; nodes.len()];
+        // Root children: 1..=6 then recipient 7 then attachment 9.
+        let root_children = [1usize, 2, 3, 4, 5, 6, 7, 9];
+        child[0] = 1;
+        for pair in root_children.windows(2) {
+            right[pair[0]] = pair[1] as u32;
+        }
+        child[7] = 8;
+        child[9] = 10;
+        right[10] = 11;
+        let mut directory: Vec<u8> = Vec::new();
+        for (i, node) in nodes.iter().enumerate() {
+            let mut entry = vec![0u8; 128];
+            let name_units: Vec<u16> = node.name.encode_utf16().collect();
+            for (k, unit) in name_units.iter().enumerate() {
+                entry[k * 2..k * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            entry[64..66].copy_from_slice(&((name_units.len() * 2 + 2) as u16).to_le_bytes());
+            entry[66] = node.kind;
+            entry[68..72].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // left
+            entry[72..76].copy_from_slice(&right[i].to_le_bytes());
+            entry[76..80].copy_from_slice(&child[i].to_le_bytes());
+            entry[116..120].copy_from_slice(&starts[i].to_le_bytes());
+            let size = if i == 0 {
+                mini_stream.len() as u64
+            } else {
+                node.content.len() as u64
+            };
+            entry[120..128].copy_from_slice(&size.to_le_bytes());
+            directory.extend_from_slice(&entry);
+        }
+        directory.resize(dir_sectors * SECTOR, 0);
+        // Assemble header + sectors.
+        let mut out = vec![0u8; 512];
+        out[0..8].copy_from_slice(&CFB_MAGIC);
+        out[24..26].copy_from_slice(&0x003Eu16.to_le_bytes()); // minor
+        out[26..28].copy_from_slice(&3u16.to_le_bytes()); // major v3
+        out[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes()); // byte order
+        out[30..32].copy_from_slice(&9u16.to_le_bytes()); // sector shift
+        out[32..34].copy_from_slice(&6u16.to_le_bytes()); // mini shift
+        out[44..48].copy_from_slice(&1u32.to_le_bytes()); // num FAT
+        out[48..52].copy_from_slice(&dir_start.to_le_bytes());
+        out[56..60].copy_from_slice(&4096u32.to_le_bytes()); // mini cutoff
+        out[60..64].copy_from_slice(&minifat_sector.to_le_bytes());
+        out[64..68].copy_from_slice(&1u32.to_le_bytes()); // num minifat
+        out[68..72].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // first DIFAT
+        for i in 0..109 {
+            out[76 + i * 4..80 + i * 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        }
+        out[76..80].copy_from_slice(&fat_sector.to_le_bytes());
+        let mut sectors = vec![0u8; total_sectors as usize * SECTOR];
+        sectors[..mini_stream.len()].copy_from_slice(&mini_stream);
+        let body_at = mini_sectors * SECTOR;
+        sectors[body_at..body_at + nodes[5].content.len()].copy_from_slice(&nodes[5].content);
+        let minifat_at = minifat_sector as usize * SECTOR;
+        for (i, value) in minifat.iter().enumerate() {
+            sectors[minifat_at + i * 4..minifat_at + i * 4 + 4]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        let dir_at = dir_start as usize * SECTOR;
+        sectors[dir_at..dir_at + directory.len()].copy_from_slice(&directory);
+        let fat_at = fat_sector as usize * SECTOR;
+        for (i, value) in fat.iter().enumerate() {
+            sectors[fat_at + i * 4..fat_at + i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&sectors);
+        out
+    }
+
+    #[test]
+    fn outlook_msg_cfb_subject_sender_recipients_attachments_body() {
+        let data = build_msg_fixture();
+        assert_eq!(
+            preview_handler_for("mail.msg", &data),
+            PreviewHandlerKind::Email
+        );
+        let doc = preview_document("mail.msg", &data, 10);
+        let field = |label: &str| {
+            doc.fields
+                .iter()
+                .find(|(l, _)| l == label)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(field("Subject"), Some("Quarterly report"));
+        assert_eq!(field("From"), Some("Ada <ada@example.com>"));
+        assert_eq!(field("To"), Some("Bob"));
+        assert_eq!(field("Recipients"), Some("Bob"));
+        assert_eq!(field("Attachments"), Some("1"));
+        assert!(
+            field("Delivered").is_some_and(|v| v.starts_with("2026-12-18 15:00")),
+            "{:?}",
+            doc.fields
+        );
+        assert!(
+            doc.lines.iter().any(|l| l.contains("Hello Bob")),
+            "{:?}",
+            doc.lines
+        );
+        // Attachment payload bytes are never dumped.
+        assert!(!format!("{doc:?}").contains("\\u{1}\\u{2}"));
+        // Not a compound file: honest note, no panic.
+        let doc = preview_document("mail.msg", b"not a msg", 5);
+        assert!(doc.lines[0].contains("not a readable OLE"));
+        let doc = preview_document("mail.msg", &CFB_MAGIC, 5);
+        assert!(doc.lines[0].contains("not a readable OLE"));
     }
 
     #[test]

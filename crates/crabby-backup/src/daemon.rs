@@ -446,6 +446,26 @@ impl OrchestratedTickReport {
             .filter(|r| matches!(r.outcome, JobOutcome::Deferred { .. }))
             .count()
     }
+    /// Exact rerun set (Leap-23): jobs that were due but did
+    /// not succeed this tick — failed, locked, backed off,
+    /// or deferred behind one of those — in jobs-file order.
+    /// Succeeded and not-due/skipped jobs are excluded, so a
+    /// rerun covers exactly the outstanding work.
+    pub fn rerun(&self) -> Vec<String> {
+        self.reports
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.outcome,
+                    JobOutcome::Failed { .. }
+                        | JobOutcome::Locked
+                        | JobOutcome::BackedOff { .. }
+                        | JobOutcome::Deferred { .. }
+                )
+            })
+            .map(|r| r.job_id.clone())
+            .collect()
+    }
     pub fn report_text(&self) -> String {
         let mut out = self.plan.report_text();
         for report in &self.reports {
@@ -458,6 +478,10 @@ impl OrchestratedTickReport {
             self.failed(),
             self.deferred()
         ));
+        let rerun = self.rerun();
+        if !rerun.is_empty() {
+            out.push_str(&format!("rerun: {}\n", rerun.join(", ")));
+        }
         out
     }
 }
@@ -1826,6 +1850,10 @@ enabled false
         assert_eq!(tick.failed(), 1, "{}", tick.report_text());
         assert_eq!(tick.ran(), 1, "independent job still runs");
         assert_eq!(tick.deferred(), 2);
+        // Leap-23 exact rerun set: failed + deferred behind
+        // it, never the job that ran.
+        assert_eq!(tick.rerun(), ["bad", "mid", "leaf"]);
+        assert!(tick.report_text().contains("rerun: bad, mid, leaf"));
         let leaf_report = &tick.reports[2];
         match &leaf_report.outcome {
             JobOutcome::Deferred { reason } => {

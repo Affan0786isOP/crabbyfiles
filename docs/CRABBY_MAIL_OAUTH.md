@@ -11,11 +11,17 @@ listener + system-browser launch + exchange together;
 `SessionVault` holds the access token in memory, refreshes it
 proactively before each sync cycle, and persists the refresh
 token only in the OS keychain (`src/keychain.rs`).
-`protocol::ImapClient::authenticate_xoauth2` and
-`protocol::SmtpClient::authenticate_xoauth2` are wired into
-sync, send, APPEND, draft upload, and the IDLE watcher, and are
-mock-tested (including the error-challenge round trip and token
-scrubbing from errors).
+Token authentication negotiates per connection
+(`authenticate_token` in `protocol.rs`, mechanism planning in
+`src/sasl.rs`): OAUTHBEARER (RFC 7628) when the server
+advertises it, XOAUTH2 otherwise; SASL initial responses ride
+the AUTHENTICATE line only with SASL-IR (RFC 4959). Password
+sign-in likewise falls back to AUTHENTICATE PLAIN / CRAM-MD5
+(RFC 2195) on LOGINDISABLED IMAP servers and CRAM-MD5-only
+SMTP servers. All of it is wired into sync, send, APPEND,
+draft upload, and the IDLE watcher, and mock-tested
+(including error-challenge round trips and token scrubbing
+from errors).
 
 The account dialog shows the provider sign-in button with an
 honest label: it completes only when a client id is configured
@@ -43,11 +49,11 @@ no embedded client id or secret.
    foundation TLS client (`oauth::token_exchange_body`; PKCE
    verifier instead of a client secret) and parses the response
    (`oauth::parse_token_response`).
-5. The account identity is verified by an IMAP XOAUTH2 login
+5. The account identity is verified by an IMAP token login (OAUTHBEARER/XOAUTH2)
    before anything is saved; a mismatch between the authorized
    account and the entered email is surfaced, not silently
    accepted.
-6. Sync/send then authenticate with XOAUTH2. Access tokens live
+6. Sync/send then authenticate with the negotiated token mechanism. Access tokens live
    in memory only and are refreshed proactively
    (`TokenSet::needs_refresh`, 2-minute margin). An
    `invalid_grant` refresh failure marks the account
@@ -82,4 +88,4 @@ no embedded client id or secret.
   contacts, or drive scopes.
 - Tokens are redacted in `Debug`, scrubbed from protocol errors,
   and never written to the local JSON store (tested).
-- XOAUTH2 is refused on plaintext transports, same as passwords.
+- Token mechanisms are refused on plaintext transports, same as passwords.

@@ -7,8 +7,9 @@
 //! rejection, no panics on hostile bytes):
 //!
 //! - CrabbyFiles marker text (`crabbyfiles-clipboard-v1:copy|cut`
-//!   followed by one path per line) — what the app writes today
-//!   through the platform's text-only clipboard.
+//!   followed by one path per line) — the private target that
+//!   preserves cut where the OS clipboard has no effect channel
+//!   (macOS), and the fallback vocabulary everywhere else.
 //! - `text/uri-list` (RFC 2483): CRLF lines, `#` comments,
 //!   `file://` URIs with percent-decoding, `localhost`/empty host,
 //!   Windows drive URIs (`file:///C:/...`). Non-file URIs are
@@ -22,11 +23,11 @@
 //!   `Preferred DropEffect` DWORD (DROPEFFECT copy/move/link).
 //! - macOS `NSFilenamesPboardType`: an XML plist array of strings.
 //!
-//! Encoding is provided for every format so the platform lane can
-//! offer real file targets (X11/Wayland `text/uri-list`, Windows
-//! `CF_HDROP`, macOS filenames) without re-deriving the bytes; the
-//! app itself still writes marker text until the platform exposes
-//! multi-target clipboard ownership.
+//! `FileClipboardOffer` bundles every encoding as one multi-target
+//! offer; the platform backends own it per OS (X11/Wayland targets,
+//! Windows `CF_HDROP` + `Preferred DropEffect`, macOS filenames
+//! plist + marker), and `parse_clipboard_target` is the matching
+//! read side for whichever target a paste negotiates.
 
 use std::path::PathBuf;
 
@@ -601,6 +602,348 @@ fn xml_unescape(s: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Multi-target ownership: one copy/cut, every target a paste target
+// might ask for. This is the bundle the platform backends own
+// (X11/Wayland selection targets, Windows clipboard formats, macOS
+// pasteboard types) so another file manager pastes files — with the
+// cut effect where the platform carries one — instead of marker
+// prose. Plain-text targets carry plain paths (what a text editor
+// should paste); the marker rides its own private target so our own
+// paste can still recover the exact effect.
+// ---------------------------------------------------------------------------
+
+/// Private target carrying the CrabbyFiles marker (exact effect).
+pub const CRABBY_CLIP_TARGET: &str = "application/x-crabbyfiles-files";
+/// Cap on summed path bytes in one offer. Each target re-encodes
+/// every path, so an unbounded selection would multiply memory by
+/// the target count; 4 MiB of paths is far beyond a real selection.
+pub const MAX_OFFER_PATH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Which platform's target vocabulary an offer is filtered to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardPlatform {
+    /// X11 selections / Wayland data device (MIME-ish target names).
+    X11Wayland,
+    /// Windows clipboard format names (`CF_HDROP` is format 15;
+    /// the rest are registered names).
+    Windows,
+    /// macOS pasteboard type names.
+    MacOs,
+    /// Every target (tests, diagnostics, unknown backends).
+    Generic,
+}
+
+/// One owned target: the name a paste target asks for and the exact
+/// bytes to serve for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardOfferTarget {
+    pub name: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// A file copy/cut prepared for multi-target clipboard ownership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileClipboardOffer {
+    pub paths: Vec<PathBuf>,
+    pub effect: ClipboardEffect,
+    pub targets: Vec<ClipboardOfferTarget>,
+    /// Input paths refused (relative, empty, NUL-bearing, oversize,
+    /// duplicates are not counted here — they are just deduped).
+    pub skipped: usize,
+    /// True when a cap stopped collection early.
+    pub truncated: bool,
+}
+
+fn is_absolute_like(raw: &str) -> bool {
+    raw.starts_with('/')
+        || raw.starts_with("\\\\")
+        || (raw.len() >= 3
+            && raw.as_bytes()[0].is_ascii_alphabetic()
+            && raw.as_bytes()[1] == b':'
+            && (raw.as_bytes()[2] == b'\\' || raw.as_bytes()[2] == b'/'))
+}
+
+impl FileClipboardOffer {
+    /// Build the full target bundle for `paths` under `effect`.
+    /// Only absolute paths are offered: a relative path cannot
+    /// round-trip through `file://` (it would read as a remote
+    /// host) and no file manager copies relative paths.
+    pub fn new(paths: &[PathBuf], effect: ClipboardEffect) -> Self {
+        let mut accepted: Vec<PathBuf> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut skipped = 0usize;
+        let mut truncated = false;
+        let mut path_bytes = 0usize;
+        for path in paths {
+            let raw = path.display().to_string();
+            if raw.is_empty()
+                || raw.contains('\0')
+                || raw.len() > MAX_CLIPBOARD_PATH_LEN
+                || !is_absolute_like(&raw)
+            {
+                skipped += 1;
+                continue;
+            }
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if accepted.len() >= MAX_CLIPBOARD_PATHS
+                || path_bytes.saturating_add(raw.len()) > MAX_OFFER_PATH_BYTES
+            {
+                truncated = true;
+                break;
+            }
+            path_bytes += raw.len();
+            accepted.push(path.clone());
+        }
+        let mut targets: Vec<ClipboardOfferTarget> = Vec::new();
+        if !accepted.is_empty() {
+            let mut push = |name: &'static str, bytes: Vec<u8>| {
+                targets.push(ClipboardOfferTarget { name, bytes });
+            };
+            // Line-oriented text targets cannot represent a path
+            // containing a newline; omit them rather than serve a
+            // payload that pastes as different (more) files. The
+            // URI/GNOME/CF_HDROP/plist targets encode it safely.
+            let line_safe = accepted
+                .iter()
+                .all(|p| !p.display().to_string().contains(['\n', '\r']));
+            push(
+                "x-special/gnome-copied-files",
+                encode_gnome_copied_files(&accepted, effect).into_bytes(),
+            );
+            push("text/uri-list", encode_uri_list(&accepted).into_bytes());
+            if line_safe {
+                push(
+                    CRABBY_CLIP_TARGET,
+                    encode_crabby_marker(&accepted, effect).into_bytes(),
+                );
+                let plain = accepted
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into_bytes();
+                for name in [
+                    "UTF8_STRING",
+                    "text/plain;charset=utf-8",
+                    "text/plain",
+                    "TEXT",
+                    "STRING",
+                ] {
+                    push(name, plain.clone());
+                }
+            }
+            push("CF_HDROP", encode_cf_hdrop(&accepted));
+            push(
+                "Preferred DropEffect",
+                effect.drop_effect_dword().to_le_bytes().to_vec(),
+            );
+            if accepted.len() == 1 {
+                // Windows FileNameW: single path, UTF-16LE + NUL.
+                let mut bytes: Vec<u8> = Vec::new();
+                for unit in accepted[0].display().to_string().encode_utf16() {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+                bytes.extend_from_slice(&[0, 0]);
+                push("FileNameW", bytes);
+            }
+            push(
+                "NSFilenamesPboardType",
+                encode_mac_filenames_plist(&accepted).into_bytes(),
+            );
+            push("public.file-url", encode_uri_list(&accepted).into_bytes());
+            // TARGETS is served by X11 backends as an atom list;
+            // the bytes here are the newline-joined names, for
+            // diagnostics and non-X11 consumers.
+            let names = targets
+                .iter()
+                .map(|t| t.name)
+                .chain(["TARGETS"])
+                .collect::<Vec<_>>()
+                .join("\n");
+            targets.insert(
+                0,
+                ClipboardOfferTarget {
+                    name: "TARGETS",
+                    bytes: names.into_bytes(),
+                },
+            );
+        }
+        Self {
+            paths: accepted,
+            effect,
+            targets,
+            skipped,
+            truncated,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// Target names in offer (preference) order, filtered to one
+    /// platform's vocabulary.
+    pub fn target_names(&self, platform: ClipboardPlatform) -> Vec<&'static str> {
+        self.targets
+            .iter()
+            .map(|t| t.name)
+            .filter(|name| match platform {
+                ClipboardPlatform::Generic => true,
+                ClipboardPlatform::X11Wayland => matches!(
+                    *name,
+                    "TARGETS"
+                        | "x-special/gnome-copied-files"
+                        | "text/uri-list"
+                        | CRABBY_CLIP_TARGET
+                        | "UTF8_STRING"
+                        | "text/plain;charset=utf-8"
+                        | "text/plain"
+                        | "TEXT"
+                        | "STRING"
+                ),
+                ClipboardPlatform::Windows => matches!(
+                    *name,
+                    "CF_HDROP"
+                        | "Preferred DropEffect"
+                        | "FileNameW"
+                        | "UTF8_STRING"
+                        | "text/plain;charset=utf-8"
+                        | "text/plain"
+                ),
+                ClipboardPlatform::MacOs => matches!(
+                    *name,
+                    "NSFilenamesPboardType"
+                        | "public.file-url"
+                        | "UTF8_STRING"
+                        | "text/plain;charset=utf-8"
+                        | "text/plain"
+                ),
+            })
+            .collect()
+    }
+
+    /// Bytes to serve when a paste target asks for `target`
+    /// (case-insensitive, parameters after `;` ignored for MIME
+    /// targets). `None` refuses the conversion, ICCCM-style.
+    pub fn serve(&self, target: &str) -> Option<&[u8]> {
+        let essence = target.split(';').next().unwrap_or("").trim();
+        self.targets
+            .iter()
+            .find(|t| {
+                t.name.eq_ignore_ascii_case(essence)
+                    || t.name
+                        .split(';')
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(essence))
+            })
+            .map(|t| t.bytes.as_slice())
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.targets.iter().map(|t| t.bytes.len()).sum()
+    }
+
+    /// One-line honest summary for status/diagnostics.
+    pub fn describe(&self, platform: ClipboardPlatform) -> String {
+        if self.is_empty() {
+            return "clipboard: no files offered".to_string();
+        }
+        format!(
+            "clipboard: {} {} file(s) as {} target(s) [{}]",
+            if self.effect.is_cut() { "cut" } else { "copy" },
+            self.paths.len(),
+            self.target_names(platform).len(),
+            self.target_names(platform).join(", ")
+        )
+    }
+}
+
+/// Pick the best target to request from another owner for a file
+/// paste: GNOME first (only Linux target carrying cut), then our
+/// marker, `CF_HDROP` (effect arrives via Preferred DropEffect),
+/// macOS filenames, URI list, and only then plain text (effect is
+/// lost, so it pastes as copy — the safe reading).
+pub fn best_file_clipboard_target<'a>(offered: &[&'a str]) -> Option<&'a str> {
+    for want in [
+        "x-special/gnome-copied-files",
+        CRABBY_CLIP_TARGET,
+        "CF_HDROP",
+        "NSFilenamesPboardType",
+        "text/uri-list",
+        "public.file-url",
+        "UTF8_STRING",
+        "text/plain;charset=utf-8",
+        "text/plain",
+        "TEXT",
+        "STRING",
+    ] {
+        if let Some(found) = offered.iter().find(|o| {
+            o.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case(want)
+        }) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Parse bytes served for one clipboard target back into a file
+/// payload. `effect_hint` carries the companion effect where the
+/// target itself has none (`Preferred DropEffect` next to
+/// `CF_HDROP`); targets that encode the effect ignore it.
+pub fn parse_clipboard_target(
+    target: &str,
+    bytes: &[u8],
+    effect_hint: Option<ClipboardEffect>,
+) -> Option<FileClipboard> {
+    if bytes.len() > MAX_CLIPBOARD_TEXT_BYTES && target != "CF_HDROP" {
+        return None;
+    }
+    let essence = target.split(';').next().unwrap_or("").trim();
+    if essence.eq_ignore_ascii_case("CF_HDROP") {
+        return decode_cf_hdrop(bytes, effect_hint.unwrap_or(ClipboardEffect::Copy));
+    }
+    if essence.eq_ignore_ascii_case("Preferred DropEffect")
+        || essence.eq_ignore_ascii_case("TARGETS")
+    {
+        return None; // companion/metadata, not a payload
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if essence.eq_ignore_ascii_case("NSFilenamesPboardType") {
+        let mut parsed = decode_mac_filenames_plist(text)?;
+        if let Some(effect) = effect_hint {
+            parsed.effect = effect;
+        }
+        return Some(parsed);
+    }
+    if essence.eq_ignore_ascii_case("public.file-url") {
+        // One file URL per line, like a uri-list without comments.
+        let mut parsed = parse_clipboard_text(text)?;
+        if let Some(effect) = effect_hint {
+            parsed.effect = effect;
+        }
+        return Some(parsed);
+    }
+    let mut parsed = parse_clipboard_text(text)?;
+    // URI-list/plain text carry no effect; honor the hint. GNOME
+    // and marker payloads encode it and win over any hint.
+    if matches!(
+        parsed.format,
+        ClipboardFormat::UriList | ClipboardFormat::PlainPaths
+    ) {
+        if let Some(effect) = effect_hint {
+            parsed.effect = effect;
+        }
+    }
+    Some(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,5 +1097,99 @@ mod tests {
         assert!(parsed.truncated);
         let parsed = parse_clipboard_text("/tmp/a.txt\n/tmp/a.txt\n").unwrap();
         assert_eq!(parsed.paths.len(), 1);
+    }
+
+    #[test]
+    fn multi_target_offer_serves_every_platform() {
+        let src = paths(&[
+            "/tmp/a b.txt",
+            "/tmp/c.txt",
+            "/tmp/a b.txt",
+            "relative.txt",
+            "",
+        ]);
+        let offer = FileClipboardOffer::new(&src, ClipboardEffect::Move);
+        assert_eq!(offer.paths, paths(&["/tmp/a b.txt", "/tmp/c.txt"]));
+        assert_eq!(offer.skipped, 2);
+        // Every platform vocabulary is non-empty and filtered.
+        let x11 = offer.target_names(ClipboardPlatform::X11Wayland);
+        assert!(x11.contains(&"x-special/gnome-copied-files"));
+        assert!(x11.contains(&"text/uri-list"));
+        assert!(!x11.contains(&"CF_HDROP"));
+        let win = offer.target_names(ClipboardPlatform::Windows);
+        assert!(win.contains(&"CF_HDROP") && win.contains(&"Preferred DropEffect"));
+        assert!(!win.contains(&"text/uri-list"));
+        let mac = offer.target_names(ClipboardPlatform::MacOs);
+        assert!(mac.contains(&"NSFilenamesPboardType"));
+        // Plain text pastes as paths, never as marker prose.
+        assert_eq!(
+            offer.serve("UTF8_STRING"),
+            Some("/tmp/a b.txt\n/tmp/c.txt".as_bytes())
+        );
+        assert_eq!(
+            offer.serve("text/plain; charset=utf-8"),
+            offer.serve("text/plain")
+        );
+        assert!(offer.serve("image/png").is_none());
+        assert!(offer
+            .describe(ClipboardPlatform::X11Wayland)
+            .contains("cut 2"));
+        // Round-trip each payload target; cut survives where the
+        // format carries it, and via the hint where it does not.
+        for (target, hint) in [
+            ("x-special/gnome-copied-files", None),
+            (CRABBY_CLIP_TARGET, None),
+            ("text/uri-list", Some(ClipboardEffect::Move)),
+            ("CF_HDROP", Some(ClipboardEffect::Move)),
+            ("NSFilenamesPboardType", Some(ClipboardEffect::Move)),
+        ] {
+            let parsed =
+                parse_clipboard_target(target, offer.serve(target).unwrap(), hint).unwrap();
+            assert_eq!(parsed.paths, offer.paths, "{target}");
+            assert_eq!(parsed.effect, ClipboardEffect::Move, "{target}");
+        }
+        // Preferred DropEffect bytes decode to the cut dword.
+        let dword = u32::from_le_bytes(
+            offer
+                .serve("Preferred DropEffect")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            ClipboardEffect::from_drop_effect_dword(dword),
+            Some(ClipboardEffect::Move)
+        );
+        assert!(parse_clipboard_target("Preferred DropEffect", &[2, 0, 0, 0], None).is_none());
+    }
+
+    #[test]
+    fn offer_newline_paths_omit_line_targets_and_best_target_order() {
+        let offer = FileClipboardOffer::new(&paths(&["/tmp/a\nb.txt"]), ClipboardEffect::Copy);
+        // URI/GNOME encode the newline; plain/marker would split it.
+        assert!(offer.serve("text/uri-list").is_some());
+        assert!(offer.serve("UTF8_STRING").is_none());
+        assert!(offer.serve(CRABBY_CLIP_TARGET).is_none());
+        let parsed =
+            parse_clipboard_target("text/uri-list", offer.serve("text/uri-list").unwrap(), None)
+                .unwrap();
+        assert_eq!(parsed.paths, paths(&["/tmp/a\nb.txt"]));
+        // Single file also offers FileNameW.
+        assert!(offer.serve("FileNameW").is_some());
+        assert_eq!(
+            best_file_clipboard_target(&[
+                "text/plain",
+                "text/uri-list",
+                "x-special/gnome-copied-files"
+            ]),
+            Some("x-special/gnome-copied-files")
+        );
+        assert_eq!(
+            best_file_clipboard_target(&["STRING", "CF_HDROP"]),
+            Some("CF_HDROP")
+        );
+        assert_eq!(best_file_clipboard_target(&["image/png"]), None);
+        let empty = FileClipboardOffer::new(&[], ClipboardEffect::Copy);
+        assert!(empty.is_empty() && empty.targets.is_empty());
     }
 }

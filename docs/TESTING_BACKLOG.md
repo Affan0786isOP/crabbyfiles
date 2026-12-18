@@ -1644,6 +1644,17 @@ app, the testing still owed before the app can be called done.
       next connection; fixture/socket evidence. Live guest
       reconnect across snapshot revert still owed (item
       above)
+- [x] Managed guest channel bridge (`vm guest
+      <registry> <name> plan|status|serve`, 2026-12-18,
+      glint): resolves the saved spec's guest-agent socket
+      and clipboard policy (`--no-clipboard` honoured, raw
+      serve cannot), status probes without connecting
+      (absent/present/regular-file/symlink, victims
+      intact), serve dry-run default and executed serve
+      against the real `guest-agent client` over the saved
+      socket; strict rc2 args, no-socket spec refused with
+      remedy. Fixture/socket evidence; live guest item
+      above still owed
 
 ## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 674 bundle -> 691 union)
 - [ ] Explorer Leap-14 transfer planner: transfer dialog
@@ -1853,11 +1864,29 @@ app, the testing still owed before the app can be called done.
       + test-packaging fake-agent argv/unapplied fixtures;
       fixture evidence only, live guest proof still owed
       below
+- [x] Hyprland window-control apply (2026-12-18,
+      glint): `crabby-guest-agent window-control --apply
+      hyprland --request focus:ID|close:ID --title TITLE
+      [--hyprctl-bin PATH] --execute` (re-reads `hyprctl
+      clients -j`, dispatches focuswindow/closewindow by
+      address matched by exact unique title, since feed
+      ids are folded 64-bit addresses; zero/duplicate
+      title matches refused still rc0, dry-run plan
+      default, hyprctl failure non-zero), sync loop
+      hyprland feed resolves id -> exact feed title
+      (absent/empty counted unapplied, agent not called),
+      checker pins + test-packaging fake-agent argv/
+      unapplied fixtures (wmctrl/swaymsg not called);
+      fixture evidence only, live Hyprland guest proof
+      still owed below
 - [ ] Window control against a live guest session (real
       native-X11/wmctrl/swaymsg focus+close against a
-      real window manager and title-matched Wayland
+      real window manager, title-matched Wayland
       foreign-toplevel activate/close against a real
-      compositor, host confirmation via announcements)
+      compositor, and title-matched Hyprland hyprctl
+      focuswindow/closewindow dispatch in a live
+      Hyprland guest, host confirmation via
+      announcements)
 - [ ] Drag-drop seam against a real guest file manager /
       host drop target inside a live guest (fixture hosts
       only so far); real drag start/drop event capture

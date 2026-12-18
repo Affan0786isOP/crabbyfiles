@@ -28,6 +28,8 @@ gaming import <settings.txt> [--program <exe>] |
   vm control <registry.txt> <name> status|pause|resume|
   powerdown|quit|snapshot-save|snapshot-load|snapshot-delete
   [tag] [--execute] |
+  vm guest <registry.txt> <name> plan|status|serve
+  [--execute] [guest-agent serve flags...] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -501,7 +503,7 @@ refuse to launch, and `assoc decide` stays decision-only.
   --request focus:ID|close:ID --execute`, EWMH client
   messages, no `wmctrl` needed; an unknown window id is
   refused inside the agent, still exit 0) and the wayland
-  feed (title-matched, below), with
+  and hyprland feeds (title-matched, below), with
   `wmctrl -i -a/-c` for the wmctrl feed (both ids are
   the X window id), or `swaymsg
   [con_id=...] focus/kill` (sway feed), validating the
@@ -519,8 +521,21 @@ refuse to launch, and `assoc decide` stays decision-only.
   unique exact title match on its own connection — zero or
   duplicate title matches are refused inside the agent,
   still exit 0, never guessed at. Hyprland feed ids are
-  folded address hashes with no such mapping, so requests
-  on that feed stay counted unapplied. Host side: `guest-agent serve
+  folded 64-bit addresses, so hyprland-feed requests apply
+  title-matched the same way: the sync loop resolves the
+  id to its exact title in the windows feed (absent id or
+  empty title counted unapplied, never guessed) and runs
+  `crabby-guest-agent window-control --apply hyprland
+  --request focus:ID|close:ID --title TITLE
+  [--hyprctl-bin PATH] --execute` (dry-run plan by default
+  without `--execute`), which re-reads `hyprctl clients
+  -j` and dispatches `focuswindow`/`closewindow` by
+  address only on a unique exact title match — zero or
+  duplicate title matches are refused inside the agent,
+  still exit 0 (`window-control applied=N refused=M`);
+  a hyprctl failure exits non-zero and is counted failed
+  by the sync loop. Evidence is fixture/fake-agent only;
+  no live Hyprland guest run has been verified. Host side: `guest-agent serve
   --focus-window ID` / `--close-window ID` (repeatable,
   strict args) queue requests sent once per session after
   the window is announced open, never for unknown windows
@@ -711,9 +726,11 @@ refuse to launch, and `assoc decide` stays decision-only.
   guest run stays owed. What
   remains owed: live verification (the native X11/Wayland
   enumerators, clipboards, and window-control apply —
-  EWMH on X11, title-matched foreign-toplevel on Wayland —
+  EWMH on X11, title-matched foreign-toplevel on Wayland,
+  title-matched hyprctl dispatch on Hyprland —
   above replace the piped seams on X11 and wlroots guests;
-  no live guest window-control run has been verified)
+  no live guest window-control run, Hyprland included,
+  has been verified)
   — no live guest channel has been verified; evidence is the
   daemon against fixture hosts and the real host-side
   `guest-agent serve` over a Unix socket. Snapshot reconciliation against a
@@ -883,6 +900,31 @@ refuse to launch, and `assoc decide` stays decision-only.
   QMP or SPICE socket path rather than letting QEMU unlink and
   replace it (plan-time validation only warns), matching the
   swtpm/guest-agent existing-socket refusal.
+  The guest-agent channel has the same managed bridge:
+  `vm guest <registry.txt> <name> plan|status|serve
+  [--execute] [guest-agent serve flags...]` resolves the
+  registered spec's `guest-agent-socket` (a spec registered
+  without one is refused with the re-register remedy, since
+  its plan has no guest-agent virtio-serial port for QEMU
+  to dial). `plan` prints the resolved socket, the
+  seamless/clipboard/drag toggles, and the clipboard policy
+  derived from the spec — raw `guest-agent serve` has no
+  spec and always allows shared clipboard, so a spec
+  registered `--no-clipboard` is only honoured through
+  this bridge — plus the start-order note (QEMU dials as
+  client, chardev `server=off`, so the host serve binds
+  before or while the VM runs; `--max-sessions N` survives
+  guest reboots). `status` probes the socket path without
+  connecting (a connect would consume a guest session):
+  absent reports the remedy, a bound socket reports
+  present with the stale-socket caveat, a regular file or
+  symlink is refused with the victim intact. `serve`
+  dry-runs by default and on `--execute` runs the identical
+  session machinery as raw serve (same strict flag parser,
+  file inbox/send-file/window-control included) under the
+  spec's clipboard policy. Evidence is fixture/socket CLI
+  tests including an executed serve against the real
+  `guest-agent client`; no live QEMU guest verified.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is

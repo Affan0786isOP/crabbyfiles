@@ -194,16 +194,33 @@ pub fn plan_drop(sources: &[PathBuf], dest_dir: &Path, mods: DragModifiers) -> D
     // is copy (Explorer picks per-drag, and copy never destroys).
     let all_same_volume = !sources.is_empty() && sources.iter().all(|s| same_volume(s, dest_dir));
     let effect = resolve_drop_effect(mods, all_same_volume);
+    plan_drop_with_effect(sources, dest_dir, effect)
+}
+
+/// Validate a drop whose effect is already decided (negotiated
+/// with an external source, or forced by the caller).
+pub fn plan_drop_with_effect(sources: &[PathBuf], dest_dir: &Path, effect: DropEffect) -> DropPlan {
+    plan_drop_validated(sources, dest_dir, effect, effect)
+}
+
+fn plan_drop_validated(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    effect: DropEffect,
+    validation_effect: DropEffect,
+) -> DropPlan {
     let mut plan = DropPlan {
         effect,
         dest_dir: dest_dir.to_path_buf(),
         sources: Vec::new(),
         rejected: Vec::new(),
     };
-    // Dedupe, preserving order.
+    // Dedupe, preserving order, in O(n): a drop can carry
+    // thousands of paths and the old contains-scan was O(n^2).
     let mut unique: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for s in sources {
-        if !unique.contains(s) {
+        if seen.insert(s.clone()) {
             unique.push(s.clone());
         }
     }
@@ -215,12 +232,15 @@ pub fn plan_drop(sources: &[PathBuf], dest_dir: &Path, mods: DragModifiers) -> D
         } else if dest_dir.starts_with(src) {
             // dest is inside src (src itself handled above).
             Some(DropReject::IntoItself)
-        } else if unique
-            .iter()
-            .any(|other| other != src && src.starts_with(other))
+        } else if src
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| seen.contains(ancestor))
         {
+            // O(depth) hash lookups instead of an O(n) scan per
+            // source: a 10k-file drop stays linear-ish.
             Some(DropReject::CoveredByParent)
-        } else if effect != DropEffect::Copy && src.parent() == Some(dest_dir) {
+        } else if validation_effect != DropEffect::Copy && src.parent() == Some(dest_dir) {
             Some(DropReject::SameFolder)
         } else {
             None
@@ -234,6 +254,311 @@ pub fn plan_drop(sources: &[PathBuf], dest_dir: &Path, mods: DragModifiers) -> D
         plan.effect = DropEffect::None;
     }
     plan
+}
+
+// ---------------------------------------------------------------------------
+// External drops: the negotiated action.
+//
+// An internal drag decides its effect from modifiers alone. An
+// external drag negotiates: the source offers a set of actions
+// (XDND XdndActionList, Wayland source actions, OLE allowed
+// effects, NSDragOperation mask) and suggests one (the action in
+// XdndPosition, the compositor's chosen wl_data_offer action, the
+// OLE key state, Finder's operation mask). The destination must
+// pick from what was offered — performing Move when only Copy was
+// offered breaks the source's bookkeeping — and must report the
+// performed action back (XdndFinished, wl_data_offer.finish,
+// DoDragDrop's effect out-param).
+//
+// Move also splits by protocol: under XDND and Wayland the
+// *source* deletes the originals after a successful Move drop, so
+// the destination executes a copy and reports Move. Under OLE and
+// NSDragging the *destination* performs the move itself.
+// Executing a move job under XDND/Wayland would race the source's
+// deletion; executing only a copy under OLE/macOS would leave the
+// originals behind. `ExternalDropPlan` keeps the performed action
+// and the execution effect apart so neither mistake is possible.
+// ---------------------------------------------------------------------------
+
+/// Set of actions an external drag source offers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DropActionMask(pub u32);
+
+impl DropActionMask {
+    pub const COPY: u32 = 1;
+    pub const MOVE: u32 = 2;
+    pub const LINK: u32 = 4;
+    pub const ASK: u32 = 8;
+    pub const PRIVATE: u32 = 16;
+
+    pub fn new(bits: u32) -> Self {
+        Self(bits & (Self::COPY | Self::MOVE | Self::LINK | Self::ASK | Self::PRIVATE))
+    }
+    pub fn copy_only() -> Self {
+        Self(Self::COPY)
+    }
+    pub fn contains(self, effect: DropEffect) -> bool {
+        let bit = match effect {
+            DropEffect::Copy => Self::COPY,
+            DropEffect::Move => Self::MOVE,
+            DropEffect::Link => Self::LINK,
+            DropEffect::None => return false,
+        };
+        self.0 & bit != 0
+    }
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    /// OLE `DROPEFFECT_*` allowed-effects / performed-effect bits
+    /// (copy 1, move 2, link 4; scroll 0x8000_0000 is not an action).
+    pub fn from_ole_dropeffect(bits: u32) -> Self {
+        Self::new(bits & 0x7)
+    }
+    pub fn to_ole_dropeffect(self) -> u32 {
+        self.0 & 0x7
+    }
+    /// Wayland `wl_data_device_manager.dnd_action` bits
+    /// (copy 1, move 2, ask 4; no link exists).
+    pub fn from_wayland_bits(bits: u32) -> Self {
+        let mut mask = 0;
+        if bits & 1 != 0 {
+            mask |= Self::COPY;
+        }
+        if bits & 2 != 0 {
+            mask |= Self::MOVE;
+        }
+        if bits & 4 != 0 {
+            mask |= Self::ASK;
+        }
+        Self(mask)
+    }
+    pub fn to_wayland_bits(self) -> u32 {
+        let mut bits = 0;
+        if self.0 & Self::COPY != 0 {
+            bits |= 1;
+        }
+        if self.0 & Self::MOVE != 0 {
+            bits |= 2;
+        }
+        if self.0 & Self::ASK != 0 {
+            bits |= 4;
+        }
+        bits
+    }
+    /// macOS `NSDragOperation` mask (copy 1, link 2, generic 4,
+    /// private 8, move 16, delete 32). Generic is treated as copy
+    /// (the destination decides, copy is the safe decision) and
+    /// delete is never accepted as a file-drop action.
+    pub fn from_ns_drag_operation(mask: u64) -> Self {
+        let mut bits = 0;
+        if mask & (1 | 4) != 0 {
+            bits |= Self::COPY;
+        }
+        if mask & 2 != 0 {
+            bits |= Self::LINK;
+        }
+        if mask & 8 != 0 {
+            bits |= Self::PRIVATE;
+        }
+        if mask & 16 != 0 {
+            bits |= Self::MOVE;
+        }
+        Self(bits)
+    }
+    pub fn to_ns_drag_operation(self) -> u64 {
+        let mut mask = 0u64;
+        if self.0 & Self::COPY != 0 {
+            mask |= 1;
+        }
+        if self.0 & Self::LINK != 0 {
+            mask |= 2;
+        }
+        if self.0 & Self::PRIVATE != 0 {
+            mask |= 8;
+        }
+        if self.0 & Self::MOVE != 0 {
+            mask |= 16;
+        }
+        mask
+    }
+    /// XDND action atom names from `XdndActionList`.
+    pub fn from_xdnd_action_names(names: &[&str]) -> Self {
+        let mut bits = 0;
+        for name in names {
+            bits |= match *name {
+                "XdndActionCopy" => Self::COPY,
+                "XdndActionMove" => Self::MOVE,
+                "XdndActionLink" => Self::LINK,
+                "XdndActionAsk" => Self::ASK,
+                "XdndActionPrivate" => Self::PRIVATE,
+                _ => 0,
+            };
+        }
+        Self(bits)
+    }
+    pub fn names(self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (bit, name) in [
+            (Self::COPY, "copy"),
+            (Self::MOVE, "move"),
+            (Self::LINK, "link"),
+            (Self::ASK, "ask"),
+            (Self::PRIVATE, "private"),
+        ] {
+            if self.0 & bit != 0 {
+                out.push(name);
+            }
+        }
+        out
+    }
+}
+
+/// Protocol an external drop arrived over; decides who deletes
+/// the originals on a Move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalDropProtocol {
+    Xdnd,
+    Wayland,
+    Ole,
+    NsDragging,
+    /// Shell drop with no negotiation (Windows `WM_DROPFILES`):
+    /// the shell already decided, and it decided copy.
+    ShellDrop,
+    Unknown,
+}
+
+impl ExternalDropProtocol {
+    /// True when the source deletes originals after we report a
+    /// successful Move (XDND/Wayland), so we execute a copy.
+    pub fn source_deletes_on_move(self) -> bool {
+        matches!(
+            self,
+            ExternalDropProtocol::Xdnd | ExternalDropProtocol::Wayland
+        )
+    }
+}
+
+/// Negotiate the performed action for an external drop.
+///
+/// Modifiers win when the source offered that action (Alt link,
+/// Ctrl copy, Shift move — the same rules as internal drags);
+/// otherwise the source's suggestion is honored when offered;
+/// otherwise copy when offered, else move, else link. Ask/Private
+/// suggestions resolve to copy: we never pop an action menu
+/// mid-drop, and copy is the non-destructive reading. No offered
+/// action at all is `None` (refuse the drop, report no action).
+pub fn negotiate_external_drop(
+    offered: DropActionMask,
+    suggested: Option<DropEffect>,
+    mods: DragModifiers,
+) -> DropEffect {
+    let wanted = if mods.alt || (mods.ctrl && mods.shift) {
+        Some(DropEffect::Link)
+    } else if mods.ctrl || mods.meta {
+        Some(DropEffect::Copy)
+    } else if mods.shift {
+        Some(DropEffect::Move)
+    } else {
+        None
+    };
+    if let Some(want) = wanted {
+        if offered.contains(want) {
+            return want;
+        }
+        // Modifier asked for an action the source never offered:
+        // fall through to the suggestion/default rather than
+        // performing an unoffered action or refusing outright.
+    }
+    if let Some(suggestion) = suggested {
+        if offered.contains(suggestion) {
+            return suggestion;
+        }
+    }
+    for fallback in [DropEffect::Copy, DropEffect::Move, DropEffect::Link] {
+        if offered.contains(fallback) {
+            return fallback;
+        }
+    }
+    DropEffect::None
+}
+
+/// A negotiated external drop: `plan` is what to execute,
+/// `performed` is the action to report to the source, and
+/// `source_deletes` says the source removes the originals itself
+/// (so `plan` executes Copy for a performed Move).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalDropPlan {
+    pub plan: DropPlan,
+    pub performed: DropEffect,
+    pub source_deletes: bool,
+}
+
+impl ExternalDropPlan {
+    pub fn is_legal(&self) -> bool {
+        self.plan.is_legal() && self.performed != DropEffect::None
+    }
+    /// Status text naming the performed action, not the execution
+    /// copy a source-deletes Move runs as.
+    pub fn describe(&self) -> String {
+        if self.performed == DropEffect::Move && self.plan.effect == DropEffect::Copy {
+            let mut text = self.plan.describe();
+            if let Some(rest) = text.strip_prefix("Copy ") {
+                text = format!("Move {rest}");
+            }
+            text
+        } else {
+            self.plan.describe()
+        }
+    }
+}
+
+/// Plan an external drop from the offered/suggested actions and
+/// the protocol's move semantics.
+pub fn plan_external_drop(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    offered: DropActionMask,
+    suggested: Option<DropEffect>,
+    mods: DragModifiers,
+    protocol: ExternalDropProtocol,
+) -> ExternalDropPlan {
+    let performed = negotiate_external_drop(offered, suggested, mods);
+    plan_external_drop_negotiated(
+        sources,
+        dest_dir,
+        performed,
+        protocol.source_deletes_on_move(),
+    )
+}
+
+/// Plan an external drop whose action is already negotiated
+/// (the platform event carries the performed action and whether
+/// the source deletes on Move).
+pub fn plan_external_drop_negotiated(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    performed: DropEffect,
+    source_deletes: bool,
+) -> ExternalDropPlan {
+    let execution = if performed == DropEffect::Move && source_deletes {
+        DropEffect::Copy
+    } else {
+        performed
+    };
+    // Validation follows the performed action: a Move onto the
+    // source's own folder is a no-op even though it executes as
+    // a copy while the source deletes the original.
+    let plan = plan_drop_validated(sources, dest_dir, execution, performed);
+    let performed = if plan.sources.is_empty() {
+        DropEffect::None
+    } else {
+        performed
+    };
+    ExternalDropPlan {
+        plan,
+        performed,
+        source_deletes: source_deletes && performed == DropEffect::Move,
+    }
 }
 
 /// Edge auto-scroll velocity (logical px per second, signed) for a
@@ -510,5 +835,121 @@ mod tests {
         // Clamped to count; degenerate inputs empty.
         assert_eq!(marquee_rows(0.0, 1e9, 0.0, 0.0, 28.0, 10), 0..10);
         assert_eq!(marquee_rows(0.0, 10.0, 0.0, 0.0, 0.0, 10), 0..0);
+    }
+
+    #[test]
+    fn external_action_mask_protocol_conversions() {
+        let mask = DropActionMask::from_ole_dropeffect(1 | 2 | 4 | 0x8000_0000);
+        assert!(mask.contains(DropEffect::Copy));
+        assert!(mask.contains(DropEffect::Move));
+        assert!(mask.contains(DropEffect::Link));
+        assert_eq!(mask.to_ole_dropeffect(), 7);
+        // Wayland has no link; ask round-trips.
+        let wayland = DropActionMask::from_wayland_bits(1 | 2 | 4);
+        assert_eq!(wayland.to_wayland_bits(), 7);
+        assert!(!wayland.contains(DropEffect::Link));
+        assert_eq!(
+            DropActionMask::new(DropActionMask::LINK).to_wayland_bits(),
+            0
+        );
+        // NSDragOperation: generic reads as copy, delete refused.
+        let ns = DropActionMask::from_ns_drag_operation(4 | 2 | 16 | 32);
+        assert!(ns.contains(DropEffect::Copy));
+        assert!(ns.contains(DropEffect::Link));
+        assert!(ns.contains(DropEffect::Move));
+        assert_eq!(ns.to_ns_drag_operation(), 1 | 2 | 16);
+        let xdnd = DropActionMask::from_xdnd_action_names(&[
+            "XdndActionCopy",
+            "XdndActionMove",
+            "XdndActionBogus",
+        ]);
+        assert_eq!(xdnd.names(), vec!["copy", "move"]);
+    }
+
+    #[test]
+    fn external_negotiation_modifiers_suggestion_offered_only() {
+        let both = DropActionMask::new(DropActionMask::COPY | DropActionMask::MOVE);
+        // Suggestion honored; modifiers override when offered.
+        assert_eq!(
+            negotiate_external_drop(both, Some(DropEffect::Move), mods(false, false, false)),
+            DropEffect::Move
+        );
+        assert_eq!(
+            negotiate_external_drop(both, Some(DropEffect::Move), mods(true, false, false)),
+            DropEffect::Copy
+        );
+        assert_eq!(
+            negotiate_external_drop(both, Some(DropEffect::Copy), mods(false, true, false)),
+            DropEffect::Move
+        );
+        // Unoffered actions are never performed: Shift+move against
+        // a copy-only source copies; a move suggestion against a
+        // copy-only source copies.
+        assert_eq!(
+            negotiate_external_drop(
+                DropActionMask::copy_only(),
+                Some(DropEffect::Move),
+                mods(false, true, false)
+            ),
+            DropEffect::Copy
+        );
+        // Ask/private-only and empty offers refuse.
+        assert_eq!(
+            negotiate_external_drop(
+                DropActionMask::new(DropActionMask::ASK),
+                None,
+                mods(false, false, false)
+            ),
+            DropEffect::None
+        );
+        assert_eq!(
+            negotiate_external_drop(DropActionMask::default(), None, mods(false, false, false)),
+            DropEffect::None
+        );
+        // Link only when offered.
+        let link = DropActionMask::new(DropActionMask::COPY | DropActionMask::LINK);
+        assert_eq!(
+            negotiate_external_drop(link, None, mods(false, false, true)),
+            DropEffect::Link
+        );
+    }
+
+    #[test]
+    fn external_move_source_deletes_vs_destination_moves() {
+        let src = [p("/a/f.txt")];
+        // XDND/Wayland: execute copy, report move, source deletes.
+        for protocol in [ExternalDropProtocol::Xdnd, ExternalDropProtocol::Wayland] {
+            let plan = plan_external_drop(
+                &src,
+                &p("/b"),
+                DropActionMask::new(DropActionMask::COPY | DropActionMask::MOVE),
+                Some(DropEffect::Move),
+                mods(false, false, false),
+                protocol,
+            );
+            assert_eq!(plan.performed, DropEffect::Move);
+            assert_eq!(plan.plan.effect, DropEffect::Copy);
+            assert!(plan.source_deletes);
+            assert_eq!(plan.describe(), "Move f.txt to b");
+        }
+        // OLE/macOS: destination performs the move itself.
+        for protocol in [ExternalDropProtocol::Ole, ExternalDropProtocol::NsDragging] {
+            let plan = plan_external_drop(
+                &src,
+                &p("/b"),
+                DropActionMask::new(DropActionMask::COPY | DropActionMask::MOVE),
+                Some(DropEffect::Move),
+                mods(false, false, false),
+                protocol,
+            );
+            assert_eq!(plan.plan.effect, DropEffect::Move);
+            assert!(!plan.source_deletes);
+        }
+        // A performed Move onto the source folder is still a no-op,
+        // even though XDND execution would be a copy.
+        let plan = plan_external_drop_negotiated(&src, &p("/a"), DropEffect::Move, true);
+        assert!(!plan.is_legal());
+        assert_eq!(plan.performed, DropEffect::None);
+        assert_eq!(plan.plan.rejected[0].1, DropReject::SameFolder);
     }
 }

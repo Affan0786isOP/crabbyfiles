@@ -194,3 +194,5 @@ tokens live in the OS keychain; access tokens stay in memory.
   refusal. No transport/auth/GUI or real-server proof yet.
 
 DSN/MDN: `crates/crabby-mail/src/dsn.rs` parses RFC 3464 delivery-status and RFC 3798 disposition notifications (bounded) and plans follow-ups against the sent set; permanent failures are never auto-resent and delayed notices are never final. Library/planner only; GUI surface and real-server proof owed.
+
+ARC: `crates/crabby-mail/src/arc.rs` parses RFC 8617 ARC header sets (AAR/AMS/ARC-Seal) and validates chain structure (instance sequencing, complete sets, cv= progression, From signed); trust and sealing planners are advisory only. No cryptographic signature verification, DNS, GUI banner, or real-server proof yet; a structurally valid chain is never treated as authenticated.

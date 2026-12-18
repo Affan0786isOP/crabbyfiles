@@ -1538,6 +1538,27 @@ def test_guest_agent(tmp):
         "echo \"$@\" >> \"$CRABBY_FAKE_WMCTRL_LOG\"; fi\n"
         "echo '0x1 0 host Title'\n")
     fake_wmctrl.chmod(0o755)
+    fake_swaymsg = bindir / "swaymsg"
+    fake_swaymsg.write_text(
+        "#!/bin/sh\n"
+        "if [ -n \"${CRABBY_FAKE_SWAYMSG_LOG:-}\" ]; then "
+        "echo \"$@\" >> \"$CRABBY_FAKE_SWAYMSG_LOG\"; fi\n"
+        "echo '{\"type\":\"root\"}'\n")
+    fake_swaymsg.chmod(0o755)
+    # Fake hyprctl: the fake agent copies enumerator output
+    # to the feed verbatim (the Rust producer owns parsing
+    # real `hyprctl clients -j` JSON), so this emits feed
+    # lines directly: two titled windows and one with an
+    # empty title for the unapplied path.
+    fake_hyprctl = bindir / "hyprctl"
+    fake_hyprctl.write_text(
+        "#!/bin/sh\n"
+        "if [ -n \"${CRABBY_FAKE_HYPRCTL_LOG:-}\" ]; then "
+        "echo \"$@\" >> \"$CRABBY_FAKE_HYPRCTL_LOG\"; fi\n"
+        "printf '514\\tHypr Title\\tfocused\\n'\n"
+        "printf '515\\t\\tfocused\\n'\n"
+        "printf '516\\tOther Window\\n'\n")
+    fake_hyprctl.chmod(0o755)
 
     script = ROOT / "packaging/guest-agent/crabby-guest-sync.sh"
     state = tmp / "guest-state"
@@ -1837,20 +1858,74 @@ def test_guest_agent(tmp):
           f"guest sync window-control wayland title-matched, "
           f"absent id unapplied rc{proc.returncode} "
           f"({proc.stderr.strip()})")
-    # Hyprland feed ids do not map: counted unapplied,
-    # state still advances, nothing guessed at.
+    # Hyprland feed: title-matched apply via the agent.
+    # Feed ids are folded addresses, so the sync loop
+    # resolves each id to its exact feed title (fake
+    # hyprctl output copied to the feed by the fake agent:
+    # 514 "Hypr Title", 515 empty title, 516 "Other
+    # Window") and passes it with --title plus the hyprctl
+    # override as --hyprctl-bin; wmctrl/swaymsg are never
+    # invoked. Id 999 (absent) and 515 (empty title) are
+    # counted unapplied and never reach the agent. State
+    # still advances past all four.
+    wc_log.write_text("")
+    wmctrl_log.write_text("")
+    swaymsg_log = tmp / "fake-swaymsg.log"
+    swaymsg_log.write_text("")
+    hyprctl_log = tmp / "fake-hyprctl.log"
+    hyprctl_log.write_text("")
+    henv = dict(cenv)
+    henv["CRABBY_FAKE_SWAYMSG_LOG"] = str(swaymsg_log)
+    henv["CRABBY_FAKE_HYPRCTL_LOG"] = str(hyprctl_log)
+    henv["CRABBY_GUEST_SWAYMSG_BIN"] = str(fake_swaymsg)
+    henv["CRABBY_GUEST_HYPRCTL_BIN"] = str(fake_hyprctl)
     hstate = tmp / "guest-state-control-hypr"
     hstate.mkdir()
     (hstate / "window-control.seam").write_text(
-        "#session sess-3\n1\tfocus\t46\n")
+        "#session sess-6\n1\tfocus\t514\n2\tclose\t516\n"
+        "3\tfocus\t999\n4\tclose\t515\n")
     proc = run([str(script), "--once", "--execute",
                 "--state-dir", str(hstate), "--feed", "hyprland",
                 "--clipboard", "none", "--drag-drop", "none",
-                "--agent-bin", str(fake_agent)], env=cenv)
-    check("unapplied" in proc.stderr
+                "--agent-bin", str(fake_agent)], env=henv)
+    check(proc.returncode == 0
+          and "window-control --apply hyprland --request focus:514 "
+              f"--title Hypr Title --hyprctl-bin {fake_hyprctl} "
+              "--execute" in wc_log.read_text()
+          and "window-control --apply hyprland --request close:516 "
+              f"--title Other Window --hyprctl-bin {fake_hyprctl} "
+              "--execute" in wc_log.read_text()
+          and "999" not in wc_log.read_text()
+          and "515" not in wc_log.read_text()
+          and "2 request(s) unapplied" in proc.stderr
+          and wmctrl_log.read_text() == ""
+          and swaymsg_log.read_text() == ""
+          and "clients -j" in hyprctl_log.read_text()
           and (hstate / "window-control.applied").read_text()
-          == "sess-3 1\n",
-          "guest sync window-control hyprland counted unapplied")
+          == "sess-6 4\n",
+          f"guest sync window-control hyprland title-matched, "
+          f"absent/empty unapplied, no wmctrl/swaymsg "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    # Hyprland absent id / empty title alone: counted
+    # unapplied, agent window-control never called, state
+    # still advances, nothing guessed at.
+    wc_log.write_text("")
+    hstate2 = tmp / "guest-state-control-hypr-unapplied"
+    hstate2.mkdir()
+    (hstate2 / "window-control.seam").write_text(
+        "#session sess-7\n1\tfocus\t999\n2\tclose\t515\n")
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(hstate2), "--feed", "hyprland",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)], env=henv)
+    check(proc.returncode == 0
+          and wc_log.read_text() == ""
+          and "2 request(s) unapplied" in proc.stderr
+          and (hstate2 / "window-control.applied").read_text()
+          == "sess-7 2\n",
+          f"guest sync window-control hyprland absent/empty "
+          f"unapplied, agent not called rc{proc.returncode} "
+          f"({proc.stderr.strip()})")
     for bad in (["--bogus"], ["--once", "--once"],
                 ["--interval-ms", "5"], ["--feed", "bogus"],
                 ["--clipboard", "bogus"],

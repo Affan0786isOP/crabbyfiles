@@ -455,3 +455,5 @@ Nothing auto-resends, suppresses, or deletes; a displayed MDN is
 labelled as display evidence, never proof of reading. Honest
 limits: library/planner only, no GUI bounce surface yet, no
 real-server DSN corpus proof.
+
+ARC chain validation/planning (RFC 8617, structure only, signatures unverified) lives in `src/arc.rs`; see `GAPS.md`.
