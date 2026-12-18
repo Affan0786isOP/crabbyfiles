@@ -17,6 +17,15 @@
 //! keeps the facade from planting secrets in history and
 //! closes the dedupe oracle (a guessed secret returning the
 //! pre-existing entry's id would confirm it was present).
+//! Nor may they `pin` an effective-sensitive entry: pinning
+//! exempts an entry from the cap, the byte budget and
+//! retention pruning, so it would let an agent keep a secret
+//! in memory indefinitely (unpinning one stays allowed).
+//! An unpin that would make cap/budget enforcement evict
+//! entries is refused instead of silently destroying them,
+//! and `health` totals cover non-sensitive entries only, so
+//! its plain-read classification cannot leak how many
+//! sensitive entries exist or how large they are.
 //! Audit details never contain entry text. Library facade
 //! only, not a network service.
 
@@ -92,11 +101,20 @@ pub struct EntryView {
 /// Counts/posture only; see `AgentApi::health`. Deliberately
 /// has no sensitive-entry count (that stays behind the
 /// sensitive classification of `stats`) and no content/path.
+/// The totals below cover *non-sensitive* entries only
+/// (effective sensitivity): folding sensitive entries in
+/// would let a plain-read caller infer their count and size
+/// from the totals, or from how the totals move when a
+/// secret is copied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Health {
+    /// Non-sensitive entries.
     pub total: usize,
+    /// Pinned non-sensitive entries.
     pub pinned: usize,
+    /// Text bytes of non-sensitive entries.
     pub total_bytes: usize,
+    /// Text bytes of unpinned non-sensitive entries.
     pub unpinned_bytes: usize,
     pub byte_budget: usize,
     pub entry_cap: usize,
@@ -299,11 +317,11 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "pin",
-                description: "Pin or unpin an entry by id",
+                description: "Pin or unpin an entry by id (sensitive entries cannot be pinned; an unpin that would evict is refused)",
                 allowed: self.permissions.can_control,
                 requires_confirmation: false,
                 reason: if self.permissions.can_control {
-                    "allowed".into()
+                    "allowed; sensitive entries cannot be pinned".into()
                 } else {
                     "permission denied: agent has read-only access".into()
                 },
@@ -317,7 +335,7 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "health",
-                description: "Counts, caps and masking posture (no content, no sensitive count)",
+                description: "Non-sensitive counts, caps and masking posture (no content, sensitive entries excluded from totals)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -515,7 +533,22 @@ impl AgentApi {
 
     /// Pin/unpin one entry. Control permission required;
     /// reversible, so no confirmation, but always audited.
-    /// Unpinning re-enforces the cap/budget in the model.
+    ///
+    /// Two refusals keep that "reversible, no confirmation"
+    /// stance honest:
+    /// - Pinning an effective-sensitive entry (flag OR
+    ///   re-detection) is refused: pinned entries are exempt
+    ///   from the cap, the byte budget and retention pruning,
+    ///   so an agent must not be able to keep a secret in
+    ///   memory indefinitely. Unpinning one is allowed (it
+    ///   only shortens retention) but cannot be undone by an
+    ///   agent, and the audit undo note says so.
+    /// - Unpinning re-enforces the cap/budget in the model,
+    ///   which can evict the oldest unpinned entries. If it
+    ///   would evict anything, the unpin is refused with no
+    ///   state changed rather than silently destroying
+    ///   entries the caller never named (and breaking the
+    ///   undo the bus offers for pin).
     pub fn pin(&mut self, id: u64, pinned: bool, now: i64) -> Result<bool, String> {
         if !self.permissions.can_control {
             self.log(
@@ -527,18 +560,75 @@ impl AgentApi {
             );
             return Err("permission denied: agent has read-only access".into());
         }
-        match self.history.set_pin(id, pinned) {
-            Some(state) => {
+        let Some(entry) = self.history.get(id) else {
+            self.log(
+                now,
+                "pin",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        let sensitive = Self::effective_sensitive(entry);
+        if pinned && sensitive {
+            self.log(
+                now,
+                "pin",
+                format!("entry {id}: refused, sensitive entries cannot be pinned by agents"),
+                false,
+                "no state changed",
+            );
+            return Err("refused: sensitive entries cannot be pinned by agents".into());
+        }
+        if !pinned {
+            // Probe on a clone so the model's own cap/budget
+            // enforcement decides what would be evicted,
+            // instead of replicating that logic here.
+            let mut probe = self.history.clone();
+            probe.set_pin(id, false);
+            let evicted = self.history.entries.len() - probe.entries.len();
+            if evicted > 0 {
                 self.log(
                     now,
                     "pin",
-                    format!("entry {id} {}", if state { "pinned" } else { "unpinned" }),
+                    format!(
+                        "entry {id}: refused, unpinning would evict {evicted} entr{}",
+                        if evicted == 1 { "y" } else { "ies" }
+                    ),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "refused: unpinning entry {id} would evict {evicted} entr{} \
+                     over the history cap/byte budget; delete or clear entries first",
+                    if evicted == 1 { "y" } else { "ies" }
+                ));
+            }
+        }
+        match self.history.set_pin(id, pinned) {
+            Some(state) => {
+                let undo_note = if sensitive && !state {
+                    "sensitive entries cannot be re-pinned by agents".to_string()
+                } else {
+                    format!("pin entry {id} to {} to undo", !state)
+                };
+                self.log(
+                    now,
+                    "pin",
+                    format!(
+                        "entry {id} {}{}",
+                        if state { "pinned" } else { "unpinned" },
+                        if sensitive { " (sensitive)" } else { "" }
+                    ),
                     true,
-                    &format!("pin entry {id} to {} to undo", !state),
+                    &undo_note,
                 );
                 Ok(state)
             }
             None => {
+                // Unreachable: existence was checked above and
+                // nothing removed the entry since.
                 self.log(
                     now,
                     "pin",
@@ -569,26 +659,45 @@ impl AgentApi {
     }
 
     /// Read-only health/posture summary: counts, caps and
-    /// masking posture only — never content, never the
-    /// sensitive count, never paths. Read permission
-    /// required; discloses nothing sensitive, so (like
-    /// `list`) it is not audited.
+    /// masking posture only — never content, never paths,
+    /// and sensitive entries are excluded from every total
+    /// (not just from a dedicated count), so a plain-read
+    /// caller cannot infer how many sensitive entries exist
+    /// or how large they are, directly or from how the
+    /// totals move. Full totals stay behind `stats`. Read
+    /// permission required; discloses nothing sensitive, so
+    /// (like `list`) it is not audited.
     pub fn health(&self) -> Result<Health, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read clipboard history".into());
         }
-        let stats = self.history.stats();
-        Ok(Health {
-            total: stats.total,
-            pinned: stats.pinned,
-            total_bytes: stats.total_bytes,
-            unpinned_bytes: stats.unpinned_bytes,
-            byte_budget: stats.byte_budget,
+        let mut health = Health {
+            total: 0,
+            pinned: 0,
+            total_bytes: 0,
+            unpinned_bytes: 0,
+            // Config, not entry-derived: safe to disclose.
+            byte_budget: self.history.stats().byte_budget,
             entry_cap: self.history.cap,
             audit_dropped: self.audit_dropped,
             sensitive_masked_in_list: true,
             sensitive_never_stored: true,
-        })
+        };
+        for entry in self
+            .history
+            .entries
+            .iter()
+            .filter(|e| !Self::effective_sensitive(e))
+        {
+            health.total += 1;
+            health.total_bytes = health.total_bytes.saturating_add(entry.text.len());
+            if entry.pinned {
+                health.pinned += 1;
+            } else {
+                health.unpinned_bytes = health.unpinned_bytes.saturating_add(entry.text.len());
+            }
+        }
+        Ok(health)
     }
 
     /// Counts/byte totals only; sensitive entries contribute
@@ -933,7 +1042,9 @@ mod tests {
     fn health_is_counts_and_posture_only() {
         let api = AgentApi::new(demo_history(1_797_372_330), AgentPermissions::default());
         let h = api.health().unwrap();
-        assert_eq!(h.total, 9);
+        // Demo history has 9 entries, 1 sensitive: health
+        // totals cover the 8 non-sensitive ones only.
+        assert_eq!(h.total, 8);
         assert_eq!(h.pinned, 2);
         assert!(h.sensitive_masked_in_list);
         assert!(h.sensitive_never_stored);
@@ -954,6 +1065,131 @@ mod tests {
             .unwrap();
         assert!(action.allowed);
         assert!(!action.requires_confirmation);
+    }
+
+    #[test]
+    fn pin_refuses_effective_sensitive_but_unpin_is_allowed() {
+        let secret = ["ghp", "_1234567890abcdef"].concat();
+        // Flagged, unflagged (re-detection), and
+        // flagged-but-undetected entries are all refused.
+        for tamper in ["flagged", "unflagged", "flag-only"] {
+            let mut history = History::new(50);
+            let text = if tamper == "flag-only" {
+                "ordinary looking note"
+            } else {
+                &secret
+            };
+            let id = match history.add(text, Source::Captured, 10) {
+                AddOutcome::Added(id) => id,
+                other => panic!("unexpected {other:?}"),
+            };
+            match tamper {
+                "unflagged" => history.entries[0].sensitive = false,
+                "flag-only" => history.entries[0].sensitive = true,
+                _ => {}
+            }
+            let mut api = AgentApi::new(history, perms(true, false, true, true));
+            let err = api.pin(id, true, 100).unwrap_err();
+            assert!(err.contains("sensitive"), "{tamper}: {err}");
+            assert!(!api.history.get(id).unwrap().pinned, "{tamper}");
+            assert!(!api.audit().last().unwrap().ok, "{tamper}");
+            // Unpinning (a no-op here) stays allowed.
+            assert!(!api.pin(id, false, 101).unwrap(), "{tamper}");
+            for entry in api.audit() {
+                assert!(!entry.detail.contains("ghp_"), "{}", entry.detail);
+            }
+        }
+        // A secret pinned outside the facade (GUI/hand-built)
+        // can be unpinned by an agent, but not re-pinned, and
+        // the audit undo note must not claim otherwise.
+        let mut history = History::new(50);
+        let id = match history.add(&secret, Source::Captured, 10) {
+            AddOutcome::Added(id) => id,
+            other => panic!("unexpected {other:?}"),
+        };
+        history.set_pin(id, true);
+        let mut api = AgentApi::new(history, perms(true, false, true, true));
+        assert!(!api.pin(id, false, 100).unwrap());
+        assert!(!api.history.get(id).unwrap().pinned);
+        let unpin = api.audit().last().unwrap();
+        assert!(unpin.detail.contains("sensitive"), "{}", unpin.detail);
+        assert!(
+            unpin.undo_note.contains("cannot be re-pinned"),
+            "{}",
+            unpin.undo_note
+        );
+        assert!(api.pin(id, true, 101).is_err());
+        assert!(!api.history.get(id).unwrap().pinned);
+    }
+
+    #[test]
+    fn unpin_that_would_evict_is_refused_without_state_change() {
+        // Cap 2: two unpinned entries plus a pinned oldest.
+        // Unpinning the oldest would put 3 over the cap and
+        // evict it; the facade must refuse, not destroy it.
+        let mut history = History::new(2);
+        let oldest = match history.add("oldest note", Source::Manual, 10) {
+            AddOutcome::Added(id) => id,
+            other => panic!("unexpected {other:?}"),
+        };
+        history.add("middle note", Source::Manual, 20);
+        history.set_pin(oldest, true);
+        history.add("newest note", Source::Manual, 30);
+        assert_eq!(history.entries.len(), 3);
+        let mut api = AgentApi::new(history, perms(true, false, true, true));
+        let err = api.pin(oldest, false, 100).unwrap_err();
+        assert!(err.contains("evict 1 entry"), "{err}");
+        assert_eq!(api.history.entries.len(), 3);
+        assert!(api.history.get(oldest).unwrap().pinned);
+        assert!(!api.audit().last().unwrap().ok);
+        // Once room exists the same unpin succeeds and evicts
+        // nothing.
+        let newest = api
+            .history
+            .entries
+            .iter()
+            .find(|e| e.text == "newest note")
+            .unwrap()
+            .id;
+        api.delete(newest, true, 101).unwrap();
+        assert!(!api.pin(oldest, false, 102).unwrap());
+        assert_eq!(api.history.entries.len(), 2);
+        assert!(api.history.get(oldest).is_some());
+    }
+
+    #[test]
+    fn health_totals_exclude_sensitive_entries_entirely() {
+        // Health must be identical with and without sensitive
+        // entries (flagged or flag-cleared, pinned or not), so
+        // a plain-read caller learns neither their count nor
+        // their size, directly or by watching totals move.
+        let secret = ["ghp", "_1234567890abcdef"].concat();
+        let mut plain = History::new(50);
+        plain.add("ordinary note", Source::Manual, 10);
+        plain.add("pinned note", Source::Manual, 20);
+        let pinned_id = plain.entries[0].id;
+        plain.set_pin(pinned_id, true);
+        let baseline = AgentApi::new(plain.clone(), AgentPermissions::default())
+            .health()
+            .unwrap();
+        assert_eq!((baseline.total, baseline.pinned), (2, 1));
+        assert_eq!(
+            baseline.total_bytes,
+            "ordinary note".len() + "pinned note".len()
+        );
+        assert_eq!(baseline.unpinned_bytes, "ordinary note".len());
+
+        let mut with_secret = plain;
+        with_secret.add(&secret, Source::Captured, 30);
+        let secret_id = with_secret.entries[0].id;
+        with_secret.set_pin(secret_id, true); // pinned secret
+        with_secret.entries[0].sensitive = false; // tampered flag
+        with_secret.add("password: hunter2hunter2", Source::Captured, 40);
+        let api = AgentApi::new(with_secret, AgentPermissions::default());
+        assert_eq!(api.health().unwrap(), baseline);
+        // Full totals remain available via stats.
+        assert_eq!(api.stats().unwrap().sensitive, 2);
+        assert_eq!(api.stats().unwrap().total, 4);
     }
 
     #[test]

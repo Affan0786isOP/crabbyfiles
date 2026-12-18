@@ -512,9 +512,11 @@ app, the testing still owed before the app can be called done.
 - [ ] Leap-1 bundle end gate (coordinator verifies):
       i18n locale flags, paint.health verb, screenshot
       trios, fmt/test gate; desktop MimeType/%F open
-      proof — CLI currently rejects bare file arguments,
-      so positional-open handling must land before the
-      association registration ships
+      proof on a real desktop — positional-open handling
+      has landed (bare PATH / --open, '=' in path kept,
+      duplicate file refused, unit-tested), so what
+      remains is proving the association registration
+      end to end before it ships
 - [ ] Standard end gate for the completed app
 - [ ] IME composition on real Windows/Mac input methods
 - [ ] Stylus pressure/tilt on real hardware if claimed
