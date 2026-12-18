@@ -795,6 +795,228 @@ pub fn audit_catalog() -> Vec<String> {
     problems
 }
 
+// ---------------------------------------------------------- nav history
+
+/// Browser-style back/forward history over core page ids, so
+/// Alt+Left / Alt+Right in Settings retraces the pages the user
+/// actually opened (search hit -> page -> related page) instead
+/// of dumping them back at the sidebar. Only real catalog pages
+/// can enter; visiting truncates the forward stack, revisiting
+/// the current page is a no-op, and the stack is bounded.
+pub const MAX_SETTINGS_NAV: usize = 50;
+pub const SETTINGS_NAV_HEADER: &str = "crabby-settings-nav\t1";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingsNavHistory {
+    entries: Vec<String>,
+    /// Index of the current entry; `entries.len()` when empty.
+    cursor: usize,
+}
+
+impl SettingsNavHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn current(&self) -> Option<&'static CorePage> {
+        self.entries.get(self.cursor).and_then(|id| page_by_id(id))
+    }
+    pub fn can_back(&self) -> bool {
+        self.cursor > 0 && !self.entries.is_empty()
+    }
+    pub fn can_forward(&self) -> bool {
+        self.cursor + 1 < self.entries.len()
+    }
+    pub fn entries(&self) -> &[String] {
+        &self.entries
+    }
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Record opening `page_id`. Unknown ids and re-opening the
+    /// current page change nothing (returns false).
+    pub fn visit(&mut self, page_id: &str) -> bool {
+        if page_by_id(page_id).is_none() {
+            return false;
+        }
+        if self
+            .entries
+            .get(self.cursor)
+            .is_some_and(|id| id == page_id)
+        {
+            return false;
+        }
+        self.entries.truncate(self.cursor + 1);
+        if self.entries.is_empty() {
+            self.cursor = 0;
+        } else {
+            self.cursor += 1;
+        }
+        self.entries.push(page_id.to_string());
+        if self.entries.len() > MAX_SETTINGS_NAV {
+            let excess = self.entries.len() - MAX_SETTINGS_NAV;
+            self.entries.drain(..excess);
+            self.cursor -= excess;
+        }
+        true
+    }
+
+    pub fn back(&mut self) -> Option<&'static CorePage> {
+        if !self.can_back() {
+            return None;
+        }
+        self.cursor -= 1;
+        self.current()
+    }
+    pub fn forward(&mut self) -> Option<&'static CorePage> {
+        if !self.can_forward() {
+            return None;
+        }
+        self.cursor += 1;
+        self.current()
+    }
+
+    /// Breadcrumb for the current page: bundle, host category
+    /// page title chain as display strings ("System > Display").
+    /// Category label comes from the catalog page itself so the
+    /// crumb can never name a page that does not exist.
+    pub fn breadcrumb(&self) -> Option<String> {
+        let page = self.current()?;
+        Some(format!("{} > {}", page.bundle.label(), page.title))
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from(SETTINGS_NAV_HEADER);
+        out.push('\n');
+        out.push_str(&format!("cursor\t{}\n", self.cursor));
+        for id in &self.entries {
+            out.push_str(id);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Tolerant bounded parse: header required, unknown page ids
+    /// dropped, cursor clamped into range. A corrupt file yields
+    /// an empty history, never a panic or a phantom page.
+    pub fn deserialize(text: &str) -> SettingsNavHistory {
+        let mut nav = SettingsNavHistory::new();
+        let mut lines = text.lines();
+        match lines.next() {
+            Some(h) if h == SETTINGS_NAV_HEADER => {}
+            _ => return nav,
+        }
+        let mut cursor: Option<usize> = None;
+        for line in lines.take(MAX_SETTINGS_NAV * 4) {
+            if let Some(rest) = line.strip_prefix("cursor\t") {
+                cursor = rest.trim().parse::<usize>().ok();
+                continue;
+            }
+            let id = line.trim();
+            if page_by_id(id).is_some() && nav.entries.len() < MAX_SETTINGS_NAV {
+                nav.entries.push(id.to_string());
+            }
+        }
+        nav.cursor = match (cursor, nav.entries.len()) {
+            (_, 0) => 0,
+            (Some(c), len) => c.min(len - 1),
+            (None, len) => len - 1,
+        };
+        nav
+    }
+}
+
+// ------------------------------------------------------ typo-tolerant search
+
+/// Bounded Damerau-Levenshtein distance: returns `None` as soon as the
+/// distance provably exceeds `max`, so typo search over the
+/// catalog stays trivially cheap and long inputs cannot blow up.
+pub fn edit_distance(a: &str, b: &str, max: usize) -> Option<usize> {
+    let a: Vec<char> = a.chars().take(64).collect();
+    let b: Vec<char> = b.chars().take(64).collect();
+    if a.len().abs_diff(b.len()) > max {
+        return None;
+    }
+    let mut prev2: Vec<usize> = vec![0; b.len() + 1];
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur: Vec<usize> = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        let mut row_min = cur[0];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+            // Adjacent transposition ("dispaly") is the most
+            // common typo class; it costs 1, not 2.
+            if i > 0 && j > 0 && *ca == b[j - 1] && a[i - 1] == *cb {
+                cur[j + 1] = cur[j + 1].min(prev2[j - 1] + 1);
+            }
+            row_min = row_min.min(cur[j + 1]);
+        }
+        if row_min > max {
+            return None;
+        }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let d = prev[b.len()];
+    (d <= max).then_some(d)
+}
+
+/// "Did you mean" fallback for Settings search: only meaningful
+/// when [`search_pages`] found nothing. Each query token must be
+/// within a small edit distance of a title/keyword/id word
+/// (distance budget grows with token length; 1-3 letter tokens
+/// must match exactly, so "usb" never fuzzy-matches noise).
+/// Ranked by total distance, then catalog order.
+pub fn search_pages_typo(query: &str) -> Vec<&'static CorePage> {
+    use crate::settings_bundle::fold;
+    let tokens: Vec<String> = fold(&query.chars().take(512).collect::<String>())
+        .split_whitespace()
+        .take(8)
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() || tokens.iter().any(|t| t.chars().count() < 4) {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, usize, &CorePage)> = CORE_PAGES
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let hay = format!("{} {} {}", fold(p.title), fold(p.keywords), p.id);
+            let words: Vec<&str> = hay
+                .split(|c: char| c.is_whitespace() || c == '.' || c == '-' || c == '/')
+                .filter(|w| !w.is_empty())
+                .collect();
+            let mut total = 0usize;
+            for tok in &tokens {
+                let budget = if tok.chars().count() >= 8 { 2 } else { 1 };
+                // A word the token prefixes (or vice versa) is a
+                // near miss worth 1, e.g. "bluetoot" -> bluetooth.
+                let best = words
+                    .iter()
+                    .filter_map(|w| {
+                        if w.starts_with(tok.as_str()) || tok.starts_with(w) {
+                            Some(1)
+                        } else {
+                            edit_distance(tok, w, budget)
+                        }
+                    })
+                    .min()?;
+                if best == 0 {
+                    // Exact token would have been found by
+                    // search_pages; still allow it here so a
+                    // multi-token query with one typo works.
+                }
+                total += best;
+            }
+            Some((total, i, p))
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, p)| p).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,5 +1092,75 @@ mod tests {
         assert_eq!(once, thrice);
         // Word-prefix: "print" finds Printers first.
         assert_eq!(search_pages("print")[0].id, "devices.printers");
+    }
+}
+
+#[cfg(test)]
+mod leap3_tests {
+    use super::*;
+
+    #[test]
+    fn leap3_nav_history_back_forward_and_truncation() {
+        let mut nav = SettingsNavHistory::new();
+        assert_eq!(nav.current(), None);
+        assert!(!nav.can_back() && !nav.can_forward());
+        assert!(!nav.visit("system.nope"));
+        assert!(nav.visit("system.display"));
+        assert!(!nav.visit("system.display")); // re-open is a no-op
+        assert!(nav.visit("devices.bluetooth"));
+        assert!(nav.visit("network.wifi-ethernet"));
+        assert_eq!(
+            nav.breadcrumb().unwrap(),
+            "Network & internet > Wi-Fi & Ethernet"
+        );
+        assert_eq!(nav.back().unwrap().id, "devices.bluetooth");
+        assert_eq!(nav.back().unwrap().id, "system.display");
+        assert!(!nav.can_back());
+        assert_eq!(nav.back(), None);
+        assert_eq!(nav.forward().unwrap().id, "devices.bluetooth");
+        // Visiting from mid-stack truncates the forward entries.
+        assert!(nav.visit("apps.defaults"));
+        assert!(!nav.can_forward());
+        assert_eq!(nav.entries().len(), 3);
+        // Bound: oldest entries drain, cursor stays on current.
+        let mut nav = SettingsNavHistory::new();
+        for i in 0..(MAX_SETTINGS_NAV + 10) {
+            nav.visit(CORE_PAGES[i % CORE_PAGES.len()].id);
+        }
+        assert!(nav.entries().len() <= MAX_SETTINGS_NAV);
+        assert!(nav.current().is_some());
+        // Persistence round-trip + corrupt-file tolerance.
+        let back = SettingsNavHistory::deserialize(&nav.serialize());
+        assert_eq!(back.entries(), nav.entries());
+        assert_eq!(back.cursor(), nav.cursor());
+        let corrupt = SettingsNavHistory::deserialize(
+            "crabby-settings-nav\t1\ncursor\t99\nsystem.display\nbogus.page\n",
+        );
+        assert_eq!(corrupt.current().unwrap().id, "system.display");
+        assert!(SettingsNavHistory::deserialize("junk").entries().is_empty());
+    }
+
+    #[test]
+    fn leap3_typo_search_fallback() {
+        // Exact search misses these; typo fallback finds them.
+        assert!(search_pages("bluetoth").is_empty());
+        assert_eq!(search_pages_typo("bluetoth")[0].id, "devices.bluetooth");
+        assert_eq!(search_pages_typo("dispaly")[0].id, "system.display");
+        assert_eq!(
+            search_pages_typo("notifcations")[0].id,
+            "system.notifications"
+        );
+        // Multi-token with one typo still lands.
+        assert!(search_pages_typo("wifi ethrnet")
+            .iter()
+            .any(|p| p.id == "network.wifi-ethernet"));
+        // Short/garbage queries stay empty (no fuzzy noise).
+        assert!(search_pages_typo("usb").is_empty());
+        assert!(search_pages_typo("zzzzqqqq").is_empty());
+        assert!(search_pages_typo("").is_empty());
+        // Bounded distance primitive.
+        assert_eq!(edit_distance("bluetooth", "bluetoth", 1), Some(1));
+        assert_eq!(edit_distance("abc", "xyz", 1), None);
+        assert_eq!(edit_distance("", "", 0), Some(0));
     }
 }
