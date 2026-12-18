@@ -85,6 +85,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
+use crabby_shell::config_watch::{ConfigReload, ConfigWatcher, CONFIG_POLL_MS};
 use crabby_shell::core::{
     approvals_path, desktop_layout_path, launch_history_path, shortcuts_path, spatial_next,
     taskbar_capacity, taskbar_overflow, ApprovalDecision, ApprovalInbox, ApprovalRequest,
@@ -296,9 +297,15 @@ struct Shell {
     /// (`ext.multitasking.alt_tab.*` overrides), cached at
     /// startup and refreshed whenever this process applies a
     /// Settings write that can change them (ext row confirm,
-    /// profile apply). External edits to the
-    /// config file land on restart, like switcher prefs.
+    /// profile apply) or the config watcher reports an
+    /// external edit to the settings file.
     alt_tab_prefs: AltTabPrefs,
+    /// Live reload of the shared settings document: polls
+    /// for external edits (another app, an agent, a text
+    /// editor) and applies them without a restart. Own
+    /// saves reload silently (values diff-equal).
+    config_watch: ConfigWatcher,
+    last_config_poll: Instant,
     /// True when the strip was opened by an Alt/Super chord:
     /// only then does modifier release commit (a strip opened
     /// from Search commits on Enter/click, so releasing keys
@@ -478,6 +485,8 @@ impl Shell {
                 let cfg = settings::load_config_file();
                 AltTabPrefs::from_overrides(|k| cfg.get_string(k))
             },
+            config_watch: ConfigWatcher::new(Settings::file_path()),
+            last_config_poll: Instant::now(),
             switcher_prefs: {
                 let mut prefs = SwitcherPrefs::load_from(&switcher::prefs_path(&data_dir()));
                 // QA seeds only; not persisted until a chip click.
@@ -947,6 +956,58 @@ impl Shell {
         self.alt_tab_prefs = AltTabPrefs::from_overrides(|k| cfg.get_string(k));
     }
 
+    /// Poll the shared settings file for external edits and
+    /// apply them live. Returns true when live state
+    /// changed (redraw). Deferred while a confirmation
+    /// dialog is open so values never change under it; a
+    /// corrupt/deleted file keeps current settings and says
+    /// so in the status line instead of resetting anything.
+    /// The shell's own saves arrive here too and diff-equal
+    /// against live state, so they apply silently.
+    fn poll_config_reload(&mut self) -> bool {
+        if self.last_config_poll.elapsed() < Duration::from_millis(CONFIG_POLL_MS) {
+            return false;
+        }
+        self.last_config_poll = Instant::now();
+        self.poll_config_reload_at(now_ms())
+    }
+
+    fn poll_config_reload_at(&mut self, now_ms: u64) -> bool {
+        let defer = self.pending_confirm.is_some();
+        match self.config_watch.poll(now_ms, defer) {
+            None => false,
+            Some(ConfigReload::Changed(cfg)) => {
+                let new_settings = Settings::from_config(&cfg);
+                let new_alt_tab = AltTabPrefs::from_overrides(|k| cfg.get_string(k));
+                if new_settings == self.settings && new_alt_tab == self.alt_tab_prefs {
+                    return false;
+                }
+                self.settings = new_settings;
+                self.alt_tab_prefs = new_alt_tab;
+                // QA theme override wins over the file, same
+                // precedence as startup.
+                if !matches!(
+                    std::env::var("CRABBY_SHELL_THEME").as_deref(),
+                    Ok("light" | "dark" | "glass")
+                ) {
+                    self.theme = theme_for(&self.settings.theme);
+                }
+                self.settings.publish_density();
+                self.snapshot = settings::snapshot();
+                self.status = "Settings reloaded (changed on disk)".into();
+                true
+            }
+            Some(ConfigReload::Corrupt { detail }) => {
+                self.status = detail;
+                true
+            }
+            Some(ConfigReload::Deleted) => {
+                self.status = "Settings file deleted on disk; keeping current settings".into();
+                true
+            }
+        }
+    }
+
     fn begin_switcher(&mut self, reverse: bool, modifier_held: bool, scope: Option<SwitcherScope>) {
         if !self.alt_tab_prefs.enabled {
             self.status = "Alt-Tab switcher is off in Settings (Multitasking)".into();
@@ -1118,6 +1179,7 @@ impl Shell {
         self.settings.publish_density();
         self.snapshot = settings::snapshot();
         self.refresh_alt_tab_prefs();
+        self.config_watch.note_current();
         self.profiles.mark_active(name);
         let _ = self
             .profiles
@@ -4332,8 +4394,15 @@ fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         // as details (never a fake live thumbnail). With
         // thumbnails off in Settings the plate collapses to
         // icon + title only, matching the preference label.
-        let show_thumbnails = shell.alt_tab_prefs.show_thumbnails;
-        let plate = Rect::new(tx + 8.0, ty + 8.0, tw - 16.0, 58.0);
+        let show_thumbnails = layout.geometry.show_thumbnails;
+        // Plate size is the thumbnail-width preference itself
+        // (StripLayout geometry), not a fixed inset box.
+        let plate = Rect::new(
+            tx + switcher::PLATE_INSET,
+            ty + switcher::PLATE_INSET,
+            layout.geometry.plate_w,
+            layout.geometry.plate_h,
+        );
         p.rounded_rect(plate, 8.0, pal.panel);
         p.border(plate, 8.0, 1.0, pal.border);
         let initial = tile
@@ -4403,7 +4472,7 @@ fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p,
             &text.fit(&tile.title, 13.5, tw - 20.0),
             tx + 10.0,
-            ty + 88.0,
+            ty + layout.geometry.title_baseline(),
             13.5,
             pal.text,
         );
@@ -4421,7 +4490,7 @@ fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p,
             &text.fit(&meta, 11.5, tw - 20.0),
             tx + 10.0,
-            ty + 108.0,
+            ty + layout.geometry.meta_baseline(),
             11.5,
             pal.muted,
         );
@@ -11344,6 +11413,11 @@ fn main() {
             shell.refresh_procs();
             dirty = true;
         }
+        // External settings edits apply live (debounced,
+        // deferred under a confirmation dialog).
+        if shell.poll_config_reload() {
+            dirty = true;
+        }
         // Layer-taskbar input, routed separately by the
         // platform layer: pointer events arrive in layer
         // coordinates and are translated into shell space so
@@ -12084,6 +12158,47 @@ mod layout_tests {
         shell.begin_switcher(false, false, None);
         assert!(shell.alt_tab.is_none());
         assert!(shell.status.contains("off in Settings"));
+    }
+
+    #[test]
+    fn external_config_edit_reloads_live() {
+        let mut shell = Shell::new(View::Desktop);
+        let dir = std::env::temp_dir().join(format!("crabby-shell-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[personalization]\ntheme = \"dark\"\n").unwrap();
+        shell.config_watch = ConfigWatcher::new(path.clone());
+        shell.settings.theme = "dark".into();
+        // External edit: theme + multitasking thumbnail width.
+        std::fs::write(
+            &path,
+            "[personalization]\ntheme = \"light\"\n\n[ext.multitasking.alt_tab]\nthumbnail_width_px = \"320 px\"\n",
+        )
+        .unwrap();
+        // Debounce: first poll arms, second applies.
+        assert!(!shell.poll_config_reload_at(10_000));
+        assert!(shell.poll_config_reload_at(10_400));
+        assert_eq!(shell.settings.theme, "light");
+        assert_eq!(shell.alt_tab_prefs.thumbnail_width_px, 320);
+        assert!(shell.status.contains("reloaded"));
+        // Own-save shape: same values, no status churn.
+        shell.status.clear();
+        std::fs::write(
+            &path,
+            "[personalization]\ntheme = \"light\"\n\n[ext.multitasking.alt_tab]\nthumbnail_width_px = \"320 px\"\n# comment\n",
+        )
+        .unwrap();
+        assert!(!shell.poll_config_reload_at(20_000));
+        assert!(!shell.poll_config_reload_at(20_400));
+        assert!(shell.status.is_empty());
+        // Corrupt external edit keeps live settings.
+        std::fs::write(&path, "not [toml").unwrap();
+        assert!(!shell.poll_config_reload_at(30_000));
+        assert!(shell.poll_config_reload_at(30_400));
+        assert_eq!(shell.settings.theme, "light");
+        assert!(shell.status.contains("keeping current settings"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

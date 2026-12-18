@@ -46,8 +46,17 @@ pub const MAX_WINDOWS: usize = 256;
 pub const MAX_FILTER_CHARS: usize = 64;
 /// Hold Alt shorter than this and release = quick-switch tap.
 pub const QUICK_SWITCH_MS: u64 = 180;
+/// Compact tile size: thumbnails off, and the floor the
+/// thumbnail geometry scales from. With thumbnails on, the
+/// user's `thumbnail_width_px` drives the real tile size
+/// (see [`TileGeometry`]); these constants alone no longer
+/// decide the strip.
 pub const TILE_W: f32 = 176.0;
 pub const TILE_H: f32 = 124.0;
+/// Inset between a tile's edge and its preview plate.
+pub const PLATE_INSET: f32 = 8.0;
+/// Plate height when thumbnails are off (icon + app only).
+pub const COMPACT_PLATE_H: f32 = 44.0;
 pub const TILE_GAP: f32 = 10.0;
 pub const STRIP_PAD: f32 = 14.0;
 /// Header band (title + scope/grouping chips) above the tiles.
@@ -816,7 +825,7 @@ impl SwitcherSession {
     /// Renderer reports viewport width; geometry + arrow
     /// navigation share the resulting column count.
     pub fn set_viewport_width(&mut self, width: f32) {
-        self.cols = columns_for_width(width, self.tiles.len());
+        self.cols = TileGeometry::from_prefs(self.prefs).columns_for_width(width, self.tiles.len());
     }
     pub fn columns(&self) -> usize {
         self.cols.max(1)
@@ -1073,15 +1082,179 @@ impl SwitcherSession {
     }
 }
 
-/// Columns that fit a viewport, capped by tile count and a
-/// sane maximum so the strip stays a strip, not a wall.
-pub fn columns_for_width(viewport_w: f32, tiles: usize) -> usize {
-    if tiles == 0 {
-        return 1;
+/// Tile geometry derived from the multitasking thumbnail
+/// preferences. This is the single source the strip layout,
+/// renderer, arrow navigation (via column count) and
+/// hit-testing all read, so the Settings thumbnail-width
+/// stepper visibly resizes tiles instead of being a stored
+/// number nothing honours.
+///
+/// With thumbnails on, the preview plate is exactly
+/// `thumbnail_width_px` wide (clamped to the Settings range
+/// 96..=480) and 16:9 tall, bounded so a 480px preference
+/// stays a strip rather than a wall; the tile adds the
+/// plate inset plus title/meta bands under the plate. With
+/// thumbnails off the tile collapses to the compact
+/// icon+title size and the width preference does not apply
+/// (the footer label says thumbnails are off).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileGeometry {
+    pub tile_w: f32,
+    pub tile_h: f32,
+    /// Preview plate size inside the tile (inset
+    /// [`PLATE_INSET`] on the top/sides).
+    pub plate_w: f32,
+    pub plate_h: f32,
+    pub show_thumbnails: bool,
+}
+
+impl TileGeometry {
+    pub fn from_prefs(prefs: SwitcherPrefs) -> TileGeometry {
+        if !prefs.show_thumbnails {
+            return TileGeometry {
+                tile_w: TILE_W,
+                tile_h: PLATE_INSET + COMPACT_PLATE_H + 58.0,
+                plate_w: TILE_W - PLATE_INSET * 2.0,
+                plate_h: COMPACT_PLATE_H,
+                show_thumbnails: false,
+            };
+        }
+        let plate_w = prefs.thumbnail_width_px.clamp(96, 480) as f32;
+        // 16:9 plate, floored so small widths still read as a
+        // preview and capped so the largest preference keeps
+        // at least one full row plus header/footer on a
+        // short viewport.
+        let plate_h = (plate_w * 9.0 / 16.0).clamp(54.0, 200.0);
+        TileGeometry {
+            tile_w: plate_w + PLATE_INSET * 2.0,
+            // Plate + title baseline band + meta band.
+            tile_h: PLATE_INSET + plate_h + 58.0,
+            plate_w,
+            plate_h,
+            show_thumbnails: true,
+        }
     }
-    let usable = (viewport_w - STRIP_PAD * 2.0).max(TILE_W);
-    let fit = ((usable + TILE_GAP) / (TILE_W + TILE_GAP)).floor() as usize;
-    fit.clamp(1, 8).min(tiles)
+
+    /// Shrink (never grow) so one tile always fits inside
+    /// the viewport width: a 480px thumbnail preference on a
+    /// 400px-wide display must not push the tile off-strip
+    /// or make hit-testing disagree with the clipped paint.
+    /// Plate height scales with the shrunk width.
+    pub fn fit_viewport(self, viewport_w: f32) -> TileGeometry {
+        let max_tile_w = (viewport_w - STRIP_PAD * 2.0).max(96.0);
+        if self.tile_w <= max_tile_w {
+            return self;
+        }
+        let plate_w = (max_tile_w - PLATE_INSET * 2.0).max(80.0);
+        let plate_h = if self.show_thumbnails {
+            (plate_w * 9.0 / 16.0).clamp(48.0, 200.0)
+        } else {
+            self.plate_h
+        };
+        TileGeometry {
+            tile_w: plate_w + PLATE_INSET * 2.0,
+            tile_h: PLATE_INSET + plate_h + 58.0,
+            plate_w,
+            plate_h,
+            show_thumbnails: self.show_thumbnails,
+        }
+    }
+
+    /// Columns that fit a viewport at this tile width,
+    /// capped by tile count and a sane maximum.
+    pub fn columns_for_width(&self, viewport_w: f32, tiles: usize) -> usize {
+        if tiles == 0 {
+            return 1;
+        }
+        let geo = self.fit_viewport(viewport_w);
+        let usable = (viewport_w - STRIP_PAD * 2.0).max(geo.tile_w);
+        let fit = ((usable + TILE_GAP) / (geo.tile_w + TILE_GAP)).floor() as usize;
+        fit.clamp(1, 8).min(tiles)
+    }
+
+    /// Rows that fit a viewport height under the
+    /// header/footer at this tile height, capped at
+    /// [`MAX_STRIP_ROWS`], at least one.
+    pub fn rows_for_height(&self, viewport_h: f32) -> usize {
+        let usable = viewport_h - STRIP_HEADER_H - STRIP_FOOTER_H - STRIP_PAD * 2.0 - 32.0;
+        let fit = ((usable + TILE_GAP) / (self.tile_h + TILE_GAP)).floor();
+        if fit.is_finite() && fit >= 1.0 {
+            (fit as usize).min(MAX_STRIP_ROWS)
+        } else {
+            1
+        }
+    }
+
+    /// Centered strip rect (x, y, w, h) for `visible_tiles`
+    /// at `cols`, header and footer bands included.
+    pub fn strip_rect(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        visible_tiles: usize,
+        cols: usize,
+    ) -> (f32, f32, f32, f32) {
+        let cols = cols.max(1).min(visible_tiles.max(1));
+        let rows = visible_tiles.div_ceil(cols).max(1);
+        let w = STRIP_PAD * 2.0 + cols as f32 * self.tile_w + (cols - 1) as f32 * TILE_GAP;
+        let h = STRIP_HEADER_H
+            + STRIP_FOOTER_H
+            + STRIP_PAD
+            + rows as f32 * self.tile_h
+            + (rows - 1) as f32 * TILE_GAP;
+        (
+            ((viewport_w - w) / 2.0).max(0.0),
+            ((viewport_h - h) / 2.0).max(0.0),
+            w.min(viewport_w),
+            h.min(viewport_h),
+        )
+    }
+
+    /// Tile rect relative to the strip origin, for the tile
+    /// at position `index` inside the visible window.
+    pub fn tile_rect(&self, index: usize, cols: usize) -> (f32, f32, f32, f32) {
+        let cols = cols.max(1);
+        let (col, row) = (index % cols, index / cols);
+        (
+            STRIP_PAD + col as f32 * (self.tile_w + TILE_GAP),
+            STRIP_HEADER_H + row as f32 * (self.tile_h + TILE_GAP),
+            self.tile_w,
+            self.tile_h,
+        )
+    }
+
+    /// Hit-test a point relative to the strip origin. The
+    /// gap between tiles and the header/footer bands are
+    /// not tiles, at any thumbnail width.
+    pub fn tile_at(&self, x: f32, y: f32, tiles: usize, cols: usize) -> Option<usize> {
+        (0..tiles).find(|&i| {
+            let (tx, ty, tw, th) = self.tile_rect(i, cols);
+            x >= tx && x < tx + tw && y >= ty && y < ty + th
+        })
+    }
+
+    /// Title/meta baselines relative to a tile's top edge:
+    /// under the plate, inside the tile at every size.
+    pub fn title_baseline(&self) -> f32 {
+        PLATE_INSET + self.plate_h + 24.0
+    }
+    pub fn meta_baseline(&self) -> f32 {
+        PLATE_INSET + self.plate_h + 44.0
+    }
+}
+
+impl Default for TileGeometry {
+    fn default() -> Self {
+        TileGeometry::from_prefs(SwitcherPrefs::default())
+    }
+}
+
+/// Columns at the default thumbnail geometry. Prefer
+/// [`TileGeometry::columns_for_width`] with the session's
+/// real preferences; this wrapper keeps older callers and
+/// tests honest about which geometry they assumed.
+pub fn columns_for_width(viewport_w: f32, tiles: usize) -> usize {
+    TileGeometry::default().columns_for_width(viewport_w, tiles)
 }
 
 /// Page-aligned tile window containing `selected`.
@@ -1095,62 +1268,40 @@ pub fn visible_window(selected: usize, tiles: usize, max_tiles: usize) -> (usize
     (start, start + max_tiles)
 }
 
-/// Rows that fit a viewport height under the header/footer,
-/// capped at [`MAX_STRIP_ROWS`], at least one.
+/// Rows at the default thumbnail geometry.
 pub fn rows_for_height(viewport_h: f32) -> usize {
-    let usable = viewport_h - STRIP_HEADER_H - STRIP_FOOTER_H - STRIP_PAD * 2.0 - 32.0;
-    let fit = ((usable + TILE_GAP) / (TILE_H + TILE_GAP)).floor();
-    if fit.is_finite() && fit >= 1.0 {
-        (fit as usize).min(MAX_STRIP_ROWS)
-    } else {
-        1
-    }
+    TileGeometry::default().rows_for_height(viewport_h)
 }
 
-/// Centered strip rect (x, y, w, h) for `visible_tiles` at
-/// `cols`, header and footer bands included.
+/// Strip rect at the default thumbnail geometry.
 pub fn strip_rect(
     viewport_w: f32,
     viewport_h: f32,
     visible_tiles: usize,
     cols: usize,
 ) -> (f32, f32, f32, f32) {
-    let cols = cols.max(1).min(visible_tiles.max(1));
-    let rows = visible_tiles.div_ceil(cols).max(1);
-    let w = STRIP_PAD * 2.0 + cols as f32 * TILE_W + (cols - 1) as f32 * TILE_GAP;
-    let h = STRIP_HEADER_H
-        + STRIP_FOOTER_H
-        + STRIP_PAD
-        + rows as f32 * TILE_H
-        + (rows - 1) as f32 * TILE_GAP;
-    (
-        ((viewport_w - w) / 2.0).max(0.0),
-        ((viewport_h - h) / 2.0).max(0.0),
-        w.min(viewport_w),
-        h.min(viewport_h),
+    TileGeometry::default().fit_viewport(viewport_w).strip_rect(
+        viewport_w,
+        viewport_h,
+        visible_tiles,
+        cols,
     )
 }
 
-/// Tile rect relative to the strip origin, for the tile at
-/// position `index` inside the visible window.
+/// Tile rect at the default thumbnail geometry.
 pub fn tile_rect(index: usize, cols: usize) -> (f32, f32, f32, f32) {
-    let cols = cols.max(1);
-    let (col, row) = (index % cols, index / cols);
-    (
-        STRIP_PAD + col as f32 * (TILE_W + TILE_GAP),
-        STRIP_HEADER_H + col_row_offset(row),
-        TILE_W,
-        TILE_H,
-    )
+    TileGeometry::default().tile_rect(index, cols)
 }
 
-fn col_row_offset(row: usize) -> f32 {
-    row as f32 * (TILE_H + TILE_GAP)
+/// Hit-test at the default thumbnail geometry.
+pub fn tile_at(x: f32, y: f32, tiles: usize, cols: usize) -> Option<usize> {
+    TileGeometry::default().tile_at(x, y, tiles, cols)
 }
 
 /// Full strip layout shared by the renderer and hit-testing:
-/// one source for rect, columns, and the visible window, so
-/// a click can never land on a different tile than drawn.
+/// one source for rect, columns, tile geometry and the
+/// visible window, so a click can never land on a different
+/// tile than drawn, at any thumbnail width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StripLayout {
     pub x: f32,
@@ -1160,14 +1311,19 @@ pub struct StripLayout {
     pub cols: usize,
     pub start: usize,
     pub end: usize,
+    /// Geometry actually used (thumbnail preference, shrunk
+    /// to the viewport when needed). The renderer paints
+    /// plates/titles from this, never from constants.
+    pub geometry: TileGeometry,
 }
 
 impl StripLayout {
     pub fn for_session(session: &SwitcherSession, viewport_w: f32, viewport_h: f32) -> StripLayout {
-        let cols = columns_for_width(viewport_w, session.tiles().len());
-        let max_tiles = cols * rows_for_height(viewport_h);
+        let geometry = TileGeometry::from_prefs(session.prefs()).fit_viewport(viewport_w);
+        let cols = geometry.columns_for_width(viewport_w, session.tiles().len());
+        let max_tiles = cols * geometry.rows_for_height(viewport_h);
         let (start, end) = session.visible_window(max_tiles);
-        let (x, y, w, h) = strip_rect(viewport_w, viewport_h, end - start, cols);
+        let (x, y, w, h) = geometry.strip_rect(viewport_w, viewport_h, end - start, cols);
         StripLayout {
             x,
             y,
@@ -1176,30 +1332,24 @@ impl StripLayout {
             cols,
             start,
             end,
+            geometry,
         }
     }
     /// Absolute rect of visible position `pos` (0-based in
     /// the window; tile index is `start + pos`).
     pub fn tile_abs(&self, pos: usize) -> (f32, f32, f32, f32) {
-        let (tx, ty, tw, th) = tile_rect(pos, self.cols);
+        let (tx, ty, tw, th) = self.geometry.tile_rect(pos, self.cols);
         (self.x + tx, self.y + ty, tw, th)
     }
     /// Tile index at an absolute point, if any.
     pub fn tile_index_at(&self, px: f32, py: f32) -> Option<usize> {
-        tile_at(px - self.x, py - self.y, self.end - self.start, self.cols)
+        self.geometry
+            .tile_at(px - self.x, py - self.y, self.end - self.start, self.cols)
             .map(|pos| self.start + pos)
     }
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
-}
-
-/// Hit-test a point relative to the strip origin.
-pub fn tile_at(x: f32, y: f32, tiles: usize, cols: usize) -> Option<usize> {
-    (0..tiles).find(|&i| {
-        let (tx, ty, tw, th) = tile_rect(i, cols);
-        x >= tx && x < tx + tw && y >= ty && y < ty + th
-    })
 }
 
 #[cfg(test)]
@@ -1384,10 +1534,11 @@ mod tests {
     fn grid_navigation_and_geometry() {
         let mut s = session(SwitcherPrefs::default());
         s.set_viewport_width(800.0);
-        assert_eq!(s.columns(), 4);
+        // Default 220px thumbnails: 236px tiles, 3 across.
+        assert_eq!(s.columns(), 3);
         s.handle_key(SwitcherKey::Home, 0);
         s.handle_key(SwitcherKey::Down, 0);
-        assert_eq!(s.selected(), 4);
+        assert_eq!(s.selected(), 3);
         s.handle_key(SwitcherKey::Up, 0);
         assert_eq!(s.selected(), 0);
         s.handle_key(SwitcherKey::Digit(3), 0);
@@ -1589,6 +1740,107 @@ mod tests {
         s.handle_key(SwitcherKey::Home, 0);
         s.handle_key(SwitcherKey::ShiftTab, 0);
         assert_eq!(s.selected(), 0);
+    }
+
+    #[test]
+    fn thumbnail_width_drives_tile_geometry() {
+        let geo = |px: u32, show: bool| {
+            TileGeometry::from_prefs(SwitcherPrefs {
+                thumbnail_width_px: px,
+                show_thumbnails: show,
+                ..SwitcherPrefs::default()
+            })
+        };
+        // Plate is exactly the preferred width; tile adds inset.
+        let d = geo(220, true);
+        assert_eq!(d.plate_w, 220.0);
+        assert_eq!(d.tile_w, 236.0);
+        assert!((d.plate_h - 123.75).abs() < 0.01);
+        assert!(d.title_baseline() < d.meta_baseline());
+        assert!(d.meta_baseline() < d.tile_h);
+        // Wider preference -> wider/taller tiles, fewer columns,
+        // fewer rows; narrower -> the opposite.
+        let wide = geo(480, true);
+        let narrow = geo(96, true);
+        assert!(wide.tile_w > d.tile_w && d.tile_w > narrow.tile_w);
+        assert!(wide.tile_h > d.tile_h && d.tile_h > narrow.tile_h);
+        assert!(wide.columns_for_width(1280.0, 20) < narrow.columns_for_width(1280.0, 20));
+        assert!(wide.rows_for_height(800.0) <= narrow.rows_for_height(800.0));
+        // Out-of-range prefs clamp to the Settings range.
+        assert_eq!(geo(10, true).plate_w, 96.0);
+        assert_eq!(geo(9_999, true).plate_w, 480.0);
+        // Thumbnails off collapses to compact and ignores width.
+        let off = geo(480, false);
+        assert_eq!(off.tile_w, TILE_W);
+        assert!(off.tile_h < d.tile_h);
+        assert_eq!(off, geo(96, false));
+        // A huge preference on a narrow display shrinks to fit
+        // instead of overflowing the strip.
+        let fit = wide.fit_viewport(400.0);
+        assert!(fit.tile_w <= 400.0 - STRIP_PAD * 2.0 + 0.01);
+        assert!(fit.plate_w < wide.plate_w);
+        assert_eq!(wide.fit_viewport(1920.0), wide);
+    }
+
+    #[test]
+    fn strip_layout_hit_tests_at_thumbnail_widths() {
+        for px in [96u32, 220, 320, 480] {
+            let prefs = SwitcherPrefs {
+                thumbnail_width_px: px,
+                ..SwitcherPrefs::default()
+            };
+            let s = session(prefs);
+            let layout = StripLayout::for_session(&s, 1280.0, 800.0);
+            assert_eq!(layout.geometry.plate_w, px as f32, "px={px}");
+            assert!(layout.x >= 0.0 && layout.x + layout.w <= 1280.0 + 0.1);
+            assert!(layout.y >= 0.0 && layout.y + layout.h <= 800.0 + 0.1);
+            // Every visible tile hit-tests to itself at its
+            // centre and just inside its corners; the gap
+            // between tiles hits nothing.
+            for pos in 0..(layout.end - layout.start) {
+                let (tx, ty, tw, th) = layout.tile_abs(pos);
+                assert_eq!(tw, layout.geometry.tile_w);
+                assert_eq!(th, layout.geometry.tile_h);
+                assert_eq!(
+                    layout.tile_index_at(tx + tw / 2.0, ty + th / 2.0),
+                    Some(layout.start + pos),
+                    "px={px} pos={pos}"
+                );
+                assert_eq!(
+                    layout.tile_index_at(tx + 1.0, ty + 1.0),
+                    Some(layout.start + pos)
+                );
+                assert_eq!(
+                    layout.tile_index_at(tx + tw - 1.0, ty + th - 1.0),
+                    Some(layout.start + pos)
+                );
+            }
+            if layout.cols > 1 {
+                let (tx, ty, tw, th) = layout.tile_abs(0);
+                assert_eq!(
+                    layout.tile_index_at(tx + tw + TILE_GAP / 2.0, ty + th / 2.0),
+                    None,
+                    "gap must not hit a tile at px={px}"
+                );
+            }
+            // Header/footer bands are never tiles.
+            assert_eq!(layout.tile_index_at(layout.x + 20.0, layout.y + 10.0), None);
+            assert_eq!(
+                layout.tile_index_at(layout.x + 20.0, layout.y + layout.h - 10.0),
+                None
+            );
+        }
+        // Arrow navigation uses the same column count the
+        // layout draws: wide thumbnails move Down by fewer.
+        let mut wide = session(SwitcherPrefs {
+            thumbnail_width_px: 480,
+            ..SwitcherPrefs::default()
+        });
+        wide.set_viewport_width(1280.0);
+        assert_eq!(wide.columns(), 2);
+        wide.handle_key(SwitcherKey::Home, 0);
+        wide.handle_key(SwitcherKey::Down, 0);
+        assert_eq!(wide.selected(), 2);
     }
 
     #[test]
