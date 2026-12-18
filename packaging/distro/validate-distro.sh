@@ -452,6 +452,48 @@ fi
 rm -rf "$HARNESS_TMP"
 echo "persistence harness: dry-run image ok, --luks refuses (not implemented)"
 
+# --- QEMU install harness groundwork + LUKS dry-run plan ---
+# Plan checker over good/bad fixtures, dry-run virtual-disk
+# construction, clear refusal without ISO/qemu/guest-probe ack,
+# LUKS plan-only dry-run. None of this proves an install or an
+# encrypted boot; green ISO runs stay owed (TESTING_BACKLOG).
+python3 "$DISTRO/check-install-plan.py" \
+  "$DISTRO/fixtures/install/plan.conf" \
+  "$DISTRO/fixtures/install/plan-luks.conf" >/dev/null \
+  || err "install plan checker rejected good fixtures"
+for bad in device-target tiny-disk bad-layout bad-token unknown-key; do
+  if python3 "$DISTRO/check-install-plan.py" \
+      "$DISTRO/fixtures/install/$bad.conf" >/dev/null 2>&1; then
+    err "install plan checker accepted fixtures/install/$bad.conf"
+  fi
+done
+INSTALL_TMP=$(mktemp -d)
+if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP" \
+    > "$INSTALL_TMP/dry-run.log" 2>&1; then
+  grep -q 'DRY-RUN OK' "$INSTALL_TMP/dry-run.log" \
+    || err "install harness dry-run did not report DRY-RUN OK"
+  [ -f "$INSTALL_TMP/install-disk.img" ] \
+    || err "install harness dry-run built no virtual disk"
+  grep -q 'guest_probe=owed' "$INSTALL_TMP/install-manifest.txt" \
+    || err "install manifest does not state guest probe owed"
+else
+  err "install harness --dry-run failed: $(cat "$INSTALL_TMP/dry-run.log")"
+fi
+if sh "$DISTRO/qemu-install-test.sh" "$INSTALL_TMP/no.iso" >/dev/null 2>&1; then
+  err "install harness accepted a missing ISO"
+fi
+if sh "$DISTRO/qemu-persistence-test.sh" --luks-dry-run "$INSTALL_TMP/luks" \
+    > "$INSTALL_TMP/luks.log" 2>&1; then
+  grep -q 'LUKS DRY-RUN OK' "$INSTALL_TMP/luks.log" \
+    || err "LUKS dry-run did not report LUKS DRY-RUN OK"
+  grep -q 'not implemented' "$INSTALL_TMP/luks/luks-plan.txt" \
+    || err "LUKS plan does not state not implemented"
+else
+  err "LUKS --luks-dry-run failed: $(cat "$INSTALL_TMP/luks.log")"
+fi
+rm -rf "$INSTALL_TMP"
+echo "install harness: plan fixtures ok, dry-run disk ok, missing ISO refused; LUKS dry-run plan ok"
+
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1
 python3 "$DISTRO/check-doc-drift.py" --self-test || FAIL=1

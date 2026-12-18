@@ -90,6 +90,9 @@ packaging/distro/validate-distro.sh   # no root: catalog vs every
 packaging/distro/qemu-persistence-test.sh --dry-run
                                       # labelled fixture image only,
                                       # no ISO boot
+packaging/distro/qemu-install-test.sh --dry-run
+                                      # plan + virtual disk only,
+                                      # guest probe/green run owed
 apt install live-build xorriso squashfs-tools debootstrap
 sudo packaging/distro/build-iso.sh    # ISO in target/distro-build/*.iso
 qemu-system-x86_64 -m 2048 -cdrom target/distro-build/*.iso
