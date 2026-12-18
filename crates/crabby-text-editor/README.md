@@ -174,6 +174,31 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   state. Highlight spans, find matches, outline count and the
   matching bracket are cached by text hash, not recomputed per
   frame.
+- **Selection & line transforms** (`src/transforms.rs`):
+  Ctrl+Delete deletes the word after the caret (mirroring
+  Ctrl+Backspace), Ctrl+L selects the line including its
+  newline and extends a line at a time on repeat, and
+  Shift+Alt+Right expands the selection outward — word →
+  string content → string with quotes → bracket interior →
+  brackets included → line(s) → paragraph → whole document
+  (lexical, strings/comments masked; no shrink-selection, as
+  no selection history is kept). The command palette gains
+  reverse lines, remove duplicate lines (first occurrence
+  kept, exact match, blank lines dedupe like any other),
+  convert indentation to spaces/tabs (leading whitespace of
+  non-blank lines only, visual column preserved at the
+  detected tab width, interior whitespace untouched),
+  increment/decrement number (decimal, fraction and
+  `0x`/`0b`/`0o` literals, padding/case preserved, every
+  standalone number in a selection; identifier-embedded
+  digits like `v2`/`1_000` and version strings like `1.2.3`
+  are never touched, oversized tokens are skipped rather
+  than rounded) and transpose characters (grapheme clusters
+  move whole). Line commands act on the selected lines or
+  the whole document, each is one undo step, and a no-op
+  takes no undo step and does not dirty the buffer. These
+  are GUI/palette commands; the agent facade does not expose
+  them yet (its catalog is unchanged).
 - **Save safety** (`src/save.rs`): GUI save, save-as and the
   agent facade share one atomic write (create_new temp in the
   same directory, synced, renamed over the destination;
