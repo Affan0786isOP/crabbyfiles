@@ -190,7 +190,16 @@ scope wins; agent-facade wiring owed); family through
 usage tracking owed); troubleshooting runs observe-only host
 probes and writes a probe report. Remote, speech, phone/modem,
 storage spaces, and optimize stay state-only and say so in the
-apply status. Overrides the model parser rejects stay stored-only and
+apply status; round 4 adds guarded planning/probe models for
+them (`settings_applet_plans`: storage-pool plan with
+resiliency capacity math and system/boot/erasure refusals,
+optimize trim/defrag eligibility by media+filesystem, color
+ICC assignment plan with colord-style device ids, colord not
+driven; `settings_applet_probes`: remote host plan + strict
+peer-IP session decision, bounded modem inventory parser +
+dial plan, bounded voice inventory parser + calibration
+plan). Planning/parsing only — nothing is executed, enabled,
+dialed, or spoken; live-session proof stays owed. Overrides the model parser rejects stay stored-only and
 the apply status counts them. All other extension rows remain
 stored preferences and say so. The agent
 facade reaches ext rows through the existing

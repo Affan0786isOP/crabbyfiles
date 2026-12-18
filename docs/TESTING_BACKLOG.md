@@ -1510,6 +1510,14 @@ app, the testing still owed before the app can be called done.
       watcher consuming `effective_timeouts_now`,
       per-module rendered proof that backend state shows
       in the page
+- [x] Applet backends round 4 planning/probe models
+      (2026-12-18, glint): `settings_applet_plans` (storage
+      pool plan, optimize eligibility, color assignment
+      plan) + `settings_applet_probes` (remote host/session
+      validation, modem inventory + dial plan, voice
+      inventory + calibration plan); bounded hostile-input
+      parsers, refusal-collecting validators, fixture tests.
+      Planning only; execution/enablement stays owed above
 
 ## Compat guest-agent binary (2026-12-18, glint)
 - [x] `crabby-guest-agent` session loop vs fixture host over
