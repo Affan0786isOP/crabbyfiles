@@ -1393,6 +1393,22 @@ def test_checker_strict_args(tmp):
               f"strict args rc2: {' '.join(cmd)}")
     check(not (ROOT / "--bogus").exists(),
           "make-icon created no --bogus output directory")
+    # Render/smoke tools: argv was ignored entirely (render-depth
+    # wrote PNGs on --bogus; macos-smoke dropped args past $2 and
+    # empty/flag-shaped values fell through to defaults).
+    proc = run([sys.executable,
+                "crates/crabby-compat/tools/"
+                "render-depth-screenshots.py", "--bogus"])
+    check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+          "strict args rc2: render-depth-screenshots.py --bogus")
+    for args in (["exe", "out", "extra"], [""], ["--bogus"],
+                 ["exe", ""]):
+        proc = run(["bash", str(ROOT / ".github/scripts/"
+                                 "macos-smoke.sh")] + args, cwd=tmp)
+        check(proc.returncode == 2,
+              f"strict args rc2: macos-smoke.sh {args}")
+    check(not (tmp / "out").exists() and not (tmp / "smoke-out").exists(),
+          "macos-smoke refusals created no output directory")
     proc = run([sys.executable, "tools/make-icon.py",
                 str(tmp / "icons"), "16"])
     check(proc.returncode == 0
