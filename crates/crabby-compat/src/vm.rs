@@ -786,7 +786,7 @@ pub fn build_vm_plan(
     }
     if let Some(socket) = &spec.tpm_socket {
         steps.push(format!(
-            "TPM 2.0 via swtpm: start swtpm serving {} before QEMU (guarded supervisor still owed; vm-run --execute refuses TPM specs until it lands)",
+            "TPM 2.0 via swtpm: vm-run --execute --tpm-state-dir DIR spawns the guarded swtpm supervisor serving {} before QEMU and stops it after",
             socket.display()
         ));
     }
