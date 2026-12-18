@@ -26,10 +26,16 @@
 use std::collections::HashMap;
 
 pub mod analytics;
+pub mod health;
 pub mod table;
+pub use health::{
+    assess_gpt_image, parse_ata_smart, parse_nvme_health_log, partition_gaps, smart_attribute_name,
+    AtaSmart, GptAssessment, GptRecovery, HealthAssessment, HealthVerdict, LayoutGap, NvmeHealth,
+    SmartAttribute,
+};
 pub use table::{
-    parse_fstab, parse_partition_table, probe_partition_table, read_fstab, DiskPrefs, FstabEntry,
-    PartitionTable, TablePartition,
+    guid_string, parse_fstab, parse_partition_table, probe_partition_table, read_fstab, DiskPrefs,
+    FstabEntry, PartitionTable, TablePartition,
 };
 
 pub use analytics::{

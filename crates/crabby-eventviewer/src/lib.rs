@@ -25,12 +25,17 @@ use std::path::{Path, PathBuf};
 
 pub mod access;
 pub mod analytics;
+pub mod correlation;
 pub mod i18n;
 pub mod retention;
 pub mod saved_views;
 pub mod tail;
 
 pub use access::{describe_view, event_label, Node as AccessNode, Role as AccessRole};
+pub use correlation::{
+    correlate, detect_bursts, fingerprint, format_epoch_offset, group_events, offset_label,
+    timeline, Burst, CorrelationReport, EventGroup, TimelineBucket,
+};
 pub use analytics::{
     collapse_consecutive, crabby_log_dirs, crabby_sources, discover_crabby_logs_in,
     provider_rollup, sort_events, summary_line, time_histogram, EventSort, ProviderStat,
