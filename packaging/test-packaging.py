@@ -143,6 +143,17 @@ def test_checker(rows, tmp):
     proc = aur_on_fixture()
     check(proc.returncode == 1 and "desync" in proc.stdout,
           "AUR check fails on desynced .SRCINFO (drift guard)")
+    for script in ("packaging/aur/check-aur.py",
+                   "packaging/check-suite-catalog.py"):
+        for bad in (["--root", ".", "--root", "."],
+                    ["--root=.", "--root=."],
+                    ["--ro", "."]):
+            proc = run([sys.executable, script, *bad])
+            check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+                  f"{script} refuses {bad} rc2")
+        proc = run([sys.executable, script, "--root", str(tmp / "nope")])
+        check(proc.returncode == 1 and "Traceback" not in proc.stderr,
+              f"{script} missing --root tree is clean rc1")
     proc = run([sys.executable, "packaging/check-workspace.py"])
     check(proc.returncode == 0,
           f"workspace metadata pin passes ({proc.stdout.strip()})")
