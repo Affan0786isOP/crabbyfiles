@@ -39,7 +39,7 @@ use crabby_installer::model::{
     KEYBOARDS, LANGUAGES, TIMEZONES,
 };
 use crabby_installer::persistence::{
-    check_conf, status_from_facts, Encryption, PersistencePlan, TEMPLATE_CONF,
+    check_conf, read_conf_file, status_from_facts, Encryption, PersistencePlan, TEMPLATE_CONF,
 };
 use crabby_installer::{encode_png_argb, UpdateChannel};
 use foundation::{Color, Point, Rect};
@@ -2718,7 +2718,7 @@ fn main() {
     }
     if let Some(file) = &args.check_persistence {
         let (text, source) = match file {
-            Some(path) => match std::fs::read_to_string(path) {
+            Some(path) => match read_conf_file(std::path::Path::new(path)) {
                 Ok(t) => (t, path.clone()),
                 Err(e) => {
                     eprintln!("crabby-installer: cannot read {path}: {e}");

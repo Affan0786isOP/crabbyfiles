@@ -14,7 +14,7 @@
 //! one, and deletion of a directory tree is exactly the kind of
 //! action that needs explicit user confirmation at execution time.
 
-use crate::detection::RuntimeInstall;
+use crate::detection::{read_bounded_text, RuntimeInstall};
 use crate::textfmt::{esc, refuse_symlinked_store_parent, unesc};
 use std::path::{Path, PathBuf};
 
@@ -224,7 +224,12 @@ fn inspect_wine_tree(
     } else {
         None
     };
-    let windows_version = std::fs::read_to_string(root.join("user.reg"))
+    // user.reg is parsed for one version value; cap the read so
+    // a planted multi-GB registry is not loaded whole. Real
+    // registries are far below this; oversize is honest
+    // "no evidence", like an unreadable file.
+    const MAX_USER_REG_BYTES: u64 = 16 * 1024 * 1024;
+    let windows_version = read_bounded_text(&root.join("user.reg"), MAX_USER_REG_BYTES)
         .ok()
         .and_then(|text| parse_wine_windows_version(&text));
     let mut mappings = Vec::new();
@@ -302,7 +307,7 @@ pub fn inspect_prefix(path: &Path) -> PrefixInspection {
 
     // Proton compatdata wraps the Wine prefix in pfx/.
     let (kind, tree_root, proton_version) = if path.join("pfx").is_dir() {
-        let version = std::fs::read_to_string(path.join("version"))
+        let version = read_bounded_text(&path.join("version"), 4096)
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
@@ -1558,6 +1563,15 @@ mod tests {
         let empty = home.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert_eq!(inspect_prefix(&empty).health, PrefixHealth::Empty);
+
+        // Oversized user.reg / version files are bounded reads:
+        // honest no-evidence, never loaded whole.
+        let big_reg = std::fs::File::create(wine.join("user.reg")).unwrap();
+        big_reg.set_len(17 * 1024 * 1024).unwrap();
+        drop(big_reg);
+        assert_eq!(inspect_prefix(&wine).windows_version, None);
+        std::fs::write(compat.join("version"), "9".repeat(8192)).unwrap();
+        assert_eq!(inspect_prefix(&compat).proton_version, None);
         let _ = std::fs::remove_dir_all(&home);
     }
 

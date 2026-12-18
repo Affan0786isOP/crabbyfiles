@@ -213,6 +213,40 @@ pub(crate) fn refuse_symlinked_dir_components(dir: &Path, what: &str) -> Result<
     Ok(())
 }
 
+/// Read a text file with a hard size cap. Oversize is proven by
+/// reading cap+1 bytes rather than trusting metadata (which a
+/// growing file can outrun), and non-regular files (fifo,
+/// device) are refused instead of blocking. Symlinks to a
+/// regular file are followed, matching the reads this replaces.
+/// Note: #493 adds the same helper to textfmt.rs for the text
+/// stores; the integrator may dedupe to one copy at union.
+pub(crate) fn read_bounded_text(path: &Path, cap: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take(cap + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} exceeds the {cap}-byte limit", path.display()),
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not valid UTF-8", path.display()),
+        )
+    })
+}
+
 fn child_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
