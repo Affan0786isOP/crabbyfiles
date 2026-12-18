@@ -96,7 +96,23 @@ timer cards show the projected finish across all remaining
 repeat cycles, labelled as a resume/start-now projection
 when not running; the focus tab plans the coming phases
 back to back with the set-finish time (an earliest-finish
-projection, since real phases wait to be started). Space
+projection, since real phases wait to be started).
+Insight depth (Leap-3): the stopwatch also shows lap
+median, a consistency score and first/second-half trend
+(negative split called out), with lap rankings and a
+projected finish range in the core; the focus tab tracks
+a daily goal of two full sets with percent and
+earliest-finish ETA; the alarm editor warns when two
+alarms ring within 10 minutes of each other in the next
+day. The core also carries a snooze-escalation policy
+(shrinking intervals, then no more snoozes), named
+interval programs (work/rest rounds), iCalendar export of
+enabled alarms (UTC-anchored, so an imported weekly rule
+can sit an hour off across DST — Clock itself rings at
+local time), a multi-day meeting-overlap finder, an
+hour-by-hour conversion table with date-line shifts, and
+offset-difference labels, all read-gated in the agent
+facade. Space
 starts/pauses the stopwatch or focus phase, L records a lap
 (only while running). Alarms that come due while another is
 ringing queue and ring next after snooze/dismiss, including

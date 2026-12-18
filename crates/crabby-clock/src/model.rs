@@ -2721,3 +2721,716 @@ mod tests {
         assert!(text.contains("(fastest)"), "{text}");
     }
 }
+
+// ---------- Leap-3: insights, policies, programs, export ----------
+
+/// Deeper stopwatch lap analysis than `lap_stats`: median and
+/// p90 pace, a consistency score, and first-half vs second-half
+/// trend (negative split = second half faster).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LapInsights {
+    pub count: usize,
+    pub median_ms: i64,
+    /// 90th-percentile lap (nearest-rank), ms.
+    pub p90_ms: i64,
+    /// 100 = metronome, lower = more variable. Derived from the
+    /// coefficient of variation (stdev / mean), clamped 0..=100.
+    pub consistency_percent: f64,
+    pub first_half_avg_ms: Option<i64>,
+    pub second_half_avg_ms: Option<i64>,
+    /// Second-half average minus first-half average; negative
+    /// means speeding up. `None` with fewer than two laps.
+    pub trend_ms: Option<i64>,
+    pub negative_split: bool,
+}
+
+impl Stopwatch {
+    pub fn lap_insights(&self) -> Option<LapInsights> {
+        if self.laps.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<i64> = self.laps.iter().map(|l| l.lap_ms).collect();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let median_ms = if n % 2 == 1 {
+            sorted[n / 2]
+        } else {
+            ((sorted[n / 2 - 1] as i128 + sorted[n / 2] as i128) / 2) as i64
+        };
+        // Nearest-rank p90: ceil(0.9 * n), 1-based.
+        let rank = ((9 * n) as f64 / 10.0).ceil() as usize;
+        let p90_ms = sorted[rank.clamp(1, n) - 1];
+        let (_, _, mean, stdev) = self.lap_stats()?;
+        let consistency_percent = if mean > 0 {
+            (100.0 * (1.0 - stdev as f64 / mean as f64)).clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        let (first_half_avg_ms, second_half_avg_ms, trend_ms) = if n >= 2 {
+            let half = n / 2;
+            let avg = |laps: &[Lap]| -> i64 {
+                (laps.iter().map(|l| l.lap_ms as i128).sum::<i128>() / laps.len() as i128) as i64
+            };
+            let first = avg(&self.laps[..half]);
+            let second = avg(&self.laps[half..]);
+            (Some(first), Some(second), Some(second - first))
+        } else {
+            (None, None, None)
+        };
+        Some(LapInsights {
+            count: n,
+            median_ms,
+            p90_ms,
+            consistency_percent,
+            first_half_avg_ms,
+            second_half_avg_ms,
+            trend_ms,
+            negative_split: trend_ms.map(|t| t < 0).unwrap_or(false),
+        })
+    }
+
+    /// Lap indices fastest-first (ties keep lap order).
+    pub fn lap_rankings(&self) -> Vec<usize> {
+        let mut laps: Vec<&Lap> = self.laps.iter().collect();
+        laps.sort_by_key(|l| (l.lap_ms, l.index));
+        laps.iter().map(|l| l.index).collect()
+    }
+
+    /// Projected total range for `target_laps`: average pace
+    /// plus/minus one stdev per lap still to run, on top of the
+    /// time already banked. `None` before the first lap or when
+    /// the target is already reached.
+    pub fn projected_finish_range_ms(&self, target_laps: usize) -> Option<(i64, i64)> {
+        let (_, _, mean, stdev) = self.lap_stats()?;
+        let remaining = target_laps.checked_sub(self.laps.len())?;
+        if remaining == 0 {
+            return None;
+        }
+        let banked = self.laps.last().map(|l| l.total_ms).unwrap_or(0);
+        let rem = remaining as i64;
+        let low = banked.saturating_add(mean.saturating_sub(stdev).max(0).saturating_mul(rem));
+        let high = banked.saturating_add(mean.saturating_add(stdev).saturating_mul(rem));
+        Some((low, high))
+    }
+}
+
+/// Snooze-escalation policy: the first snoozes get the full
+/// base interval, later ones shrink (halving, floor 1 minute)
+/// so a repeatedly-snoozed alarm gets harder to ignore, and
+/// after `max_snoozes` no further snooze is offered — the
+/// caller should keep ringing or dismiss. Pure policy: the
+/// snooze count lives with the caller (the store format is
+/// unchanged), this type only decides intervals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnoozePolicy {
+    pub base_minutes: i64,
+    pub max_snoozes: u32,
+    /// Snoozes granted at full base length before shrinking.
+    pub full_length_snoozes: u32,
+}
+
+impl Default for SnoozePolicy {
+    fn default() -> Self {
+        Self {
+            base_minutes: 5,
+            max_snoozes: 3,
+            full_length_snoozes: 1,
+        }
+    }
+}
+
+impl SnoozePolicy {
+    pub fn new(base_minutes: i64, max_snoozes: u32, full_length_snoozes: u32) -> Self {
+        Self {
+            base_minutes: base_minutes.clamp(1, 120),
+            max_snoozes: max_snoozes.clamp(1, 20),
+            full_length_snoozes: full_length_snoozes.min(20),
+        }
+    }
+
+    /// Minutes for the next snooze after `snoozes_so_far`, or
+    /// `None` when the policy is exhausted.
+    pub fn next_minutes(&self, snoozes_so_far: u32) -> Option<i64> {
+        if snoozes_so_far >= self.max_snoozes {
+            return None;
+        }
+        // The first `full_length_snoozes` grants are full
+        // length; each grant after that halves once more.
+        let shrink_steps = (snoozes_so_far + 1).saturating_sub(self.full_length_snoozes.max(1));
+        let mut minutes = self.base_minutes;
+        for _ in 0..shrink_steps.min(30) {
+            minutes = (minutes / 2).max(1);
+        }
+        Some(minutes.max(1))
+    }
+
+    pub fn remaining_snoozes(&self, snoozes_so_far: u32) -> u32 {
+        self.max_snoozes.saturating_sub(snoozes_so_far)
+    }
+
+    /// Total minutes of sleep bought by `count` snoozes under
+    /// this policy (capped at `max_snoozes`).
+    pub fn total_minutes(&self, count: u32) -> i64 {
+        (0..count.min(self.max_snoozes))
+            .filter_map(|i| self.next_minutes(i))
+            .sum()
+    }
+
+    pub fn urgency_label(&self, snoozes_so_far: u32) -> &'static str {
+        match self.remaining_snoozes(snoozes_so_far) {
+            0 => "no snoozes left",
+            1 => "last snooze",
+            _ if snoozes_so_far == 0 => "first snooze",
+            _ => "snoozing again",
+        }
+    }
+
+    /// Apply the next snooze to `alarm`; returns the minutes
+    /// granted, or `None` (alarm untouched) when exhausted.
+    pub fn apply(&self, alarm: &mut Alarm, now_unix: i64, snoozes_so_far: u32) -> Option<i64> {
+        let minutes = self.next_minutes(snoozes_so_far)?;
+        alarm.snooze(now_unix, minutes);
+        Some(minutes)
+    }
+}
+
+/// Two alarms due close together: a likely accidental double
+/// booking (or a deliberate backup alarm the user may want to
+/// confirm). Triggers are Unix seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlarmCollision {
+    pub first_id: u64,
+    pub second_id: u64,
+    pub first_trigger: i64,
+    pub second_trigger: i64,
+    pub gap_secs: i64,
+}
+
+/// Adjacent upcoming occurrences from *different* alarms that
+/// land within `within_secs` of each other, scanning
+/// `window_secs` ahead (clamped to 7 days; `within_secs`
+/// clamped 0..=3600). Same-alarm repeats never collide with
+/// themselves. Soonest first.
+pub fn alarm_collisions(
+    alarms: &[Alarm],
+    now_unix: i64,
+    offset_min: i32,
+    window_secs: i64,
+    within_secs: i64,
+) -> Vec<AlarmCollision> {
+    let window = window_secs.clamp(0, 7 * 86_400);
+    let within = within_secs.clamp(0, 3600);
+    let horizon = now_unix.saturating_add(window);
+    let mut occurrences: Vec<(i64, u64)> = alarms
+        .iter()
+        .flat_map(|a| {
+            a.upcoming_triggers(now_unix, offset_min, MAX_PLAN_ENTRIES)
+                .into_iter()
+                .filter(move |t| *t <= horizon)
+                .map(move |t| (t, a.id))
+        })
+        .collect();
+    occurrences.sort_unstable();
+    occurrences
+        .windows(2)
+        .filter(|w| w[0].1 != w[1].1 && w[1].0 - w[0].0 <= within)
+        .map(|w| AlarmCollision {
+            first_id: w[0].1,
+            second_id: w[1].1,
+            first_trigger: w[0].0,
+            second_trigger: w[1].0,
+            gap_secs: w[1].0 - w[0].0,
+        })
+        .collect()
+}
+
+/// One named segment of an interval program (work/rest,
+/// cook/rest, presentation sections...). Unlike timer repeat
+/// cycles, segments may all differ.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntervalSegment {
+    pub label: String,
+    pub duration_ms: i64,
+}
+
+pub const MAX_INTERVAL_SEGMENTS: usize = 64;
+
+/// A fixed sequence of named countdown segments. Pure
+/// timeline math: the caller drives a timer/stopwatch and
+/// asks where `elapsed_ms` falls. No persistence yet — a
+/// program is rebuilt from its definition, like timer
+/// presets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntervalProgram {
+    segments: Vec<IntervalSegment>,
+}
+
+impl IntervalProgram {
+    /// Non-positive segments are dropped; at most
+    /// [`MAX_INTERVAL_SEGMENTS`] are kept. Labels are trimmed
+    /// and blank ones become `Segment N`.
+    pub fn new(segments: Vec<IntervalSegment>) -> Self {
+        let segments = segments
+            .into_iter()
+            .filter(|s| s.duration_ms > 0)
+            .take(MAX_INTERVAL_SEGMENTS)
+            .enumerate()
+            .map(|(i, s)| IntervalSegment {
+                label: {
+                    let label = s.label.trim();
+                    if label.is_empty() {
+                        format!("Segment {}", i + 1)
+                    } else {
+                        label.chars().take(80).collect()
+                    }
+                },
+                duration_ms: s.duration_ms,
+            })
+            .collect();
+        Self { segments }
+    }
+
+    /// Work/rest rounds with no rest after the final round
+    /// (Tabata-style). Rounds clamp to 1..=32.
+    pub fn rounds(rounds: u32, work_ms: i64, rest_ms: i64) -> Self {
+        let rounds = rounds.clamp(1, 32);
+        let mut segments = Vec::new();
+        for round in 1..=rounds {
+            segments.push(IntervalSegment {
+                label: format!("Work {round}"),
+                duration_ms: work_ms,
+            });
+            if round < rounds && rest_ms > 0 {
+                segments.push(IntervalSegment {
+                    label: format!("Rest {round}"),
+                    duration_ms: rest_ms,
+                });
+            }
+        }
+        Self::new(segments)
+    }
+
+    pub fn segments(&self) -> &[IntervalSegment] {
+        &self.segments
+    }
+
+    pub fn total_ms(&self) -> i64 {
+        self.segments
+            .iter()
+            .fold(0i64, |acc, s| acc.saturating_add(s.duration_ms))
+    }
+
+    /// Cumulative end instant of each segment, ms from start.
+    pub fn boundaries_ms(&self) -> Vec<i64> {
+        let mut cursor = 0i64;
+        self.segments
+            .iter()
+            .map(|s| {
+                cursor = cursor.saturating_add(s.duration_ms);
+                cursor
+            })
+            .collect()
+    }
+
+    /// Where `elapsed_ms` falls: `(segment index, ms elapsed
+    /// in segment, ms remaining in segment)`. `None` before
+    /// the start, at/after the end, or for an empty program.
+    pub fn segment_at(&self, elapsed_ms: i64) -> Option<(usize, i64, i64)> {
+        if elapsed_ms < 0 {
+            return None;
+        }
+        let mut cursor = 0i64;
+        for (i, segment) in self.segments.iter().enumerate() {
+            let end = cursor.saturating_add(segment.duration_ms);
+            if elapsed_ms < end {
+                return Some((i, elapsed_ms - cursor, end - elapsed_ms));
+            }
+            cursor = end;
+        }
+        None
+    }
+
+    /// 0.0..=1.0 through the whole program.
+    pub fn progress(&self, elapsed_ms: i64) -> f32 {
+        let total = self.total_ms();
+        if total <= 0 {
+            return 1.0;
+        }
+        (elapsed_ms as f32 / total as f32).clamp(0.0, 1.0)
+    }
+
+    /// `Work 1 0:20 · Rest 1 0:10 · ... (total 3:50)` summary
+    /// for cards and share text. Empty program: empty string.
+    pub fn summary_text(&self) -> String {
+        if self.segments.is_empty() {
+            return String::new();
+        }
+        let parts: Vec<String> = self
+            .segments
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} {}",
+                    s.label,
+                    crate::time::format_duration_ms(s.duration_ms, false)
+                )
+            })
+            .collect();
+        format!(
+            "{} (total {})",
+            parts.join(" · "),
+            crate::time::format_duration_ms(self.total_ms(), false)
+        )
+    }
+}
+
+/// Daily focus-goal progress derived from the session's
+/// today totals (no new persisted state).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FocusGoalProgress {
+    pub goal_sessions: u32,
+    pub done_today: u32,
+    pub remaining_sessions: u32,
+    pub focused_ms_today: i64,
+    /// 0..=100, capped at 100 once the goal is met.
+    pub percent: f64,
+    pub already_met: bool,
+    /// When the goal session would finish (Unix ms) if phases
+    /// run back to back from `now_ms` — the same
+    /// earliest-finish honesty as `FocusSession::plan`.
+    /// `None` when already met.
+    pub eta_ms: Option<i64>,
+}
+
+impl FocusSession {
+    pub fn goal_progress(
+        &self,
+        local_day: i64,
+        goal_sessions: u32,
+        now_ms: i64,
+    ) -> FocusGoalProgress {
+        let goal_sessions = goal_sessions.clamp(1, 48);
+        let (done_today, focused_ms_today) = self.today_totals(local_day);
+        let remaining_sessions = goal_sessions.saturating_sub(done_today);
+        let eta_ms = if remaining_sessions == 0 {
+            None
+        } else {
+            // At most two plan entries per remaining session
+            // (focus + break), capped by MAX_PLAN_ENTRIES; a
+            // goal beyond the cap reports the cap's last focus
+            // end rather than inventing a time.
+            let mut focus_seen = 0u32;
+            let mut eta = None;
+            for entry in self.plan(now_ms, MAX_PLAN_ENTRIES) {
+                if entry.phase == FocusPhase::Focus {
+                    focus_seen += 1;
+                    eta = Some(entry.ends_at_ms);
+                    if focus_seen >= remaining_sessions {
+                        break;
+                    }
+                }
+            }
+            eta
+        };
+        FocusGoalProgress {
+            goal_sessions,
+            done_today,
+            remaining_sessions,
+            focused_ms_today,
+            percent: (done_today as f64 / goal_sessions as f64 * 100.0).min(100.0),
+            already_met: remaining_sessions == 0,
+            eta_ms,
+        }
+    }
+
+    /// Focus vs break milliseconds across the next `count`
+    /// planned phases (back-to-back projection, see `plan`).
+    pub fn plan_focus_break_ms(&self, now_ms: i64, count: usize) -> (i64, i64) {
+        let mut focus_ms = 0i64;
+        let mut break_ms = 0i64;
+        for entry in self.plan(now_ms, count) {
+            let span = entry.ends_at_ms.saturating_sub(entry.starts_at_ms).max(0);
+            match entry.phase {
+                FocusPhase::Focus => focus_ms = focus_ms.saturating_add(span),
+                FocusPhase::ShortBreak | FocusPhase::LongBreak => {
+                    break_ms = break_ms.saturating_add(span)
+                }
+            }
+        }
+        (focus_ms, break_ms)
+    }
+}
+
+fn ics_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ';' => out.push_str("\\;"),
+            ',' => out.push_str("\\,"),
+            '\n' | '\r' => out.push_str("\\n"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn ics_utc(unix: i64) -> String {
+    let c = civil_from_unix(unix, 0);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        c.year, c.month, c.day, c.hour, c.minute, c.second
+    )
+}
+
+/// One alarm as an iCalendar `VEVENT`. `DTSTART` is the next
+/// trigger in UTC; a repeating alarm also gets a weekly
+/// `RRULE` with `BYDAY`. Honest limit: the rule is anchored
+/// in UTC, so across a DST change the imported event can sit
+/// an hour off the local wall-clock time — Crabby Clock
+/// itself always rings at the local time. A snoozed alarm
+/// exports as the single snooze occurrence (no rule), and a
+/// disabled alarm exports nothing (`None`).
+pub fn alarm_ics(alarm: &Alarm, now_unix: i64, offset_min: i32) -> Option<String> {
+    let trigger = alarm.next_trigger(now_unix, offset_min)?;
+    let snoozed = alarm
+        .snooze_until_unix
+        .map(|s| s > now_unix)
+        .unwrap_or(false);
+    let mut out = String::new();
+    out.push_str("BEGIN:VEVENT\r\n");
+    out.push_str(&format!(
+        "UID:crabby-clock-alarm-{}@crabbyfiles\r\n",
+        alarm.id
+    ));
+    out.push_str(&format!("DTSTAMP:{}\r\n", ics_utc(now_unix)));
+    out.push_str(&format!("DTSTART:{}\r\n", ics_utc(trigger)));
+    if alarm.repeats() && !snoozed {
+        const BYDAY: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+        let days: Vec<&str> = BYDAY
+            .iter()
+            .zip(alarm.days.iter())
+            .filter(|(_, on)| **on)
+            .map(|(name, _)| *name)
+            .collect();
+        out.push_str(&format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", days.join(",")));
+    }
+    let label = if alarm.label.trim().is_empty() {
+        "Alarm".to_string()
+    } else {
+        alarm.label.clone()
+    };
+    out.push_str(&format!("SUMMARY:{}\r\n", ics_escape(&label)));
+    out.push_str("END:VEVENT\r\n");
+    Some(out)
+}
+
+/// All enabled alarms as one iCalendar calendar, soonest
+/// trigger first. Empty (but valid) calendar when none are
+/// enabled.
+pub fn alarms_ics(alarms: &[Alarm], now_unix: i64, offset_min: i32) -> String {
+    let mut enabled: Vec<&Alarm> = alarms.iter().filter(|a| a.enabled).collect();
+    enabled.sort_by_key(|a| a.next_trigger(now_unix, offset_min).unwrap_or(i64::MAX));
+    let mut out = String::from(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//CrabbyFiles//Crabby Clock//EN\r\n",
+    );
+    for alarm in enabled {
+        if let Some(event) = alarm_ics(alarm, now_unix, offset_min) {
+            out.push_str(&event);
+        }
+    }
+    out.push_str("END:VCALENDAR\r\n");
+    out
+}
+
+#[cfg(test)]
+mod leap3_tests {
+    use super::*;
+
+    // Tue 2026-12-15 17:05:30 at UTC-5 (demo instant).
+    const DEMO_NOW: i64 = 1_797_372_330;
+
+    fn stopwatch_with_laps(laps_ms: &[i64]) -> Stopwatch {
+        let mut sw = Stopwatch::new();
+        sw.start(0);
+        let mut total = 0;
+        for lap in laps_ms {
+            total += lap;
+            sw.lap(total);
+        }
+        sw
+    }
+
+    #[test]
+    fn lap_insights_median_trend_consistency() {
+        let sw = stopwatch_with_laps(&[12_000, 11_000, 10_000, 9_000]);
+        let insights = sw.lap_insights().unwrap();
+        assert_eq!(insights.count, 4);
+        assert_eq!(insights.median_ms, 10_500);
+        assert_eq!(insights.p90_ms, 12_000);
+        assert_eq!(insights.first_half_avg_ms, Some(11_500));
+        assert_eq!(insights.second_half_avg_ms, Some(9_500));
+        assert_eq!(insights.trend_ms, Some(-2_000));
+        assert!(insights.negative_split);
+        assert!(insights.consistency_percent > 80.0);
+        assert_eq!(sw.lap_rankings(), vec![4, 3, 2, 1]);
+        // Identical laps: perfect consistency, no trend.
+        let even = stopwatch_with_laps(&[10_000, 10_000, 10_000]);
+        let insights = even.lap_insights().unwrap();
+        assert_eq!(insights.median_ms, 10_000);
+        assert_eq!(insights.consistency_percent, 100.0);
+        assert_eq!(insights.trend_ms, Some(0));
+        assert!(!insights.negative_split);
+        // Single lap and empty stopwatch.
+        let one = stopwatch_with_laps(&[5_000]);
+        assert_eq!(one.lap_insights().unwrap().trend_ms, None);
+        assert!(Stopwatch::new().lap_insights().is_none());
+        assert!(Stopwatch::new().lap_rankings().is_empty());
+    }
+
+    #[test]
+    fn projected_finish_range_brackets_average() {
+        let sw = stopwatch_with_laps(&[10_000, 12_000]);
+        let (low, high) = sw.projected_finish_range_ms(4).unwrap();
+        // Banked 22s + 2 laps at 11s avg = 44s inside the range.
+        assert!(low <= 44_000 && high >= 44_000, "{low}..{high}");
+        assert!(low < high);
+        assert_eq!(sw.projected_finish_range_ms(2), None); // reached
+        assert_eq!(Stopwatch::new().projected_finish_range_ms(4), None);
+    }
+
+    #[test]
+    fn snooze_policy_escalates_and_exhausts() {
+        let policy = SnoozePolicy::new(10, 4, 1);
+        assert_eq!(policy.next_minutes(0), Some(10));
+        assert_eq!(policy.next_minutes(1), Some(5));
+        assert_eq!(policy.next_minutes(2), Some(2));
+        assert_eq!(policy.next_minutes(3), Some(1));
+        assert_eq!(policy.next_minutes(4), None);
+        assert_eq!(policy.total_minutes(4), 18);
+        assert_eq!(policy.total_minutes(99), 18);
+        assert_eq!(policy.remaining_snoozes(3), 1);
+        assert_eq!(policy.urgency_label(0), "first snooze");
+        assert_eq!(policy.urgency_label(3), "last snooze");
+        assert_eq!(policy.urgency_label(4), "no snoozes left");
+        let mut alarm = Alarm::new(1, "Wake", 7, 0);
+        assert_eq!(policy.apply(&mut alarm, DEMO_NOW, 1), Some(5));
+        assert_eq!(alarm.snooze_until_unix, Some(DEMO_NOW + 300));
+        assert_eq!(policy.apply(&mut alarm, DEMO_NOW, 4), None);
+        assert_eq!(alarm.snooze_until_unix, Some(DEMO_NOW + 300)); // untouched
+                                                                   // Constructor clamps hostile values.
+        let clamped = SnoozePolicy::new(0, 0, 99);
+        assert_eq!(clamped.base_minutes, 1);
+        assert_eq!(clamped.max_snoozes, 1);
+    }
+
+    #[test]
+    fn alarm_collisions_find_close_pairs_only() {
+        let mut wake = Alarm::new(1, "Wake", 7, 0);
+        wake.days = [true; 7];
+        let mut backup = Alarm::new(2, "Backup", 7, 5);
+        backup.days = [true; 7];
+        let mut far = Alarm::new(3, "Gym", 9, 0);
+        far.days = [true; 7];
+        let alarms = vec![wake, backup, far];
+        let collisions = alarm_collisions(&alarms, DEMO_NOW, -300, 86_400, 600);
+        assert_eq!(collisions.len(), 1);
+        assert_eq!((collisions[0].first_id, collisions[0].second_id), (1, 2));
+        assert_eq!(collisions[0].gap_secs, 300);
+        // A tighter threshold finds nothing; disabled alarms
+        // never collide.
+        assert!(alarm_collisions(&alarms, DEMO_NOW, -300, 86_400, 299).is_empty());
+        let mut off = alarms.clone();
+        off[1].enabled = false;
+        assert!(alarm_collisions(&off, DEMO_NOW, -300, 86_400, 600).is_empty());
+        assert!(alarm_collisions(&[], DEMO_NOW, -300, 86_400, 600).is_empty());
+    }
+
+    #[test]
+    fn interval_program_timeline() {
+        let program = IntervalProgram::rounds(8, 20_000, 10_000);
+        assert_eq!(program.segments().len(), 15); // no trailing rest
+        assert_eq!(program.total_ms(), 8 * 20_000 + 7 * 10_000);
+        assert_eq!(program.boundaries_ms()[0], 20_000);
+        assert_eq!(program.segment_at(0), Some((0, 0, 20_000)));
+        assert_eq!(program.segment_at(25_000), Some((1, 5_000, 5_000)));
+        assert_eq!(program.segment_at(program.total_ms()), None);
+        assert_eq!(program.segment_at(-1), None);
+        assert_eq!(program.progress(0), 0.0);
+        assert_eq!(program.progress(program.total_ms()), 1.0);
+        assert!(program.summary_text().contains("Work 1"));
+        assert!(program.summary_text().contains("(total"));
+        // Junk segments are dropped, blank labels named.
+        let custom = IntervalProgram::new(vec![
+            IntervalSegment {
+                label: "  ".into(),
+                duration_ms: 60_000,
+            },
+            IntervalSegment {
+                label: "Skip".into(),
+                duration_ms: 0,
+            },
+        ]);
+        assert_eq!(custom.segments().len(), 1);
+        assert_eq!(custom.segments()[0].label, "Segment 1");
+        assert_eq!(IntervalProgram::default().summary_text(), "");
+        assert_eq!(IntervalProgram::default().progress(5), 1.0);
+    }
+
+    #[test]
+    fn focus_goal_progress_and_plan_split() {
+        let mut focus = FocusSession::new(25, 5, 15, 4);
+        focus.completed_today = 3;
+        focus.focused_ms_today = 3 * 25 * 60_000;
+        focus.today_stamp = 20_000;
+        let now_ms = DEMO_NOW * 1000;
+        let goal = focus.goal_progress(20_000, 4, now_ms);
+        assert_eq!(goal.done_today, 3);
+        assert_eq!(goal.remaining_sessions, 1);
+        assert_eq!(goal.percent, 75.0);
+        assert!(!goal.already_met);
+        // One focus phase back to back from now.
+        assert_eq!(goal.eta_ms, Some(now_ms + 25 * 60_000));
+        let met = focus.goal_progress(20_000, 3, now_ms);
+        assert!(met.already_met);
+        assert_eq!(met.eta_ms, None);
+        assert_eq!(met.percent, 100.0);
+        // Stale stamp: yesterday does not count toward today.
+        assert_eq!(focus.goal_progress(20_001, 4, now_ms).done_today, 0);
+        let (focus_ms, break_ms) = focus.plan_focus_break_ms(now_ms, 3);
+        assert_eq!(focus_ms, 2 * 25 * 60_000);
+        assert_eq!(break_ms, 5 * 60_000);
+    }
+
+    #[test]
+    fn alarm_ics_export() {
+        let mut wake = Alarm::new(7, "Wake, up; now", 7, 30);
+        wake.days = [false, true, true, true, true, true, false];
+        let ics = alarm_ics(&wake, DEMO_NOW, -300).unwrap();
+        assert!(ics.contains("BEGIN:VEVENT\r\n"), "{ics}");
+        assert!(ics.contains("UID:crabby-clock-alarm-7@crabbyfiles\r\n"));
+        assert!(ics.contains("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\n"));
+        assert!(ics.contains("SUMMARY:Wake\\, up\\; now\r\n"));
+        // Next trigger Wed 07:30 at UTC-5 = 12:30 UTC.
+        assert!(ics.contains("DTSTART:20261216T123000Z\r\n"), "{ics}");
+        // One-shot: no rule. Snoozed repeat: single occurrence.
+        let once = Alarm::new(8, "Flight", 5, 45);
+        assert!(!alarm_ics(&once, DEMO_NOW, -300).unwrap().contains("RRULE"));
+        let mut snoozed = wake.clone();
+        snoozed.snooze_until_unix = Some(DEMO_NOW + 600);
+        let ics = alarm_ics(&snoozed, DEMO_NOW, -300).unwrap();
+        assert!(!ics.contains("RRULE"));
+        // Disabled exports nothing; calendar wrapper is valid
+        // even when empty.
+        let mut off = wake.clone();
+        off.enabled = false;
+        assert_eq!(alarm_ics(&off, DEMO_NOW, -300), None);
+        let calendar = alarms_ics(&[off], DEMO_NOW, -300);
+        assert!(calendar.starts_with("BEGIN:VCALENDAR\r\n"));
+        assert!(calendar.ends_with("END:VCALENDAR\r\n"));
+        assert!(!calendar.contains("VEVENT"));
+        let calendar = alarms_ics(&[wake, once], DEMO_NOW, -300);
+        assert_eq!(calendar.matches("BEGIN:VEVENT").count(), 2);
+    }
+}
