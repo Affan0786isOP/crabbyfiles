@@ -296,3 +296,32 @@ documents can be built as review drafts. Honest limits: no
 transport (mail/CalDAV scheduling delivery owed), attendee
 PARTSTAT is recorded on the proposal but the store still
 persists addresses only, no GUI review surface yet.
+
+## Leap-11: outbound iTIP + CalDAV scheduling + VALARM depth (2026-12-18)
+
+`src/outbound.rs`: the organizer/attendee outbound half that
+inbound iTIP (Leap-10) lacked. Change classification decides
+significant edits (time/location/title/recurrence/status bump
+SEQUENCE and re-notify kept attendees) versus minor edits
+(description/categories/URL/reminders send nothing); per-recipient
+planning invites added attendees, cancels removed ones (including
+removal in the same edit as a cancellation), and reports
+name-only/invalid addresses instead of dropping them. Document
+builders cover `PUBLISH`, `ADD` (one occurrence), `COUNTER`,
+`DECLINECOUNTER`, and occurrence-scoped `CANCEL` on top of the
+shared ICS writer, with organizer alarms stripped by default.
+`REQUEST-STATUS` build/parse with the RFC 5546 code table. CalDAV
+scheduling (RFC 6638): schedule inbox/outbox and
+calendar-user-address discovery (foreign-origin hrefs refused),
+free-busy-query REPORT, scheduling POST to the outbox,
+schedule-response parsing with per-recipient status and returned
+VFREEBUSY, inbox query, schedule-tag conditional header, and
+`SCHEDULE-AGENT`/`SCHEDULE-STATUS`/`SCHEDULE-FORCE-SEND` attendee
+parameters. VALARM `SUMMARY`/`DESCRIPTION`/`ATTENDEE`/`ATTACH`
+are parsed from documents, validated per action (EMAIL with no
+recipient is undeliverable; non-http(s)/file ATTACH schemes are
+refused), and due EMAIL alarms plan into deduplicated drafts
+with cancelled-event suppression. Honest limits: planning and
+building only — nothing sends mail, posts to an outbox, or plays
+a sound; no real CalDAV scheduling server proof, no GUI surface
+yet, VALARM detail is not yet persisted in the store file.

@@ -390,3 +390,20 @@ verbatim; import skips addresses already present and says
 so). Honest limits: local only — no CardDAV/Google/iCloud
 sync, no address verification, vCard photos preserved but not
 decoded, no GUI surface or screenshots yet.
+
+## Leap-10: outbound iTIP mail (2026-12-18)
+
+`src/itip_outbound.rs`: organizer-side calendar mail. An iTIP
+document is inspected (method/UID/summary/organizer/attendees/
+sequence, bounded) and built into a `multipart/alternative`
+message: a plain-text part explaining the invitation for clients
+without calendar support, plus a base64
+`text/calendar; method=...` part. Subjects are method-prefixed
+(`Invitation:` / `Cancelled:` / `Proposed new time:` ...),
+headers fold, non-ASCII names/subjects use RFC 2047
+encoded-words, Bcc stays envelope-only, and header injection,
+invalid addresses, and malformed documents are refused. The
+same invitation can be produced as a compose draft carrying the
+calendar part as an attachment for the existing Outbox flow.
+Honest limits: building only — sending stays with the host's
+confirmation/queue flow; no GUI surface yet.
