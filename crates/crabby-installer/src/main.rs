@@ -9,6 +9,7 @@
 //!                    defaults|privacy|updates|done] [--render out.png]
 //!   crabby-installer --dry-run-plan [--json]
 //!   crabby-installer --persistence-plan
+//!   crabby-installer --persistence-status   (read-only status probe)
 //!   crabby-installer --check-persistence [persistence.conf]
 //!   crabby-installer --first-boot-plan
 //!   crabby-installer --config-bundle
@@ -37,7 +38,9 @@ use crabby_installer::model::{
     derive_username, password_strength, InstallerState, PartitionMode, Progress, RootFs, Step,
     KEYBOARDS, LANGUAGES, TIMEZONES,
 };
-use crabby_installer::persistence::{check_conf, Encryption, PersistencePlan, TEMPLATE_CONF};
+use crabby_installer::persistence::{
+    check_conf, status_from_facts, Encryption, PersistencePlan, TEMPLATE_CONF,
+};
 use crabby_installer::{encode_png_argb, UpdateChannel};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -2010,6 +2013,7 @@ struct Args {
     dry_run_plan: bool,
     json: bool,
     persistence_plan: bool,
+    persistence_status: bool,
     check_persistence: Option<Option<String>>,
     first_boot_plan: bool,
     config_bundle: bool,
@@ -2037,6 +2041,7 @@ fn parse_args() -> Result<Args, String> {
         dry_run_plan: false,
         json: false,
         persistence_plan: false,
+        persistence_status: false,
         check_persistence: None,
         first_boot_plan: false,
         config_bundle: false,
@@ -2062,6 +2067,7 @@ fn parse_args() -> Result<Args, String> {
             "--dry-run-plan" => a.dry_run_plan = true,
             "--json" => a.json = true,
             "--persistence-plan" => a.persistence_plan = true,
+            "--persistence-status" => a.persistence_status = true,
             "--first-boot-plan" => a.first_boot_plan = true,
             "--config-bundle" | "--bootloader-config" => a.config_bundle = true,
             "--install-manifest" => a.install_manifest = true,
@@ -2317,7 +2323,11 @@ fn main() {
             plan.size_gib,
             plan.encryption.label()
         );
+        println!("scope: {}", plan.scope.label());
         println!("persistence.conf: {:?}", plan.persistence_conf().trim());
+        for step in plan.luks_dry_run_steps() {
+            println!("  luks dry-run: {step}");
+        }
         println!("persistent boot params: {}", plan.boot_params());
         println!(
             "default boot params:    {}",
@@ -2327,6 +2337,19 @@ fn main() {
             println!("  {}. {step}", i + 1);
         }
         println!("execute: {}", plan.execute_real().unwrap_err());
+        return;
+    }
+    if args.persistence_status {
+        // Read-only probe: cmdline + mounts + label presence.
+        // Never mounts, unlocks or writes anything.
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let label_present =
+            std::path::Path::new("/dev/disk/by-label/persistence").exists();
+        println!(
+            "{}",
+            status_from_facts(&cmdline, &mounts, label_present).render()
+        );
         return;
     }
     if let Some(file) = &args.check_persistence {

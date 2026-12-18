@@ -48,7 +48,16 @@ boot parameters. No custom overlay code in Crabby.
   with an update/rollback story: a full overlay pinned to one
   ISO build rots when the ISO updates. If offered, it needs a
   version stamp in the overlay and a boot-time check that warns
-  (not silently merges) on ISO version mismatch.
+  (not silently merges) on ISO version mismatch. Groundwork in
+  the plan model: `Scope::FullUnion` requires a separate
+  explicit acknowledgement and the scoped checker
+  (`check_conf_scoped` / `check-persistence.py --full-union`)
+  accepts exactly `/ union` and rejects home-only/mixed confs;
+  no boot entry or setup path offers it yet. A read-only
+  status probe (`crabby-installer --persistence-status`) reports
+  not-active / available-not-opted-in / active / inconsistent
+  (incl. recovery boot carrying persistence params) from
+  cmdline+mounts+label facts without mounting anything.
 - **No persistence file on the ISO filesystem itself.** A
   loopback `persistence` file inside a FAT32 ESP/ISO partition
   caps at 4 GB and corrupts easily on unclean shutdown; a real
@@ -117,6 +126,7 @@ explicit tool, not a first-boot side effect:
 1. **Done (validator, no root).** `check-persistence.py`
    passes `fixtures/persistence/persistence.conf` and rejects
    the checked-in bad fixtures: `/ union`, bind, outside-home,
+   mixed-scope,
    duplicate, malformed, empty and `..` traversal confs.
 2. **Harness implemented; green run against a built ISO
    still owed.** `qemu-persistence-test.sh <iso> [log-dir]`
