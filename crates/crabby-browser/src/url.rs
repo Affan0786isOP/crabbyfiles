@@ -22,6 +22,7 @@ pub enum InternalPage {
     Start,
     History,
     Bookmarks,
+    ReadingList,
     Downloads,
     Settings,
     About,
@@ -33,6 +34,7 @@ impl InternalPage {
             InternalPage::Start => "crabby://start",
             InternalPage::History => "crabby://history",
             InternalPage::Bookmarks => "crabby://bookmarks",
+            InternalPage::ReadingList => "crabby://reading-list",
             InternalPage::Downloads => "crabby://downloads",
             InternalPage::Settings => "crabby://settings",
             InternalPage::About => "crabby://about",
@@ -43,6 +45,7 @@ impl InternalPage {
             InternalPage::Start => "New Tab",
             InternalPage::History => "History",
             InternalPage::Bookmarks => "Bookmarks",
+            InternalPage::ReadingList => "Reading List",
             InternalPage::Downloads => "Downloads",
             InternalPage::Settings => "Settings",
             InternalPage::About => "About Crabby Browser",
@@ -53,17 +56,19 @@ impl InternalPage {
             "start" | "newtab" | "home" | "" => InternalPage::Start,
             "history" => InternalPage::History,
             "bookmarks" => InternalPage::Bookmarks,
+            "reading-list" | "reading" => InternalPage::ReadingList,
             "downloads" => InternalPage::Downloads,
             "settings" | "privacy" => InternalPage::Settings,
             "about" => InternalPage::About,
             _ => return None,
         })
     }
-    pub fn all() -> [InternalPage; 6] {
+    pub fn all() -> [InternalPage; 7] {
         [
             InternalPage::Start,
             InternalPage::History,
             InternalPage::Bookmarks,
+            InternalPage::ReadingList,
             InternalPage::Downloads,
             InternalPage::Settings,
             InternalPage::About,
@@ -775,6 +780,20 @@ mod tests {
             parse_address("crabby://nope", SearchEngine::DuckDuckGo),
             Address::Invalid { .. }
         ));
+        assert_eq!(
+            parse_address("crabby://reading-list", SearchEngine::DuckDuckGo),
+            Address::Internal(InternalPage::ReadingList)
+        );
+        assert_eq!(InternalPage::ReadingList.url(), "crabby://reading-list");
+        assert_eq!(InternalPage::all().len(), 7);
+        for page in InternalPage::all() {
+            assert_eq!(
+                parse_address(page.url(), SearchEngine::DuckDuckGo),
+                Address::Internal(page),
+                "{}",
+                page.url()
+            );
+        }
     }
 
     #[test]
