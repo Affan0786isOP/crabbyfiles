@@ -231,6 +231,29 @@ for pkg in firmware-linux-free firmware-iwlwifi firmware-realtek \
     || err "package list missing $pkg (bound driver would have no firmware/userspace)"
 done
 
+# Runtime dependency completeness: tools the suite, installer
+# and update paths invoke or stage policy for by name must ship
+# in the live image, or the feature dead-ends at runtime (the
+# polkit policy was staged with no daemon/pkexec to prompt;
+# crabby-update's snapshot gate had no snapshot tool to find;
+# quicksettings/diskmgr/settings call pactl/udisksctl/upower/
+# rfkill/brightnessctl). Presence only -- real polkit run,
+# snapshot configuration and hardware function stay owed.
+for pkg in polkitd pkexec cryptsetup efibootmgr grub-efi-amd64 \
+  grub-pc systemd-boot-efi dosfstools e2fsprogs btrfs-progs \
+  snapper timeshift pulseaudio-utils udisks2 upower rfkill \
+  brightnessctl locales keyboard-configuration console-setup \
+  tzdata; do
+  grep -qx "$pkg" "$CFG/package-lists/crabby.list.chroot" \
+    || err "package list missing $pkg (invoked/staged tool would dead-end in the live image)"
+done
+# No duplicate package lines (live-build would silently merge
+# them; a duplicate usually means a group was pasted twice).
+DUP_PKGS=$(grep -E '^[a-z0-9]' "$CFG/package-lists/crabby.list.chroot" \
+  | sort | uniq -d)
+[ -z "$DUP_PKGS" ] \
+  || err "package list has duplicate entries: $DUP_PKGS"
+
 # --- shell pinned apps exist ---
 SHELLCFG="$CFG/includes.chroot/etc/skel/.config/crabby-shell/config"
 [ -f "$SHELLCFG" ] || err "missing skel crabby-shell config"

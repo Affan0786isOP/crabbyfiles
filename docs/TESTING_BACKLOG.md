@@ -1026,6 +1026,18 @@ app, the testing still owed before the app can be called done.
       installer 139 tests, install-step shots refreshed
 - [ ] Real polkit daemon run in live session (helper
       invocation through an actual auth_admin prompt)
+- [x] Live-image runtime dependency completeness
+      (2026-12-18, glint): package list now ships the tools
+      invoked/staged by name (polkitd/pkexec, cryptsetup,
+      efibootmgr, GRUB/systemd-boot, ESP/root fs tools,
+      snapper/timeshift, pactl/udisksctl/upower/rfkill/
+      brightnessctl userspace, locales/keyboard/tzdata),
+      validator presence-pinned in validate-distro
+- [ ] Snapshot tool configuration (snapper config or
+      timeshift.json) wired into installer/first-boot so
+      crabby-update's snapshot gate can pass without the
+      --i-understand-no-snapshot override; packages ship,
+      nothing configures or restores a snapshot yet
 - [x] Helper security review (2026-12-18, glint): validation
       core, sandbox executor, GUI client and wizard bridge
       reviewed; findings fixed with regression tests (see
