@@ -35,7 +35,22 @@ Real today:
   actions to group/remove the current tab and to group tabs
   by site, new tabs join the active tab's group, pinned tabs
   are never grouped, and groups persist in the session format
-  (v3; v1/v2 profiles still restore). Absolute local
+  (v3; v1/v2 profiles still restore).
+- Site permissions (Leap-9, `src/permissions.rs`,
+  `crabby://permissions`, menu + Settings link): per-origin
+  camera/microphone/location/notifications/clipboard/autoplay
+  decisions (Allow/Ask/Block) with per-kind defaults a site
+  inherits, optional expiry (400-day cap, lapsed decisions
+  fall back to the default), secure-context enforcement
+  (powerful kinds cannot hold Allow on insecure http),
+  strict-parsed profile persistence (a corrupt or planted
+  block is skipped whole), search/reset in the settings UI,
+  and agent verbs that are tightening-only (granting Allow
+  is user-only). Honest limit: the capture/location/
+  notification/clipboard APIs do not exist in the engine
+  yet, so nothing prompts today; stored decisions apply
+  when those APIs land. `--page permissions` seed for
+  screenshot QA. Absolute local
   paths become `file://`; user-typed `data:text/html` /
   `data:text/plain` are allowed, page links to `data:` are not.
 - History (dedupe, visit counts, token-AND search, prune,
@@ -348,6 +363,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/profile.rs` -- atomic profile persistence (see above).
 - `src/tools.rs` -- find-in-page, reader extraction + prefs,
   privacy, clear-data, suggestions ranking.
+- `src/permissions.rs` -- site-permissions store (defaults,
+  per-origin decisions, expiry, strict format).
 - `src/omnibox.rs` -- suggestions dropdown state machine
   (highlight cycle, dismissal, acceptance, inline completion).
 - `src/print.rs` -- print settings, pagination, PDF writer.
@@ -364,7 +381,9 @@ for control actions, and an audit entry for every control attempt
 and sensitive read. Browsing history needs its own
 `can_read_history` grant (default off, always audited); erasing
 history or browsing data always requires explicit confirmation;
-privacy settings are read-only (never agent-writable). Opening a tab records the address in the
+privacy settings are read-only (never agent-writable), and
+site-permission writes are tightening-only (Block/Ask, or a
+reset that cannot expose an Allow default). Opening a tab records the address in the
 session (the GUI renders it; the facade does not fetch pages).
 `start_download` is real: confirmed, engine fetch (32 MiB
 cap), atomic save to the Downloads folder, audited. Library facade only, not a network service
