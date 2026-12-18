@@ -53,7 +53,8 @@ pub mod vmimage;
 pub mod vmstore;
 
 pub use association::{
-    decide_open, install_association, parse_lnk_target, AssociationTable, Handler, OpenDecision,
+    association_status, decide_open, install_association, parse_lnk_target, uninstall_association,
+    unpatch_mimeapps, AssociationStatus, AssociationTable, Handler, OpenDecision,
 };
 pub use daemon::{parse_daemon_argv, DaemonSpec, DaemonSupervisor};
 pub use detection::{
