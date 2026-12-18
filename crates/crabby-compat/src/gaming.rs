@@ -625,6 +625,29 @@ pub const MAX_PROFILE_STORE_BYTES: u64 = 1024 * 1024;
 /// is refused rather than partially parsed.
 pub fn load_profile_store_for_merge(path: &Path) -> std::io::Result<(ProfileStore, usize, bool)> {
     use std::io::Read;
+    // Regular-file gate before open (Remy, #398): a FIFO/device
+    // would block in open() before the save-side refusal runs,
+    // and a symlinked store must not be read here only for
+    // --execute to refuse writing it.
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((ProfileStore::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to read profile store through a symlink",
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "profile store path exists and is not a file",
+            ));
+        }
+        Ok(_) => {}
+    }
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -677,6 +700,8 @@ pub fn save_merged_profile_store(path: &Path, store: &ProfileStore) -> std::io::
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "profiles".to_string());
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Only remove the temp file if we created it (Remy, #394).
+    let mut created = false;
     let write = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -687,12 +712,13 @@ pub fn save_merged_profile_store(path: &Path, store: &ProfileStore) -> std::io::
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
+        created = true;
         file.write_all(store.to_text().as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
-    if write.is_err() {
+    if write.is_err() && created {
         let _ = std::fs::remove_file(&tmp);
     }
     write
@@ -921,7 +947,16 @@ compat=native|Native|native||false|false|none|||
             let link = dir.join("link.txt");
             std::os::unix::fs::symlink(&path, &link).unwrap();
             assert!(save_merged_profile_store(&link, &loaded).is_err());
+            // Load refuses the symlink and a directory too, so a
+            // dry-run cannot plan a merge --execute would refuse.
+            assert!(load_profile_store_for_merge(&link).is_err());
+            assert!(load_profile_store_for_merge(&dir).is_err());
         }
+        // Stale temp file is not deleted on create_new refusal.
+        let stale = dir.join(format!(".profiles.txt.tmp-{}", std::process::id()));
+        std::fs::write(&stale, "not ours").unwrap();
+        assert!(save_merged_profile_store(&path, &loaded).is_err());
+        assert_eq!(std::fs::read_to_string(&stale).unwrap(), "not ours");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

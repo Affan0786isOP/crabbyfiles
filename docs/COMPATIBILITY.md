@@ -397,7 +397,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   <settings.txt> --store FILE [--execute]`, dry-run merge plan by
   default): imported profiles win by id, unrelated existing
   profiles are kept, an import with no default profile does not
-  wipe the existing global layer, a corrupt existing store
+  wipe the existing global layer (so an import that deliberately
+  resets the global layer to all-defaults cannot clear it — the
+  guard keys on a non-default imported global), a corrupt existing store
   refuses the write rather than silently dropping lines, and the
   write is atomic owner-only with symlinked targets refused. The
   shell UI does not call this yet.
