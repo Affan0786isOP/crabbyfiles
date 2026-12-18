@@ -106,7 +106,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   Hyper-V and Virtualization.framework (honest `Unknown` on their
   host OS until a real probe lands, manual/no plan), and TCG.
   Shared folders reject sensitive host roots (`/`, `/etc`, a whole
-  home) and argv-unsafe paths; no shares means no host filesystem
+  home — including spelled-around forms like `//etc` or
+  `/tmp/../etc` and shares symlinked to a sensitive root, since
+  9p follows links at runtime) and argv-unsafe paths; no shares
+  means no host filesystem
   access by default. Specs persist in a VM registry
   (`vmstore.rs`, CLI `vm registry list|add|remove|show
   <registry.txt>`, `vm-plan --registry <registry.txt> <name>`,
