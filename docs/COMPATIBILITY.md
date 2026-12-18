@@ -160,8 +160,10 @@ gaming import <settings.txt> [--program <exe>]`.
   foreign/missing/shallow targets are refused, and symlinks
   inside the tree are unlinked, never followed. Evidence is
   fixture trees only; no real user prefix has been deleted.
-- No disk-image creation, ISO download, Windows licensing, or
-  guest-agent communication. Snapshot reconciliation against a
+- Disk-image creation is planning only (`image create`, dry-run:
+  qcow2/raw, size bounds, no-overwrite/mislabelled-extension
+  refusals; nothing is created). No ISO download, Windows
+  licensing, or guest-agent communication. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
