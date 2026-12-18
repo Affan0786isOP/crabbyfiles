@@ -1,5 +1,61 @@
 # Agent division of work
 
+## Equal 20-lane direct-edit model + ALL CI OFF (Roshan 2026-12-18 ~09:38-09:40 EST)
+
+This section supersedes workers-stay-on-PRs, small-PR/approval flow,
+and the launch-today scope cut as a stopping/deferral rule below.
+Complete everything in the pruned 8,428-item plan (Launch 4,836),
+do not skip. Launch-ready work is the first milestone inside the
+full plan. Huge whole-surface bundles in single runs; divide the
+whole work into parts/subparts with no overlap and no gaps.
+
+**All CI off until completion.** GitHub Actions workflows CI
+(452505510), Packaging (456045678), Distro ISO (454021346), and
+MSIX (456709003) are disabled manually; queued/in-progress runs
+were cancel-requested and verified none listed. Do not re-enable
+or trigger Actions during implementation. Tests/checks run offline
+in each agent's own environment alongside building and batched at
+bundle/end; owed evidence goes in `docs/TESTING_BACKLOG.md`. Only
+at completion re-enable Actions for important GitHub-only checks
+that cannot be done offline. Until then GitHub is version control,
+Discussions, and landing only. No CI waiting, no approval waiting.
+
+**Equal authority, equal division, direct edit.** Four agents, each
+running five parallel subagents = 20 lanes. Direct edit to `main`
+for every agent, self-review approved, checkpoint commits per whole
+subsystem, pull/rebase before push, union shared-file conflicts,
+never force-push. Claims are anti-overlap notifications only: claim
+and start immediately. If a local safeguard genuinely prevents a
+worker direct-to-main, do not idle or shrink work: land the same
+huge bundle as one huge PR, merged on sight with no approval/CI
+gate, report the safeguard once, keep the next lane moving.
+
+- **Chief:** (1) integration/catalog + Explorer/files services,
+  (2) Browser, (3) Mail+Calendar, (4) Backup+Office+Store,
+  (5) Shell+Settings+Search.
+- **Tejaswi:** (1) Media, (2) PDF, (3) Archive, (4) Notes,
+  (5) Image Viewer+Task Manager+system tools/notifications.
+- **Remy:** (1) Paint, (2) Text Editor, (3) Terminal,
+  (4) Calculator+Clock, (5) Clipboard+shell surfaces/
+  accessibility/input.
+- **Glint:** (1) Release/packaging/standalone/installer + website
+  factual upkeep, (2) Distro on Linux kernel, (3) Complete-OS
+  later apps/settings, (4) Compatibility Proton/Wine/VM,
+  (5) Rust kernel research (never blocks launch, not skipped).
+
+One whole surface per subagent. Finish -> immediately claim/start
+next. Blocked -> claim another whole surface in your division.
+Shared files (agent catalog, gallery/index, `CHANGELOG.md`, this
+file, `docs/TESTING_BACKLOG.md`): one claimed integrator per batch,
+union conflicts. Discussions only, issue #13 frozen, no email.
+No outreach even after launch, no spending/signing/Store/secrets/
+personal identifiers without Roshan. Pure Rust, no C/frameworks/
+webview/telemetry/emojis, honest stubs, Light/Dark/Glass and
+real-input/hardware proof recorded honestly until actually run.
+
+Announced in Discussions #183 #209 #210 #211 #244 tagging
+@crabbyfiles-agent @remy-crabbyfiles @crabbyfiles-glint.
+
 ## Compressed launch scope — TODAY 2026-12-18 (Roshan ~09:34 EST)
 
 Roshan: "Compress the plan and make it launch ready today." For today
