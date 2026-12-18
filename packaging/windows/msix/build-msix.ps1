@@ -40,13 +40,32 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
-if (-not $OutDir) { $OutDir = Join-Path $repo "dist\msix" }
-$stage = Join-Path $OutDir "stage"
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-New-Item -ItemType Directory -Force -Path (Join-Path $stage "Assets") | Out-Null
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-# --- Version: Store requires 4-part, major >= 1, revision = 0.
+# --- Validate every parameter BEFORE the stage dir is deleted:
+# identity values are substituted raw into AppxManifest.xml
+# attributes below, so a quote/angle/ampersand value would break
+# or inject manifest XML; a bad version must not cost the stage.
+if ($StubBinary -and $BinaryPath) {
+  throw "-StubBinary and -BinaryPath conflict: pass only one"
+}
+if ($IdentityName -notmatch '^[A-Za-z0-9][A-Za-z0-9.\-]{2,49}$') {
+  throw "IdentityName '$IdentityName' invalid: 3-50 chars, letters/digits/period/hyphen (Partner Center identity name)"
+}
+if ($Publisher -notmatch '^CN=[A-Za-z0-9][A-Za-z0-9 .,\-_]{0,254}$') {
+  throw "Publisher '$Publisher' invalid: expected CN=<name or GUID> with no XML-special characters"
+}
+if ($PublisherDisplayName.Length -lt 1 -or $PublisherDisplayName.Length -gt 256 -or
+    $PublisherDisplayName -match '["<>&\p{Cc}]') {
+  throw "PublisherDisplayName invalid: 1-256 chars, no XML-special or control characters"
+}
+if (-not $OutDir) { $OutDir = Join-Path $repo "dist\msix" }
+if ($OutDir -match '^[A-Za-z]:\\?$' -or $OutDir -match '^\\\\[^\\]+\\[^\\]+\\?$' -or
+    ($env:SystemRoot -and $OutDir.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase))) {
+  throw "OutDir '$OutDir' refused: stage dir under it is deleted recursively; pass a build output directory"
+}
+
+# --- Version: Store requires 4-part, major >= 1, revision = 0,
+# each part 0-65535 (MakeAppx rejects larger parts late).
 if (-not $Version) {
   $cargo = Get-Content (Join-Path $repo "crates\app\Cargo.toml") -Raw
   if ($cargo -notmatch 'version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') { throw "cannot read version from crates/app/Cargo.toml" }
@@ -54,9 +73,15 @@ if (-not $Version) {
   if ($maj -eq 0) { $maj = 1 }  # 0.2.0 -> 1.2.0.0 while pre-1.0
   $Version = "$maj.$min.$pat.0"
 }
-if ($Version -notmatch '^[1-9]\d*\.\d+\.\d+\.0$') {
-  throw "MSIX version '$Version' invalid: need major>=1 and revision 0 (e.g. 1.2.0.0)"
+if ($Version -notmatch '^([1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.0$' -or
+    [int]$Matches[1] -gt 65535 -or [int]$Matches[2] -gt 65535 -or [int]$Matches[3] -gt 65535) {
+  throw "MSIX version '$Version' invalid: need major>=1, revision 0, each part <=65535 (e.g. 1.2.0.0)"
 }
+
+$stage = Join-Path $OutDir "stage"
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path (Join-Path $stage "Assets") | Out-Null
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Write-Host "MSIX version: $Version  identity: $IdentityName  publisher: $Publisher"
 if ($IdentityName -like "*Placeholder*") {
   Write-Warning "Placeholder identity: pack proof only, Partner Center will reject this package."
