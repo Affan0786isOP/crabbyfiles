@@ -364,8 +364,15 @@ refuse to launch, and `assoc decide` stays decision-only.
   notes: a native runtime, a version pin (runtime choice here is
   Proton-only/Wine-only), and the prefix path (compat settings
   reference a managed prefix id; registering the path is the
-  caller's step, via `prefix registry add`). The shell UI does
-  not call this yet.
+  caller's step, via `prefix registry add`). The converted store
+  can be merged into a profile store file (`gaming import
+  <settings.txt> --store FILE [--execute]`, dry-run merge plan by
+  default): imported profiles win by id, unrelated existing
+  profiles are kept, an import with no default profile does not
+  wipe the existing global layer, a corrupt existing store
+  refuses the write rather than silently dropping lines, and the
+  write is atomic owner-only with symlinked targets refused. The
+  shell UI does not call this yet.
 
 ## Screenshots
 
