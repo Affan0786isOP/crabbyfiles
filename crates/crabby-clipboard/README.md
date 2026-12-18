@@ -213,6 +213,38 @@ the read-gated `pipeline_preview` verb.
   verbs. Redaction is heuristic: names, street addresses
   and free-form account numbers are not attempted, and
   fingerprint masks are non-cryptographic.
+- `codec` — extra strict codecs: RFC 4648 base32/base32hex,
+  Bitcoin base58, Ascii85, quoted-printable, RFC 3492
+  punycode/IDNA labels (not full UTS-46), and HTML entities
+  (named subset + numeric, single-pass decode). Non-canonical
+  forms, bad padding and overflow are errors; named input/
+  output caps bound every direction, and
+  `decode_looks_sensitive` flags decoded secrets so a codec
+  cannot launder a sensitive entry.
+- `structured` — CSV/TSV/semicolon/pipe tables with dialect
+  detection and RFC 4180 quoting, CSV <-> JSON (flat objects
+  only, nested values refused), Markdown table <-> CSV/JSON,
+  XML pretty/minify (tag-balance validated, DTDs refused, no
+  entity expansion), and INI/.env -> JSON. Entry wrappers
+  refuse sensitive entries and sensitive-looking output.
+- `metrics` — content-free text metrics: counts, syllable
+  heuristic, Flesch/Flesch-Kincaid/Gunning fog (flagged
+  `likely_prose` so UIs can hide scores for code/URLs),
+  reading/speaking time, lexical diversity, script and
+  character-class breakdowns, byte entropy, top words.
+  Sensitive entries are refused outright.
+- `collections` — tag collections (normalised tags, export
+  withholds sensitive entries), ranked search (exact/prefix/
+  word-prefix/substring/subsequence + pin/frequency/recency,
+  sensitive excluded unprobed), LCS line diff and merge
+  strategies, retention-policy dry-run planner (age/sensitive
+  expiry/count/byte rules, pinned exempt), sync planner over
+  content fingerprints (sensitive withheld), and content-free
+  accessibility announcements.
+- `mime` — MIME canonicalisation/aliasing (incl. platform
+  clipboard format names like `UTF8_STRING`), extension
+  mapping, RFC 9110 `Accept` parsing and negotiation
+  (q=0 excludes even via wildcard, specificity breaks ties).
 - `agent` — semantic facade: masked list/search (full
   search grammar) with re-detected sensitivity, audited
   sensitive reads, sensitive-add refusal,
