@@ -3,6 +3,15 @@
 //! its own prefs/recents. A planted symlink at a sidecar path
 //! must never be followed/truncated; oversized inputs are
 //! refused whole, never partially applied or clobbered.
+//!
+//! Leap-4: capped reads open `O_NONBLOCK` (a FIFO swapped in
+//! after any metadata check cannot block the viewer) and sidecar
+//! reads add `O_NOFOLLOW`, with an fstat regular-file re-check on
+//! the opened handle. User-chosen image/prefs paths still follow
+//! symlinks (a symlinked photo or dotfiles-managed prefs file is
+//! legitimate), but must resolve to a regular file. Writes refuse
+//! contents past the load cap, so a save can never persist a file
+//! the next load would reject whole.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -24,26 +33,103 @@ fn too_large(what: &str, cap: u64) -> io::Error {
     )
 }
 
-/// Read at most `cap` bytes; refuse (named error) if the file
-/// is larger. Uses metadata fast-path plus `take(cap+1)` so a
-/// growing/special file cannot bypass the cap.
-pub fn read_bounded(path: &Path, cap: u64, what: &str) -> io::Result<Vec<u8>> {
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.is_file() && meta.len() > cap {
-            return Err(too_large(what, cap));
-        }
+/// Open a regular file without a metadata/open race: on Unix
+/// `O_NONBLOCK` makes opening a swapped-in FIFO return instead
+/// of blocking, `O_NOFOLLOW` (when `follow` is false) refuses a
+/// swapped-in symlink at open time, and the opened handle is
+/// re-checked with fstat. Harmless for regular files.
+fn open_regular(path: &Path, follow: bool, what: &str) -> io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK | O_NOFOLLOW values differ by OS family.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (nonblock, nofollow) = (0o4000, 0o400000);
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        let (nonblock, nofollow) = (0x0004, 0x0100);
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        let (nonblock, nofollow) = (0, 0);
+        opts.custom_flags(if follow {
+            nonblock
+        } else {
+            nonblock | nofollow
+        });
     }
-    let file = std::fs::File::open(path)?;
+    #[cfg(not(unix))]
+    let _ = follow;
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{what} {} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+fn read_capped(path: &Path, cap: u64, what: &str, follow: bool) -> io::Result<Vec<u8>> {
+    let file = open_regular(path, follow, what)?;
+    // fstat on the opened handle (no path race): refuse oversized
+    // before allocating, then take(cap+1) so a growing file
+    // cannot bypass the cap either.
+    if file.metadata()?.len() > cap {
+        return Err(too_large(what, cap));
+    }
     let mut buf = Vec::new();
-    file.take(cap + 1).read_to_end(&mut buf)?;
+    file.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
         return Err(too_large(what, cap));
     }
     Ok(buf)
 }
 
+/// Read at most `cap` bytes; refuse (named error) if the file
+/// is larger or not a regular file. Symlinks are followed:
+/// use for user-chosen paths (photos, own prefs).
+pub fn read_bounded(path: &Path, cap: u64, what: &str) -> io::Result<Vec<u8>> {
+    read_capped(path, cap, what, true)
+}
+
+/// Like [`read_bounded`] but a symlink at `path` is refused:
+/// use for sidecars in untrusted photo folders, where a planted
+/// link must not redirect the read.
+pub fn read_bounded_nofollow(path: &Path, cap: u64, what: &str) -> io::Result<Vec<u8>> {
+    read_capped(path, cap, what, false)
+}
+
+/// Read up to `cap` bytes of a regular file (header prefixes);
+/// a larger file is truncated, not refused. Non-regular files
+/// (FIFO/device/dir) are refused without blocking.
+pub fn read_prefix_bounded(path: &Path, cap: u64, what: &str) -> io::Result<Vec<u8>> {
+    let file = open_regular(path, true, what)?;
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 pub fn read_text_bounded(path: &Path, cap: u64, what: &str) -> io::Result<String> {
     let bytes = read_bounded(path, cap, what)?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub fn read_text_bounded_nofollow(path: &Path, cap: u64, what: &str) -> io::Result<String> {
+    let bytes = read_bounded_nofollow(path, cap, what)?;
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
@@ -62,6 +148,14 @@ pub fn write_atomic_private(
     max_existing: u64,
     what: &str,
 ) -> io::Result<()> {
+    // Save-refuses-unloadable: never persist contents the
+    // bounded load would reject whole on next launch.
+    if contents.len() as u64 > max_existing {
+        return Err(too_large(
+            &format!("{what}: refusing to save unloadable contents; it"),
+            max_existing,
+        ));
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -129,11 +223,23 @@ pub fn write_atomic_private(
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "temp name clash")))
 }
 
-/// Sidecar write (`.crabbyedit` / `.crabby-library`): atomic,
-/// symlink-refusing; an existing oversized sidecar (> library
-/// cap) is not clobbered.
+/// Sidecar write (`.crabby-library` / `.crabby-duplicates`):
+/// atomic, symlink-refusing; an existing oversized sidecar
+/// (> library cap) is not clobbered, and oversized new contents
+/// are refused rather than persisted unloadable.
 pub fn write_sidecar_atomic(path: &Path, text: &str) -> io::Result<()> {
     write_atomic_private(path, text.as_bytes(), MAX_LIBRARY_SIDECAR_BYTES, "sidecar")
+}
+
+/// Edit-sidecar write: same, with the tighter 64 KiB bound the
+/// edit-sidecar load enforces.
+pub fn write_edit_sidecar_atomic(path: &Path, text: &str) -> io::Result<()> {
+    write_atomic_private(
+        path,
+        text.as_bytes(),
+        MAX_EDIT_SIDECAR_BYTES,
+        "edit sidecar",
+    )
 }
 
 /// Prefs/recents/settings write: same, with the 64 KiB
@@ -207,6 +313,48 @@ mod tests {
         std::os::unix::fs::symlink(&target, &lib).unwrap();
         assert!(write_sidecar_atomic(&lib, "x").is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn save_refuses_unloadable_contents() {
+        let dir = temp_dir("unloadable");
+        let p = dir.join("prefs.txt");
+        write_prefs_atomic(&p, "a=1\n").unwrap();
+        let big = "x".repeat((MAX_PREFS_BYTES + 1) as usize);
+        assert!(write_prefs_atomic(&p, &big).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a=1\n");
+        let edit = dir.join("photo.jpg.crabbyedit");
+        let big_edit = "x".repeat((MAX_EDIT_SIDECAR_BYTES + 1) as usize);
+        assert!(write_edit_sidecar_atomic(&edit, &big_edit).is_err());
+        assert!(!edit.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_read_refuses_symlink_and_fifo() {
+        let dir = temp_dir("nofollow");
+        let target = dir.join("victim.txt");
+        std::fs::write(&target, "precious").unwrap();
+        let link = dir.join("photo.jpg.crabbyedit");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_text_bounded_nofollow(&link, MAX_EDIT_SIDECAR_BYTES, "edit sidecar").is_err());
+        // The follow variant (user-chosen path) still reads it.
+        assert_eq!(
+            read_text_bounded(&link, MAX_EDIT_SIDECAR_BYTES, "edit sidecar").unwrap(),
+            "precious"
+        );
+        // A FIFO must be refused, never block the open.
+        let fifo = dir.join("pipe.png");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(read_bounded(&fifo, MAX_IMAGE_BYTES, "image file").is_err());
+        assert!(read_prefix_bounded(&fifo, 1024, "image file").is_err());
+        // Directory likewise.
+        assert!(read_bounded(&dir, MAX_IMAGE_BYTES, "image file").is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

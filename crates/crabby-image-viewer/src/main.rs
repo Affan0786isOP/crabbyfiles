@@ -485,7 +485,7 @@ impl App {
             })
             .unwrap_or_default();
         if let Some(path) = self.library_path.clone() {
-            match safeio::read_text_bounded(
+            match safeio::read_text_bounded_nofollow(
                 &path,
                 safeio::MAX_LIBRARY_SIDECAR_BYTES,
                 "library sidecar",
@@ -625,7 +625,7 @@ impl App {
         // later TIFF page would silently edit the wrong image.
         let sidecar = format!("{}.crabbyedit", path.display());
         if self.tiff_page == 0 {
-            if let Ok(text) = safeio::read_text_bounded(
+            if let Ok(text) = safeio::read_text_bounded_nofollow(
                 std::path::Path::new(&sidecar),
                 safeio::MAX_EDIT_SIDECAR_BYTES,
                 "edit sidecar",
@@ -1570,7 +1570,7 @@ impl App {
         if self.sidecar_written.as_deref() == Some(text.as_str()) {
             return false;
         }
-        if safeio::write_sidecar_atomic(std::path::Path::new(&sidecar), &text).is_ok() {
+        if safeio::write_edit_sidecar_atomic(std::path::Path::new(&sidecar), &text).is_ok() {
             self.sidecar_written = Some(text);
             true
         } else {
@@ -1621,7 +1621,9 @@ impl App {
                 if let Some(path) = item.as_ref().and_then(|i| i.path.clone()) {
                     let sidecar = format!("{}.crabbyedit", path.display());
                     let text = self.edit_sidecar_text();
-                    if safeio::write_sidecar_atomic(std::path::Path::new(&sidecar), &text).is_ok() {
+                    if safeio::write_edit_sidecar_atomic(std::path::Path::new(&sidecar), &text)
+                        .is_ok()
+                    {
                         self.sidecar_written = Some(text);
                     }
                 }
@@ -1793,11 +1795,15 @@ impl App {
             None => {
                 // Demo gallery: synthetic photos export to
                 // ./crabby-export, labelled as demo in status.
-                let dir = PathBuf::from("crabby-export");
-                if std::fs::create_dir_all(&dir).is_err() {
-                    self.status = "Batch export failed: cannot create crabby-export".into();
-                    return;
-                }
+                // ensure_export_dir refuses a planted symlink at
+                // that predictable name in the launch directory.
+                let dir = match ensure_export_dir(std::path::Path::new(".")) {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        self.status = format!("Batch export failed: {e}");
+                        return;
+                    }
+                };
                 let entries: Vec<(String, Image)> = indices
                     .iter()
                     .filter_map(|&i| {
@@ -1859,11 +1865,14 @@ impl App {
                     return;
                 }
             },
-            None => PathBuf::from("crabby-export"),
+            None => match ensure_export_dir(std::path::Path::new(".")) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    self.status = format!("Contact sheet failed: {e}");
+                    return;
+                }
+            },
         };
-        if self.tools_base_dir().is_none() {
-            let _ = std::fs::create_dir_all(&out_dir);
-        }
         match write_contact_sheet(&entries, &out_dir, &settings) {
             Ok(path) => {
                 self.status = format!(

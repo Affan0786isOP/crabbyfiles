@@ -119,10 +119,26 @@ impl Animation {
 /// WebP or APNG. Returns `None` for still images and for anything the
 /// animation decoders reject, so the caller falls through to the
 /// still path, which surfaces the real decode error.
+/// Aggregate retention cap for GIF/WebP animations (APNG has
+/// its own): past it the still first frame shows instead of
+/// retaining/cloning unbounded composited frames. The render
+/// decoders already allocated the frames; this bounds what the
+/// viewer keeps and colour-converts per frame.
+const MAX_ANIM_FRAMES: usize = 10_000;
+const MAX_ANIM_TOTAL_PIXELS: u64 = 128 * 1024 * 1024;
+
+fn within_anim_budget(frames: usize, width: u32, height: u32) -> bool {
+    frames <= MAX_ANIM_FRAMES
+        && (width as u64)
+            .checked_mul(height as u64)
+            .and_then(|px| px.checked_mul(frames as u64))
+            .is_some_and(|total| total <= MAX_ANIM_TOTAL_PIXELS)
+}
+
 pub fn decode_animation(data: &[u8]) -> Option<Animation> {
     if data.starts_with(b"GIF8") {
         let gif = decode_gif_animation(data).ok()?;
-        if gif.frames.len() < 2 {
+        if gif.frames.len() < 2 || !within_anim_budget(gif.frames.len(), gif.width, gif.height) {
             return None;
         }
         return Some(Animation {
@@ -147,7 +163,8 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
     }
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         let webp = decode_webp_animation(data).ok()?;
-        if webp.frames.len() < 2 {
+        if webp.frames.len() < 2 || !within_anim_budget(webp.frames.len(), webp.width, webp.height)
+        {
             return None;
         }
         return Some(Animation {
