@@ -1047,6 +1047,15 @@ app, the testing still owed before the app can be called done.
       PCI hardware (current evidence is VM + fixtures only)
 - [ ] Update channel design + proof (gate 6): Debian +
       Crabby repo; signing/spending need Roshan
+- [ ] Real snapper snapshot + rollback proof on an installed
+      btrfs root: `crabby-snapshot-setup` staging
+      (status/plan/apply, live/non-btrfs/absent-snapper/
+      existing-config/symlink refusals, config + `/.snapshots`
+      creation) is fixture-tested in `validate-distro.sh`
+      only; convert `/.snapshots` to a real btrfs subvolume,
+      take a snapshot, roll back, and boot the rolled-back
+      system before claiming update rollback works
+      (timeshift backup-device-choice flow likewise unproven)
 - [x] Screen-reader/keyboard model over installer wizard
       steps with probed (non-demo) data states (2026-12-18,
       glint): `a11y.rs` per-step roles/labels/focus order/

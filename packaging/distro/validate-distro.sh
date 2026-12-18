@@ -255,6 +255,7 @@ for f in \
   "$CFG/includes.chroot/etc/skel/.config/openbox/autostart" \
   "$CFG/includes.chroot/usr/local/bin/crabby-first-boot" \
   "$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup" \
+  "$CFG/includes.chroot/usr/local/bin/crabby-snapshot-setup" \
   "$CFG/includes.chroot/usr/share/applications/crabby-installer-live.desktop" \
   "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
   "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary" \
@@ -324,6 +325,7 @@ for f in "$DISTRO/build-iso.sh" "$DISTRO/validate-distro.sh" "$DISTRO/stage-suit
          "$CFG/includes.chroot/etc/skel/.config/openbox/autostart" \
          "$CFG/includes.chroot/usr/local/bin/crabby-first-boot" \
          "$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup" \
+         "$CFG/includes.chroot/usr/local/bin/crabby-snapshot-setup" \
          "$CFG"/hooks/normal/*.hook.*; do
   sh -n "$f" || err "shell syntax: $f"
 done
@@ -1780,6 +1782,196 @@ if sh "$UPDATE_TOOL" --plan --apply >/dev/null 2>&1; then
 fi
 rm -rf "$UP_TMP"
 echo "update apply: plan/download/apply gated (downgrade/removal/unauthenticated/live/no-snapshot/no-kernel-fallback refused)"
+
+# --- snapshot setup staging (crabby-snapshot-setup) ---
+# Fixture-only evidence: a fake prefix, snapper/timeshift
+# binaries and mounts/cmdline files prove the status/plan/apply
+# gates and refusal shapes. Converting /.snapshots to a real
+# btrfs subvolume and a real snapshot/rollback are still owed
+# (docs/TESTING_BACKLOG.md), never claimed here.
+SNAP_TOOL="$CFG/includes.chroot/usr/local/bin/crabby-snapshot-setup"
+[ -x "$SNAP_TOOL" ] || err "missing executable crabby-snapshot-setup tool"
+SNAP_TMP=$(mktemp -d)
+printf '#!/bin/sh\necho "snapper fixture"\n' > "$SNAP_TMP/snapper"
+printf '#!/bin/sh\necho "timeshift fixture"\n' > "$SNAP_TMP/timeshift"
+chmod +x "$SNAP_TMP/snapper" "$SNAP_TMP/timeshift"
+printf 'root=UUID=fixture quiet\n' > "$SNAP_TMP/cmdline-installed"
+printf 'boot=live quiet\n' > "$SNAP_TMP/cmdline-live"
+printf 'proc /proc proc rw 0 0\n/dev/vda2 / ext4 rw,relatime 0 0\n' \
+  > "$SNAP_TMP/mounts-ext4"
+printf 'proc /proc proc rw 0 0\n/dev/vda2 / btrfs rw,relatime,subvol=/@ 0 0\n' \
+  > "$SNAP_TMP/mounts-btrfs"
+snap_defaults() {
+  SNAP_FSTYPE=btrfs; SNAP_UID=0
+  SNAP_MOUNTS="$SNAP_TMP/mounts-btrfs"
+  SNAP_CMDLINE="$SNAP_TMP/cmdline-installed"
+  SNAP_SNAPPER="$SNAP_TMP/snapper"; SNAP_TIMESHIFT="$SNAP_TMP/timeshift"
+}
+snap_prefix() {
+  SNAP_PREFIX="$SNAP_TMP/$1"; mkdir -p "$SNAP_PREFIX"; snap_defaults
+}
+snap_env() {
+  env CRABBY_ROOT_PREFIX="$SNAP_PREFIX" CRABBY_ROOT_FSTYPE="$SNAP_FSTYPE" \
+    CRABBY_UID="$SNAP_UID" CRABBY_MOUNTS_FILE="$SNAP_MOUNTS" \
+    CRABBY_CMDLINE_FILE="$SNAP_CMDLINE" CRABBY_SNAPPER_BIN="$SNAP_SNAPPER" \
+    CRABBY_TIMESHIFT_BIN="$SNAP_TIMESHIFT" "$@"
+}
+snap_run() {
+  set +e
+  SNAP_OUT=$(snap_env sh "$SNAP_TOOL" "$@" 2>&1)
+  SNAP_RC=$?
+  set -e
+}
+snap_rc() {
+  [ "$SNAP_RC" = "$1" ] \
+    || err "crabby-snapshot-setup $2 rc=$SNAP_RC, want $1"
+}
+snap_line() {
+  printf '%s\n' "$SNAP_OUT" | grep -qi "$1" \
+    || err "crabby-snapshot-setup $2: missing: $1"
+}
+snap_unwritten() {
+  if [ -e "$SNAP_PREFIX/etc/snapper/configs/root" ] \
+     || [ -e "$SNAP_PREFIX/.snapshots" ]; then
+    err "crabby-snapshot-setup $1 wrote config/.snapshots"
+  fi
+}
+# ext4 root: status (and the no-arg default) not configured,
+# plan would-refuse, apply refused; nothing written by any.
+snap_prefix root-ext4
+SNAP_FSTYPE=ext4; SNAP_MOUNTS="$SNAP_TMP/mounts-ext4"
+snap_run --status
+snap_rc 3 "status ext4"
+snap_line 'snapshot setup: root fstype: ext4' "status ext4"
+snap_line 'snapper: installed, not configured' "status ext4"
+snap_line 'timeshift: installed, not configured (backup device choice required)' \
+  "status ext4"
+snap_line 'snapshot setup: not configured' "status ext4"
+snap_run
+snap_rc 3 "status default ext4"
+snap_run --plan
+snap_rc 3 "plan ext4"
+snap_unwritten "plan ext4"
+snap_run --apply
+snap_rc 3 "apply ext4"
+snap_line 'REFUSED' "apply ext4"
+snap_unwritten "apply ext4"
+# btrfs root: plan would-proceed writing nothing; apply stages
+# the snapper root config (0644) and /.snapshots (0750) and
+# states the subvolume conversion still owed.
+SNAP_FSTYPE=btrfs; SNAP_MOUNTS="$SNAP_TMP/mounts-btrfs"
+snap_run --plan
+snap_rc 0 "plan btrfs"
+snap_unwritten "plan btrfs"
+snap_run --apply
+snap_rc 0 "apply btrfs"
+snap_line 'subvolume' "apply btrfs"
+SNAP_CONFIG="$SNAP_PREFIX/etc/snapper/configs/root"
+[ -f "$SNAP_CONFIG" ] \
+  || err "crabby-snapshot-setup apply btrfs wrote no snapper root config"
+if [ -f "$SNAP_CONFIG" ]; then
+  grep -qx 'SUBVOLUME="/"' "$SNAP_CONFIG" \
+    || err "snapper root config lacks SUBVOLUME=\"/\""
+  grep -qx 'FSTYPE="btrfs"' "$SNAP_CONFIG" \
+    || err "snapper root config lacks FSTYPE=\"btrfs\""
+  grep -qx 'TIMELINE_CREATE="yes"' "$SNAP_CONFIG" \
+    || err "snapper root config lacks TIMELINE_CREATE=\"yes\""
+  [ "$(stat -c %a "$SNAP_CONFIG")" = "644" ] \
+    || err "snapper root config mode is not 0644"
+fi
+[ -d "$SNAP_PREFIX/.snapshots" ] \
+  || err "crabby-snapshot-setup apply btrfs created no .snapshots dir"
+[ "$(stat -c %a "$SNAP_PREFIX/.snapshots" 2>/dev/null)" = "750" ] \
+  || err "crabby-snapshot-setup .snapshots mode is not 0750"
+snap_run --status
+snap_rc 0 "status after apply"
+snap_line 'snapper: configured (root)' "status after apply"
+snap_line 'snapshot setup: ready (snapper)' "status after apply"
+# A second apply refuses on the existing config, bytes unchanged.
+if [ -f "$SNAP_CONFIG" ]; then
+  cp "$SNAP_CONFIG" "$SNAP_TMP/config-before"
+  snap_run --apply
+  snap_rc 3 "second apply"
+  snap_line 'REFUSED' "second apply"
+  cmp -s "$SNAP_CONFIG" "$SNAP_TMP/config-before" \
+    || err "crabby-snapshot-setup second apply changed the existing config"
+fi
+# Config without /.snapshots is not ready, never reported ready.
+if [ -d "$SNAP_PREFIX/.snapshots" ]; then
+  rmdir "$SNAP_PREFIX/.snapshots"
+  snap_run --status
+  snap_rc 3 "status config without .snapshots"
+  snap_line 'snapper: config present, .snapshots missing (not ready)' \
+    "status config without .snapshots"
+fi
+# Symlinked configs dir: refused, victim intact, nothing written.
+snap_prefix root-symlink
+mkdir -p "$SNAP_PREFIX/etc/snapper" "$SNAP_TMP/victim"
+ln -s "$SNAP_TMP/victim" "$SNAP_PREFIX/etc/snapper/configs"
+snap_run --apply
+snap_rc 3 "apply symlinked configs dir"
+snap_line 'REFUSED' "apply symlinked configs dir"
+[ -z "$(ls -A "$SNAP_TMP/victim")" ] \
+  || err "crabby-snapshot-setup wrote through a symlinked configs dir"
+[ ! -e "$SNAP_PREFIX/.snapshots" ] \
+  || err "crabby-snapshot-setup symlinked-configs apply created .snapshots"
+# Live session, non-root and absent snapper all refuse unwritten.
+snap_prefix root-live
+SNAP_CMDLINE="$SNAP_TMP/cmdline-live"
+snap_run --apply
+snap_rc 3 "apply live session"
+snap_line 'REFUSED' "apply live session"
+snap_unwritten "apply live session"
+snap_prefix root-nonroot
+SNAP_UID=1000
+snap_run --apply
+snap_rc 1 "apply non-root"
+snap_unwritten "apply non-root"
+snap_prefix root-nosnapper
+SNAP_SNAPPER="$SNAP_TMP/no-snapper"
+snap_run --status
+snap_rc 3 "status snapper absent"
+snap_line 'snapper: not installed' "status snapper absent"
+snap_run --apply
+snap_rc 3 "apply snapper absent"
+snap_line 'REFUSED' "apply snapper absent"
+snap_unwritten "apply snapper absent"
+# An existing timeshift config is ready (timeshift); the tool
+# never invents the backup-device choice itself.
+snap_prefix root-timeshift
+mkdir -p "$SNAP_PREFIX/etc/timeshift"
+printf '{"backup_device_uuid": "fixture-uuid"}\n' \
+  > "$SNAP_PREFIX/etc/timeshift/timeshift.json"
+snap_run --status
+snap_rc 0 "status timeshift configured"
+snap_line 'snapshot setup: ready (timeshift)' "status timeshift configured"
+# A fifo mounts file reports unknown fstype, never hangs (the
+# fstype seam is deliberately unset so mounts is really read).
+snap_prefix root-fifo
+mkfifo "$SNAP_TMP/mounts-fifo"
+set +e
+SNAP_OUT=$(timeout 10 env CRABBY_ROOT_PREFIX="$SNAP_PREFIX" CRABBY_UID=0 \
+  CRABBY_MOUNTS_FILE="$SNAP_TMP/mounts-fifo" \
+  CRABBY_CMDLINE_FILE="$SNAP_TMP/cmdline-installed" \
+  CRABBY_SNAPPER_BIN="$SNAP_TMP/snapper" \
+  CRABBY_TIMESHIFT_BIN="$SNAP_TMP/timeshift" \
+  sh "$SNAP_TOOL" --status 2>&1)
+SNAP_RC=$?
+set -e
+snap_rc 3 "status fifo mounts"
+snap_line 'snapshot setup: root fstype: unknown' "status fifo mounts"
+# Strict args: unknown, extra and repeated modes are rc2.
+for bad_args in "--bogus" "--status extra" "--status --status" \
+    "--plan --apply"; do
+  set +e
+  # shellcheck disable=SC2086
+  snap_env sh "$SNAP_TOOL" $bad_args >/dev/null 2>&1
+  SNAP_RC=$?
+  set -e
+  snap_rc 2 "args [$bad_args]"
+done
+rm -rf "$SNAP_TMP"
+echo "snapshot setup: status/plan/apply staging gated (ext4/live/non-root/absent/existing-config/symlink refused unwritten, btrfs config+.snapshots staged, timeshift ready, fifo/strict-args safe)"
 
 # --- recovery boot status (read-only probe, plan + refusals) ---
 REC_STATUS="$CFG/includes.chroot/usr/local/bin/crabby-recovery-status"
