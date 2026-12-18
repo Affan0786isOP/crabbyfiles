@@ -163,9 +163,12 @@ qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
   foreign/missing/shallow targets are refused, and symlinks
   inside the tree are unlinked, never followed. Evidence is
   fixture trees only; no real user prefix has been deleted.
-- Disk-image creation is planning only (`image create`, dry-run:
-  qcow2/raw, size bounds, no-overwrite/mislabelled-extension
-  refusals; nothing is created). No ISO download, Windows
+- Disk-image creation (`image create <path> <size> [--format
+  qcow2|raw] [--execute]`) is dry-run by default; `--execute`
+  spawns the probed `qemu-img` through the same guarded executor
+  (exact argv shape, size/format/extension re-validated at spawn,
+  destination absence re-checked, never overwrites). Evidence is
+  the fake-`qemu-img` fixture only; no real qemu-img run yet. No ISO download, Windows
   licensing, or guest-agent communication. A user-supplied ISO
   can be checked read-only (`media inspect`): ISO9660 volume
   label, declared vs actual size (truncation named), El Torito
