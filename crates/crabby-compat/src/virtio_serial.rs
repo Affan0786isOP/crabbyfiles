@@ -92,12 +92,14 @@ pub fn plan_virtio_serial(req: &VirtioSerialRequest) -> Result<VirtioSerialPlan,
         return Err(errors);
     }
 
-    // server=on,wait=off: QEMU creates the listening socket and
-    // the guest may connect before/after the host client; the
-    // host validator serves one session per connection and the
-    // hello-first rule applies regardless of connect order.
+    // server=off: QEMU connects as client to the socket the
+    // host validator (`guest-agent serve`) binds at 0600.
+    // server=on would make QEMU bind the same path the listener
+    // must bind — both cannot own it, and no session would ever
+    // connect (Remy cross-review, #399). Start the listener
+    // first; hello-first applies once connected.
     let fragments = vec![
-        format!("-chardev socket,id=crabby-agent,path={s},server=on,wait=off"),
+        format!("-chardev socket,id=crabby-agent,path={s},server=off"),
         "-device virtio-serial-pci,id=crabby-serial".into(),
         format!(
             "-device virtserialport,bus=crabby-serial.0,chardev=crabby-agent,\
@@ -154,7 +156,7 @@ mod tests {
         let plan = plan_virtio_serial(&req).unwrap();
         assert_eq!(plan.qemu_fragments.len(), 3);
         assert!(plan.qemu_fragments[0].contains("path=/tmp/crabby-agent.sock"));
-        assert!(plan.qemu_fragments[0].contains("server=on,wait=off"));
+        assert!(plan.qemu_fragments[0].contains("server=off"));
         assert!(plan.qemu_fragments[1].contains("virtio-serial-pci"));
         assert!(plan.qemu_fragments[2].contains(GUEST_AGENT_PORT_NAME));
         assert!(plan.steps.iter().any(|s| s.contains("vioser")));
