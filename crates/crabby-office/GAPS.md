@@ -96,14 +96,24 @@ external dependencies, no telemetry):
   formula-ref shifting (merges shift/shrink with them),
   row sort by evaluated values, undo/redo, CSV import/export,
   own format `CRABSHEET 1` (`.crabsheet`), frozen panes +
-  AutoFilter (Leap-16: model with per-column allowed display
-  values + include-blanks, hidden-row evaluation, distinct
-  value lists; own-format `freeze`/`filter` records; .xlsx
-  `<pane state="frozen">` + `<autoFilter>` with hidden rows,
-  imported back with custom/top-10/dynamic criteria reported
-  not faked; .ods `table:database-ranges` filter conditions
-  exported/imported, ODS freeze panes (settings.xml view
-  config) not yet; GUI ribbon wiring still owed).
+  AutoFilter (Leap-16 model, Leap-17 completion: per-column
+  checkbox values + include-blanks *or* comparison/custom
+  criteria (`>100`, `>=20 and <30`, contains/begins/ends/
+  not-contains, type-aware like COUNTIF criteria), hidden-row
+  evaluation, distinct value lists; own-format
+  `freeze`/`filter`/`filtercustom`/`filtercrit` records;
+  .xlsx `<pane state="frozen">` + `<autoFilter>` incl.
+  `<customFilters>` with hidden rows, imported back
+  (top-10/dynamic/colour reported not faked); .ods
+  `table:database-ranges` conditions incl. match/not-match
+  text tests exported/imported, and ODS freeze panes via
+  `settings.xml` split config exported/imported (movable
+  splits reported, not approximated); Data ribbon
+  Filter/Clear filter/Freeze buttons, criterion prompt,
+  frozen-pane grid rendering with hidden rows removed and
+  header filter markers. LibreOffice recalculation of the
+  ODS match conditions and split config is unverified;
+  top-10/dynamic/colour filters remain unmodelled).
 - **Slides**: decks of slides (Title / Title+Content /
   Two Column / Section / Blank layouts, applied from the
   inspector cards preserving title/body/notes/shapes), ordered shapes

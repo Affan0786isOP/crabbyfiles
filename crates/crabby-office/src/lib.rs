@@ -65,7 +65,10 @@ pub use lint::{
     lint_all, lint_deck, lint_sheets, lint_writer, LintFinding, LintKind, LintPolicy, LintReport,
     LintSeverity, MAX_LINT_BLOCKS, MAX_LINT_CHARS, MAX_LINT_FINDINGS, MAX_LINT_POLICY_TEXT_BYTES,
 };
-pub use sheet::{valid_defined_name, CellAddr, CellValue, NamedRange, Sheet, SheetClipboard};
+pub use sheet::{
+    valid_defined_name, AutoFilter, CellAddr, CellValue, ColumnFilter, CustomCriterion, FilterOp,
+    NamedRange, Sheet, SheetClipboard,
+};
 pub use slides::{Deck, Shape, ShapeKind, Slide};
 pub use writer::{Block, Document, Paragraph, Run};
 

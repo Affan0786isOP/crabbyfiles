@@ -708,19 +708,303 @@ pub fn valid_defined_name(name: &str) -> bool {
     true
 }
 
-/// AutoFilter over a header row plus data rows (Leap-16).
-/// Criteria are per-column allowed *display* values
-/// (case-insensitive exact match, the Excel checkbox-filter
-/// form) plus an include-blanks flag. A row is hidden when any
-/// criterion column's display value is not allowed. The header
-/// row itself is never hidden. Comparison/custom filters
-/// (>, contains, top-10) are not modelled yet.
+/// One comparison/custom AutoFilter criterion (Leap-17):
+/// `>100`, `<>done`, contains/begins/ends text tests. This is
+/// the Excel Custom AutoFilter form; a column carries either
+/// checkbox values or custom criteria, never both (Excel's
+/// own rule, enforced by [`ColumnFilter::matches`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterOp {
+    Equal,
+    NotEqual,
+    GreaterThan,
+    GreaterOrEqual,
+    LessThan,
+    LessOrEqual,
+    Contains,
+    NotContains,
+    BeginsWith,
+    EndsWith,
+}
+
+impl FilterOp {
+    /// Own-format / prompt token.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Equal => "=",
+            Self::NotEqual => "<>",
+            Self::GreaterThan => ">",
+            Self::GreaterOrEqual => ">=",
+            Self::LessThan => "<",
+            Self::LessOrEqual => "<=",
+            Self::Contains => "contains",
+            Self::NotContains => "notcontains",
+            Self::BeginsWith => "begins",
+            Self::EndsWith => "ends",
+        }
+    }
+    pub fn from_token(t: &str) -> Option<Self> {
+        Some(match t {
+            "=" => Self::Equal,
+            "<>" | "!=" => Self::NotEqual,
+            ">" => Self::GreaterThan,
+            ">=" => Self::GreaterOrEqual,
+            "<" => Self::LessThan,
+            "<=" => Self::LessOrEqual,
+            "contains" => Self::Contains,
+            "notcontains" => Self::NotContains,
+            "begins" => Self::BeginsWith,
+            "ends" => Self::EndsWith,
+            _ => return None,
+        })
+    }
+    /// XLSX `customFilter operator` spelling. Text tests ride
+    /// on equal/notEqual with `*` wildcards, as Excel writes
+    /// them; see [`CustomCriterion::xlsx_value`].
+    pub fn xlsx_operator(self) -> &'static str {
+        match self {
+            Self::Equal | Self::Contains | Self::BeginsWith | Self::EndsWith => "equal",
+            Self::NotEqual | Self::NotContains => "notEqual",
+            Self::GreaterThan => "greaterThan",
+            Self::GreaterOrEqual => "greaterThanOrEqual",
+            Self::LessThan => "lessThan",
+            Self::LessOrEqual => "lessThanOrEqual",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomCriterion {
+    pub op: FilterOp,
+    pub value: String,
+}
+
+impl CustomCriterion {
+    pub fn new(op: FilterOp, value: impl Into<String>) -> Self {
+        Self {
+            op,
+            value: value.into(),
+        }
+    }
+    /// COUNTIF-style criteria string evaluated by the same
+    /// type-aware matcher the formula engine uses, so `>100`
+    /// never matches the text "many" and `=North` is
+    /// case-insensitive with `*`/`?` wildcards. Literal
+    /// wildcard characters in text tests are `~`-escaped.
+    fn criteria_string(&self) -> String {
+        let esc = |v: &str| v.replace('~', "~~").replace('*', "~*").replace('?', "~?");
+        match self.op {
+            FilterOp::Equal => format!("={}", self.value),
+            FilterOp::NotEqual => format!("<>{}", self.value),
+            FilterOp::GreaterThan => format!(">{}", self.value),
+            FilterOp::GreaterOrEqual => format!(">={}", self.value),
+            FilterOp::LessThan => format!("<{}", self.value),
+            FilterOp::LessOrEqual => format!("<={}", self.value),
+            FilterOp::Contains => format!("=*{}*", esc(&self.value)),
+            FilterOp::NotContains => format!("<>*{}*", esc(&self.value)),
+            FilterOp::BeginsWith => format!("={}*", esc(&self.value)),
+            FilterOp::EndsWith => format!("=*{}", esc(&self.value)),
+        }
+    }
+    pub fn matches(&self, value: &CellValue) -> bool {
+        criteria_matches(value, &CellValue::Text(self.criteria_string()))
+    }
+    /// XLSX `customFilter val`: text tests become wildcard
+    /// patterns, exactly as Excel stores them.
+    pub fn xlsx_value(&self) -> String {
+        match self.op {
+            FilterOp::Contains | FilterOp::NotContains => format!("*{}*", self.value),
+            FilterOp::BeginsWith => format!("{}*", self.value),
+            FilterOp::EndsWith => format!("*{}", self.value),
+            _ => self.value.clone(),
+        }
+    }
+    /// Decode an XLSX `customFilter` operator+val pair back
+    /// into a criterion, recognising Excel's wildcard text
+    /// tests. `None` for operators we do not model.
+    pub fn from_xlsx(operator: &str, val: &str) -> Option<Self> {
+        let unesc = |v: &str| v.replace("~*", "*").replace("~?", "?").replace("~~", "~");
+        Some(match operator {
+            "equal" => {
+                if val.len() >= 2 && val.starts_with('*') && val.ends_with('*') {
+                    Self::new(FilterOp::Contains, unesc(&val[1..val.len() - 1]))
+                } else if let Some(rest) = val.strip_suffix('*') {
+                    Self::new(FilterOp::BeginsWith, unesc(rest))
+                } else if let Some(rest) = val.strip_prefix('*') {
+                    Self::new(FilterOp::EndsWith, unesc(rest))
+                } else {
+                    Self::new(FilterOp::Equal, val)
+                }
+            }
+            "notEqual" => {
+                if val.len() >= 2 && val.starts_with('*') && val.ends_with('*') {
+                    Self::new(FilterOp::NotContains, unesc(&val[1..val.len() - 1]))
+                } else {
+                    Self::new(FilterOp::NotEqual, val)
+                }
+            }
+            "greaterThan" => Self::new(FilterOp::GreaterThan, val),
+            "greaterThanOrEqual" => Self::new(FilterOp::GreaterOrEqual, val),
+            "lessThan" => Self::new(FilterOp::LessThan, val),
+            "lessThanOrEqual" => Self::new(FilterOp::LessOrEqual, val),
+            _ => return None,
+        })
+    }
+    /// Human/prompt spelling, e.g. `>100`, `contains:foo`.
+    pub fn label(&self) -> String {
+        match self.op {
+            FilterOp::Contains
+            | FilterOp::NotContains
+            | FilterOp::BeginsWith
+            | FilterOp::EndsWith => format!("{}:{}", self.op.token(), self.value),
+            op => format!("{}{}", op.token(), self.value),
+        }
+    }
+}
+
+/// One filter column: checkbox values *or* custom criteria
+/// (Leap-17). When `custom` is non-empty it decides and the
+/// checkbox fields are ignored, mirroring Excel where a
+/// column holds one filter form at a time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColumnFilter {
+    /// Allowed display values (case-insensitive exact match).
+    pub allowed: Vec<String>,
+    pub include_blanks: bool,
+    /// Comparison/custom criteria; at most two in Excel, the
+    /// model accepts a bounded list joined by AND/OR.
+    pub custom: Vec<CustomCriterion>,
+    /// Join custom criteria with AND (true) or OR (false).
+    pub custom_and: bool,
+}
+
+impl ColumnFilter {
+    pub fn values(allowed: Vec<String>, include_blanks: bool) -> Self {
+        Self {
+            allowed,
+            include_blanks,
+            custom: Vec::new(),
+            custom_and: true,
+        }
+    }
+    pub fn custom(criteria: Vec<CustomCriterion>, and: bool) -> Self {
+        Self {
+            allowed: Vec::new(),
+            include_blanks: false,
+            // Canonical: the join is meaningless for a single
+            // criterion (ODS groups it under filter-or, XLSX
+            // omits `and`), so round-trips compare equal.
+            custom_and: and || criteria.len() <= 1,
+            custom: criteria,
+        }
+    }
+    pub fn is_custom(&self) -> bool {
+        !self.custom.is_empty()
+    }
+    /// Does a cell pass this column? `display` is the
+    /// formatted text (checkbox form), `value` the typed
+    /// value (custom form, so numbers compare numerically).
+    pub fn matches(&self, display: &str, value: &CellValue) -> bool {
+        if self.is_custom() {
+            if self.custom_and {
+                self.custom.iter().all(|c| c.matches(value))
+            } else {
+                self.custom.iter().any(|c| c.matches(value))
+            }
+        } else if display.is_empty() {
+            self.include_blanks
+        } else {
+            self.allowed.iter().any(|a| a.eq_ignore_ascii_case(display))
+        }
+    }
+    /// Prompt spelling of the whole column criterion:
+    /// `>10 and <20`, `contains:foo`, or `North,South,(blanks)`.
+    pub fn label(&self) -> String {
+        if self.is_custom() {
+            let joiner = if self.custom_and { " and " } else { " or " };
+            self.custom
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join(joiner)
+        } else {
+            let mut parts = self.allowed.clone();
+            if self.include_blanks {
+                parts.push("(blanks)".into());
+            }
+            parts.join(",")
+        }
+    }
+    /// Parse the prompt spelling back. Empty text is `None`
+    /// (clear the column). Comparison forms: `>100`, `>=`,
+    /// `<`, `<=`, `<>x`, `=x`, two joined by ` and `/` or `;
+    /// text forms `contains:`, `notcontains:`, `begins:`,
+    /// `ends:`; anything else is a comma-separated checkbox
+    /// value list with an optional `(blanks)` token.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        for (joiner, and) in [(" and ", true), (" or ", false)] {
+            if let Some((a, b)) = text.split_once(joiner) {
+                let (Some(a), Some(b)) = (Self::parse(a), Self::parse(b)) else {
+                    return None;
+                };
+                if a.is_custom() && b.is_custom() {
+                    let mut custom = a.custom;
+                    custom.extend(b.custom);
+                    if custom.len() <= 8 {
+                        return Some(Self::custom(custom, and));
+                    }
+                }
+                return None;
+            }
+        }
+        for (prefix, op) in [
+            ("contains:", FilterOp::Contains),
+            ("notcontains:", FilterOp::NotContains),
+            ("begins:", FilterOp::BeginsWith),
+            ("ends:", FilterOp::EndsWith),
+            (">=", FilterOp::GreaterOrEqual),
+            ("<=", FilterOp::LessOrEqual),
+            ("<>", FilterOp::NotEqual),
+            (">", FilterOp::GreaterThan),
+            ("<", FilterOp::LessThan),
+            ("=", FilterOp::Equal),
+        ] {
+            if let Some(rest) = text.strip_prefix(prefix) {
+                let value = rest.trim();
+                if value.is_empty() {
+                    return None;
+                }
+                return Some(Self::custom(vec![CustomCriterion::new(op, value)], true));
+            }
+        }
+        let mut allowed = Vec::new();
+        let mut blanks = false;
+        for part in text.split(',') {
+            let part = part.trim();
+            if part.eq_ignore_ascii_case("(blanks)") {
+                blanks = true;
+            } else if !part.is_empty() && allowed.len() < 10_000 {
+                allowed.push(part.to_string());
+            }
+        }
+        Some(Self::values(allowed, blanks))
+    }
+}
+
+/// AutoFilter over a header row plus data rows (Leap-16,
+/// custom criteria Leap-17). A row is hidden when any
+/// criterion column rejects it. The header row itself is
+/// never hidden. Top-10/dynamic/colour filters are not
+/// modelled and are reported on import, never faked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoFilter {
     pub lo: CellAddr,
     pub hi: CellAddr,
-    /// column -> (allowed display values, include blanks)
-    pub criteria: BTreeMap<u32, (Vec<String>, bool)>,
+    pub criteria: BTreeMap<u32, ColumnFilter>,
 }
 
 impl AutoFilter {
@@ -915,7 +1199,56 @@ impl Sheet {
         if col < f.lo.col || col > f.hi.col || allowed.len() > 10_000 {
             return false;
         }
-        f.criteria.insert(col, (allowed, include_blanks));
+        f.criteria
+            .insert(col, ColumnFilter::values(allowed, include_blanks));
+        self.dirty = true;
+        true
+    }
+    /// Set one column's comparison/custom criteria (Leap-17),
+    /// replacing any checkbox criterion on that column.
+    /// Bounded to 8 criteria with bounded values.
+    pub fn set_filter_custom(
+        &mut self,
+        col: u32,
+        criteria: Vec<CustomCriterion>,
+        and: bool,
+    ) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col
+            || col > f.hi.col
+            || criteria.is_empty()
+            || criteria.len() > 8
+            || criteria.iter().any(|c| c.value.len() > 1_024)
+        {
+            return false;
+        }
+        f.criteria.insert(col, ColumnFilter::custom(criteria, and));
+        self.dirty = true;
+        true
+    }
+    /// Set/replace/remove one column's whole criterion from
+    /// its prompt spelling (see [`ColumnFilter::parse`]);
+    /// empty text clears the column. Returns false when
+    /// there is no filter, the column is outside it, or the
+    /// text does not parse.
+    pub fn set_filter_column_text(&mut self, col: u32, text: &str) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col || col > f.hi.col {
+            return false;
+        }
+        if text.trim().is_empty() {
+            f.criteria.remove(&col);
+            self.dirty = true;
+            return true;
+        }
+        let Some(column) = ColumnFilter::parse(text) else {
+            return false;
+        };
+        f.criteria.insert(col, column);
         self.dirty = true;
         true
     }
@@ -946,13 +1279,9 @@ impl Sheet {
         if row <= f.lo.row || row > f.hi.row {
             return false;
         }
-        f.criteria.iter().any(|(col, (allowed, blanks))| {
-            let v = self.display(CellAddr::new(*col, row));
-            if v.is_empty() {
-                !blanks
-            } else {
-                !allowed.iter().any(|a| a.eq_ignore_ascii_case(&v))
-            }
+        f.criteria.iter().any(|(col, column)| {
+            let addr = CellAddr::new(*col, row);
+            !column.matches(&self.display(addr), &self.value(addr))
         })
     }
     /// (visible, total) data rows under the filter.
@@ -3565,10 +3894,19 @@ impl Sheet {
                 "filter|{}|{}|{}|{}\n",
                 f.lo.col, f.lo.row, f.hi.col, f.hi.row
             ));
-            for (col, (allowed, blanks)) in &f.criteria {
-                out.push_str(&format!("filtercol|{col}|{}\n", *blanks as u8));
-                for v in allowed {
+            for (col, column) in &f.criteria {
+                out.push_str(&format!(
+                    "filtercol|{col}|{}\n",
+                    column.include_blanks as u8
+                ));
+                for v in &column.allowed {
                     out.push_str(&format!("filterval|{}\n", esc(v)));
+                }
+                if column.is_custom() {
+                    out.push_str(&format!("filtercustom|{}\n", column.custom_and as u8));
+                    for c in &column.custom {
+                        out.push_str(&format!("filtercrit|{}|{}\n", c.op.token(), esc(&c.value)));
+                    }
                 }
             }
         }
@@ -3671,9 +4009,33 @@ impl Sheet {
                 Some("filterval") => {
                     if let (Some(c), Some(v)) = (pending_filter_col, f.get(1)) {
                         if let Some(flt) = &mut sheet.filter {
-                            if let Some((allowed, _)) = flt.criteria.get_mut(&c) {
-                                if allowed.len() < 10_000 {
-                                    allowed.push(v.clone());
+                            if let Some(column) = flt.criteria.get_mut(&c) {
+                                if column.allowed.len() < 10_000 {
+                                    column.allowed.push(v.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("filtercustom") => {
+                    if let Some(c) = pending_filter_col {
+                        if let Some(flt) = &mut sheet.filter {
+                            if let Some(column) = flt.criteria.get_mut(&c) {
+                                column.custom_and = f.get(1).map(|v| v == "1").unwrap_or(true);
+                            }
+                        }
+                    }
+                }
+                Some("filtercrit") => {
+                    if let (Some(c), Some(op), Some(v)) = (
+                        pending_filter_col,
+                        f.get(1).and_then(|t| FilterOp::from_token(t)),
+                        f.get(2),
+                    ) {
+                        if let Some(flt) = &mut sheet.filter {
+                            if let Some(column) = flt.criteria.get_mut(&c) {
+                                if column.custom.len() < 8 {
+                                    column.custom.push(CustomCriterion::new(op, v.clone()));
                                 }
                             }
                         }
@@ -6434,5 +6796,69 @@ mod tests {
         assert!(s.clear_filter());
         assert_eq!(s.filter_counts(), (0, 0));
         assert!(!s.row_hidden(2));
+    }
+
+    #[test]
+    fn custom_filter_criteria_model_and_own_format() {
+        let mut s = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("A4", "Northwest"),
+            ("B4", "many"),
+            ("A5", "East"),
+            ("B5", "30"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        assert!(s.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("B5").unwrap(),
+            criteria: BTreeMap::new(),
+        }));
+        // Comparison: numeric only, text "many" never passes >15.
+        assert!(s.set_filter_column_text(1, ">15"));
+        assert!(s.row_hidden(1), "10 filtered out");
+        assert!(!s.row_hidden(2), "20 passes");
+        assert!(s.row_hidden(3), "text does not pass a numeric test");
+        assert!(!s.row_hidden(4));
+        assert_eq!(s.filter_counts(), (2, 4));
+        // Two criteria joined by AND, via the prompt spelling.
+        assert!(s.set_filter_column_text(1, ">=20 and <30"));
+        assert_eq!(s.filter_counts(), (1, 4));
+        assert!(!s.row_hidden(2));
+        // Text test on the other column combines (both must pass).
+        assert!(s.set_filter_column_text(0, "contains:north"));
+        assert_eq!(s.filter_counts(), (0, 4), "South/20 fails contains");
+        assert!(s.set_filter_column_text(1, ""));
+        assert_eq!(s.filter_counts(), (2, 4), "North + Northwest");
+        // Begins/ends/not-contains and label round trip.
+        let col = ColumnFilter::parse("begins:nor").unwrap();
+        assert_eq!(col.label(), "begins:nor");
+        assert!(ColumnFilter::parse("").is_none());
+        assert!(ColumnFilter::parse(">").is_none());
+        assert!(ColumnFilter::parse(">1 and North,South").is_none());
+        let values = ColumnFilter::parse("North,South,(blanks)").unwrap();
+        assert_eq!(values.label(), "North,South,(blanks)");
+        assert!(values.matches("", &CellValue::Empty));
+        // Own-format round trip keeps custom criteria + join.
+        assert!(s.set_filter_column_text(1, "<15 or >25"));
+        let text = s.to_own_format();
+        assert!(text.contains("filtercustom|0"), "{text}");
+        assert!(text.contains("filtercrit|<|15"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.filter, s.filter);
+        assert_eq!(back.filter_counts(), s.filter_counts());
+        // Bounds: too many criteria / outside column refused.
+        assert!(!s.set_filter_custom(
+            9,
+            vec![CustomCriterion::new(FilterOp::GreaterThan, "1")],
+            true
+        ));
+        assert!(!s.set_filter_custom(0, Vec::new(), true));
     }
 }
