@@ -365,6 +365,18 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   privacy, clear-data, suggestions ranking.
 - `src/permissions.rs` -- site-permissions store (defaults,
   per-origin decisions, expiry, strict format).
+- `src/import_export.rs` -- Leap-12 history/bookmarks
+  import-export planner: Netscape HTML + JSON (Crabby,
+  Chrome, Firefox, generic) format detection, canonical-URL
+  dedupe, folder-tree merge, conflict policies, dry-run
+  report, gated bookmarklets, bounded counts/depth, nested
+  Netscape + JSON export rendering.
+- `src/permission_planner.rs` -- Leap-12 per-site permission
+  planner above the Leap-9 store: strict origin
+  canonicalisation, one-time allow/block, opt-in parent-domain
+  inheritance, embedded/gesture restrictions, deny-by-default
+  device capabilities (MIDI/USB/serial/Bluetooth), prompt
+  plans, expiry sweeps, bounded audit.
 - `src/omnibox.rs` -- suggestions dropdown state machine
   (highlight cycle, dismissal, acceptance, inline completion).
 - `src/print.rs` -- print settings, pagination, PDF writer.
@@ -523,3 +535,45 @@ transport layer.
   counts only with the history grant, always audited without
   recording the query or returned URLs. Catalog wiring for
   it (with the Leap-5/6 verbs) is owed in `crabby-agent`.
+
+## Leap-12 planners (2026-12-18)
+
+- **Import/export planner** (`src/import_export.rs`): dry-run
+  `plan_import` over Netscape HTML and JSON (Crabby export,
+  Chrome `Bookmarks`, Firefox JSON backup, generic arrays)
+  with format detection (content beats filename),
+  canonical-URL dedupe (credentials stripped and counted,
+  query sorted for the key, fragment excluded from the key),
+  folder-tree merge by canonical path (case-insensitive,
+  existing casing kept; flatten/prefix-root policies),
+  skip/update/merge conflict policies, bounded items/folders/
+  depth, and a counts-only dry-run report. `javascript:`/
+  `data:` and other non-storable schemes are rejected; a
+  `javascript:` bookmarklet is planned only as a gated,
+  never-applied item under an explicit policy opt-in.
+  `apply_import_plan` re-validates every URL through the
+  store gate. `plan_export` renders nested Netscape HTML or
+  Crabby JSON (round-trips through the importer) with
+  folder/date filters, query/fragment stripping, and item/
+  byte budgets. The GUI still has to pick files and show the
+  dry-run report before applying.
+- **Permission planner** (`src/permission_planner.rs`):
+  resolution order invalid-origin/unknown-kind block,
+  secure-context floor, one-time allow/block (session-scoped,
+  expiring, consumed only by `resolve`), stored site
+  decision, opt-in parent-domain inheritance (never public
+  suffixes/IPs/localhost, never cross-scheme), then the
+  per-kind default -- with an explanation chain, prompt
+  plans whose default option is block-once, embedded
+  (third-party) and user-gesture restrictions, reset/expiry
+  sweep planning, batch planning, and a bounded origin-only
+  audit ring. Device capabilities (MIDI/USB/serial/
+  Bluetooth) plus sensors/persistent storage resolve
+  deny-by-default; they have no persistent store until the
+  engine exposes those APIs.
+- **Agent verbs** (read-gated, counts/outcomes only, audited):
+  `plan_bookmark_import`, `plan_history_import` (history
+  grant), `plan_library_export`, `plan_site_permission`.
+  Applying an import, writing an export and granting a
+  permission stay user/GUI acts. Suite catalog wiring in
+  `crabby-agent` is the integration step.

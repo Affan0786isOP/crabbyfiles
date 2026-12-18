@@ -54,7 +54,15 @@
 //! with protections, per-site exceptions, a memory-budget
 //! discard planner, restore ordering and statistics (the GUI
 //! still supplies audible/form signals and drops engine state
-//! for discarded tabs). See README.md and `engine`
+//! for discarded tabs). [`import_export`] adds the Leap-12
+//! history/bookmarks import-export planner (Netscape HTML +
+//! JSON format detection, canonical-URL dedupe, folder-tree
+//! merge, conflict policies, dry-run report, gated
+//! bookmarklets) and [`permission_planner`] the per-site
+//! permission planner above the Leap-9 store (strict origin
+//! canonicalisation, one-time allow/block, opt-in parent
+//! inheritance, embedded/gesture restrictions, deny-by-default
+//! device capabilities, bounded audit). See README.md and `engine`
 //! module docs. `agent` adds the
 //! semantic agent facade (permissions, confirmation, audit;
 //! history behind its own grant).
@@ -66,11 +74,13 @@ pub mod engine;
 pub mod forms;
 pub mod gzip;
 pub mod i18n;
+pub mod import_export;
 pub mod js;
 pub mod library;
 pub mod memory_saver;
 pub mod netstate;
 pub mod omnibox;
+pub mod permission_planner;
 pub mod permissions;
 pub mod pickers;
 pub mod print;
@@ -89,8 +99,8 @@ pub mod webfonts;
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
     AuditEntry as AgentAuditEntry, BrowserHealth, DiscardExceptionView, DiscardPlanView,
-    MemorySaverStatusView, RestoreSummaryView, SitePermissionView, SnapshotView, TabGroupView,
-    TabView, MAX_AUDIT_ENTRIES,
+    ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, RestoreSummaryView,
+    SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
@@ -125,6 +135,15 @@ pub use forms::{
     ControlKind as FormControlKind, Enctype, Form, FormControl, FormEntry, FormMethod,
     SelectOption, Submission,
 };
+pub use import_export::{
+    apply_import_plan, canonical_folder_path, canonical_import_url, detect_import_format,
+    json_escape, plan_export, plan_import, CanonicalUrl, ConflictPolicy, ExportFormat, ExportPlan,
+    ExportPolicy, ExportReport, FolderMergePolicy, FormatDetection, ImportAction,
+    ImportApplyReport, ImportFormat, ImportPlan, ImportPolicy, ImportReport, ImportTarget,
+    IntraDedupe, LibraryItemKind, PlannedImport, UrlReject, MAX_EXPORT_BYTES, MAX_FOLDER_DEPTH,
+    MAX_FOLDER_PATH_CHARS, MAX_FOLDER_SEGMENT_CHARS, MAX_IMPORT_FOLDERS, MAX_IMPORT_PLAN_ITEMS,
+    MAX_JSON_DEPTH, MAX_JSON_NODES,
+};
 pub use js::{
     dispatch_page_event, run_document_scripts, run_document_scripts_with_runtime, DispatchOutcome,
     PageRuntime, ScriptReport,
@@ -150,6 +169,14 @@ pub use memory_saver::{
 };
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
+pub use permission_planner::{
+    apply_expiry_sweep, canonical_origin, parent_origins, plan_expiry_sweep, plan_reset,
+    CanonicalOrigin, Capability, ExpiryRow, ExpirySweepPlan, PermissionAuditEntry,
+    PermissionBatchPlan, PermissionOutcome, PermissionPlan, PermissionPlannerPolicy,
+    PermissionRequest, PermissionSource, PromptOption, PromptPlan, ResetPlan, ResolutionStep,
+    SessionPermissionPlanner, MAX_EXPIRY_ROWS, MAX_ONCE_TTL_SECS, MAX_ONE_TIME_DECISIONS,
+    MAX_PERMISSION_AUDIT, MAX_PERMISSION_BATCH,
+};
 pub use permissions::{
     is_secure_origin, origin_key, Decision, DecisionSource, DefaultRow, EffectiveDecision,
     PermissionEntry, PermissionKind, PermissionPrompt, SitePermissions, SiteRow, Verdict,
