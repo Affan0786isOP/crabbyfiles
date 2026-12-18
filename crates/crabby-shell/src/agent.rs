@@ -172,6 +172,13 @@ pub struct AgentApi {
     /// persistence (save/load via `LayoutStore`); the facade
     /// only gates + audits agent access to it.
     pub layouts: LayoutStore,
+    /// Settings document + named profiles the host shares with
+    /// Settings (Leap-11). Bundle export/plan are reads; import
+    /// and rollback are confirmed control actions and keep a
+    /// rollback snapshot of the last applied import.
+    pub settings_config: foundation::Config,
+    pub settings_profiles: crate::settings_profiles::ProfileStore,
+    pub settings_rollback: Option<crate::settings_migration::RollbackSnapshot>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -190,6 +197,9 @@ impl AgentApi {
             calc: Calculator::default(),
             apps,
             layouts: LayoutStore::new(),
+            settings_config: foundation::Config::new(),
+            settings_profiles: crate::settings_profiles::ProfileStore::new(),
+            settings_rollback: None,
             privacy: crate::settings_privacy_security::PrivacySecuritySettings::default(),
             permissions,
             audit: Vec::new(),
@@ -350,6 +360,30 @@ impl AgentApi {
                 "plan_workspace_layout_restore",
                 "Plan restoring a layout (host executes the steps)",
             ),
+        ] {
+            v.push(control(desc));
+            v.last_mut().unwrap().name = name;
+        }
+        v.push(read(
+            "Export a versioned settings bundle (sensitive keys excluded)",
+        ));
+        v.last_mut().unwrap().name = "export_settings_bundle";
+        v.push(read(
+            "Dry-run plan for importing a settings bundle (no changes)",
+        ));
+        v.last_mut().unwrap().name = "plan_settings_import";
+        v.push(read("Dry-run plan for migrating bundle profiles"));
+        v.last_mut().unwrap().name = "plan_profile_migration";
+        for (name, desc) in [
+            (
+                "apply_settings_import",
+                "Apply a settings bundle import (rollback snapshot kept)",
+            ),
+            (
+                "rollback_settings_import",
+                "Roll back the last applied settings import",
+            ),
+            ("apply_profile_migration", "Apply bundle profile migration"),
         ] {
             v.push(control(desc));
             v.last_mut().unwrap().name = name;
@@ -1014,6 +1048,247 @@ impl AgentApi {
         Ok(plan)
     }
 
+    // ----- settings bundle migration (Leap-11) -----
+
+    /// Export a v2 bundle. `pages` empty = all pages. Sensitive
+    /// keys are excluded by the exporter and never returned.
+    pub fn export_settings_bundle(
+        &self,
+        pages: &[&str],
+        include_profiles: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.read_gate("settings bundle")?;
+        let selected = if pages.is_empty() {
+            None
+        } else {
+            let mut set = std::collections::BTreeSet::new();
+            for id in pages {
+                set.insert(
+                    crate::settings_migration::SettingsPage::from_id(id)
+                        .ok_or_else(|| format!("unknown settings page {id:?}"))?,
+                );
+            }
+            Some(set)
+        };
+        let options = crate::settings_migration::ExportOptions {
+            pages: selected,
+            include_profiles,
+            created_unix: now,
+            source: "agent".into(),
+            ..crate::settings_migration::ExportOptions::default()
+        };
+        Ok(crate::settings_migration::export_bundle(
+            &self.settings_config,
+            Some(&self.settings_profiles),
+            &options,
+        )?
+        .text)
+    }
+
+    /// Dry-run import plan; mutates nothing. The plan carries
+    /// old/new values for non-sensitive keys only (sensitive
+    /// entries are refused at parse time).
+    pub fn plan_settings_import(
+        &self,
+        text: &str,
+        policy: &str,
+        allow_deletions: bool,
+    ) -> Result<crate::settings_migration::MigrationPlan, String> {
+        self.read_gate("settings bundle")?;
+        let policy = crate::settings_migration::MergePolicy::from_id(policy)
+            .ok_or_else(|| format!("unknown merge policy {policy:?}"))?;
+        let parsed = crate::settings_migration::parse_bundle(text)?;
+        let mut options = crate::settings_migration::PlanOptions::new(policy);
+        options.allow_deletions = allow_deletions;
+        Ok(crate::settings_migration::plan_import(
+            &self.settings_config,
+            &parsed,
+            &options,
+        ))
+    }
+
+    /// Apply a bundle import. Control + confirmation; the
+    /// rollback snapshot is kept for `rollback_settings_import`.
+    /// Audit records counts only, never values.
+    pub fn apply_settings_import(
+        &mut self,
+        text: &str,
+        policy: &str,
+        allow_deletions: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("apply_settings_import", confirmed, now)?;
+        let plan = match self.plan_settings_import(text, policy, allow_deletions) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.log(
+                    now,
+                    "apply_settings_import",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        match crate::settings_migration::apply_plan(
+            &self.settings_config,
+            &plan,
+            now,
+            "agent import",
+        ) {
+            Ok((config, snapshot)) => {
+                self.settings_config = config;
+                self.settings_rollback = Some(snapshot);
+                let summary = plan.summary();
+                self.log(
+                    now,
+                    "apply_settings_import",
+                    summary.clone(),
+                    true,
+                    "rollback_settings_import restores the prior values",
+                );
+                Ok(summary)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "apply_settings_import",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn rollback_settings_import(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("rollback_settings_import", confirmed, now)?;
+        let Some(snapshot) = self.settings_rollback.take() else {
+            let e = "no settings import to roll back".to_string();
+            self.log(
+                now,
+                "rollback_settings_import",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        };
+        match crate::settings_migration::rollback(&self.settings_config, &snapshot) {
+            Ok(config) => {
+                self.settings_config = config;
+                let summary = snapshot.summary();
+                self.log(
+                    now,
+                    "rollback_settings_import",
+                    summary.clone(),
+                    true,
+                    "import again to redo",
+                );
+                Ok(summary)
+            }
+            Err(e) => {
+                self.settings_rollback = Some(snapshot);
+                self.log(
+                    now,
+                    "rollback_settings_import",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn plan_profile_migration(
+        &self,
+        text: &str,
+        policy: &str,
+    ) -> Result<crate::settings_migration::ProfileMigrationPlan, String> {
+        self.read_gate("settings profiles")?;
+        let policy = crate::settings_migration::ProfileConflictPolicy::from_id(policy)
+            .ok_or_else(|| format!("unknown profile conflict policy {policy:?}"))?;
+        let parsed = crate::settings_migration::parse_bundle(text)?;
+        Ok(crate::settings_migration::plan_profile_migration(
+            &self.settings_profiles,
+            &parsed,
+            policy,
+        ))
+    }
+
+    pub fn apply_profile_migration(
+        &mut self,
+        text: &str,
+        policy: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("apply_profile_migration", confirmed, now)?;
+        let parsed = match crate::settings_migration::parse_bundle(text) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.log(
+                    now,
+                    "apply_profile_migration",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        let plan = match self.plan_profile_migration(text, policy) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.log(
+                    now,
+                    "apply_profile_migration",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        match crate::settings_migration::apply_profile_migration(
+            &mut self.settings_profiles,
+            &parsed,
+            &plan,
+            now,
+        ) {
+            Ok(outcomes) => {
+                let summary = outcomes.join("; ");
+                self.log(
+                    now,
+                    "apply_profile_migration",
+                    summary.clone(),
+                    true,
+                    "delete imported profiles to undo",
+                );
+                Ok(summary)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "apply_profile_migration",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
     fn layout_id(&mut self, name: &str, action: &str, now: i64) -> Result<u64, String> {
         match self.layouts.get_by_name(name) {
             Some(l) => Ok(l.id),
@@ -1517,6 +1792,80 @@ mod tests {
             "save_workspace_layout",
             "plan_workspace_layout_restore",
             "import_workspace_layouts",
+        ] {
+            assert!(names.contains(&verb), "missing action {verb}");
+        }
+    }
+
+    #[test]
+    fn settings_bundle_verbs_gate_audit_and_rollback() {
+        // Read-only: export/plan allowed, apply refused + audited.
+        let mut api = demo(AgentPermissions::default());
+        api.settings_config.set(
+            "display.brightness_pct",
+            foundation::ConfigValue::Integer(70),
+        );
+        api.settings_config
+            .set("privacy.location", foundation::ConfigValue::Bool(true));
+        let exported = api.export_settings_bundle(&[], false, 400).unwrap();
+        assert!(!exported.contains("privacy.location"));
+        let plan = api
+            .plan_settings_import(&exported, "prefer-incoming", false)
+            .unwrap();
+        assert!(plan.is_noop());
+        assert!(api
+            .apply_settings_import(&exported, "prefer-incoming", false, true, 401)
+            .is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| !e.ok && e.action == "apply_settings_import"));
+
+        // Control + confirmation: apply changes, rollback restores.
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo(perms);
+        api.settings_config.set(
+            "display.brightness_pct",
+            foundation::ConfigValue::Integer(70),
+        );
+        let mut incoming = foundation::Config::new();
+        incoming.set(
+            "display.brightness_pct",
+            foundation::ConfigValue::Integer(20),
+        );
+        let bundle = crate::settings_migration::export_bundle(
+            &incoming,
+            None,
+            &crate::settings_migration::ExportOptions::default(),
+        )
+        .unwrap()
+        .text;
+        assert!(api
+            .apply_settings_import(&bundle, "prefer-incoming", false, false, 402)
+            .is_err());
+        api.apply_settings_import(&bundle, "prefer-incoming", false, true, 403)
+            .unwrap();
+        assert_eq!(
+            api.settings_config.get("display.brightness_pct"),
+            Some(&foundation::ConfigValue::Integer(20))
+        );
+        api.rollback_settings_import(true, 404).unwrap();
+        assert_eq!(
+            api.settings_config.get("display.brightness_pct"),
+            Some(&foundation::ConfigValue::Integer(70))
+        );
+        assert!(api.rollback_settings_import(true, 405).is_err());
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "export_settings_bundle",
+            "plan_settings_import",
+            "apply_settings_import",
+            "rollback_settings_import",
+            "plan_profile_migration",
+            "apply_profile_migration",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

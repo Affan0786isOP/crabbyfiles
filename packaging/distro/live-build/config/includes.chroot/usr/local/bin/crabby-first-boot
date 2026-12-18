@@ -42,9 +42,35 @@ esac
 [ -n "${XDG_CONFIG_HOME:-}" ] || [ -n "${HOME:-}" ] || exit 0
 CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
 if [ -r "$CMDLINE_FILE" ]; then
-  case " $(cat "$CMDLINE_FILE" 2>/dev/null) " in
-    *" crabby.recovery=1 "*|*" crabby.smoke=1 "*) exit 0 ;;
-  esac
+  # Quote-aware exact-token check: a quoted label such as
+  # label="x crabby.recovery=1 y" must not skip setup forever.
+  # Words are reassembled while a double quote is open; glob
+  # expansion is off; parsing stops at 512 tokens / 16384 chars.
+  set -f
+  # shellcheck disable=SC2086
+  set -- $(cat "$CMDLINE_FILE" 2>/dev/null)
+  _tok=""; _inq=0; _count=0; _chars=0
+  for _word in "$@" ""; do
+    if [ -n "$_word" ]; then
+      _chars=$((_chars + ${#_word} + 1))
+      [ "$_chars" -gt 16384 ] && break
+      if [ -n "$_tok" ]; then _tok="$_tok $_word"; else _tok=$_word; fi
+      _rest=$_word
+      while case "$_rest" in *'"'*) true ;; *) false ;; esac; do
+        _rest=${_rest#*'"'}; _inq=$((1 - _inq))
+      done
+      [ "$_inq" = 1 ] && continue
+    elif [ -z "$_tok" ]; then
+      break
+    fi
+    _count=$((_count + 1))
+    [ "$_count" -gt 512 ] && break
+    case "$_tok" in
+      crabby.recovery=1|crabby.smoke=1) exit 0 ;;
+    esac
+    _tok=""
+  done
+  set --
 fi
 command -v crabby-installer >/dev/null 2>&1 || command -v crabbyfiles >/dev/null 2>&1 || exit 0
 STATE_DIR="${XDG_CONFIG_HOME:-${HOME:-}/.config}/crabby"

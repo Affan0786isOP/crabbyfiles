@@ -298,12 +298,81 @@ for bad_inc in "" "/" "/usr" "/usr/local" "/etc/skel" "-x" \
   rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" "$bad_inc" 2>/dev/null || rc=$?
   [ "$rc" = 2 ] || err "stage-suite.sh accepted unsafe includes dir '$bad_inc' rc=$rc"
 done
+# Symlinks defeat the spelled-path guard: a linked includes dir or
+# usr/ component must refuse rc2 with the target untouched, a
+# linked release binary counts as missing before anything stages,
+# and a linked desktop destination is never written through.
+printf '#!/bin/sh\nexit 0\n' > "$STAGE_TMP/release/crabby-agent-mcp"
+chmod 755 "$STAGE_TMP/release/crabby-agent-mcp"
+mkdir -p "$STAGE_TMP/victim"
+ln -s "$STAGE_TMP/victim" "$STAGE_TMP/inc-link"
+rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
+  "$STAGE_TMP/inc-link" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh staged through symlinked includes dir rc=$rc"
+[ -z "$(ls -A "$STAGE_TMP/victim")" ] \
+  || err "stage-suite.sh wrote through symlinked includes dir"
+mkdir -p "$STAGE_TMP/inc-usr-link"
+ln -s "$STAGE_TMP/victim" "$STAGE_TMP/inc-usr-link/usr"
+rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
+  "$STAGE_TMP/inc-usr-link" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh staged through symlinked usr/ rc=$rc"
+[ -z "$(ls -A "$STAGE_TMP/victim")" ] \
+  || err "stage-suite.sh wrote through symlinked usr/"
+mv "$STAGE_TMP/release/crabby-agent" "$STAGE_TMP/crabby-agent.real"
+ln -s "$STAGE_TMP/crabby-agent.real" "$STAGE_TMP/release/crabby-agent"
+mkdir -p "$STAGE_TMP/inc-bin-link"
+rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
+  "$STAGE_TMP/inc-bin-link" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "stage-suite.sh accepted symlinked binary rc=$rc"
+[ ! -e "$STAGE_TMP/inc-bin-link/usr" ] \
+  || err "stage-suite.sh staged a partial suite before refusing"
+rm "$STAGE_TMP/release/crabby-agent"
+mv "$STAGE_TMP/crabby-agent.real" "$STAGE_TMP/release/crabby-agent"
+mkdir -p "$STAGE_TMP/inc-desk-link/usr/share/applications" \
+         "$STAGE_TMP/inc-desk-link/etc/skel/.config"
+cp "$CFG/includes.chroot/etc/skel/.config/mimeapps.list" \
+   "$STAGE_TMP/inc-desk-link/etc/skel/.config/mimeapps.list"
+echo victim > "$STAGE_TMP/victim.desktop"
+ln -s "$STAGE_TMP/victim.desktop" \
+  "$STAGE_TMP/inc-desk-link/usr/share/applications/crabby-agent.desktop"
+rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
+  "$STAGE_TMP/inc-desk-link" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh wrote through symlinked desktop rc=$rc"
+[ "$(cat "$STAGE_TMP/victim.desktop")" = victim ] \
+  || err "stage-suite.sh truncated symlinked desktop target"
 rc=0; sh "$DISTRO/qemu-boot-test.sh" a b c 2>/dev/null || rc=$?
 [ "$rc" = 2 ] || err "qemu-boot-test.sh extra arg rc=$rc, want 2"
 rc=0; QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?
 [ "$rc" = 2 ] || err "qemu-boot-test.sh bad timeout rc=$rc, want 2"
 rc=0; QEMU_MEMORY_MB=99999999999999999999 sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?
 [ "$rc" = 2 ] || err "qemu-boot-test.sh huge memory rc=$rc, want 2"
+# Serial-log destination guard: qemu -serial file: truncates the
+# log, and a comma would parse as chardev options. A symlinked
+# log/parent, comma/control char, system path, non-regular log, or
+# missing log directory refuses rc2 before ISO/tool checks.
+echo victim > "$STAGE_TMP/log-victim"
+ln -s "$STAGE_TMP/log-victim" "$STAGE_TMP/serial-link.log"
+rc=0; sh "$DISTRO/qemu-boot-test.sh" a "$STAGE_TMP/serial-link.log" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "qemu-boot-test.sh symlinked log rc=$rc, want 2"
+[ "$(cat "$STAGE_TMP/log-victim")" = victim ] \
+  || err "qemu-boot-test.sh wrote through symlinked log"
+mkdir -p "$STAGE_TMP/log-realdir"
+ln -s "$STAGE_TMP/log-realdir" "$STAGE_TMP/log-linkdir"
+for bad_log in "$STAGE_TMP/log-linkdir/serial.log" \
+               "$STAGE_TMP/a,b.log" /etc/crabby-serial.log \
+               "$STAGE_TMP/log-realdir" \
+               "$STAGE_TMP/no-such-dir/serial.log"; do
+  rc=0; sh "$DISTRO/qemu-boot-test.sh" a "$bad_log" 2>/dev/null || rc=$?
+  [ "$rc" = 2 ] || err "qemu-boot-test.sh accepted unsafe log '$bad_log' rc=$rc"
+done
+rc=0; sh "$DISTRO/qemu-boot-test.sh" a \
+  "$(printf '%s/a\tb.log' "$STAGE_TMP")" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "qemu-boot-test.sh control-char log rc=$rc, want 2"
+# An existing regular log passes the guard (overwritten by qemu,
+# intended): the run then fails on the dummy ISO, rc1.
+echo old > "$STAGE_TMP/serial.log"
+rc=0; sh "$DISTRO/qemu-boot-test.sh" a "$STAGE_TMP/serial.log" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "qemu-boot-test.sh regular log rc=$rc, want 1 (ISO check)"
 
 # --- first-boot hook: once per home, opt-out honored ---
 mkdir -p "$STAGE_TMP/home" "$STAGE_TMP/stubbin"
@@ -341,6 +410,14 @@ printf 'boot=live crabby.recovery=1 quiet\n' > "$STAGE_TMP/cmdline"
 HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE="$STAGE_TMP/cmdline" sh "$FB"
 [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "recovery boot ran first-boot wizard"
 [ ! -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "recovery boot consumed first-boot marker"
+# A quoted label carrying the recovery token is not a recovery
+# boot: exact-token parsing must still run the wizard.
+rm -rf "$STAGE_TMP/home/.config"
+printf 'boot=live label="x crabby.recovery=1 y" quiet\n' > "$STAGE_TMP/cmdline"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE="$STAGE_TMP/cmdline" sh "$FB"
+grep -qx 'wizard=1' "$STAGE_TMP/home/first-boot-runs" \
+  || err "quoted recovery label falsely skipped first-boot wizard"
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
 # A failing wizard writes no done marker and retries next login.
 cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
 #!/bin/sh
@@ -692,6 +769,28 @@ case "$(probe "$BASE crabby.persistprobe=write crabby.persisttoken=tok-1")" in
   CRABBY_PERSIST_FAIL:*) ;;
   *) err "probe write accepted a boot without the persistence param" ;;
 esac
+# Quote-aware exact tokens: a quoted label must not arm the root
+# probe, satisfy the persistence gate, or hide behind duplicates.
+case "$(probe 'boot=live label="x crabby.smoke=1 y" persistence crabby.persistprobe=write crabby.persisttoken=tok-1')" in
+  *no-op*) ;;
+  *) err "quoted smoke label armed the boot-smoke probe" ;;
+esac
+case "$(probe "$BASE crabby.persistprobe=write crabby.persisttoken=tok-1 label=\"x persistence y\"")" in
+  CRABBY_PERSIST_FAIL:*persistence-param-missing*) ;;
+  *) err "quoted persistence label satisfied the persistence gate" ;;
+esac
+case "$(probe "$BASE crabby.smoke=0 crabby.persistprobe=write crabby.persisttoken=tok-1 persistence")" in
+  *no-op*) ;;
+  *) err "conflicting crabby.smoke=0/1 still armed the probe" ;;
+esac
+case "$(probe "$BASE crabby.persistprobe=write crabby.persistprobe=absent crabby.persisttoken=tok-1 persistence")" in
+  CRABBY_PERSIST_FAIL:*bad-mode:conflict*) ;;
+  *) err "conflicting persistprobe modes did not fail closed" ;;
+esac
+case "$(probe "$BASE crabby.persistprobe=absent crabby.persisttoken=tok-1 persistence nopersistence")" in
+  CRABBY_PERSIST_FAIL:*persistence-param-ambiguous*) ;;
+  *) err "persistence+nopersistence did not fail closed" ;;
+esac
 # Symlink safety: the probe runs as root against a
 # user-controlled persisted home, so a planted symlink at the
 # marker, the done file, or a .config component must be
@@ -897,6 +996,34 @@ else
   grep -q 'not in this tree yet' "$INSTALL_TMP/fx.log" \
     || err "fixture-verify refusal does not state probe owed"
 fi
+# Install-harness destinations: the virtual disk is truncated
+# to plan size and the manifest/fixture files are written by
+# redirection, so existing disks and symlinked destinations
+# must refuse with the victim intact.
+mkdir -p "$INSTALL_TMP/victim" "$INSTALL_TMP/linkwork" \
+  "$INSTALL_TMP/fxlink/fixture-root/etc"
+printf 'keep\n' > "$INSTALL_TMP/victim/keep.txt"
+if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP" \
+    >/dev/null 2>&1; then
+  err "install harness dry-run overwrote an existing virtual disk"
+fi
+grep -q 'guest_probe=verify-mode' "$INSTALL_TMP/install-manifest.txt" \
+  || err "install harness dry-run re-run clobbered the manifest"
+ln -s ../victim/keep.txt "$INSTALL_TMP/linkwork/install-manifest.txt"
+if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP/linkwork" \
+    >/dev/null 2>&1; then
+  err "install harness dry-run followed symlinked manifest"
+fi
+[ "$(cat "$INSTALL_TMP/victim/keep.txt")" = "keep" ] \
+  || err "install harness dry-run overwrote manifest symlink target"
+ln -s ../../../victim/keep.txt \
+  "$INSTALL_TMP/fxlink/fixture-root/etc/os-release"
+if sh "$DISTRO/qemu-install-test.sh" --fixture-verify \
+    "$INSTALL_TMP/fxlink" >/dev/null 2>&1; then
+  err "install harness fixture-verify followed symlinked os-release"
+fi
+[ "$(cat "$INSTALL_TMP/victim/keep.txt")" = "keep" ] \
+  || err "install harness fixture-verify overwrote symlink target"
 if sh "$DISTRO/qemu-persistence-test.sh" --luks-dry-run "$INSTALL_TMP/luks" \
     > "$INSTALL_TMP/luks.log" 2>&1; then
   grep -q 'LUKS DRY-RUN OK' "$INSTALL_TMP/luks.log" \
@@ -906,6 +1033,41 @@ if sh "$DISTRO/qemu-persistence-test.sh" --luks-dry-run "$INSTALL_TMP/luks" \
 else
   err "LUKS --luks-dry-run failed: $(cat "$INSTALL_TMP/luks.log")"
 fi
+# Image destinations are truncated+formatted, so existing,
+# symlinked, and symlinked-parent targets must refuse with the
+# victim intact (make_image mirrors make_luks_image); the LUKS
+# plan must not be written through a symlink either.
+mkdir -p "$INSTALL_TMP/victim" "$INSTALL_TMP/linkwork" \
+  "$INSTALL_TMP/planwork"
+printf 'keep\n' > "$INSTALL_TMP/victim/keep.txt"
+ln -s ../victim/keep.txt "$INSTALL_TMP/linkwork/persistence.img"
+if PERSIST_IMAGE_MB=64 sh "$DISTRO/qemu-persistence-test.sh" \
+    --dry-run "$INSTALL_TMP/linkwork" >/dev/null 2>&1; then
+  err "persistence harness dry-run followed symlinked persistence.img"
+fi
+[ "$(cat "$INSTALL_TMP/victim/keep.txt")" = "keep" ] \
+  || err "persistence harness dry-run overwrote symlink target"
+if PERSIST_IMAGE_MB=64 sh "$DISTRO/qemu-persistence-test.sh" \
+    --make-image "$INSTALL_TMP/victim/keep.txt" >/dev/null 2>&1; then
+  err "persistence harness --make-image overwrote an existing file"
+fi
+[ "$(cat "$INSTALL_TMP/victim/keep.txt")" = "keep" ] \
+  || err "persistence harness --make-image destroyed existing file"
+ln -s victim "$INSTALL_TMP/linkdir"
+if PERSIST_IMAGE_MB=64 sh "$DISTRO/qemu-persistence-test.sh" \
+    --make-image "$INSTALL_TMP/linkdir/new.img" >/dev/null 2>&1; then
+  err "persistence harness --make-image followed symlinked parent"
+fi
+[ ! -e "$INSTALL_TMP/victim/new.img" ] \
+  || err "persistence harness --make-image wrote through symlinked parent"
+printf 'plan-keep\n' > "$INSTALL_TMP/victim/plan.txt"
+ln -s ../victim/plan.txt "$INSTALL_TMP/planwork/luks-plan.txt"
+if PERSIST_IMAGE_MB=64 sh "$DISTRO/qemu-persistence-test.sh" \
+    --luks-dry-run "$INSTALL_TMP/planwork" >/dev/null 2>&1; then
+  err "LUKS dry-run wrote plan through a symlink"
+fi
+[ "$(cat "$INSTALL_TMP/victim/plan.txt")" = "plan-keep" ] \
+  || err "LUKS dry-run overwrote plan symlink target"
 rm -rf "$INSTALL_TMP"
 echo "install harness: plan fixtures ok, dry-run disk ok, missing ISO refused; LUKS dry-run plan ok"
 # --- guest install probe (fixture installed root, no poweroff) ---
@@ -1151,8 +1313,28 @@ sh "$DISTRO/build-iso.sh" /etc >/dev/null 2>&1
 [ "$?" = "2" ] || err "build-iso.sh accepted a system dir as workdir"
 SKIP_CARGO=yes sh "$DISTRO/build-iso.sh" >/dev/null 2>&1
 [ "$?" = "2" ] || err "build-iso.sh accepted SKIP_CARGO=yes"
+# Workdir spelling/symlink guard: the system-dir check must not
+# be spelled or linked past — mkdir/cp/lb run inside the
+# workdir as root in CI, so a symlinked component would stage
+# the profile into the link target. All refusals are rc2 before
+# any mkdir; victims must stay untouched.
+ISO_TMP=$(mktemp -d)
+mkdir -p "$ISO_TMP/victim" "$ISO_TMP/real"
+ln -s "$ISO_TMP/victim" "$ISO_TMP/linkwork"
+ln -s "$ISO_TMP/victim" "$ISO_TMP/real/linkparent"
+mkdir -p "$ISO_TMP/cfgwork"
+ln -s "$ISO_TMP/victim" "$ISO_TMP/cfgwork/config"
+for bad_work in "//etc/crabby-build" "/tmp/../etc/crabby-build" \
+    "$ISO_TMP/./work" "$ISO_TMP/linkwork" \
+    "$ISO_TMP/real/linkparent/work" "$ISO_TMP/cfgwork"; do
+  sh "$DISTRO/build-iso.sh" "$bad_work" >/dev/null 2>&1
+  [ "$?" = "2" ] || err "build-iso.sh accepted workdir: $bad_work"
+done
+[ ! -e "$ISO_TMP/victim/config" ] \
+  || err "build-iso.sh staged the profile through a symlinked workdir"
+rm -rf "$ISO_TMP"
 set -e
-echo "build-iso strict: extra args/system workdir/bad SKIP_CARGO refused rc2"
+echo "build-iso strict: extra args/system workdir/bad SKIP_CARGO/spelled+symlinked workdir refused rc2"
 
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1
