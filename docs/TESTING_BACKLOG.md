@@ -969,7 +969,11 @@ app, the testing still owed before the app can be called done.
       re-probing/identity/refusals, one-request socket IPC,
       audit log, auth_admin policy staged in live image;
       installer 112 tests, validate-distro OK
-- [ ] Helper execution backend + GUI polkit invocation +
+- [x] Helper sandbox execution backend: validated jobs run
+      against a file-backed image + target root only (real GPT
+      bytes with CRCs, config generation, locked account,
+      LUKS honestly refused); installer 116 tests
+- [ ] Helper real execution backend + GUI polkit invocation +
       secret-fd plumbing + SO_PEERCRED peer checks + security
       review; `execute_real` stays refused until gates 3/5
       pass
