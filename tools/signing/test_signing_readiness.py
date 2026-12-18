@@ -98,5 +98,75 @@ class SigningReadinessTests(unittest.TestCase):
         self.assertIn("AZURE_CLIENT_SECRET is set (value not printed)", proc.stdout)
 
 
+    def test_whitespace_only_env_var_is_missing(self):
+        self.write_keys("None", "None")
+        proc = self.run_script(env_extra={"AZURE_TENANT_ID": "   ",
+                                          "APPLE_ID": "\t"})
+        self.assertIn("[missing] AZURE_TENANT_ID is not set (or blank)",
+                      proc.stdout)
+        self.assertIn("[missing] APPLE_ID is not set (or blank)", proc.stdout)
+        self.assertNotIn("AZURE_TENANT_ID is set", proc.stdout)
+
+    def test_seed_file_must_be_real_and_owner_only(self):
+        self.write_keys("None", "None")
+        seed = self.root / "seed.bin"
+        seed.write_bytes(b"")
+        os.chmod(seed, 0o600)
+        proc = self.run_script(env_extra={"CRABBY_SIGNING_SEED_FILE": str(seed)})
+        self.assertIn("exists but is empty", proc.stdout)
+        seed.write_bytes(b"x" * 32)
+        os.chmod(seed, 0o644)
+        proc = self.run_script(env_extra={"CRABBY_SIGNING_SEED_FILE": str(seed)})
+        self.assertIn("group/world-accessible", proc.stdout)
+        os.chmod(seed, 0o600)
+        link = self.root / "seed-link"
+        link.symlink_to(seed)
+        proc = self.run_script(env_extra={"CRABBY_SIGNING_SEED_FILE": str(link)})
+        self.assertIn("is a symlink", proc.stdout)
+        proc = self.run_script(env_extra={"CRABBY_SIGNING_SEED_FILE": str(seed)})
+        self.assertIn("[ready]   CRABBY_SIGNING_SEED_FILE is set, non-empty, "
+                      "owner-only", proc.stdout)
+        proc = self.run_script(env_extra={"CRABBY_SIGNING_SEED_FILE": "  "})
+        self.assertIn("is set but blank", proc.stdout)
+
+    def write_winget(self, sha="a" * 64,
+                     url="https://example.com/crabbyfiles-1.0.0-setup.exe",
+                     locale=True, marker=""):
+        d = self.root / "packaging/windows/winget"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "X.CrabbyFiles.yaml").write_text(marker + "PackageVersion: 1.0.0\n")
+        (d / "X.CrabbyFiles.installer.yaml").write_text(
+            f"Installers:\n  - InstallerUrl: {url}\n"
+            f"    InstallerSha256: {sha}\n")
+        if locale:
+            (d / "X.CrabbyFiles.locale.en-US.yaml").write_text(
+                "PackageLocale: en-US\n")
+
+    def test_winget_placeholder_set_is_missing(self):
+        self.write_keys("None", "None")
+        self.write_winget(sha="REPLACE_WITH_RELEASE_SHA256")
+        proc = self.run_script()
+        self.assertIn("[missing] winget manifest not submittable", proc.stdout)
+        self.assertNotIn("submittable (real hash", proc.stdout)
+
+    def test_winget_incomplete_or_bad_set_is_missing(self):
+        self.write_keys("None", "None")
+        self.write_winget(locale=False)
+        self.assertIn("incomplete 3-file set", self.run_script().stdout)
+        self.write_winget(sha="abc123")
+        self.assertIn("not a real 64-hex", self.run_script().stdout)
+        self.write_winget(url="http://example.com/crabbyfiles-1.0.0-setup.exe")
+        self.assertIn("not an https setup.exe", self.run_script().stdout)
+        self.write_winget(marker="# DO NOT SUBMIT\n")
+        self.assertIn("DO-NOT-SUBMIT markers", self.run_script().stdout)
+
+    def test_winget_complete_set_is_ready(self):
+        self.write_keys("None", "None")
+        self.write_winget()
+        proc = self.run_script()
+        self.assertIn("[ready]   winget 3-file manifest set submittable",
+                      proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

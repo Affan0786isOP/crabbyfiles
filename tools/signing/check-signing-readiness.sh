@@ -23,6 +23,21 @@ info() { say "  [info]    $*"; }
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 
+# A variable counts as set only when it holds a non-whitespace
+# character: a blank/whitespace value (a common CI secret mistake)
+# must never read as [ready].
+env_set() { # $1=name
+  _v=$(printenv "$1" 2>/dev/null) || return 1
+  printf '%s' "$_v" | grep -q '[^[:space:]]'
+}
+check_env() { # $1=name
+  if env_set "$1"; then
+    ok "$1 is set (value not printed)"
+  else
+    no "$1 is not set (or blank)"
+  fi
+}
+
 say "CrabbyFiles signing readiness (docs/SIGNING.md)"
 say ""
 say "1. Ed25519 update/store manifest signing (offline seed)"
@@ -40,12 +55,24 @@ check_key() { # $1=file $2=const $3=label $4=seed-kind
 }
 check_key "$repo_root/crates/core/src/update.rs" UPDATE_PUBLIC_KEY crabby_core release
 check_key "$repo_root/crates/crabby-store/src/remote.rs" STORE_PUBLIC_KEY crabby-store store
-if [ -n "${CRABBY_SIGNING_SEED_FILE:-}" ]; then
-  if [ -f "$CRABBY_SIGNING_SEED_FILE" ]; then
-    ok "CRABBY_SIGNING_SEED_FILE is set and the file exists (value not read)"
-  else
+if env_set CRABBY_SIGNING_SEED_FILE; then
+  # The seed is key material: existence alone is not readiness. It
+  # must be a regular, non-empty, non-symlink file with no group or
+  # world access. Contents are never read.
+  seed=$CRABBY_SIGNING_SEED_FILE
+  if [ -L "$seed" ]; then
+    no "CRABBY_SIGNING_SEED_FILE is a symlink (point it at the real offline seed file)"
+  elif [ ! -f "$seed" ]; then
     no "CRABBY_SIGNING_SEED_FILE is set but the file does not exist"
+  elif [ ! -s "$seed" ]; then
+    no "CRABBY_SIGNING_SEED_FILE exists but is empty (not a seed)"
+  elif [ "$(ls -ld -- "$seed" 2>/dev/null | cut -c5-10)" != "------" ]; then
+    no "CRABBY_SIGNING_SEED_FILE is group/world-accessible (chmod 600 it; seed is key material)"
+  else
+    ok "CRABBY_SIGNING_SEED_FILE is set, non-empty, owner-only (value not read)"
   fi
+elif [ -n "${CRABBY_SIGNING_SEED_FILE:-}" ]; then
+  no "CRABBY_SIGNING_SEED_FILE is set but blank"
 else
   info "CRABBY_SIGNING_SEED_FILE not set (expected until the key ceremony; seed stays offline)"
 fi
@@ -57,11 +84,7 @@ info "Azure Trusted Signing: not approved (paid; needs Roshan's spend decision)"
 for var in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET \
            TRUSTED_SIGNING_ACCOUNT TRUSTED_SIGNING_CERT_PROFILE \
            SIGNPATH_API_TOKEN; do
-  if [ -n "$(printenv "$var" 2>/dev/null)" ]; then
-    ok "$var is set (value not printed)"
-  else
-    no "$var is not set"
-  fi
+  check_env "$var"
 done
 if command -v signtool >/dev/null 2>&1; then
   ok "signtool found: $(command -v signtool)"
@@ -74,11 +97,7 @@ fi
 say ""
 say "3. macOS Developer ID + notarization (Gatekeeper)"
 for var in APPLE_DEVELOPER_ID_CERT APPLE_ID APPLE_TEAM_ID APPLE_NOTARY_PASSWORD; do
-  if [ -n "$(printenv "$var" 2>/dev/null)" ]; then
-    ok "$var is set (value not printed)"
-  else
-    no "$var is not set"
-  fi
+  check_env "$var"
 done
 if command -v codesign >/dev/null 2>&1; then
   ok "codesign found: $(command -v codesign)"
@@ -88,10 +107,38 @@ fi
 
 say ""
 say "4. winget"
-if ls "$repo_root"/packaging/windows/winget/*.yaml >/dev/null 2>&1; then
-  ok "winget manifest YAML present under packaging/windows/winget/"
+# A winget set is submittable only as the full 3-file set (version +
+# installer + locale) with a real 64-hex InstallerSha256, an https
+# setup.exe InstallerUrl, and no placeholder / DO-NOT-SUBMIT markers.
+# Any YAML merely existing (e.g. the committed placeholder set) is
+# not readiness.
+winget_dir="$repo_root/packaging/windows/winget"
+winget_problem=""
+installer_yaml=""; locale_yaml=""; version_yaml=""
+for f in "$winget_dir"/*.yaml; do
+  [ -e "$f" ] || continue
+  case "$f" in
+    *.installer.yaml) installer_yaml=$f ;;
+    *.locale.*.yaml) locale_yaml=$f ;;
+    *) version_yaml=$f ;;
+  esac
+  if grep -Eq 'REPLACE_WITH|DO[ -]NOT[ -]SUBMIT' "$f" 2>/dev/null; then
+    winget_problem="${f##*/} still carries placeholder/DO-NOT-SUBMIT markers"
+  fi
+done
+if [ -z "$installer_yaml" ] || [ -z "$locale_yaml" ] || [ -z "$version_yaml" ]; then
+  winget_problem="incomplete 3-file set (need version + installer + locale YAML)"
+elif [ -z "$winget_problem" ]; then
+  if ! grep -Eq '^[[:space:]]*(-[[:space:]]*)?InstallerSha256:[[:space:]]*"?[0-9A-Fa-f]{64}"?[[:space:]]*$' "$installer_yaml"; then
+    winget_problem="InstallerSha256 is not a real 64-hex digest"
+  elif ! grep -Eq '^[[:space:]]*(-[[:space:]]*)?InstallerUrl:[[:space:]]*"?https://[^[:space:]"]*-setup\.exe"?[[:space:]]*$' "$installer_yaml"; then
+    winget_problem="InstallerUrl is not an https setup.exe URL"
+  fi
+fi
+if [ -z "$winget_problem" ]; then
+  ok "winget 3-file manifest set submittable (real hash + https setup.exe URL, no placeholders)"
 else
-  no "no winget manifest yet (needs a published crabbyfiles-<version>-setup.exe asset + hash; generator: tools/signing/generate-winget-manifest.py)"
+  no "winget manifest not submittable: $winget_problem (needs a published crabbyfiles-<version>-setup.exe asset + hash; generator: tools/signing/generate-winget-manifest.py)"
 fi
 
 say ""
