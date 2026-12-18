@@ -124,7 +124,7 @@ fn refuse_symlinked_components(dir: &Path) -> Result<(), String> {
 
 /// Bounded regular-file read: a fifo/device/symlink at the path
 /// is refused, never opened-and-blocked-on or followed.
-fn read_bounded_regular(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_bounded_regular(path: &Path) -> Result<Option<String>, String> {
     use std::io::Read;
     match std::fs::symlink_metadata(path) {
         Ok(md) => {
@@ -184,7 +184,7 @@ fn read_bounded_regular(path: &Path) -> Result<Option<String>, String> {
 /// Atomic owner-only write: parent components must be plain
 /// directories, an existing symlink target is refused, the temp
 /// file is `create_new` 0600 beside the target, then renamed.
-fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     refuse_symlinked_components(dir)?;
@@ -238,7 +238,7 @@ fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
 /// Guarded removal for stale generated files (scheduler units,
 /// empty fontconfig conf): only a plain regular file is removed;
 /// a symlink or anything else is left alone and reported.
-fn remove_regular(path: &Path) -> Result<bool, String> {
+pub(crate) fn remove_regular(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(md) if md.is_file() && !md.file_type().is_symlink() => std::fs::remove_file(path)
             .map(|()| true)
@@ -447,7 +447,12 @@ pub fn sync_module(
         "color" => report
             .notes
             .push("color assignments persist in backend state; colord is not driven".into()),
-        _ => {}
+        _ => crate::settings_applet_consumers::sync_consumers(
+            roots,
+            module,
+            &canonical,
+            &mut report,
+        )?,
     }
     Ok(report)
 }
