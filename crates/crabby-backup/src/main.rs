@@ -4017,6 +4017,9 @@ fn main() {
         || args.drill_record.is_some()
         || args.repair_plan.is_some()
         || args.repair_execute.is_some()
+        || args.sign_manifest.is_some()
+        || args.sign_all_manifests.is_some()
+        || args.verify_signatures.is_some()
     {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
@@ -4223,6 +4226,101 @@ fn main() {
                     if !report.is_fully_repaired() {
                         std::process::exit(1);
                     }
+                }
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        if args.sign_manifest.is_some()
+            || args.sign_all_manifests.is_some()
+            || args.verify_signatures.is_some()
+        {
+            // Leap-23 signed manifests: explicit CLI signing
+            // with a seed file (never through the agent), and
+            // verification against trusted public keys.
+            let jobs = match load_jobs_file(path) {
+                Ok(jobs) => jobs,
+                Err(e) => fail(e),
+            };
+            let find_job = |id: &str| -> &BackupJob {
+                match jobs.iter().find(|j| j.id == id) {
+                    Some(job) => job,
+                    None => {
+                        eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+                        std::process::exit(2);
+                    }
+                }
+            };
+            if let Some(id) = &args.verify_signatures {
+                let job = find_job(id);
+                let mut trusted: Vec<[u8; 32]> = Vec::new();
+                for hexkey in &args.trusted_keys {
+                    match parse_hex_32(hexkey, "trusted key") {
+                        Ok(k) => trusted.push(k),
+                        Err(e) => fail(e),
+                    }
+                }
+                for key_path in &args.trusted_key_files {
+                    match load_public_key(std::path::Path::new(key_path)) {
+                        Ok(k) => trusted.push(k),
+                        Err(e) => fail(e),
+                    }
+                }
+                if trusted.is_empty() {
+                    println!("no trusted key configured: valid signatures report as untrusted");
+                }
+                let report = verify_job_signatures(job, &trusted);
+                print!("{}", report.report_text());
+                if !report.ok(args.require_signed) {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            let Some(seed_path) = &args.signing_key_file else {
+                eprintln!("crabby-backup: signing needs --signing-key-file <seed-file>");
+                std::process::exit(2);
+            };
+            let seed = match load_signing_seed(std::path::Path::new(seed_path)) {
+                Ok(seed) => seed,
+                Err(e) => fail(e),
+            };
+            if let Some(spec) = &args.sign_manifest {
+                let Some((job_id, snapshot_id)) = spec.split_once(':') else {
+                    eprintln!("crabby-backup: --sign-manifest needs <job-id>:<snapshot-id>");
+                    std::process::exit(2);
+                };
+                let job = find_job(job_id);
+                let Some(snap) = list_snapshots(job)
+                    .into_iter()
+                    .find(|s| s.id == snapshot_id)
+                else {
+                    eprintln!("crabby-backup: job {job_id:?} has no snapshot {snapshot_id:?}");
+                    std::process::exit(2);
+                };
+                match crabby_backup::signing::sign_manifest(&snap.dir, job_id, &seed, now_unix()) {
+                    Ok(sig) => println!(
+                        "signed {}:{} with key {} (manifest.sig written)",
+                        sig.job_id,
+                        sig.snapshot_id,
+                        sig.key_id()
+                    ),
+                    Err(e) => fail(e),
+                }
+                return;
+            }
+            let id = args.sign_all_manifests.as_ref().unwrap();
+            let job = find_job(id);
+            match sign_all_manifests(job, &seed, now_unix()) {
+                Ok(sigs) => {
+                    for sig in &sigs {
+                        println!(
+                            "signed {}:{} with key {}",
+                            sig.job_id,
+                            sig.snapshot_id,
+                            sig.key_id()
+                        );
+                    }
+                    println!("{} snapshot(s) signed", sigs.len());
                 }
                 Err(e) => fail(e),
             }

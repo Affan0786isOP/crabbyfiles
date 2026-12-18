@@ -216,10 +216,16 @@ enum Expr {
     Num(f64),
     Str(String),
     Bool(bool),
-    Ref(CellAddr),
-    Range(CellAddr, CellAddr),
-    /// Defined name (named range), resolved against the sheet.
-    Name(String),
+    /// Cell ref, optionally sheet-qualified (`Sheet2!A1`,
+    /// `'My Sheet'!A1`; Leap-23 cross-sheet formulas).
+    Ref(Option<String>, CellAddr),
+    Range(Option<String>, CellAddr, CellAddr),
+    /// 3-D range `Sheet1:Sheet3!A1:B2`: same rectangle on
+    /// every sheet from first to last in workbook order.
+    Range3d(String, String, CellAddr, CellAddr),
+    /// Defined name (named range), optionally sheet-qualified
+    /// (`Sheet2!Amounts`), resolved against that sheet.
+    Name(Option<String>, String),
     Neg(Box<Expr>),
     Percent(Box<Expr>),
     Bin(Box<Expr>, BinOp, Box<Expr>),
@@ -251,6 +257,9 @@ enum Tok {
     Num(f64),
     Str(String),
     Ident(String),
+    /// Quoted sheet name `'My Sheet'` (only valid before `!`).
+    SheetName(String),
+    Bang,
     Op(&'static str),
     LParen,
     RParen,
@@ -286,6 +295,36 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             '%' => {
                 toks.push(Tok::Percent);
                 i += 1;
+            }
+            '!' => {
+                toks.push(Tok::Bang);
+                i += 1;
+            }
+            '\'' => {
+                // Quoted sheet name: 'My Sheet' with '' escape.
+                let mut s = String::new();
+                i += 1;
+                loop {
+                    match chars.get(i) {
+                        None => return Err("#REF!".into()),
+                        Some('\'') if chars.get(i + 1) == Some(&'\'') => {
+                            s.push('\'');
+                            i += 2;
+                        }
+                        Some('\'') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(ch) => {
+                            s.push(*ch);
+                            i += 1;
+                        }
+                    }
+                }
+                if s.is_empty() {
+                    return Err("#REF!".into());
+                }
+                toks.push(Tok::SheetName(s));
             }
             '"' => {
                 let mut s = String::new();
@@ -509,6 +548,13 @@ impl Parser {
                 self.expect(&Tok::RParen)?;
                 Ok(e)
             }
+            Some(Tok::SheetName(sheet)) => {
+                // 'My Sheet'!A1 / 'My Sheet'!A1:B2 / 'My Sheet'!Name
+                if self.next() != Some(Tok::Bang) {
+                    return Err("#REF!".into());
+                }
+                self.parse_qualified(sheet)
+            }
             Some(Tok::Ident(name)) => {
                 if self.peek() == Some(&Tok::LParen) {
                     self.next();
@@ -526,6 +572,12 @@ impl Parser {
                     self.expect(&Tok::RParen)?;
                     return Ok(Expr::Call(name.to_ascii_uppercase(), args));
                 }
+                // Sheet-qualified: Sheet2!A1 (sheet name may
+                // itself look like a cell ref, e.g. Sheet1).
+                if self.peek() == Some(&Tok::Bang) {
+                    self.next();
+                    return self.parse_qualified(name);
+                }
                 if name.eq_ignore_ascii_case("true") {
                     return Ok(Expr::Bool(true));
                 }
@@ -533,29 +585,111 @@ impl Parser {
                     return Ok(Expr::Bool(false));
                 }
                 let Some(addr) = CellAddr::parse(&name) else {
+                    // 3-D range start? Sheet1:Sheet3!A1 — the
+                    // first name is not a cell ref here.
+                    if self.peek() == Some(&Tok::Colon) {
+                        let save = self.pos;
+                        self.next();
+                        if let Some(Tok::Ident(second)) = self.next() {
+                            if self.peek() == Some(&Tok::Bang) {
+                                self.next();
+                                return self.parse_3d(name, second);
+                            }
+                        }
+                        self.pos = save;
+                        return Err("#REF!".into());
+                    }
                     // Not a cell ref: a defined name. Resolution
                     // (and #NAME? for an unknown one) happens at
                     // evaluation, against the sheet's names.
+                    return Ok(Expr::Name(None, name));
+                };
+                // A ref-shaped first name can still start a 3-D
+                // range: Sheet1:Sheet3!A1 where Sheet1 parses
+                // as a cell. Look ahead: Colon Ident Bang.
+                if self.peek() == Some(&Tok::Colon) {
+                    let save = self.pos;
+                    self.next();
+                    match self.next() {
+                        Some(Tok::Ident(second)) if self.peek() == Some(&Tok::Bang) => {
+                            self.next();
+                            return self.parse_3d(name, second);
+                        }
+                        Some(Tok::Ident(end)) => {
+                            let end = CellAddr::parse(&end).ok_or_else(|| "#REF!".to_string())?;
+                            return Ok(Expr::Range(None, addr, end));
+                        }
+                        Some(Tok::Err(e)) => return Ok(Expr::Err(e)),
+                        _ => {
+                            self.pos = save;
+                            return Err("#REF!".into());
+                        }
+                    }
+                }
+                Ok(Expr::Ref(None, addr))
+            }
+            _ => Err("#VALUE!".into()),
+        }
+    }
+    /// After `Sheet!`: a ref, a range (`A1:B2` or
+    /// `A1:Sheet!B2`), or a defined name on that sheet.
+    fn parse_qualified(&mut self, sheet: String) -> Result<Expr, String> {
+        match self.next() {
+            Some(Tok::Ident(word)) => {
+                let Some(addr) = CellAddr::parse(&word) else {
                     if self.peek() == Some(&Tok::Colon) {
                         return Err("#REF!".into());
                     }
-                    return Ok(Expr::Name(name));
+                    return Ok(Expr::Name(Some(sheet), word));
                 };
                 if self.peek() == Some(&Tok::Colon) {
                     self.next();
-                    match self.next() {
-                        Some(Tok::Err(e)) => Ok(Expr::Err(e)),
-                        Some(Tok::Ident(end)) => {
-                            let end = CellAddr::parse(&end).ok_or_else(|| "#REF!".to_string())?;
-                            Ok(Expr::Range(addr, end))
+                    // Optional repeated qualifier on the end.
+                    let end_word = match self.next() {
+                        Some(Tok::Ident(w)) => {
+                            if self.peek() == Some(&Tok::Bang) {
+                                if !w.eq_ignore_ascii_case(&sheet) {
+                                    return Err("#REF!".into());
+                                }
+                                self.next();
+                                match self.next() {
+                                    Some(Tok::Ident(w2)) => w2,
+                                    _ => return Err("#REF!".into()),
+                                }
+                            } else {
+                                w
+                            }
                         }
-                        _ => Err("#REF!".into()),
-                    }
+                        Some(Tok::SheetName(w)) => {
+                            if !w.eq_ignore_ascii_case(&sheet) || self.next() != Some(Tok::Bang) {
+                                return Err("#REF!".into());
+                            }
+                            match self.next() {
+                                Some(Tok::Ident(w2)) => w2,
+                                _ => return Err("#REF!".into()),
+                            }
+                        }
+                        Some(Tok::Err(e)) => return Ok(Expr::Err(e)),
+                        _ => return Err("#REF!".into()),
+                    };
+                    let end = CellAddr::parse(&end_word).ok_or_else(|| "#REF!".to_string())?;
+                    Ok(Expr::Range(Some(sheet), addr, end))
                 } else {
-                    Ok(Expr::Ref(addr))
+                    Ok(Expr::Ref(Some(sheet), addr))
                 }
             }
-            _ => Err("#VALUE!".into()),
+            Some(Tok::Err(e)) => Ok(Expr::Err(e)),
+            _ => Err("#REF!".into()),
+        }
+    }
+
+    /// After `First:Last!`: a ref or range on every sheet in
+    /// workbook order from First to Last inclusive.
+    fn parse_3d(&mut self, first: String, last: String) -> Result<Expr, String> {
+        match self.parse_qualified(first.clone())? {
+            Expr::Ref(_, addr) => Ok(Expr::Range3d(first, last, addr, addr)),
+            Expr::Range(_, lo, hi) => Ok(Expr::Range3d(first, last, lo, hi)),
+            _ => Err("#REF!".into()),
         }
     }
 }
@@ -575,8 +709,8 @@ fn parse_formula(src: &str) -> Result<Expr, String> {
 /// Cell refs a formula depends on (ranges expanded, capped).
 fn dependencies(e: &Expr, names: &BTreeMap<String, NamedRange>, out: &mut Vec<CellAddr>) {
     match e {
-        Expr::Ref(a) => out.push(*a),
-        Expr::Range(a, b) => {
+        Expr::Ref(None, a) => out.push(*a),
+        Expr::Range(None, a, b) => {
             for row in a.row.min(b.row)..=a.row.max(b.row) {
                 for col in a.col.min(b.col)..=a.col.max(b.col) {
                     out.push(CellAddr::new(col, row));
@@ -586,9 +720,9 @@ fn dependencies(e: &Expr, names: &BTreeMap<String, NamedRange>, out: &mut Vec<Ce
                 }
             }
         }
-        Expr::Name(name) => {
+        Expr::Name(None, name) => {
             if let Some(named) = names.get(&name.to_ascii_uppercase()) {
-                dependencies(&Expr::Range(named.lo, named.hi), names, out);
+                dependencies(&Expr::Range(None, named.lo, named.hi), names, out);
             }
         }
         Expr::Neg(x) | Expr::Percent(x) => dependencies(x, names, out),
@@ -2761,6 +2895,19 @@ pub struct DvViolation {
     pub message: String,
 }
 
+/// Snapshot of another workbook sheet's computed values +
+/// defined names, installed by [`recalc_workbook`] so
+/// sheet-qualified formulas (`Sheet2!A1`) can evaluate.
+/// Not persisted: the formula text persists, links rebuild
+/// on workbook recalc. A cross-sheet ref with no link (sheet
+/// not in the workbook, or recalc never ran) is `#REF!`.
+#[derive(Clone, Debug, Default)]
+pub struct LinkedSheet {
+    pub name: String,
+    pub values: BTreeMap<CellAddr, CellValue>,
+    pub names: BTreeMap<String, NamedRange>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -2782,6 +2929,10 @@ pub struct Sheet {
     pub dv_rules: Vec<DvRule>,
     pub selected: CellAddr,
     pub dirty: bool,
+    /// Other sheets' value snapshots for cross-sheet formulas.
+    pub linked: Vec<LinkedSheet>,
+    /// Workbook tab order (names), for 3-D ranges.
+    pub workbook_order: Vec<String>,
     cache: HashMap<CellAddr, CellValue>,
     undo: Vec<SheetSnapshot>,
     redo: Vec<SheetSnapshot>,
@@ -2807,6 +2958,8 @@ impl Sheet {
             dv_rules: Vec::new(),
             selected: CellAddr::new(0, 0),
             dirty: false,
+            linked: Vec::new(),
+            workbook_order: Vec::new(),
             cache: HashMap::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -4284,17 +4437,77 @@ impl Sheet {
     /// Resolve an expression to a range: a literal range, or a
     /// defined name. `Ok(None)` = scalar expression,
     /// `Err("#NAME?")` = unknown defined name.
-    fn resolve_range(&self, e: &Expr) -> Result<Option<(CellAddr, CellAddr)>, String> {
+    fn resolve_range(
+        &self,
+        e: &Expr,
+    ) -> Result<Option<(Option<String>, CellAddr, CellAddr)>, String> {
         match e {
-            Expr::Range(a, b) => Ok(Some((
+            Expr::Range(sheet, a, b) => Ok(Some((
+                sheet.clone(),
                 CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
                 CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
             ))),
-            Expr::Name(name) => match self.named_range(name) {
-                Some(named) => Ok(Some((named.lo, named.hi))),
-                None => Err("#NAME?".into()),
-            },
+            Expr::Name(sheet, name) => {
+                let named = self.lookup_name(sheet.as_deref(), name)?;
+                match named {
+                    Some(named) => Ok(Some((sheet.clone(), named.lo, named.hi))),
+                    None => Err("#NAME?".into()),
+                }
+            }
+            // 3-D ranges expand in arg_values; scalar/range
+            // contexts (INDEX, VLOOKUP, ROW...) refuse honestly.
+            Expr::Range3d(..) => Err("#VALUE!".into()),
             _ => Ok(None),
+        }
+    }
+
+    /// Defined-name lookup on this sheet (`None`) or a linked
+    /// sheet. Missing linked sheet is `#REF!`, missing name on
+    /// a present sheet is `Ok(None)` (-> `#NAME?` upstream).
+    fn lookup_name(&self, sheet: Option<&str>, name: &str) -> Result<Option<NamedRange>, String> {
+        match sheet {
+            None => Ok(self.named_range(name).cloned()),
+            Some(sheet) if sheet.eq_ignore_ascii_case(&self.name) => {
+                Ok(self.named_range(name).cloned())
+            }
+            Some(sheet) => {
+                let linked = self
+                    .linked
+                    .iter()
+                    .find(|l| l.name.eq_ignore_ascii_case(sheet))
+                    .ok_or_else(|| "#REF!".to_string())?;
+                Ok(linked.names.get(&name.to_ascii_uppercase()).cloned())
+            }
+        }
+    }
+
+    /// Value of a possibly sheet-qualified ref. Cross-sheet
+    /// values come from the linked snapshot installed by
+    /// `recalc_workbook`; an unlinked sheet is `#REF!`, never
+    /// a guessed zero.
+    fn eval_ref(
+        &self,
+        sheet: &Option<String>,
+        addr: CellAddr,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<CellValue, String> {
+        match sheet {
+            None => Ok(self.eval_cell(addr, visiting)),
+            Some(sheet) if sheet.eq_ignore_ascii_case(&self.name) => {
+                Ok(self.eval_cell(addr, visiting))
+            }
+            Some(sheet) => {
+                let linked = self
+                    .linked
+                    .iter()
+                    .find(|l| l.name.eq_ignore_ascii_case(sheet))
+                    .ok_or_else(|| "#REF!".to_string())?;
+                Ok(linked
+                    .values
+                    .get(&addr)
+                    .cloned()
+                    .unwrap_or(CellValue::Empty))
+            }
         }
     }
 
@@ -4910,7 +5123,346 @@ impl Sheet {
             self.cache.insert(addr, v);
         }
     }
+}
 
+/// Outcome of [`recalc_workbook`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkbookRecalc {
+    /// Fixpoint rounds run (1 = no cross-sheet change).
+    pub rounds: usize,
+    /// Formula cells in a cross-sheet (or mixed) reference
+    /// cycle, as (sheet name, address); their value is
+    /// `#CYCLE!`. Local-only cycles keep the evaluator's own
+    /// `#CYCLE!` and are not listed here.
+    pub cycle_cells: Vec<(String, CellAddr)>,
+    /// Sheet names referenced by formulas but not present in
+    /// the workbook (those refs evaluate to `#REF!`), sorted.
+    pub missing_sheets: Vec<String>,
+    /// Duplicate sheet names (case-insensitive): cross-sheet
+    /// refs resolve to the first, and the duplication is named
+    /// here rather than silently accepted.
+    pub duplicate_sheets: Vec<String>,
+}
+
+impl WorkbookRecalc {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} round(s), {} cycle cell(s), {} missing sheet(s), {} duplicate sheet name(s)",
+            self.rounds,
+            self.cycle_cells.len(),
+            self.missing_sheets.len(),
+            self.duplicate_sheets.len()
+        )
+    }
+}
+
+/// Every (sheet, addr) a formula references, ranges expanded
+/// (capped), names resolved against the owning sheet's names
+/// for local names and the workbook for qualified names.
+/// `own` is the sheet the formula lives on.
+fn workbook_dependencies(e: &Expr, own: usize, sheets: &[Sheet], out: &mut Vec<(usize, CellAddr)>) {
+    let sheet_index = |name: &str| {
+        sheets
+            .iter()
+            .position(|sh| sh.name.eq_ignore_ascii_case(name))
+    };
+    match e {
+        Expr::Ref(sheet, addr) => {
+            let idx = match sheet {
+                None => Some(own),
+                Some(name) => sheet_index(name),
+            };
+            if let Some(idx) = idx {
+                out.push((idx, *addr));
+            }
+        }
+        Expr::Range(sheet, a, b) => {
+            let idx = match sheet {
+                None => Some(own),
+                Some(name) => sheet_index(name),
+            };
+            if let Some(idx) = idx {
+                expand_range_deps(idx, *a, *b, out);
+            }
+        }
+        Expr::Range3d(first, last, a, b) => {
+            if let (Some(i), Some(j)) = (sheet_index(first), sheet_index(last)) {
+                for idx in i.min(j)..=i.max(j) {
+                    expand_range_deps(idx, *a, *b, out);
+                    if out.len() > 100_000 {
+                        return;
+                    }
+                }
+            }
+        }
+        Expr::Name(sheet, name) => {
+            let idx = match sheet {
+                None => Some(own),
+                Some(name) => sheet_index(name),
+            };
+            if let Some(idx) = idx {
+                if let Some(named) = sheets[idx].named_range(name) {
+                    let (lo, hi) = (named.lo, named.hi);
+                    expand_range_deps(idx, lo, hi, out);
+                }
+            }
+        }
+        Expr::Neg(x) | Expr::Percent(x) => workbook_dependencies(x, own, sheets, out),
+        Expr::Bin(a, _, b) => {
+            workbook_dependencies(a, own, sheets, out);
+            workbook_dependencies(b, own, sheets, out);
+        }
+        Expr::Call(_, args) => {
+            for a in args {
+                workbook_dependencies(a, own, sheets, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_range_deps(idx: usize, a: CellAddr, b: CellAddr, out: &mut Vec<(usize, CellAddr)>) {
+    for row in a.row.min(b.row)..=a.row.max(b.row) {
+        for col in a.col.min(b.col)..=a.col.max(b.col) {
+            out.push((idx, CellAddr::new(col, row)));
+            if out.len() > 100_000 {
+                return;
+            }
+        }
+    }
+}
+
+/// Sheet names a formula qualifies refs with (for missing-sheet
+/// reporting), including 3-D endpoints.
+fn qualified_sheet_names(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Ref(Some(s), _) | Expr::Range(Some(s), ..) | Expr::Name(Some(s), _) => {
+            out.push(s.clone())
+        }
+        Expr::Range3d(first, last, ..) => {
+            out.push(first.clone());
+            out.push(last.clone());
+        }
+        Expr::Neg(x) | Expr::Percent(x) => qualified_sheet_names(x, out),
+        Expr::Bin(a, _, b) => {
+            qualified_sheet_names(a, out);
+            qualified_sheet_names(b, out);
+        }
+        Expr::Call(_, args) => {
+            for a in args {
+                qualified_sheet_names(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recalculate a whole workbook so cross-sheet formulas
+/// (`Sheet2!A1`, `SUM(Sheet2!A1:A9)`, `Sheet1:Sheet3!A1`,
+/// `Sheet2!DefinedName`) resolve (Leap-23).
+///
+/// Mechanism, honestly: each sheet keeps a snapshot of the
+/// other sheets' computed values (`linked`); recalc runs in
+/// fixpoint rounds (install snapshots, recalc each sheet)
+/// until no cache changes, bounded by sheet count + 2 rounds
+/// — a dependency chain can cross each sheet at most once
+/// without being a cycle. Reference cycles that span sheets
+/// are found up front on the workbook dependency graph
+/// (Tarjan SCC over formula cells) and forced to `#CYCLE!`
+/// every round, so dependents propagate the error instead of
+/// oscillating; local-only cycles keep the evaluator's own
+/// `#CYCLE!`. Refs to absent sheets are `#REF!` and named in
+/// the report. Single-sheet `recalc()` afterwards reuses the
+/// last linked snapshot (stale until the next workbook
+/// recalc — the UI runs one after every edit).
+pub fn recalc_workbook(sheets: &mut [Sheet]) -> WorkbookRecalc {
+    let mut report = WorkbookRecalc::default();
+    if sheets.is_empty() {
+        return report;
+    }
+    let order: Vec<String> = sheets.iter().map(|s| s.name.clone()).collect();
+    for (i, name) in order.iter().enumerate() {
+        if order[..i].iter().any(|n| n.eq_ignore_ascii_case(name))
+            && !report
+                .duplicate_sheets
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+        {
+            report.duplicate_sheets.push(name.clone());
+        }
+    }
+    // Missing qualified sheets + cycle graph over formula cells.
+    let mut nodes: Vec<(usize, CellAddr)> = Vec::new();
+    let mut node_index: std::collections::HashMap<(usize, CellAddr), usize> =
+        std::collections::HashMap::new();
+    for (i, sheet) in sheets.iter().enumerate() {
+        for (addr, cell) in &sheet.cells {
+            if cell.is_formula() {
+                node_index.insert((i, *addr), nodes.len());
+                nodes.push((i, *addr));
+            }
+        }
+    }
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut missing: Vec<String> = Vec::new();
+    for (n, &(i, addr)) in nodes.iter().enumerate() {
+        let input = sheets[i].cells[&addr].input.clone();
+        let Ok(expr) = parse_formula(&input[1..]) else {
+            continue;
+        };
+        let mut names = Vec::new();
+        qualified_sheet_names(&expr, &mut names);
+        for name in names {
+            if !order.iter().any(|o| o.eq_ignore_ascii_case(&name))
+                && !missing.iter().any(|m| m.eq_ignore_ascii_case(&name))
+            {
+                missing.push(name);
+            }
+        }
+        let mut deps = Vec::new();
+        workbook_dependencies(&expr, i, sheets, &mut deps);
+        let mut seen = std::collections::HashSet::new();
+        for dep in deps {
+            if let Some(&m) = node_index.get(&dep) {
+                if seen.insert(m) {
+                    edges[n].push(m);
+                }
+            }
+        }
+    }
+    missing.sort();
+    report.missing_sheets = missing;
+    // Tarjan SCC (iterative): components of size > 1, plus
+    // self-loops, are cycles. Only components spanning more
+    // than one sheet are forced here; a single-sheet component
+    // is the evaluator's own #CYCLE! already.
+    let cycle_nodes = tarjan_cycle_nodes(&edges);
+    let mut forced: Vec<(usize, CellAddr)> = Vec::new();
+    {
+        let mut by_component: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (node, comp) in &cycle_nodes {
+            by_component.entry(*comp).or_default().push(*node);
+        }
+        for members in by_component.values() {
+            let spans_sheets = members.iter().any(|&m| nodes[m].0 != nodes[members[0]].0);
+            if spans_sheets {
+                for &m in members {
+                    forced.push(nodes[m]);
+                    report
+                        .cycle_cells
+                        .push((order[nodes[m].0].clone(), nodes[m].1));
+                }
+            }
+        }
+    }
+    report.cycle_cells.sort();
+    // Fixpoint rounds.
+    let max_rounds = sheets.len() + 2;
+    for round in 1..=max_rounds {
+        report.rounds = round;
+        let before: Vec<std::collections::HashMap<CellAddr, CellValue>> =
+            sheets.iter().map(|s| s.cache.clone()).collect();
+        // Install linked snapshots from current caches. On the
+        // first round caches may be empty/stale; each sheet
+        // recalcs below and later rounds converge.
+        let snapshots: Vec<LinkedSheet> = sheets
+            .iter()
+            .map(|s| LinkedSheet {
+                name: s.name.clone(),
+                values: s.cache.iter().map(|(a, v)| (*a, v.clone())).collect(),
+                names: s.names.clone(),
+            })
+            .collect();
+        for (i, sheet) in sheets.iter_mut().enumerate() {
+            sheet.workbook_order = order.clone();
+            sheet.linked = snapshots
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, l)| l.clone())
+                .collect();
+            sheet.recalc();
+        }
+        for &(i, addr) in &forced {
+            sheets[i]
+                .cache
+                .insert(addr, CellValue::Error("#CYCLE!".into()));
+        }
+        let unchanged = sheets.iter().zip(&before).all(|(s, b)| &s.cache == b);
+        if unchanged && round > 1 {
+            break;
+        }
+        if round == max_rounds {
+            break;
+        }
+    }
+    report
+}
+
+/// Iterative Tarjan: returns (node, component id) for nodes in
+/// a cycle (SCC size > 1 or a self-loop).
+fn tarjan_cycle_nodes(edges: &[Vec<usize>]) -> Vec<(usize, usize)> {
+    let n = edges.len();
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut next_index = 0usize;
+    let mut comp_id = 0usize;
+    let mut out = Vec::new();
+    for start in 0..n {
+        if index[start] != usize::MAX {
+            continue;
+        }
+        // (node, next edge cursor)
+        let mut work: Vec<(usize, usize)> = vec![(start, 0)];
+        while let Some(&(v, cursor)) = work.last() {
+            if cursor == 0 {
+                index[v] = next_index;
+                low[v] = next_index;
+                next_index += 1;
+                stack.push(v);
+                on_stack[v] = true;
+            }
+            if cursor < edges[v].len() {
+                let w = edges[v][cursor];
+                work.last_mut().unwrap().1 += 1;
+                if index[w] == usize::MAX {
+                    work.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                work.pop();
+                if let Some(&(parent, _)) = work.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let mut members = Vec::new();
+                    loop {
+                        let w = stack.pop().unwrap();
+                        on_stack[w] = false;
+                        members.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    let self_loop = members.len() == 1 && edges[v].contains(&v);
+                    if members.len() > 1 || self_loop {
+                        for m in members {
+                            out.push((m, comp_id));
+                        }
+                        comp_id += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+impl Sheet {
     fn eval_cell(&self, addr: CellAddr, visiting: &mut HashSet<CellAddr>) -> CellValue {
         let Some(cell) = self.cells.get(&addr) else {
             return CellValue::Empty;
@@ -4937,13 +5489,13 @@ impl Sheet {
             Expr::Num(n) => Ok(CellValue::Number(*n)),
             Expr::Str(s) => Ok(CellValue::Text(s.clone())),
             Expr::Bool(b) => Ok(CellValue::Bool(*b)),
-            Expr::Ref(a) => Ok(self.eval_cell(*a, visiting)),
-            Expr::Range(..) => Err("#VALUE!".into()),
-            Expr::Name(name) => match self.named_range(name) {
+            Expr::Ref(sheet, a) => self.eval_ref(sheet, *a, visiting),
+            Expr::Range(..) | Expr::Range3d(..) => Err("#VALUE!".into()),
+            Expr::Name(sheet, name) => match self.lookup_name(sheet.as_deref(), name)? {
                 // A name for one cell is that cell's value; a
                 // multi-cell name in scalar context is #VALUE!
                 // (no implicit intersection / spill model).
-                Some(named) if named.lo == named.hi => Ok(self.eval_cell(named.lo, visiting)),
+                Some(named) if named.lo == named.hi => self.eval_ref(sheet, named.lo, visiting),
                 Some(_) => Err("#VALUE!".into()),
                 None => Err("#NAME?".into()),
             },
@@ -5019,12 +5571,15 @@ impl Sheet {
         e: &Expr,
         visiting: &mut HashSet<CellAddr>,
     ) -> Result<Vec<CellValue>, String> {
+        if let Expr::Range3d(first, last, a, b) = e {
+            return self.arg_values_3d(first, last, *a, *b, visiting);
+        }
         match self.resolve_range(e)? {
-            Some((lo, hi)) => {
+            Some((sheet, lo, hi)) => {
                 let mut out = Vec::new();
                 for row in lo.row..=hi.row {
                     for col in lo.col..=hi.col {
-                        out.push(self.eval_cell(CellAddr::new(col, row), visiting));
+                        out.push(self.eval_ref(&sheet, CellAddr::new(col, row), visiting)?);
                         if out.len() > 100_000 {
                             return Err("#VALUE!".into());
                         }
@@ -5034,6 +5589,51 @@ impl Sheet {
             }
             None => Ok(vec![self.eval(e, visiting)?]),
         }
+    }
+
+    /// 3-D range expansion: the rectangle on every sheet from
+    /// `first` to `last` in workbook order (either direction),
+    /// sheet-major then row-major. Unknown endpoint sheet is
+    /// `#REF!`; total expansion capped like other ranges.
+    fn arg_values_3d(
+        &self,
+        first: &str,
+        last: &str,
+        a: CellAddr,
+        b: CellAddr,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Vec<CellValue>, String> {
+        let order = if self.workbook_order.is_empty() {
+            vec![self.name.clone()]
+        } else {
+            self.workbook_order.clone()
+        };
+        let pos = |name: &str| {
+            order
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+                .ok_or_else(|| "#REF!".to_string())
+        };
+        let (i, j) = (pos(first)?, pos(last)?);
+        let (lo_i, hi_i) = (i.min(j), i.max(j));
+        let lo = CellAddr::new(a.col.min(b.col), a.row.min(b.row));
+        let hi = CellAddr::new(a.col.max(b.col), a.row.max(b.row));
+        let mut out = Vec::new();
+        for sheet in &order[lo_i..=hi_i] {
+            for row in lo.row..=hi.row {
+                for col in lo.col..=hi.col {
+                    out.push(self.eval_ref(
+                        &Some(sheet.clone()),
+                        CellAddr::new(col, row),
+                        visiting,
+                    )?);
+                    if out.len() > 100_000 {
+                        return Err("#VALUE!".into());
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Values of a one-dimensional lookup/return array: a single
@@ -5046,7 +5646,7 @@ impl Sheet {
         visiting: &mut HashSet<CellAddr>,
     ) -> Result<Vec<CellValue>, String> {
         match self.resolve_range(e)? {
-            Some((lo, hi)) => {
+            Some((sheet, lo, hi)) => {
                 let (c0, c1) = (lo.col, hi.col);
                 let (r0, r1) = (lo.row, hi.row);
                 if c0 != c1 && r0 != r1 {
@@ -5058,7 +5658,7 @@ impl Sheet {
                 let mut out = Vec::new();
                 for row in r0..=r1 {
                     for col in c0..=c1 {
-                        out.push(self.eval_cell(CellAddr::new(col, row), visiting));
+                        out.push(self.eval_ref(&sheet, CellAddr::new(col, row), visiting)?);
                     }
                 }
                 Ok(out)
@@ -5222,12 +5822,12 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 };
                 let n = match (name, arg, self.resolve_range(arg)?) {
-                    ("ROW", Expr::Ref(a), _) => a.row as f64 + 1.0,
-                    ("COLUMN", Expr::Ref(a), _) => a.col as f64 + 1.0,
-                    ("ROW", _, Some((lo, _))) => lo.row as f64 + 1.0,
-                    ("COLUMN", _, Some((lo, _))) => lo.col as f64 + 1.0,
-                    ("ROWS", _, Some((lo, hi))) => (hi.row - lo.row + 1) as f64,
-                    ("COLUMNS", _, Some((lo, hi))) => (hi.col - lo.col + 1) as f64,
+                    ("ROW", Expr::Ref(_, a), _) => a.row as f64 + 1.0,
+                    ("COLUMN", Expr::Ref(_, a), _) => a.col as f64 + 1.0,
+                    ("ROW", _, Some((_, lo, _))) => lo.row as f64 + 1.0,
+                    ("COLUMN", _, Some((_, lo, _))) => lo.col as f64 + 1.0,
+                    ("ROWS", _, Some((_, lo, hi))) => (hi.row - lo.row + 1) as f64,
+                    ("COLUMNS", _, Some((_, lo, hi))) => (hi.col - lo.col + 1) as f64,
                     ("ROWS" | "COLUMNS", _, None) => 1.0,
                     _ => return Err("#VALUE!".into()),
                 };
@@ -5238,8 +5838,11 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 let is_ref = match &args[0] {
-                    Expr::Ref(_) | Expr::Range(..) => true,
-                    Expr::Name(n) => self.named_range(n).is_some(),
+                    Expr::Ref(..) | Expr::Range(..) | Expr::Range3d(..) => true,
+                    Expr::Name(sheet, n) => self
+                        .lookup_name(sheet.as_deref(), n)
+                        .map(|o| o.is_some())
+                        .unwrap_or(false),
                     _ => false,
                 };
                 return Ok(CellValue::Bool(is_ref));
@@ -5251,10 +5854,14 @@ impl Sheet {
                 if args.len() != 1 {
                     return Err("#VALUE!".into());
                 }
+                // Cross-sheet formula text is not in the linked
+                // value snapshot: honest #VALUE! there, not a
+                // guess from this sheet's same-address cell.
                 let addr = match &args[0] {
-                    Expr::Ref(a) => Some(*a),
-                    Expr::Range(a, _) => Some(*a),
-                    Expr::Name(n) => self.named_range(n).map(|r| r.lo),
+                    Expr::Ref(None, a) => Some(*a),
+                    Expr::Ref(Some(sheet), a) if sheet.eq_ignore_ascii_case(&self.name) => Some(*a),
+                    Expr::Range(None, a, _) => Some(*a),
+                    Expr::Name(None, n) => self.named_range(n).map(|r| r.lo),
                     _ => None,
                 };
                 let Some(addr) = addr else {
@@ -5290,13 +5897,13 @@ impl Sheet {
                     return Err("#REF!".into());
                 }
                 let (origin, rows, cols) = match self.resolve_range(&args[0])? {
-                    Some((lo, hi)) => {
+                    Some((sheet, lo, hi)) => {
                         let (rows, cols) =
                             ((hi.row - lo.row + 1) as i64, (hi.col - lo.col + 1) as i64);
                         if rows as u64 * cols as u64 > 100_000 {
                             return Err("#VALUE!".into());
                         }
-                        (Some(lo), rows, cols)
+                        (Some((sheet, lo)), rows, cols)
                     }
                     None => (None, 1, 1),
                 };
@@ -5314,10 +5921,11 @@ impl Sheet {
                     return Err("#REF!".into());
                 }
                 return Ok(match origin {
-                    Some(o) => self.eval_cell(
+                    Some((sheet, o)) => self.eval_ref(
+                        &sheet,
                         CellAddr::new(o.col + col as u32 - 1, o.row + row as u32 - 1),
                         visiting,
-                    ),
+                    )?,
                     None => self.eval(&args[0], visiting)?,
                 });
             }
@@ -5470,7 +6078,7 @@ impl Sheet {
                 }
                 let shape = |e: &Expr| -> Result<(u32, u32), String> {
                     Ok(match self.resolve_range(e)? {
-                        Some((lo, hi)) => (hi.col - lo.col + 1, hi.row - lo.row + 1),
+                        Some((_, lo, hi)) => (hi.col - lo.col + 1, hi.row - lo.row + 1),
                         None => (1, 1),
                     })
                 };
@@ -5544,7 +6152,7 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 let lookup = self.eval(&args[0], visiting)?;
-                let Some((lo, hi)) = self.resolve_range(&args[1])? else {
+                let Some((sheet, lo, hi)) = self.resolve_range(&args[1])? else {
                     return Err("#VALUE!".into());
                 };
                 let (c0, c1) = (lo.col, hi.col);
@@ -5559,7 +6167,7 @@ impl Sheet {
                 };
                 let mut best: Option<u32> = None;
                 for row in r0..=r1 {
-                    let key = self.eval_cell(CellAddr::new(c0, row), visiting);
+                    let key = self.eval_ref(&sheet, CellAddr::new(c0, row), visiting)?;
                     if exact {
                         if lookup_eq(&key, &lookup) {
                             best = Some(row);
@@ -5575,7 +6183,11 @@ impl Sheet {
                 let Some(row) = best else {
                     return Err("#N/A".into());
                 };
-                return Ok(self.eval_cell(CellAddr::new(c0 + col_idx as u32 - 1, row), visiting));
+                return Ok(self.eval_ref(
+                    &sheet,
+                    CellAddr::new(c0 + col_idx as u32 - 1, row),
+                    visiting,
+                )?);
             }
             "HLOOKUP" => {
                 // HLOOKUP(lookup, range, row_index[, exact]): the
@@ -5589,7 +6201,7 @@ impl Sheet {
                 if let CellValue::Error(e) = &lookup {
                     return Err(e.clone());
                 }
-                let Some((lo, hi)) = self.resolve_range(&args[1])? else {
+                let Some((sheet, lo, hi)) = self.resolve_range(&args[1])? else {
                     return Err("#VALUE!".into());
                 };
                 let (c0, c1) = (lo.col, hi.col);
@@ -5604,7 +6216,7 @@ impl Sheet {
                 };
                 let mut best: Option<u32> = None;
                 for col in c0..=c1 {
-                    let key = self.eval_cell(CellAddr::new(col, r0), visiting);
+                    let key = self.eval_ref(&sheet, CellAddr::new(col, r0), visiting)?;
                     if exact {
                         if lookup_eq(&key, &lookup) {
                             best = Some(col);
@@ -5620,7 +6232,11 @@ impl Sheet {
                 let Some(col) = best else {
                     return Err("#N/A".into());
                 };
-                return Ok(self.eval_cell(CellAddr::new(col, r0 + row_idx as u32 - 1), visiting));
+                return Ok(self.eval_ref(
+                    &sheet,
+                    CellAddr::new(col, r0 + row_idx as u32 - 1),
+                    visiting,
+                )?);
             }
             "XMATCH" => {
                 // XMATCH(lookup, lookup_array[, match_mode[,
@@ -9422,7 +10038,25 @@ fn rename_in_formula(formula: &str, old: &str, new: &str) -> String {
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
-        if c == '"' {
+        if c == '\'' {
+            // Quoted sheet name 'My Sheet'! — verbatim; the ref
+            // after ! still shifts (relative cross-sheet ref).
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '\'' {
+                    i += 1;
+                    if chars.get(i) == Some(&'\'') {
+                        out.push('\'');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else if c == '"' {
             out.push(c);
             i += 1;
             while i < chars.len() {
@@ -9510,7 +10144,25 @@ fn translate_formula(formula: &str, dcol: i64, drow: i64) -> String {
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
-        if c == '"' {
+        if c == '\'' {
+            // Quoted sheet name 'My Sheet'! — verbatim; the ref
+            // after ! still shifts (relative cross-sheet ref).
+            lit.push(c);
+            i += 1;
+            while i < chars.len() {
+                lit.push(chars[i]);
+                if chars[i] == '\'' {
+                    i += 1;
+                    if chars.get(i) == Some(&'\'') {
+                        lit.push('\'');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else if c == '"' {
             // String literal, with "" as an escaped quote.
             lit.push(c);
             i += 1;
@@ -9535,6 +10187,28 @@ fn translate_formula(formula: &str, dcol: i64, drow: i64) -> String {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
+            // Sheet qualifier Sheet2! or 3-D Sheet1:Sheet3! —
+            // the name is not a ref even when ref-shaped
+            // (Sheet1); copy verbatim, the following ref shifts.
+            if chars.get(i) == Some(&'!') {
+                lit.push_str(&word);
+                lit.push('!');
+                i += 1;
+                continue;
+            }
+            if chars.get(i) == Some(&':') {
+                let mut j = i + 1;
+                while j < chars.len()
+                    && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '$' | '_' | '.'))
+                {
+                    j += 1;
+                }
+                if j > i + 1 && chars.get(j) == Some(&'!') {
+                    lit.extend(&chars[start..=j]);
+                    i = j + 1;
+                    continue;
+                }
+            }
             // A following '(' makes it a function name (LOG10,
             // _xlfn.XLOOKUP); otherwise only the strict
             // [$]COL[$]ROW shape is a ref (TRUE, names stay).
@@ -9678,13 +10352,69 @@ fn rewrite_refs(
     let mut parts: Vec<Part> = Vec::new();
     let mut lit = String::new();
     let mut i = 0usize;
+    // A ref right after `Sheet!` belongs to that sheet:
+    // insert/delete on this sheet must not move it (a
+    // self-qualified ref is likewise left alone — named
+    // limitation). Track the qualifier for one word.
+    let mut qualified = false;
     while i < chars.len() {
-        if chars[i].is_ascii_alphabetic() || chars[i] == '$' {
+        if chars[i] == '\'' {
+            // Quoted sheet name, verbatim incl. the '!'.
+            lit.push(chars[i]);
+            i += 1;
+            while i < chars.len() {
+                lit.push(chars[i]);
+                if chars[i] == '\'' {
+                    i += 1;
+                    if chars.get(i) == Some(&'\'') {
+                        lit.push('\'');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            if chars.get(i) == Some(&'!') {
+                lit.push('!');
+                i += 1;
+                qualified = true;
+            }
+        } else if chars[i].is_ascii_alphabetic() || chars[i] == '$' {
             let start = i;
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '$') {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
+            if chars.get(i) == Some(&'!') {
+                // Sheet qualifier (even ref-shaped: Sheet1!).
+                lit.push_str(&word);
+                lit.push('!');
+                i += 1;
+                qualified = true;
+                continue;
+            }
+            if chars.get(i) == Some(&':') && !qualified {
+                // 3-D qualifier Sheet1:Sheet3! — verbatim.
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '$') {
+                    j += 1;
+                }
+                if j > i + 1 && chars.get(j) == Some(&'!') {
+                    lit.extend(&chars[start..=j]);
+                    i = j + 1;
+                    qualified = true;
+                    continue;
+                }
+            }
+            if qualified {
+                // The qualified ref/range-endpoint itself:
+                // verbatim, but a following :B2 endpoint is
+                // part of the same qualified range.
+                lit.push_str(&word);
+                qualified = chars.get(i) == Some(&':');
+                continue;
+            }
             if chars.get(i) != Some(&'(') {
                 if let Some(addr) = CellAddr::parse(&word) {
                     if !lit.is_empty() {
@@ -9707,6 +10437,9 @@ fn rewrite_refs(
                 i += 1;
             }
         } else {
+            if chars[i] != ':' {
+                qualified = false;
+            }
             lit.push(chars[i]);
             i += 1;
         }
@@ -11833,5 +12566,135 @@ mod tests {
             1
         );
         assert!(sheet.dv_rules.is_empty());
+    }
+
+    fn addr(s: &str) -> CellAddr {
+        CellAddr::parse(s).unwrap()
+    }
+
+    #[test]
+    fn leap23_cross_sheet_refs_ranges_and_names() {
+        let mut data = Sheet::new("Data");
+        data.set(addr("A1"), "10");
+        data.set(addr("A2"), "20");
+        data.set(addr("A3"), "30");
+        data.define_name("Amounts", addr("A1"), addr("A3")).unwrap();
+        let mut calc = Sheet::new("Calc");
+        calc.set(addr("A1"), "=Data!A1+Data!A2");
+        calc.set(addr("A2"), "=SUM(Data!A1:A3)");
+        calc.set(addr("A3"), "=SUM(Data!Amounts)");
+        calc.set(addr("A4"), "=SUM(Data!A1:Data!A3)");
+        calc.set(addr("A5"), "=VLOOKUP(20,Data!A1:A3,1,FALSE)");
+        calc.set(addr("A6"), "=INDEX(Data!A1:A3,3)");
+        calc.set(addr("A7"), "=Calc!A1*2");
+        // Unlinked single-sheet recalc: honest #REF!, not zero.
+        assert_eq!(calc.display(addr("A1")), "#REF!");
+        let mut sheets = vec![data, calc];
+        let report = recalc_workbook(&mut sheets);
+        assert!(report.missing_sheets.is_empty(), "{report:?}");
+        assert!(report.cycle_cells.is_empty(), "{report:?}");
+        let calc = &sheets[1];
+        assert_eq!(calc.display(addr("A1")), "30");
+        assert_eq!(calc.display(addr("A2")), "60");
+        assert_eq!(calc.display(addr("A3")), "60");
+        assert_eq!(calc.display(addr("A4")), "60");
+        assert_eq!(calc.display(addr("A5")), "20");
+        assert_eq!(calc.display(addr("A6")), "30");
+        assert_eq!(calc.display(addr("A7")), "60");
+        // Edit the source sheet: dependents refresh on recalc.
+        sheets[0].set(addr("A1"), "100");
+        recalc_workbook(&mut sheets);
+        assert_eq!(sheets[1].display(addr("A1")), "120");
+        assert_eq!(sheets[1].display(addr("A2")), "150");
+    }
+
+    #[test]
+    fn leap23_quoted_sheet_and_3d_range() {
+        let mut jan = Sheet::new("Jan");
+        jan.set(addr("A1"), "1");
+        let mut feb = Sheet::new("Feb");
+        feb.set(addr("A1"), "2");
+        let mut my = Sheet::new("My Sheet");
+        my.set(addr("A1"), "40");
+        let mut total = Sheet::new("Total");
+        total.set(addr("A1"), "=SUM(Jan:Feb!A1)");
+        total.set(addr("A2"), "='My Sheet'!A1+2");
+        total.set(addr("A3"), "=SUM(Feb:Jan!A1)");
+        total.set(addr("A4"), "=SUM(Jan:Nope!A1)");
+        let mut sheets = vec![jan, feb, my, total];
+        let report = recalc_workbook(&mut sheets);
+        assert_eq!(report.missing_sheets, vec!["Nope".to_string()]);
+        let total = &sheets[3];
+        assert_eq!(total.display(addr("A1")), "3");
+        assert_eq!(total.display(addr("A2")), "42");
+        assert_eq!(total.display(addr("A3")), "3");
+        assert_eq!(total.display(addr("A4")), "#REF!");
+    }
+
+    #[test]
+    fn leap23_cross_sheet_cycle_and_missing_sheet() {
+        let mut a = Sheet::new("A");
+        a.set(addr("A1"), "=B!A1+1");
+        a.set(addr("A2"), "=Ghost!A1");
+        let mut b = Sheet::new("B");
+        b.set(addr("A1"), "=A!A1+1");
+        b.set(addr("A2"), "=A!A1*2");
+        let mut sheets = vec![a, b];
+        let report = recalc_workbook(&mut sheets);
+        assert_eq!(report.cycle_cells.len(), 2, "{report:?}");
+        assert_eq!(report.missing_sheets, vec!["Ghost".to_string()]);
+        assert_eq!(sheets[0].display(addr("A1")), "#CYCLE!");
+        assert_eq!(sheets[1].display(addr("A1")), "#CYCLE!");
+        // Dependent of a cycle cell propagates the error.
+        assert_eq!(sheets[1].display(addr("A2")), "#CYCLE!");
+        assert_eq!(sheets[0].display(addr("A2")), "#REF!");
+    }
+
+    #[test]
+    fn leap23_chain_across_three_sheets_converges() {
+        let mut a = Sheet::new("A");
+        a.set(addr("A1"), "5");
+        let mut b = Sheet::new("B");
+        b.set(addr("A1"), "=A!A1*2");
+        let mut c = Sheet::new("C");
+        c.set(addr("A1"), "=B!A1+1");
+        // Reverse order: fixpoint rounds must still converge.
+        let mut sheets = vec![c, b, a];
+        let report = recalc_workbook(&mut sheets);
+        assert!(report.rounds >= 2, "{report:?}");
+        assert_eq!(sheets[0].display(addr("A1")), "11");
+        assert_eq!(sheets[1].display(addr("A1")), "10");
+    }
+
+    #[test]
+    fn leap23_insert_row_does_not_move_cross_sheet_refs() {
+        let mut s = Sheet::new("Calc");
+        s.set(addr("A5"), "=Data!A1+A1");
+        s.set(addr("A6"), "=SUM(Sheet1:Sheet3!A1)");
+        s.insert_row(0);
+        assert_eq!(s.input(addr("A6")), "=Data!A1+A2");
+        assert_eq!(s.input(addr("A7")), "=SUM(Sheet1:Sheet3!A1)");
+        // Copy translation shifts relative cross-sheet refs.
+        assert_eq!(
+            translate_formula("Data!A1+'My Sheet'!B2", 1, 1),
+            "Data!B2+'My Sheet'!C3"
+        );
+        assert_eq!(
+            translate_formula("SUM(Jan:Feb!A1)", 0, 1),
+            "SUM(Jan:Feb!A2)"
+        );
+    }
+
+    #[test]
+    fn leap23_own_format_round_trips_cross_sheet_formulas() {
+        let mut data = Sheet::new("Data");
+        data.set(addr("A1"), "7");
+        let mut calc = Sheet::new("Calc");
+        calc.set(addr("A1"), "=Data!A1*3");
+        let text = Sheet::workbook_to_own_format(&[data, calc], 1);
+        let (mut sheets, active) = Sheet::workbook_from_own_format(&text).unwrap();
+        assert_eq!(active, 1);
+        recalc_workbook(&mut sheets);
+        assert_eq!(sheets[1].display(addr("A1")), "21");
     }
 }

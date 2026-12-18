@@ -72,10 +72,11 @@ pub use pivot::{
     MAX_CALC_NODES, MAX_PIVOT_COLS, MAX_PIVOT_GROUPS, MAX_PIVOT_ROWS, OTHER_LABEL,
 };
 pub use sheet::{
-    unix_to_excel_serial, valid_defined_name, AutoFilter, CellAddr, CellFormat, CellValue, CfKind,
-    CfOp, CfRule, CfStyle, CfTextOp, ColumnFilter, CustomCriterion, DvErrorStyle, DvKind, DvRule,
-    DvViolation, DynamicFilter, DynamicFilterKind, FilterOp, NamedRange, ReanchorReport, Sheet,
-    SheetClipboard, MAX_CF_RANGE_CELLS, MAX_CF_RULES, MAX_DV_LIST_ITEMS, MAX_DV_RULES,
+    recalc_workbook, unix_to_excel_serial, valid_defined_name, AutoFilter, CellAddr, CellFormat,
+    CellValue, CfKind, CfOp, CfRule, CfStyle, CfTextOp, ColumnFilter, CustomCriterion,
+    DvErrorStyle, DvKind, DvRule, DvViolation, DynamicFilter, DynamicFilterKind, FilterOp,
+    LinkedSheet, NamedRange, ReanchorReport, Sheet, SheetClipboard, WorkbookRecalc,
+    MAX_CF_RANGE_CELLS, MAX_CF_RULES, MAX_DV_LIST_ITEMS, MAX_DV_RULES,
 };
 pub use slides::{Deck, Shape, ShapeKind, Slide, SlideTiming};
 pub use writer::{Block, Document, DocumentStats, Paragraph, Run};

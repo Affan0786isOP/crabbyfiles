@@ -14,7 +14,7 @@
 use crate::compare::{compare_documents, plan_merge, MergePolicy};
 use crate::history::{decode_entries, plan_history, recovery_candidate, HistoryPolicy};
 use crate::lint::{lint_all, LintPolicy};
-use crate::sheet::{CellAddr, Sheet};
+use crate::sheet::{recalc_workbook, CellAddr, Sheet};
 use crate::slides::{Deck, Layout};
 use crate::writer::{Document, Paragraph};
 
@@ -293,6 +293,9 @@ impl OfficeAgent {
                     .get_mut(*sheet)
                     .ok_or_else(|| format!("no sheet {sheet}"))?;
                 sh.set(addr, input.clone());
+                // Cross-sheet dependents refresh workbook-wide.
+                recalc_workbook(models.sheets);
+                let sh = &models.sheets[*sheet];
                 Ok(format!(
                     "{}!{} = {}",
                     sh.name,

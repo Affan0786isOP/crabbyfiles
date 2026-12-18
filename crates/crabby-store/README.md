@@ -375,6 +375,30 @@ reuses the `--depends`/`--range-depends`/`--manifest-file`/
 still owed; on-disk artifact removal stays with the GUI
 verified path, the agent drives the state machine.
 
+## On-disk batch uninstall execution (Leap-23)
+
+`src/uninstall_exec.rs` executes the Leap-22 plan against a
+real store home (CLI `--uninstall-execute --request <app>...
+[--cascade-dependents] [--remove-orphans] [--depends ...]
+[--range-depends ...] [--manifest-file ... --pubkey ...]
+[--home <dir>]`): the plan is computed from persisted state
+(caller `--installed` overrides are refused), blockers touch
+nothing, preflight refuses the whole batch on a symlinked
+target directory, unknown files in a target directory, a
+pending install transaction, or a pending uninstall journal.
+A journal (`uninstall-txn.txt`, fingerprint-checked, atomic +
+fsynced) records the ordered removal set before the first
+deletion; artifacts are removed dependents-first (artifact +
+marker only), records dropped, state saved once, journal
+cleared last. `--recover-uninstalls` rolls a pending journal
+forward, or refuses with the journal kept when the installed
+version drifted from the journal (reinstalled meanwhile).
+Superseded versions and staged copies of removed apps are
+kept and counted for the library reclaim decision. The agent
+facade still drives the state machine only (it has no store
+home); GUI batch uninstall and bus registration are still
+owed. Nothing executes an uninstaller binary.
+
 ## Tests
 
 ```sh

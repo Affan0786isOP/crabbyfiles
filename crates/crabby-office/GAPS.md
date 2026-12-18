@@ -469,6 +469,37 @@ external dependencies, no telemetry):
   host-local — the platform layer exposes no zone here —
   and re-anchoring is a user action, not automatic on open.
 
+- **Leap-23 cross-sheet formulas**: `Sheet2!A1`,
+  `'My Sheet'!A1:B2`, `SUM(Sheet2!A1:A9)`,
+  `Sheet2!DefinedName`, and 3-D `SUM(Jan:Feb!A1)` evaluate
+  via `recalc_workbook` (linked value snapshots, fixpoint
+  rounds bounded by sheet count + 2, Tarjan SCC cycle
+  detection across sheets forced to `#CYCLE!` with error
+  propagation, missing sheets `#REF!` and named in the
+  report, duplicate sheet names named). Wired into the GUI
+  (recalc after every Sheets edit, tab switch, add-sheet),
+  the agent set-cell verb, XLSX/ODS import (ODS
+  `[$Sheet.$A$1]` / `['My Sheet'.A1]` / 3-D convert; XLSX
+  qualified refs pass through, external `[Book]` still
+  refused to cached values), XLSX/ODS export (workbook
+  recalc on clones for cached values; ODS writes
+  `[$Sheet.A1:.B2]` / 3-D bracket form), own-format
+  workbook round-trip, insert/delete-row ref rewriting
+  (qualified refs never moved by a local insert; a
+  self-qualified ref is likewise left alone) and copy/fill
+  translation (relative qualified refs shift). Honest
+  limits: single-sheet `recalc()` reuses the last linked
+  snapshot (stale until workbook recalc), 3-D ranges expand
+  only in aggregate/argument contexts (INDEX/VLOOKUP/ROW
+  over a 3-D range is `#VALUE!`), FORMULATEXT/ISFORMULA of
+  a cross-sheet cell is `#VALUE!` (formula text is not in
+  the value snapshot), sheet-qualified defined names export
+  to ODS as the bare name (ODF names are document-scoped),
+  cross-sheet data-validation list sources are still
+  reported not imported, and there is no external-workbook
+  reference support. Verification is unit tests only; not
+  opened in real Excel/LibreOffice for this leap.
+
 What does **not** exist — no compatibility is claimed:
 
 - **No fidelity claim**: import stays read-only (the
@@ -536,7 +567,8 @@ What does **not** exist — no compatibility is claimed:
   flow), no print/PDF export, no track changes or comments.
   Find and Replace are wired (Ctrl+F / Ctrl+H, two-field
   replace-all prompt with match count, one undo step).
-- Sheets has no cross-sheet formulas; Save writes the whole
+- Sheets cross-sheet formulas landed in Leap-23 (below);
+  Save writes the whole
   workbook (`.crabworkbook` for multi-tab, `.crabsheet` for a
   single sheet, both reopen in-app) and Export writes
   .xlsx/.ods; no
