@@ -568,6 +568,9 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("mark_read", ["Mark read", "Marcar leído", "Marquer comme lu", "Als gelesen markieren", "وضع علامة كمقروء"]),
     ("mark_unread", ["Mark unread", "Marcar no leído", "Marquer comme non lu", "Als ungelesen markieren", "وضع علامة كغير مقروء"]),
     ("clear_read", ["Clear read", "Borrar leídos", "Effacer les lus", "Gelesene löschen", "مسح المقروء"]),
+    ("suggestions", ["Suggestions", "Sugerencias", "Suggestions", "Vorschläge", "اقتراحات"]),
+    ("bookmark", ["Bookmark", "Marcador", "Signet", "Lesezeichen", "إشارة مرجعية"]),
+    ("search_with", ["Search with", "Buscar con", "Rechercher avec", "Suchen mit", "ابحث باستخدام"]),
     ("unread", ["Unread", "No leído", "Non lu", "Ungelesen", "غير مقروء"]),
 ];
 
@@ -727,6 +730,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn leap7_omnibox_keys_translate() {
+        assert_eq!(tr(&Locale::parse("es"), "suggestions"), "Sugerencias");
+        assert_eq!(tr(&Locale::parse("de"), "suggestions"), "Vorschläge");
+        assert_eq!(tr(&Locale::parse("fr"), "bookmark"), "Signet");
+        assert_eq!(tr(&Locale::english(), "search_with"), "Search with");
+        assert_ne!(tr(&Locale::parse("ar"), "suggestions"), "Suggestions");
+        assert_eq!(tr(&Locale::parse("pt"), "suggestions"), "Suggestions");
     }
 
     #[test]
