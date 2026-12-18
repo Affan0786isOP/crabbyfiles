@@ -1522,7 +1522,11 @@ def test_guest_agent(tmp):
         "exit 2\n")
     fake_xclip.chmod(0o755)
     fake_wmctrl = bindir / "wmctrl"
-    fake_wmctrl.write_text("#!/bin/sh\necho '0x1 0 host Title'\n")
+    fake_wmctrl.write_text(
+        "#!/bin/sh\n"
+        "if [ -n \"${CRABBY_FAKE_WMCTRL_LOG:-}\" ]; then "
+        "echo \"$@\" >> \"$CRABBY_FAKE_WMCTRL_LOG\"; fi\n"
+        "echo '0x1 0 host Title'\n")
     fake_wmctrl.chmod(0o755)
 
     script = ROOT / "packaging/guest-agent/crabby-guest-sync.sh"
@@ -1714,6 +1718,62 @@ def test_guest_agent(tmp):
     proc = run([*dbase, "--execute"], env=denv)
     check(proc.returncode == 1 and not any(dvictim.iterdir()),
           "guest sync refuses symlinked drag-drop drop dir")
+    # Window control: daemon seam applied via wmctrl in
+    # order, seq state advances, re-run applies nothing new,
+    # malformed seam refused whole with state intact, and
+    # --window-control none skips entirely.
+    wmctrl_log = tmp / "fake-wmctrl.log"
+    wmctrl_log.write_text("")
+    cenv = dict(env)
+    cenv["CRABBY_FAKE_WMCTRL_LOG"] = str(wmctrl_log)
+    cenv["CRABBY_GUEST_WMCTRL_BIN"] = str(fake_wmctrl)
+    cstate = tmp / "guest-state-control"
+    cstate.mkdir()
+    cseam = cstate / "window-control.seam"
+    cseam.write_text("#session sess-1\n1\tfocus\t42\n2\tclose\t43\n")
+    cbase = [str(script), "--once", "--execute",
+             "--state-dir", str(cstate), "--feed", "wmctrl",
+             "--clipboard", "none", "--drag-drop", "none",
+             "--agent-bin", str(fake_agent)]
+    proc = run(cbase, env=cenv)
+    check(proc.returncode == 0
+          and "-i -a 0x2a" in wmctrl_log.read_text()
+          and "-i -c 0x2b" in wmctrl_log.read_text()
+          and (cstate / "window-control.applied").read_text()
+          == "sess-1 2\n",
+          f"guest sync window-control applies focus+close "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    wmctrl_log.write_text("")
+    proc = run(cbase, env=cenv)
+    check(proc.returncode == 0
+          and "-i" not in wmctrl_log.read_text(),
+          "guest sync window-control re-run applies nothing new")
+    cseam.write_text("#session sess-1\n3\tbogus\t44\n")
+    proc = run(cbase, env=cenv)
+    check(proc.returncode == 1
+          and "refusing whole" in proc.stderr
+          and (cstate / "window-control.applied").read_text()
+          == "sess-1 2\n",
+          "guest sync window-control malformed seam refused whole")
+    cseam.write_text("#session sess-2\n1\tfocus\t45\n")
+    proc = run([*cbase, "--window-control", "none"], env=cenv)
+    check(proc.returncode == 0
+          and "-i -a 0x2d" not in wmctrl_log.read_text(),
+          "guest sync --window-control none skips seam entirely")
+    # Hyprland feed ids do not map: counted unapplied,
+    # state still advances, nothing guessed at.
+    hstate = tmp / "guest-state-control-hypr"
+    hstate.mkdir()
+    (hstate / "window-control.seam").write_text(
+        "#session sess-3\n1\tfocus\t46\n")
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(hstate), "--feed", "hyprland",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)], env=cenv)
+    check("unapplied" in proc.stderr
+          and (hstate / "window-control.applied").read_text()
+          == "sess-3 1\n",
+          "guest sync window-control hyprland counted unapplied")
     for bad in (["--bogus"], ["--once", "--once"],
                 ["--interval-ms", "5"], ["--feed", "bogus"],
                 ["--clipboard", "bogus"],

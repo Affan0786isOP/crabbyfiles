@@ -53,6 +53,11 @@ def problems(root):
         "drag-drop/drop", "received.names",
         "keeping last offer",
         "No real file-manager",
+        "--window-control apply|none", "window_control=apply",
+        "window-control.seam", "window-control.applied",
+        '"$wmctrl_bin" -i -a', '"$wmctrl_bin" -i -c',
+        "[con_id=$wid] focus", "[con_id=$wid] kill",
+        "unapplied (feed", "refusing whole",
     ]:
         if needle not in script:
             out.append(f"sync script missing {needle!r}")
@@ -66,6 +71,8 @@ def problems(root):
             "--file-inbox %h/.local/share/crabby/guest-agent/files-inbox",
             "--file-outbox %h/.local/share/crabby/guest-agent/files-outbox",
             "--drag-drop-dir %t/crabby-guest/drag-drop",
+            "--window-control-file %t/crabby-guest/window-control.seam",
+            "window focus/close requests",
             "drag-drop names",
             "Real file-manager drag",
             "ReadWritePaths=%t/crabby-guest %h/.local/share/crabby/guest-agent",
@@ -75,7 +82,9 @@ def problems(root):
         ],
         "crabby-guest-sync.service": [
             "crabby-guest-sync.sh --loop",
-            "windows feed + clipboard + drag-drop names",
+            "windows feed + clipboard + drag-drop names + window control",
+            "%t/crabby-guest/window-control.seam",
+            "--window-control none",
             "%t/crabby-guest/drag-drop/drop",
             "received.names",
             "--state-dir %t/crabby-guest",

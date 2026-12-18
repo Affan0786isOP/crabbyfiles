@@ -1763,6 +1763,26 @@ app, the testing still owed before the app can be called done.
       over-256 listings refuse whole, torn seam untouched,
       inbox mirrored to `received.names`, names only;
       fixture/fake-agent evidence
+- [x] Guest window-control requests (2026-12-18, glint):
+      protocol kinds 19/20 + `WINDOW_CONTROL` cap
+      (host-originated focus/close, known-open-window
+      validators both sides, id 0 refused), daemon
+      `--window-control-file` seam queue (session header,
+      seq lines, 0600, symlink refusal, unknown-id
+      counted not queued), host `guest-agent serve
+      --focus-window/--close-window` queue (sent once
+      after announcement, unsent counted, no resend
+      across sessions), sync-loop apply via wmctrl/swaymsg
+      with whole-seam validation + applied-seq state
+      (hyprland/native-Wayland counted unapplied), unit
+      wiring + checker/test-packaging pins; fixture/
+      fake-tool/socket evidence
+- [ ] Window control against a live guest session (real
+      wmctrl/swaymsg focus+close, host confirmation via
+      announcements); native X11 `_NET_ACTIVE_WINDOW` /
+      Wayland foreign-toplevel activate/close apply paths
+      (connection-local handle ids need a same-connection
+      design)
 - [ ] Drag-drop seam against a real guest file manager /
       host drop target inside a live guest (fixture hosts
       only so far); real drag start/drop event capture

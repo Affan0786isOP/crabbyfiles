@@ -25,6 +25,15 @@
 //! partials are cleaned up and transfers start at 0, as
 //! before.
 //!
+//! Window control (opt-in, see [`ServeWindowControlOptions`])
+//! queues host -> guest focus/close requests that are sent
+//! once each, only after the handshake, only when
+//! `caps::WINDOW_CONTROL` was negotiated, and only for a
+//! window the guest has reported open and not yet closed in
+//! this session; a request whose window never opens stays
+//! unsent (counted in the report), and a sent close drops
+//! any later queued requests for the same window.
+//!
 //! Safety rules, enforced before any allocation is trusted:
 //! the 4-byte length header is checked against
 //! [`MAX_FRAME_BYTES`] before the payload buffer exists, every
@@ -42,7 +51,7 @@ use crate::guest_agent::{
     SessionState, MAX_FRAME_BYTES,
 };
 use crate::vm::ClipboardPolicy;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
@@ -85,6 +94,16 @@ pub struct TransportReport {
     /// offsets are listed; the file still counts in
     /// `files_sent` once the guest confirms storage.
     pub files_sent_resumed_from: Vec<(String, u64)>,
+    /// Queued window-control requests sent to the guest in
+    /// this session (see [`ServeWindowControlOptions`]).
+    pub window_control_sent: usize,
+    /// Queued window-control requests offered to this
+    /// session but not sent: the cap was not negotiated,
+    /// the window was never known open, the session ended
+    /// first, or an earlier sent close for the same window
+    /// dropped them. `sent + unsent` is the number of
+    /// requests offered to this session.
+    pub window_control_unsent: usize,
 }
 
 /// Suspend one interrupted receiver for a later resume when
@@ -152,6 +171,83 @@ impl Default for ServeFileOptions {
             send_files: Vec::new(),
         }
     }
+}
+
+/// Ceiling on queued window-control requests per serve call,
+/// so a caller cannot queue an unbounded control burst at a
+/// guest. The CLI enforces the same bound as a usage error.
+pub const MAX_WINDOW_CONTROL_REQUESTS: usize = 64;
+
+/// One queued host -> guest window-control request: ask the
+/// guest to focus or close the window with this id. Ids are
+/// the guest's own window ids (as reported in
+/// `WindowOpened`); 0 is never a valid id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowControlRequest {
+    Focus(u32),
+    Close(u32),
+}
+
+impl WindowControlRequest {
+    pub fn id(self) -> u32 {
+        match self {
+            WindowControlRequest::Focus(id) | WindowControlRequest::Close(id) => id,
+        }
+    }
+
+    fn message(self) -> AgentMessage {
+        match self {
+            WindowControlRequest::Focus(id) => AgentMessage::WindowFocusRequest { id },
+            WindowControlRequest::Close(id) => AgentMessage::WindowCloseRequest { id },
+        }
+    }
+}
+
+/// Window-control configuration for
+/// [`serve_session_with_files_and_window_control`] and
+/// [`serve_session_sequence_with_window_control`]. Empty
+/// `requests` (the default) sends nothing, exactly as
+/// before window control existed.
+///
+/// Each request is sent at most once: after the handshake,
+/// only when `caps::WINDOW_CONTROL` was negotiated, and
+/// only while its window is known open in the current
+/// session (a `WindowOpened` seen, no `WindowClosed` since).
+/// A request queued before its window opens is flushed when
+/// the open arrives; one whose window never opens, or whose
+/// cap was not negotiated, is never sent and is counted in
+/// [`TransportReport::window_control_unsent`]. Sending a
+/// close drops any later queued requests for the same
+/// window. In a session sequence, requests that were never
+/// sent are re-offered to later sessions; a sent request
+/// (close especially) is never re-sent, and requests dropped
+/// by a sent close are not re-offered either.
+#[derive(Clone, Debug, Default)]
+pub struct ServeWindowControlOptions {
+    pub requests: Vec<WindowControlRequest>,
+}
+
+/// Fail fast on a queue that can never be sent as asked:
+/// over the request ceiling, a zero window id, or the same
+/// action queued twice for one window (focus-then-close for
+/// one window is fine; close-then-focus is accepted here
+/// and the focus is dropped when the close is sent).
+fn validate_window_control(requests: &[WindowControlRequest]) -> Result<(), String> {
+    if requests.len() > MAX_WINDOW_CONTROL_REQUESTS {
+        return Err(format!(
+            "{} window-control requests queued, over the {MAX_WINDOW_CONTROL_REQUESTS} cap",
+            requests.len()
+        ));
+    }
+    for (index, request) in requests.iter().enumerate() {
+        if request.id() == 0 {
+            return Err("window-control request for window id 0".into());
+        }
+        if requests[..index].contains(request) {
+            return Err(format!("window-control request {request:?} queued twice"));
+        }
+    }
+    Ok(())
 }
 
 fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, String> {
@@ -226,11 +322,75 @@ pub fn serve_session_with_files<R: Read, W: Write>(
     max_messages: usize,
     on_message: &mut dyn FnMut(&AgentMessage),
 ) -> Result<TransportReport, String> {
+    serve_session_with_files_and_window_control(
+        reader,
+        writer,
+        policy,
+        files,
+        &ServeWindowControlOptions::default(),
+        max_messages,
+        on_message,
+    )
+}
+
+/// [`serve_session_with_files`] plus queued window control:
+/// each request in `window_control.requests` is sent once,
+/// after the handshake, only when `caps::WINDOW_CONTROL`
+/// was negotiated and its window is known open in this
+/// session (flushed when the `WindowOpened` arrives if it
+/// was not open yet). Requests never sent are counted in
+/// [`TransportReport::window_control_unsent`]; see
+/// [`ServeWindowControlOptions`] for the full contract. An
+/// invalid queue (over [`MAX_WINDOW_CONTROL_REQUESTS`], a
+/// zero id, the same action twice for one window) is
+/// refused before the session starts.
+pub fn serve_session_with_files_and_window_control<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    policy: &ClipboardPolicy,
+    files: &ServeFileOptions,
+    window_control: &ServeWindowControlOptions,
+    max_messages: usize,
+    on_message: &mut dyn FnMut(&AgentMessage),
+) -> Result<TransportReport, String> {
+    serve_session_impl(
+        reader,
+        writer,
+        policy,
+        files,
+        window_control,
+        max_messages,
+        on_message,
+    )
+    .0
+}
+
+/// One session, also returning the window-control requests
+/// still pending at the end (never sent and not dropped by
+/// a sent close), so a session sequence can re-offer
+/// exactly those — even when the session ended in error
+/// after some requests were already sent.
+#[allow(clippy::too_many_arguments)]
+fn serve_session_impl<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    policy: &ClipboardPolicy,
+    files: &ServeFileOptions,
+    window_control: &ServeWindowControlOptions,
+    max_messages: usize,
+    on_message: &mut dyn FnMut(&AgentMessage),
+) -> (Result<TransportReport, String>, Vec<WindowControlRequest>) {
+    if let Err(reason) = validate_window_control(&window_control.requests) {
+        return (Err(reason), window_control.requests.clone());
+    }
     // Open (and hash) send files before the session starts so
     // a bad path fails fast, not mid-handshake.
     let mut senders = Vec::new();
     for path in &files.send_files {
-        senders.push(FileSender::open(path, files.policy.max_file_bytes)?);
+        match FileSender::open(path, files.policy.max_file_bytes) {
+            Ok(sender) => senders.push(sender),
+            Err(reason) => return (Err(reason), window_control.requests.clone()),
+        }
     }
     let mut session = AgentSession::new();
     let mut state = ServeState {
@@ -242,6 +402,7 @@ pub fn serve_session_with_files<R: Read, W: Write>(
         files_retained_for_resume: Vec::new(),
         files_sent_resumed_from: Vec::new(),
         suspend_errors: Vec::new(),
+        window_control: WindowControlQueue::new(&window_control.requests),
     };
     let result = serve_loop(
         reader,
@@ -254,7 +415,9 @@ pub fn serve_session_with_files<R: Read, W: Write>(
         &mut session,
         &mut state,
     );
-    match result {
+    let pending_window_control: Vec<WindowControlRequest> =
+        state.window_control.pending.iter().copied().collect();
+    let result = match result {
         Ok(clean_close) => Ok(TransportReport {
             messages: state.messages,
             negotiated_caps: session.negotiated_caps(),
@@ -266,6 +429,8 @@ pub fn serve_session_with_files<R: Read, W: Write>(
             files_aborted: state.files_aborted,
             files_retained_for_resume: state.files_retained_for_resume,
             files_sent_resumed_from: state.files_sent_resumed_from,
+            window_control_sent: state.window_control.sent,
+            window_control_unsent: state.window_control.offered - state.window_control.sent,
         }),
         Err(reason) => {
             let mut reason = format!(
@@ -287,7 +452,8 @@ pub fn serve_session_with_files<R: Read, W: Write>(
             );
             Err(reason)
         }
-    }
+    };
+    (result, pending_window_control)
 }
 
 /// Why [`serve_session_sequence`] stopped accepting.
@@ -350,7 +516,7 @@ fn drop_stored_send_files(remaining: &mut Vec<PathBuf>, files_sent: &[String]) {
 /// never re-offered. `on_session_message` receives the
 /// 0-based session index with each accepted message.
 pub fn serve_session_sequence<R: Read, W: Write, A>(
-    mut accept: A,
+    accept: A,
     max_sessions: usize,
     policy: &ClipboardPolicy,
     files: &ServeFileOptions,
@@ -360,10 +526,43 @@ pub fn serve_session_sequence<R: Read, W: Write, A>(
 where
     A: FnMut() -> Result<Option<(R, W)>, String>,
 {
+    serve_session_sequence_with_window_control(
+        accept,
+        max_sessions,
+        policy,
+        files,
+        &ServeWindowControlOptions::default(),
+        max_messages,
+        on_session_message,
+    )
+}
+
+/// [`serve_session_sequence`] plus queued window control.
+/// Requests are re-offered to a later session only if they
+/// were never sent: once a request has been sent (close
+/// especially) it is never re-sent, even if that session
+/// then ended in error, and requests dropped by a sent
+/// close are not re-offered either. An invalid queue is
+/// refused before any accept call, like `max_sessions == 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_session_sequence_with_window_control<R: Read, W: Write, A>(
+    mut accept: A,
+    max_sessions: usize,
+    policy: &ClipboardPolicy,
+    files: &ServeFileOptions,
+    window_control: &ServeWindowControlOptions,
+    max_messages: usize,
+    on_session_message: &mut dyn FnMut(usize, &AgentMessage),
+) -> Result<SessionSequenceReport, String>
+where
+    A: FnMut() -> Result<Option<(R, W)>, String>,
+{
     if max_sessions == 0 {
         return Err("max_sessions must be at least 1".into());
     }
+    validate_window_control(&window_control.requests)?;
     let mut remaining_send_files = files.send_files.clone();
+    let mut remaining_window_control = window_control.requests.clone();
     let mut sessions = Vec::new();
     while sessions.len() < max_sessions {
         let Some((mut reader, mut writer)) = accept()? else {
@@ -375,14 +574,22 @@ where
         let index = sessions.len();
         let mut session_files = files.clone();
         session_files.send_files = remaining_send_files.clone();
-        let result = serve_session_with_files(
+        let session_window_control = ServeWindowControlOptions {
+            requests: remaining_window_control.clone(),
+        };
+        let (result, pending_window_control) = serve_session_impl(
             &mut reader,
             &mut writer,
             policy,
             &session_files,
+            &session_window_control,
             max_messages,
             &mut |msg| on_session_message(index, msg),
         );
+        // Sent and close-dropped requests are absent from
+        // the pending list, so they are never re-offered;
+        // this holds even when the session ended in error.
+        remaining_window_control = pending_window_control;
         if let Ok(report) = &result {
             drop_stored_send_files(&mut remaining_send_files, &report.files_sent);
         }
@@ -404,6 +611,94 @@ struct ServeState {
     files_retained_for_resume: Vec<(String, u64, u64)>,
     files_sent_resumed_from: Vec<(String, u64)>,
     suspend_errors: Vec<String>,
+    window_control: WindowControlQueue,
+}
+
+/// Pending window-control requests for one session, plus
+/// the known-open windows observed in it. Known-open is
+/// tracked here from accepted `WindowOpened`/`WindowClosed`
+/// messages, so a request is only ever sent for a window
+/// the guest currently reports open.
+#[derive(Default)]
+struct WindowControlQueue {
+    pending: VecDeque<WindowControlRequest>,
+    known_open: BTreeSet<u32>,
+    /// Windows a close request was already sent for; later
+    /// queued requests for them are dropped, never sent.
+    close_sent: BTreeSet<u32>,
+    offered: usize,
+    sent: usize,
+}
+
+impl WindowControlQueue {
+    fn new(requests: &[WindowControlRequest]) -> Self {
+        Self {
+            pending: requests.iter().copied().collect(),
+            offered: requests.len(),
+            ..Self::default()
+        }
+    }
+
+    fn observe(&mut self, msg: &AgentMessage) {
+        match msg {
+            AgentMessage::WindowOpened { id, .. } => {
+                self.known_open.insert(*id);
+            }
+            AgentMessage::WindowClosed { id } => {
+                self.known_open.remove(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Send every pending request that is currently
+    /// eligible, in queue order: the session is ready (the
+    /// handshake completed and the guest has not shut
+    /// down), `caps::WINDOW_CONTROL` was negotiated, and
+    /// the window is known open. Ineligible requests stay
+    /// queued — one request waiting on an unknown window
+    /// does not block later requests for known windows.
+    /// A sent close drops later queued requests for the
+    /// same window. A request whose write fails is removed
+    /// before the error propagates, so it is never
+    /// re-offered to a later session. Eligibility is
+    /// decided here for queueing, then re-checked with the
+    /// session validator
+    /// ([`AgentSession::check_window_control_request`])
+    /// before the frame goes out; a request the validator
+    /// refuses stays queued rather than being sent.
+    fn flush<W: Write>(&mut self, writer: &mut W, session: &AgentSession) -> Result<(), String> {
+        if session.state() != SessionState::Ready
+            || session.negotiated_caps() & caps::WINDOW_CONTROL == 0
+            || self.pending.is_empty()
+        {
+            return Ok(());
+        }
+        let mut index = 0;
+        while index < self.pending.len() {
+            let request = self.pending[index];
+            if self.close_sent.contains(&request.id()) {
+                self.pending.remove(index);
+                continue;
+            }
+            if !self.known_open.contains(&request.id()) {
+                index += 1;
+                continue;
+            }
+            let message = request.message();
+            if session.check_window_control_request(&message).is_err() {
+                index += 1;
+                continue;
+            }
+            self.pending.remove(index);
+            if matches!(request, WindowControlRequest::Close(_)) {
+                self.close_sent.insert(request.id());
+            }
+            send(writer, &message)?;
+            self.sent += 1;
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,6 +808,7 @@ fn serve_loop_inner<R: Read, W: Write>(
         if let Some(ack) = ack {
             send(writer, &ack)?;
         }
+        state.window_control.observe(&msg);
 
         match &msg {
             AgentMessage::FileOffer {
@@ -725,6 +1021,12 @@ fn serve_loop_inner<R: Read, W: Write>(
             }
             _ => {}
         }
+
+        // Flush queued window-control requests that became
+        // eligible with this message (handshake done, cap
+        // negotiated, window known open). After a shutdown
+        // the session is closed and nothing is flushed.
+        state.window_control.flush(writer, session)?;
 
         // Offer the next queued host -> guest file once the
         // session is ready and no send is active.
@@ -1690,6 +1992,236 @@ mod tests {
                 reason: "done".into(),
             },
         ])
+    }
+
+    fn window_control_options(requests: Vec<WindowControlRequest>) -> ServeWindowControlOptions {
+        ServeWindowControlOptions { requests }
+    }
+
+    /// Serve one scripted session with queued window
+    /// control; returns the report and the host frames sent.
+    fn serve_window_control(
+        inbound: &[AgentMessage],
+        requests: Vec<WindowControlRequest>,
+    ) -> (TransportReport, Vec<AgentMessage>) {
+        let mut reader = Cursor::new(stream(inbound));
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files_and_window_control(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &ServeFileOptions::default(),
+            &window_control_options(requests),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        let frames = crate::guest_agent::decode_stream(&writer).unwrap();
+        (report, frames)
+    }
+
+    fn opened(id: u32) -> AgentMessage {
+        AgentMessage::WindowOpened {
+            id,
+            title: format!("window {id}"),
+        }
+    }
+
+    fn shutdown() -> AgentMessage {
+        AgentMessage::Shutdown {
+            reason: "done".into(),
+        }
+    }
+
+    #[test]
+    fn window_control_flushes_when_window_opens() {
+        // Queued before the window is known: nothing is sent
+        // at the handshake, the request flushes on the open.
+        let (report, frames) = serve_window_control(
+            &[hello(), opened(1), shutdown()],
+            vec![WindowControlRequest::Focus(1)],
+        );
+        assert_eq!(report.window_control_sent, 1);
+        assert_eq!(report.window_control_unsent, 0);
+        assert_eq!(frames.len(), 2);
+        assert!(matches!(frames[0], AgentMessage::HelloAck { .. }));
+        assert!(matches!(
+            frames[1],
+            AgentMessage::WindowFocusRequest { id: 1 }
+        ));
+    }
+
+    #[test]
+    fn window_control_already_open_flushes_in_queue_order() {
+        // Both requests for window 1 flush together, in
+        // queue order, when it opens; window 2's request
+        // waits for its own open and does not block them.
+        let (report, frames) = serve_window_control(
+            &[hello(), opened(1), opened(2), shutdown()],
+            vec![
+                WindowControlRequest::Focus(2),
+                WindowControlRequest::Focus(1),
+                WindowControlRequest::Close(1),
+            ],
+        );
+        assert_eq!(report.window_control_sent, 3);
+        assert_eq!(report.window_control_unsent, 0);
+        assert!(matches!(
+            frames[1],
+            AgentMessage::WindowFocusRequest { id: 1 }
+        ));
+        assert!(matches!(
+            frames[2],
+            AgentMessage::WindowCloseRequest { id: 1 }
+        ));
+        assert!(matches!(
+            frames[3],
+            AgentMessage::WindowFocusRequest { id: 2 }
+        ));
+    }
+
+    #[test]
+    fn window_control_unknown_or_closed_window_never_sent() {
+        // Window 9 never opens; window 1 opens and closes
+        // with no request queued for it. Nothing is sent.
+        let (report, frames) = serve_window_control(
+            &[
+                hello(),
+                opened(1),
+                AgentMessage::WindowClosed { id: 1 },
+                shutdown(),
+            ],
+            vec![
+                WindowControlRequest::Focus(9),
+                WindowControlRequest::Close(9),
+            ],
+        );
+        assert_eq!(report.window_control_sent, 0);
+        assert_eq!(report.window_control_unsent, 2);
+        assert_eq!(frames.len(), 1, "hello-ack only: {frames:?}");
+    }
+
+    #[test]
+    fn window_control_not_negotiated_stays_unsent() {
+        // The guest offers windows but not window control:
+        // the known-open window gets no request.
+        let (report, frames) = serve_window_control(
+            &[hello_with_caps(caps::WINDOWS), opened(1), shutdown()],
+            vec![WindowControlRequest::Close(1)],
+        );
+        assert_eq!(report.negotiated_caps & caps::WINDOW_CONTROL, 0);
+        assert_eq!(report.window_control_sent, 0);
+        assert_eq!(report.window_control_unsent, 1);
+        assert_eq!(frames.len(), 1, "hello-ack only: {frames:?}");
+    }
+
+    #[test]
+    fn window_control_close_drops_later_same_window_requests() {
+        let (report, frames) = serve_window_control(
+            &[hello(), opened(1), opened(2), shutdown()],
+            vec![
+                WindowControlRequest::Close(1),
+                WindowControlRequest::Focus(1),
+                WindowControlRequest::Focus(2),
+            ],
+        );
+        assert_eq!(report.window_control_sent, 2);
+        assert_eq!(report.window_control_unsent, 1);
+        assert!(matches!(
+            frames[1],
+            AgentMessage::WindowCloseRequest { id: 1 }
+        ));
+        assert!(matches!(
+            frames[2],
+            AgentMessage::WindowFocusRequest { id: 2 }
+        ));
+        assert_eq!(frames.len(), 3);
+    }
+
+    #[test]
+    fn window_control_invalid_queue_refused_before_session() {
+        for requests in [
+            vec![WindowControlRequest::Focus(0)],
+            vec![
+                WindowControlRequest::Focus(1),
+                WindowControlRequest::Focus(1),
+            ],
+            (1..=MAX_WINDOW_CONTROL_REQUESTS as u32 + 1)
+                .map(WindowControlRequest::Focus)
+                .collect(),
+        ] {
+            let mut reader = Cursor::new(stream(&[hello(), shutdown()]));
+            let mut writer: Vec<u8> = Vec::new();
+            let err = serve_session_with_files_and_window_control(
+                &mut reader,
+                &mut writer,
+                &policy(),
+                &ServeFileOptions::default(),
+                &window_control_options(requests),
+                DEFAULT_MAX_MESSAGES,
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(err.contains("window-control"), "{err}");
+            assert!(writer.is_empty(), "nothing sent for an invalid queue");
+        }
+        // No requests queued: counts are zero, as before.
+        let mut reader = Cursor::new(clean_script());
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.window_control_sent, 0);
+        assert_eq!(report.window_control_unsent, 0);
+    }
+
+    #[test]
+    fn sequence_window_control_sent_never_resent_unsent_reoffered() {
+        // Session 1: window 1 opens (close sent, later focus
+        // for it dropped), window 2 never opens (focus stays
+        // pending). Session 2: both windows open; only the
+        // never-sent focus(2) goes out — the close is not
+        // re-sent and the dropped focus(1) is not re-offered.
+        let first = stream(&[hello(), opened(1), shutdown()]);
+        let second = stream(&[hello(), opened(1), opened(2), shutdown()]);
+        let (accept, writers, _calls) = scripted_accept(vec![Some(first), Some(second)]);
+        let report = serve_session_sequence_with_window_control(
+            accept,
+            2,
+            &policy(),
+            &ServeFileOptions::default(),
+            &window_control_options(vec![
+                WindowControlRequest::Close(1),
+                WindowControlRequest::Focus(1),
+                WindowControlRequest::Focus(2),
+            ]),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let first = report.sessions[0].as_ref().unwrap();
+        assert_eq!(first.window_control_sent, 1);
+        assert_eq!(first.window_control_unsent, 2);
+        let second = report.sessions[1].as_ref().unwrap();
+        assert_eq!(second.window_control_sent, 1);
+        assert_eq!(second.window_control_unsent, 0);
+        let writers = writers.borrow();
+        let first_frames = crate::guest_agent::decode_stream(&writers[0].0.borrow()).unwrap();
+        assert!(matches!(
+            first_frames[1],
+            AgentMessage::WindowCloseRequest { id: 1 }
+        ));
+        let second_frames = crate::guest_agent::decode_stream(&writers[1].0.borrow()).unwrap();
+        assert_eq!(second_frames.len(), 2, "ack + focus(2): {second_frames:?}");
+        assert!(matches!(
+            second_frames[1],
+            AgentMessage::WindowFocusRequest { id: 2 }
+        ));
     }
 
     #[test]

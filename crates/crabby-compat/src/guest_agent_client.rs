@@ -11,6 +11,12 @@
 //! socket, handshakes, sends a scripted set of messages, and
 //! optionally collects host messages for a bounded wait.
 //!
+//! Window control (`caps::WINDOW_CONTROL`) is host ->
+//! guest only: inbound focus/close requests are accepted
+//! only when the cap was negotiated and the window is one
+//! the guest currently reports open, and counted in the
+//! report; sending either kind outbound is refused.
+//!
 //! File resume (`caps::FILE_RESUME`, offered whenever file
 //! transfer is offered) lets an interrupted receive retain
 //! its partial bytes in the inbox and ask the sender to
@@ -83,6 +89,10 @@ pub struct ClientSession {
     outbound_transfers: BTreeMap<u32, ClientTransfer>,
     /// Host -> guest transfers the host offered.
     inbound_transfers: BTreeMap<u32, ClientTransfer>,
+    /// Accepted inbound host window-focus requests.
+    window_focus_requests_received: usize,
+    /// Accepted inbound host window-close requests.
+    window_close_requests_received: usize,
 }
 
 impl ClientSession {
@@ -109,6 +119,8 @@ impl ClientSession {
             closed: false,
             outbound_transfers: BTreeMap::new(),
             inbound_transfers: BTreeMap::new(),
+            window_focus_requests_received: 0,
+            window_close_requests_received: 0,
         }
     }
 
@@ -136,6 +148,16 @@ impl ClientSession {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// Accepted inbound host window-focus requests so far.
+    pub fn window_focus_requests_received(&self) -> usize {
+        self.window_focus_requests_received
+    }
+
+    /// Accepted inbound host window-close requests so far.
+    pub fn window_close_requests_received(&self) -> usize {
+        self.window_close_requests_received
     }
 
     /// The hello to send first. Refused once the session has
@@ -216,7 +238,8 @@ impl ClientSession {
     /// negotiated caps, the clipboard ceiling, and the window /
     /// heartbeat lifecycle, updating that lifecycle on success.
     /// Host-originated kinds (`HelloAck`, host->guest clipboard
-    /// or drag-drop, `Error`) are refused outbound.
+    /// or drag-drop, window focus/close requests, `Error`) are
+    /// refused outbound.
     pub fn check_outbound(&mut self, msg: &AgentMessage) -> Result<(), String> {
         if self.closed {
             return Err("message after session closed".into());
@@ -230,6 +253,12 @@ impl ClientSession {
             }
             AgentMessage::Error { .. } => {
                 Err("error is host-originated in this protocol, refused outbound".into())
+            }
+            AgentMessage::WindowFocusRequest { .. } => {
+                Err("window-focus-request is host-originated, refused outbound".into())
+            }
+            AgentMessage::WindowCloseRequest { .. } => {
+                Err("window-close-request is host-originated, refused outbound".into())
             }
             AgentMessage::WindowOpened { id, .. } => {
                 self.require_cap(caps::WINDOWS, "window-opened")?;
@@ -469,8 +498,10 @@ impl ClientSession {
 
     /// Validate one inbound (host -> guest) message after the
     /// handshake. Only host->guest clipboard / drag-drop,
-    /// shutdown, and error are legitimate; guest-originated
-    /// kinds arriving inbound are refused.
+    /// window focus/close requests for a known-open window
+    /// (with `caps::WINDOW_CONTROL` negotiated), file-transfer
+    /// replies, shutdown, and error are legitimate;
+    /// guest-originated kinds arriving inbound are refused.
     pub fn accept_inbound(&mut self, msg: &AgentMessage) -> Result<(), String> {
         if self.closed {
             return Err("message after session closed".into());
@@ -479,6 +510,24 @@ impl ClientSession {
             return Err("host message before the hello handshake completed".into());
         }
         match msg {
+            AgentMessage::WindowFocusRequest { id } => {
+                self.require_cap(caps::WINDOW_CONTROL, "window-focus-request")?;
+                if !self.windows.contains(id) {
+                    return Err(format!("window-focus-request for unknown window id {id}"));
+                }
+                encode_message(msg)?;
+                self.window_focus_requests_received += 1;
+                Ok(())
+            }
+            AgentMessage::WindowCloseRequest { id } => {
+                self.require_cap(caps::WINDOW_CONTROL, "window-close-request")?;
+                if !self.windows.contains(id) {
+                    return Err(format!("window-close-request for unknown window id {id}"));
+                }
+                encode_message(msg)?;
+                self.window_close_requests_received += 1;
+                Ok(())
+            }
             AgentMessage::Clipboard {
                 guest_to_host,
                 data,
@@ -687,6 +736,11 @@ pub struct ClientReport {
     /// are listed; the file still counts in `files_sent`
     /// once the host confirms storage.
     pub files_sent_resumed_from: Vec<(String, u64)>,
+    /// Accepted inbound host window-focus requests (counts
+    /// only; the requests themselves are in `received`).
+    pub window_focus_requests_received: usize,
+    /// Accepted inbound host window-close requests.
+    pub window_close_requests_received: usize,
 }
 
 /// Suspend one interrupted receiver for a later resume when
@@ -1256,6 +1310,8 @@ pub fn run_client_with_files(
         files_received,
         files_retained_for_resume,
         files_sent_resumed_from,
+        window_focus_requests_received: session.window_focus_requests_received(),
+        window_close_requests_received: session.window_close_requests_received(),
     })
 }
 
@@ -1461,6 +1517,67 @@ mod tests {
         })
         .unwrap();
         assert!(s.is_closed());
+    }
+
+    #[test]
+    fn inbound_window_control_gated_on_cap_and_known_open() {
+        // Negotiated + known-open: accepted and counted.
+        let mut s = ClientSession::new(caps::WINDOWS | caps::WINDOW_CONTROL);
+        s.accept_ack(&ack(caps::WINDOWS | caps::WINDOW_CONTROL, 0))
+            .unwrap();
+        s.check_outbound(&AgentMessage::WindowOpened {
+            id: 7,
+            title: "Editor".into(),
+        })
+        .unwrap();
+        s.accept_inbound(&AgentMessage::WindowFocusRequest { id: 7 })
+            .unwrap();
+        s.accept_inbound(&AgentMessage::WindowCloseRequest { id: 7 })
+            .unwrap();
+        assert_eq!(s.window_focus_requests_received(), 1);
+        assert_eq!(s.window_close_requests_received(), 1);
+        // Unknown window: refused, not counted.
+        let err = s
+            .accept_inbound(&AgentMessage::WindowFocusRequest { id: 9 })
+            .unwrap_err();
+        assert!(err.contains("unknown window"), "{err}");
+        assert_eq!(s.window_focus_requests_received(), 1);
+        // After the guest reports the window closed, a
+        // request for it is refused too.
+        s.check_outbound(&AgentMessage::WindowClosed { id: 7 })
+            .unwrap();
+        assert!(s
+            .accept_inbound(&AgentMessage::WindowCloseRequest { id: 7 })
+            .is_err());
+        assert_eq!(s.window_close_requests_received(), 1);
+        // Host-originated: refused outbound even when the
+        // cap was negotiated.
+        for msg in [
+            AgentMessage::WindowFocusRequest { id: 7 },
+            AgentMessage::WindowCloseRequest { id: 7 },
+        ] {
+            let err = s.check_outbound(&msg).unwrap_err();
+            assert!(err.contains("host-originated"), "{err}");
+        }
+
+        // Cap not negotiated: refused inbound even for a
+        // known-open window.
+        let mut bare = ClientSession::new(caps::WINDOWS | caps::WINDOW_CONTROL);
+        bare.accept_ack(&ack(caps::WINDOWS, 0)).unwrap();
+        bare.check_outbound(&AgentMessage::WindowOpened {
+            id: 3,
+            title: "Editor".into(),
+        })
+        .unwrap();
+        for msg in [
+            AgentMessage::WindowFocusRequest { id: 3 },
+            AgentMessage::WindowCloseRequest { id: 3 },
+        ] {
+            let err = bare.accept_inbound(&msg).unwrap_err();
+            assert!(err.contains("not negotiated"), "{err}");
+        }
+        assert_eq!(bare.window_focus_requests_received(), 0);
+        assert_eq!(bare.window_close_requests_received(), 0);
     }
 
     #[cfg(unix)]

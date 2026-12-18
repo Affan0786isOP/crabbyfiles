@@ -72,7 +72,7 @@ fn png_payload(width: u32, height: u32) -> Vec<u8> {
     data
 }
 
-/// Representative valid messages covering every kind 1..=18,
+/// Representative valid messages covering every kind 1..=20,
 /// both directions where applicable, and all clipboard formats.
 fn seed_messages() -> Vec<AgentMessage> {
     vec![
@@ -178,6 +178,8 @@ fn seed_messages() -> Vec<AgentMessage> {
             transfer_id: 3,
             offset: MAX_FILE_BYTES,
         },
+        AgentMessage::WindowFocusRequest { id: 7 },
+        AgentMessage::WindowCloseRequest { id: u32::MAX },
     ]
 }
 
@@ -261,13 +263,13 @@ fn seeds_cover_all_kinds_and_round_trip() {
     }
     assert_eq!(
         kinds,
-        (1..=18).collect::<BTreeSet<u8>>(),
-        "seeds must cover kinds 1..=18"
+        (1..=20).collect::<BTreeSet<u8>>(),
+        "seeds must cover kinds 1..=20"
     );
     // The concatenated seed stream decodes to the same messages.
     let stream: Vec<u8> = seed_frames().concat();
     assert_eq!(decode_stream(&stream).unwrap(), messages);
-    eprintln!("seeds: {} messages, kinds 1..=18", messages.len());
+    eprintln!("seeds: {} messages, kinds 1..=20", messages.len());
 }
 
 #[test]
@@ -425,7 +427,7 @@ fn length_field_lies_are_refused_before_body_is_trusted() {
 #[test]
 fn unknown_kind_bytes_are_all_refused() {
     let mut corpus = 0usize;
-    for kind in std::iter::once(0u8).chain(19..=255u8) {
+    for kind in std::iter::once(0u8).chain(21..=255u8) {
         for body in [&[][..], &[0u8; 16][..], &[0xFFu8; 64][..]] {
             corpus += 1;
             let err = decode_frame(&frame(kind, body)).unwrap_err();
@@ -436,6 +438,18 @@ fn unknown_kind_bytes_are_all_refused() {
         }
     }
     eprintln!("unknown-kind corpus: {corpus} cases");
+    // Kinds 19/20 are known but id 0 is structurally refused
+    // on the wire and on encode, never decoded as a request.
+    for kind in [19u8, 20] {
+        let err = decode_frame(&frame(kind, &0u32.to_le_bytes())).unwrap_err();
+        assert!(err.contains("id 0"), "kind {kind} id 0: {err}");
+    }
+    for msg in [
+        AgentMessage::WindowFocusRequest { id: 0 },
+        AgentMessage::WindowCloseRequest { id: 0 },
+    ] {
+        assert!(encode_message(&msg).unwrap_err().contains("id 0"));
+    }
 }
 
 #[test]
@@ -826,7 +840,7 @@ fn deterministic_random_garbage_and_structured_bodies() {
     // so the per-kind body parsers get exercised, not just the
     // header checks.
     for _ in 0..20_000 {
-        let kind = 1 + rng.below(18) as u8;
+        let kind = 1 + rng.below(20) as u8;
         let body_len = rng.below(160);
         let body: Vec<u8> = (0..body_len).map(|_| rng.byte()).collect();
         let buf = frame(kind, &body);

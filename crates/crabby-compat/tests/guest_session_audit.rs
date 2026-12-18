@@ -156,6 +156,8 @@ fn all_non_hello_kinds() -> Vec<AgentMessage> {
             reason: "no".into(),
         },
         AgentMessage::FileStored { transfer_id: 1 },
+        AgentMessage::WindowFocusRequest { id: 1 },
+        AgentMessage::WindowCloseRequest { id: 1 },
     ]
 }
 
@@ -1118,4 +1120,69 @@ fn deterministic_random_sequences_keep_session_consistent() {
     assert!(accepted > 1_000, "only {accepted} accepted");
     assert!(refused_count > 5_000, "only {refused_count} refused");
     assert!(closed_sequences > 0, "no sequence ever closed");
+}
+
+#[test]
+fn window_control_validator_audit() {
+    let focus = AgentMessage::WindowFocusRequest { id: 1 };
+    let close = AgentMessage::WindowCloseRequest { id: 1 };
+    // Before hello and after shutdown: not Ready.
+    let mut session = AgentSession::new();
+    assert!(session
+        .check_window_control_request(&focus)
+        .unwrap_err()
+        .contains("ready"));
+    // Negotiated cap + known-open window is the only pass.
+    let mut session = ready(caps::WINDOWS | caps::WINDOW_CONTROL);
+    assert!(session
+        .check_window_control_request(&focus)
+        .unwrap_err()
+        .contains("unknown"));
+    acc(
+        &mut session,
+        &AgentMessage::WindowOpened {
+            id: 1,
+            title: "App".into(),
+        },
+    )
+    .unwrap();
+    session.check_window_control_request(&focus).unwrap();
+    session.check_window_control_request(&close).unwrap();
+    // Inbound requests are host-originated even now.
+    let err = refused(&mut session, &focus);
+    assert!(err.contains("host-originated"), "{err}");
+    // Constructed id 0 refused structurally, both directions.
+    assert!(session
+        .check_window_control_request(&AgentMessage::WindowCloseRequest { id: 0 })
+        .unwrap_err()
+        .contains("id 0"));
+    refused(&mut session, &AgentMessage::WindowFocusRequest { id: 0 });
+    // Closed window is unknown again; shutdown ends Ready.
+    acc(&mut session, &AgentMessage::WindowClosed { id: 1 }).unwrap();
+    assert!(session.check_window_control_request(&close).is_err());
+    acc(
+        &mut session,
+        &AgentMessage::Shutdown {
+            reason: "bye".into(),
+        },
+    )
+    .unwrap();
+    assert!(session
+        .check_window_control_request(&focus)
+        .unwrap_err()
+        .contains("ready"));
+    // WINDOWS without WINDOW_CONTROL never passes.
+    let mut bare = ready(caps::WINDOWS);
+    acc(
+        &mut bare,
+        &AgentMessage::WindowOpened {
+            id: 1,
+            title: "App".into(),
+        },
+    )
+    .unwrap();
+    assert!(bare
+        .check_window_control_request(&focus)
+        .unwrap_err()
+        .contains("not negotiated"));
 }

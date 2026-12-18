@@ -451,7 +451,7 @@ refuse to launch, and `assoc decide` stays decision-only.
   check mirrors it, and `guest-agent client --focus-clear`
   scripts it.
   Honest capability model: heartbeat is always real; windows,
-  clipboard, drag-drop, and file-transfer caps are offered
+  clipboard, drag-drop, window-control, and file-transfer caps are offered
   only with their operator seams configured (`--windows-feed` file an external
   enumerator maintains, `--clipboard-file` a guest clipboard
   bridge syncs, `--drag-drop-dir` directory holding
@@ -483,7 +483,34 @@ refuse to launch, and `assoc decide` stays decision-only.
   `drag-drop/received.names` for an operator/file-manager
   bridge — still names only, nothing materialized, and no
   real file-manager drag start/drop events are captured or
-  claimed. File-content transfer is a separate
+  claimed. Window control is a separately negotiated
+  capability (`caps::WINDOW_CONTROL`, kind 19
+  `WindowFocusRequest`, kind 20 `WindowCloseRequest`):
+  the host may ask the guest to focus or close a window it
+  has announced — validators on both sides require the
+  negotiated cap and a currently known-open window id
+  (id 0 and unknown/closed ids refuse; requests are
+  host-originated only). The daemon offers the cap only
+  with both `--windows-feed` and `--window-control-file`
+  configured and queues validated requests into that seam
+  file (0600, session header plus seq-numbered
+  `focus`/`close` lines, capped retained queue, symlinked
+  target/parent refused); the packaged sync loop applies
+  new requests with `wmctrl -i -a/-c` (wmctrl/x11 feeds,
+  where the id is the X window id) or `swaymsg
+  [con_id=...] focus/kill` (sway feed), validating the
+  whole seam before applying anything and advancing its
+  applied-seq state past failed/unapplied requests
+  (counted and logged, best effort — the host confirms
+  via the focus/close announcements that follow).
+  Hyprland feed ids are folded address hashes and native
+  Wayland foreign-toplevel handle ids are connection-local,
+  so requests on those feeds are counted unapplied, never
+  guessed at. Host side: `guest-agent serve
+  --focus-window ID` / `--close-window ID` (repeatable,
+  strict args) queue requests sent once per session after
+  the window is announced open, never for unknown windows
+  and never re-sent after a successful send. File-content transfer is a separate
   negotiated capability (`caps::FILE_TRANSFER`, kinds 12-18:
   `FileOffer`/`FileAccept`/`FileChunk`/`FileComplete`/
   `FileAbort`/`FileStored`/`FileResume`; `file_transfer.rs`
