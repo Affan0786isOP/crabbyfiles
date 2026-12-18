@@ -30,7 +30,10 @@
 //! GET/POST requests through the engine fetch. Layout covers
 //! block/inline plus a flex/grid subset, floats with clear and
 //! BFC containment, and relative/absolute/fixed/sticky
-//! positioning with z-index paint order; form controls are
+//! positioning with z-index paint order; CSS 2D transforms
+//! (list, origin, individual translate/rotate/scale; 3D
+//! functions projected, see [`transform`]) apply to the
+//! emitted paint/hit slice; form controls are
 //! real interactive widgets with caller-held state. Selectors
 //! cover combinators (descendant/child/adjacent/general
 //! sibling), attribute operators and structural pseudo-classes
@@ -115,6 +118,7 @@ pub mod site_data;
 pub mod storage;
 pub mod strip;
 pub mod tools;
+pub mod transform;
 pub mod url;
 pub mod webapi;
 pub mod webfonts;
@@ -271,6 +275,12 @@ pub use tools::{
     apply_clear, extract_reader, suggestions, suggestions_with_reading, ClearReport,
     ClearSelection, DataStores, FindInPage, PrivacySettings, ReaderDoc, ReaderPrefs, ReaderTheme,
     Suggestion, TrackingProtection,
+};
+pub use transform::{
+    parse_angle, parse_rotate_property, parse_scale_property, parse_transform,
+    parse_transform_origin, parse_translate_property, quad_ring_strips, quad_strips,
+    used_transform_matrix, IndividualTransform, LenPct, Matrix2d, TransformFn, TransformList,
+    TransformOrigin, MAX_QUAD_STRIPS, MAX_TRANSFORM_FUNCTIONS,
 };
 pub use url::{
     is_local_host, parse_absolute, parse_address, preprocess_url_input, Address, InternalPage,

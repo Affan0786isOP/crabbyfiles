@@ -91,7 +91,8 @@
 //! `@media` unknown features fail the query; WOFF2 webfonts
 //! need Brotli and `local()` faces are
 //! unresolved (WEBFONTS.md); service workers intercept controlled
-//! fetches synchronously (SERVICE_WORKER.md); no transforms; flex
+//! fetches synchronously (SERVICE_WORKER.md); transforms are
+//! 2D with 3D functions projected (see [`crate::transform`]); flex
 //! and grid are the subset above (no baseline alignment, no grid
 //! areas/named lines, shrink-to-fit is estimated from text),
 //! synchronous fetch. Custom properties have no `@property`
@@ -3391,6 +3392,11 @@ fn supports_condition(cond: &str) -> bool {
         "border-start-end-radius",
         "border-end-end-radius",
         "border-end-start-radius",
+        "transform",
+        "transform-origin",
+        "translate",
+        "rotate",
+        "scale",
     ];
     KNOWN.contains(&property.as_str())
 }
@@ -4627,6 +4633,14 @@ pub struct ComputedStyle {
     /// overflow, the descendant clip shape.
     pub border_radius: BorderRadius,
     pub monospace: bool,
+    /// `transform` list (not inherited); `None` = `none`.
+    /// See [`crate::transform`] for coverage and limits.
+    pub transform: Option<crate::transform::TransformList>,
+    /// `transform-origin` (not inherited; initial 50% 50%).
+    pub transform_origin: crate::transform::TransformOrigin,
+    /// Individual `translate`/`rotate`/`scale` properties
+    /// (not inherited), composed before the transform list.
+    pub individual_transform: crate::transform::IndividualTransform,
     /// CSS custom properties in scope for this element
     /// (inherited, then this element's cascade), already
     /// `var()`-substituted at computed-value time. `None` is
@@ -4759,6 +4773,9 @@ impl Default for ComputedStyle {
             border_color: None,
             border_radius: BorderRadius::default(),
             monospace: false,
+            transform: None,
+            transform_origin: crate::transform::TransformOrigin::default(),
+            individual_transform: crate::transform::IndividualTransform::default(),
             custom_properties: Vec::new(),
         }
     }
@@ -4769,6 +4786,13 @@ impl ComputedStyle {
     /// (see [`Containment::active_for`]).
     pub fn active_contain(&self) -> Containment {
         self.contain.active_for(self.display)
+    }
+
+    /// A transform other than `none` (list or any individual
+    /// property): creates a stacking context and a containing
+    /// block for abspos and fixed descendants.
+    pub fn has_transform(&self) -> bool {
+        self.transform.is_some() || !self.individual_transform.is_none()
     }
 }
 
@@ -5381,7 +5405,7 @@ fn eval_calc(v: &str, font_size: f32) -> Option<CalcValue> {
 /// flex-basis) resolve `px + basis * pct / 100` at layout;
 /// callers without one use [`parse_length`], which rejects a
 /// non-zero percentage component instead of inventing a basis.
-fn parse_length_pct(v: &str, font_size: f32) -> Option<(f32, f32)> {
+pub(crate) fn parse_length_pct(v: &str, font_size: f32) -> Option<(f32, f32)> {
     let t = v.trim().to_ascii_lowercase();
     if t.contains('(') {
         return match eval_calc(&t, font_size)? {
@@ -5419,6 +5443,15 @@ fn parse_length_pct(v: &str, font_size: f32) -> Option<(f32, f32)> {
     }
     let px: f32 = t.parse().ok()?;
     px.is_finite().then_some((px, 0.0))
+}
+
+/// Evaluate a `calc()`-family value that must be a plain
+/// number (transform scale factors and matrix components).
+pub(crate) fn eval_calc_number(v: &str) -> Option<f32> {
+    match eval_calc(v, 16.0)? {
+        CalcValue::Number(n) if n.is_finite() => Some(n),
+        _ => None,
+    }
 }
 
 /// CSS length to px, for properties with no percentage basis
@@ -5891,6 +5924,13 @@ fn restore_unset(style: &mut ComputedStyle, snapshot: &ComputedStyle, name: &str
             style.overflow_y = snapshot.overflow_y;
             style.overflow_bfc = snapshot.overflow_bfc;
         }
+        "transform" => style.transform = snapshot.transform.clone(),
+        "transform-origin" => style.transform_origin = snapshot.transform_origin,
+        "translate" => {
+            style.individual_transform.translate = snapshot.individual_transform.translate
+        }
+        "rotate" => style.individual_transform.rotate = snapshot.individual_transform.rotate,
+        "scale" => style.individual_transform.scale = snapshot.individual_transform.scale,
         "contain" => style.contain = snapshot.contain,
         "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-size" => {
             style.contain_intrinsic_w = snapshot.contain_intrinsic_w;
@@ -6059,6 +6099,35 @@ fn apply_declarations(
             }
             "content" => {
                 style.content = Some(v.trim().to_string());
+            }
+            "transform" => {
+                // Invalid list: declaration dropped, earlier
+                // cascaded value stands (CSS error handling).
+                if let Some(list) = crate::transform::parse_transform(v, style.font_size) {
+                    style.transform = list;
+                }
+            }
+            "transform-origin" => {
+                if let Some(origin) = crate::transform::parse_transform_origin(v, style.font_size) {
+                    style.transform_origin = origin;
+                }
+            }
+            "translate" => {
+                if let Some(translate) =
+                    crate::transform::parse_translate_property(v, style.font_size)
+                {
+                    style.individual_transform.translate = translate;
+                }
+            }
+            "rotate" => {
+                if let Some(rotate) = crate::transform::parse_rotate_property(v) {
+                    style.individual_transform.rotate = rotate;
+                }
+            }
+            "scale" => {
+                if let Some(scale) = crate::transform::parse_scale_property(v) {
+                    style.individual_transform.scale = scale;
+                }
             }
             "display" => {
                 style.display = match v.trim().to_ascii_lowercase().as_str() {
@@ -7661,6 +7730,26 @@ impl Paint {
     }
 }
 
+/// Corner radii under an axis-aligned transform: scale per
+/// axis, flips swap the affected corners.
+fn scale_radii(radii: CornerRadii, m: crate::transform::Matrix2d) -> CornerRadii {
+    let mut corners = radii.corners;
+    for corner in &mut corners {
+        corner.0 *= m.a.abs();
+        corner.1 *= m.d.abs();
+    }
+    // Corner order TL, TR, BR, BL.
+    if m.a < 0.0 {
+        corners.swap(0, 1);
+        corners.swap(3, 2);
+    }
+    if m.d < 0.0 {
+        corners.swap(0, 3);
+        corners.swap(1, 2);
+    }
+    CornerRadii { corners }
+}
+
 /// Painted bounds of one display item in zoomed document
 /// px. Text width uses the approximate measure; block
 /// backgrounds/borders (the usual extent) are exact.
@@ -8585,7 +8674,12 @@ impl Ctx<'_> {
     /// z-index (auto/0 in the positioned layer, negative
     /// behind in-flow content).
     fn stacking_delta(style: &ComputedStyle) -> i32 {
-        if style.contain.layout_or_paint() && style.z_index.is_none() {
+        if style.has_transform() && style.position == Position::Static {
+            // A transform creates a stacking context even on a
+            // static box, layering with positioned z-auto boxes
+            // (additive key approximates the scoping).
+            3
+        } else if style.contain.layout_or_paint() && style.z_index.is_none() {
             // Layout/paint containment creates a stacking
             // context at stack level 0: it layers with
             // positioned z-auto boxes even when static or
@@ -8999,6 +9093,7 @@ impl Ctx<'_> {
             x + style.margin[3]
         };
         let box_y = y + style.margin[0];
+        let transform_anchors_start = self.anchors.len();
         self.record_anchor(el, box_y);
         let content_x = box_x + style.border_width + style.padding[3];
         let content_y = box_y + style.border_width + style.padding[0];
@@ -9030,14 +9125,18 @@ impl Ctx<'_> {
         // descendants. The frame collects them until this
         // box's height is final, so contained abspos/fixed
         // paint lands inside this box's clip slice below.
-        let pushed_cb = style.position != Position::Static || style.contain.layout_or_paint();
+        let pushed_cb = style.position != Position::Static
+            || style.contain.layout_or_paint()
+            || style.has_transform();
         if pushed_cb {
             self.cb_stack.push(CbFrame {
                 x: box_x + style.border_width,
                 y: box_y + style.border_width,
                 w: (box_w - style.border_width * 2.0).max(0.0),
                 deferred: Vec::new(),
-                fixed_cb: style.contain.layout_or_paint(),
+                // Layout/paint containment and transforms are
+                // containing blocks for fixed descendants too.
+                fixed_cb: style.contain.layout_or_paint() || style.has_transform(),
                 is_viewport: false,
             });
         }
@@ -9315,6 +9414,24 @@ impl Ctx<'_> {
                 CssColor::rgb(0xf0, 0x64, 0x23),
             );
         }
+        if style.has_transform() {
+            // Transform the whole emitted slice (own background
+            // inserted at insert_at, descendants, border, and
+            // deferred abspos/fixed captured by this box as
+            // containing block) about the border box. Layout
+            // size returned below is untransformed, per CSS:
+            // transforms are visual only.
+            self.apply_transform_slice(
+                insert_at,
+                clip_start,
+                transform_anchors_start,
+                &style,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
+            );
+        }
         style.margin[0] + box_h + style.margin[2]
     }
 
@@ -9560,6 +9677,308 @@ impl Ctx<'_> {
 
     /// Shift paint/link/control slices emitted since the given
     /// marks by (dx, dy) in unzoomed coordinates.
+
+    /// Apply this element's used transform matrix to the slice
+    /// it emitted: paint items from `item_start`, links /
+    /// controls / scroll boxes from `marks`, fragment anchors
+    /// from `anchors_start`. Coordinates in the slice are
+    /// zoomed document px; the matrix is built in unzoomed
+    /// border-box-local space and conjugated into place.
+    /// Axis-aligned matrices transform rects/radii/text size
+    /// exactly; rotated/skewed fills and borders scanline-
+    /// decompose (see [`crate::transform`] limits).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_transform_slice(
+        &mut self,
+        item_start: usize,
+        marks: (usize, usize, usize, usize),
+        anchors_start: usize,
+        style: &ComputedStyle,
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        box_h: f32,
+    ) {
+        use crate::transform::{quad_ring_strips, quad_strips, used_transform_matrix, Matrix2d};
+        let Some(local) = used_transform_matrix(
+            style.transform.as_ref(),
+            &style.individual_transform,
+            style.transform_origin,
+            box_w,
+            box_h,
+        ) else {
+            return;
+        };
+        // Border-box-local -> document (unzoomed) -> zoomed
+        // display-list space (linear part unchanged, the
+        // translation scales by zoom).
+        let doc = Matrix2d::translation(box_x, box_y)
+            .multiply(local)
+            .multiply(Matrix2d::translation(-box_x, -box_y));
+        let m = Matrix2d {
+            e: doc.e * self.zoom,
+            f: doc.f * self.zoom,
+            ..doc
+        };
+        if !m.is_finite() {
+            return;
+        }
+        let axis = m.is_axis_aligned();
+        let text_scale = if axis {
+            m.d.abs()
+        } else {
+            m.determinant().abs().sqrt()
+        };
+        let transform_clip = |clip: Option<ClipRect>| -> Option<ClipRect> {
+            clip.map(|c| {
+                let (x, y, w, h) = m.transform_rect_aabb(c.x, c.y, c.w, c.h);
+                let mut out = ClipRect::new(x, y, w, h);
+                if axis {
+                    // Rounded shapes stay rounded under
+                    // translate/scale/flip (radii scale, flip
+                    // swaps corners).
+                    for shape in c.rounded_shapes() {
+                        let (sx, sy, sw, sh) =
+                            m.transform_rect_aabb(shape.x, shape.y, shape.w, shape.h);
+                        out = out.with_shape(RoundedClip {
+                            x: sx,
+                            y: sy,
+                            w: sw,
+                            h: sh,
+                            radii: scale_radii(shape.radii, m),
+                            clip_x: shape.clip_x,
+                            clip_y: shape.clip_y,
+                        });
+                    }
+                }
+                // Rotated clips keep only the bounding rect
+                // (labeled in crate::transform).
+                out
+            })
+        };
+        let items: Vec<Paint> = self.items.drain(item_start..).collect();
+        let mut out: Vec<Paint> = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Paint::Fill {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    radii,
+                    z,
+                    clip,
+                } => {
+                    let clip = transform_clip(clip);
+                    if axis {
+                        let (x, y, w, h) = m.transform_rect_aabb(x, y, w, h);
+                        out.push(Paint::Fill {
+                            x,
+                            y,
+                            w,
+                            h,
+                            color,
+                            radii: scale_radii(radii, m),
+                            z,
+                            clip,
+                        });
+                    } else {
+                        for (sx, sy, sw, sh) in quad_strips(&m.transform_corners(x, y, w, h)) {
+                            out.push(Paint::Fill {
+                                x: sx,
+                                y: sy,
+                                w: sw,
+                                h: sh,
+                                color,
+                                radii: CornerRadii::ZERO,
+                                z,
+                                clip,
+                            });
+                        }
+                    }
+                }
+                Paint::Border {
+                    x,
+                    y,
+                    w,
+                    h,
+                    width,
+                    color,
+                    radii,
+                    z,
+                    clip,
+                } => {
+                    let clip = transform_clip(clip);
+                    if axis {
+                        let (x, y, w, h) = m.transform_rect_aabb(x, y, w, h);
+                        out.push(Paint::Border {
+                            x,
+                            y,
+                            w,
+                            h,
+                            width: width * (m.a.abs() + m.d.abs()) / 2.0,
+                            color,
+                            radii: scale_radii(radii, m),
+                            z,
+                            clip,
+                        });
+                    } else {
+                        let outer = m.transform_corners(x, y, w, h);
+                        let inner = m.transform_corners(
+                            x + width,
+                            y + width,
+                            (w - width * 2.0).max(0.0),
+                            (h - width * 2.0).max(0.0),
+                        );
+                        for (sx, sy, sw, sh) in quad_ring_strips(&outer, &inner) {
+                            out.push(Paint::Fill {
+                                x: sx,
+                                y: sy,
+                                w: sw,
+                                h: sh,
+                                color,
+                                radii: CornerRadii::ZERO,
+                                z,
+                                clip,
+                            });
+                        }
+                    }
+                }
+                Paint::Text {
+                    x,
+                    y,
+                    text,
+                    size,
+                    color,
+                    bold,
+                    italic,
+                    underline,
+                    monospace,
+                    font_family,
+                    webfont,
+                    link,
+                    z,
+                    clip,
+                } => {
+                    let (mut nx, ny) = m.apply(x, y);
+                    let size = (size * text_scale).max(0.0);
+                    if axis && m.a < 0.0 {
+                        // Flipped run: glyphs stay readable
+                        // (not mirrored), anchored to the
+                        // transformed right edge.
+                        nx -= approx_measure(&text, size, bold, None);
+                    }
+                    out.push(Paint::Text {
+                        x: nx,
+                        y: ny,
+                        text,
+                        size,
+                        color,
+                        bold,
+                        italic,
+                        underline,
+                        monospace,
+                        font_family,
+                        webfont,
+                        link,
+                        z,
+                        clip: transform_clip(clip),
+                    });
+                }
+                Paint::Image {
+                    x,
+                    y,
+                    w,
+                    h,
+                    alt,
+                    image,
+                    z,
+                    clip,
+                } => {
+                    let (x, y, w, h) = m.transform_rect_aabb(x, y, w, h);
+                    out.push(Paint::Image {
+                        x,
+                        y,
+                        w,
+                        h,
+                        alt,
+                        image,
+                        z,
+                        clip: transform_clip(clip),
+                    });
+                }
+                Paint::Control {
+                    x,
+                    y,
+                    w,
+                    h,
+                    kind,
+                    label,
+                    value,
+                    checked,
+                    disabled,
+                    focused,
+                    z,
+                    clip,
+                } => {
+                    let (x, y, w, h) = m.transform_rect_aabb(x, y, w, h);
+                    out.push(Paint::Control {
+                        x,
+                        y,
+                        w,
+                        h,
+                        kind,
+                        label,
+                        value,
+                        checked,
+                        disabled,
+                        focused,
+                        z,
+                        clip: transform_clip(clip),
+                    });
+                }
+            }
+        }
+        self.items.extend(out);
+        for link in &mut self.links[marks.1..] {
+            let (x, y, w, h) = m.transform_rect_aabb(link.x, link.y, link.w, link.h);
+            link.x = x;
+            link.y = y;
+            link.w = w;
+            link.h = h;
+        }
+        for control in &mut self.controls[marks.2..] {
+            let (x, y, w, h) = m.transform_rect_aabb(control.x, control.y, control.w, control.h);
+            control.x = x;
+            control.y = y;
+            control.w = w;
+            control.h = h;
+        }
+        for b in &mut self.scroll_boxes[marks.3..] {
+            let (x, y, w, h) = m.transform_rect_aabb(b.x, b.y, b.w, b.h);
+            let ratio_x = if b.w > 0.0 { w / b.w } else { 1.0 };
+            let ratio_y = if b.h > 0.0 { h / b.h } else { 1.0 };
+            b.x = x;
+            b.y = y;
+            b.w = w;
+            b.h = h;
+            b.content_w *= ratio_x;
+            b.content_h *= ratio_y;
+            b.scroll_x *= ratio_x;
+            b.scroll_y *= ratio_y;
+            b.radii = if axis {
+                scale_radii(b.radii, m)
+            } else {
+                CornerRadii::ZERO
+            };
+            b.clip = transform_clip(b.clip);
+        }
+        for (_, anchor_y) in &mut self.anchors[anchors_start..] {
+            *anchor_y = doc.apply(box_x, *anchor_y).1.max(0.0);
+        }
+    }
+
     fn shift_slices(
         &mut self,
         start: (usize, usize, usize, usize),
@@ -17429,7 +17848,8 @@ mod tests {
         assert_eq!(text_color(&layout, "MediaPara"), CssColor::rgb(1, 0, 0));
         assert_eq!(text_color(&layout, "RangeEm"), CssColor::rgb(6, 0, 0));
         assert_eq!(text_color(&layout, "SupportsB"), CssColor::rgb(8, 0, 0));
-        assert_ne!(text_color(&layout, "SupportsI"), CssColor::rgb(9, 0, 0));
+        // transform is implemented now, so @supports matches.
+        assert_eq!(text_color(&layout, "SupportsI"), CssColor::rgb(9, 0, 0));
         assert_ne!(text_color(&layout, "SupportsU"), CssColor::rgb(10, 0, 0));
         assert_eq!(text_color(&layout, "LayerSmall"), CssColor::rgb(11, 0, 0));
         assert_ne!(text_color(&layout, "SchemeSpan"), CssColor::rgb(5, 0, 0));
@@ -18128,5 +18548,221 @@ mod tests {
         )));
         // Nested opacity accumulates (50% of 50%).
         assert_eq!(text_color(&layout, "QuarterText").a, 63);
+    }
+
+    fn fill_rect(layout: &Layout, color: CssColor) -> Option<(f32, f32, f32, f32)> {
+        layout.items.iter().find_map(|p| match p {
+            Paint::Fill {
+                x,
+                y,
+                w,
+                h,
+                color: c,
+                ..
+            } if *c == color => Some((*x, *y, *w, *h)),
+            _ => None,
+        })
+    }
+
+    fn text_pos_size(layout: &Layout, needle: &str) -> Option<(f32, f32, f32)> {
+        layout.items.iter().find_map(|p| match p {
+            Paint::Text {
+                x, y, text, size, ..
+            } if text == needle => Some((*x, *y, *size)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn transform_translate_moves_paint_link_and_hit_not_layout() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .card{width:200px;height:100px;background:rgb(10,20,30);
+                  transform:translate(50px, 30px)}
+            .after{height:10px;background:rgb(40,50,60)}
+            </style></head><body>
+            <div class="card"><a href="https://example.com/x">GoLink</a></div>
+            <div class="after"></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        // Background moved by the translation.
+        assert_eq!(
+            fill_rect(&layout, CssColor::rgb(10, 20, 30)),
+            Some((50.0, 30.0, 200.0, 100.0))
+        );
+        // Sibling layout is untransformed: still at y=100.
+        assert_eq!(
+            fill_rect(&layout, CssColor::rgb(40, 50, 60)).map(|r| r.1),
+            Some(100.0)
+        );
+        // Link text and hit rect moved with the card.
+        let (tx, _ty, _size) = text_pos_size(&layout, "GoLink").expect("link text");
+        assert!(tx >= 50.0, "text x {tx}");
+        assert_eq!(layout.link_at(55.0, 40.0), Some("https://example.com/x"));
+        assert_eq!(layout.link_at(5.0, 10.0), None);
+    }
+
+    #[test]
+    fn transform_scale_origin_and_percent() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .center{width:200px;height:100px;background:rgb(1,2,3);
+                    transform:scale(2)}
+            .corner{width:200px;height:100px;background:rgb(4,5,6);
+                    transform-origin:left top;transform:scale(0.5)}
+            .half{width:200px;height:50px;background:rgb(7,8,9);
+                  transform:translateX(50%)}
+            </style></head><body>
+            <div class="center">BigText</div>
+            <div class="corner"></div>
+            <div class="half"></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        // scale(2) about the center (100,50): box 0,0 200x100
+        // becomes -100,-50 400x200; text size doubles.
+        assert_eq!(
+            fill_rect(&layout, CssColor::rgb(1, 2, 3)),
+            Some((-100.0, -50.0, 400.0, 200.0))
+        );
+        let (_x, _y, size) = text_pos_size(&layout, "BigText").expect("text");
+        assert_eq!(size, 32.0);
+        // Origin left top, scale .5: 200x100 at y=100 becomes
+        // 100x50 anchored at (0,100).
+        assert_eq!(
+            fill_rect(&layout, CssColor::rgb(4, 5, 6)),
+            Some((0.0, 100.0, 100.0, 50.0))
+        );
+        // translateX(50%) of own 200px width = +100.
+        assert_eq!(
+            fill_rect(&layout, CssColor::rgb(7, 8, 9)).map(|r| r.0),
+            Some(100.0)
+        );
+    }
+
+    #[test]
+    fn transform_rotate_decomposes_fill_and_bounds() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .diamond{width:100px;height:100px;background:rgb(11,22,33);
+                     transform:rotate(45deg)}
+            </style></head><body><div class="diamond"></div></body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let strips: Vec<(f32, f32, f32, f32)> = layout
+            .items
+            .iter()
+            .filter_map(|p| match p {
+                Paint::Fill {
+                    x, y, w, h, color, ..
+                } if *color == CssColor::rgb(11, 22, 33) => Some((*x, *y, *w, *h)),
+                _ => None,
+            })
+            .collect();
+        assert!(strips.len() > 50, "scanline strips: {}", strips.len());
+        let area: f32 = strips.iter().map(|s| s.2 * s.3).sum();
+        assert!((area - 10_000.0).abs() < 500.0, "area {area}");
+        let min_x = strips.iter().map(|s| s.0).fold(f32::INFINITY, f32::min);
+        let max_x = strips
+            .iter()
+            .map(|s| s.0 + s.2)
+            .fold(f32::NEG_INFINITY, f32::max);
+        // Diamond of a 100px square: ~141 wide about center 50.
+        assert!((min_x - (50.0 - 70.7)).abs() < 2.0, "min_x {min_x}");
+        assert!((max_x - (50.0 + 70.7)).abs() < 2.0, "max_x {max_x}");
+    }
+
+    #[test]
+    fn transform_individual_properties_and_var() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            :root{--shift:40px}
+            .ind{width:100px;height:50px;background:rgb(12,13,14);
+                 translate:var(--shift) 10px;scale:2}
+            .bad{width:100px;height:50px;background:rgb(15,16,17);
+                 transform:translate(20px, 0)}
+            .bad{transform:spin(1turn)}
+            </style></head><body>
+            <div class="ind"></div><div class="bad"></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        // translate(40,10) then scale(2) about center (50,25):
+        // corners (0,0)->scale about center (-50,-25)->+(40,10)
+        // = (-10,-15), size 200x100.
+        assert_eq!(
+            fill_rect(&layout, CssColor::rgb(12, 13, 14)),
+            Some((-10.0, -15.0, 200.0, 100.0))
+        );
+        // Invalid later declaration dropped; earlier stands.
+        assert_eq!(
+            fill_rect(&layout, CssColor::rgb(15, 16, 17)).map(|r| r.0),
+            Some(20.0)
+        );
+    }
+
+    #[test]
+    fn transform_nested_flip_and_containing_block() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .outer{width:200px;height:100px;transform:translate(10px, 0)}
+            .inner{width:100px;height:50px;background:rgb(21,22,23);
+                   transform:translate(5px, 5px)}
+            .flip{width:200px;height:50px;background:rgb(24,25,26);
+                  transform:scaleX(-1)}
+            .cb{width:200px;height:100px;margin-top:200px;
+                transform:translate(0, 0) scale(1)}
+            .fixed{position:fixed;left:0;top:0;width:50px;height:20px;
+                   background:rgb(27,28,29)}
+            </style></head><body>
+            <div class="outer"><div class="inner"></div></div>
+            <div class="flip"><a href="https://example.com/f">FlipLink</a></div>
+            <div class="cb"><div class="fixed"></div></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        // Nested translations compose: 10 + 5.
+        assert_eq!(
+            fill_rect(&layout, CssColor::rgb(21, 22, 23)),
+            Some((15.0, 5.0, 100.0, 50.0))
+        );
+        // scaleX(-1) about center: box maps onto itself, link
+        // hit moves to the right side.
+        assert_eq!(
+            fill_rect(&layout, CssColor::rgb(24, 25, 26)),
+            Some((0.0, 100.0, 200.0, 50.0))
+        );
+        assert_eq!(layout.link_at(190.0, 110.0), Some("https://example.com/f"));
+        assert_eq!(layout.link_at(10.0, 110.0), None);
+        // Transformed ancestor is the containing block for the
+        // fixed descendant: it anchors to .cb (y=350), not the
+        // viewport top.
+        let fixed = fill_rect(&layout, CssColor::rgb(27, 28, 29)).expect("fixed fill");
+        assert!(fixed.1 >= 300.0, "fixed y {}", fixed.1);
+    }
+
+    #[test]
+    fn transform_anchor_and_stacking() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .moved{width:100px;height:50px;background:rgb(31,32,33);
+                   transform:translateY(200px)}
+            .plain{width:100px;height:50px;background:rgb(34,35,36);
+                   margin-top:-50px}
+            </style></head><body>
+            <div class="moved" id="target"></div>
+            <div class="plain"></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        // Fragment anchor follows the transformed box.
+        assert_eq!(layout.anchor_y("target"), Some(200.0));
+        // Transformed (stacking context) paints above the later
+        // plain sibling overlapping its layout position... the
+        // moved fill is at y=200, so compare paint order by z:
+        let moved_z = layout.items.iter().find_map(|p| match p {
+            Paint::Fill { color, z, .. } if *color == CssColor::rgb(31, 32, 33) => Some(*z),
+            _ => None,
+        });
+        let plain_z = layout.items.iter().find_map(|p| match p {
+            Paint::Fill { color, z, .. } if *color == CssColor::rgb(34, 35, 36) => Some(*z),
+            _ => None,
+        });
+        assert!(moved_z > plain_z, "moved {moved_z:?} plain {plain_z:?}");
     }
 }
