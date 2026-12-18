@@ -802,6 +802,8 @@ mod tests {
             deltas: Vec::new(),
             security_floor: None,
             revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
         }
     }
 

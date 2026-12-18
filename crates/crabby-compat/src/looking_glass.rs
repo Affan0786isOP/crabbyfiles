@@ -281,6 +281,146 @@ pub fn prepare_shm_file(req: &LookingGlassRequest) -> Result<PreparedShm, Vec<St
     })
 }
 
+/// Validated config contents for a request and the account that
+/// runs QEMU and the client: the plan's `client.ini` plus the
+/// tmpfiles.d line with the `<user>` placeholder replaced. The
+/// user name is held to the portable login-name shape so it can
+/// never smuggle extra tmpfiles.d fields or whitespace.
+pub fn config_contents(
+    req: &LookingGlassRequest,
+    user: &str,
+) -> Result<(String, String), Vec<String>> {
+    let plan = plan_looking_glass(req)?;
+    let valid_user = !user.is_empty()
+        && user.len() <= 32
+        && user
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && user
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'));
+    if !valid_user {
+        return Err(vec![format!(
+            "user {user:?} is not a plain login name ([a-z_][a-z0-9_-]*, max 32)"
+        )]);
+    }
+    let tmpfiles = format!("{}\n", plan.tmpfiles_line.replace("<user>", user));
+    Ok((plan.client_ini, tmpfiles))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrittenConfig {
+    pub client_ini_path: PathBuf,
+    pub tmpfiles_path: PathBuf,
+    /// False when the file already held exactly the planned
+    /// contents (left untouched).
+    pub client_ini_written: bool,
+    pub tmpfiles_written: bool,
+}
+
+/// Write `client.ini` into `client_dir` and
+/// `crabby-looking-glass.conf` into `tmpfiles_dir`, guarded:
+/// both directories must be explicit, absolute, and already
+/// exist (never an implicit real home or /etc); both targets
+/// are preflighted before either is written, so a refusal
+/// leaves no partial config; a symlinked or non-file target is
+/// refused; an existing file with different contents is
+/// refused, never clobbered (it may be the user's own config);
+/// an identical file is left untouched. Writes are atomic
+/// (temp + rename, mode 0644). Installs nothing else: no
+/// tmpfiles reload, no shm creation, no client spawn.
+pub fn write_looking_glass_config(
+    req: &LookingGlassRequest,
+    user: &str,
+    client_dir: &Path,
+    tmpfiles_dir: &Path,
+) -> Result<WrittenConfig, Vec<String>> {
+    let (client_ini, tmpfiles) = config_contents(req, user)?;
+    let targets = [
+        (client_dir, "client.ini", client_ini),
+        (tmpfiles_dir, "crabby-looking-glass.conf", tmpfiles),
+    ];
+    let mut errors = Vec::new();
+    let mut pending: Vec<(PathBuf, String, bool)> = Vec::new();
+    for (dir, name, contents) in &targets {
+        if !dir.is_absolute() {
+            errors.push(format!("config dir {} is not absolute", dir.display()));
+            continue;
+        }
+        if !dir.is_dir() {
+            errors.push(format!(
+                "config dir {} does not exist; create it first",
+                dir.display()
+            ));
+            continue;
+        }
+        let path = dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                errors.push(format!(
+                    "config target {} is a symlink; refusing to write through it",
+                    path.display()
+                ));
+            }
+            Ok(meta) if !meta.is_file() => {
+                errors.push(format!(
+                    "config target {} exists and is not a regular file",
+                    path.display()
+                ));
+            }
+            Ok(_) => match std::fs::read_to_string(&path) {
+                Ok(existing) if existing == *contents => {
+                    pending.push((path, contents.clone(), false));
+                }
+                Ok(_) => errors.push(format!(
+                    "config target {} already exists with different contents; \
+                     refusing to clobber it (edit or remove it yourself)",
+                    path.display()
+                )),
+                Err(e) => errors.push(format!("cannot read {}: {e}", path.display())),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                pending.push((path, contents.clone(), true));
+            }
+            Err(e) => errors.push(format!("cannot inspect {}: {e}", path.display())),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut written = [false, false];
+    for (index, (path, contents, needs_write)) in pending.iter().enumerate() {
+        if !needs_write {
+            continue;
+        }
+        let tmp = path.with_extension(format!("crabby-tmp-{}", std::process::id()));
+        let write = (|| -> Result<(), String> {
+            std::fs::write(&tmp, contents)
+                .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+                    .map_err(|e| format!("cannot set {} mode 0644: {e}", tmp.display()))?;
+            }
+            std::fs::rename(&tmp, path)
+                .map_err(|e| format!("cannot install {}: {e}", path.display()))
+        })();
+        if let Err(e) = write {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(vec![e]);
+        }
+        written[index] = true;
+    }
+    Ok(WrittenConfig {
+        client_ini_path: pending[0].0.clone(),
+        tmpfiles_path: pending[1].0.clone(),
+        client_ini_written: written[0],
+        tmpfiles_written: written[1],
+    })
+}
+
 /// Honest presence probe: is an executable named `name` in any of
 /// `dirs`? Executes nothing.
 pub fn client_present_in(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -437,6 +577,67 @@ mod tests {
             };
             assert!(prepare_shm_file(&linked).unwrap_err()[0].contains("already exists"));
             assert!(!dir.join("gone").exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_config_guarded_and_no_clobber() {
+        let dir = std::env::temp_dir().join(format!("crabby-lg-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let client_dir = dir.join("looking-glass");
+        let tmpfiles_dir = dir.join("tmpfiles.d");
+        std::fs::create_dir_all(&client_dir).unwrap();
+        std::fs::create_dir_all(&tmpfiles_dir).unwrap();
+        let req = LookingGlassRequest::default();
+        // Bad user names never reach the tmpfiles line.
+        for bad in ["", "Root", "a b", "a;kvm", "-x", "a/b"] {
+            assert!(config_contents(&req, bad).is_err(), "{bad:?}");
+        }
+        let written =
+            write_looking_glass_config(&req, "crabby", &client_dir, &tmpfiles_dir).unwrap();
+        assert!(written.client_ini_written && written.tmpfiles_written);
+        assert!(std::fs::read_to_string(&written.client_ini_path)
+            .unwrap()
+            .contains("shmFile=/dev/shm/looking-glass"));
+        assert_eq!(
+            std::fs::read_to_string(&written.tmpfiles_path).unwrap(),
+            "f /dev/shm/looking-glass 0660 crabby kvm -\n"
+        );
+        // Identical re-run is a no-op, not a rewrite.
+        let again = write_looking_glass_config(&req, "crabby", &client_dir, &tmpfiles_dir).unwrap();
+        assert!(!again.client_ini_written && !again.tmpfiles_written);
+        // Differing existing config refuses both writes (preflight).
+        std::fs::write(&written.client_ini_path, "[app]\nshmFile=/mine\n").unwrap();
+        std::fs::remove_file(&written.tmpfiles_path).unwrap();
+        let errors =
+            write_looking_glass_config(&req, "crabby", &client_dir, &tmpfiles_dir).unwrap_err();
+        assert!(errors[0].contains("refusing to clobber"), "{errors:?}");
+        assert!(
+            !written.tmpfiles_path.exists(),
+            "preflight refusal must leave no partial config"
+        );
+        // Relative and missing dirs are refused.
+        assert!(
+            write_looking_glass_config(&req, "crabby", Path::new("rel"), &tmpfiles_dir)
+                .unwrap_err()[0]
+                .contains("not absolute")
+        );
+        assert!(
+            write_looking_glass_config(&req, "crabby", &dir.join("nope"), &tmpfiles_dir)
+                .unwrap_err()[0]
+                .contains("does not exist")
+        );
+        #[cfg(unix)]
+        {
+            // Symlinked target is refused, not written through.
+            std::fs::remove_file(&written.client_ini_path).unwrap();
+            std::os::unix::fs::symlink(dir.join("elsewhere.ini"), &written.client_ini_path)
+                .unwrap();
+            let errors =
+                write_looking_glass_config(&req, "crabby", &client_dir, &tmpfiles_dir).unwrap_err();
+            assert!(errors[0].contains("symlink"), "{errors:?}");
+            assert!(!dir.join("elsewhere.ini").exists());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

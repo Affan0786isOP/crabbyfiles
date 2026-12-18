@@ -2,7 +2,10 @@
 //! harness. `run` / `vm-run` are dry-run by default; only an
 //! explicit `--execute` spawns Wine/Proton/QEMU/native code.
 
-use crabby_compat::association::{decide_open, AssociationTable, OpenDecision};
+use crabby_compat::association::{
+    association_status, decide_open, install_association, uninstall_association, AssociationTable,
+    OpenDecision,
+};
 use crabby_compat::daemon::DaemonSupervisor;
 use crabby_compat::detection::{classify_windows_binary, detect_runtimes, ProbeRoots};
 use crabby_compat::exec::{
@@ -21,7 +24,8 @@ use crabby_compat::learning::{
 };
 use crabby_compat::lifecycle::{load_ledger_file, observed_state, save_ledger_file};
 use crabby_compat::looking_glass::{
-    client_present_in, plan_looking_glass, prepare_shm_file, LookingGlassRequest,
+    client_present_in, config_contents, plan_looking_glass, prepare_shm_file,
+    write_looking_glass_config, LookingGlassRequest,
 };
 use crabby_compat::media::inspect_iso;
 use crabby_compat::prefix::{
@@ -132,7 +136,7 @@ fn parse_vm_share_options(
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]   (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"    );
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat classify <exit-code> <stderr text...>"    );
     ExitCode::from(2)
 }
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -1814,6 +1818,146 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Some("assoc")
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("status" | "install" | "uninstall")
+            ) =>
+        {
+            // Association management against an explicit config
+            // dir (never an implicit real home): status is
+            // read-only; install/uninstall are dry-run plans
+            // unless --execute is given.
+            let action = args[1].as_str();
+            let mut config_dir: Option<PathBuf> = None;
+            let mut exec_path: Option<PathBuf> = None;
+            let mut execute = false;
+            let mut seen: Vec<&str> = Vec::new();
+            let rest = &args[2..];
+            let mut i = 0;
+            while i < rest.len() {
+                let flag = rest[i].as_str();
+                if seen.contains(&flag) {
+                    return usage();
+                }
+                seen.push(flag);
+                match flag {
+                    "--config-dir" => {
+                        i += 1;
+                        match rest.get(i) {
+                            Some(p) if !p.starts_with("--") => config_dir = Some(PathBuf::from(p)),
+                            _ => return usage(),
+                        }
+                    }
+                    "--exec" if action == "install" => {
+                        i += 1;
+                        match rest.get(i) {
+                            Some(p) if !p.starts_with("--") => exec_path = Some(PathBuf::from(p)),
+                            _ => return usage(),
+                        }
+                    }
+                    "--execute" if action != "status" => execute = true,
+                    _ => return usage(),
+                }
+                i += 1;
+            }
+            let Some(config_dir) = config_dir else {
+                return usage();
+            };
+            if !config_dir.is_absolute() {
+                eprintln!("--config-dir must be an absolute path");
+                return ExitCode::from(1);
+            }
+            match action {
+                "status" => {
+                    let status = association_status(&config_dir);
+                    println!("config dir: {}", config_dir.display());
+                    println!(
+                        "desktop entry: {}",
+                        if status.desktop_is_ours {
+                            "present (Crabby's)"
+                        } else if status.desktop_present {
+                            "present (not Crabby's)"
+                        } else {
+                            "absent"
+                        }
+                    );
+                    if let Some(exec) = &status.exec_line {
+                        println!("exec: {exec}");
+                    }
+                    for (mime, default) in &status.defaults {
+                        println!("default {mime}: {}", default.as_deref().unwrap_or("(none)"));
+                    }
+                    println!(
+                        "installed: {}",
+                        if status.installed() { "yes" } else { "no" }
+                    );
+                    ExitCode::SUCCESS
+                }
+                "install" => {
+                    let exec_path = match exec_path {
+                        Some(p) => p,
+                        None => match std::env::current_exe() {
+                            Ok(p) => p,
+                            Err(e) => {
+                                eprintln!("cannot resolve this binary's path: {e}");
+                                return ExitCode::from(1);
+                            }
+                        },
+                    };
+                    if !execute {
+                        println!(
+                            "would write {}/applications/crabby-compat.desktop (Exec={} open %f)",
+                            config_dir.display(),
+                            exec_path.display()
+                        );
+                        println!(
+                            "would patch {}/mimeapps.list defaults (dry run; pass --execute)",
+                            config_dir.display()
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    match install_association(&config_dir, &exec_path) {
+                        Ok(written) => {
+                            for path in written {
+                                println!("wrote {}", path.display());
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("install refused: {e}");
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                _ => {
+                    if !execute {
+                        let status = association_status(&config_dir);
+                        println!(
+                            "would remove Crabby's desktop entry and mimeapps defaults under {} (installed: {}; dry run; pass --execute)",
+                            config_dir.display(),
+                            if status.installed() { "yes" } else { "no" }
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    match uninstall_association(&config_dir) {
+                        Ok(changed) => {
+                            if changed.is_empty() {
+                                println!("nothing to remove");
+                            }
+                            for path in changed {
+                                println!("updated/removed {}", path.display());
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("uninstall refused: {e}");
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+            }
+        }
         Some("open") | Some("assoc") => {
             // `open <file>` is the .desktop Exec target; `assoc
             // decide <file>` is the same decision spelled out and
@@ -3312,12 +3456,16 @@ fn main() -> ExitCode {
             }
         }
         Some("looking-glass") => {
-            let prepare = match args.get(1).map(String::as_str) {
-                Some("plan") => false,
-                Some("prepare") => true,
+            let (prepare, write_config) = match args.get(1).map(String::as_str) {
+                Some("plan") => (false, false),
+                Some("prepare") => (true, false),
+                Some("write-config") => (false, true),
                 _ => return usage(),
             };
             let mut execute = false;
+            let mut client_dir: Option<PathBuf> = None;
+            let mut tmpfiles_dir: Option<PathBuf> = None;
+            let mut config_user: Option<String> = None;
             let mut req = LookingGlassRequest::default();
             let mut i = 2;
             while i < args.len() {
@@ -3351,11 +3499,37 @@ fn main() -> ExitCode {
                     }
                     "--no-spice" => req.spice_port = None,
                     "--execute" => {
-                        if !prepare || execute {
-                            eprintln!("--execute is prepare-only and may appear once");
+                        if !(prepare || write_config) || execute {
+                            eprintln!("--execute is prepare/write-config-only and may appear once");
                             return usage();
                         }
                         execute = true;
+                    }
+                    "--client-dir" | "--tmpfiles-dir" | "--user" => {
+                        if !write_config {
+                            eprintln!("{flag} is write-config-only");
+                            return usage();
+                        }
+                        let Some(v) = value(&i) else { return usage() };
+                        let slot = match flag {
+                            "--client-dir" => &mut client_dir,
+                            "--tmpfiles-dir" => &mut tmpfiles_dir,
+                            _ => {
+                                if config_user.is_some() {
+                                    eprintln!("--user may appear once");
+                                    return usage();
+                                }
+                                config_user = Some(v);
+                                i += 2;
+                                continue;
+                            }
+                        };
+                        if slot.is_some() {
+                            eprintln!("{flag} may appear once");
+                            return usage();
+                        }
+                        *slot = Some(PathBuf::from(v));
+                        i += 1;
                     }
                     "--guest" => {
                         match value(&i).as_deref() {
@@ -3374,6 +3548,66 @@ fn main() -> ExitCode {
                     }
                 }
                 i += 1;
+            }
+            if write_config {
+                let (Some(client_dir), Some(tmpfiles_dir), Some(user)) =
+                    (client_dir, tmpfiles_dir, config_user)
+                else {
+                    eprintln!("write-config needs --client-dir, --tmpfiles-dir, and --user");
+                    return usage();
+                };
+                return match config_contents(&req, &user) {
+                    Ok((client_ini, tmpfiles)) => {
+                        println!(
+                            "looking-glass write-config: {}/client.ini and \
+                             {}/crabby-looking-glass.conf",
+                            client_dir.display(),
+                            tmpfiles_dir.display()
+                        );
+                        println!("client.ini:\n{}", client_ini.trim_end());
+                        println!("tmpfiles.d:\n{}", tmpfiles.trim_end());
+                        if !execute {
+                            println!(
+                                "dry run: nothing was written (pass --execute to write; \
+                                 differing existing files are refused)"
+                            );
+                            return ExitCode::SUCCESS;
+                        }
+                        match write_looking_glass_config(&req, &user, &client_dir, &tmpfiles_dir) {
+                            Ok(written) => {
+                                println!(
+                                    "client.ini {} ({}); tmpfiles conf {} ({}); no tmpfiles \
+                                     reload, no shm created, no client spawned",
+                                    written.client_ini_path.display(),
+                                    if written.client_ini_written {
+                                        "written"
+                                    } else {
+                                        "already identical"
+                                    },
+                                    written.tmpfiles_path.display(),
+                                    if written.tmpfiles_written {
+                                        "written"
+                                    } else {
+                                        "already identical"
+                                    }
+                                );
+                                ExitCode::SUCCESS
+                            }
+                            Err(errors) => {
+                                for e in &errors {
+                                    eprintln!("refused: {e}");
+                                }
+                                ExitCode::from(1)
+                            }
+                        }
+                    }
+                    Err(errors) => {
+                        for e in &errors {
+                            eprintln!("refused: {e}");
+                        }
+                        ExitCode::from(1)
+                    }
+                };
             }
             if prepare {
                 return match plan_looking_glass(&req) {
