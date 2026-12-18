@@ -8,7 +8,9 @@
 use crabby_compat::detection::{detect_runtimes, BinaryKind, ProbeRoots};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest};
 use crabby_compat::learning::{FailureStore, LearningConsent};
-use crabby_compat::vm::{build_vm_plan, HostCaps, SeamlessVmSpec, SharedFolder};
+use crabby_compat::vm::{
+    build_vm_plan, HostCaps, SeamlessVmSpec, SharedFolder, SharedFolderBackend,
+};
 use std::path::{Path, PathBuf};
 
 fn make_exe(path: &Path) {
@@ -99,12 +101,14 @@ fn main() {
         host_path: home.join("Documents"),
         tag: "documents".into(),
         read_only: true,
+        backend: SharedFolderBackend::NineP,
     });
     let host = HostCaps {
         kvm_available: true,
         host_ram_mib: 32768,
         host_cpus: 8,
         qemu_present: true,
+        virtiofsd_present: false,
     };
     let vm = build_vm_plan(&spec, &host, "qemu-system-x86_64").unwrap();
     println!("vm_name={}", spec.name);

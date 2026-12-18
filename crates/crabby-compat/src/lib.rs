@@ -29,6 +29,7 @@
 pub mod association;
 pub mod detection;
 pub mod exec;
+pub mod gaming;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
@@ -54,6 +55,10 @@ pub use exec::{
     sniff_bytes, sniff_file, windows_escape_arg, CommandPlan, ElfArch, ExecError, ExecMode,
     ExecOutcome, PlanKind, Route, RouteDecision, Sniffed, ToolAvailability, ToolKind, ToolProbe,
 };
+pub use gaming::{
+    expand_prefix_path, gaming_import_to_store, gaming_profile_to_settings, parse_gaming_compat,
+    GamingCompatImport, GamingCompatProfile, GamingGameAssignment, GamingRuntime, GamingSync,
+};
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
     RuntimeChoice,
@@ -69,8 +74,9 @@ pub use looking_glass::{
     client_present_in, plan_looking_glass, shm_size_mib, LookingGlassPlan, LookingGlassRequest,
 };
 pub use prefix::{
-    inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix, PrefixArch,
-    PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan, PrefixRegistry,
+    execute_delete_prefix, inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix,
+    PrefixArch, PrefixDeleteReport, PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan,
+    PrefixRegistry,
 };
 pub use probe::{
     apply_probed_version, parse_version_output, plan_version_probe, read_proton_version_file,
@@ -81,10 +87,10 @@ pub use profile::{
     ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
 };
 pub use vm::{
-    build_vm_plan, detect_qemu, hypervisor_caps, preferred_hypervisor, snapshot_plan_allowed,
-    validate_vm_spec, ClipboardPolicy, GuestOs, GuestWindowState, HostCaps, HostOs,
-    HypervisorAvailability, HypervisorCap, HypervisorKind, SeamlessVmSpec, SnapshotPolicy, VmPlan,
-    VmState,
+    build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps, preferred_hypervisor,
+    snapshot_plan_allowed, validate_vm_spec, virtiofs_socket_path, ClipboardPolicy, GuestOs,
+    GuestWindowState, HostCaps, HostOs, HypervisorAvailability, HypervisorCap, HypervisorKind,
+    SeamlessVmSpec, SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
 };
 pub use vmimage::{
     inspect_image, parse_qcow2_header, parse_qemu_snapshot_list, reconcile_internal_snapshots,
