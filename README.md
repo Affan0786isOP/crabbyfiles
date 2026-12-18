@@ -44,16 +44,21 @@ self-contained executable, no telemetry, no ads, no account.
 
 Pre-release **0.2.0** (packaging prep; latest published release
 is 0.1.3 — see `docs/releases/v0.2.0-draft-notes.md`).
-**2,878 tests green**, ~528k lines of Rust across
-**50 workspace crates** — the explorer and its engine, the Crabby
-suite apps, the shell layer, and the agent API (the quarantined
-`crates/tls-rustls` prototype is excluded from the workspace) —
-plus 10 direct audited pure-Rust crypto crates (56 external crates
-with transitive deps, all pinned and CI-allowlisted), and
-**1042 screenshots** in [`screenshots/`](screenshots/README.md)
-organized by OS function. Counts measured on `main` 2026-12-16 and
-will drift as the suite grows; developed spec-first
-(`docs/spec/BLUEPRINT.md`, `docs/TRACKER.md`).
+All **19 core suite apps** are merged on `main` (Files, Browser,
+Mail, Calendar, Notes, Media, PDF, Archive, Backup, Store, Office,
+Terminal, Text Editor, Image Viewer, Task Manager, Paint,
+Calculator, Clock, Clipboard), each with a standalone-app manifest
+(`apps/<slug>/app.toml`, validator-checked) — standalone downloads
+and signing are still pending, so the suite ships from source /
+the combined build for now. The agent API catalog carries
+**414 typed actions**. Workspace: **51 crates** — the explorer
+and its engine, the Crabby suite apps, the shell layer, and the
+agent API (the quarantined `crates/tls-rustls` prototype is
+excluded from the workspace) — plus audited pure-Rust crypto
+crates, exact-pinned and CI-allowlisted, and **1928 screenshots**
+in [`screenshots/`](screenshots/README.md) organized by OS
+function. Counts measured on `main` 2026-12-17; developed
+spec-first (`docs/spec/BLUEPRINT.md`, `docs/TRACKER.md`).
 
 | Platform | State |
 |---|---|
@@ -218,7 +223,7 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/spec/FEATURES.md` — researched feature catalogue
 - `docs/ARCHITECTURE.md` — crate map (50 workspace crates), dependency policy, honest status
 - `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
-- `screenshots/README.md` — 1042 screenshots organized by OS function
+- `screenshots/README.md` — 1928 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine
