@@ -531,11 +531,15 @@ pub fn render_report(result: &ProbeResult) -> String {
     let mut out = format!("{}\n", result.note);
     for d in &result.disks {
         out.push_str(&format!(
-            "{}  {}  {} GiB{}  partitions: {}\n",
+            "{}  {}  {} GiB{}{}  partitions: {}\n",
             d.disk.device,
             d.disk.model,
             d.disk.size_gib,
             if d.disk.removable { "  removable" } else { "" },
+            match &d.disk.serial {
+                Some(serial) => format!("  serial {serial}"),
+                None => String::new(),
+            },
             if d.disk.partitions.is_empty() {
                 "none".to_string()
             } else {
@@ -569,9 +573,10 @@ pub fn render_json(result: &ProbeResult) -> String {
         }
         let refusals: Vec<String> = d.refusals.iter().map(|r| esc(&r.describe())).collect();
         out.push_str(&format!(
-            "{{\"device\":{},\"model\":{},\"size_gib\":{},\"removable\":{},\"boot_medium\":{},\"offerable\":{},\"refusals\":[{}]}}",
+            "{{\"device\":{},\"model\":{},\"serial\":{},\"size_gib\":{},\"removable\":{},\"boot_medium\":{},\"offerable\":{},\"refusals\":[{}]}}",
             esc(&d.disk.device),
             esc(&d.disk.model),
+            esc(d.disk.serial.as_deref().unwrap_or("")),
             d.disk.size_gib,
             d.disk.removable,
             d.disk.is_boot_medium,
