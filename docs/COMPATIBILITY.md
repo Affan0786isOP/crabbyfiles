@@ -7,6 +7,7 @@ prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix create <base> <name> [--proton] [--win32]
 [--execute] | prefix plan-delete <dir> |
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
+assoc status|install|uninstall --config-dir DIR [--execute] |
 image inspect <disk> | media inspect <install.iso> |
 profile templates | vm registry list|add|remove|show <registry.txt> |
 vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name>
@@ -166,7 +167,13 @@ refuse to launch, and `assoc decide` stays decision-only.
   freedesktop wiring: reads current `mimeapps.list` defaults,
   renders the `crabby-compat.desktop` entry, patches
   `mimeapps.list` as a pure transform preserving unrelated lines,
-  and can install into a caller-supplied config directory.
+  and installs into a caller-supplied config directory
+  (`assoc status|install|uninstall --config-dir DIR`, dry-run
+  unless `--execute`; the exec target must exist and be
+  executable, writes are atomic, symlinked targets are refused,
+  and uninstall removes only Crabby's entry/defaults — a foreign
+  desktop file with our name is refused, unrelated defaults and
+  other handlers are preserved).
 - **VM image/snapshot model** (`vmimage.rs`): real qcow2 header
   parsing (version, virtual size, cluster size, backing file,
   internal snapshot count, encryption flag), backing-chain
