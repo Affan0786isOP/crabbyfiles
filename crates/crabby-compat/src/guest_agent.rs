@@ -232,7 +232,25 @@ fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> 
     Ok(())
 }
 
-fn check_drag_name(name: &str) -> Result<(), String> {
+/// Validate a whole drag-drop name list against the
+/// protocol rule: at most [`MAX_DRAG_FILES`] base names,
+/// each passing [`check_drag_name`]. Empty is valid here
+/// (the seam's "no current offer"); an offer message is
+/// only ever sent with a non-empty list.
+pub fn validate_drag_names(names: &[String]) -> Result<(), String> {
+    if names.len() > MAX_DRAG_FILES {
+        return Err(format!(
+            "drag-drop offer has {} files, over the {MAX_DRAG_FILES} cap",
+            names.len()
+        ));
+    }
+    for name in names {
+        check_drag_name(name)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_drag_name(name: &str) -> Result<(), String> {
     check_text("drag-drop file name", name, MAX_NAME_BYTES)?;
     if name.is_empty() || name == "." || name == ".." {
         return Err(format!("drag-drop file name {name:?} is not a base name"));
