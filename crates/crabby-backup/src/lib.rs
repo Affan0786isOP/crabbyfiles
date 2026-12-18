@@ -5028,6 +5028,12 @@ pub struct Args {
     pub render: Option<String>,
     pub once: bool,
     pub help: bool,
+    /// `--version` / `-V`: print version and exit.
+    pub version: bool,
+    /// `--locale <tag>`: strict UI locale (en/es/fr/de catalogs);
+    /// canonical tag, validated at parse time. Beats
+    /// `$CRABBY_BACKUP_LOCALE` / `$CRABBY_LOCALE` / `$LANG`.
+    pub locale: Option<String>,
     /// `--daemon-once <jobs-file>`: run due jobs once, exit.
     pub daemon_once: Option<String>,
     /// `--skip-missed`: overdue jobs wait for next occurrence.
@@ -5087,6 +5093,21 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
+            "--version" | "-V" => a.version = true,
+            "--locale" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid("--locale needs a tag (en|es|fr|de)".into()))?;
+                a.locale = Some(
+                    crate::i18n::parse_locale_tag(&v)
+                        .map(|l| l.tag())
+                        .ok_or_else(|| {
+                            BackupError::Invalid(format!(
+                                "unsupported locale {v:?} (shipped catalogs: en, es, fr, de)"
+                            ))
+                        })?,
+                );
+            }
             "--once" => a.once = true,
             "--list-jobs" => a.list_jobs = true,
             "--skip-missed" => a.skip_missed = true,
@@ -5204,6 +5225,18 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                         .ok_or_else(|| BackupError::Invalid(format!("unknown theme {v:?}")))?,
                 );
             }
+            other if other.starts_with("--locale=") => {
+                let v = &other["--locale=".len()..];
+                a.locale = Some(
+                    crate::i18n::parse_locale_tag(v)
+                        .map(|l| l.tag())
+                        .ok_or_else(|| {
+                            BackupError::Invalid(format!(
+                                "unsupported locale {v:?} (shipped catalogs: en, es, fr, de)"
+                            ))
+                        })?,
+                );
+            }
             other if other.starts_with("--render=") => {
                 a.render = Some(other["--render=".len()..].to_string());
             }
@@ -5230,6 +5263,12 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    editor-edit|editor-error|backup-progress
                    picks the state)
   --once           Print the demo job list to stdout and exit
+  --locale <tag>   UI locale, strict: en, es, fr or de catalogs
+                   (fr-FR / de_DE.UTF-8 forms accepted; anything
+                   else is an error, never a silent fallback).
+                   Beats $CRABBY_BACKUP_LOCALE / $CRABBY_LOCALE /
+                   $LANG, which fall back leniently
+  --version        Print version and exit
   --daemon-once <jobs-file>
                    Run every due job from the jobs file once and
                    exit (for OS scheduler / shell service ticks;
@@ -6637,6 +6676,15 @@ mod tests {
         assert_eq!(a.excludes, vec!["target", "!/build/keep.txt"]);
         assert!(parse_args(["--exclude"].into_iter().map(String::from)).is_err());
         assert!(HELP.contains("--exclude"));
+        let a = parse_args(["--locale", "fr-FR", "--version"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.locale.as_deref(), Some("fr-FR"));
+        assert!(a.version);
+        let a = parse_args(["--locale=de_DE.UTF-8", "-V"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.locale.as_deref(), Some("de-DE"));
+        assert!(a.version);
+        assert!(parse_args(["--locale", "ja-JP"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--locale"].into_iter().map(String::from)).is_err());
+        assert!(HELP.contains("--locale") && HELP.contains("--version"));
         let png = encode_png_argb(&[0xffff_0000, 0xff00_ff00], 2, 1);
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert!(png.windows(4).any(|w| w == b"IDAT"));
