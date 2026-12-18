@@ -12,6 +12,7 @@ use crabby_compat::gaming::{gaming_import_to_store, parse_gaming_compat};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
 use crabby_compat::lifecycle::observed_state;
+use crabby_compat::looking_glass::{client_present_in, plan_looking_glass, LookingGlassRequest};
 use crabby_compat::media::inspect_iso;
 use crabby_compat::prefix::{
     execute_delete_prefix, inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix,
@@ -21,7 +22,7 @@ use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
 use crabby_compat::vfio::{plan_passthrough, probe_iommu_groups, PassthroughRequest, PciAddress};
 use crabby_compat::vm::VmState;
-use crabby_compat::vm::{build_vm_plan, detect_qemu, HostCaps, SeamlessVmSpec};
+use crabby_compat::vm::{build_vm_plan, detect_qemu, GuestOs, HostCaps, SeamlessVmSpec};
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, parse_qemu_snapshot_list, plan_clone_image,
     plan_resize_image, plan_snapshot_create, plan_snapshot_delete, plan_snapshot_revert,
@@ -35,7 +36,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -1173,6 +1174,97 @@ fn main() -> ExitCode {
                 println!("  {}", t.notes);
             }
             ExitCode::SUCCESS
+        }
+        Some("looking-glass") => {
+            if args.get(1).map(String::as_str) != Some("plan") {
+                return usage();
+            }
+            let mut req = LookingGlassRequest::default();
+            let mut i = 2;
+            while i < args.len() {
+                let flag = args[i].as_str();
+                let value = |i: &usize| args.get(i + 1).cloned();
+                match flag {
+                    "--width" | "--height" | "--refresh" => {
+                        let Some(n) = value(&i).and_then(|v| v.parse::<u32>().ok()) else {
+                            eprintln!("{flag} needs a number");
+                            return usage();
+                        };
+                        match flag {
+                            "--width" => req.width = n,
+                            "--height" => req.height = n,
+                            _ => req.refresh_hz = n,
+                        }
+                        i += 1;
+                    }
+                    "--shm" => {
+                        let Some(p) = value(&i) else { return usage() };
+                        req.shm_path = PathBuf::from(p);
+                        i += 1;
+                    }
+                    "--spice-port" => {
+                        let Some(n) = value(&i).and_then(|v| v.parse::<u16>().ok()) else {
+                            eprintln!("--spice-port needs a number");
+                            return usage();
+                        };
+                        req.spice_port = Some(n);
+                        i += 1;
+                    }
+                    "--no-spice" => req.spice_port = None,
+                    "--guest" => {
+                        match value(&i).as_deref() {
+                            Some("windows") => req.guest = GuestOs::Windows,
+                            Some("linux") => req.guest = GuestOs::Linux,
+                            _ => {
+                                eprintln!("--guest needs windows|linux");
+                                return usage();
+                            }
+                        }
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unknown flag {other}");
+                        return usage();
+                    }
+                }
+                i += 1;
+            }
+            match plan_looking_glass(&req) {
+                Ok(plan) => {
+                    println!(
+                        "looking-glass plan: {}x{} @ {} Hz, shm {} MiB at {}",
+                        req.width,
+                        req.height,
+                        req.refresh_hz,
+                        plan.shm_size_mib,
+                        req.shm_path.display()
+                    );
+                    println!("qemu fragments: {}", plan.qemu_fragments.join(" "));
+                    println!("tmpfiles.d: {}", plan.tmpfiles_line);
+                    println!("client.ini:\n{}", plan.client_ini.trim_end());
+                    match client_present_in(&req.client_binary, &roots.path_dirs) {
+                        Some(p) => println!("client: {} (present, not spawned)", p.display()),
+                        None => println!(
+                            "client: {} not found on PATH (honest: install it before use)",
+                            req.client_binary
+                        ),
+                    }
+                    for step in &plan.steps {
+                        println!("  step: {step}");
+                    }
+                    for warning in &plan.warnings {
+                        println!("  warning: {warning}");
+                    }
+                    println!("dry run: nothing was created or spawned");
+                    ExitCode::SUCCESS
+                }
+                Err(errors) => {
+                    for e in &errors {
+                        eprintln!("refused: {e}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
         }
         Some("vfio") => {
             // Dry-run planning only: probing reads sysfs, planning

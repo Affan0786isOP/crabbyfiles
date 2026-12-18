@@ -17,10 +17,16 @@
 //! occurrence queries, and complete-and-advance (completing one
 //! instance yields the next instance with DTSTART/DUE shifted
 //! and COUNT decremented, per RFC 5545 recurring-VTODO
-//! practice). Honest limits: library model only, like the rest
-//! of this module — no GUI surface and no CalDAV task-collection
-//! wiring yet; EXDATE/RDATE on tasks are not modelled and stay
-//! in `extra` verbatim.
+//! practice).
+//!
+//! Leap-6: task `EXDATE`/`RDATE` modelled (multi-value,
+//! `VALUE=DATE`, RDATE `PERIOD` starts), honoured by
+//! occurrence expansion and complete-and-advance, with
+//! skip/add-occurrence helpers for a GUI surface; a line
+//! with any unparseable value stays verbatim in `extra`
+//! (never half-modelled). Honest limits: library model
+//! only, like the rest of this module — no GUI surface and
+//! no CalDAV task-collection wiring yet.
 //!
 //! Free-slot planning answers "when can we meet for N minutes
 //! inside working hours?" from the store's merged free/busy
@@ -37,6 +43,8 @@ use crate::model::{CalendarStore, Event, RecurrenceRule};
 pub const MAX_TASKS: usize = 4096;
 pub const MAX_TASK_TEXT: usize = 8192;
 pub const MAX_TASK_EXTRA_LINES: usize = 64;
+/// Cap on modelled EXDATE+RDATE values per task (Leap-6).
+pub const MAX_TASK_RECURRENCE_DATES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -91,6 +99,13 @@ pub struct Task {
     /// completing an instance advances both by the occurrence
     /// delta (see [`Task::complete_recurring`]).
     pub recurrence: Option<RecurrenceRule>,
+    /// Occurrence anchors removed from the series (EXDATE,
+    /// Leap-6), sorted/deduped on write.
+    pub exdates: Vec<DateTime>,
+    /// Extra occurrence anchors added to the series (RDATE,
+    /// Leap-6); an RDATE-only task's set is DTSTART/DUE
+    /// anchor plus these, minus EXDATEs.
+    pub rdates: Vec<DateTime>,
     /// Unknown properties / nested components, verbatim lines,
     /// re-emitted on write (bounded).
     pub extra: Vec<String>,
@@ -117,6 +132,8 @@ impl Task {
             completed_at: None,
             categories: Vec::new(),
             recurrence: None,
+            exdates: Vec::new(),
+            rdates: Vec::new(),
             extra: Vec::new(),
         }
     }
@@ -160,7 +177,50 @@ impl Task {
                 problems.push("task recurrence must not carry both COUNT and UNTIL".into());
             }
         }
+        if self.exdates.len() + self.rdates.len() > MAX_TASK_RECURRENCE_DATES {
+            problems.push(format!(
+                "task has more than {MAX_TASK_RECURRENCE_DATES} EXDATE/RDATE values"
+            ));
+        }
+        if self.exdates.iter().any(|e| self.rdates.contains(e)) {
+            problems.push("task instant is in both EXDATE and RDATE".into());
+        }
+        if (!self.exdates.is_empty() || !self.rdates.is_empty())
+            && self.recurrence_anchor().is_none()
+        {
+            problems.push("task EXDATE/RDATE needs a DTSTART or DUE anchor".into());
+        }
         problems
+    }
+
+    /// Skip one occurrence (EXDATE it): the GUI "skip this
+    /// instance" action. Deduped, bounded; false when the
+    /// instant was already excluded or the cap is hit.
+    pub fn skip_occurrence(&mut self, anchor: DateTime) -> bool {
+        if self.exdates.contains(&anchor)
+            || self.exdates.len() + self.rdates.len() >= MAX_TASK_RECURRENCE_DATES
+        {
+            return false;
+        }
+        self.rdates.retain(|r| *r != anchor);
+        self.exdates.push(anchor);
+        self.exdates.sort();
+        true
+    }
+
+    /// Add an extra occurrence (RDATE). Deduped, bounded;
+    /// an EXDATE for the same instant is removed (the add
+    /// is the later, explicit intent).
+    pub fn add_occurrence(&mut self, anchor: DateTime) -> bool {
+        if self.rdates.contains(&anchor)
+            || self.exdates.len() + self.rdates.len() >= MAX_TASK_RECURRENCE_DATES
+        {
+            return false;
+        }
+        self.exdates.retain(|e| *e != anchor);
+        self.rdates.push(anchor);
+        self.rdates.sort();
+        true
     }
 
     /// Anchor the recurrence set hangs from: DTSTART when
@@ -175,15 +235,34 @@ impl Task {
     /// or unanchored task. Bounded by the same per-event
     /// expansion cap as events.
     pub fn occurrence_anchors_between(&self, from: DateTime, to: DateTime) -> Vec<DateTime> {
-        let (Some(rule), Some(anchor)) = (&self.recurrence, self.recurrence_anchor()) else {
+        if to <= from {
             return Vec::new();
-        };
-        let mut probe = Event::new(&self.uid, &self.calendar_id, &self.summary, anchor, anchor);
-        probe.recurrence = Some(rule.clone());
-        probe
-            .generated_starts_until(to)
+        }
+        let exdates: std::collections::BTreeSet<DateTime> = self.exdates.iter().copied().collect();
+        let mut starts: std::collections::BTreeSet<DateTime> = std::collections::BTreeSet::new();
+        match (&self.recurrence, self.recurrence_anchor()) {
+            (Some(rule), Some(anchor)) => {
+                let mut probe =
+                    Event::new(&self.uid, &self.calendar_id, &self.summary, anchor, anchor);
+                probe.recurrence = Some(rule.clone());
+                starts.extend(probe.generated_starts_until(to));
+            }
+            (None, Some(anchor)) if !self.rdates.is_empty() => {
+                // RFC 5545: DTSTART is always in the recurrence
+                // set when RDATEs define extra instances.
+                starts.insert(anchor);
+            }
+            _ => {}
+        }
+        for r in &self.rdates {
+            if *r >= from && *r < to {
+                starts.insert(*r);
+            }
+        }
+        starts
             .into_iter()
-            .filter(|start| *start >= from && *start < to)
+            .filter(|start| *start >= from && *start < to && !exdates.contains(start))
+            .take(MAX_TASK_RECURRENCE_DATES * 4)
             .collect()
     }
 
@@ -221,6 +300,12 @@ impl Task {
         let next_anchor = self.next_occurrence_after(anchor)?;
         let delta = anchor.seconds_until(next_anchor);
         let mut next = self.clone();
+        // Past EXDATE/RDATE values have done their work; do
+        // not let them accumulate across completions. Future
+        // ones (incl. the successor itself when it came from
+        // an RDATE) stay modelled.
+        next.exdates.retain(|e| *e >= next_anchor);
+        next.rdates.retain(|r| *r >= next_anchor);
         next.status = TaskStatus::NeedsAction;
         next.percent_complete = 0;
         next.completed_at = None;
@@ -509,6 +594,38 @@ pub fn parse_tasks(text: &str, calendar_id: &str) -> Vec<Task> {
                 Ok(rule) if task.recurrence.is_none() => task.recurrence = Some(rule),
                 _ => push_extra(task, &line),
             },
+            // Leap-6: modelled EXDATE/RDATE. All values on the
+            // line must parse and fit the cap, else the whole
+            // line stays verbatim in `extra`.
+            "EXDATE" | "RDATE" => {
+                let parsed: Option<Vec<DateTime>> = value
+                    .split(',')
+                    .map(|v| {
+                        // RDATE PERIOD: start/end or start/duration.
+                        let start = v.trim().split('/').next().unwrap_or("");
+                        parse_ics_datetime(start).map(|(dt, _)| dt)
+                    })
+                    .collect();
+                match parsed {
+                    Some(dates)
+                        if task.exdates.len() + task.rdates.len() + dates.len()
+                            <= MAX_TASK_RECURRENCE_DATES =>
+                    {
+                        let target = if name == "EXDATE" {
+                            &mut task.exdates
+                        } else {
+                            &mut task.rdates
+                        };
+                        for d in dates {
+                            if !target.contains(&d) {
+                                target.push(d);
+                            }
+                        }
+                        target.sort();
+                    }
+                    _ => push_extra(task, &line),
+                }
+            }
             _ => push_extra(task, &line),
         }
     }
@@ -586,6 +703,26 @@ pub fn write_tasks_ics(tasks: &[Task]) -> String {
         }
         if let Some(rule) = &task.recurrence {
             out.push_str(&format!("RRULE:{}\r\n", format_rrule(rule)));
+        }
+        for (name, dates) in [("EXDATE", &task.exdates), ("RDATE", &task.rdates)] {
+            let mut sorted: Vec<DateTime> = dates.clone();
+            sorted.sort();
+            sorted.dedup();
+            for chunk in sorted.chunks(8) {
+                let all_day = task.due_all_day
+                    && chunk
+                        .iter()
+                        .all(|d| d.time.hour == 0 && d.time.minute == 0 && d.time.second == 0);
+                let values: Vec<String> = chunk
+                    .iter()
+                    .map(|d| format_ics_datetime(*d, all_day))
+                    .collect();
+                if all_day {
+                    out.push_str(&format!("{name};VALUE=DATE:{}\r\n", values.join(",")));
+                } else {
+                    out.push_str(&format!("{name}:{}\r\n", values.join(",")));
+                }
+            }
         }
         for line in task.extra.iter().take(MAX_TASK_EXTRA_LINES) {
             // Verbatim, but never let a stored line inject a
@@ -956,5 +1093,74 @@ mod tests {
         assert!(unanchored
             .complete_recurring(dt(2027, 1, 1, 0, 0))
             .is_none());
+    }
+    #[test]
+    fn leap6_task_exdate_rdate_modelled_and_honoured() {
+        let doc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:water\r\n\
+            SUMMARY:Water plants\r\nDTSTART:20261201T090000\r\nDUE:20261201T180000\r\n\
+            RRULE:FREQ=WEEKLY;COUNT=4\r\n\
+            EXDATE:20261208T090000,20261222T090000\r\n\
+            RDATE:20261225T090000\r\nRDATE;VALUE=PERIOD:20261227T090000/20261227T100000\r\n\
+            END:VTODO\r\nEND:VCALENDAR\r\n";
+        let tasks = parse_tasks(doc, "cal-1");
+        assert_eq!(tasks.len(), 1);
+        let t = &tasks[0];
+        assert_eq!(t.exdates.len(), 2);
+        assert_eq!(t.rdates.len(), 2);
+        assert!(t.extra.is_empty(), "modelled, not parked: {:?}", t.extra);
+        let anchors = t.occurrence_anchors_between(dt(2026, 12, 1, 0, 0), dt(2027, 1, 31, 0, 0));
+        assert_eq!(
+            anchors,
+            vec![
+                dt(2026, 12, 1, 9, 0),
+                dt(2026, 12, 15, 9, 0),
+                dt(2026, 12, 25, 9, 0),
+                dt(2026, 12, 27, 9, 0),
+            ],
+            "EXDATEs removed, RDATEs added"
+        );
+        // Round-trip keeps them modelled.
+        let written = write_tasks_ics(&tasks);
+        assert!(
+            written.contains("EXDATE:20261208T090000,20261222T090000"),
+            "{written}"
+        );
+        assert!(
+            written.contains("RDATE:20261225T090000,20261227T090000"),
+            "{written}"
+        );
+        let back = parse_tasks(&written, "cal-1");
+        assert_eq!(back[0].exdates, t.exdates);
+        assert_eq!(back[0].rdates, t.rdates);
+        // Complete-and-advance skips the EXDATE successor and
+        // prunes past values.
+        let next = t.complete_recurring(dt(2026, 12, 1, 12, 0)).unwrap();
+        assert_eq!(next.starts, Some(dt(2026, 12, 15, 9, 0)));
+        assert_eq!(next.exdates, vec![dt(2026, 12, 22, 9, 0)]);
+        // Skip/add helpers dedupe and flip intent.
+        let mut t2 = t.clone();
+        assert!(t2.skip_occurrence(dt(2026, 12, 15, 9, 0)));
+        assert!(!t2.skip_occurrence(dt(2026, 12, 15, 9, 0)));
+        assert!(t2.add_occurrence(dt(2026, 12, 15, 9, 0)));
+        assert!(!t2.exdates.contains(&dt(2026, 12, 15, 9, 0)));
+        // RDATE-only task: anchor plus RDATEs minus EXDATEs.
+        let doc2 = "BEGIN:VTODO\r\nUID:once\r\nSUMMARY:Once\r\nDTSTART:20261201T090000\r\n\
+            RDATE:20261203T090000\r\nEXDATE:20261201T090000\r\nEND:VTODO\r\n";
+        let t3 = &parse_tasks(doc2, "cal-1")[0];
+        assert_eq!(
+            t3.occurrence_anchors_between(dt(2026, 12, 1, 0, 0), dt(2026, 12, 31, 0, 0)),
+            vec![dt(2026, 12, 3, 9, 0)]
+        );
+        // A line with any bad value stays verbatim, unmodelled.
+        let doc3 = "BEGIN:VTODO\r\nUID:bad\r\nSUMMARY:Bad\r\nDTSTART:20261201T090000\r\n\
+            EXDATE:20261208T090000,not-a-date\r\nEND:VTODO\r\n";
+        let t4 = &parse_tasks(doc3, "cal-1")[0];
+        assert!(t4.exdates.is_empty());
+        assert!(
+            t4.extra.iter().any(|l| l.starts_with("EXDATE")),
+            "{:?}",
+            t4.extra
+        );
+        assert!(write_tasks_ics(std::slice::from_ref(t4)).contains("not-a-date"));
     }
 }

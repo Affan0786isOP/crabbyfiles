@@ -2411,6 +2411,13 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "QUARTILE.EXC",
                     "RANK.EQ",
                     "RANK.AVG",
+                    "COVARIANCE.P",
+                    "COVARIANCE.S",
+                    "STDEV.S",
+                    "STDEV.P",
+                    "VAR.S",
+                    "VAR.P",
+                    "FORECAST.LINEAR",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -3469,6 +3476,13 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "QUARTILE.EXC",
                     "RANK.EQ",
                     "RANK.AVG",
+                    "COVARIANCE.P",
+                    "COVARIANCE.S",
+                    "STDEV.S",
+                    "STDEV.P",
+                    "VAR.S",
+                    "VAR.P",
+                    "FORECAST.LINEAR",
                 ]
                 .into_iter()
                 .find(|name| {
@@ -4380,6 +4394,17 @@ mod tests {
         assert_eq!(
             odf_formula_to_crabby("of:=COM.MICROSOFT.MODE.SNGL([.A1:.A5])").as_deref(),
             Some("MODE.SNGL(A1:A5)")
+        );
+        // Leap-6 dotted spellings strip back to live functions.
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.COVARIANCE.P(A1:A5,B1:B5)+_xlfn.STDEV.S(A1:A5)")
+                .as_deref(),
+            Some("COVARIANCE.P(A1:A5,B1:B5)+STDEV.S(A1:A5)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.FORECAST.LINEAR(6;[.B1:.B5];[.A1:.A5])")
+                .as_deref(),
+            Some("FORECAST.LINEAR(6,B1:B5,A1:A5)")
         );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.SORT(A1:A3)"), None);

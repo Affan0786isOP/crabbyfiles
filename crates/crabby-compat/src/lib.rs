@@ -33,6 +33,7 @@ pub mod gaming;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
+pub mod looking_glass;
 pub mod media;
 pub mod prefix;
 pub mod probe;
@@ -70,6 +71,9 @@ pub use learning::{
 };
 pub use lifecycle::{
     observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,
+};
+pub use looking_glass::{
+    client_present_in, plan_looking_glass, shm_size_mib, LookingGlassPlan, LookingGlassRequest,
 };
 pub use media::{inspect_iso, IsoEntry, IsoInspection};
 pub use prefix::{
