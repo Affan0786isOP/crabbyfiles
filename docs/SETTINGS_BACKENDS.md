@@ -173,7 +173,24 @@ login), hidden fonts to a fontconfig reject conf, scheduler
 tasks to systemd user timer/service units (written, never
 enabled or run from Settings; the enable argv is reported).
 Color assignments persist in backend state only — colord is not
-driven. Overrides the model parser rejects stay stored-only and
+driven. Round 2 (`settings_applet_consumers`) wires consumers
+for the remaining modules where one can honestly exist offline:
+config-editor materializes the non-protected tree to
+`crabby/config-tree.txt` with a `load_config_value` reader
+(protected subtrees never materialized or served); power-plans
+syncs active-plan timeouts to `crabby/power-plan.txt` for an
+idle watcher (`effective_timeouts_now`), with lid/button/
+processor settings reported not-applied (privileged helper);
+explorer-options is read through `explorer_view_defaults`
+(toggles + per-folder memory); charmap's copy buffer goes to a
+0600 clipboard seam file (system clipboard not driven); policy
+is read through `policy_gate`/`agent_access_allowed` (computer
+scope wins; agent-facade wiring owed); family through
+`family_decision` (bedtime/screen-time/category for login/lock;
+usage tracking owed); troubleshooting runs observe-only host
+probes and writes a probe report. Remote, speech, phone/modem,
+storage spaces, and optimize stay state-only and say so in the
+apply status. Overrides the model parser rejects stay stored-only and
 the apply status counts them. All other extension rows remain
 stored preferences and say so. The agent
 facade reaches ext rows through the existing
