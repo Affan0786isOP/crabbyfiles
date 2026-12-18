@@ -22,11 +22,13 @@ use crate::settings::{self, Action, Category, Confirmation, Row, RowKind};
 use crate::{
     settings_accessibility, settings_accounts, settings_apps, settings_charmap, settings_color,
     settings_config_editor, settings_control_applets, settings_devices, settings_display,
-    settings_env, settings_fonts, settings_gaming, settings_input, settings_multitasking,
-    settings_network, settings_notifications, settings_optimize, settings_personalization,
-    settings_policy, settings_power, settings_privacy_security, settings_scheduler,
-    settings_search, settings_sound, settings_storage, settings_storage_spaces,
-    settings_system_update, settings_time_language, settings_troubleshoot,
+    settings_env, settings_explorer_options, settings_family, settings_fonts, settings_gaming,
+    settings_graphics_diag, settings_input, settings_multitasking, settings_network,
+    settings_notifications, settings_optimize, settings_personalization, settings_phone_modem,
+    settings_policy, settings_power, settings_power_plans, settings_privacy_security,
+    settings_remote, settings_scheduler, settings_search, settings_sound, settings_speech,
+    settings_storage, settings_storage_spaces, settings_system_update, settings_time_language,
+    settings_troubleshoot,
 };
 
 /// One registered extension page.
@@ -214,6 +216,48 @@ pub const PAGES: &[Page] = &[
         title: "Character Map",
         category: Category::Accessibility,
         keywords: "character map charmap unicode symbols special characters copy glyph",
+    },
+    Page {
+        module: "remote",
+        title: "Remote Settings",
+        category: Category::Network,
+        keywords: "remote desktop remote assistance allow remote connections rdp",
+    },
+    Page {
+        module: "power_plans",
+        title: "Power Options",
+        category: Category::Power,
+        keywords: "power plan sleep hibernate screen timeout battery powercfg",
+    },
+    Page {
+        module: "phone_modem",
+        title: "Phone and Modem",
+        category: Category::Network,
+        keywords: "phone modem dialing rules area code telephon",
+    },
+    Page {
+        module: "graphics_diag",
+        title: "Graphics Diagnostic",
+        category: Category::Display,
+        keywords: "dxdiag graphics diagnostics gpu driver display adapter report",
+    },
+    Page {
+        module: "family",
+        title: "Family Safety",
+        category: Category::Users,
+        keywords: "family safety parental controls child account screen time limits",
+    },
+    Page {
+        module: "explorer_options",
+        title: "File Explorer Options",
+        category: Category::Personalization,
+        keywords: "folder options file explorer show hidden files extensions single click",
+    },
+    Page {
+        module: "speech",
+        title: "Speech Recognition",
+        category: Category::Accessibility,
+        keywords: "speech recognition voice control dictation microphone setup",
     },
 ];
 
@@ -727,6 +771,42 @@ fn native_rows(module: &str) -> Vec<Row> {
         "charmap" => text_rows(
             module,
             &settings_charmap::CharmapSettings::default().to_text(),
+        ),
+        "remote" => text_rows(
+            module,
+            &settings_remote::RemoteSettings::default().to_text(),
+        ),
+        "power_plans" => text_rows(
+            module,
+            &settings_power_plans::PowerPlanSet::default().to_text(),
+        ),
+        "phone_modem" => text_rows(
+            module,
+            &settings_phone_modem::PhoneModemSettings::default().to_text(),
+        ),
+        "graphics_diag" => {
+            // The report export is dxdiag-style prose, not
+            // key=value; rows come from the summary counts.
+            let s = settings_graphics_diag::GraphicsDiagReport::default().summary();
+            text_rows(
+                module,
+                &format!(
+                    "graphics.adapters={}\ngraphics.sound_devices={}\ngraphics.input_devices={}\ngraphics.total_vram_mb={}\ngraphics.problems={}",
+                    s.adapters, s.sound_devices, s.input_devices, s.total_vram_mb, s.problems
+                ),
+            )
+        }
+        "family" => text_rows(
+            module,
+            &settings_family::FamilySettings::default().to_text(),
+        ),
+        "explorer_options" => text_rows(
+            module,
+            &settings_explorer_options::ExplorerSettings::default().to_text(),
+        ),
+        "speech" => text_rows(
+            module,
+            &settings_speech::SpeechSettings::default().to_text(),
         ),
         _ => Vec::new(),
     }
@@ -1479,7 +1559,7 @@ mod tests {
 
     #[test]
     fn every_page_renders_rows() {
-        assert_eq!(PAGES.len(), 29);
+        assert_eq!(PAGES.len(), 36);
         for page in PAGES {
             let rows = module_rows_with(page, &Config::new());
             assert!(!rows.is_empty(), "{} renders no rows", page.module);

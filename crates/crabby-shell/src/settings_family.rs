@@ -1,0 +1,580 @@
+//! Settings complete-OS depth: Family Safety — local-only
+//! child profile model.
+//!
+//! The classic Family Safety applet manages child accounts,
+//! screen-time limits, bedtime windows, allowed apps, blocked
+//! web categories, and activity reporting. This module is the
+//! pure model: child profiles and their limits, validation,
+//! remaining-time and bedtime helpers, and bounded text
+//! serialization. It performs no I/O, has no cloud account,
+//! and never probes usage or enforces anything — the settings
+//! backend supplies real usage figures, applies limits, and
+//! stores activity locally; the model never invents state
+//! about what a child actually did.
+
+pub const MAX_CHILDREN: usize = 16;
+pub const MAX_NAME_LEN: usize = 64;
+pub const MAX_ALLOWED_APPS: usize = 64;
+pub const MAX_BLOCKED_CATEGORIES: usize = 32;
+pub const MAX_ENTRY_LEN: usize = 96;
+/// A daily limit cannot exceed the minutes in a day.
+pub const MAX_SCREEN_TIME_MINS: u32 = 24 * 60;
+pub const MAX_TEXT_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgeBand {
+    Under13,
+    Teen,
+}
+
+impl AgeBand {
+    pub fn slug(self) -> &'static str {
+        match self {
+            AgeBand::Under13 => "under-13",
+            AgeBand::Teen => "teen",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            AgeBand::Under13 => "Under 13",
+            AgeBand::Teen => "Teen",
+        }
+    }
+    pub fn from_slug(s: &str) -> Option<AgeBand> {
+        match s {
+            "under-13" => Some(AgeBand::Under13),
+            "teen" => Some(AgeBand::Teen),
+            _ => None,
+        }
+    }
+}
+
+/// A daily bedtime window in whole hours, `[start, end)`.
+/// `start > end` wraps past midnight (21 to 7 is the usual
+/// case); `start == end` is an empty window that never
+/// matches, not a full day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BedtimeWindow {
+    pub start_hour: u8,
+    pub end_hour: u8,
+}
+
+impl BedtimeWindow {
+    pub fn new(start_hour: u8, end_hour: u8) -> Result<BedtimeWindow, FamilyError> {
+        let window = BedtimeWindow {
+            start_hour,
+            end_hour,
+        };
+        window.validate()?;
+        Ok(window)
+    }
+
+    pub fn validate(&self) -> Result<(), FamilyError> {
+        if self.start_hour > 23 {
+            return Err(FamilyError::InvalidHour(self.start_hour));
+        }
+        if self.end_hour > 23 {
+            return Err(FamilyError::InvalidHour(self.end_hour));
+        }
+        Ok(())
+    }
+
+    /// Whether `hour` (0..=23) falls inside the window,
+    /// handling the overnight wrap. An out-of-range hour is
+    /// never inside.
+    pub fn is_within(&self, hour: u8) -> bool {
+        if hour > 23 || self.start_hour == self.end_hour {
+            return false;
+        }
+        if self.start_hour < self.end_hour {
+            hour >= self.start_hour && hour < self.end_hour
+        } else {
+            hour >= self.start_hour || hour < self.end_hour
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilyError {
+    InvalidName(String),
+    InvalidHour(u8),
+    InvalidScreenTime(u32),
+    InvalidEntry(String),
+    DuplicateEntry(String),
+    DuplicateChild(String),
+    UnknownChild(String),
+    TooManyChildren,
+    ListFull(&'static str),
+    TextTooLong(usize),
+}
+
+impl std::fmt::Display for FamilyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FamilyError::InvalidName(n) => write!(f, "invalid child name: {n:?}"),
+            FamilyError::InvalidHour(h) => write!(f, "invalid hour: {h} (0..=23)"),
+            FamilyError::InvalidScreenTime(m) => {
+                write!(
+                    f,
+                    "invalid screen-time limit: {m} minutes (0..={MAX_SCREEN_TIME_MINS})"
+                )
+            }
+            FamilyError::InvalidEntry(e) => write!(f, "invalid list entry: {e:?}"),
+            FamilyError::DuplicateEntry(e) => write!(f, "duplicate list entry: {e}"),
+            FamilyError::DuplicateChild(n) => write!(f, "child already exists: {n}"),
+            FamilyError::UnknownChild(n) => write!(f, "no such child: {n}"),
+            FamilyError::TooManyChildren => {
+                write!(f, "family settings hold at most {MAX_CHILDREN} children")
+            }
+            FamilyError::ListFull(what) => write!(f, "{what} list is full"),
+            FamilyError::TextTooLong(n) => {
+                write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})")
+            }
+        }
+    }
+}
+impl std::error::Error for FamilyError {}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name
+            .chars()
+            .all(|c| !c.is_control() && c != '=' && c != ':')
+        && !name.starts_with(' ')
+        && !name.ends_with(' ')
+}
+
+fn valid_entry(entry: &str) -> bool {
+    !entry.is_empty()
+        && entry.len() <= MAX_ENTRY_LEN
+        && entry.chars().all(|c| !c.is_control())
+        && !entry.starts_with(' ')
+        && !entry.ends_with(' ')
+}
+
+fn validate_list(list: &[String], cap: usize, what: &'static str) -> Result<(), FamilyError> {
+    if list.len() > cap {
+        return Err(FamilyError::ListFull(what));
+    }
+    for (i, entry) in list.iter().enumerate() {
+        if !valid_entry(entry) {
+            return Err(FamilyError::InvalidEntry(entry.clone()));
+        }
+        if list[..i].contains(entry) {
+            return Err(FamilyError::DuplicateEntry(entry.clone()));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildProfile {
+    pub name: String,
+    pub age_band: AgeBand,
+    /// Daily screen-time limit in minutes; `None` is
+    /// unlimited. Usage itself is supplied by the backend.
+    pub screen_time_daily_limit_mins: Option<u32>,
+    pub bedtime: Option<BedtimeWindow>,
+    /// Apps the child may use. The model records the list;
+    /// whether an empty list means "all" or "none" is an
+    /// enforcement decision for the backend, not invented
+    /// here.
+    pub allowed_apps: Vec<String>,
+    pub blocked_categories: Vec<String>,
+    pub web_filter_enabled: bool,
+    pub activity_reporting: bool,
+}
+
+impl ChildProfile {
+    /// A new profile with the safe defaults: web filter and
+    /// local activity reporting on, no limits set yet.
+    pub fn new(name: &str, age_band: AgeBand) -> Result<ChildProfile, FamilyError> {
+        let child = ChildProfile {
+            name: name.to_string(),
+            age_band,
+            screen_time_daily_limit_mins: None,
+            bedtime: None,
+            allowed_apps: Vec::new(),
+            blocked_categories: Vec::new(),
+            web_filter_enabled: true,
+            activity_reporting: true,
+        };
+        child.validate()?;
+        Ok(child)
+    }
+
+    pub fn validate(&self) -> Result<(), FamilyError> {
+        if !valid_name(&self.name) {
+            return Err(FamilyError::InvalidName(self.name.clone()));
+        }
+        if let Some(limit) = self.screen_time_daily_limit_mins {
+            if limit > MAX_SCREEN_TIME_MINS {
+                return Err(FamilyError::InvalidScreenTime(limit));
+            }
+        }
+        if let Some(bedtime) = self.bedtime {
+            bedtime.validate()?;
+        }
+        validate_list(&self.allowed_apps, MAX_ALLOWED_APPS, "allowed apps")?;
+        validate_list(
+            &self.blocked_categories,
+            MAX_BLOCKED_CATEGORIES,
+            "blocked categories",
+        )?;
+        Ok(())
+    }
+
+    /// Minutes left today given backend-supplied usage;
+    /// `None` when no daily limit is set. Never negative:
+    /// over-limit usage reports zero remaining.
+    pub fn remaining_minutes(&self, used_mins: u32) -> Option<u32> {
+        self.screen_time_daily_limit_mins
+            .map(|limit| limit.saturating_sub(used_mins))
+    }
+
+    /// Whether `hour` (0..=23) is inside this child's
+    /// bedtime window; `false` when no bedtime is set.
+    pub fn is_within_bedtime(&self, hour: u8) -> bool {
+        self.bedtime.map(|b| b.is_within(hour)).unwrap_or(false)
+    }
+
+    pub fn is_category_blocked(&self, category: &str) -> bool {
+        self.blocked_categories.iter().any(|c| c == category)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilySettings {
+    pub children: Vec<ChildProfile>,
+    pub require_parent_approval_for_purchases: bool,
+}
+
+impl Default for FamilySettings {
+    fn default() -> Self {
+        FamilySettings {
+            children: Vec::new(),
+            require_parent_approval_for_purchases: true,
+        }
+    }
+}
+
+impl FamilySettings {
+    pub fn validate(&self) -> Result<(), FamilyError> {
+        if self.children.len() > MAX_CHILDREN {
+            return Err(FamilyError::TooManyChildren);
+        }
+        for (i, child) in self.children.iter().enumerate() {
+            child.validate()?;
+            if self.children[..i]
+                .iter()
+                .any(|c| c.name.to_lowercase() == child.name.to_lowercase())
+            {
+                return Err(FamilyError::DuplicateChild(child.name.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Child names are unique case-insensitively, so "Sam"
+    /// and "sam" cannot become two confusing profiles.
+    pub fn add_child(&mut self, child: ChildProfile) -> Result<(), FamilyError> {
+        child.validate()?;
+        if self
+            .children
+            .iter()
+            .any(|c| c.name.to_lowercase() == child.name.to_lowercase())
+        {
+            return Err(FamilyError::DuplicateChild(child.name));
+        }
+        if self.children.len() >= MAX_CHILDREN {
+            return Err(FamilyError::TooManyChildren);
+        }
+        self.children.push(child);
+        Ok(())
+    }
+
+    pub fn remove_child(&mut self, name: &str) -> Result<ChildProfile, FamilyError> {
+        let idx = self
+            .children
+            .iter()
+            .position(|c| c.name == name)
+            .ok_or_else(|| FamilyError::UnknownChild(name.into()))?;
+        Ok(self.children.remove(idx))
+    }
+
+    pub fn child(&self, name: &str) -> Option<&ChildProfile> {
+        self.children.iter().find(|c| c.name == name)
+    }
+
+    /// Minutes left today for the named child given
+    /// backend-supplied usage; the inner `None` means the
+    /// child has no daily limit.
+    pub fn remaining_minutes(
+        &self,
+        name: &str,
+        used_mins: u32,
+    ) -> Result<Option<u32>, FamilyError> {
+        let child = self
+            .child(name)
+            .ok_or_else(|| FamilyError::UnknownChild(name.into()))?;
+        Ok(child.remaining_minutes(used_mins))
+    }
+
+    /// Bounded by the caps above: the largest valid settings
+    /// serialize well under `MAX_TEXT_BYTES`.
+    pub fn to_text(&self) -> String {
+        let mut lines = vec![format!(
+            "family.require_parent_approval_for_purchases={}",
+            self.require_parent_approval_for_purchases
+        )];
+        for child in &self.children {
+            let limit = child
+                .screen_time_daily_limit_mins
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "-".into());
+            let bedtime = child
+                .bedtime
+                .map(|b| format!("{}-{}", b.start_hour, b.end_hour))
+                .unwrap_or_else(|| "-".into());
+            let allowed = child
+                .allowed_apps
+                .iter()
+                .map(|a| esc(a))
+                .collect::<Vec<_>>()
+                .join(";");
+            let blocked = child
+                .blocked_categories
+                .iter()
+                .map(|c| esc(c))
+                .collect::<Vec<_>>()
+                .join(";");
+            lines.push(format!(
+                "family.child={}:{}:{}:{}:{}:{}:{}:{}",
+                esc(&child.name),
+                child.age_band.slug(),
+                limit,
+                bedtime,
+                child.web_filter_enabled,
+                child.activity_reporting,
+                allowed,
+                blocked
+            ));
+        }
+        lines.join("\n")
+    }
+
+    pub fn from_text(text: &str) -> Result<(FamilySettings, usize), FamilyError> {
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(FamilyError::TextTooLong(text.len()));
+        }
+        let mut settings = FamilySettings::default();
+        let mut skipped = 0usize;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let ok = (|| {
+                let (key, value) = line.split_once('=')?;
+                match key {
+                    "family.require_parent_approval_for_purchases" => {
+                        settings.require_parent_approval_for_purchases = parse_bool(value)?;
+                        Some(())
+                    }
+                    "family.child" => {
+                        let parts: Vec<&str> = value.split(':').collect();
+                        if parts.len() != 8 {
+                            return None;
+                        }
+                        let bedtime = if parts[3] == "-" {
+                            None
+                        } else {
+                            let (start, end) = parts[3].split_once('-')?;
+                            Some(BedtimeWindow::new(start.parse().ok()?, end.parse().ok()?).ok()?)
+                        };
+                        let child = ChildProfile {
+                            name: unesc(parts[0]),
+                            age_band: AgeBand::from_slug(parts[1])?,
+                            screen_time_daily_limit_mins: if parts[2] == "-" {
+                                None
+                            } else {
+                                Some(parts[2].parse().ok()?)
+                            },
+                            bedtime,
+                            allowed_apps: parse_list(parts[6]),
+                            blocked_categories: parse_list(parts[7]),
+                            web_filter_enabled: parse_bool(parts[4])?,
+                            activity_reporting: parse_bool(parts[5])?,
+                        };
+                        settings.add_child(child).ok()?;
+                        Some(())
+                    }
+                    _ => None,
+                }
+            })();
+            if ok.is_none() {
+                skipped += 1;
+            }
+        }
+        Ok((settings, skipped))
+    }
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_list(s: &str) -> Vec<String> {
+    if s.is_empty() {
+        Vec::new()
+    } else {
+        s.split(';').map(unesc).collect()
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace(':', "%3A")
+        .replace(';', "%3B")
+        .replace('=', "%3D")
+        .replace('\n', "%0A")
+}
+
+fn unesc(s: &str) -> String {
+    s.replace("%0A", "\n")
+        .replace("%3D", "=")
+        .replace("%3B", ";")
+        .replace("%3A", ":")
+        .replace("%25", "%")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn child(name: &str) -> ChildProfile {
+        ChildProfile::new(name, AgeBand::Under13).unwrap()
+    }
+
+    #[test]
+    fn defaults_are_safe() {
+        let settings = FamilySettings::default();
+        assert!(settings.children.is_empty());
+        assert!(settings.require_parent_approval_for_purchases);
+        let c = child("Sam");
+        assert!(c.web_filter_enabled);
+        assert!(c.activity_reporting);
+        assert_eq!(c.screen_time_daily_limit_mins, None);
+        assert_eq!(c.bedtime, None);
+        assert_eq!(
+            AgeBand::from_slug(AgeBand::Teen.slug()),
+            Some(AgeBand::Teen)
+        );
+        assert_eq!(AgeBand::from_slug("adult"), None);
+    }
+
+    #[test]
+    fn validation_refusals() {
+        assert!(matches!(
+            ChildProfile::new("", AgeBand::Teen),
+            Err(FamilyError::InvalidName(_))
+        ));
+        assert!(matches!(
+            ChildProfile::new(&"x".repeat(MAX_NAME_LEN + 1), AgeBand::Teen),
+            Err(FamilyError::InvalidName(_))
+        ));
+        assert!(matches!(
+            BedtimeWindow::new(24, 7),
+            Err(FamilyError::InvalidHour(24))
+        ));
+        assert!(matches!(
+            BedtimeWindow::new(21, 24),
+            Err(FamilyError::InvalidHour(24))
+        ));
+        let mut settings = FamilySettings::default();
+        settings.add_child(child("Sam")).unwrap();
+        assert!(matches!(
+            settings.add_child(child("sam")),
+            Err(FamilyError::DuplicateChild(_))
+        ));
+        assert!(matches!(
+            settings.remove_child("Jo"),
+            Err(FamilyError::UnknownChild(_))
+        ));
+        let mut over = child("Jo");
+        over.screen_time_daily_limit_mins = Some(MAX_SCREEN_TIME_MINS + 1);
+        assert!(matches!(
+            settings.add_child(over),
+            Err(FamilyError::InvalidScreenTime(_))
+        ));
+        let mut dup = child("Jo");
+        dup.allowed_apps = vec!["Paint".into(), "Paint".into()];
+        assert!(matches!(
+            settings.add_child(dup),
+            Err(FamilyError::DuplicateEntry(_))
+        ));
+        let mut many = child("Jo");
+        many.blocked_categories = (0..=MAX_BLOCKED_CATEGORIES)
+            .map(|i| format!("cat{i}"))
+            .collect();
+        assert!(matches!(
+            settings.add_child(many),
+            Err(FamilyError::ListFull(_))
+        ));
+    }
+
+    #[test]
+    fn bedtime_wrap_and_remaining_minutes() {
+        let mut c = child("Sam");
+        c.bedtime = Some(BedtimeWindow::new(21, 7).unwrap());
+        assert!(c.is_within_bedtime(21));
+        assert!(c.is_within_bedtime(23));
+        assert!(c.is_within_bedtime(0));
+        assert!(c.is_within_bedtime(6));
+        assert!(!c.is_within_bedtime(7));
+        assert!(!c.is_within_bedtime(12));
+        assert!(!c.is_within_bedtime(20));
+        assert!(!c.is_within_bedtime(24));
+        let nap = BedtimeWindow::new(13, 15).unwrap();
+        assert!(nap.is_within(14));
+        assert!(!nap.is_within(15));
+        assert!(!BedtimeWindow::new(21, 21).unwrap().is_within(21));
+
+        assert_eq!(c.remaining_minutes(30), None);
+        c.screen_time_daily_limit_mins = Some(120);
+        assert_eq!(c.remaining_minutes(45), Some(75));
+        assert_eq!(c.remaining_minutes(200), Some(0));
+        let mut settings = FamilySettings::default();
+        settings.add_child(c).unwrap();
+        assert_eq!(settings.remaining_minutes("Sam", 45).unwrap(), Some(75));
+        assert!(settings.remaining_minutes("Jo", 0).is_err());
+    }
+
+    #[test]
+    fn text_round_trip_and_bounds() {
+        let mut settings = FamilySettings::default();
+        let mut c = child("Sam");
+        c.screen_time_daily_limit_mins = Some(120);
+        c.bedtime = Some(BedtimeWindow::new(21, 7).unwrap());
+        c.allowed_apps = vec!["Paint".into(), "Reader: Kids".into()];
+        c.blocked_categories = vec!["gambling".into()];
+        settings.add_child(c).unwrap();
+        settings
+            .add_child(ChildProfile::new("Jo", AgeBand::Teen).unwrap())
+            .unwrap();
+        let (parsed, skipped) = FamilySettings::from_text(&settings.to_text()).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(parsed, settings);
+        let (parsed, skipped) =
+            FamilySettings::from_text("family.child=Sam:under-13:-:-:true:true::\ngarbage")
+                .unwrap();
+        assert_eq!(parsed.children.len(), 1);
+        assert_eq!(skipped, 1);
+        assert!(FamilySettings::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
+    }
+}

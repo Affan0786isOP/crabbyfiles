@@ -1,5 +1,5 @@
 //! Settings core page catalog (LEAP 3, 2026-12-17; complete-OS
-//! later pages added 2026-12-18): the 52 core
+//! later pages added 2026-12-18): the 59 core
 //! pages, grouped into the eleven Windows-Settings-familiar
 //! bundles, each mapped to the surface that actually backs it —
 //! a core [`Category`] page (live backend rows), a registered
@@ -180,7 +180,7 @@ impl BackendStatus {
     }
 }
 
-/// One of the 52 core pages.
+/// One of the 59 core pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CorePage {
     /// Stable dotted id, e.g. `system.display`.
@@ -243,10 +243,10 @@ const fn sibling_page(
     }
 }
 
-/// The 52 core pages (42 launch + 10 complete-OS later pages).
+/// The 59 core pages (42 launch + 17 complete-OS later pages).
 /// Order is sidebar order within each bundle.
 pub const CORE_PAGES: &[CorePage] = &[
-    // System (12)
+    // System (14)
     page(
         "system.display",
         B::System,
@@ -355,6 +355,24 @@ pub const CORE_PAGES: &[CorePage] = &[
         Stored,
         "registry regedit configuration tree keys values export import",
     ),
+    page(
+        "system.power-options",
+        B::System,
+        "Power Options",
+        C::Power,
+        Some("power_plans"),
+        Stored,
+        "power plan sleep hibernate screen timeout battery powercfg",
+    ),
+    page(
+        "system.graphics-diagnostic",
+        B::System,
+        "Graphics Diagnostic",
+        C::Display,
+        Some("graphics_diag"),
+        Stored,
+        "dxdiag graphics diagnostics gpu driver display adapter report",
+    ),
     // Devices (6)
     page(
         "devices.bluetooth",
@@ -409,7 +427,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         Stored,
         "icc profile color management calibrate display printer rendering intent",
     ),
-    // Network (3)
+    // Network (5)
     page(
         "network.wifi-ethernet",
         B::Network,
@@ -437,7 +455,25 @@ pub const CORE_PAGES: &[CorePage] = &[
         Stored,
         "hotspot tethering data usage limit metered",
     ),
-    // Personalization (5)
+    page(
+        "network.remote",
+        B::Network,
+        "Remote Settings",
+        C::Network,
+        Some("remote"),
+        Stored,
+        "remote desktop remote assistance allow remote connections rdp",
+    ),
+    page(
+        "network.phone-modem",
+        B::Network,
+        "Phone and Modem",
+        C::Network,
+        Some("phone_modem"),
+        Stored,
+        "phone modem dialing rules area code telephon",
+    ),
+    // Personalization (6)
     page(
         "personalization.theme",
         B::Personalization,
@@ -482,6 +518,15 @@ pub const CORE_PAGES: &[CorePage] = &[
         Some("fonts"),
         Stored,
         "fonts install font preview typefaces families hide",
+    ),
+    page(
+        "personalization.explorer-options",
+        B::Personalization,
+        "File Explorer Options",
+        C::Personalization,
+        Some("explorer_options"),
+        Stored,
+        "folder options file explorer show hidden files extensions single click",
     ),
     // Apps (6)
     page(
@@ -537,7 +582,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         Stored,
         "scheduled tasks cron trigger logon boot timer automation",
     ),
-    // Accounts (3)
+    // Accounts (4)
     page(
         "accounts.users",
         B::Accounts,
@@ -564,6 +609,15 @@ pub const CORE_PAGES: &[CorePage] = &[
         Some("accounts"),
         Stored,
         "sync email family agent access permissions",
+    ),
+    page(
+        "accounts.family-safety",
+        B::Accounts,
+        "Family Safety",
+        C::Users,
+        Some("family"),
+        Stored,
+        "family safety parental controls child account screen time limits",
     ),
     // Time & language (2)
     page(
@@ -603,7 +657,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         Mixed,
         "capture recording overlay fps screenshots",
     ),
-    // Accessibility (4)
+    // Accessibility (5)
     page(
         "accessibility.vision",
         B::Accessibility,
@@ -639,6 +693,15 @@ pub const CORE_PAGES: &[CorePage] = &[
         Some("charmap"),
         Stored,
         "character map charmap unicode symbols special characters copy glyph",
+    ),
+    page(
+        "accessibility.speech-recognition",
+        B::Accessibility,
+        "Speech Recognition",
+        C::Accessibility,
+        Some("speech"),
+        Stored,
+        "speech recognition voice control dictation microphone setup",
     ),
     // Privacy & security (5)
     page(
@@ -820,9 +883,9 @@ pub fn search_pages(query: &str) -> Vec<&'static CorePage> {
 /// as a self-audit. Returns every violation found (empty = ok).
 pub fn audit_catalog() -> Vec<String> {
     let mut problems = Vec::new();
-    if CORE_PAGES.len() != 52 {
+    if CORE_PAGES.len() != 59 {
         problems.push(format!(
-            "expected 52 core pages, found {}",
+            "expected 59 core pages, found {}",
             CORE_PAGES.len()
         ));
     }
@@ -1152,7 +1215,7 @@ mod tests {
 
     #[test]
     fn catalog_is_complete_and_consistent() {
-        assert_eq!(CORE_PAGES.len(), 52);
+        assert_eq!(CORE_PAGES.len(), 59);
         assert_eq!(audit_catalog(), Vec::<String>::new());
     }
 
