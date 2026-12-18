@@ -523,6 +523,7 @@ enum Action {
     HistoryRemove(String),
     BookmarkRemove(u64),
     ReadingOpen(u64),
+    ReadingSnapshot(u64),
     ReadingToggleRead(u64),
     ReadingRemove(u64),
     ReadingEdit(u64),
@@ -608,6 +609,10 @@ struct App {
     menu_open: bool,
     clear_dialog: Option<ClearSelection>,
     reader_open: bool,
+    /// Offline snapshot open in the reader overlay (Leap-18):
+    /// (title, source label, paragraphs). Cleared on close /
+    /// navigate; the live page reader is used when None.
+    snapshot_reader: Option<(String, String, Vec<String>)>,
     autofill_open: bool,
     autofill: AutofillProfile,
     reader_prefs: ReaderPrefs,
@@ -805,6 +810,7 @@ impl App {
             menu_open: false,
             clear_dialog: None,
             reader_open: false,
+            snapshot_reader: None,
             autofill_open: false,
             autofill: AutofillProfile::default(),
             reader_prefs: ReaderPrefs::default(),
@@ -891,8 +897,16 @@ impl App {
             &paragraphs,
             now_secs(),
         ) {
-            Some((_, meta)) => {
-                self.status = if meta.reading_minutes > 0 {
+            Some((id, meta)) => {
+                let has_snapshot = self.reading_list.snapshot_for(id).is_some();
+                self.status = if has_snapshot {
+                    format!(
+                        "{} \u{b7} {} {}",
+                        self.tr("snapshot_saved"),
+                        meta.reading_minutes.max(1),
+                        self.tr("min_read")
+                    )
+                } else if meta.reading_minutes > 0 {
                     format!(
                         "{} \u{b7} {} {} \u{b7} {}",
                         self.tr("saved_with_tags"),
@@ -1214,6 +1228,7 @@ impl App {
         self.page_scroll_boxes.clear();
         self.scroll_drag = None;
         self.reader_open = false;
+        self.snapshot_reader = None;
         self.page_scroll = 0.0;
         self.page_scroll_x = 0.0;
         self.menu_open = false;
@@ -1275,7 +1290,19 @@ impl App {
         let override_dir =
             std::env::var_os("CRABBY_BROWSER_DOWNLOADS").map(std::path::PathBuf::from);
         let dir = downloads_dir(override_dir.as_deref());
-        match save_download(&dir, &filename, &fetched.bytes) {
+        // Leap-18 streaming writer: chunked append to the
+        // stable .part, size+SHA-256 verified at publish.
+        // (The fetch above is still whole-body; the write /
+        // resume layer streams -- see GAPS.)
+        let streamed = (|| -> std::io::Result<std::path::PathBuf> {
+            let mut part = PartDownload::begin(&dir, &filename)?;
+            for chunk in fetched.bytes.chunks(64 * 1024) {
+                part.write_chunk(chunk)?;
+            }
+            let (path, _digest) = part.finish(Some(total), Some(&digest))?;
+            Ok(path)
+        })();
+        match streamed {
             Ok(path) => {
                 self.downloads
                     .complete_verified(id, total, &path.to_string_lossy(), Some(&digest));
@@ -1914,6 +1941,7 @@ impl App {
         };
         if let Some(url) = moved {
             self.reader_open = false;
+            self.snapshot_reader = None;
             self.page_scroll = 0.0;
             self.page_scroll_x = 0.0;
             if url.starts_with("crabby://") {
@@ -2812,6 +2840,7 @@ impl App {
                 self.session.activate(i);
                 self.restore_scroll();
                 self.reader_open = false;
+                self.snapshot_reader = None;
                 self.sync_address();
                 self.refresh_find();
             }
@@ -3117,10 +3146,14 @@ impl App {
                 self.find.clear();
             }
             Action::ReaderOpen => {
+                self.snapshot_reader = None;
                 self.reader_open = true;
                 self.reader_scroll = 0.0;
             }
-            Action::ReaderClose => self.reader_open = false,
+            Action::ReaderClose => {
+                self.reader_open = false;
+                self.snapshot_reader = None;
+            }
             Action::AutofillClose => self.autofill_open = false,
             Action::PrintOpen => {
                 self.print_open = true;
@@ -3241,6 +3274,36 @@ impl App {
             Action::ClearReadReading => {
                 let n = self.reading_list.clear_read();
                 self.status = format!("Cleared {n} read item(s) from the reading list");
+            }
+            Action::ReadingSnapshot(id) => {
+                // Leap-18: reopen the captured article offline
+                // in the reader overlay; no fetch happens.
+                let opened = self
+                    .reading_list
+                    .items()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .and_then(|item| {
+                        item.snapshot.as_ref().map(|snap| {
+                            (
+                                item.title.clone(),
+                                format!("{} \u{b7} {}", self.tr("offline_snapshot"), item.host()),
+                                snap.paragraphs.clone(),
+                            )
+                        })
+                    });
+                match opened {
+                    Some(reader) => {
+                        self.snapshot_reader = Some(reader);
+                        self.reader_open = true;
+                        self.reader_scroll = 0.0;
+                        self.reading_list.mark_read(id, now_secs());
+                        self.status = self.tr("offline_snapshot");
+                    }
+                    None => {
+                        self.status = "No offline snapshot for this item".into();
+                    }
+                }
             }
             Action::ReadingEdit(id) => self.open_reading_editor(id),
             Action::GroupEdit(id) => self.open_group_editor(id),
@@ -3613,6 +3676,7 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
                 .unwrap_or_else(|| app.tr("all_tags")),
             Role::ToggleButton,
         ),
+        Action::ReadingSnapshot(_) => (app.tr("read_offline"), Role::Button),
         Action::ReadingImport => (app.tr("import"), Role::Button),
         Action::ReadingExport => (app.tr("export"), Role::Button),
         Action::SuggestionRow(index) => (
@@ -3755,19 +3819,21 @@ fn draw_script_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f3
     );
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 28.0, app.rtl()),
         &app.tr("page_dialog"),
-        rect.x() + 28.0,
         rect.y() + 40.0,
         17.0,
         t.text,
     );
     let host_label = text.fit(&host, 12.0, rect.width() - 56.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 28.0, app.rtl()),
         &host_label,
-        rect.x() + 28.0,
         rect.y() + 62.0,
         12.0,
         t.text_muted,
@@ -3799,26 +3865,28 @@ fn draw_script_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f3
     }
     for (i, line) in lines.iter().enumerate() {
         let shown = text.fit(line, 14.0, rect.width() - 56.0);
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 28.0, app.rtl()),
             &shown,
-            rect.x() + 28.0,
             rect.y() + 96.0 + i as f32 * 22.0,
             14.0,
             t.text,
         );
     }
     if queued > 1 {
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 28.0, app.rtl()),
             &format!("{} more dialog(s) queued", queued - 1),
-            rect.x() + 28.0,
             rect.bottom() - 28.0,
             12.0,
             t.text_muted,
         );
     }
-    let ok = Rect::new(rect.right() - 140.0, rect.bottom() - 60.0, 112.0, 38.0);
+    let ok = rm(dialog_buttons(mr(rect), app.rtl()).primary);
     button(
         app,
         text,
@@ -4897,10 +4965,67 @@ fn column(content: Rect, max_w: f32) -> Rect {
     )
 }
 
+// ----- Leap-18 RTL mirroring helpers (pure planner in
+// `mirror.rs`; LTR resolution is the old coordinates) -----
+fn mr(r: Rect) -> MRect {
+    MRect::new(r.x(), r.y(), r.width(), r.height())
+}
+fn rm(m: MRect) -> Rect {
+    Rect::new(m.x, m.y, m.w, m.h)
+}
+/// Rect anchored to the trailing edge (`inset` from it).
+fn trailing_rect(container: Rect, inset: f32, y: f32, w: f32, h: f32, rtl: bool) -> Rect {
+    rm(mirror_trailing(mr(container), inset, y, w, h, rtl))
+}
+/// Rect anchored to the leading edge (`inset` from it).
+fn leading_rect(container: Rect, inset: f32, y: f32, w: f32, h: f32, rtl: bool) -> Rect {
+    rm(mirror_leading(mr(container), inset, y, w, h, rtl))
+}
+/// Draw text at a logical anchor (start- or end-aligned).
+fn draw_anchor(
+    text: &Text,
+    p: &mut Painter,
+    anchor: TextAnchor,
+    s: &str,
+    baseline: f32,
+    size: f32,
+    color: Color,
+) {
+    if anchor.align_right {
+        text.draw_right(p, s, anchor.x, baseline, size, color);
+    } else {
+        text.draw(p, s, anchor.x, baseline, size, color);
+    }
+}
+
+/// Thumbnail tile color from a hue (Leap-18): muted HSL so
+/// tiles read as site marks in Light/Dark/Glass alike.
+fn hue_color(hue: u16) -> Color {
+    let h = (hue % 360) as f32 / 60.0;
+    let (s_, l) = (0.45f32, 0.42f32);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s_;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    Color::rgb(
+        ((r + m) * 255.0) as u8,
+        ((g + m) * 255.0) as u8,
+        ((b + m) * 255.0) as u8,
+    )
+}
+
 fn page_title(app: &App, text: &Text, p: &mut Painter, col: Rect, title: &str, sub: &str) -> f32 {
     let t = app.theme;
-    text.draw(p, title, col.x(), col.y() + 52.0, 28.0, t.text);
-    text.draw(p, sub, col.x(), col.y() + 78.0, 13.5, t.text_muted);
+    let anchor = text_start(mr(col), 0.0, app.rtl());
+    draw_anchor(text, p, anchor, title, col.y() + 52.0, 28.0, t.text);
+    draw_anchor(text, p, anchor, sub, col.y() + 78.0, 13.5, t.text_muted);
     col.y() + 98.0
 }
 
@@ -5106,34 +5231,39 @@ fn list_row(
         rect.contains(app.hover),
         false,
     );
+    // Leap-18: icon/title/meta mirror as one logical row.
+    let layout = mirror_row_layout(mr(rect), reserve_right, app.rtl());
     icon_globe(
         p,
-        Point::new(rect.x() + 24.0, rect.center().y),
+        Point::new(layout.icon_cx, rect.center().y),
         9.0,
         t.text_muted,
     );
-    let title = text.fit(title, 14.0, rect.width() - reserve_right);
-    text.draw(
+    let title = text.fit(title, 14.0, layout.text_w);
+    draw_anchor(
+        text,
         p,
+        layout.title,
         &title,
-        rect.x() + 44.0,
         rect.center().y - 2.0,
         14.0,
         t.text,
     );
-    let sub = text.fit(sub, 12.0, rect.width() - reserve_right);
-    text.draw(
+    let sub = text.fit(sub, 12.0, layout.text_w);
+    draw_anchor(
+        text,
         p,
+        layout.title,
         &sub,
-        rect.x() + 44.0,
         rect.center().y + 16.0,
         12.0,
         t.text_faint,
     );
-    text.draw_right(
+    draw_anchor(
+        text,
         p,
+        layout.meta,
         meta,
-        rect.right() - 52.0,
         rect.center().y + 4.5,
         12.0,
         t.text_muted,
@@ -5161,9 +5291,10 @@ fn manager_search(
         if app.manager_focused { 2.0 } else { 1.0 },
         if app.manager_focused { CRAB } else { t.border },
     );
+    let rtl = app.rtl();
     icon_search(
         p,
-        Point::new(rect.x() + 22.0, rect.center().y),
+        Point::new(leading_icon_cx(mr(rect), 22.0, rtl), rect.center().y),
         8.0,
         t.text_muted,
     );
@@ -5173,19 +5304,21 @@ fn manager_search(
         (app.manager_query.clone(), t.text)
     };
     let fitted = text.fit(&shown_text, 14.0, rect.width() - 220.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 42.0, rtl),
         &fitted,
-        rect.x() + 42.0,
         rect.center().y + 5.0,
         14.0,
         color,
     );
     if !app.manager_query.is_empty() {
-        text.draw_right(
+        draw_anchor(
+            text,
             p,
+            text_end(mr(rect), 16.0, rtl),
             &format!("{shown} of {total}"),
-            rect.right() - 16.0,
             rect.center().y + 5.0,
             12.5,
             t.text_muted,
@@ -5200,7 +5333,7 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let col = column(content, 920.0);
     let title = app.tr("history");
     let mut y = page_title(app, text, p, col, &title, &app.tr("history_note"));
-    let clear_btn = Rect::new(col.right() - 170.0, content.y() + 30.0, 170.0, 36.0);
+    let clear_btn = trailing_rect(col, 0.0, content.y() + 30.0, 170.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -5286,7 +5419,15 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     for (title, url, visits, visited) in rows {
         let label = history_day_label(visited, now);
         if label != last_label {
-            text.draw(p, label, col.x() + 18.0, y + 20.0, 12.5, t.text_muted);
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(col), 18.0, app.rtl()),
+                label,
+                y + 20.0,
+                12.5,
+                t.text_muted,
+            );
             y += 30.0;
             last_label = label;
         }
@@ -5297,10 +5438,10 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             format!("{visits} visits")
         };
         list_row(app, text, p, rect, &title, &url, &meta, 260.0);
-        let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
+        let remove = trailing_rect(rect, 14.0, rect.center().y - 13.0, 26.0, 26.0, app.rtl());
         icon_x(p, remove.center(), 5.0, t.text_faint);
-        hit(app, remove, Action::HistoryRemove(url.clone()));
-        hit(app, rect, Action::HistoryOpen(url));
+        hit(app, rect, Action::HistoryOpen(url.clone()));
+        hit(app, remove, Action::HistoryRemove(url));
         y += 56.0;
     }
 }
@@ -5365,10 +5506,10 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
             folder
         };
         list_row(app, text, p, rect, &title, &url, &meta, 260.0);
-        let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
+        let remove = trailing_rect(rect, 14.0, rect.center().y - 13.0, 26.0, 26.0, app.rtl());
         icon_x(p, remove.center(), 5.0, t.text_faint);
-        hit(app, remove, Action::BookmarkRemove(id));
         hit(app, rect, Action::Bookmark(url));
+        hit(app, remove, Action::BookmarkRemove(id));
         y += 56.0;
     }
 }
@@ -5379,7 +5520,8 @@ fn filter_chip(
     app: &mut App,
     text: &Text,
     p: &mut Painter,
-    x: f32,
+    col: Rect,
+    cursor: f32,
     y: f32,
     label: &str,
     selected: bool,
@@ -5387,7 +5529,8 @@ fn filter_chip(
 ) -> f32 {
     let t = app.theme;
     let width = text.width(label, 12.5) + 28.0;
-    let rect = Rect::new(x, y, width, 32.0);
+    // Leap-18: chips flow from the leading edge.
+    let rect = rm(mirror_flow(mr(col), cursor, y, width, 32.0, app.rtl()));
     if selected {
         p.rounded_rect(rect, 16.0, CRAB);
         text.draw_center(
@@ -5428,7 +5571,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
     let title = app.tr("reading_list");
     let mut y = page_title(app, text, p, col, &title, &app.tr("reading_note"));
     // Header actions: import/export (Netscape HTML) + clear read.
-    let clear_btn = Rect::new(col.right() - 150.0, content.y() + 30.0, 150.0, 36.0);
+    let clear_btn = trailing_rect(col, 0.0, content.y() + 30.0, 150.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -5438,7 +5581,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         false,
         Action::ClearReadReading,
     );
-    let export_btn = Rect::new(col.right() - 246.0, content.y() + 30.0, 88.0, 36.0);
+    let export_btn = trailing_rect(col, 158.0, content.y() + 30.0, 88.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -5448,7 +5591,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         false,
         Action::ReadingExport,
     );
-    let import_btn = Rect::new(col.right() - 342.0, content.y() + 30.0, 88.0, 36.0);
+    let import_btn = trailing_rect(col, 254.0, content.y() + 30.0, 88.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -5462,7 +5605,16 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
     let unread = app.reading_list.unread_count();
     // One composed query: search + tag chip + unread toggle +
     // sort order (backend, Leap-15).
-    let filtered: Vec<(u64, String, String, Vec<String>, bool, String)> = app
+    let filtered: Vec<(
+        u64,
+        String,
+        String,
+        Vec<String>,
+        bool,
+        String,
+        Thumbnail,
+        Option<usize>,
+    )> = app
         .reading_list
         .search_filtered_sorted(
             &app.manager_query.clone(),
@@ -5479,6 +5631,8 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
                 i.tags.clone(),
                 i.is_unread(),
                 i.note.clone(),
+                thumbnail_for(i),
+                i.snapshot.as_ref().map(|snap| snap.reading_minutes()),
             )
         })
         .collect();
@@ -5495,12 +5649,13 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
     // Filter bar: sort cycle, unread-only toggle, tag chips
     // (All + the most-used tags; the selected tag filters).
     {
-        let mut x = col.x();
+        let mut x = 0.0f32; // logical cursor from the leading edge
         let sort_label = format!("{}: {}", app.tr("sort"), app.reading_sort.label());
         x += filter_chip(
             app,
             text,
             p,
+            col,
             x,
             y,
             &sort_label,
@@ -5511,6 +5666,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             app,
             text,
             p,
+            col,
             x,
             y,
             &app.tr("unread_only"),
@@ -5521,6 +5677,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             app,
             text,
             p,
+            col,
             x,
             y,
             &app.tr("all_tags"),
@@ -5542,7 +5699,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         for (tag, count) in tags.into_iter().take(6) {
             let label = format!("#{tag} ({count})");
             let width = text.width(&label, 12.5) + 28.0;
-            if x + width > col.right() {
+            if x + width > col.width() {
                 break;
             }
             let selected = app.reading_tag.as_deref() == Some(tag.as_str());
@@ -5550,6 +5707,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
                 app,
                 text,
                 p,
+                col,
                 x,
                 y,
                 &label,
@@ -5585,10 +5743,11 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         return;
     }
     if unread > 0 {
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(col), 4.0, app.rtl()),
             &format!("{unread} {}", app.tr("unread").to_lowercase()),
-            col.x() + 4.0,
             y + 16.0,
             12.5,
             t.text_muted,
@@ -5596,12 +5755,11 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         y += 26.0;
     }
     let max_rows = (((content.bottom() - y - 24.0) / 56.0) as usize).clamp(1, 12);
-    let rows: Vec<(u64, String, String, Vec<String>, bool, String)> =
-        filtered.into_iter().take(max_rows).collect();
+    let rows: Vec<_> = filtered.into_iter().take(max_rows).collect();
     let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 56.0 + 12.0);
     card(p, app, list);
     y += 6.0;
-    for (id, title, url, tags, is_unread, note) in rows {
+    for (id, title, url, tags, is_unread, note, thumb, snap_minutes) in rows {
         let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 56.0);
         let mut sub = if tags.is_empty() {
             url.clone()
@@ -5613,6 +5771,15 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
                 .join(" ");
             format!("{url}  \u{b7}  {tag_text}")
         };
+        // Snapshot state before the note: it must survive
+        // truncation on long-note rows.
+        if let Some(minutes) = snap_minutes {
+            sub = format!(
+                "{sub}  \u{b7}  {} \u{b7} {minutes} {}",
+                app.tr("offline_snapshot"),
+                app.tr("min_read")
+            );
+        }
         if !note.is_empty() {
             sub = format!("{sub}  \u{b7}  {note}");
         }
@@ -5620,9 +5787,45 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             sub = format!("{sub}  \u{b7}  {}", app.tr("unread"));
         }
         // No meta column: the toggle button occupies that space
-        // and already labels the read state.
-        list_row(app, text, p, rect, &title, &sub, "", 340.0);
-        let edit = Rect::new(rect.right() - 274.0, rect.center().y - 15.0, 70.0, 30.0);
+        // and already labels the read state. Row hit registers
+        // first so the buttons painted over it win clicks.
+        let reserve = if snap_minutes.is_some() { 436.0 } else { 340.0 };
+        list_row(app, text, p, rect, &title, &sub, "", reserve);
+        hit(app, rect, Action::ReadingOpen(id));
+        // Leap-18 thumbnail tile over the row icon: generated
+        // site tile (initial + host hue), dot = snapshot held.
+        let tile = leading_rect(rect, 7.0, rect.center().y - 17.0, 34.0, 34.0, app.rtl());
+        p.rounded_rect(tile, 9.0, hue_color(thumb.hue));
+        text.draw_center(
+            p,
+            &thumb.initial.to_string(),
+            tile.center().x,
+            tile.center().y + 6.0,
+            16.0,
+            Color::WHITE,
+        );
+        if thumb.has_snapshot {
+            p.circle(Point::new(tile.right() - 4.0, tile.y() + 4.0), 4.0, GREEN);
+            p.circle_border(
+                Point::new(tile.right() - 4.0, tile.y() + 4.0),
+                4.0,
+                1.5,
+                Color::WHITE,
+            );
+        }
+        if snap_minutes.is_some() {
+            let offline = trailing_rect(rect, 282.0, rect.center().y - 15.0, 96.0, 30.0, app.rtl());
+            button(
+                app,
+                text,
+                p,
+                offline,
+                &app.tr("read_offline"),
+                false,
+                Action::ReadingSnapshot(id),
+            );
+        }
+        let edit = trailing_rect(rect, 204.0, rect.center().y - 15.0, 70.0, 30.0, app.rtl());
         button(
             app,
             text,
@@ -5632,7 +5835,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             false,
             Action::ReadingEdit(id),
         );
-        let toggle = Rect::new(rect.right() - 196.0, rect.center().y - 15.0, 140.0, 30.0);
+        let toggle = trailing_rect(rect, 56.0, rect.center().y - 15.0, 140.0, 30.0, app.rtl());
         let toggle_label = if is_unread {
             app.tr("mark_read")
         } else {
@@ -5647,10 +5850,9 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             false,
             Action::ReadingToggleRead(id),
         );
-        let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
+        let remove = trailing_rect(rect, 14.0, rect.center().y - 13.0, 26.0, 26.0, app.rtl());
         icon_x(p, remove.center(), 5.0, t.text_faint);
         hit(app, remove, Action::ReadingRemove(id));
-        hit(app, rect, Action::ReadingOpen(id));
         y += 56.0;
     }
 }
@@ -5660,7 +5862,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let col = column(content, 920.0);
     let title = app.tr("downloads");
     let mut y = page_title(app, text, p, col, &title, &app.tr("downloads_note"));
-    let clear_btn = Rect::new(col.right() - 190.0, content.y() + 30.0, 190.0, 36.0);
+    let clear_btn = trailing_rect(col, 0.0, content.y() + 30.0, 190.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -5753,12 +5955,20 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         );
         icon_download(
             p,
-            Point::new(rect.x() + 24.0, rect.y() + 26.0),
+            Point::new(leading_icon_cx(mr(rect), 24.0, app.rtl()), rect.y() + 26.0),
             10.0,
             t.text_muted,
         );
         let name = text.fit(&filename, 14.0, rect.width() - 340.0);
-        text.draw(p, &name, rect.x() + 44.0, rect.y() + 24.0, 14.0, t.text);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(rect), 44.0, app.rtl()),
+            &name,
+            rect.y() + 24.0,
+            14.0,
+            t.text,
+        );
         let warn = if is_executable_name(&filename) {
             "  ·  can run programs - only open if you trust the source"
         } else {
@@ -5769,20 +5979,23 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             None => format!("{size}  ·  {source}{warn}"),
         };
         let sub = text.fit(&sub_text, 12.0, rect.width() - 340.0);
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 44.0, app.rtl()),
             &sub,
-            rect.x() + 44.0,
             rect.y() + 43.0,
             12.0,
             t.text_faint,
         );
-        // Progress bar.
-        let bar = Rect::new(
-            rect.x() + 44.0,
+        // Progress bar (fills from the leading edge).
+        let bar = leading_rect(
+            rect,
+            44.0,
             rect.y() + 54.0,
             (rect.width() - 380.0).max(120.0),
             6.0,
+            app.rtl(),
         );
         p.rounded_rect(bar, 3.0, t.control_hover);
         if let Some(frac) = progress {
@@ -5792,21 +6005,24 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 DownloadState::Paused => t.text_faint,
                 _ => CRAB,
             };
-            p.rounded_rect(
-                Rect::new(bar.x(), bar.y(), (bar.width() * frac).max(6.0), 6.0),
-                3.0,
-                color,
-            );
+            let fill_w = (bar.width() * frac).max(6.0);
+            let fill_x = if app.rtl() {
+                bar.right() - fill_w
+            } else {
+                bar.x()
+            };
+            p.rounded_rect(Rect::new(fill_x, bar.y(), fill_w, 6.0), 3.0, color);
         }
         let state_color = match state {
             DownloadState::Complete => GREEN,
             DownloadState::Failed => t.danger,
             _ => t.text_muted,
         };
-        text.draw_right(
+        draw_anchor(
+            text,
             p,
+            text_end(mr(rect), 176.0, app.rtl()),
             state.label(),
-            rect.right() - 176.0,
             rect.y() + 30.0,
             13.0,
             state_color,
@@ -5817,7 +6033,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             } else {
                 "pause"
             });
-            let pause_btn = Rect::new(rect.right() - 160.0, rect.y() + 18.0, 72.0, 32.0);
+            let pause_btn = trailing_rect(rect, 88.0, rect.y() + 18.0, 72.0, 32.0, app.rtl());
             button(
                 app,
                 text,
@@ -5827,7 +6043,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 false,
                 Action::DownloadPauseResume(id),
             );
-            let cancel_btn = Rect::new(rect.right() - 80.0, rect.y() + 18.0, 68.0, 32.0);
+            let cancel_btn = trailing_rect(rect, 12.0, rect.y() + 18.0, 68.0, 32.0, app.rtl());
             button(
                 app,
                 text,
@@ -5853,18 +6069,16 @@ fn toggle_row(
     action: Action,
 ) {
     let t = app.theme;
+    let rtl = app.rtl();
+    let anchor = text_start(mr(rect), 0.0, rtl);
     let label = text.fit(label, 14.0, rect.width() - 110.0);
-    text.draw(p, &label, rect.x(), rect.y() + 20.0, 14.0, t.text);
+    draw_anchor(text, p, anchor, &label, rect.y() + 20.0, 14.0, t.text);
     let sub = text.fit(sub, 12.0, rect.width() - 110.0);
-    text.draw(p, &sub, rect.x(), rect.y() + 39.0, 12.0, t.text_muted);
-    let track = Rect::new(rect.right() - 52.0, rect.center().y - 12.0, 48.0, 24.0);
+    draw_anchor(text, p, anchor, &sub, rect.y() + 39.0, 12.0, t.text_muted);
+    let track = trailing_rect(rect, 4.0, rect.center().y - 12.0, 48.0, 24.0, rtl);
     p.rounded_rect(track, 12.0, if on { CRAB } else { t.control_hover });
     p.border(track, 12.0, 1.0, t.border);
-    let knob_x = if on {
-        track.right() - 13.0
-    } else {
-        track.x() + 13.0
-    };
+    let knob_x = toggle_knob_cx(mr(track), on, rtl);
     p.circle(Point::new(knob_x, track.center().y), 9.0, Color::WHITE);
     hit(app, rect, action);
 }
@@ -5881,9 +6095,8 @@ fn segmented<T: Copy + PartialEq>(
     let t = app.theme;
     p.rounded_rect(rect, 9.0, t.control);
     p.border(rect, 9.0, 1.0, t.border);
-    let seg_w = rect.width() / options.len() as f32;
     for (i, (value, label)) in options.iter().enumerate() {
-        let seg = Rect::new(rect.x() + i as f32 * seg_w, rect.y(), seg_w, rect.height());
+        let seg = rm(segment_rect(mr(rect), i, options.len(), app.rtl()));
         if *value == selected {
             suite::button_surface(
                 p,
@@ -5925,27 +6138,32 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     card(p, app, card1);
     icon_shield(
         p,
-        Point::new(card1.x() + 28.0, card1.y() + 30.0),
+        Point::new(
+            leading_icon_cx(mr(card1), 28.0, app.rtl()),
+            card1.y() + 30.0,
+        ),
         11.0,
         GREEN,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card1), 50.0, app.rtl()),
         &app.tr("tracking_protection"),
-        card1.x() + 50.0,
         card1.y() + 35.0,
         15.5,
         t.text,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card1), 50.0, app.rtl()),
         app.privacy.tracking_protection.description(),
-        card1.x() + 50.0,
         card1.y() + 56.0,
         13.0,
         t.text_muted,
     );
-    let seg = Rect::new(card1.right() - 356.0, card1.y() + 66.0, 332.0, 36.0);
+    let seg = trailing_rect(card1, 24.0, card1.y() + 66.0, 332.0, 36.0, app.rtl());
     segmented(
         app,
         text,
@@ -6016,23 +6234,25 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     // Search engine + clear data row.
     let card3 = Rect::new(col.x(), y, col.width(), 164.0);
     card(p, app, card3);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card3), 24.0, app.rtl()),
         &app.tr("search_engine"),
-        card3.x() + 24.0,
         card3.y() + 32.0,
         15.5,
         t.text,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card3), 24.0, app.rtl()),
         &app.tr("search_engine_desc"),
-        card3.x() + 24.0,
         card3.y() + 53.0,
         13.0,
         t.text_muted,
     );
-    let seg = Rect::new(card3.right() - 356.0, card3.y() + 28.0, 332.0, 36.0);
+    let seg = trailing_rect(card3, 24.0, card3.y() + 28.0, 332.0, 36.0, app.rtl());
     segmented(
         app,
         text,
@@ -6047,25 +6267,27 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::Engine,
     );
     // Language row: cycles en/es/fr/de/ar, persisted.
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card3), 24.0, app.rtl()),
         &app.tr("language"),
-        card3.x() + 24.0,
         card3.y() + 104.0,
         15.5,
         t.text,
     );
     let language_note = app.tr("language_note");
     let language_note = text.fit(&language_note, 13.0, card3.width() - 400.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card3), 24.0, app.rtl()),
         &language_note,
-        card3.x() + 24.0,
         card3.y() + 125.0,
         13.0,
         t.text_muted,
     );
-    let lang_btn = Rect::new(card3.right() - 356.0, card3.y() + 100.0, 332.0, 36.0);
+    let lang_btn = trailing_rect(card3, 24.0, card3.y() + 100.0, 332.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -6076,7 +6298,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::LanguageCycle,
     );
     y += 180.0;
-    let clear_btn = Rect::new(col.x(), y, 220.0, 38.0);
+    let clear_btn = leading_rect(col, 0.0, y, 220.0, 38.0, app.rtl());
     button(
         app,
         text,
@@ -6086,7 +6308,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         true,
         Action::ClearOpen,
     );
-    let perm_btn = Rect::new(col.x() + 236.0, y, 220.0, 38.0);
+    let perm_btn = leading_rect(col, 236.0, y, 220.0, 38.0, app.rtl());
     button(
         app,
         text,
@@ -6101,7 +6323,15 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         app.stores.cookie_count,
         human_bytes(app.stores.cache_bytes)
     );
-    text.draw(p, &stores, col.x() + 472.0, y + 24.0, 12.5, t.text_faint);
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(col), 472.0, app.rtl()),
+        &stores,
+        y + 24.0,
+        12.5,
+        t.text_faint,
+    );
 }
 
 /// Site permissions (Leap-9): per-kind defaults a new site
@@ -6139,31 +6369,44 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
     card(p, app, card1);
     icon_shield(
         p,
-        Point::new(card1.x() + 28.0, card1.y() + 24.0),
+        Point::new(
+            leading_icon_cx(mr(card1), 28.0, app.rtl()),
+            card1.y() + 24.0,
+        ),
         10.0,
         GREEN,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card1), 48.0, app.rtl()),
         &app.tr("perm_defaults"),
-        card1.x() + 48.0,
         card1.y() + 29.0,
         15.0,
         t.text,
     );
     for (i, row) in defaults.iter().enumerate() {
         let ry = card1.y() + 36.0 + i as f32 * 37.0;
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(card1), 24.0, app.rtl()),
             &app.tr(row.kind.i18n_key()),
-            card1.x() + 24.0,
             ry + 24.0,
             14.0,
             t.text,
         );
         let desc = text.fit(row.kind.description(), 12.0, card1.width() - 560.0);
-        text.draw(p, &desc, card1.x() + 190.0, ry + 24.0, 12.0, t.text_muted);
-        let seg = Rect::new(card1.right() - 356.0, ry + 2.0, 332.0, 33.0);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(card1), 190.0, app.rtl()),
+            &desc,
+            ry + 24.0,
+            12.0,
+            t.text_muted,
+        );
+        let seg = trailing_rect(card1, 24.0, ry + 2.0, 332.0, 33.0, app.rtl());
         segmented(app, text, p, seg, &options, row.decision, |d| {
             Action::PermDefault(row.kind, d)
         });
@@ -6171,9 +6414,17 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
     y += card1.height() + 14.0;
 
     // Sites card header + reset-all.
-    text.draw(p, &app.tr("perm_sites"), col.x(), y + 20.0, 15.0, t.text);
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(col), 0.0, app.rtl()),
+        &app.tr("perm_sites"),
+        y + 20.0,
+        15.0,
+        t.text,
+    );
     if !app.site_permissions.is_empty() {
-        let reset = Rect::new(col.right() - 190.0, y - 4.0, 190.0, 34.0);
+        let reset = trailing_rect(col, 0.0, y - 4.0, 190.0, 34.0, app.rtl());
         button(
             app,
             text,
@@ -6251,12 +6502,20 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
         );
         icon_globe(
             p,
-            Point::new(rect.x() + 22.0, rect.center().y),
+            Point::new(leading_icon_cx(mr(rect), 22.0, app.rtl()), rect.center().y),
             9.0,
             t.text_muted,
         );
         let origin = text.fit(&row.origin, 13.5, rect.width() - 640.0);
-        text.draw(p, &origin, rect.x() + 40.0, rect.y() + 21.0, 13.5, t.text);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(rect), 40.0, app.rtl()),
+            &origin,
+            rect.y() + 21.0,
+            13.5,
+            t.text,
+        );
         let entry = app.site_permissions.entry(&row.origin, row.kind).cloned();
         let sub = match &entry {
             Some(e) => format!(
@@ -6267,21 +6526,22 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
             None => app.tr(row.kind.i18n_key()),
         };
         let sub = text.fit(&sub, 12.0, rect.width() - 640.0);
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 40.0, app.rtl()),
             &sub,
-            rect.x() + 40.0,
             rect.y() + 38.0,
             12.0,
             if row.expired { t.danger } else { t.text_faint },
         );
-        let seg = Rect::new(rect.right() - 452.0, rect.y() + 7.0, 332.0, 34.0);
+        let seg = trailing_rect(rect, 120.0, rect.y() + 7.0, 332.0, 34.0, app.rtl());
         let origin_key = row.origin.clone();
         let kind = row.kind;
         segmented(app, text, p, seg, &options, row.decision, |d| {
             Action::PermSite(origin_key.clone(), kind, d)
         });
-        let reset = Rect::new(rect.right() - 108.0, rect.y() + 8.0, 96.0, 32.0);
+        let reset = trailing_rect(rect, 12.0, rect.y() + 8.0, 96.0, 32.0, app.rtl());
         button(
             app,
             text,
@@ -7170,26 +7430,40 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     p.border(rect, 16.0, 1.0, t.border);
     // Reader fallback: from the loaded page when there is one,
     // otherwise the labeled sample article.
-    let (title, paragraphs, source_label) = match app.page_for_current() {
-        Some(page) => (
-            page.doc.title.clone(),
-            page.doc.reader_paragraphs(),
-            "From loaded page",
-        ),
-        None => {
-            let doc = extract_reader(SAMPLE_ARTICLE);
-            (doc.title.clone(), doc.paragraphs.clone(), "Sample article")
-        }
+    let (title, paragraphs, source_label) = match &app.snapshot_reader {
+        // Leap-18 offline snapshot: captured paragraphs, no fetch.
+        Some((title, source, paragraphs)) => (title.clone(), paragraphs.clone(), source.clone()),
+        None => match app.page_for_current() {
+            Some(page) => (
+                page.doc.title.clone(),
+                page.doc.reader_paragraphs(),
+                "From loaded page".to_string(),
+            ),
+            None => {
+                let doc = extract_reader(SAMPLE_ARTICLE);
+                (
+                    doc.title.clone(),
+                    doc.paragraphs.clone(),
+                    "Sample article".to_string(),
+                )
+            }
+        },
     };
     let word_count: usize = paragraphs
         .iter()
         .map(|p| p.split_whitespace().count())
         .sum();
-    icon_book(p, Point::new(rect.x() + 34.0, rect.y() + 36.0), 11.0, CRAB);
-    text.draw(
+    icon_book(
         p,
+        Point::new(leading_icon_cx(mr(rect), 34.0, app.rtl()), rect.y() + 36.0),
+        11.0,
+        CRAB,
+    );
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(rect), 54.0, app.rtl()),
         "Reader view",
-        rect.x() + 54.0,
         rect.y() + 41.0,
         15.0,
         reader_fg,
@@ -7200,10 +7474,11 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         word_count,
         (word_count / 200).max(1)
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 54.0, app.rtl()),
         &meta,
-        rect.x() + 54.0,
         rect.y() + 62.0,
         12.0,
         reader_muted,
@@ -7216,13 +7491,20 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         ("Wider", "width+", 76.0),
         (prefs.theme.label(), "theme", 84.0),
     ];
-    let mut tx = rect.x() + 54.0;
+    let mut tx = 54.0f32;
     for (label, key, width) in tools {
-        let btn = Rect::new(tx, rect.y() + 74.0, width, 34.0);
+        let btn = rm(mirror_flow(
+            mr(rect),
+            tx,
+            rect.y() + 74.0,
+            width,
+            34.0,
+            app.rtl(),
+        ));
         button(app, text, p, btn, label, false, Action::ReaderAdjust(key));
         tx += width + 10.0;
     }
-    let close = Rect::new(rect.right() - 48.0, rect.y() + 18.0, 32.0, 32.0);
+    let close = trailing_rect(rect, 16.0, rect.y() + 18.0, 32.0, 32.0, app.rtl());
     if close.contains(app.hover) {
         p.rounded_rect(close, 8.0, t.surface_hover);
     }
@@ -7246,7 +7528,15 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     };
     let head_size = prefs.font_px * 1.6;
     for line in text.wrap(heading, head_size, inner.width()) {
-        text.draw(p, &line, inner.x(), y, head_size, reader_fg);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(inner), 0.0, app.rtl()),
+            &line,
+            y,
+            head_size,
+            reader_fg,
+        );
         y += head_size * 1.3;
     }
     y += 10.0;
@@ -7255,7 +7545,15 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             continue;
         }
         for line in text.wrap(para, prefs.font_px, inner.width()) {
-            text.draw(p, &line, inner.x(), y, prefs.font_px, reader_fg);
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(inner), 0.0, app.rtl()),
+                &line,
+                y,
+                prefs.font_px,
+                reader_fg,
+            );
             y += prefs.font_px * 1.55;
         }
         y += 14.0;
@@ -7265,7 +7563,11 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
 
 fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
-    let rect = Rect::new(w - 564.0, chrome_h() + 12.0, 548.0, 48.0);
+    // Leap-18: the whole bar mirrors in RTL (planner in
+    // mirror.rs) -- bar hugs the left, query at the right
+    // end, chips/prev/next/close in logical order.
+    let layout = find_bar_layout(w, chrome_h() + 12.0, app.rtl());
+    let rect = rm(layout.bar);
     p.shadow(
         rect,
         12.0,
@@ -7277,7 +7579,7 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     p.border(rect, 12.0, 1.0, t.border);
     icon_search(
         p,
-        Point::new(rect.x() + 22.0, rect.center().y),
+        Point::new(layout.icon_cx, rect.center().y),
         8.0,
         t.text_muted,
     );
@@ -7287,10 +7589,11 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         (app.find.query.clone(), t.text)
     };
     let shown = text.fit(&shown, 14.0, 190.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.query,
         &shown,
-        rect.x() + 40.0,
         rect.center().y + 5.0,
         14.0,
         color,
@@ -7304,10 +7607,11 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         label
     };
     if !label.is_empty() {
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            layout.count,
             &label,
-            rect.x() + 244.0,
             rect.center().y + 5.0,
             12.5,
             t.text_muted,
@@ -7321,12 +7625,7 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     .into_iter()
     .enumerate()
     {
-        let chip = Rect::new(
-            rect.right() - 108.0 - (2 - i) as f32 * 58.0,
-            rect.center().y - 15.0,
-            52.0,
-            30.0,
-        );
+        let chip = rm(layout.chips[i]);
         if on {
             p.rounded_rect(chip, 8.0, CRAB);
         } else if chip.contains(app.hover) {
@@ -7343,9 +7642,9 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         );
         hit(app, chip, action);
     }
-    let prev = Rect::new(rect.right() - 108.0, rect.center().y - 15.0, 30.0, 30.0);
-    let next = Rect::new(rect.right() - 74.0, rect.center().y - 15.0, 30.0, 30.0);
-    let close = Rect::new(rect.right() - 40.0, rect.center().y - 15.0, 30.0, 30.0);
+    let prev = rm(layout.prev);
+    let next = rm(layout.next);
+    let close = rm(layout.close);
     for (r, action) in [
         (prev, Action::FindPrev),
         (next, Action::FindNext),
@@ -7356,7 +7655,8 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         }
         hit(app, r, action);
     }
-    // Up/down chevrons.
+    // Up/down chevrons (find direction is vertical in both
+    // locales, so these do not mirror).
     p.line(
         Point::new(prev.center().x - 6.0, prev.center().y + 3.0),
         Point::new(prev.center().x, prev.center().y - 4.0),
@@ -7732,7 +8032,7 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         12.5,
         t.text_muted,
     );
-    let done = Rect::new(rect.right() - 140.0, rect.bottom() - 56.0, 112.0, 38.0);
+    let done = trailing_rect(rect, 28.0, rect.bottom() - 56.0, 112.0, 38.0, app.rtl());
     button(
         app,
         text,
@@ -8261,7 +8561,7 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 hit(app, r, Action::PickerOption(idx));
             }
             if multiple {
-                let done = Rect::new(rect.right() - 132.0, rect.bottom() - 52.0, 112.0, 38.0);
+                let done = trailing_rect(rect, 20.0, rect.bottom() - 52.0, 112.0, 38.0, app.rtl());
                 button(
                     app,
                     text,
@@ -8354,9 +8654,9 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 12.0,
                 t.text_muted,
             );
-            let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+            let cancel = rm(dialog_buttons(mr(rect), app.rtl()).secondary);
             button(app, text, p, cancel, "Cancel", false, Action::PickerCancel);
-            let apply = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+            let apply = rm(dialog_buttons(mr(rect), app.rtl()).primary);
             button(app, text, p, apply, "Apply", true, Action::PickerConfirm);
         }
         Some(Picker::File {
@@ -8523,9 +8823,9 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     t.text_muted,
                 );
             }
-            let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+            let cancel = rm(dialog_buttons(mr(rect), app.rtl()).secondary);
             button(app, text, p, cancel, "Cancel", false, Action::PickerCancel);
-            let choose = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+            let choose = rm(dialog_buttons(mr(rect), app.rtl()).primary);
             let choose_label = match purpose {
                 FilePurpose::FormUpload => "Choose".to_string(),
                 FilePurpose::ReadingImport => app.tr("import"),
@@ -8590,35 +8890,50 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         if let Some(color) = editor.color {
             let (r, g, b) = color.rgb();
             p.circle(
-                Point::new(rect.x() + 40.0, rect.y() + 38.0),
+                Point::new(leading_icon_cx(mr(rect), 40.0, app.rtl()), rect.y() + 38.0),
                 11.0,
                 Color::rgb(r, g, b),
             );
         }
     } else {
-        icon_book(p, Point::new(rect.x() + 40.0, rect.y() + 38.0), 12.0, CRAB);
+        icon_book(
+            p,
+            Point::new(leading_icon_cx(mr(rect), 40.0, app.rtl()), rect.y() + 38.0),
+            12.0,
+            CRAB,
+        );
     }
     let heading = if editor.is_group() {
         app.tr("edit_tab_group")
     } else {
         app.tr("edit_reading_item")
     };
-    text.draw(p, &heading, rect.x() + 64.0, rect.y() + 44.0, 19.0, t.text);
-    let subtitle = text.fit(&editor.subtitle, 12.5, rect.width() - 92.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 64.0, app.rtl()),
+        &heading,
+        rect.y() + 44.0,
+        19.0,
+        t.text,
+    );
+    let subtitle = text.fit(&editor.subtitle, 12.5, rect.width() - 92.0);
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(rect), 64.0, app.rtl()),
         &subtitle,
-        rect.x() + 64.0,
         rect.y() + 66.0,
         12.5,
         t.text_muted,
     );
     let mut y = rect.y() + 92.0;
     for (index, field) in editor.fields.iter().enumerate() {
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 28.0, app.rtl()),
             &app.tr(field.key),
-            rect.x() + 28.0,
             y + 14.0,
             12.5,
             t.text_muted,
@@ -8633,36 +8948,39 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if focused { CRAB } else { t.border },
         );
         let shown = fit_tail(text, &field.value, 14.5, input.width() - 36.0);
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(input), 14.0, app.rtl()),
             &shown,
-            input.x() + 14.0,
             input.center().y + 5.0,
             14.5,
             t.text,
         );
         if focused {
-            let caret_x = input.x() + 16.0 + text.width(&shown, 14.5);
-            p.fill_rect(
-                Rect::new(caret_x.min(input.right() - 8.0), input.y() + 9.0, 1.6, 24.0),
-                CRAB,
-            );
+            let caret_x = if app.rtl() {
+                (input.right() - 16.0 - text.width(&shown, 14.5)).max(input.x() + 8.0)
+            } else {
+                (input.x() + 16.0 + text.width(&shown, 14.5)).min(input.right() - 8.0)
+            };
+            p.fill_rect(Rect::new(caret_x, input.y() + 9.0, 1.6, 24.0), CRAB);
         }
         hit(app, input, Action::EditorField(index));
         y += 76.0;
     }
     if let Some(selected) = editor.color {
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 28.0, app.rtl()),
             &app.tr("group_color"),
-            rect.x() + 28.0,
             y + 14.0,
             12.5,
             t.text_muted,
         );
-        let mut x = rect.x() + 28.0;
+        let mut x = 28.0f32;
         for color in GroupColor::ALL {
-            let swatch = Rect::new(x, y + 22.0, 40.0, 40.0);
+            let swatch = rm(mirror_flow(mr(rect), x, y + 22.0, 40.0, 40.0, app.rtl()));
             let (r, g, b) = color.rgb();
             p.rounded_rect(swatch, 10.0, Color::rgb(r, g, b));
             if color == selected {
@@ -8688,27 +9006,44 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             x += 52.0;
         }
         // Selected color name beside the swatches.
-        text.draw(p, selected.name(), x + 6.0, y + 47.0, 13.0, t.text_muted);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(rect), x + 6.0, app.rtl()),
+            selected.name(),
+            y + 47.0,
+            13.0,
+            t.text_muted,
+        );
         y += color_row_h;
     }
     // Error (validation) or the keyboard hint.
     match &editor.error {
         Some(error) => {
             let shown = text.fit(error, 12.5, rect.width() - 56.0);
-            text.draw(p, &shown, rect.x() + 28.0, y + 18.0, 12.5, CRAB);
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(rect), 28.0, app.rtl()),
+                &shown,
+                y + 18.0,
+                12.5,
+                CRAB,
+            );
         }
         None => {
-            text.draw(
+            draw_anchor(
+                text,
                 p,
+                text_start(mr(rect), 28.0, app.rtl()),
                 &app.tr("editor_hint"),
-                rect.x() + 28.0,
                 y + 18.0,
                 12.5,
                 t.text_faint,
             );
         }
     }
-    let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+    let cancel = rm(dialog_buttons(mr(rect), app.rtl()).secondary);
     button(
         app,
         text,
@@ -8718,7 +9053,7 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         false,
         Action::EditorCancel,
     );
-    let save = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+    let save = rm(dialog_buttons(mr(rect), app.rtl()).primary);
     button(
         app,
         text,
@@ -8745,19 +9080,26 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     // Opaque dialog surface in every theme, Glass included.
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
-    icon_shield(p, Point::new(rect.x() + 34.0, rect.y() + 38.0), 12.0, CRAB);
-    text.draw(
+    icon_shield(
         p,
+        Point::new(leading_icon_cx(mr(rect), 34.0, app.rtl()), rect.y() + 38.0),
+        12.0,
+        CRAB,
+    );
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(rect), 56.0, app.rtl()),
         &app.tr("clear_data"),
-        rect.x() + 56.0,
         rect.y() + 44.0,
         19.0,
         t.text,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 56.0, app.rtl()),
         "Bookmarks and the reading list are never cleared here.",
-        rect.x() + 56.0,
         rect.y() + 66.0,
         13.0,
         t.text_muted,
@@ -8816,8 +9158,8 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         if row.contains(app.hover) {
             p.rounded_rect(row, 10.0, t.surface_hover);
         }
-        // Checkbox.
-        let box_rect = Rect::new(row.x() + 4.0, row.center().y - 11.0, 22.0, 22.0);
+        // Checkbox at the leading edge.
+        let box_rect = leading_rect(row, 4.0, row.center().y - 11.0, 22.0, 22.0, app.rtl());
         p.rounded_rect(box_rect, 6.0, if *on { CRAB } else { t.control });
         p.border(box_rect, 6.0, 1.0, t.border);
         if *on {
@@ -8834,18 +9176,27 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
                 Color::WHITE,
             );
         }
-        text.draw(p, label, row.x() + 42.0, row.center().y - 2.0, 14.5, t.text);
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(row), 42.0, app.rtl()),
+            label,
+            row.center().y - 2.0,
+            14.5,
+            t.text,
+        );
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(row), 42.0, app.rtl()),
             sub,
-            row.x() + 42.0,
             row.center().y + 16.0,
             12.0,
             t.text_muted,
         );
         hit(app, row, Action::ClearToggle(name));
     }
-    let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+    let cancel = rm(dialog_buttons(mr(rect), app.rtl()).secondary);
     button(
         app,
         text,
@@ -8855,7 +9206,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         false,
         Action::ClearCancel,
     );
-    let confirm = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+    let confirm = rm(dialog_buttons(mr(rect), app.rtl()).primary);
     button(
         app,
         text,
@@ -8886,7 +9237,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -9426,6 +9777,38 @@ fn apply_page(app: &mut App, page: &str) {
             );
             app.navigate_input(InternalPage::ReadingList.url());
             app.status = app.tr("saved_with_tags");
+        }
+        "reading-snapshot" => {
+            // Leap-18 screenshot seed: reading list with an
+            // offline snapshot + thumbnail tile, opened in the
+            // reader overlay exactly as Read offline does.
+            apply_page(app, "reading-meta");
+            if let Some(item) = app.reading_list.items().first().cloned() {
+                app.apply(Action::ReadingSnapshot(item.id));
+            }
+        }
+        "rtl-internal" => {
+            // Leap-18 screenshot seed: Arabic reading list --
+            // mirrored title, header buttons, search, filter
+            // chips, rows, thumbnail and row buttons.
+            apply_page(app, "reading-meta");
+            app.set_language("ar");
+            app.status = app.tr("offline_snapshot");
+        }
+        "rtl-find" => {
+            // Leap-18 screenshot seed: Arabic find bar over the
+            // history page (mirrored bar + internal rows).
+            app.set_language("ar");
+            app.navigate_input(InternalPage::History.url());
+            app.find_open = true;
+            let text = app.page_text();
+            app.find.search(&text, "crab");
+        }
+        "rtl-dialog" => {
+            // Leap-18 screenshot seed: Arabic chrome editor
+            // dialog (mirrored heading, fields, buttons).
+            apply_page(app, "reading-edit");
+            app.set_language("ar");
         }
         _ => {}
     }
@@ -9995,6 +10378,7 @@ fn main() {
                                 app.menu_open = false;
                             } else if app.reader_open {
                                 app.reader_open = false;
+                                app.snapshot_reader = None;
                             } else if app.find_open {
                                 app.apply(Action::FindClose);
                             } else if app.address_focused && app.omnibox.is_open() {

@@ -10,8 +10,11 @@
 //! tab-group name/color, [`editor`]), Leap-16 tab-strip drag-to-group /
 //! narrow-window chip+tab shrinking / RTL chrome mirroring
 //! and Leap-17 multi-select / whole-group drag / tear-off
-//! to a new window ([`strip`]) and save-for-later metadata (site/length tags
-//! + excerpt note) -- and now fetching plus
+//! to a new window ([`strip`]), save-for-later metadata (site/length tags
+//! + excerpt note), Leap-18 RTL internal-page / find-bar /
+//! dialog mirroring ([`mirror`]), offline reading snapshots
+//! with thumbnail tiles, and the streaming resumable
+//! download writer -- and now fetching plus
 //! rendering simple pages: `file://`, `data:text/html|plain`,
 //! `http://`, and `https://` over the foundation TLS 1.3 client,
 //! with an own HTML tokenizer/DOM, basic CSS cascade and box /
@@ -99,6 +102,7 @@ pub mod import_export;
 pub mod js;
 pub mod library;
 pub mod memory_saver;
+pub mod mirror;
 pub mod netstate;
 pub mod omnibox;
 pub mod permission_planner;
@@ -142,9 +146,9 @@ pub use download_queue::{
 };
 pub use downloads::{
     decide as decide_download, downloads_dir, is_executable_name, parse_content_disposition,
-    parse_content_range, range_verdict, save_download, sha256_hex, unique_path,
-    validators_from_headers, ContentRange, DownloadReason, NavigationDisposition, RangeVerdict,
-    MAX_SAVE_BYTES,
+    parse_content_range, part_path_for, range_verdict, save_download, sha256_hex, unique_path,
+    validators_from_headers, ContentRange, DownloadReason, NavigationDisposition, PartDownload,
+    RangeVerdict, ResumeState, MAX_SAVE_BYTES,
 };
 pub use editor::{parse_tags, ChromeEditor, EditorField, EditorTarget};
 pub use engine::{
@@ -203,6 +207,12 @@ pub use memory_saver::{
     MAX_SITE_EXCEPTIONS, MAX_TAB_EST_BYTES, MAX_TRACKED_TABS, MIN_IDLE_THRESHOLD_SECS,
     MIN_MEMORY_BUDGET_BYTES, RESTORE_STAGGER_MS,
 };
+pub use mirror::{
+    dialog_buttons, find_bar_layout, flow as mirror_flow, leading as mirror_leading,
+    leading_icon_cx, row_layout as mirror_row_layout, segment_rect, text_end, text_start,
+    toggle_knob_cx, trailing as mirror_trailing, DialogButtons, FindBarLayout, MRect, RowLayout,
+    TextAnchor,
+};
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
 pub use permission_planner::{
@@ -228,7 +238,10 @@ pub use print::{
     PrintLine, PrintPage, PrintSettings,
 };
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
-pub use reading_list::{derive_save_metadata, ReadingItem, ReadingList, ReadingSort, SaveMetadata};
+pub use reading_list::{
+    derive_save_metadata, thumbnail_for, ReadingItem, ReadingList, ReadingSnapshot, ReadingSort,
+    SaveMetadata, Thumbnail, MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_PARAGRAPHS,
+};
 pub use restore::{
     apply_restore_plan, capture_snapshot, plan_restore, sanitize_form_fields, validate_restore_url,
     DedupeMode, FormFieldInput, LoadReport as RestoreLoadReport, LoadedStore, PlannedTab,

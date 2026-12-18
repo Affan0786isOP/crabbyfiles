@@ -331,10 +331,12 @@ Real today:
 - **Localization** (`src/i18n.rs`, `foundation::i18n`): main
   chrome catalogs for en/es/fr/de/ar with English fallback for
   deeper strings (labeled partial), pluralized tab counts,
-  Arabic RTL feeding a11y Tab order and (Leap-16) mirroring
+  Arabic RTL feeding a11y Tab order, (Leap-16) mirroring
   the tab strip, toolbar, bookmarks bar, menu, omnibox and
-  status bar (`--page rtl` seed; internal-page bodies and
-  page content are not mirrored), settings language picker
+  status bar (`--page rtl` seed) and (Leap-18, `src/mirror.rs`)
+  internal-page bodies, the find bar, reader overlay and
+  dialogs (`--page rtl-internal|rtl-find|rtl-dialog` seeds;
+  page content is never mirrored), settings language picker
   persisted in the profile, `--lang` / `CRABBY_LANG` /
   `LANG` detection.
 - Internal pages: start, history, bookmarks, downloads,
@@ -464,6 +466,10 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   drop application, keyboard tab move, RTL mirror geometry;
   Leap-17 multi-select model, block/whole-group drag rules,
   tear-off plan/handoff encode-decode/import.
+- `src/mirror.rs` -- Leap-18 RTL logical-layout planner
+  (leading/trailing/flow/text anchors, row + find-bar +
+  dialog-button layouts) behind internal pages, find bar,
+  reader and dialogs.
 - `src/print.rs` -- print settings, pagination, PDF writer.
 - PNG encoding for `--render` comes from `crabby-suite-ui`.
 - `src/main.rs` -- GUI shell on the engine crates.
@@ -566,16 +572,18 @@ transport layer.
   history-search queries, audit ring capped at 1,000 with a
   dropped count, tab/input caps, bookmarks store the resolved
   URL never raw input.
-- **i18n**: 182 chrome keys en/es/fr/de/ar, wiring
+- **i18n**: 185 chrome keys en/es/fr/de/ar, wiring
   print dialog, start page, history/bookmarks/downloads empty
   states and search hints, settings descriptions, common
   status strings, the reading-list page/menu, site
   permissions, the Leap-15 editor/filter labels, and the
-  Leap-16 drag/save-metadata and Leap-17 selection/group-
-  drag/tear-off labels. Deeper engine/error
-  text still falls back to English (labeled). Leap-16
-  mirrors the chrome bars for RTL (strip/toolbar/bookmarks/
-  menu/omnibox/status); internal-page bodies stay LTR.
+  Leap-16 drag/save-metadata, Leap-17 selection/group-
+  drag/tear-off and Leap-18 offline-snapshot labels.
+  Deeper engine/error text still falls back to English
+  (labeled). Leap-16 mirrors the chrome bars for RTL
+  (strip/toolbar/bookmarks/menu/omnibox/status) and
+  Leap-18 the internal-page bodies, find bar, reader and
+  dialogs (`src/mirror.rs`).
 
 - **Reading list (Browser Leap-4 model, Leap-5 wiring)**:
   `reading_list` model — save-for-later with normalized-URL
@@ -626,7 +634,21 @@ transport layer.
   excerpt note, and reports the reading time in the status
   line; an unloaded page saves with the site tag only, and
   auto metadata never overwrites user-edited tags/notes on
-  re-save (`--page reading-meta` seed).
+  re-save (`--page reading-meta` seed). Leap-18 offline
+  snapshots: the same save captures the reader paragraphs
+  (capped, cleaned, SHA-256 pinned; profile format v2, v1
+  still loads; corrupt snapshots drop alone), rows show a
+  generated thumbnail tile (host initial + hue, green dot
+  when a snapshot is held) plus a Read offline button that
+  reopens the capture in the reader overlay with no fetch,
+  and snapshot text joins reading search (`--page
+  reading-snapshot` seed). Leap-18 also adds the streaming
+  download writer (`PartDownload` in `src/downloads.rs`):
+  chunked `.part` append, exact-offset resume with
+  206-append / 200-restart / reject-keeps verdicts,
+  streaming SHA-256 verify and no-clobber publish; the GUI
+  download path writes through it (engine fetch is still
+  whole-body -- see GAPS).
   Leap-8 adds tab-group verbs: `list_tab_groups` (read) and
   `create_tab_group` / `rename_tab_group` /
   `set_tab_group_color` / `toggle_tab_group_collapsed` /

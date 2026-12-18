@@ -8,8 +8,10 @@
 //! is RTL: the locale direction feeds `SuiteA11y::set_rtl`
 //! (Tab order) and, since Leap-16, the shell mirrors the
 //! tab strip, toolbar, bookmarks bar, menu, omnibox and
-//! status bar (see `strip`); internal-page bodies and page
-//! content are not mirrored.
+//! status bar (see `strip`); since Leap-18 internal-page
+//! bodies, the find bar and dialogs mirror too (see
+//! `mirror`). Page content is never mirrored, and Arabic
+//! text shaping/bidi in the text engine is still unproven.
 
 use foundation::i18n::{Locale, MessageCatalog, PluralCategory};
 
@@ -567,6 +569,9 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("no_reading_sub", ["Use Save for later in the menu to add this page.", "Usa Guardar para después en el menú para añadir esta página.", "Utilisez Enregistrer pour plus tard dans le menu pour ajouter cette page.", "Mit Für später speichern im Menü diese Seite hinzufügen.", "استخدم الحفظ لوقت لاحق في القائمة لإضافة هذه الصفحة."]),
     ("save_for_later", ["Save for later", "Guardar para después", "Enregistrer pour plus tard", "Für später speichern", "الحفظ لوقت لاحق"]),
     ("saved_to_reading", ["Saved to reading list", "Guardado en la lista de lectura", "Enregistré dans la liste de lecture", "In der Leseliste gespeichert", "تم الحفظ في قائمة القراءة"]),
+    ("offline_snapshot", ["Offline snapshot", "Copia sin conexión", "Copie hors ligne", "Offline-Kopie", "نسخة دون اتصال"]),
+    ("read_offline", ["Read offline", "Leer sin conexión", "Lire hors ligne", "Offline lesen", "اقرأ دون اتصال"]),
+    ("snapshot_saved", ["Saved with offline snapshot", "Guardado con copia sin conexión", "Enregistré avec copie hors ligne", "Mit Offline-Kopie gespeichert", "تم الحفظ مع نسخة دون اتصال"]),
     ("mark_read", ["Mark read", "Marcar leído", "Marquer comme lu", "Als gelesen markieren", "وضع علامة كمقروء"]),
     ("mark_unread", ["Mark unread", "Marcar no leído", "Marquer comme non lu", "Als ungelesen markieren", "وضع علامة كغير مقروء"]),
     ("clear_read", ["Clear read", "Borrar leídos", "Effacer les lus", "Gelesene löschen", "مسح المقروء"]),

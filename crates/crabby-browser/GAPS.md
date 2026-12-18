@@ -36,20 +36,28 @@ what is real today; this file is the owed list.
   and no "ask every time" one-shot grants.
 
 ## Localization / accessibility
-- Chrome i18n is partial: 182 keys en/es/fr/de/ar (print,
+- Chrome i18n is partial: 185 keys en/es/fr/de/ar (print,
   start, manager empty states/search hints, settings
   descriptions, reading-list page/menu, site-permissions
   page/menu, Leap-15 editor/filter and Leap-16 drag/save
-  labels and Leap-17 selection/tear-off labels wired);
+  labels, Leap-17 selection/tear-off and Leap-18 offline-
+  snapshot labels wired);
   engine/error text, page content and long
   dynamic status strings remain English (fallback, labeled
   in the settings language row).
 - Mirrored RTL chrome landed in Leap-16 for the tab strip,
   toolbar, bookmarks bar, menu, omnibox and status bar
-  (Arabic also sets RTL Tab order). Still owed: internal-
-  page bodies (history/bookmarks/reading/settings rows),
-  find bar, dialogs and the editor do not mirror yet, and
-  Arabic text shaping/bidi in the text engine is unproven.
+  (Arabic also sets RTL Tab order); Leap-18 mirrors the
+  internal-page bodies (history/bookmarks/reading/
+  downloads/settings/permissions titles, search, rows,
+  filter chips, toggles, segmented controls), the find
+  bar, the reader overlay and the dialogs (script,
+  clear-data, chrome editor, picker/autofill buttons)
+  through the `src/mirror.rs` planner (`--page
+  rtl-internal|rtl-find|rtl-dialog` seeds). Still owed:
+  start/about page bodies, print/autofill panel bodies,
+  and Arabic text shaping/bidi in the text engine is
+  unproven (mirrored layout, unproven glyph shaping).
 - Screen-reader bridge owed: semantic labels/roles exist
   (SuiteA11y), but no Orca/UIA/VoiceOver proof yet.
 
@@ -118,14 +126,31 @@ what is real today; this file is the owed list.
   the loaded page's reader paragraphs (site tag only when
   unloaded; user-edited tags/notes survive re-saves;
   `--page reading-meta` seed, trio owed). Still owed:
-  favicon/thumbnail capture and offline page snapshots.
-- Download resume is a verified model, not yet a streaming
-  fetch: validators (ETag/Last-Modified), Range/If-Range
-  resume planning, 206-vs-200 verdicts, bounded retry and
-  size/SHA-256 verification before save are in and tested,
-  and completed downloads record their SHA-256; but the
-  fetch itself is still whole-body synchronous, so a retry
-  re-fetches rather than appending a ranged body, and the
+  favicon capture. Leap-18 lands offline snapshots:
+  saving a loaded page captures its reader paragraphs
+  (capped 40 paras / 24k chars, SHA-256 pinned, profile
+  format v2 with v1 load), rows paint a generated
+  thumbnail tile (host initial + hue, snapshot dot) and a
+  Read offline button reopening the capture in the reader
+  with no fetch; snapshot text is searchable. Still owed:
+  real favicon/page-image thumbnails, snapshot bodies in
+  Netscape export (deliberately excluded), agent verbs
+  for snapshots, and a per-item snapshot delete in the
+  shell (model `clear_snapshot` exists).
+- Download resume: validators (ETag/Last-Modified),
+  Range/If-Range resume planning, 206-vs-200 verdicts,
+  bounded retry and size/SHA-256 verification are in and
+  tested, and Leap-18 adds the streaming writer
+  (`PartDownload`): chunked append to a stable `.part`,
+  resume at the exact on-disk offset (size mismatch
+  reported, symlink parts refused), verdict application
+  (206 append / 200 truncate-restart / reject keeps held
+  bytes), per-chunk cap, streaming SHA-256 verify before
+  no-clobber publish; the GUI download path writes
+  through it in 64 KiB chunks. Still owed: the engine
+  fetch itself is whole-body synchronous, so a GUI retry
+  does not yet issue a ranged request feeding the writer
+  (the writer + verdict layer is ready for it), and the
   GUI pause button only flips model state. Agent catalog
   wiring owed for `retry_download` (shared lane).
 - Live host wiring owed: agent facade is a library over
