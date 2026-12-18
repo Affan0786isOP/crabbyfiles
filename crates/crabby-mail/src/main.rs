@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -102,9 +102,27 @@ fn save_keyring(ring: &Keyring) -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
-/// OpenPGP key management from the command line (Leap-15):
-/// the window can use keys but, until a key dialog lands,
-/// this is how keys get into the keyring — no hand-editing
+/// Autocrypt peer state (Leap-16) next to the keyring.
+fn load_autocrypt_peers() -> AutocryptPeers {
+    let path = app_data_dir().join("autocrypt-peers.txt");
+    std::fs::read_to_string(&path)
+        .map(|t| AutocryptPeers::deserialize(&t))
+        .unwrap_or_default()
+}
+
+fn save_autocrypt_peers(peers: &AutocryptPeers) {
+    let dir = app_data_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let tmp = dir.join("autocrypt-peers.txt.tmp");
+        if std::fs::write(&tmp, peers.serialize()).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("autocrypt-peers.txt"));
+        }
+    }
+}
+
+/// OpenPGP key management from the command line (Leap-15;
+/// the key dialog landed in Leap-16, the CLI remains for
+/// scripting): no hand-editing
 /// `pgp-keyring.txt`. Passphrases come from
 /// `CRABBY_PGP_PASSPHRASE` only, never argv. Returns
 /// `Some(exit_code)` when a `--pgp-*` command ran.
@@ -374,6 +392,8 @@ struct ComposeState {
     /// encrypt to every recipient's key at queue time.
     pgp_sign: bool,
     pgp_encrypt: bool,
+    /// Leap-16: PGP/MIME multipart (default) vs inline armor.
+    pgp_mode: ComposePgpMode,
     /// 0 = To, 1 = Cc, 2 = Bcc, 3 = Subject, 4 = Body,
     /// 5 = attach-a-file path.
     field: usize,
@@ -478,6 +498,11 @@ struct App {
     /// Cached assessment for the selected message (decrypt
     /// once, not per frame): (message id, body hash, result).
     pgp_cache: RefCell<Option<(String, u64, MessageSecurity)>>,
+    /// Leap-16 key-management dialog state.
+    keys_open: bool,
+    key_manager: KeyManager,
+    /// Leap-16 Autocrypt peer state (harvested on receipt).
+    autocrypt_peers: AutocryptPeers,
 }
 
 impl App {
@@ -579,6 +604,13 @@ impl App {
             },
             pgp_revealed: None,
             pgp_cache: RefCell::new(None),
+            keys_open: false,
+            key_manager: KeyManager::new(),
+            autocrypt_peers: if persist {
+                load_autocrypt_peers()
+            } else {
+                AutocryptPeers::new()
+            },
         }
     }
 
@@ -799,10 +831,34 @@ impl App {
                         .first()
                         .map(|m| m.id.clone());
                 }
+                // Leap-16: harvest Autocrypt peer keys from
+                // newly received mail (stored header fields).
+                // Imported keys are unverified; failures are
+                // reported, never silently trusted.
+                let harvested = harvest_store(
+                    &self.store.messages,
+                    &mut self.keyring,
+                    &mut self.autocrypt_peers,
+                    now_unix().max(0) as u32,
+                );
+                let imported = harvested
+                    .iter()
+                    .filter(|h| h.action == HarvestAction::Imported)
+                    .count();
+                if imported > 0 && self.persist {
+                    let _ = save_keyring(&self.keyring);
+                    save_autocrypt_peers(&self.autocrypt_peers);
+                }
                 let account_id = self.account_id.clone();
                 self.session
                     .finish(&self.store, &account_id, &outcome, now_unix());
                 self.status = self.session.status_line(now_unix());
+                if imported > 0 {
+                    self.status = format!(
+                        "{}; harvested {imported} Autocrypt peer key(s) (unverified)",
+                        self.status
+                    );
+                }
                 self.save();
                 if outcome.error.is_none() {
                     self.spawn_idle_watcher();
@@ -1863,6 +1919,7 @@ impl App {
             draft,
             pgp_sign: false,
             pgp_encrypt: false,
+            pgp_mode: ComposePgpMode::Mime,
             field,
             attach_path: String::new(),
             note: String::new(),
@@ -1991,52 +2048,68 @@ impl App {
         }
     }
 
-    /// Apply the compose OpenPGP toggles to the draft body.
-    fn pgp_transform_draft(&self, state: &ComposeState) -> Result<String, String> {
+    /// Apply the compose OpenPGP toggles. Leap-16: PGP/MIME
+    /// mode (default) produces an RFC 3156 multipart with
+    /// attachments inside the protected inner part; inline
+    /// mode keeps Leap-15 armor/clearsign. Returns
+    /// (body, pgp_mime_content_type). Any failure refuses to
+    /// queue: mail asked to be protected is never sent clear.
+    fn pgp_transform_draft(
+        &self,
+        state: &ComposeState,
+    ) -> Result<(String, Option<String>), String> {
         let now = now_unix().max(0) as u32;
         let own = self.keyring.own_signing_key(now);
+        let sign_with = if state.pgp_sign {
+            Some(own.ok_or_else(|| {
+                "OpenPGP signing needs an own unlocked key in the keyring".to_string()
+            })?)
+        } else {
+            None
+        };
+        if state.pgp_mode == ComposePgpMode::Mime {
+            let recipients = if state.pgp_encrypt {
+                let entries: Vec<String> = state
+                    .draft
+                    .to
+                    .iter()
+                    .chain(state.draft.cc.iter())
+                    .chain(state.draft.bcc.iter())
+                    .cloned()
+                    .collect();
+                Some(resolve_recipient_keys(&self.keyring, &entries, now)?)
+            } else {
+                None
+            };
+            let (content_type, body) = build_compose_pgp_mime(
+                &state.draft.body,
+                &state.draft.attachments,
+                sign_with,
+                recipients.as_deref(),
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok((body, Some(content_type)));
+        }
+        // Inline mode: attachments cannot be protected inline,
+        // so refuse rather than leak them outside the armor.
+        if state.pgp_encrypt && !state.draft.attachments.is_empty() {
+            return Err(
+                "inline PGP cannot protect attachments; switch to PGP/MIME mode (mail was not queued)"
+                    .into(),
+            );
+        }
         if state.pgp_encrypt {
-            let mut recipients: Vec<&PgpKey> = Vec::new();
-            for entry in state
+            let entries: Vec<String> = state
                 .draft
                 .to
                 .iter()
                 .chain(state.draft.cc.iter())
                 .chain(state.draft.bcc.iter())
-            {
-                let email = entry
-                    .rsplit('<')
-                    .next()
-                    .unwrap_or(entry)
-                    .trim()
-                    .trim_end_matches('>')
-                    .trim()
-                    .to_ascii_lowercase();
-                match self.keyring.encryption_key_for(&email, now) {
-                    Some(key) => {
-                        if !recipients.iter().any(|k| k.fingerprint_hex() == key.fingerprint_hex())
-                        {
-                            recipients.push(key);
-                        }
-                    }
-                    None => {
-                        return Err(format!(
-                            "no usable OpenPGP key in the keyring for {email};                              import their public key first (mail was not queued)"
-                        ))
-                    }
-                }
-            }
-            if recipients.is_empty() {
-                return Err("OpenPGP encryption needs at least one recipient".into());
-            }
-            let sign_with = if state.pgp_sign {
-                Some(own.ok_or_else(|| {
-                    "OpenPGP signing needs an own unlocked key in the keyring".to_string()
-                })?)
-            } else {
-                None
-            };
-            encrypt_to(
+                .cloned()
+                .collect();
+            let recipients = resolve_recipient_keys(&self.keyring, &entries, now)?;
+            let body = encrypt_to(
                 &recipients,
                 state.draft.body.as_bytes(),
                 sign_with,
@@ -2045,12 +2118,14 @@ impl App {
                     ..Default::default()
                 },
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            Ok((body, None))
         } else {
-            let own = own.ok_or_else(|| {
-                "OpenPGP signing needs an own unlocked key in the keyring".to_string()
-            })?;
-            clearsign(own, &state.draft.body, now).map_err(|e| e.to_string())
+            let own = sign_with.expect("sign toggle checked above");
+            Ok((
+                clearsign(own, &state.draft.body, now).map_err(|e| e.to_string())?,
+                None,
+            ))
         }
     }
 
@@ -2066,9 +2141,17 @@ impl App {
         // encrypt/sign is never sent in the clear by accident.
         if state.pgp_sign || state.pgp_encrypt {
             match self.pgp_transform_draft(state) {
-                Ok(body) => {
+                Ok((body, content_type)) => {
                     if let Some(state) = &mut self.compose {
                         state.draft.body = body;
+                        // Attachments are inside the PGP/MIME
+                        // inner part now; clearing the outer
+                        // list stops them leaking beside it.
+                        if content_type.is_some() {
+                            state.draft.attachments.clear();
+                            state.draft.attachment_names.clear();
+                        }
+                        state.draft.pgp_mime_content_type = content_type;
                         state.pgp_sign = false;
                         state.pgp_encrypt = false;
                     }
@@ -2118,7 +2201,16 @@ impl App {
     /// Commit a draft to the persistent Outbox queue (after
     /// the undo window, or Send now).
     fn queue_draft_now(&mut self, draft: ComposeDraft) {
-        let outgoing = OutgoingMessage::from_draft(&draft, self.from_address(), now_unix());
+        let mut outgoing = OutgoingMessage::from_draft(&draft, self.from_address(), now_unix());
+        // Leap-16: distribute our public key via Autocrypt on
+        // outgoing mail when we hold an own key. Preference
+        // stays nopref until the user opts into mutual in the
+        // key dialog (no silent encryption expectation).
+        let now = now_unix().max(0) as u32;
+        if let Some(own) = self.keyring.own_signing_key(now) {
+            let from = self.from_address().email;
+            outgoing.autocrypt_header = build_autocrypt_header(own, &from, false).ok();
+        }
         match QueuedMessage::new(
             &format!("queue-{}", draft.id),
             &self.account_id,
@@ -2562,15 +2654,21 @@ fn rules_card_rect(app: &App, l: &Layout) -> Option<Rect> {
         l.sidebar.width() - 28.0,
         34.0 + app.store.rules.len() as f32 * 24.0,
     );
-    (card.bottom() < l.sidebar.bottom() - 140.0).then_some(card)
+    (card.bottom() < l.sidebar.bottom() - 188.0).then_some(card)
 }
 
 fn smart_btn_rect(app: &App, l: &Layout) -> Rect {
     let y = match rules_card_rect(app, l) {
         Some(card) => card.bottom() + 12.0,
-        None => l.sidebar.bottom() - 132.0,
+        None => l.sidebar.bottom() - 180.0,
     };
     Rect::new(l.sidebar.x() + 14.0, y, l.sidebar.width() - 28.0, 40.0)
+}
+
+/// Leap-16 key-management entry, below Smart folders.
+fn keys_btn_rect(app: &App, l: &Layout) -> Rect {
+    let smart = smart_btn_rect(app, l);
+    Rect::new(smart.x(), smart.bottom() + 8.0, smart.width(), 40.0)
 }
 
 fn attachment_rects(app: &App, l: &Layout) -> Vec<Rect> {
@@ -2640,6 +2738,12 @@ fn compose_pgp_rects(card: Rect) -> [Rect; 2] {
         Rect::new(x + 116.0, card.bottom() - 60.0, 104.0, 38.0),
         Rect::new(x + 228.0, card.bottom() - 60.0, 118.0, 38.0),
     ]
+}
+
+/// Leap-16 PGP mode chip in the compose header (PGP/MIME
+/// multipart vs inline armor), left of the autosave label.
+fn compose_pgp_mode_rect(card: Rect) -> Rect {
+    Rect::new(card.right() - 28.0 - 118.0, card.y() + 16.0, 118.0, 30.0)
 }
 
 fn compose_chip_rects(card: Rect, count: usize) -> Vec<Rect> {
@@ -3040,6 +3144,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.accounts_open {
         draw_accounts_panel(app, text, &mut p, w, h);
     }
+    if app.keys_open {
+        draw_keys_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -3415,6 +3522,48 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             NAVY_MUTED,
         );
     }
+
+    // Leap-16: OpenPGP key management entry.
+    let keys_btn = keys_btn_rect(app, l);
+    p.rounded_rect(
+        keys_btn,
+        11.0,
+        if keys_btn.contains(app.hover) {
+            Color::WHITE.with_alpha(30)
+        } else {
+            Color::WHITE.with_alpha(16)
+        },
+    );
+    p.border(keys_btn, 11.0, 1.0, Color::WHITE.with_alpha(36));
+    // Key glyph: ring + stem, drawn vector (no emoji).
+    p.circle_border(
+        Point::new(keys_btn.x() + 18.0, keys_btn.center().y),
+        6.0,
+        1.8,
+        BRAND,
+    );
+    p.line(
+        Point::new(keys_btn.x() + 23.0, keys_btn.center().y + 4.0),
+        Point::new(keys_btn.x() + 30.0, keys_btn.center().y + 9.0),
+        1.8,
+        BRAND,
+    );
+    text.draw_bold(
+        p,
+        "OpenPGP keys",
+        keys_btn.x() + 38.0,
+        keys_btn.center().y + 5.0,
+        13.0,
+        NAVY_TEXT,
+    );
+    text.draw_right(
+        p,
+        &format!("{} in keyring", app.keyring.keys.len()),
+        keys_btn.right() - 12.0,
+        keys_btn.center().y + 4.5,
+        11.5,
+        NAVY_MUTED,
+    );
 
     // Rules + store summary pinned to the bottom of the pane.
     let info_y = l.sidebar.bottom() - 74.0;
@@ -4265,10 +4414,23 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     text.draw_right(
         p,
         &autosave,
-        card.right() - 28.0,
+        compose_pgp_mode_rect(card).x() - 14.0,
         card.y() + 40.0,
         12.5,
         if draft.dirty { BRAND } else { t.text_muted },
+    );
+    // Leap-16 PGP mode chip.
+    let mode_rect = compose_pgp_mode_rect(card);
+    let mode_on = state.pgp_sign || state.pgp_encrypt;
+    p.rounded_rect(mode_rect, 9.0, if mode_on { BRAND } else { t.control });
+    p.border(mode_rect, 9.0, 1.0, if mode_on { BRAND } else { t.border });
+    text.draw_center(
+        p,
+        state.pgp_mode.label(),
+        mode_rect.center().x,
+        mode_rect.center().y + 4.5,
+        12.5,
+        if mode_on { Color::WHITE } else { t.text },
     );
 
     let (fields, buttons) = compose_rects(card, draft.attachments.len());
@@ -4431,16 +4593,15 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if on { Color::WHITE } else { t.text },
         );
     }
+    // Note sits in the gap above the footer buttons, full
+    // card width (Leap-16: the old slot between Encrypt and
+    // Save draft was ~20px and clipped to "Que...").
     text.draw(
         p,
-        &text.fit(
-            &note,
-            12.0,
-            (buttons[1].x() - compose_pgp_rects(card)[1].right() - 24.0).max(40.0),
-        ),
-        compose_pgp_rects(card)[1].right() + 16.0,
-        buttons[0].center().y + 4.0,
-        12.0,
+        &text.fit(&note, 11.5, card.width() - 56.0),
+        card.x() + 28.0,
+        card.bottom() - 66.0,
+        11.5,
         t.text_muted,
     );
     button(
@@ -4569,6 +4730,280 @@ fn setup_field_mut<'a>(form: &'a mut AccountSetupForm, field: usize) -> &'a mut 
         6 => &mut form.smtp_port,
         7 => &mut form.smtp_username,
         _ => &mut form.password,
+    }
+}
+
+// ---------- OpenPGP key-management dialog (Leap-16) ----------
+
+fn keys_card(w: f32, h: f32) -> Rect {
+    let cw = 820.0f32.min(w - 48.0);
+    let ch = 600.0f32.min(h - 48.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+/// (row rects for up to 6 visible keys, action buttons:
+/// Verify, Unverify, Export public, Lookup (WKD plan),
+/// Remove, Close)
+fn keys_rects(card: Rect, row_count: usize) -> (Vec<Rect>, [Rect; 6]) {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    let rows = (0..row_count.min(6))
+        .map(|i| Rect::new(x, card.y() + 104.0 + i as f32 * 58.0, w, 50.0))
+        .collect();
+    let by = card.bottom() - 60.0;
+    let bw = (w - 5.0 * 10.0) / 6.0;
+    let buttons = std::array::from_fn(|i| Rect::new(x + i as f32 * (bw + 10.0), by, bw, 38.0));
+    (rows, buttons)
+}
+
+fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = keys_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    crab_mark(p, card.x() + 36.0, card.y() + 36.0, 11.0);
+    text.draw_bold(
+        p,
+        "OpenPGP keys",
+        card.x() + 58.0,
+        card.y() + 42.0,
+        18.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            "Harvested keys stay unverified until you check a fingerprint out of band.",
+            12.5,
+            card.width() - 56.0,
+        ),
+        card.x() + 28.0,
+        card.y() + 70.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw_right(
+        p,
+        &format!(
+            "{} key(s), {} Autocrypt peer(s)",
+            app.keyring.keys.len(),
+            app.autocrypt_peers.peers.len()
+        ),
+        card.right() - 28.0,
+        card.y() + 42.0,
+        12.5,
+        t.text_muted,
+    );
+
+    let rows = key_rows(&app.keyring, now_unix().max(0) as u32);
+    let (row_rects, buttons) = keys_rects(card, rows.len());
+    if rows.is_empty() {
+        text.draw(
+            p,
+            "Keyring is empty. Generate one with: crabby-mail --pgp-generate \"Your Name\" you@example.com",
+            card.x() + 28.0,
+            card.y() + 140.0,
+            13.5,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            "Peer keys also arrive automatically (unverified) from Autocrypt headers on received mail.",
+            card.x() + 28.0,
+            card.y() + 166.0,
+            13.5,
+            t.text_muted,
+        );
+    }
+    for (i, (row, rect)) in rows.iter().zip(&row_rects).enumerate() {
+        let selected = i == app.key_manager.selected.min(rows.len().saturating_sub(1));
+        p.rounded_rect(
+            *rect,
+            10.0,
+            if selected { t.control } else { t.dialog_card() },
+        );
+        p.border(
+            *rect,
+            10.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { BRAND } else { t.border },
+        );
+        text.draw_bold(
+            p,
+            &text.fit(&row.user_id, 14.0, rect.width() - 220.0),
+            rect.x() + 16.0,
+            rect.y() + 21.0,
+            14.0,
+            t.text,
+        );
+        text.draw_right(
+            p,
+            row.trust_label,
+            rect.right() - 16.0,
+            rect.y() + 21.0,
+            12.5,
+            if row.trust == KeyTrust::Verified || row.has_secret {
+                BRAND
+            } else {
+                t.text_muted
+            },
+        );
+        text.draw(
+            p,
+            &text.fit(
+                &format!(
+                    "{}  {}",
+                    row.fingerprint_grouped,
+                    if row.status_label.is_empty() {
+                        "no usable component".to_string()
+                    } else {
+                        row.status_label.clone()
+                    }
+                ),
+                12.0,
+                rect.width() - 32.0,
+            ),
+            rect.x() + 16.0,
+            rect.y() + 40.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+    if rows.len() > row_rects.len() {
+        text.draw(
+            p,
+            &format!(
+                "... and {} more key(s); use Up/Down to move",
+                rows.len() - row_rects.len()
+            ),
+            card.x() + 28.0,
+            card.y() + 104.0 + row_rects.len() as f32 * 58.0 + 16.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+
+    // Selected-key detail panel (fills the dialog and shows
+    // exactly what Verify would be trusting).
+    if let Some(row) = rows.get(app.key_manager.selected.min(rows.len().saturating_sub(1))) {
+        let dy = card.y() + 104.0 + row_rects.len() as f32 * 58.0 + 26.0;
+        if dy < card.bottom() - 150.0 {
+            text.draw_bold(p, "Selected key", card.x() + 28.0, dy, 13.5, t.text);
+            let peer_note = row
+                .emails
+                .first()
+                .and_then(|e| app.autocrypt_peers.peer(e))
+                .map(|peer| {
+                    format!(
+                        "Autocrypt peer: prefer-encrypt={}, last seen {}, via {}",
+                        if peer.prefer_encrypt {
+                            "mutual"
+                        } else {
+                            "nopref"
+                        },
+                        format_date_full(peer.last_seen_unix),
+                        if peer.via_gossip {
+                            "gossip"
+                        } else {
+                            "direct header"
+                        }
+                    )
+                })
+                .unwrap_or_else(|| "Autocrypt peer: none recorded".into());
+            let lines = [
+                format!("Fingerprint: {}", row.fingerprint_grouped),
+                format!("Key ID: {}   Trust: {}", row.key_id, row.trust_label),
+                format!(
+                    "Capabilities: {}{}",
+                    if row.can_sign { "sign " } else { "" },
+                    if row.can_encrypt { "encrypt" } else { "" }
+                ),
+                peer_note,
+                "Outgoing mail carries your Autocrypt header when an own key exists.".into(),
+            ];
+            for (i, line) in lines.iter().enumerate() {
+                text.draw(
+                    p,
+                    &text.fit(line, 12.5, card.width() - 56.0),
+                    card.x() + 28.0,
+                    dy + 24.0 + i as f32 * 20.0,
+                    12.5,
+                    t.text_muted,
+                );
+            }
+        }
+    }
+
+    // Notice / exported armor area above the buttons.
+    let notice_y = card.bottom() - 118.0;
+    if let Some(armor) = &app.key_manager.exported_public_key {
+        let mut ly = notice_y - 64.0;
+        for line in armor.lines().take(4) {
+            text.draw(
+                p,
+                &text.fit(line, 11.0, card.width() - 56.0),
+                card.x() + 28.0,
+                ly,
+                11.0,
+                t.text_muted,
+            );
+            ly += 15.0;
+        }
+    }
+    if !app.key_manager.notice.is_empty() {
+        for (i, line) in text
+            .wrap(&app.key_manager.notice, 12.5, card.width() - 56.0)
+            .iter()
+            .take(3)
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                card.x() + 28.0,
+                notice_y + i as f32 * 17.0,
+                12.5,
+                t.text,
+            );
+        }
+    }
+
+    let labels = [
+        "Verify",
+        "Unverify",
+        "Export public",
+        "Lookup plan",
+        if app.key_manager.confirm_remove {
+            "Confirm remove"
+        } else {
+            "Remove"
+        },
+        "Close",
+    ];
+    for (i, (rect, label)) in buttons.iter().zip(labels).enumerate() {
+        button(
+            text,
+            p,
+            *rect,
+            label,
+            if i == 4 {
+                suite::Btn::Danger
+            } else if i == 5 {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
     }
 }
 
@@ -5256,6 +5691,44 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         return hits;
     }
+    if app.keys_open {
+        let card = keys_card(w, h);
+        let rows = key_rows(&app.keyring, now_unix().max(0) as u32);
+        let (row_rects, buttons) = keys_rects(card, rows.len());
+        for (i, r) in row_rects.iter().enumerate() {
+            hits.push_semantic(
+                *r,
+                format!("key-row-{i}"),
+                HitMeta::button(format!(
+                    "{} {} {}",
+                    rows[i].user_id, rows[i].trust_label, rows[i].status_label
+                ))
+                .role(Role::ListItem)
+                .selected(i == app.key_manager.selected)
+                .group("keys"),
+            );
+        }
+        for (i, label) in [
+            "Verify key",
+            "Unverify key",
+            "Export public key",
+            "Plan WKD lookup",
+            "Remove key",
+            "Close key dialog",
+        ]
+        .iter()
+        .enumerate()
+        {
+            btn(
+                &mut hits,
+                buttons[i],
+                format!("keys-btn-{i}"),
+                label.to_string(),
+            );
+        }
+        return hits;
+    }
+
     if app.accounts_open {
         let card = accounts_card(app, w, h);
         for (account_id, r) in account_row_rects(app, card) {
@@ -5477,6 +5950,12 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         smart_btn_rect(app, &l),
         "smart".into(),
         app.t("smart_folders").into(),
+    );
+    btn(
+        &mut hits,
+        keys_btn_rect(app, &l),
+        "keys".into(),
+        "OpenPGP keys".into(),
     );
     if let Some(card) = rules_card_rect(app, &l) {
         for (i, rule) in app.store.rules.iter().enumerate() {
@@ -5704,6 +6183,78 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
 
+    if app.keys_open {
+        let card = keys_card(w, h);
+        let rows = key_rows(&app.keyring, now_unix().max(0) as u32);
+        let (row_rects, buttons) = keys_rects(card, rows.len());
+        for (i, r) in row_rects.iter().enumerate() {
+            if r.contains(pt) {
+                app.key_manager.select(i, rows.len());
+                return;
+            }
+        }
+        for (i, r) in buttons.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 | 1 | 2 | 4 => {
+                        let action = [
+                            KeyAction::Verify,
+                            KeyAction::Unverify,
+                            KeyAction::ExportPublic,
+                            KeyAction::Verify,
+                            KeyAction::Remove,
+                        ][i];
+                        let changed = app.key_manager.apply(
+                            action,
+                            &mut app.keyring,
+                            now_unix().max(0) as u32,
+                        );
+                        if changed && app.persist {
+                            match save_keyring(&app.keyring) {
+                                Ok(_) => {}
+                                Err(e) => {
+                                    app.key_manager.notice =
+                                        format!("Keyring changed in memory but not saved: {e}")
+                                }
+                            }
+                        }
+                        app.status = app.key_manager.notice.clone();
+                    }
+                    3 => {
+                        // Lookup plan only: honest gate, no fetch.
+                        let email = rows
+                            .get(app.key_manager.selected.min(rows.len().saturating_sub(1)))
+                            .and_then(|r| r.emails.first().cloned());
+                        app.key_manager.notice = match email {
+                            Some(email) => match plan_key_lookup(
+                                &email,
+                                LookupSource::WkdAdvanced,
+                                None,
+                                false,
+                            ) {
+                                Ok(plan) => format!(
+                                    "WKD lookup for {} would query {} - {}",
+                                    plan.query, plan.url, plan.transport_gate
+                                ),
+                                Err(e) => e,
+                            },
+                            None => {
+                                "Select a key with an email address to plan a WKD lookup.".into()
+                            }
+                        };
+                        app.status = app.key_manager.notice.clone();
+                    }
+                    _ => app.keys_open = false,
+                }
+                return;
+            }
+        }
+        if !card.contains(pt) {
+            app.keys_open = false;
+        }
+        return;
+    }
+
     if app.accounts_open {
         let card = accounts_card(app, w, h);
         for (account_id, r) in account_row_rects(app, card) {
@@ -5816,12 +6367,26 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
+        if compose_pgp_mode_rect(card).contains(pt) {
+            if let Some(state) = &mut app.compose {
+                state.pgp_mode = state.pgp_mode.toggled();
+                state.note = match state.pgp_mode {
+                    ComposePgpMode::Mime => {
+                        "PGP/MIME mode: RFC 3156 multipart; attachments are protected inside.".into()
+                    }
+                    ComposePgpMode::Inline => {
+                        "Inline PGP mode: armor/clearsign in the body; attachments cannot be encrypted inline.".into()
+                    }
+                };
+            }
+            return;
+        }
         let pgp_rects = compose_pgp_rects(card);
         if pgp_rects[0].contains(pt) {
             if let Some(state) = &mut app.compose {
                 state.pgp_sign = !state.pgp_sign;
                 state.note = if state.pgp_sign {
-                    "OpenPGP signing on: the body will be clearsigned at queue time.".into()
+                    "OpenPGP signing on: signed at queue time (PGP/MIME multipart by default; chip in header switches to inline).".into()
                 } else {
                     "OpenPGP signing off.".into()
                 };
@@ -5832,7 +6397,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             if let Some(state) = &mut app.compose {
                 state.pgp_encrypt = !state.pgp_encrypt;
                 state.note = if state.pgp_encrypt {
-                    "OpenPGP encryption on: every recipient needs a key in the keyring.".into()
+                    "OpenPGP encryption on: every recipient needs a key; attachments ride inside the PGP/MIME envelope.".into()
                 } else {
                     "OpenPGP encryption off.".into()
                 };
@@ -5905,6 +6470,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
     if smart_btn_rect(app, &l).contains(pt) {
         app.smart_open = true;
+        return;
+    }
+    if keys_btn_rect(app, &l).contains(pt) {
+        app.keys_open = true;
+        app.key_manager.confirm_remove = false;
         return;
     }
     if let Some(card) = rules_card_rect(app, &l) {
@@ -6334,6 +6904,32 @@ fn main() {
             app.status =
                 "OpenPGP signed message - verification banner (screenshot demo, demo key).".into();
         }
+        if args.view == ViewChoice::Keys {
+            // Render-only demo keyring: an own key plus a
+            // harvested (unverified) peer key, generated in
+            // memory. Nothing is contacted or persisted.
+            let now = now_unix().max(0) as u32;
+            if let Ok(own) = generate_key("Demo User", "demo@example.com", now, 0) {
+                if let Ok(secret) = export_secret_key(&own, true) {
+                    let _ = app.keyring.import(secret.as_bytes());
+                }
+            }
+            if let Ok(peer) = generate_key("Maya Chen", "maya@example.com", now, 0) {
+                let _ = app.keyring.import(export_public_key(&peer).as_bytes());
+                app.autocrypt_peers.peers.push(AutocryptPeer {
+                    addr: "maya@example.com".into(),
+                    fingerprint: peer.fingerprint_hex(),
+                    prefer_encrypt: true,
+                    last_seen_unix: now_unix(),
+                    via_gossip: false,
+                });
+            }
+            app.keys_open = true;
+            app.key_manager.notice =
+                "Demo keyring: own key plus an unverified harvested peer key (screenshot demo)."
+                    .into();
+            app.status = "OpenPGP key management (screenshot demo, demo keys).".into();
+        }
         if args.view == ViewChoice::Compose {
             let mut draft = ComposeDraft::new("demo-compose", &app.account_id, now_unix());
             draft.to = vec!["maya@example.com".into()];
@@ -6371,6 +6967,9 @@ fn main() {
     }
     if args.view == ViewChoice::Accounts {
         app.accounts_open = true;
+    }
+    if args.view == ViewChoice::Keys {
+        app.keys_open = true;
     }
     // An env or keychain credential is an explicit opt-in to
     // live sync at startup; a session password syncs when
@@ -6444,7 +7043,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.accounts_open {
+                    if app.keys_open {
+                        app.keys_open = false;
+                    } else if app.accounts_open {
                         app.accounts_open = false;
                     } else if app.smart_open {
                         app.smart_open = false;
@@ -6500,6 +7101,14 @@ fn main() {
                             state.field = (state.field + 1) % 6;
                         }
                     }
+                }
+                Key::Down if app.keys_open => {
+                    let n = app.keyring.keys.len();
+                    app.key_manager.move_selection(1, n);
+                }
+                Key::Up if app.keys_open => {
+                    let n = app.keyring.keys.len();
+                    app.key_manager.move_selection(-1, n);
                 }
                 Key::Down if app.compose.is_none() => app.move_selection(1),
                 Key::Up if app.compose.is_none() => app.move_selection(-1),

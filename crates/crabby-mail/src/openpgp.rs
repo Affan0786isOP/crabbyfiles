@@ -5521,6 +5521,8 @@ BMGQkZWWmmvWzyCOP9HFUVCq1ok+rLJHpz/XcsDm+V+5F3k4rAYt4ph2irbtEtXO
             list_id: None,
             auto_submitted: None,
             authentication: None,
+            autocrypt: None,
+            autocrypt_gossip: Vec::new(),
         };
         let assessed = assess_message(&msg, &ring, None, NOW);
         assert_eq!(assessed.kind, MessageSecurityKind::Encrypted);

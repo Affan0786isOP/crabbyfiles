@@ -48,8 +48,9 @@ pub use itip::{
     accept_counter, apply_itip, apply_proposal, build_add, build_cancel, build_cancel_document,
     build_counter, build_decline_counter, build_imip_body, build_publish, build_refresh,
     build_refresh_request, build_request, event_changes, extract_imip, extract_method,
-    imip_subject, parse_itip, plan_itip, ItipAction, ItipMessage, ItipMethod, ItipOutcome,
-    ItipProposal, ProposalKind as ItipProposalKind, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
+    imip_subject, outcome_status_line, parse_itip, plan_itip, plan_reply_transport, ItipAction,
+    ItipMessage, ItipMethod, ItipOutcome, ItipProposal, ProposalKind as ItipProposalKind,
+    ReplyTransportPlan, ReplyTransportState, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
 pub mod journal;
 pub use journal::{
