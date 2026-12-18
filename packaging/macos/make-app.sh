@@ -155,7 +155,9 @@ make_bundle() { # $1=id $2=binary $3=display $4=source binary path
     cp "$4" "$app/Contents/MacOS/$2"
     chmod 755 "$app/Contents/MacOS/$2"
     if [ "$1" = files ]; then
-        cp "$ROOT/packaging/macos/Info.plist" "$app/Contents/Info.plist"
+        sed -e "s/__VERSION__/$VERSION/g" \
+            "$ROOT/packaging/macos/Info.plist" \
+            > "$app/Contents/Info.plist"
     else
         bundle_id="com.crabbyfiles.$(printf '%s' "$1" | tr -d '-')"
         sed -e "s/__DISPLAY__/$3/g" -e "s/__BINARY__/$2/g" \

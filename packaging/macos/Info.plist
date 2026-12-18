@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- __VERSION__ is substituted by make-app.sh from
+     crates/app/Cargo.toml at bundle time; do not hardcode
+     a version here (packaging/macos/check-macos.py pins it). -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
@@ -9,9 +12,9 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.crabbyfiles.app</string>
 	<key>CFBundleVersion</key>
-	<string>0.2.0</string>
+	<string>__VERSION__</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.0</string>
+	<string>__VERSION__</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>LSApplicationCategoryType</key>
