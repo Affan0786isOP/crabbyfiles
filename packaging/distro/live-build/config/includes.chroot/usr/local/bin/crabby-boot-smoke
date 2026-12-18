@@ -58,8 +58,15 @@ SMOKE_ON=0; SMOKE_OFF=0; BOOT_LIVE=0; PERSIST=0; NOPERSIST=0
 INSTALL_MODE=""; INSTALL_TOKEN=""; ROOT_UUID=""
 PROBE_MODE=""; PROBE_TOKEN=""
 set -f
+# Bounded read: the parser caps at 16384 chars, so never load
+# more than that (a non-regular cmdline file is treated as
+# empty rather than blocking this root service on a fifo).
 # shellcheck disable=SC2086
-set -- $(cat "$CMDLINE_FILE" 2>/dev/null)
+if [ -f "$CMDLINE_FILE" ]; then
+  set -- $(head -c 16384 "$CMDLINE_FILE" 2>/dev/null)
+else
+  set --
+fi
 _tok=""; _inq=0; _count=0; _chars=0
 for _word in "$@" ""; do
   if [ -n "$_word" ]; then
@@ -161,7 +168,13 @@ if [ -n "$INSTALL_MODE" ]; then
       "$IROOT/etc/fstab" 2>/dev/null \
       || IFAIL="$IFAIL fstab-root-uuid-mismatch;"
   fi
-  GOT_TOKEN=$(cat "$IROOT/var/lib/crabby/install-probe-token" 2>/dev/null)
+  # Bounded, regular-file-only token read: a fifo/huge/symlinked
+  # marker must fail the probe, never hang or load whole.
+  GOT_TOKEN=""
+  if [ -f "$IROOT/var/lib/crabby/install-probe-token" ] \
+     && [ ! -L "$IROOT/var/lib/crabby/install-probe-token" ]; then
+    GOT_TOKEN=$(head -c 4096 "$IROOT/var/lib/crabby/install-probe-token" 2>/dev/null)
+  fi
   [ "$GOT_TOKEN" = "$INSTALL_TOKEN" ] \
     || IFAIL="$IFAIL install-token-marker-mismatch;"
   for bin in crabbyfiles crabby-shell; do
@@ -214,6 +227,14 @@ if [ -n "$PROBE_MODE" ]; then
       PFAIL="$PFAIL symlinked-probe-path:${component#"$PROBE_HOME"/};"
     fi
   done
+  # A fifo/device marker or done file would block the write
+  # redirect (and the check read) forever; refuse non-regular
+  # existing probe files in every mode.
+  for component in "$MARKER_FILE" "$DONE_FILE"; do
+    if [ -e "$component" ] && [ ! -f "$component" ]; then
+      PFAIL="$PFAIL non-regular-probe-path:${component#"$PROBE_HOME"/};"
+    fi
+  done
 
   if [ -z "$PFAIL" ]; then
     case "$PROBE_MODE" in
@@ -238,7 +259,15 @@ if [ -n "$PROBE_MODE" ]; then
         fi
         ;;
       check)
-        GOT="$(cat "$MARKER_FILE" 2>/dev/null)"
+        # Bounded, regular-file-only marker read: the persisted
+        # home is user-controlled, so a fifo marker must fail
+        # the probe instead of hanging this root service, and a
+        # huge marker must not load whole. (Symlinks already
+        # refused above; -f also excludes fifo/device/dir.)
+        GOT=""
+        if [ -f "$MARKER_FILE" ]; then
+          GOT="$(head -c 4096 "$MARKER_FILE" 2>/dev/null)"
+        fi
         [ "$GOT" = "$PROBE_TOKEN" ] \
           || PFAIL="$PFAIL marker-missing-or-token-mismatch;"
         [ -e "$DONE_FILE" ] || PFAIL="$PFAIL first-boot-done-missing;"

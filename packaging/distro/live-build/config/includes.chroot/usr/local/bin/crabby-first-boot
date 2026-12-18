@@ -53,14 +53,14 @@ case "${XDG_CONFIG_HOME:-}" in
     ;;
 esac
 CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
-if [ -r "$CMDLINE_FILE" ]; then
+if [ -f "$CMDLINE_FILE" ]; then
   # Quote-aware exact-token check: a quoted label such as
   # label="x crabby.recovery=1 y" must not skip setup forever.
   # Words are reassembled while a double quote is open; glob
   # expansion is off; parsing stops at 512 tokens / 16384 chars.
   set -f
   # shellcheck disable=SC2086
-  set -- $(cat "$CMDLINE_FILE" 2>/dev/null)
+  set -- $(head -c 16384 "$CMDLINE_FILE" 2>/dev/null)
   _tok=""; _inq=0; _count=0; _chars=0
   for _word in "$@" ""; do
     if [ -n "$_word" ]; then
@@ -100,6 +100,9 @@ if command -v flock >/dev/null 2>&1; then
   # ignored here. A symlinked lockfile is never opened: >> would
   # create/flock the link target (same rule as the done marker).
   [ -L "$STATE_DIR/.first-boot-lockfile" ] && exit 0
+  # A fifo/device lockfile would block the >> open forever.
+  if [ -e "$STATE_DIR/.first-boot-lockfile" ] \
+     && [ ! -f "$STATE_DIR/.first-boot-lockfile" ]; then exit 0; fi
   exec 9>>"$STATE_DIR/.first-boot-lockfile" 2>/dev/null || exit 0
   flock -n 9 || exit 0
 else
@@ -108,13 +111,13 @@ else
   # rm and rmdir below would act inside the link target.
   [ -L "$LOCK_DIR" ] && exit 0
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    OWNER=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    OWNER=$([ -f "$LOCK_DIR/pid" ] && [ ! -L "$LOCK_DIR/pid" ] && cat "$LOCK_DIR/pid" 2>/dev/null)
     if [ -z "$OWNER" ]; then
       # A live owner writes its pid immediately after mkdir; give it a
       # moment, then treat a still pid-less lock as a leftover from
       # the old scheme (which never wrote a pid) and reclaim it.
       sleep 1 2>/dev/null || true
-      OWNER=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+      OWNER=$([ -f "$LOCK_DIR/pid" ] && [ ! -L "$LOCK_DIR/pid" ] && cat "$LOCK_DIR/pid" 2>/dev/null)
     fi
     case "$OWNER" in
       '') ;;

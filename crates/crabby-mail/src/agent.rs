@@ -42,6 +42,9 @@ use crate::interop::{
     message_invite, message_to_eml, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport,
     Rsvp, UnsubscribeAction,
 };
+use crate::retention::{
+    plan_retention, storage_report, RetentionConfig, RetentionPlan, RetentionPolicy, StorageReport,
+};
 use crate::sieve::{
     evaluate_sieve, parse_sieve, rules_to_sieve, validate_sieve, GeneratedSieve, SieveContext,
     SieveTest,
@@ -1192,6 +1195,67 @@ impl AgentApi {
         Ok(plan)
     }
 
+    /// Retention dry run (Leap-13): what the supplied policies
+    /// would archive/trash/review, what is protected and why, and
+    /// the quota projection (reclaimed only after a user expunge).
+    /// Read-only and audited; metadata only, nothing moved.
+    pub fn retention_plan(
+        &mut self,
+        policies: &[RetentionPolicy],
+        config: &RetentionConfig,
+        now: i64,
+    ) -> Result<RetentionPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "retention_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let plan = plan_retention(&self.store, policies, config);
+        self.log(
+            now,
+            "retention_plan",
+            plan.summary(),
+            true,
+            "read-only plan",
+        );
+        Ok(plan)
+    }
+
+    /// Mailbox storage breakdown (Leap-13): totals, age buckets,
+    /// top folders/sender domains, largest messages. Read-only
+    /// and audited; metadata only, bodies never read.
+    pub fn storage_report(
+        &mut self,
+        at_unix: i64,
+        top_n: usize,
+        now: i64,
+    ) -> Result<StorageReport, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "storage_report",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let report = storage_report(&self.store, at_unix, top_n);
+        self.log(
+            now,
+            "storage_report",
+            report.summary(),
+            true,
+            "read-only report",
+        );
+        Ok(report)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1437,6 +1501,20 @@ impl AgentApi {
             info(
                 "plan_conversation_threads",
                 "Plan conversation reply trees (References/In-Reply-To, missing-parent placeholders, cycle protection, subject fallback, unread/flag rollups); headers only, nothing moved",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "retention_plan",
+                "Dry-run retention policies: archive/trash/review decisions with protections, reasons, and quota projection (reclaimed only after expunge); nothing moved",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "storage_report",
+                "Mailbox storage breakdown: totals, age buckets, top folders/sender domains, largest messages (metadata only)",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2791,5 +2869,40 @@ mod tests {
         assert!(denied
             .plan_conversation_threads(None, &ThreadingConfig::default(), 1_700_000_100)
             .is_err());
+    }
+
+    #[test]
+    fn leap13_retention_and_storage_verbs_are_read_gated() {
+        use crate::retention::RetentionAction;
+        let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());
+        let now = 1_700_000_100;
+        let policies = vec![RetentionPolicy::new(
+            "archive-old",
+            "Archive old",
+            RetentionAction::Archive,
+            365,
+        )];
+        let config = RetentionConfig {
+            now_unix: now,
+            ..RetentionConfig::default()
+        };
+        let before = api.store.messages.len();
+        let plan = api.retention_plan(&policies, &config, now).unwrap();
+        assert_eq!(plan.report.messages_scanned, before);
+        assert_eq!(api.store.messages.len(), before, "planning moved nothing");
+        let report = api.storage_report(now, 5, now).unwrap();
+        assert_eq!(report.messages_scanned, before);
+        for name in ["retention_plan", "storage_report"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name} advertised"
+            );
+        }
+        let (mut denied, _a, _i) = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied.retention_plan(&policies, &config, now).is_err());
+        assert!(denied.storage_report(now, 5, now).is_err());
     }
 }
