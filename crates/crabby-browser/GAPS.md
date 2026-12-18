@@ -18,7 +18,7 @@ what is real today; this file is the owed list.
   extensions, no sync account, no password manager.
 
 ## Localization / accessibility
-- Chrome i18n is partial: 115 keys en/es/fr/de/ar (print,
+- Chrome i18n is partial: 118 keys en/es/fr/de/ar (print,
   start, manager empty states/search hints, settings
   descriptions, reading-list page/menu wired); engine/error
   text, page content and
@@ -42,13 +42,15 @@ what is real today; this file is the owed list.
   `set_reading_item_read`, `remove_reading_item`,
   `clear_read_reading_items`) and Leap-6 verbs
   (`update_reading_item`, `export_reading_list`,
-  `import_reading_list`, `forget_history_host`) in
+  `import_reading_list`, `forget_history_host`) and the
+  Leap-7 `suggestions` read verb in
   `crates/crabby-agent` (shared lane); facade methods +
   gating/audit are in and tested.
-- Suggestions model covers bookmarks + reading list
-  (unread ranked) + history with merged dedupe (Leap-6),
-  but the GUI address bar does not render a suggestions
-  dropdown yet. Reading-list tags/notes have an editor
+- Suggestions dropdown renders in the GUI address bar
+  (Leap-7: merged bookmark/reading/history rows, badges,
+  search fallback, keyboard cycle, Esc dismissal, ghost-text
+  host completion; `--page omnibox` seed for screenshot QA,
+  Light/Dark/Glass trio owed). Reading-list tags/notes have an editor
   backend + agent verb and notes render on the page, but
   no shell editor UI yet (save-for-later stores
   title/URL only); import/export likewise have no shell

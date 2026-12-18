@@ -38,7 +38,10 @@
 use crate::library::{Bookmark, Bookmarks, Download, Downloads, History, HistoryEntry};
 use crate::reading_list::{ReadingItem, ReadingList};
 use crate::session::{LoadState, NavEntry, Session};
-use crate::tools::{apply_clear, ClearReport, ClearSelection, DataStores, PrivacySettings};
+use crate::tools::{
+    apply_clear, suggestions_with_reading, ClearReport, ClearSelection, DataStores,
+    PrivacySettings, Suggestion,
+};
 use crate::url::{parse_address, Address};
 
 /// Cap on rows returned by one read, so a single call cannot
@@ -392,6 +395,64 @@ impl AgentApi {
         Ok(hits)
     }
 
+    /// Address-bar suggestions over bookmarks + reading list,
+    /// plus history only with the history grant (Leap-7). The
+    /// merged rows can reveal history, so without
+    /// `can_read_history` history contributes nothing -- not even
+    /// visit counts on bookmarked pages. Always audited (the
+    /// query itself is intent); the audit detail records query
+    /// length, hit count and whether history was included,
+    /// never the query or returned URLs. Local stores only: no
+    /// search-engine autocomplete request is ever made.
+    pub fn suggestions(
+        &mut self,
+        query: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<Suggestion>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "suggestions",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the browser".into());
+        }
+        let include_history = self.permissions.can_read_history;
+        let empty = History::new();
+        let history = if include_history {
+            &self.history
+        } else {
+            &empty
+        };
+        let hits = suggestions_with_reading(
+            query,
+            history,
+            &self.bookmarks,
+            &self.reading_list,
+            limit.min(MAX_RESULTS),
+        );
+        self.log(
+            now,
+            "suggestions",
+            format!(
+                "query ({} chars): {} suggestions returned, history {}",
+                query.chars().count(),
+                hits.len(),
+                if include_history {
+                    "included"
+                } else {
+                    "excluded"
+                }
+            ),
+            true,
+            "read-only",
+        );
+        Ok(hits)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -472,6 +533,13 @@ impl AgentApi {
                 p.can_read_history,
                 false,
                 history_reason,
+            ),
+            info(
+                "suggestions",
+                "Address-bar suggestions from bookmarks/reading list (history only with its grant; audited)",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "health",
@@ -1692,6 +1760,49 @@ mod tests {
         assert!(api.history.is_empty());
         // Ordinary control needed no confirmation.
         assert!(api.open_tab("example.net", false, now).is_ok());
+    }
+
+    #[test]
+    fn leap7_suggestions_history_gated_and_audited() {
+        let now = 1_700_000_200;
+        // Default grant: bookmarked example.com appears, but
+        // history-only rust-lang.org does not, and no visit
+        // count leaks onto the bookmark row.
+        let mut api = demo_api(AgentPermissions::default());
+        let hits = api.suggestions("example", 10, now).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].bookmarked);
+        assert_eq!(hits[0].visit_count, 0);
+        assert!(api.suggestions("rust", 10, now).unwrap().is_empty());
+        assert_eq!(api.audit().len(), 2);
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| e.ok && e.action == "suggestions"));
+        assert!(!api.audit()[0].detail.contains("example"));
+        assert!(api.audit()[0].detail.contains("history excluded"));
+        // History grant: history rows and counts join the merge.
+        let perms = AgentPermissions {
+            can_read_history: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        let hits = api.suggestions("rust", 10, now).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].visit_count, 1);
+        assert!(api.audit()[0].detail.contains("history included"));
+        // No read grant at all: refused and audited.
+        let perms = AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        assert!(api.suggestions("example", 10, now).is_err());
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
+        // Limit is honored and capped.
+        let mut api = demo_api(AgentPermissions::default());
+        assert!(api.suggestions("example", 0, now).unwrap().is_empty());
     }
 
     #[test]

@@ -64,6 +64,7 @@
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
+use crate::history::{history_path_from_env, load_history, AppUsage, SystemPoint, UsageHistory};
 use crate::insights::{
     ancestor_chain, evaluate_health, subtree_summary, AlertThresholds, HealthReport, SubtreeSummary,
 };
@@ -222,6 +223,22 @@ pub struct ProcessTreeSummary {
     pub ancestors: Vec<(u32, String)>,
 }
 
+/// Recorded app usage history (Leap-3). `available` is false
+/// when no history was injected and none could be read (no
+/// file yet is available-but-empty: recording simply has not
+/// happened). Names only — the history store never holds
+/// command lines, so no cmdline grant is involved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistorySummary {
+    pub available: bool,
+    pub note: Option<String>,
+    pub total_samples: u64,
+    pub gap_count: u64,
+    pub total_cpu_secs: f64,
+    pub apps: Vec<AppUsage>,
+    pub points: Vec<SystemPoint>,
+}
+
 type Killer = Box<dyn FnMut(u32, KillSignal) -> Result<String, String> + Send>;
 
 /// Priority backend: returns `(previous_nice, message)`.
@@ -274,6 +291,9 @@ pub struct AgentApi {
     /// Injected resource state (tests/hosts); `None` samples
     /// live on a live facade, unavailable on an injected one.
     resources: Option<(ResourceTracker, ResourceSnapshot)>,
+    /// Injected usage history (tests/hosts); `None` reads the
+    /// persisted file on a live facade.
+    history: Option<UsageHistory>,
     audit: Vec<AuditEntry>,
 }
 
@@ -302,6 +322,7 @@ impl AgentApi {
             }),
             startup_scan: None,
             resources: None,
+            history: None,
             audit: Vec::new(),
         }
     }
@@ -358,6 +379,12 @@ impl AgentApi {
     /// reports (tests, hosts sampling counters themselves).
     pub fn with_resources(mut self, tracker: ResourceTracker, snapshot: ResourceSnapshot) -> Self {
         self.resources = Some((tracker, snapshot));
+        self
+    }
+
+    /// Inject the usage history the history verbs report.
+    pub fn with_history(mut self, history: UsageHistory) -> Self {
+        self.history = Some(history);
         self
     }
 
@@ -497,6 +524,91 @@ impl AgentApi {
                 cpu_pressure_pct: None,
                 mem_pressure_pct: None,
                 io_pressure_pct: None,
+            }),
+        }
+    }
+
+    fn history_state(&self) -> Result<UsageHistory, String> {
+        if let Some(h) = &self.history {
+            return Ok(h.clone());
+        }
+        if self.resample_before_kill {
+            // Live facade: read what the GUI recorded. A
+            // missing file is empty history; a corrupt/foreign
+            // file is an honest error, never empty.
+            return match history_path_from_env(|k| std::env::var(k).ok()) {
+                Some(path) => load_history(&path),
+                None => Err("usage-history recording is disabled (no history path)".into()),
+            };
+        }
+        Err("no usage history injected into this facade; use a live facade".into())
+    }
+
+    /// Top recorded app consumers by credited CPU seconds.
+    /// Read-only under `can_read`; names only, no cmdlines.
+    pub fn usage_history(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<HistorySummary, String> {
+        self.read_gate()?;
+        match self.history_state() {
+            Ok(h) => Ok(HistorySummary {
+                available: true,
+                note: if h.is_empty() {
+                    Some("no usage recorded yet; recording runs while the GUI is open".into())
+                } else {
+                    None
+                },
+                total_samples: h.total_samples,
+                gap_count: h.gap_count,
+                total_cpu_secs: h.total_cpu_secs(),
+                apps: h.top(query.unwrap_or(""), limit.clamp(1, MAX_RESULTS)),
+                points: Vec::new(),
+            }),
+            Err(e) => Ok(HistorySummary {
+                available: false,
+                note: Some(e),
+                total_samples: 0,
+                gap_count: 0,
+                total_cpu_secs: 0.0,
+                apps: Vec::new(),
+                points: Vec::new(),
+            }),
+        }
+    }
+
+    /// Recorded system series (CPU/memory/load per sample,
+    /// most recent `limit` points, oldest first). Gaps are
+    /// counted in the summary, never interpolated.
+    pub fn history_series(&self, limit: usize) -> Result<HistorySummary, String> {
+        self.read_gate()?;
+        match self.history_state() {
+            Ok(h) => {
+                let limit = limit.clamp(1, crate::history::MAX_HISTORY_POINTS);
+                let skip = h.points.len().saturating_sub(limit);
+                Ok(HistorySummary {
+                    available: true,
+                    note: if h.is_empty() {
+                        Some("no usage recorded yet; recording runs while the GUI is open".into())
+                    } else {
+                        None
+                    },
+                    total_samples: h.total_samples,
+                    gap_count: h.gap_count,
+                    total_cpu_secs: h.total_cpu_secs(),
+                    apps: Vec::new(),
+                    points: h.points.iter().skip(skip).copied().collect(),
+                })
+            }
+            Err(e) => Ok(HistorySummary {
+                available: false,
+                note: Some(e),
+                total_samples: 0,
+                gap_count: 0,
+                total_cpu_secs: 0.0,
+                apps: Vec::new(),
+                points: Vec::new(),
             }),
         }
     }
@@ -790,6 +902,20 @@ impl AgentApi {
             info(
                 "resource_summary",
                 "Network/disk rates and pressure stall; unmeasured rates are null, never zero",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "usage_history",
+                "Recorded per-app usage history (CPU seconds, peak CPU/RSS, I/O; names only, gaps counted)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "history_series",
+                "Recorded system CPU/memory/load series; gaps counted, never interpolated",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -1923,5 +2049,30 @@ mod tests {
         assert!(api.health(None).is_err());
         assert!(api.process_tree(4242).is_err());
         assert!(api.resource_summary().is_err());
+        assert!(api.usage_history(None, 10).is_err());
+        assert!(api.history_series(10).is_err());
+    }
+
+    #[test]
+    fn history_verbs_report_injected_and_unavailable_honestly() {
+        // Injected facade, nothing injected: unavailable + note.
+        let api = AgentApi::new(snapshot(), AgentPermissions::default());
+        let h = api.usage_history(None, 10).unwrap();
+        assert!(!h.available && h.note.is_some() && h.apps.is_empty());
+        // Injected sample history: top consumer first, series bounded.
+        let api = AgentApi::new(snapshot(), AgentPermissions::default())
+            .with_history(crate::history::sample_history());
+        let h = api.usage_history(None, 2).unwrap();
+        assert!(h.available);
+        assert_eq!(h.apps.len(), 2);
+        assert_eq!(h.apps[0].name, "crabbyfiles");
+        assert_eq!(h.gap_count, 1);
+        let s = api.history_series(5).unwrap();
+        assert_eq!(s.points.len(), 5);
+        assert!(s.points.windows(2).all(|w| w[0].at_unix < w[1].at_unix));
+        for verb in ["usage_history", "history_series"] {
+            let info = api.actions().into_iter().find(|a| a.name == verb).unwrap();
+            assert!(info.allowed && !info.requires_confirmation, "{verb}");
+        }
     }
 }

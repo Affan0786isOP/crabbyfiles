@@ -194,7 +194,13 @@ gaming import <settings.txt> [--program <exe>] |
   external overlays are untouched; listing dates carry no zone
   and are treated as UTC. Seamless windows/clipboard/
   drag-and-drop need SPICE guest tools (Windows) or spice-vdagent
-  (Linux) installed inside the guest.
+  (Linux) installed inside the guest. SPICE itself is planning
+  only (`spice.rs`, CLI `spice plan`): loopback-TCP (ticket
+  required) or unix-socket server fragment, QXL/virtio-gpu
+  display, and the vdagent virtserialport channel are validated
+  and emitted as data — nothing spawns QEMU or opens a socket,
+  and no real SPICE session is verified. Non-loopback binds are
+  refused by construction.
 - virtiofs shared folders are planned (daemon argv + device),
   not executed: nothing spawns virtiofsd or QEMU here, and a
   real Linux-guest mount is unproven. GPU passthrough is
