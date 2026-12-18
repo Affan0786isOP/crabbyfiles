@@ -1621,6 +1621,18 @@ app, the testing still owed before the app can be called done.
       0600 create); unit pins + mutation fixtures in
       test-packaging. Fixture/seam evidence only, no systemd
       user session run
+- [x] Complete-OS applet consumers round 9 (2026-12-18,
+      glint): family-gate seam — `crabby-shell family-gate
+      --child NAME [--publish]` publishes the
+      `family_decision_now` verdict to guarded strict-format
+      `applets/family-gate.txt` (atomic 0600, symlink refusal,
+      strict rc2 CLI, report-only default); crabby-auth shared
+      bounded parser + guarded loader + fail-closed stale
+      evaluation; crabby-login/crabby-lock consult
+      `CRABBY_FAMILY_GATE_FILE` and refuse the model auth
+      attempt with the family reason before lockout/
+      authenticator (no lockout penalty, preview honesty
+      kept). Fixture/model evidence only
 - [x] Session-services DST timezone database (2026-12-18,
       glint): `LoopOptions.tz_database` resolves the family
       date/hour offset per tick via `TzDatabase::offset_at`
@@ -1637,9 +1649,10 @@ app, the testing still owed before the app can be called done.
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
-      consulting `policy_gate`, login/lock consulting
-      `family_decision_now` (usage accounting landed round 3,
-      `family_usage`), shell file views consuming
+      consulting `policy_gate`, a real greeter/session-lock
+      consuming the round-9 family-gate seam (login/lock
+      previews consult it; enforcement in a real session
+      owed), shell file views consuming
       `explorer_view_defaults`, session loop driving
       `session_services` with real input-device activity
       and blank/lock/suspend on a live session (runner +

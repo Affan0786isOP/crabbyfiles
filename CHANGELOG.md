@@ -7,6 +7,23 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Family-gate seam for login/lock (2026-12-18)
+- **Login/lock consult family decisions**: shell
+  `family_decision_now` verdicts were invisible outside
+  crabby-shell, so bedtime/screen-time/category blocks never
+  reached the login/lock models. New `crabby-shell family-gate
+  --child NAME [--category CAT] [--date D] [--hour H]
+  [--publish]` (strict rc2 args; report-only by default)
+  publishes a guarded strict-format `applets/family-gate.txt`
+  seam (atomic 0600, symlink refusal); crabby-auth gains the
+  shared bounded parser, guarded loader, and fail-closed
+  evaluation (a stale blocking verdict still blocks);
+  crabby-login/crabby-lock read `CRABBY_FAMILY_GATE_FILE` and
+  refuse the model auth attempt with the family reason before
+  lockout/authenticator, no lockout penalty. Both stay
+  previews; real greeter/session-lock enforcement and
+  live-session proof owed. Gallery drift repaired in-branch
+  (calendar CalDAV-auth trio indexed, 2124 to 2127 exact).
 ### Interrupted-install recovery journal (2026-12-18)
 - **Journal + recovery classifier + read-only status CLI**:
   new `install_journal` module records an install run's

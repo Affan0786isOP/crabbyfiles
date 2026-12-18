@@ -79,6 +79,17 @@
 //!     profile list|capture <name>|apply <name> [--confirm]|
 //!     delete <name> [--confirm]
 //!
+//! Family-gate seam (report, and with --publish write, the
+//! family decision snapshot other components read; strict
+//! args, exit 2 on unknown/repeated/missing flags, exit 1 on
+//! validation/IO failure, exit 0 even when blocked):
+//!   crabby-shell family-gate --child NAME [--category CAT]
+//!     [--date YYYY-MM-DD] [--hour H] [--publish]
+//!   Without --publish nothing is written. Date/hour default
+//!   to now (CRABBY_TZ_OFFSET_SECS / local offset, as the
+//!   clock). Backend roots follow the Settings applets, so
+//!   CRABBY_SETTINGS_FILE isolates the seam with preferences.
+//!
 //! Session-services loop (idle watcher + actuators, family
 //! watcher, policy audit; strict args, usage + exit 2 on any
 //! unknown/repeated/conflicting flag):
@@ -11030,6 +11041,161 @@ fn session_services_cli(args: &[String]) -> i32 {
     0
 }
 
+/// Usage for `crabby-shell family-gate`, printed to stderr
+/// on any structural argument error (exit 2).
+const FAMILY_GATE_USAGE: &str = "\
+usage: crabby-shell family-gate --child NAME [--category CAT]
+         [--date YYYY-MM-DD] [--hour H] [--publish]
+  --child NAME    family profile to decide for (required)
+  --category CAT  app category being launched (optional)
+  --date DATE     local date YYYY-MM-DD (default: today)
+  --hour H        local hour 0..=23 (default: current hour)
+  --publish       write the family-gate seam file; without
+                  it, only report the decision, write nothing";
+
+struct FamilyGateArgs {
+    child: String,
+    category: Option<String>,
+    date: Option<String>,
+    hour: Option<String>,
+    publish: bool,
+}
+
+/// Strict structural parse, mirroring session-services:
+/// unknown, repeated, or value-less flags and a missing
+/// --child are errors (caller prints usage, exits 2). Value
+/// validation (names, date, hour range) is the caller's
+/// exit-1 path, via `family_gate` itself.
+fn parse_family_gate_args(args: &[String]) -> Result<FamilyGateArgs, String> {
+    let mut child: Option<String> = None;
+    let mut category: Option<String> = None;
+    let mut date: Option<String> = None;
+    let mut hour: Option<String> = None;
+    let mut publish = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--publish" => {
+                if publish {
+                    return Err("--publish given more than once".into());
+                }
+                publish = true;
+            }
+            "--child" => {
+                if child.is_some() {
+                    return Err("--child given more than once".into());
+                }
+                child = Some(session_services_value(args, &mut i, "--child")?);
+            }
+            "--category" => {
+                if category.is_some() {
+                    return Err("--category given more than once".into());
+                }
+                category = Some(session_services_value(args, &mut i, "--category")?);
+            }
+            "--date" => {
+                if date.is_some() {
+                    return Err("--date given more than once".into());
+                }
+                date = Some(session_services_value(args, &mut i, "--date")?);
+            }
+            "--hour" => {
+                if hour.is_some() {
+                    return Err("--hour given more than once".into());
+                }
+                hour = Some(session_services_value(args, &mut i, "--hour")?);
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+        i += 1;
+    }
+    let Some(child) = child else {
+        return Err("--child is required".into());
+    };
+    Ok(FamilyGateArgs {
+        child,
+        category,
+        date,
+        hour,
+        publish,
+    })
+}
+
+/// `crabby-shell family-gate` — report the family decision
+/// for one child, and with `--publish` write it to the
+/// family-gate seam (`family_gate::publish_family_gate`).
+/// Backend roots and the date/hour defaults follow the
+/// session-services/clock conventions: `default_roots` (so
+/// `CRABBY_SETTINGS_FILE` isolates the seam) and
+/// `civil_date_hour(unix_now(), tz_offset())`. Exit 0 on
+/// success, including blocked decisions (this is a report,
+/// not enforcement); 1 on validation/IO failure; 2 on usage
+/// errors.
+fn family_gate_cli(args: &[String]) -> i32 {
+    use crabby_shell::family_gate::{
+        decision_token, family_gate_file, publish_family_gate, render_family_gate,
+    };
+    let parsed = match parse_family_gate_args(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("crabby-shell family-gate: {error}");
+            eprintln!("{FAMILY_GATE_USAGE}");
+            return 2;
+        }
+    };
+    let (today, now_hour) =
+        crabby_shell::session_services_loop::civil_date_hour(unix_now(), tz_offset());
+    let date = parsed.date.unwrap_or(today);
+    let hour = match &parsed.hour {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(h) if (0..=23).contains(&h) => h as u8,
+            _ => {
+                eprintln!("crabby-shell family-gate: invalid hour: {raw:?} (0..=23)");
+                return 1;
+            }
+        },
+        None => now_hour,
+    };
+    let roots = crabby_shell::settings_applet_backends::default_roots();
+    let category = parsed.category.as_deref();
+    let decision = if parsed.publish {
+        match publish_family_gate(&roots, &parsed.child, hour, &date, category) {
+            Ok(decision) => {
+                println!("path={}", family_gate_file(&roots).display());
+                decision
+            }
+            Err(error) => {
+                eprintln!("crabby-shell family-gate: {error}");
+                return 1;
+            }
+        }
+    } else {
+        let decision = crabby_shell::family_usage::family_decision_now(
+            &roots,
+            &parsed.child,
+            hour,
+            &date,
+            category,
+        );
+        // Render (and discard) so report mode validates
+        // exactly what publish mode would write.
+        if let Err(error) = render_family_gate(&parsed.child, &date, hour, &decision, category) {
+            eprintln!("crabby-shell family-gate: {error}");
+            return 1;
+        }
+        decision
+    };
+    let (token, remaining) = decision_token(&decision);
+    println!("decision={token}");
+    match remaining {
+        Some(mins) => println!("remaining-mins={mins}"),
+        None => println!("remaining-mins=none"),
+    }
+    0
+}
+
 #[cfg(unix)]
 fn start_notification_server(shell: &mut Shell) {
     use crabby_shell::services::{spawn_notification_server, NotificationService};
@@ -11105,6 +11271,7 @@ fn print_help() {
          \x20 crabby-shell --screenshot [full|window]\n\
          \x20 crabby-shell --serve-notifications   headless notification server\n\
          \x20 crabby-shell session-services [--once] [--dry-run] ...\n\
+         \x20 crabby-shell family-gate --child NAME [--publish] ...\n\
          \x20    session-services loop; WARNING: without --dry-run, idle\n\
          \x20    deadlines run real systemctl/loginctl/xset commands\n\
          Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
@@ -11139,6 +11306,9 @@ fn main() {
     // strictly, so even --help there is a usage error (exit 2).
     if args.first().map(String::as_str) == Some("session-services") {
         std::process::exit(session_services_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("family-gate") {
+        std::process::exit(family_gate_cli(&args[1..]));
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
