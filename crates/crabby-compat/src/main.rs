@@ -15,7 +15,10 @@ use crabby_compat::prefix::inspect_prefix;
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
 use crabby_compat::vm::{build_vm_plan, detect_qemu, HostCaps, SeamlessVmSpec};
-use crabby_compat::vmimage::{inspect_image, validate_backing_chain};
+use crabby_compat::vmimage::{
+    inspect_image, parse_qemu_snapshot_list, reconcile_internal_snapshots, validate_backing_chain,
+    VmImageRegistry,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -23,7 +26,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -581,6 +584,64 @@ fn main() -> ExitCode {
                 println!("warning: {w}");
             }
             ExitCode::SUCCESS
+        }
+        Some("image") if args.get(1).map(String::as_str) == Some("reconcile") => {
+            // Merge a saved `qemu-img snapshot -l` listing into a
+            // registry file. Dry-run prints the report only;
+            // --write rewrites the registry (never deletes).
+            let (Some(reg_file), Some(image_id), Some(list_file)) =
+                (args.get(2), args.get(3), args.get(4))
+            else {
+                return usage();
+            };
+            let write = match args.get(5).map(String::as_str) {
+                None => false,
+                Some("--write") if args.len() == 6 => true,
+                _ => return usage(),
+            };
+            let (Ok(reg_text), Ok(list_text)) = (
+                std::fs::read_to_string(reg_file),
+                std::fs::read_to_string(list_file),
+            ) else {
+                eprintln!("cannot read registry or snapshot-list file");
+                return ExitCode::from(1);
+            };
+            let (mut registry, skipped_lines) = VmImageRegistry::parse(&reg_text);
+            if skipped_lines > 0 {
+                println!("warning: {skipped_lines} registry line(s) skipped as invalid");
+            }
+            let listing = parse_qemu_snapshot_list(&list_text);
+            match reconcile_internal_snapshots(&mut registry, image_id, &listing) {
+                Ok(report) => {
+                    for (label, tags) in [
+                        ("added", &report.added),
+                        ("present", &report.present),
+                        ("stale (kept)", &report.stale),
+                        ("external overlay (untouched)", &report.external_untouched),
+                    ] {
+                        println!("{label}: {}", tags.join(", "));
+                    }
+                    for s in &report.skipped {
+                        println!("skipped: {s}");
+                    }
+                    if write {
+                        match std::fs::write(reg_file, registry.to_text()) {
+                            Ok(()) => println!("registry written: {reg_file}"),
+                            Err(e) => {
+                                eprintln!("cannot write registry: {e}");
+                                return ExitCode::from(1);
+                            }
+                        }
+                    } else {
+                        println!("dry run: registry not modified (pass --write to save)");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("reconcile failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Some("image") => {
             if args.get(1).map(String::as_str) != Some("inspect") {

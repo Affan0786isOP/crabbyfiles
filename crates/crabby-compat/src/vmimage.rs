@@ -823,6 +823,161 @@ pub fn parse_qemu_snapshot_list(text: &str) -> Vec<ParsedSnapshot> {
     out
 }
 
+/// Outcome of reconciling one image's registry snapshots against
+/// a parsed `qemu-img snapshot -l` listing. Reconciliation only
+/// ever adds discovered internal snapshots; it never deletes, so
+/// a stale or surprising listing cannot destroy registry history.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotReconcileReport {
+    /// Tags newly added to the registry as internal snapshots.
+    pub added: Vec<String>,
+    /// Tags already registered as internal snapshots.
+    pub present: Vec<String>,
+    /// Registered internal snapshots the listing does not show:
+    /// deleted outside Crabby, or the listing is for another
+    /// image. Reported, kept — removal is a human decision.
+    pub stale: Vec<String>,
+    /// Registered external-overlay snapshots, which a qcow2
+    /// internal listing says nothing about. Left untouched.
+    pub external_untouched: Vec<String>,
+    /// Listing rows not merged, with the reason (invalid tag,
+    /// duplicate tag, unparseable date, id collision).
+    pub skipped: Vec<String>,
+}
+
+/// Days since the Unix epoch for a civil date (Howard Hinnant's
+/// algorithm), so a listing date converts without a date crate.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp as i64 + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// `2026-12-16 04:00:00` (as printed by qemu-img, local time with
+/// no zone) to Unix seconds, treating the printed time as UTC —
+/// an approximation the caller surfaces, not a hidden claim.
+/// Out-of-range fields are rejected rather than normalized.
+fn listing_date_unix(date: &str) -> Option<i64> {
+    let (d, t) = date.split_once(' ')?;
+    let mut dp = d.split('-');
+    let (y, m, day) = (
+        dp.next()?.parse::<i64>().ok()?,
+        dp.next()?.parse::<u32>().ok()?,
+        dp.next()?.parse::<u32>().ok()?,
+    );
+    if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut tp = t.split(':');
+    let (hh, mm, ss) = (
+        tp.next()?.parse::<i64>().ok()?,
+        tp.next()?.parse::<i64>().ok()?,
+        tp.next()?.parse::<i64>().ok()?,
+    );
+    if tp.next().is_some()
+        || !(0..24).contains(&hh)
+        || !(0..60).contains(&mm)
+        || !(0..60).contains(&ss)
+    {
+        return None;
+    }
+    Some(days_from_civil(y, m, day) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// Merge a parsed `qemu-img snapshot -l` listing for `image_id`
+/// into the registry. Discovered snapshots get parent `None`:
+/// the listing encodes no tree, and inventing one would be a
+/// claim the evidence does not support. Their description keeps
+/// the listing's vm_size/vm_clock so nothing parsed is dropped.
+pub fn reconcile_internal_snapshots(
+    registry: &mut VmImageRegistry,
+    image_id: &str,
+    listing: &[ParsedSnapshot],
+) -> Result<SnapshotReconcileReport, String> {
+    if registry.image(image_id).is_none() {
+        return Err(format!("image {image_id:?} is not registered"));
+    }
+    let mut report = SnapshotReconcileReport::default();
+    let mut seen_tags: Vec<&str> = Vec::new();
+    for row in listing {
+        if seen_tags.contains(&row.tag.as_str()) {
+            report
+                .skipped
+                .push(format!("duplicate tag {:?} in listing", row.tag));
+            continue;
+        }
+        seen_tags.push(&row.tag);
+        if !valid_snapshot_name(&row.tag) {
+            report
+                .skipped
+                .push(format!("tag {:?} is not a valid snapshot name", row.tag));
+            continue;
+        }
+        let existing = registry
+            .snapshots_for(image_id)
+            .into_iter()
+            .find(|s| s.name == row.tag);
+        match existing {
+            Some(s) if s.kind == SnapshotKind::Internal => {
+                report.present.push(row.tag.clone());
+            }
+            Some(_) => {
+                // An overlay already owns this name on the image;
+                // adding an internal twin would make the name
+                // ambiguous, so surface it instead.
+                report.skipped.push(format!(
+                    "tag {:?} already registered as an external overlay",
+                    row.tag
+                ));
+            }
+            None => {
+                let Some(created_unix) = listing_date_unix(&row.date) else {
+                    report.skipped.push(format!(
+                        "tag {:?} has unparseable listing date {:?}",
+                        row.tag, row.date
+                    ));
+                    continue;
+                };
+                let snap = Snapshot {
+                    id: format!("qemu-{image_id}-{}", row.tag),
+                    image_id: image_id.to_string(),
+                    name: row.tag.clone(),
+                    parent: None,
+                    kind: SnapshotKind::Internal,
+                    overlay_path: None,
+                    created_unix,
+                    description: format!(
+                        "discovered via qemu-img snapshot -l (id {}, vm_size {}, \
+                         vm_clock {}; date treated as UTC)",
+                        row.id, row.vm_size, row.vm_clock
+                    ),
+                };
+                match registry.add_snapshot(snap) {
+                    Ok(()) => report.added.push(row.tag.clone()),
+                    Err(e) => report.skipped.push(format!("tag {:?}: {e}", row.tag)),
+                }
+            }
+        }
+    }
+    for snap in registry.snapshots_for(image_id) {
+        match snap.kind {
+            SnapshotKind::Internal => {
+                if !seen_tags.contains(&snap.name.as_str()) {
+                    report.stale.push(snap.name.clone());
+                }
+            }
+            SnapshotKind::ExternalOverlay => {
+                report.external_untouched.push(snap.name.clone());
+            }
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,5 +1098,67 @@ mod tests {
         assert_eq!(parsed[0].tag, "clean-install");
         assert_eq!(parsed[1].date, "2026-12-16 05:30:00");
         assert_eq!(parsed[1].vm_clock, "00:12:34.000");
+    }
+
+    #[test]
+    fn reconcile_adds_discovered_and_never_deletes() {
+        let dir = fixture_dir("vmimage-reconcile");
+        let mut reg = registry_with_image(&dir);
+        let snap = |id: &str, name: &str, kind: SnapshotKind| Snapshot {
+            id: id.into(),
+            image_id: "win".into(),
+            name: name.into(),
+            parent: None,
+            kind,
+            overlay_path: (kind == SnapshotKind::ExternalOverlay)
+                .then(|| dir.join(format!("{name}.qcow2"))),
+            created_unix: 1_700_000_000,
+            description: String::new(),
+        };
+        reg.add_snapshot(snap("s1", "clean-install", SnapshotKind::Internal))
+            .unwrap();
+        reg.add_snapshot(snap("s2", "gone", SnapshotKind::Internal))
+            .unwrap();
+        reg.add_snapshot(snap("s3", "overlay1", SnapshotKind::ExternalOverlay))
+            .unwrap();
+
+        let listing = parse_qemu_snapshot_list(
+            "Snapshot list:\n\
+             ID TAG VM_SIZE DATE VM_CLOCK ICOUNT\n\
+             1 clean-install 0 B 2026-12-16 04:00:00 00:00:00.000 --\n\
+             2 after-updates 1.2 GiB 2026-12-16 05:30:00 00:12:34.000 --\n\
+             3 after-updates 1.2 GiB 2026-12-16 05:30:00 00:12:34.000 --\n\
+             4 overlay1 0 B 2026-12-16 06:00:00 00:00:00.000 --\n\
+             5 bad/tag 0 B 2026-12-16 06:00:00 00:00:00.000 --\n",
+        );
+        let report = reconcile_internal_snapshots(&mut reg, "win", &listing).unwrap();
+        assert_eq!(report.added, ["after-updates"]);
+        assert_eq!(report.present, ["clean-install"]);
+        assert_eq!(report.stale, ["gone"]);
+        assert_eq!(report.external_untouched, ["overlay1"]);
+        assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
+        // Nothing was deleted; the discovered snapshot round-trips
+        // through the registry text format with its date converted.
+        assert_eq!(reg.snapshots().len(), 4);
+        let added = reg.snapshot("qemu-win-after-updates").unwrap();
+        assert_eq!(added.parent, None);
+        assert_eq!(
+            added.created_unix,
+            listing_date_unix("2026-12-16 05:30:00").unwrap()
+        );
+        assert!(added.description.contains("1.2 GiB"));
+        let (parsed, skipped) = VmImageRegistry::parse(&reg.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(parsed.snapshots().len(), 4);
+        // Second reconcile is a no-op for the same listing.
+        let again = reconcile_internal_snapshots(&mut reg, "win", &listing).unwrap();
+        assert!(again.added.is_empty());
+        assert_eq!(again.present, ["clean-install", "after-updates"]);
+        // Unknown image and bad dates are errors/skips, not panics.
+        assert!(reconcile_internal_snapshots(&mut reg, "nope", &listing).is_err());
+        assert_eq!(listing_date_unix("2026-13-40 25:00:00"), None);
+        assert_eq!(listing_date_unix("1970-01-01 00:00:00"), Some(0));
+        assert_eq!(listing_date_unix("2000-02-29 12:00:00"), Some(951_825_600));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

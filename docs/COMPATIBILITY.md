@@ -4,6 +4,7 @@ Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> | open <program> |
 prefix inspect <dir> | assoc decide <file> | image inspect <disk> |
 profile templates | vm-plan [name] | classify <code> <stderr...> |
+image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] | vm-run [name] [--execute]`.
 `run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
@@ -138,9 +139,14 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   Prefix deletion has no implementation at all in this crate
   (recursive delete needs confirmation at execution).
 - No disk-image creation, ISO download, Windows licensing, or
-  guest-agent communication. Snapshot plans assume the registry
-  matches the image; reconciling against `qemu-img snapshot -l`
-  output is parsed but not yet auto-merged. Seamless windows/clipboard/
+  guest-agent communication. Snapshot reconciliation against a
+  saved `qemu-img snapshot -l` listing is implemented
+  (`image reconcile`, dry-run unless `--write`): discovered
+  internal snapshots are added with parent unknown (the listing
+  encodes no tree), registered internal snapshots missing from
+  the listing are reported stale but never auto-deleted, and
+  external overlays are untouched; listing dates carry no zone
+  and are treated as UTC. Seamless windows/clipboard/
   drag-and-drop need SPICE guest tools (Windows) or spice-vdagent
   (Linux) installed inside the guest.
 - Shared folders use 9p in this subset; virtiofs (needs
