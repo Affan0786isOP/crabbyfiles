@@ -1414,6 +1414,33 @@ impl SemanticApp for TextEditorApp {
                 ("descending", "boolean", false),
                 ("unique", "boolean", false),
             ]))),
+            // Leap-5/6 body reads: sensitive, facade body
+            // grant gates every call.
+            "unicode_audit_tab" | "conflict_report_tab" | "large_file_report_tab" => {
+                Some(sensitive_read(schema(&[("tab", "integer", true)])))
+            }
+            "patch_check_tab" => Some(sensitive_read(schema(&[
+                ("tab", "integer", true),
+                ("patch_text", "string", true),
+                ("file_index", "integer", false),
+            ]))),
+            "column_extract_tab" => Some(sensitive_read(schema(&[
+                ("tab", "integer", true),
+                ("start_line", "integer", true),
+                ("start_col", "integer", true),
+                ("end_line", "integer", true),
+                ("end_col", "integer", true),
+            ]))),
+            "breadcrumbs_tab" => Some(sensitive_read(schema(&[
+                ("tab", "integer", true),
+                ("line", "integer", true),
+            ]))),
+            "guides_tab" => Some(sensitive_read(schema(&[
+                ("tab", "integer", true),
+                ("start_line", "integer", true),
+                ("count", "integer", true),
+                ("mode", "string", false),
+            ]))),
             "rename_file" => Some(destructive(schema(&[
                 ("tab", "integer", true),
                 ("new_name", "string", true),
@@ -2155,6 +2182,266 @@ impl SemanticApp for TextEditorApp {
                         ),
                     ]),
                 )
+            }
+            "unicode_audit_tab" => {
+                let r = self
+                    .api
+                    .unicode_audit_tab(arg_usize(args, "tab")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("total_findings", Json::Num(r.total_findings as f64)),
+                    ("truncated", Json::Bool(r.truncated)),
+                    ("high", Json::Num(r.high as f64)),
+                    ("medium", Json::Num(r.medium as f64)),
+                    ("low", Json::Num(r.low as f64)),
+                    ("info", Json::Num(r.info as f64)),
+                    (
+                        "findings",
+                        Json::Arr(
+                            r.findings
+                                .iter()
+                                .map(|f| {
+                                    Json::obj(vec![
+                                        ("offset", Json::Num(f.offset as f64)),
+                                        ("line", Json::Num(f.line as f64)),
+                                        ("col", Json::Num(f.col as f64)),
+                                        ("codepoint", Json::Num(f.ch as u32 as f64)),
+                                        ("kind", Json::s(f.kind.name())),
+                                        ("severity", Json::s(f.severity.name())),
+                                        ("message", Json::s(f.message)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])))
+            }
+            "conflict_report_tab" => {
+                let r = self
+                    .api
+                    .conflict_report_tab(arg_usize(args, "tab")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("total_conflicts", Json::Num(r.total_conflicts as f64)),
+                    ("truncated", Json::Bool(r.truncated)),
+                    (
+                        "conflicts",
+                        Json::Arr(
+                            r.conflicts
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("start_line", Json::Num(c.start_line as f64)),
+                                        ("end_line", Json::Num(c.end_line as f64)),
+                                        (
+                                            "style",
+                                            Json::s(match c.style {
+                                                crabby_text_editor::ConflictStyle::Merge => "merge",
+                                                crabby_text_editor::ConflictStyle::Diff3 => "diff3",
+                                            }),
+                                        ),
+                                        ("ours_label", Json::s(&c.ours_label)),
+                                        (
+                                            "base_label",
+                                            c.base_label
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("theirs_label", Json::s(&c.theirs_label)),
+                                        ("ours_lines", Json::Num(c.ours.len() as f64)),
+                                        (
+                                            "base_lines",
+                                            c.base
+                                                .as_ref()
+                                                .map(|b| Json::Num(b.len() as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("theirs_lines", Json::Num(c.theirs.len() as f64)),
+                                        ("sides_identical", Json::Bool(c.sides_identical())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "malformed",
+                        Json::Arr(
+                            r.malformed
+                                .iter()
+                                .map(|m| {
+                                    Json::obj(vec![
+                                        ("line", Json::Num(m.line as f64)),
+                                        ("reason", Json::s(m.reason)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])))
+            }
+            "patch_check_tab" => {
+                let patch_text = arg_str(args, "patch_text")?;
+                if patch_text.len() > 1_048_576 {
+                    return Err(BusError::InvalidInput {
+                        reason: "patch_text exceeds 1 MiB".into(),
+                    });
+                }
+                let (hunks, offsets, additions, deletions) = self
+                    .api
+                    .patch_check_tab(
+                        arg_usize(args, "tab")?,
+                        patch_text,
+                        opt_u64(args, "file_index").unwrap_or(0) as usize,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("hunks_applied", Json::Num(hunks as f64)),
+                    (
+                        "offsets",
+                        Json::Arr(offsets.iter().map(|o| Json::Num(*o as f64)).collect()),
+                    ),
+                    ("additions", Json::Num(additions as f64)),
+                    ("deletions", Json::Num(deletions as f64)),
+                    ("note", Json::s("dry-run patch check; nothing applied")),
+                ])))
+            }
+            "column_extract_tab" => {
+                let text = self
+                    .api
+                    .column_extract_tab(
+                        arg_usize(args, "tab")?,
+                        arg_usize(args, "start_line")?,
+                        arg_usize(args, "start_col")?,
+                        arg_usize(args, "end_line")?,
+                        arg_usize(args, "end_col")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![("text", Json::s(text))])))
+            }
+            "breadcrumbs_tab" => {
+                let trail = self
+                    .api
+                    .breadcrumbs_tab(arg_usize(args, "tab")?, arg_usize(args, "line")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "crumbs",
+                    Json::Arr(
+                        trail
+                            .iter()
+                            .map(|c| {
+                                Json::obj(vec![
+                                    ("index", Json::Num(c.index as f64)),
+                                    ("name", Json::s(&c.name)),
+                                    ("badge", Json::s(c.badge)),
+                                    ("line", Json::Num(c.line as f64)),
+                                    ("depth", Json::Num(c.depth as f64)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )])))
+            }
+            "guides_tab" => {
+                let (marks, guides, truncated) = self
+                    .api
+                    .guides_tab(
+                        arg_usize(args, "tab")?,
+                        arg_usize(args, "start_line")?,
+                        arg_usize(args, "count")?,
+                        opt_str(args, "mode").unwrap_or("all"),
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("truncated", Json::Bool(truncated)),
+                    (
+                        "marks",
+                        Json::Arr(
+                            marks
+                                .iter()
+                                .map(|m| {
+                                    Json::obj(vec![
+                                        ("line", Json::Num(m.line as f64)),
+                                        ("col", Json::Num(m.col as f64)),
+                                        ("width", Json::Num(m.width as f64)),
+                                        (
+                                            "kind",
+                                            Json::s(match m.kind {
+                                                crabby_text_editor::MarkKind::Space => "space",
+                                                crabby_text_editor::MarkKind::Tab => "tab",
+                                                crabby_text_editor::MarkKind::UnicodeSpace => {
+                                                    "unicode_space"
+                                                }
+                                                crabby_text_editor::MarkKind::LineEnding => {
+                                                    "line_ending"
+                                                }
+                                            }),
+                                        ),
+                                        ("trailing", Json::Bool(m.trailing)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "guides",
+                        Json::Arr(
+                            guides
+                                .iter()
+                                .map(|g| {
+                                    Json::obj(vec![
+                                        ("line", Json::Num(g.line as f64)),
+                                        (
+                                            "columns",
+                                            Json::Arr(
+                                                g.columns
+                                                    .iter()
+                                                    .map(|c| Json::Num(*c as f64))
+                                                    .collect(),
+                                            ),
+                                        ),
+                                        (
+                                            "active",
+                                            g.active
+                                                .map(|a| Json::Num(a as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("blank", Json::Bool(g.blank)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])))
+            }
+            "large_file_report_tab" => {
+                let (stats, policy) = self
+                    .api
+                    .large_file_report_tab(arg_usize(args, "tab")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("bytes", Json::Num(stats.bytes as f64)),
+                    ("lines", Json::Num(stats.lines as f64)),
+                    ("longest_line", Json::Num(stats.longest_line as f64)),
+                    ("mean_line_bytes", Json::Num(stats.mean_line_bytes as f64)),
+                    ("saw_nul", Json::Bool(stats.saw_nul)),
+                    ("truncated", Json::Bool(stats.truncated)),
+                    ("is_large", Json::Bool(policy.is_large)),
+                    ("syntax_highlight", Json::Bool(policy.syntax_highlight)),
+                    ("word_wrap", Json::Bool(policy.word_wrap)),
+                    ("minimap", Json::Bool(policy.minimap)),
+                    ("outline", Json::Bool(policy.outline)),
+                    ("spell_check", Json::Bool(policy.spell_check)),
+                    ("folding", Json::Bool(policy.folding)),
+                    ("undo_depth", Json::Num(policy.undo_depth as f64)),
+                    (
+                        "reasons",
+                        Json::Arr(policy.reasons.iter().map(Json::s).collect()),
+                    ),
+                ])))
             }
             "rename_file" => {
                 let tab = arg_usize(args, "tab")?;

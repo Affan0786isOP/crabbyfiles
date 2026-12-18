@@ -3767,6 +3767,49 @@ impl SemanticApp for PaintApp {
             ),
             desc(
                 "paint",
+                "seam_score",
+                "Tile edge-seam score of the canvas (vertical/horizontal/overall/max edge diff); read-only",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "paint",
+                "measure",
+                "Distance/angle between two canvas points in a physical unit (unit px|mm|cm|in|pt|pc, dpi); read-only",
+                false,
+                false,
+                schema(&[
+                    ("x1", "number", true),
+                    ("y1", "number", true),
+                    ("x2", "number", true),
+                    ("y2", "number", true),
+                    ("dpi", "number", false),
+                    ("unit", "string", false),
+                ]),
+            ),
+            desc(
+                "paint",
+                "dither_preview",
+                "Preview what dithering to a palette (ARGB integers) with a method (bayer2|bayer4|bayer8|clustereddot|atkinson|burkes|jarvis|stucki|sierra|sierralite) would change; read-only, nothing dithered",
+                false,
+                false,
+                schema(&[
+                    ("palette", "array", true),
+                    ("method", "string", false),
+                    ("strength", "number", false),
+                ]),
+            ),
+            desc(
+                "paint",
+                "path_stats",
+                "Path summary for caller-supplied points ([[x,y],...]): length, bounds, simplified count, closed area, centroid; read-only",
+                false,
+                false,
+                schema(&[("points", "array", true), ("epsilon", "number", false)]),
+            ),
+            desc(
+                "paint",
                 "export",
                 "Export PNG/BMP inside the host-granted export root; never overwrites",
                 true,
@@ -3953,6 +3996,154 @@ impl SemanticApp for PaintApp {
                         "note",
                         Json::s("read-only wand preview; nothing filled or changed"),
                     ),
+                ])))
+            }
+            "seam_score" => {
+                let s = self.api.seam_score().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("vertical_seam", Json::Num(f64::from(s.vertical_seam))),
+                    ("horizontal_seam", Json::Num(f64::from(s.horizontal_seam))),
+                    ("overall", Json::Num(f64::from(s.overall))),
+                    ("max_edge_diff", Json::Num(f64::from(s.max_edge_diff))),
+                    (
+                        "note",
+                        Json::s("read-only tile-seam score; nothing changed"),
+                    ),
+                ])))
+            }
+            "measure" => {
+                let unit_name = opt_str(args, "unit").unwrap_or("px");
+                let unit = crabby_paint::pro_tools::MeasureUnit::from_name(unit_name).ok_or_else(
+                    || BusError::InvalidInput {
+                        reason: format!("unknown measure unit {unit_name:?} (px|mm|cm|in|pt|pc)"),
+                    },
+                )?;
+                let dpi = args.get("dpi").and_then(Json::as_f64).unwrap_or(96.0) as f32;
+                let m = self
+                    .api
+                    .measure(
+                        (arg_f64(args, "x1")? as f32, arg_f64(args, "y1")? as f32),
+                        (arg_f64(args, "x2")? as f32, arg_f64(args, "y2")? as f32),
+                        dpi,
+                        unit,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("dx_px", Json::Num(f64::from(m.dx_px))),
+                    ("dy_px", Json::Num(f64::from(m.dy_px))),
+                    ("distance_px", Json::Num(f64::from(m.distance_px))),
+                    ("angle_deg", Json::Num(f64::from(m.angle_deg))),
+                    ("distance", Json::Num(f64::from(m.distance))),
+                    ("unit", Json::s(m.unit.label())),
+                    ("note", Json::s("read-only measurement; nothing changed")),
+                ])))
+            }
+            "dither_preview" => {
+                let palette: Vec<u32> = match args.get("palette") {
+                    Some(Json::Arr(rows)) if !rows.is_empty() && rows.len() <= 256 => rows
+                        .iter()
+                        .map(|row| {
+                            row.as_f64()
+                                .filter(|n| *n >= 0.0 && *n <= f64::from(u32::MAX))
+                                .map(|n| n as u32)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason:
+                                        "palette entries must be ARGB integers (0..=4294967295)"
+                                            .into(),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "missing array argument \"palette\" (1..=256 ARGB integers)"
+                                .into(),
+                        })
+                    }
+                };
+                let method_name = opt_str(args, "method").unwrap_or("bayer4");
+                let method =
+                    crabby_paint::pro_tools::DitherMethod::from_name(method_name).ok_or_else(
+                        || BusError::InvalidInput {
+                            reason: format!(
+                                "unknown dither method {method_name:?} \
+                                 (bayer2|bayer4|bayer8|clustereddot|atkinson|burkes|jarvis|stucki|sierra|sierralite)"
+                            ),
+                        },
+                    )?;
+                let strength = args.get("strength").and_then(Json::as_f64).unwrap_or(1.0) as f32;
+                let r = self
+                    .api
+                    .dither_preview(&palette, method, strength)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("changed", Json::Num(r.changed as f64)),
+                    ("opaque_pixels", Json::Num(r.opaque_pixels as f64)),
+                    ("mean_abs_error", Json::Num(f64::from(r.mean_abs_error))),
+                    ("method", Json::s(method.label())),
+                    (
+                        "note",
+                        Json::s("read-only dither preview; nothing dithered or changed"),
+                    ),
+                ])))
+            }
+            "path_stats" => {
+                let points: Vec<(f32, f32)> = match args.get("points") {
+                    Some(Json::Arr(rows)) if rows.len() <= 4096 => rows
+                        .iter()
+                        .map(|row| match row {
+                            Json::Arr(pair) if pair.len() == 2 => {
+                                let x = pair[0].as_f64().ok_or_else(|| BusError::InvalidInput {
+                                    reason: "each point must be [x, y] numbers".into(),
+                                })?;
+                                let y = pair[1].as_f64().ok_or_else(|| BusError::InvalidInput {
+                                    reason: "each point must be [x, y] numbers".into(),
+                                })?;
+                                Ok((x as f32, y as f32))
+                            }
+                            _ => Err(BusError::InvalidInput {
+                                reason: "each point must be [x, y] numbers".into(),
+                            }),
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "missing array argument \"points\" (at most 4096 [x, y] pairs)"
+                                .into(),
+                        })
+                    }
+                };
+                let epsilon = args.get("epsilon").and_then(Json::as_f64).unwrap_or(1.0) as f32;
+                let r = self.api.path_stats(&points, epsilon).map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("input_points", Json::Num(r.input_points as f64)),
+                    ("simplified_points", Json::Num(r.simplified_points as f64)),
+                    ("length_px", Json::Num(f64::from(r.length_px))),
+                    (
+                        "bounds",
+                        r.bounds
+                            .map(|b| {
+                                Json::Arr(vec![
+                                    Json::Num(f64::from(b.0)),
+                                    Json::Num(f64::from(b.1)),
+                                    Json::Num(f64::from(b.2)),
+                                    Json::Num(f64::from(b.3)),
+                                ])
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("closed_area_px2", Json::Num(f64::from(r.closed_area_px2))),
+                    (
+                        "centroid",
+                        r.centroid
+                            .map(|c| {
+                                Json::Arr(vec![
+                                    Json::Num(f64::from(c.0)),
+                                    Json::Num(f64::from(c.1)),
+                                ])
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("note", Json::s("read-only path summary; nothing changed")),
                 ])))
             }
             "export" => {
@@ -4555,6 +4746,100 @@ mod paint_tests {
     }
 
     #[test]
+    fn pro_tools_reads_dispatch() {
+        let mut app = paint_app(None);
+        for verb in ["seam_score", "measure", "dither_preview", "path_stats"] {
+            let d = app
+                .descriptors()
+                .into_iter()
+                .find(|d| d.id == format!("paint.{verb}"))
+                .unwrap_or_else(|| panic!("missing paint.{verb} descriptor"));
+            assert!(!d.mutates && !d.requires_confirmation, "{verb}");
+        }
+        let seam = app
+            .call("seam_score", &Json::obj(vec![]), false, 1)
+            .unwrap();
+        assert_eq!(seam.result.get("overall").and_then(Json::as_f64), Some(0.0));
+        let measure = app
+            .call(
+                "measure",
+                &Json::obj(vec![
+                    ("x1", Json::Num(0.0)),
+                    ("y1", Json::Num(0.0)),
+                    ("x2", Json::Num(3.0)),
+                    ("y2", Json::Num(4.0)),
+                    ("unit", Json::s("px")),
+                ]),
+                false,
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            measure.result.get("distance_px").and_then(Json::as_f64),
+            Some(5.0)
+        );
+        let dither = app
+            .call(
+                "dither_preview",
+                &Json::obj(vec![
+                    (
+                        "palette",
+                        Json::Arr(vec![
+                            Json::Num(0xff00_0000u32 as f64),
+                            Json::Num(0xffff_ffffu32 as f64),
+                        ]),
+                    ),
+                    ("method", Json::s("atkinson")),
+                ]),
+                false,
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            dither.result.get("opaque_pixels").and_then(Json::as_u64),
+            Some(12)
+        );
+        let path = app
+            .call(
+                "path_stats",
+                &Json::obj(vec![(
+                    "points",
+                    Json::Arr(vec![
+                        Json::Arr(vec![Json::Num(0.0), Json::Num(0.0)]),
+                        Json::Arr(vec![Json::Num(3.0), Json::Num(4.0)]),
+                    ]),
+                )]),
+                false,
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            path.result.get("length_px").and_then(Json::as_f64),
+            Some(5.0)
+        );
+        // Hostile palette / unit / method are typed errors.
+        for (verb, args) in [
+            (
+                "dither_preview",
+                Json::obj(vec![("palette", Json::Arr(vec![Json::Num(-1.0)]))]),
+            ),
+            (
+                "measure",
+                Json::obj(vec![
+                    ("x1", Json::Num(0.0)),
+                    ("y1", Json::Num(0.0)),
+                    ("x2", Json::Num(1.0)),
+                    ("y2", Json::Num(1.0)),
+                    ("unit", Json::s("furlong")),
+                ]),
+            ),
+        ] {
+            let err = app.call(verb, &args, false, 1).err().expect("must fail");
+            assert_eq!(err.code(), "invalid_input", "{verb}");
+        }
+    }
+
+    #[test]
     fn noop_clear_issues_no_undo_token() {
         let mut app = paint_app(None);
         let clear = |app: &mut PaintApp, color: f64, now: i64| {
@@ -5048,11 +5333,26 @@ mod catalog_pin_tests {
             "store.offline_bundle_plan",
             "paint.image_stats",
             "paint.wand_probe",
+            // Paint Leap-6 pro-tools reads (663 + 4 = 667)
+            // + Text Editor Leap-5/6 body reads (667 + 7
+            // = 674; counted unavailable until wired here),
+            // facade verbs wired with real dispatch/schema.
+            "paint.seam_score",
+            "paint.measure",
+            "paint.dither_preview",
+            "paint.path_stats",
+            "text_editor.unicode_audit_tab",
+            "text_editor.conflict_report_tab",
+            "text_editor.patch_check_tab",
+            "text_editor.column_extract_tab",
+            "text_editor.breadcrumbs_tab",
+            "text_editor.guides_tab",
+            "text_editor.large_file_report_tab",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 663; // 645 + 18 Leap-14/Paint facade verbs (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new)
+    const CATALOG_PIN: usize = 674; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted unadvertised until wired)
 }

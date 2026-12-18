@@ -148,8 +148,9 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 
 Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
 **1,994 screenshots** in `screenshots/`, agent registry at
-**663 typed actions** (645 + 18 Leap-14/Paint verbs wired
-2026-12-18,
+**674 typed actions** (645 + 18 Leap-14/Paint verbs +
+4 Paint pro-tools reads + 7 Text Editor body reads
+wired 2026-12-18,
 `packaging/check-release-facts.py` green; latest published
 release is still v0.1.3, v0.2.0 in development). Earlier
 2026-12-16 measure: ~528k lines of Rust, 2,878 tests green. The vision these

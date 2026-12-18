@@ -63,7 +63,12 @@ version (currently 0.2.0, pre-release; packaging prep on
   #518-#523 added no facade verbs (Image Viewer #522 was
   hardening only).
 - **Agent catalog**: all 16 Leap-14 facade verbs plus the
-  2 Paint verbs wired into the bus (645 to **663**; the
+  2 Paint verbs wired into the bus (645 to 663, then
+  the 4 Paint pro-tools reads seam-score/measure/
+  dither-preview/path-stats and the 7 Text Editor
+  body reads (unicode audit, conflict report, patch
+  check, column extract, breadcrumbs, guides,
+  large-file report) to **674**; the
   p1 nine and shell/search five were auto-counted in
   descriptors since the 645 pin -- p1 panicked on missing
   verb-table rows, shell/search carried placeholder
@@ -85,7 +90,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   classification for the schedule listing (names/times
   reveal routine); `notifications.list_redacted` has no
   adapter dispatch yet and is not advertised, so the
-  663 pin counts only dispatchable verbs.
+  674 pin counts only dispatchable verbs.
 
 ### Leap-13 planners + agent catalog wiring (2026-12-18)
 - **Explorer organize-by-rules planner**: dry-run move plan
