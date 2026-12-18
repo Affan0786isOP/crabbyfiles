@@ -1816,6 +1816,11 @@ const SYSTEM_ROOTS: &[&[&str]] = &[
     &["etc"],
     &["boot"],
     &["system"],
+    // macOS: /etc is a symlink to /private/etc, so a
+    // canonicalized path (e.g. through a symlink into /etc)
+    // arrives in this form. /private/var is deliberately not
+    // listed: it holds per-user temp folders.
+    &["private", "etc"],
 ];
 
 fn is_system_path(path: &Path) -> bool {
@@ -3668,6 +3673,7 @@ mod tests {
             "/usr",
             "/USR/bin/ls",
             "/etc",
+            "/private/etc/passwd",
             "/home/u/../../usr/bin/ls",
             "C:\\Windows",
             "C:\\Windows\\System32\\evil.exe",

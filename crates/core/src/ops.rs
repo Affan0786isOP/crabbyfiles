@@ -439,7 +439,14 @@ fn copy_dir(
     if let Ok(meta) = fs::metadata(src) {
         let _ = fs::set_permissions(dest, meta.permissions());
         if let Ok(modified) = meta.modified() {
-            if let Ok(dir) = fs::File::open(dest) {
+            // Windows needs a write handle for set_modified;
+            // Unix cannot open a directory for writing, so fall
+            // back to a read handle there.
+            let dir = fs::OpenOptions::new()
+                .write(true)
+                .open(dest)
+                .or_else(|_| fs::File::open(dest));
+            if let Ok(dir) = dir {
                 let _ = dir.set_modified(modified);
             }
         }
@@ -1261,7 +1268,14 @@ mod tests {
         let dir = TempDir::new("copymtime");
         let src = dir.write("a.txt", b"x");
         let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567_890);
-        fs::File::open(&src).unwrap().set_modified(when).unwrap();
+        // Write access: Windows refuses set_modified on a
+        // read-only handle (PermissionDenied).
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
         let dest = dir.path().join("b.txt");
         copy_path(&src, &dest, ConflictPolicy::Fail, &no_cancel(), &mut |_| {}).unwrap();
         let got = fs::metadata(&dest).unwrap().modified().unwrap();

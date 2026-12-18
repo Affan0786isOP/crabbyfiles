@@ -2058,7 +2058,8 @@ pub fn serialize_tree_prefs(prefs: &TreePrefs) -> String {
 
 /// Where tree preferences live: `$CRABBY_TM_PREFS` override
 /// (empty disables persistence), else
-/// `$XDG_CONFIG_HOME/crabby/task-manager.conf`, else
+/// `$XDG_CONFIG_HOME/crabby/task-manager.conf`, else (Windows)
+/// `%APPDATA%\crabby\task-manager.conf`, else
 /// `~/.config/crabby/task-manager.conf`. `None` when no usable
 /// home/config directory is known; persistence is then off
 /// rather than writing into the working directory.
@@ -2075,6 +2076,17 @@ pub fn tree_prefs_path_from_env(
     let config = get("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
+        .or_else(|| {
+            // Windows has no HOME/XDG by default; APPDATA is
+            // its per-user config root.
+            if cfg!(windows) {
+                get("APPDATA")
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_absolute())
+            } else {
+                None
+            }
+        })
         .or_else(|| {
             get("HOME")
                 .filter(|h| !h.is_empty())
@@ -3460,17 +3472,39 @@ mod tests {
             tree_prefs_path_from_env(env(&[("CRABBY_TM_PREFS", "")])),
             None
         );
+        // Host-absolute roots: `/home/u` is not absolute on
+        // Windows (no drive), so it is rightly refused there.
+        #[cfg(windows)]
+        let (cfg_home, home) = (r"C:\Users\u\.cfg", r"C:\Users\u");
+        #[cfg(not(windows))]
+        let (cfg_home, home) = ("/home/u/.cfg", "/home/u");
         assert_eq!(
-            tree_prefs_path_from_env(env(&[("XDG_CONFIG_HOME", "/home/u/.cfg")])),
-            Some(std::path::PathBuf::from(
-                "/home/u/.cfg/crabby/task-manager.conf"
-            ))
+            tree_prefs_path_from_env(env(&[("XDG_CONFIG_HOME", cfg_home)])),
+            Some(
+                std::path::PathBuf::from(cfg_home)
+                    .join("crabby")
+                    .join("task-manager.conf")
+            )
         );
         assert_eq!(
-            tree_prefs_path_from_env(env(&[("XDG_CONFIG_HOME", "relative"), ("HOME", "/home/u")])),
-            Some(std::path::PathBuf::from(
-                "/home/u/.config/crabby/task-manager.conf"
-            ))
+            tree_prefs_path_from_env(env(&[("XDG_CONFIG_HOME", "relative"), ("HOME", home)])),
+            Some(
+                std::path::PathBuf::from(home)
+                    .join(".config")
+                    .join("crabby")
+                    .join("task-manager.conf")
+            )
+        );
+        // Windows: APPDATA is the config root when XDG/HOME
+        // are absent (the default there).
+        #[cfg(windows)]
+        assert_eq!(
+            tree_prefs_path_from_env(env(&[("APPDATA", r"C:\Users\u\AppData\Roaming")])),
+            Some(
+                std::path::PathBuf::from(r"C:\Users\u\AppData\Roaming")
+                    .join("crabby")
+                    .join("task-manager.conf")
+            )
         );
         assert_eq!(tree_prefs_path_from_env(env(&[])), None);
         // Missing file is defaults, not an error.
