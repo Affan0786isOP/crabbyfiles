@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod bookmarks;
+pub mod capabilities;
 pub mod color_scheme;
 pub mod compose;
 pub mod history_analytics;
@@ -29,6 +30,8 @@ pub mod selection;
 pub mod session;
 pub mod shell_integration;
 pub mod tabs;
+pub mod vt;
+pub mod width;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
