@@ -3,6 +3,10 @@
 # desktop/Start/Settings/app window) from the headless shell
 # renderer. Requires python3 + Pillow for PPM -> PNG.
 set -eu
+if [ $# -ne 0 ]; then
+  echo "usage: render-os-screenshots.sh (no arguments)" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build -q -p crabby-shell
