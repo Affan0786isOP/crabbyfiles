@@ -16,7 +16,7 @@
 
 use crate::launch::{DesktopSpec, LaunchRequest, RuntimeChoice};
 use crate::learning::program_key;
-use crate::textfmt::{esc, parse_tri, tri, unesc};
+use crate::textfmt::{esc, parse_tri, refuse_symlinked_store_parent, tri, unesc};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -724,6 +724,7 @@ pub fn load_profile_store_file(path: &Path) -> std::io::Result<(ProfileStore, us
 /// could clobber an unrelated file, and profiles can carry
 /// local paths and env values.
 pub fn save_profile_store_file(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
+    refuse_symlinked_store_parent(path, "profile store")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(

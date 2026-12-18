@@ -20,6 +20,7 @@
 use crate::profile::{
     validate_settings, AppProfile, CompatSettings, ProfileMatch, ProfileRuntime, ProfileStore,
 };
+use crate::textfmt::refuse_symlinked_store_parent;
 use std::path::{Path, PathBuf};
 
 pub const MAX_GAMING_COMPAT_PROFILES: usize = 32;
@@ -679,6 +680,7 @@ pub fn load_profile_store_for_merge(path: &Path) -> std::io::Result<(ProfileStor
 /// non-file target is refused: writing through it could clobber an
 /// unrelated file.
 pub fn save_merged_profile_store(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
+    refuse_symlinked_store_parent(path, "profile store")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(

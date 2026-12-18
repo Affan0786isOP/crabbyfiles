@@ -72,7 +72,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   per-program exclusion, forget/prune erasure, and `recommend`
   ranking detected runtimes from the recorded history. Saves are
   atomic (temp file + rename), owner-only (0600), refuse a
-  symlinked target, and reads are capped at 1 MiB.
+  symlinked target or symlinked parent directory (shared guard
+  across the compat text stores: learning, profiles, gaming,
+  lifecycle, prefix/image/VM registries), and reads are capped
+  at 1 MiB.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
   KVM or honest TCG downgrade with warning, QXL + SPICE display

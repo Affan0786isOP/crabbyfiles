@@ -16,7 +16,7 @@
 //! deliberately not load errors: they depend on the machine the
 //! plan runs on, not on the stored spec.
 
-use crate::textfmt::{esc, unesc};
+use crate::textfmt::{esc, refuse_symlinked_store_parent, unesc};
 use crate::vfio::PciAddress;
 use crate::vm::{
     validate_vm_spec, FirmwareSpec, GuestOs, HostCaps, LookingGlassVm, NetworkMode, SeamlessVmSpec,
@@ -553,6 +553,7 @@ pub fn load_vm_registry_file(path: &Path) -> std::io::Result<(VmRegistry, usize,
 /// clobber an unrelated file, and the registry records local
 /// disk/share paths.
 pub fn save_vm_registry_file(path: &Path, registry: &VmRegistry) -> std::io::Result<()> {
+    refuse_symlinked_store_parent(path, "VM registry")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(
