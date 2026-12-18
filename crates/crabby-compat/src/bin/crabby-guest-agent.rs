@@ -18,6 +18,9 @@ use crabby_compat::guest_agent_daemon::{
     offered_caps, probe_environment, run_guest_agent, EndReason, GuestAgentConfig,
     DEFAULT_DEVICE_PATH,
 };
+use crabby_compat::window_feed::{
+    format_windows_feed, produce_windows, read_enumerator_input, write_windows_feed, FeedSource,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -31,6 +34,8 @@ usage:
                      [--heartbeat-secs N] [--poll-ms N] [--max-secs N]
                      [--handshake-secs N] [--reconnect-secs N] [--execute]
   crabby-guest-agent --probe
+  crabby-guest-agent feed --from wmctrl|sway|hyprland
+                     [--input FILE] [--out FILE] [--execute]
   crabby-guest-agent --help
 
   --socket PATH        connect to an existing Unix socket (host serve end)
@@ -49,6 +54,12 @@ usage:
                        (default 0 = off; host shutdown never reconnects)
   --probe              print probed guest environment, connect nothing
   --execute            actually connect and serve the session
+
+feed: turn enumerator output into a --windows-feed file. Pipe
+`wmctrl -l`, `swaymsg -t get_tree`, or `hyprctl clients -j`
+output on stdin (or --input FILE); dry run prints the feed,
+--execute --out FILE writes it atomically (0600). The agent
+never spawns the enumerator itself.
 
 Without --windows-feed/--clipboard-file only the heartbeat cap is
 offered: this build has no display protocol, and the agent never
@@ -259,6 +270,127 @@ fn connect(
     Err("crabby-guest-agent transport is only available on Unix guests".into())
 }
 
+struct FeedArgs {
+    source: FeedSource,
+    input: Option<PathBuf>,
+    out: Option<PathBuf>,
+    execute: bool,
+}
+
+fn parse_feed_args(args: &[String]) -> Result<FeedArgs, String> {
+    let mut source: Option<FeedSource> = None;
+    let mut input: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut execute = false;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--from" | "--input" | "--out" => {
+                if seen.contains(&arg) {
+                    return Err(format!("{arg} given twice"));
+                }
+                seen.push(match arg {
+                    "--from" => "--from",
+                    "--input" => "--input",
+                    _ => "--out",
+                });
+                i += 1;
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| format!("{arg} needs a value"))?;
+                match arg {
+                    "--from" => {
+                        source = Some(FeedSource::parse(&v).ok_or_else(|| {
+                            format!("--from needs wmctrl, sway, or hyprland, got {v:?}")
+                        })?)
+                    }
+                    "--input" => input = Some(PathBuf::from(v)),
+                    _ => out = Some(PathBuf::from(v)),
+                }
+            }
+            "--execute" => {
+                if execute {
+                    return Err("--execute given twice".into());
+                }
+                execute = true;
+            }
+            other => return Err(format!("unknown feed argument {other:?}")),
+        }
+        i += 1;
+    }
+    let source = source.ok_or("feed needs --from wmctrl|sway|hyprland")?;
+    if execute && out.is_none() {
+        return Err("feed --execute needs --out FILE".into());
+    }
+    Ok(FeedArgs {
+        source,
+        input,
+        out,
+        execute,
+    })
+}
+
+fn run_feed(args: &[String]) -> ExitCode {
+    let feed = match parse_feed_args(args) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("crabby-guest-agent feed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let text = match read_enumerator_input(feed.input.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-guest-agent feed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let windows = match produce_windows(feed.source, &text) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-guest-agent feed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if feed.execute {
+        let out = feed.out.as_deref().expect("checked in parse_feed_args");
+        match write_windows_feed(out, &windows) {
+            Ok(()) => {
+                println!(
+                    "wrote {} window(s) from {} to {}",
+                    windows.len(),
+                    feed.source.command(),
+                    out.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("crabby-guest-agent feed: {e}");
+                ExitCode::from(1)
+            }
+        }
+    } else {
+        match format_windows_feed(&windows) {
+            Ok(text) => {
+                print!("{text}");
+                eprintln!(
+                    "dry run: {} window(s) from {}; re-run with --execute --out FILE to write the feed",
+                    windows.len(),
+                    feed.source.command()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("crabby-guest-agent feed: {e}");
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let args = match utf8_args(raw.into_iter()) {
@@ -268,6 +400,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.first().map(String::as_str) == Some("feed") {
+        return run_feed(&args[1..]);
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         if args.len() == 1 {
             println!("{USAGE}");
@@ -409,6 +544,35 @@ mod tests {
             Duration::ZERO,
             "deadline reached: no sleep"
         );
+    }
+
+    #[test]
+    fn feed_args_parse_and_refuse() {
+        let ok = parse_feed_args(&[
+            "--from".into(),
+            "sway".into(),
+            "--out".into(),
+            "/tmp/feed".into(),
+            "--execute".into(),
+        ])
+        .unwrap();
+        assert_eq!(ok.source, FeedSource::Sway);
+        assert!(ok.execute);
+        for bad in [
+            vec!["--out".into(), "/tmp/feed".into()],
+            vec!["--from".into(), "x11".into()],
+            vec!["--from".into(), "wmctrl".into(), "--execute".into()],
+            vec![
+                "--from".into(),
+                "wmctrl".into(),
+                "--from".into(),
+                "sway".into(),
+            ],
+            vec!["--from".into(), "wmctrl".into(), "--bogus".into()],
+            vec!["--from".into()],
+        ] {
+            assert!(parse_feed_args(&bad).is_err(), "must refuse {bad:?}");
+        }
     }
 
     #[test]
